@@ -35,8 +35,8 @@ export interface Capability {
 export interface RecordedCapability extends Capability {
   /** The app to relaunch, when one was named. Never narrows what loads. */
   bundleId: string | null;
-  /** Null keeps the capability alive after a one-shot command exits. */
-  ownerPid: number | null;
+  /** Empty keeps the capability alive after a one-shot command exits. */
+  ownerPids: number[];
   /** Boot enrollment survives session release; policy changes do not withdraw it. */
   resident?: {
     /** Null only between preboot preparation and binding the new Simulator boot. */
@@ -86,6 +86,15 @@ function isOwnerPid(pid: unknown): pid is number {
   return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1;
 }
 
+/** Malformed owners return `undefined`, which the ownership check rejects. */
+function recordOwnerPids(record: Record<string, unknown>): unknown[] {
+  if (!("ownerPids" in record)) return [record.ownerPid];
+  const { ownerPids } = record;
+  if (!Array.isArray(ownerPids) || !ownerPids.every(isOwnerPid)) return [undefined];
+  // A one-shot capability is persistent, just as legacy ownerPid: null was.
+  return ownerPids.length > 0 ? ownerPids : [null];
+}
+
 export class EgressOwnershipError extends Error {}
 
 /** Call under the device lock, before reserving it, changing policy or shutting it down. */
@@ -112,7 +121,8 @@ export function assertDeviceOwnership(
       parseResidentEgressRecord(key, record, launchFile);
       return [];
     }
-    return egress && record.ownerPid === null ? [] : [record.ownerPid];
+    const owners = recordOwnerPids(record);
+    return egress ? owners.filter((pid) => pid !== null) : owners;
   });
   const owners: unknown[] = [
     ...(raw.sessionPids ?? []),
@@ -177,8 +187,10 @@ function recordedCapabilities(
   const kept: Record<string, RecordedCapability> = {};
   for (const [key, record] of Object.entries(value)) {
     if (typeof record !== "object" || record === null) continue;
-    const { name, dylib, scope, bundleId, ownerPid, resident } =
-      record as Partial<RecordedCapability>;
+    const { ownerPid: legacyOwnerPid, ...rest } = record as Partial<RecordedCapability> & {
+      ownerPid?: number | null;
+    };
+    const { name, dylib, scope, bundleId, ownerPids, resident } = rest;
     if (resident !== undefined || scope === "allProcesses") {
       kept[key] = parseResidentEgressRecord(key, record, file);
       continue;
@@ -186,12 +198,19 @@ function recordedCapabilities(
     if (typeof name !== "string" || typeof dylib !== "string" || !isCapabilityScope(scope)) {
       continue;
     }
-    const owner = typeof ownerPid === "number" ? ownerPid : null;
-    if (owner !== retainOwnerPid && ownerIsGone(owner)) continue;
+    const declared = Array.isArray(ownerPids)
+      ? ownerPids
+      : typeof legacyOwnerPid === "number"
+        ? [legacyOwnerPid]
+        : [];
+    const owners = declared.filter(
+      (pid) => Number.isInteger(pid) && pid > 0 && (pid === retainOwnerPid || !ownerIsGone(pid)),
+    );
+    if (declared.length > 0 && owners.length === 0) continue;
     kept[key] = {
-      ...(record as RecordedCapability),
+      ...(rest as RecordedCapability),
       bundleId: typeof bundleId === "string" ? bundleId : null,
-      ownerPid: owner,
+      ownerPids: owners,
     };
   }
   return kept;
