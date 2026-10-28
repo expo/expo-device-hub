@@ -81,9 +81,12 @@ The `keychain.set`, `keychain.delete`, and `keychain.list` host actions run the 
 
 Controls require the helper to acknowledge writes and deletes. Open the app or request a relaunch. A failed action with no helper reply rejects. The client accepts `applied: false` from earlier preview builds as an unconfirmed result. The client refuses Keychain actions whose full JSON message exceeds the standalone server's 4 MiB WebSocket limit, including UTF-8, escaping, and the request ID [observed: `control-socket.ts`, `exec-ws.ts`].
 
+## Hub UI
+
+The inspector's Keychain section, `KeychainSection` in `@expo/hub-components`, appears when `capabilities.keychain` is set. It lists the foreground app's SecureStore keys, each with Delete, and sets one key, or every key of a pasted JSON object, with Set or Set and relaunch. The home screen counts as no app. An optional Service field is SecureStore's `keychainService`. The keys are listed with the service given by Enter in the field or by the last Set, and Delete uses that service. When the app does not answer, the section says the change applies if the app starts within the hour; after a Set it also suggests Set and relaunch, because serve-sim cannot tell a closed app from one opened before the session. The section keeps the result of a write while a relaunch moves the foreground away, and reads the keys again after it [observed: `KeychainSection.tsx`, `keychainInput.ts`].
+
 ## Not there yet
 
-- No Hub UI yet.
 - No Android support: serve-emu has no equivalent of the in-app write.
 - Items protected by biometrics (`kSecAttrAccessControl`) are not written.
 - Local queued requests can outlive the CLI that submitted them. The helper claims and removes them on its next launch. Older regular mailbox files are pruned on the next host request. Expiry bounds when an operation can take effect. File removal also needs a helper or host cleanup pass.
