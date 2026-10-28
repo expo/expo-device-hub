@@ -92,6 +92,7 @@ import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./capabilities/clipboard";
 import { camera } from "./camera-command";
 import { cameraCapability, stopCameraHelperDuringShutdown } from "./capabilities/camera";
+import { keychainCapability } from "./sim-keychain";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -2964,6 +2965,7 @@ program
 registerCapability(egressGuardCapability);
 registerCapability(clipboardCapability);
 registerCapability(cameraCapability);
+registerCapability(keychainCapability);
 registerCapability(captureRuntime.capability);
 
 {
