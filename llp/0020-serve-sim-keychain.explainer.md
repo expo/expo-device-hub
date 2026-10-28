@@ -58,7 +58,9 @@ The mailbox assumes the local host user and app sharing it are trusted. Its nonc
 
 Without a built dylib the capability declines, so the session still starts. A `com.apple.` bundle ID is refused at once because the loader never reaches a system app [observed: `runKeychainOperations` in `src/sim-keychain.ts`].
 
-## Formats and the CLI
+A host that mounts `simMiddleware`, such as the Hub, gets the same setup as the clipboard reader: the middleware enables `keychain` on each device it opens or starts, checks it again at most every 30 s, and releases it on `dispose()` or at exit. Both use one capability session, `createCapabilitySession` in `src/capability-session.ts` ([LLP 0010](0010-serve-sim-clipboard.explainer.md)). `keychain: false` (`--disable keychain`) removes it, and `"unmanaged"`, which stream helpers pass, leaves it alone.
+
+## Formats, the CLI, and host actions
 
 `serve-sim keychain set|delete|list` (`src/keychain-cli.ts`) maps string keys and values to attributes in `src/keychain.ts`. JSON file input validates own entries without rebuilding an object, so credential names such as `__proto__` survive and every non-string value is refused before publication [observed: `parseKeychainEntries` in `src/keychain-cli.ts`]:
 
@@ -69,8 +71,10 @@ The CLI selects a single booted iOS Simulator. When several booted iOS Simulator
 
 `--relaunch` holds the device launch lock while stopping the app, publishing the request, and restarting the app with its recorded arguments. It releases the lock before waiting for the helper's answer. If publishing fails after the app stops, serve-sim attempts to restart it and reports the publication failure. It reports both errors if restarting also fails. An app that cached a read in an early native launch callback needs another restart after acknowledgement. If the app does not claim the request, serve-sim withdraws it and the command fails. A lost answer after the app claimed the request leaves the result uncertain [observed: `runKeychainOperations` and `requestKeychainUnlocked` in `src/sim-keychain.ts`]. Deleting a key that does not exist succeeds.
 
+The `keychain.set`, `keychain.delete`, and `keychain.list` host actions run the same functions in the server process, so values never reach a child process's arguments ([LLP 0003](0003-serve-sim-http-api.spec.md#keychain-actions)).
+
 ## Not there yet
 
-- No host action or UI yet.
+- No Hub UI yet.
 - Items protected by biometrics (`kSecAttrAccessControl`) are not written.
 - Local queued requests can outlive the CLI that submitted them. The helper claims and removes them on its next launch. Older regular mailbox files are pruned on the next host request. Expiry bounds when an operation can take effect. File removal also needs a helper or host cleanup pass.

@@ -259,15 +259,19 @@ export async function deleteKeychainValues(
   };
 }
 
-/** Null when the app did not answer: it is closed, or it started before the session. */
-export async function listKeychainKeys(target: KeychainTarget): Promise<string[] | null> {
+export async function listKeychainKeys(target: KeychainTarget): Promise<string[]> {
   assertKeychainRequest(target.format, [], target.options);
   const { accessGroup, service } = target.options;
   const services =
     target.format === "expo-secure-store" ? expoServices(target.options) : [service!];
   const operations = services.map((service) => ({ op: "list" as const, service, accessGroup }));
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
-  if (!outcome.applied) return null;
+  if (!outcome.applied) {
+    throw new Error(
+      `${target.bundleId} did not answer. Open it in a serve-sim session and retry; an app ` +
+        "opened before the session started needs a restart.",
+    );
+  }
   const items = outcome.results.flatMap(({ status, error, items }) => {
     if (status !== SUCCESS) {
       throw new Error(`Could not list keychain items: ${describeKeychainStatus(status, error)}.`);
