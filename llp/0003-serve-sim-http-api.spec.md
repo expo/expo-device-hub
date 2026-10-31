@@ -794,8 +794,9 @@ including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.expla
 `{udid, bundleId, format?, service?, accessGroup?}`. Single-device mode supplies
 the pinned Simulator. The default format is `expo-secure-store`. Pass the app's
 `keychainService` if it uses a custom service. The `generic-password` format
-requires an explicit service. In `react-native-keychain`, each key names a
-service, so omit the separate service option.
+requires an explicit service. In `keychain-access`, the service defaults to the
+app's bundle ID. In `react-native-keychain`, each key names a service, so omit
+the separate service option.
 
 - `keychain.set` accepts `values` (1 to 200 string keys and values), `accessible?`,
   and `relaunch?`. For `react-native-keychain`, it also accepts `username?`
