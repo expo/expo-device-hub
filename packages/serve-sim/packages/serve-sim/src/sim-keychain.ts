@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "timers/promises";
 import { z } from "zod";
 import type { CapabilityDefinition } from "./capabilities";
 import { debugKeychain } from "./debug";
-import { isCapabilityEnabled } from "./launch-manager";
+import { isCapabilityEnabled, isRunning, startApp, stopAppForRelaunch } from "./launch-manager";
 import { createKeychainMailbox } from "./native";
 import { dirnameOf } from "./runtime";
 import { APP_NOT_INSTALLED, isContainerPath, simctl } from "./simctl";
@@ -17,6 +17,8 @@ const __dirname = dirnameOf(import.meta.url);
 export const KEYCHAIN_CAPABILITY = "keychain";
 
 const ANSWER_TIMEOUT_MS = 3000;
+// A relaunched app answers once the capability loader has loaded the dylib.
+const RELAUNCH_ANSWER_TIMEOUT_MS = 20_000;
 const ANSWER_POLL_MS = 25;
 // A request the app claimed right at the deadline is running; its answer follows shortly.
 const CLAIMED_ANSWER_GRACE_MS = 5000;
@@ -118,7 +120,8 @@ async function keychainLockPath(container: string): Promise<string> {
 /**
  * Sends operations to the keychain dylib inside the app that owns `container`. Resolves the
  * results, or null when nothing answered in time. With `keepQueued`, an unanswered request stays
- * for the app to apply when it next starts; otherwise it is withdrawn.
+ * for the app to apply when it next starts; otherwise it is withdrawn. `beforePublish` runs once the
+ * request passed its checks, and `afterPublish` once it is in place, before the wait.
  */
 export async function requestKeychain(
   container: string,
@@ -126,7 +129,14 @@ export async function requestKeychain(
   {
     timeoutMs = ANSWER_TIMEOUT_MS,
     keepQueued = false,
-  }: { timeoutMs?: number; keepQueued?: boolean } = {},
+    beforePublish,
+    afterPublish,
+  }: {
+    timeoutMs?: number;
+    keepQueued?: boolean;
+    beforePublish?: () => Promise<void>;
+    afterPublish?: () => Promise<void>;
+  } = {},
 ): Promise<KeychainResult[] | null> {
   if (!isContainerPath(container)) throw new Error(`Not an app data container: ${container}`);
   const canonicalContainer = await fs.realpath(container);
@@ -141,7 +151,10 @@ export async function requestKeychain(
     await sleep(STATE_LOCK_POLL_MS);
   }
   try {
-    return await requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued);
+    return await requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued, {
+      beforePublish,
+      afterPublish,
+    });
   } finally {
     mailbox.unlock();
   }
@@ -152,6 +165,10 @@ async function requestKeychainUnlocked(
   operations: KeychainOperation[],
   timeoutMs: number,
   keepQueued: boolean,
+  {
+    beforePublish,
+    afterPublish,
+  }: { beforePublish?: () => Promise<void>; afterPublish?: () => Promise<void> },
 ): Promise<KeychainResult[] | null> {
   if (operations.length > MAX_KEYCHAIN_OPERATIONS) {
     throw new Error(
@@ -170,10 +187,12 @@ async function requestKeychainUnlocked(
       `Keychain request is over ${MAX_KEYCHAIN_REQUEST_BYTES} bytes. Send fewer or smaller items.`,
     );
   }
+  await beforePublish?.();
   // @ref LLP 0020#the-mailbox — native I/O stays within opened mailbox directories.
   const name = await mailbox.publish(nonce, body, now);
   let results: KeychainResult[] | null;
   try {
+    await afterPublish?.();
     results = await waitForAnswer(mailbox, nonce, operations.length, timeoutMs);
   } catch (error) {
     await mailbox.finish(name, false).catch(() => {});
@@ -235,13 +254,18 @@ export type KeychainOutcome = { applied: true; results: KeychainResult[] } | { a
 /**
  * Runs operations in an installed app's keychain. An app that is not running, or that started before
  * the session armed the capability loader, does not answer; with `keepQueued` its request waits for
- * the app's next launch.
+ * the app's next launch. `relaunch` stops the app, publishes the request, starts the app, and waits
+ * for it; a relaunched app that does not answer is an error, and its request is withdrawn.
  */
 export async function runKeychainOperations(
   udid: string,
   bundleId: string,
   operations: KeychainOperation[],
-  options: { timeoutMs?: number; keepQueued?: boolean } = {},
+  {
+    timeoutMs,
+    keepQueued = false,
+    relaunch = false,
+  }: { timeoutMs?: number; keepQueued?: boolean; relaunch?: boolean } = {},
 ): Promise<KeychainOutcome> {
   // The loader injects into user apps only, so a system app would never answer.
   if (bundleId.startsWith("com.apple.")) {
@@ -263,6 +287,23 @@ export async function runKeychainOperations(
   if (!isContainerPath(container)) {
     throw new Error(`${bundleId} is not installed on ${udid}. Install the app and retry.`);
   }
-  const results = await requestKeychain(container, operations, options);
+  // A closed app cannot answer, so its request is queued or withdrawn without a wait.
+  const closed = !relaunch && (await isRunning(udid, bundleId)) === false;
+  const results = await requestKeychain(container, operations, {
+    timeoutMs: closed
+      ? 0
+      : (timeoutMs ?? (relaunch ? RELAUNCH_ANSWER_TIMEOUT_MS : ANSWER_TIMEOUT_MS)),
+    keepQueued: keepQueued && !relaunch,
+    // Stopped first, so the old process cannot take the request and quit before it answers, and
+    // only once the request is valid, so a refused one leaves the app running.
+    beforePublish: relaunch ? () => stopAppForRelaunch(udid, bundleId) : undefined,
+    afterPublish: relaunch ? () => startApp(udid, bundleId) : undefined,
+  });
+  if (!results && relaunch) {
+    throw new Error(
+      `${bundleId} restarted but did not apply the change, so nothing changed. Check that it ` +
+        "starts and stays open, then retry.",
+    );
+  }
   return results ? { applied: true, results } : { applied: false };
 }
