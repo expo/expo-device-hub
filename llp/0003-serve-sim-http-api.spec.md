@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-12-03 (runtime capability actions), 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002, LLP 0003.000
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -806,8 +806,8 @@ requires an explicit service.
 Controls require the usual `/exec-ws` token and a same-origin loopback request
 on a loopback-only listener. Token-gated or shared previews and listeners that
 allow insecure hosts refuse these actions before setup. The preview config
-advertises `keychain: true` when the listener permits the actions and the helper
-is available. Values stay in-process and out of the event log.
+advertises `keychain: true` when the listener permits the actions, the helper is available, and
+the capability is enabled for that device. Values stay in-process and out of the event log.
 
 Managed middleware waits for Keychain setup on the target. Setup failures refuse
 the action, including during backoff. `keychain: false` refuses all three even
@@ -821,6 +821,23 @@ Other action failures return an explanatory `stderr` [observed: `prepare` in
 `src/capability-session.ts`, `prepareKeychain` in `src/middleware.ts`, and
 `runKeychainAction` in `src/host-actions.ts`]. See
 [LLP 0020](0020-serve-sim-keychain.explainer.md).
+
+### Capability actions
+
+The middleware sets up the `clipboard` and `keychain` capabilities on each device it opens
+(LLP 0010, LLP 0017). `capabilities.set` takes `{udid, name, enabled}`, where `name` is
+`clipboard` or `keychain`, and turns that capability off or on again until the server stops,
+on a device this middleware opened; the middleware's 30 s check keeps the choice. Off leaves a
+setup that another running serve-sim process owns, and on again leaves it that process's; while
+off, this server's keychain actions refuse the device. Each choice resends the preview config to
+open `/api/events` streams, as it can leave the state files unchanged. With clipboard off, clipboard reads use only `simctl pbpaste`. `capabilities.list` takes `{udid}`.
+Both return `{capabilities: [{name, enabled}]}` for the capabilities this middleware manages.
+`enabled` is true only when this server allows the capability on the device and the device's
+launch state has it, so a capability that another process keeps set up still reads as off here.
+A capability that the middleware was started without (`false`) cannot be turned on, and one it
+leaves `"unmanaged"` is not listed; either request returns a nonzero `exitCode` and `stderr`
+[observed: `createCapabilityController` in `src/capability-session.ts`, `capabilityReply` in
+`src/host-actions.ts`].
 
 ### Action catalog
 
