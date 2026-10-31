@@ -93,6 +93,7 @@ import { clipboardCapability } from "./capabilities/clipboard";
 import { camera } from "./camera-command";
 import { cameraCapability, stopCameraHelperDuringShutdown } from "./capabilities/camera";
 import { keychainCapability } from "./sim-keychain";
+import { registerKeychainCommands } from "./keychain-cli";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -2953,6 +2954,8 @@ program
   .helpOption(false)
   .argument("[args...]")
   .action((args: string[]) => permissions(args));
+
+registerKeychainCommands(program, deviceOpt);
 
 program
   .command("ui")
