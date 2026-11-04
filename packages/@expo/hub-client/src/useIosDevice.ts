@@ -105,6 +105,7 @@ import {
   mergeIosEventLogPayload,
 } from "./ios-events";
 import { hostUiRequest, runHostAction } from "./exec-ws";
+import { createAppInstallBackend } from "./app-drop-client";
 import {
   applyIosAppState,
   fetchIosAppIcon,
@@ -2618,6 +2619,14 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     [execWsUrl, execToken, socketProtocols, controlSocket],
   );
 
+  const appInstall = useMemo(
+    () =>
+      runAction && execWsUrl && execToken && deviceUdid
+        ? createAppInstallBackend(execWsUrl, execToken, deviceUdid, runAction)
+        : null,
+    [runAction, execWsUrl, execToken, deviceUdid],
+  );
+
   const locationBackend = useMemo<DeviceLocationBackend | null>(() => {
     if (!runAction || !deviceUdid) return null;
     return {
@@ -3107,6 +3116,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
 
   return {
     platform: "ios",
+    appInstall,
     status: presentation.status,
     error: presentation.error,
     framePresented: presentation.framePresented,

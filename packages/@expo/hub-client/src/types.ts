@@ -898,6 +898,14 @@ export interface DevicePlayback {
 export interface DeviceClient {
   /** Browser playback for the presented WebRTC surface; consumers render recovery. */
   playback?: DevicePlayback;
+  /** iOS Simulator installs; absent for backends that do not support app drops. */
+  appInstall?: {
+    installFile: (file: File, progress: (value: number | null) => void) => Promise<void>;
+    installFolder: (
+      entry: FileSystemEntry,
+      progress: (value: number | null) => void,
+    ) => Promise<void>;
+  } | null;
   platform: DevicePlatform;
   status: ConnectionStatus;
   error: string | null;
