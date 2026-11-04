@@ -30,6 +30,7 @@ import { PhoneFrame, type PhoneFrameFoldPreview } from "./PhoneFrame";
 import { useModelUnavailableToast } from "./ModelPreviewToast";
 import { ScreenshotToaster, useScreenshotToast } from "./ScreenshotToast";
 import { STREAM_CONTROLS_HEIGHT, StreamControls } from "./StreamControls";
+import { useAppDrop } from "./AppDrop";
 import { useElementHeight } from "./useElementHeight";
 import { useInertSiblings } from "./useInertSiblings";
 
@@ -90,6 +91,7 @@ export function StreamPanel({
   onClipboardFallback?: (request: ClipboardRequest) => void;
 }) {
   const viewport = useMobileViewport();
+  const appDrop = useAppDrop(client.appInstall, client.status === "streaming");
   const [presentation, setPresentation] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const keyboardRef = useRef<HTMLInputElement | null>(null);
@@ -227,13 +229,14 @@ export function StreamPanel({
   return (
     <section
       ref={panelRef}
+      {...appDrop.props}
       onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null))
           setKeyboardOpen(false);
       }}
       style={{
         flex: 1,
-        position: viewport.mobile ? "relative" : undefined,
+        position: "relative",
         minWidth: 0,
         gap: viewport.mobile ? 8 : undefined,
         display: "flex",
@@ -258,6 +261,7 @@ export function StreamPanel({
         overflow: "hidden",
       }}
     >
+      {appDrop.notice}
       {viewport.mobile && (
         <>
           {client.sendKeyEvents && (
