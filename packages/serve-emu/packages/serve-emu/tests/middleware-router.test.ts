@@ -7,6 +7,7 @@ import type { Device } from "../src/adb.ts";
 import { GrpcCaptureDiagnosticsTracker } from "../src/grpc-session.ts";
 import {
   GPU_CAPTURE_REPLACED_CODE,
+  GpuCaptureEncoderError,
   GpuCaptureReplacedError,
   GpuCaptureUnavailableError,
   GpuCaptureMissingAgentError,
@@ -2094,6 +2095,7 @@ describe("createRouter emulator capture", () => {
 
   test.each([
     new GpuCaptureBusyError(),
+    new GpuCaptureEncoderError("libx264.so.165 is missing"),
     new GpuCaptureUnavailableError("timed out waiting for decodable H.264 output"),
   ])("explicit capture preserves the actual failure: %s", async (failure) => {
     const directory = await withAgentSocket();
