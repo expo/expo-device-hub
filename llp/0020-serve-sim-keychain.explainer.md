@@ -60,6 +60,8 @@ Without a built dylib the capability declines, so the session still starts. A `c
 
 A host that mounts `simMiddleware`, such as the Hub, gets the same setup as the clipboard reader: the middleware enables `keychain` on each device it opens or starts, checks it again at most every 30 s, and releases it on `dispose()` or at exit. Both use one capability session, `createCapabilitySession` in `src/capability-session.ts` ([LLP 0010](0010-serve-sim-clipboard.explainer.md)). `keychain: false` (`--disable keychain`) removes it, and `"unmanaged"`, which stream helpers pass, leaves it alone.
 
+A managed middleware awaits its target device's keychain setup before each host action, so the first `/exec-ws` action needs no earlier preview or `/api` request. Setup failure refuses the action. `keychain: false` refuses all three host actions before calling the keychain service, even if shared device state says the capability is enabled; `"unmanaged"` leaves setup to its owning process [observed: `prepareKeychain` in `src/middleware.ts`, `runKeychainAction` in `src/host-actions.ts`].
+
 ## Formats, the CLI, and host actions
 
 `serve-sim keychain set|delete|list` (`src/keychain-cli.ts`) maps string keys and values to attributes in `src/keychain.ts`. JSON file input validates own entries without rebuilding an object, so credential names such as `__proto__` survive and every non-string value is refused before publication [observed: `parseKeychainEntries` in `src/keychain-cli.ts`]:
