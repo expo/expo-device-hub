@@ -30,7 +30,7 @@ int main() {
       },
       [](const std::string&) { assert(false && "unexpected encoder error"); });
   std::string error;
-  bool configured = encoder->configure(32, 32, 30, 1'000'000, 0, error);
+  bool configured = encoder->configure(EncoderConfig{32, 32, 30, 1'000'000}, error);
   assert(configured);
   CVPixelBufferRef pixels = nullptr;
   bool created = CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA,
