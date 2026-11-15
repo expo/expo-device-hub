@@ -61,8 +61,8 @@ terminal when the dev server starts:
 ## Install a Simulator app
 
 Drop a Simulator `.app` folder or a `.tar.gz`/`.tgz` archive onto the live iOS
-device view. Uploads run in order and show progress in the dashboard. You cannot
-cancel a queued or running drop. Use an
+device view. The app opens after it installs. Uploads run in order and show
+progress in the dashboard. You cannot cancel a queued or running drop. Use an
 archive if your browser does not support folder drops. Use an
 archive for apps with symlinks or special permissions: a folder drop cannot
 keep them. Device `.ipa` builds, `.zip` archives and Android app drops

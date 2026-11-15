@@ -124,6 +124,17 @@ test("installs on an insecure origin, where crypto.randomUUID is undefined", asy
   await wait(20);
 });
 
+test("asks the host to open an installed archive and reports that it opened", async () => {
+  const { sockets } = fakeHost();
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  expect(await backend.installFile(new File(["archive"], "App.tgz"), () => {})).toEqual({
+    opened: true,
+  });
+  const install = sockets[0]!.frames.find((frame) => frame.action === "app.install")!;
+  expect(install.params).toMatchObject({ udid: "U", launch: true });
+  await wait(30);
+});
+
 test("a failed install removes the staged upload and still closes its connection", async () => {
   const { sockets, actions } = fakeHost({ stdout: "", stderr: "install failed", exitCode: 1 });
   const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });

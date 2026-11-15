@@ -72,6 +72,7 @@ export function createAppInstallBackend(
       if (isUnsupportedAppArchive(file.name)) throw new Error(UNSUPPORTED_INSTALL_FORMAT);
       if (!isAppArchiveName(file.name)) throw new Error(APP_FOLDER_GUIDANCE);
       await run((transport) => uploadAndInstallFile(file, "app", udid, progress, transport));
+      return { opened: true };
     },
     async installFolder(entry, progress) {
       await run((transport) =>
@@ -79,6 +80,7 @@ export function createAppInstallBackend(
           packAppInWorker(folder, onProgress, createWorker),
         ),
       );
+      return { opened: true };
     },
   };
 }
