@@ -28,8 +28,11 @@ const staticFrameFlags = process.platform === "darwin" ? ["-framework", "CoreVid
 }
 
 if (process.platform === "darwin" && process.arch === "arm64") {
-  await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -fno-access-control tests/videotoolbox.test.mm -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -o build/videotoolbox-test`;
-  await $`./build/videotoolbox-test`;
+  for (const test of ["videotoolbox", "videotoolbox-letterbox"]) {
+    const source = test === "videotoolbox" ? [] : ["src/native/encoder-videotoolbox.mm"];
+    await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -fno-access-control tests/${test}.test.mm ${source} -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -o build/${test}-test`;
+    await $`./build/${test}-test`;
+  }
   await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -fno-access-control tests/frame-source-darwin.test.mm -framework Foundation -framework CoreVideo -framework IOSurface -framework OpenGL -framework Accelerate -o build/frame-source-darwin-test`;
   await $`./build/frame-source-darwin-test`;
 }
