@@ -11,13 +11,15 @@ const runTest = (binary) =>
 // checks run on any host, including the Linux CI image.
 const compiler = process.env.CXX || "c++";
 await mkdir(join(root, "build"), { recursive: true });
-for (const test of ["protocol", "safety", "encoder-wake", "yuv", "lag-tail"]) {
+for (const test of ["protocol", "safety", "encoder-wake", "yuv", "lag-tail", "nvidia-transform"]) {
   await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread tests/${test}.test.cpp -o build/${test}-test`;
   runTest(`./build/${test}-test`);
 }
 
 await $`${compiler} -std=c++17 -O2 -Wall -Wextra -I tests/fixtures/gum tests/gfxstream-startup.test.cpp src/native/gfxstream.cpp -o build/gfxstream-startup-test`;
 runTest(`./build/gfxstream-startup-test`);
+await $`${compiler} -std=c++17 -O2 -Wall -Wextra -DEXPO_EMULATOR_CAPTURE_NVIDIA -I tests/fixtures/gum tests/gfxstream-startup.test.cpp src/native/gfxstream.cpp -o build/nvidia-startup-test`;
+runTest(`./build/nvidia-startup-test`);
 
 // Real agent queues and socket ownership with simulated frames; no emulator or SDK.
 {
