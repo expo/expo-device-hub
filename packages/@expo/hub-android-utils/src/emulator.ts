@@ -24,6 +24,7 @@ function parseExtraArgs(value: string): string[] {
  * `-gpu` is `options.gpu`, or `auto` to let the emulator choose the GPU backend;
  * `bootDevice` picks the host mode only for an AVD without saved GPU settings;
  * `null` omits the flag to preserve the AVD configuration.
+ * Audio is off (`-no-audio`) unless `options.audio` is `true`.
  * `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` is appended last, with shell-style quoting,
  * so a `-gpu` there wins: the emulator takes the last `-gpu`.
  */
@@ -31,7 +32,8 @@ export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env)
   return [
     "-avd",
     options.name,
-    "-no-audio",
+    // LLP 0026 (Android) — injected microphone audio needs the emulator's audio system on.
+    ...(options.audio ? [] : ["-no-audio"]),
     "-no-window",
     "-no-metrics",
     ...(options.gpu === null ? [] : ["-gpu", options.gpu ?? "auto"]),
