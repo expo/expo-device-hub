@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "timers/promises";
 import { z } from "zod";
 import type { CapabilityDefinition } from "./capabilities/runtime/capability";
 import { debugKeychain } from "./debug";
-import { isCapabilityEnabled, isRunning, startApp, stopAppForRelaunch } from "./launch-manager";
+import { isCapabilityEnabled, isRunning, relaunchAppWithPreparation } from "./launch-manager";
 import { createKeychainMailbox } from "./native";
 import { dirnameOf } from "./runtime";
 import { APP_NOT_INSTALLED, isContainerPath, simctl } from "./simctl";
@@ -82,6 +82,7 @@ export type KeychainOperation =
       replaces?: KeychainItemAttributes[];
     } & KeychainItemAttributes)
   | ({ op: "delete" } & KeychainItemAttributes)
+  | { op: "delete-aliases"; items: KeychainItemAttributes[] }
   | { op: "list"; service?: string; accessGroup?: string };
 
 const KeychainListedItem = z.object({
@@ -117,11 +118,13 @@ async function keychainLockPath(container: string): Promise<string> {
   return join(root, `${containerId}.lock`);
 }
 
+type RelaunchTarget = { udid: string; bundleId: string };
+
 /**
  * Sends operations to the keychain dylib inside the app that owns `container`. Resolves the
  * results, or null when nothing answered in time. With `keepQueued`, an unanswered request stays
- * for the app to apply when it next starts; otherwise it is withdrawn. `beforePublish` runs once the
- * request passed its checks, and `afterPublish` once it is in place, before the wait.
+ * for the app to apply when it next starts; otherwise it is withdrawn. A relaunch publishes the
+ * request between stopping and starting the app.
  */
 export async function requestKeychain(
   container: string,
@@ -129,13 +132,11 @@ export async function requestKeychain(
   {
     timeoutMs = ANSWER_TIMEOUT_MS,
     keepQueued = false,
-    beforePublish,
-    afterPublish,
+    relaunch,
   }: {
     timeoutMs?: number;
     keepQueued?: boolean;
-    beforePublish?: () => Promise<void>;
-    afterPublish?: () => Promise<void>;
+    relaunch?: RelaunchTarget;
   } = {},
 ): Promise<KeychainResult[] | null> {
   if (!isContainerPath(container)) throw new Error(`Not an app data container: ${container}`);
@@ -151,10 +152,7 @@ export async function requestKeychain(
     await sleep(STATE_LOCK_POLL_MS);
   }
   try {
-    return await requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued, {
-      beforePublish,
-      afterPublish,
-    });
+    return await requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued, relaunch);
   } finally {
     mailbox.unlock();
   }
@@ -165,10 +163,7 @@ async function requestKeychainUnlocked(
   operations: KeychainOperation[],
   timeoutMs: number,
   keepQueued: boolean,
-  {
-    beforePublish,
-    afterPublish,
-  }: { beforePublish?: () => Promise<void>; afterPublish?: () => Promise<void> },
+  relaunch?: RelaunchTarget,
 ): Promise<KeychainResult[] | null> {
   if (operations.length > MAX_KEYCHAIN_OPERATIONS) {
     throw new Error(
@@ -187,12 +182,17 @@ async function requestKeychainUnlocked(
       `Keychain request is over ${MAX_KEYCHAIN_REQUEST_BYTES} bytes. Send fewer or smaller items.`,
     );
   }
-  await beforePublish?.();
   // @ref LLP 0020#the-mailbox — native I/O stays within opened mailbox directories.
-  const name = await mailbox.publish(nonce, body, now);
+  const publish = () => mailbox.publish(nonce, body, now);
+  // Hold the device lock through publication so the new process can take the request.
+  // Release it before polling; the mailbox lock already serializes this request.
+  const name = relaunch
+    ? await relaunchAppWithPreparation(relaunch.udid, relaunch.bundleId, publish, async (name) => {
+        await mailbox.finish(name, false);
+      })
+    : await publish();
   let results: KeychainResult[] | null;
   try {
-    await afterPublish?.();
     results = await waitForAnswer(mailbox, nonce, operations.length, timeoutMs);
   } catch (error) {
     await mailbox.finish(name, false).catch(() => {});
@@ -289,38 +289,12 @@ export async function runKeychainOperations(
   }
   // A closed app cannot answer, so its request is queued or withdrawn without a wait.
   const closed = !relaunch && (await isRunning(udid, bundleId)) === false;
-  let restartPending = false;
-  const restart = async () => {
-    // One attempt, whether publication succeeded or failed.
-    restartPending = false;
-    await startApp(udid, bundleId);
-  };
   const results = await requestKeychain(container, operations, {
     timeoutMs: closed
       ? 0
       : (timeoutMs ?? (relaunch ? RELAUNCH_ANSWER_TIMEOUT_MS : ANSWER_TIMEOUT_MS)),
     keepQueued: keepQueued && !relaunch,
-    // Stopped first, so the old process cannot take the request and quit before it answers, and
-    // only once the request is valid, so a refused one leaves the app running.
-    beforePublish: relaunch
-      ? async () => {
-          await stopAppForRelaunch(udid, bundleId);
-          restartPending = true;
-        }
-      : undefined,
-    afterPublish: relaunch ? restart : undefined,
-  }).catch(async (error: unknown) => {
-    if (restartPending) {
-      try {
-        await restart();
-      } catch (restartError) {
-        throw new AggregateError(
-          [error, restartError],
-          `Could not publish the keychain request or restart ${bundleId}.`,
-        );
-      }
-    }
-    throw error;
+    relaunch: relaunch ? { udid, bundleId } : undefined,
   });
   if (!results && relaunch) {
     throw new Error(
