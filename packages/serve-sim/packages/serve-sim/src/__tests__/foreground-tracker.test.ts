@@ -310,14 +310,24 @@ describe("createForegroundTrackerCache", () => {
     },
   );
 
-  test("respawns the log stream when it exits while subscribers remain", async () => {
+  test("clears the app and respawns when the log stream exits", async () => {
     const { cache, children } = trackerWithFakeStream(0);
-    const sub = cache.subscribe("UDID");
+    const seen: (ForegroundApp | null)[] = [];
+    const sub = cache.subscribe("UDID", (app) => seen.push(app));
     expect(children).toHaveLength(1);
 
+    children[0]!.stdout.emit("data", logChunk("dev.expo.A", 11));
     children[0]!.emit("exit"); // the stream died unexpectedly
+    children[0]!.stdout.emit("data", logChunk("dev.expo.A", 12));
+    expect(cache.peek("UDID")).toBeNull();
     await tick();
     expect(children).toHaveLength(2); // respawned so tracking recovers
+    children[1]!.stdout.emit("data", logChunk("dev.expo.B", 22));
+    expect(seen).toEqual([
+      { bundleId: "dev.expo.A", pid: 11 },
+      null,
+      { bundleId: "dev.expo.B", pid: 22 },
+    ]);
     sub.unsubscribe();
   });
 

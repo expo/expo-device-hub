@@ -202,9 +202,14 @@ class ForegroundTracker {
   private spawn(): void {
     const child = this.deps.spawnLogStream(this.udid);
     this.child = child;
-    child.stdout?.on("data", (chunk: Buffer) => this.consume(chunk.toString()));
-    child.on("error", () => this.onChildGone());
-    child.on("exit", () => this.onChildGone());
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (this.child === child) this.consume(chunk.toString());
+    });
+    const onGone = () => {
+      if (this.child === child) this.onChildGone();
+    };
+    child.on("error", onGone);
+    child.on("exit", onGone);
   }
 
   /**
@@ -214,6 +219,10 @@ class ForegroundTracker {
   private onChildGone(): void {
     if (this.stopped || this.restartTimer) return;
     this.child = null;
+    this.buf = "";
+    this.pending = null;
+    this.heardFromLog = true;
+    this.set(null);
     if (this.listeners.size === 0) return;
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
