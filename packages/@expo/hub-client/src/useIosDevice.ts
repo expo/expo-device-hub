@@ -2999,7 +2999,13 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     };
     // @ref LLP 0003#routes — a clear stops permission actions until the next foreground app
     source.addEventListener("foreground-clear", () => setForegroundApp(null));
-    return () => source?.close();
+    // A disconnected feed no longer identifies a safe target for foreground app actions.
+    source.onerror = () => setForegroundApp(null);
+    return () => {
+      source.onmessage = null;
+      source.onerror = null;
+      source.close();
+    };
   }, [appStateUrl]);
 
   // ── Foreground app details (name, versions, icon) — introspected from the
