@@ -133,7 +133,7 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
       assert.deepEqual(hubInserts(), [], "Disabled preview inserted bundled libraries");
       console.log("Hub opt-outs: opening the preview did not register either helper");
       assert(typeof execToken === "string" && execToken.length > 0, "Missing Controls token");
-      await verifyDisabledRequests(preview, execToken);
+      await verifyDisabledRequests(preview, execToken, udid);
     } else {
       assert.equal(loaderConfig(), configPath, "Default preview did not publish its loader config");
       const loader = "vendor/serve-sim/dist/capability-loader/libServeSimCapabilityLoader.dylib";
@@ -156,10 +156,11 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
   assert.deepEqual(hubInserts(), [], "Hub left bundled libraries inserted after shutdown");
 }
 
-async function verifyDisabledRequests(preview: URL, execToken: string): Promise<void> {
+async function verifyDisabledRequests(preview: URL, execToken: string, udid: string): Promise<void> {
   const headers = { Authorization: `Bearer ${execToken}`, Origin: preview.origin };
-  const clipboardError = "Clipboard reader is off on this server, by --disable clipboard.";
-  const keychainError = "The keychain capability is off on this server.";
+  const clipboardError =
+    "Clipboard reader is off on this server, by --disable clipboard or capabilities.set.";
+  const keychainError = `Keychain access is off for ${udid} on this server, by --disable keychain or capabilities.set.`;
   type Reply = { id: number; exitCode: number; stderr: string };
   let socket: WebSocket | undefined;
   try {
