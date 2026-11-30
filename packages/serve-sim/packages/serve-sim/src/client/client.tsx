@@ -57,6 +57,7 @@ import { SimulatorResizeCornerHandle } from "./components/simulator-resize-corne
 import {
   ServeSimToaster,
   dismissInputSocketError,
+  showCameraAllowed,
   showInputSocketError,
 } from "./components/app-toasts";
 import { createInputSocket } from "../socket/client-input";
@@ -90,6 +91,7 @@ import type { DeviceKitChromeDescriptor } from "./utils/grid";
 import { avccFallbackReducer, initialAvccFallback, AVCC_FRAME_TIMEOUT_MS } from "./avcc-fallback";
 import { fileExtension } from "./utils/drop";
 import { openHostEventStream, runHostAction } from "../socket/client-control";
+import { takeFramePermissionGrant } from "./utils/frame-permission";
 import { hidUsageForCode } from "./utils/hid";
 import { keydownForward, shiftedCharacter } from "./utils/mobile-keyboard";
 import { KeyboardPasteGate } from "./utils/keyboard-paste-gate";
@@ -133,6 +135,7 @@ import {
   SIMULATOR_RESIZE_VIEWPORT_HEIGHT_RESERVED_FOR_CHROME,
   SIMULATOR_RESIZE_VIEWPORT_INSET_FOR_PRESENTATION,
 } from "./utils/simulator-resize";
+import { stopBrowserCameraExcept } from "./utils/browser-camera";
 import {
   webRtcFallbackDecision,
   type WebRtcCodec,
@@ -206,6 +209,12 @@ function App() {
     const id = setTimeout(() => setChromeGone(true), SIMULATOR_RESIZE_PRESENTATION_TRANSITION_MS);
     return () => clearTimeout(id);
   }, [presentation]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (takeFramePermissionGrant("camera")) showCameraAllowed();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
   const [logsOpen, setLogsOpen] = useState(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -519,6 +528,10 @@ function App() {
     ? (injectedConfig?.chrome ?? null)
     : null;
   const isStreaming = !!config && sameSimulator(config.device, effectiveUdid);
+  // A browser feed for a device that is no longer shown has no control anywhere.
+  useEffect(() => {
+    stopBrowserCameraExcept(effectiveUdid);
+  }, [effectiveUdid]);
 
   let mainView: ReactNode;
   if (isStreaming && config) {
