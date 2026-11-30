@@ -2,7 +2,6 @@ import {
   constants,
   openSync,
   closeSync,
-  existsSync,
   fstatSync,
   writeSync,
   fchmodSync,
@@ -19,7 +18,7 @@ import { untar, TarTypeFlag, streamToAsyncIterable } from "multitars";
 import { appArchiveHeaders } from "./app-archive-headers";
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./app-install-format";
 import { resolveAppSourceLink, type AppSourceLink } from "./app-source-links";
-import { runInvocation } from "./host-actions-utils";
+import { InfoPlistError, infoPlistPackageType } from "./info-plist-package-type";
 
 const MAX_BYTES = 2 * 1024 ** 3;
 const MAX_ENTRIES = 100_000;
@@ -34,39 +33,107 @@ function safePath(name: string): boolean {
   );
 }
 
-/**
- * `.app` directories outside other bundles. Like the EAS worker's search, it skips links, dot
- * entries such as AppleDouble `._*` files, and `__MACOSX` folders.
- */
-function findApps(directory: string): string[] {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "__MACOSX") return [];
-    const path = join(directory, entry.name);
-    return entry.name.endsWith(".app") ? [path] : findApps(path);
+const isMetadata = (name: string) => name.startsWith("._") || name === "__MACOSX";
+const isHidden = (name: string) => name.startsWith(".") || name === "__MACOSX";
+
+/** `.app` directories outside other bundles, relative to `directory`. Links never count. */
+function findApps(directory: string, skip: (name: string) => boolean, relative = ""): string[] {
+  return readdirSync(join(directory, relative), { withFileTypes: true }).flatMap((entry) => {
+    if (!entry.isDirectory() || skip(entry.name)) return [];
+    const path = relative ? `${relative}/${entry.name}` : entry.name;
+    return entry.name.endsWith(".app") ? [path] : findApps(directory, skip, path);
   });
 }
 
-/** True when the extraction root holds an app's contents, as in `tar -C MyApp.app .`. */
-async function isAppBundle(directory: string): Promise<boolean> {
-  const infoPlist = join(directory, "Info.plist");
-  if (!existsSync(infoPlist)) return false;
-  const read = await runInvocation({
-    file: "plutil",
-    args: ["-extract", "CFBundlePackageType", "raw", "-o", "-", infoPlist],
-  });
-  return read.exitCode === 0 && read.stdout.trim() === "APPL";
+/** The EAS worker's order: fewer path segments first, then segment by segment. */
+function compareRelativePaths(a: string, b: string): number {
+  const left = a.split("/");
+  const right = b.split("/");
+  if (left.length !== right.length) return left.length - right.length;
+  for (let i = 0; i < left.length; i++)
+    if (left[i] !== right[i]) return left[i]! < right[i]! ? -1 : 1;
+  return 0;
 }
+
+/** Archive names in an error the drop UI shows as is: no control characters, bounded length. */
+function displayName(path: string): string {
+  const characters = Array.from(path.replace(/[\p{Cc}\p{Cf}]/gu, "?"));
+  return characters.length > 60 ? `…${characters.slice(-59).join("")}` : characters.join("");
+}
+
+function chooseApp(directory: string): string {
+  let apps = findApps(directory, isHidden);
+  // The EAS search never enters dot folders. serve-sim used to install `.build/…/MyApp.app`,
+  // so it still does when nothing else matches. AppleDouble files and __MACOSX never count.
+  if (!apps.length) apps = findApps(directory, isMetadata);
+  if (!apps.length) throw new Error("App archive contains no .app bundle.");
+  if (apps.length > 1) {
+    const listed = apps.sort(compareRelativePaths).slice(0, 3).map(displayName);
+    if (apps.length > 3) listed.push("…");
+    throw new Error(
+      `App archive contains ${apps.length} .app bundles (${listed.join(", ")}). Keep one.`,
+    );
+  }
+  return join(directory, apps[0]!);
+}
+
+const MAX_INFO_PLIST_BYTES = 1024 ** 2;
+const UNREADABLE_INFO_PLIST =
+  "The Info.plist at the root of the app archive is not a readable property list.";
+
+/**
+ * True when the extraction root holds an app's contents, as in `tar -C MyApp.app .`: its
+ * Info.plist has the string `CFBundlePackageType` `APPL`, as the EAS worker requires. A root
+ * Info.plist that cannot be read fails the install; a guess could install a nested app.
+ */
+function isAppBundle(directory: string): boolean {
+  let fd: number;
+  try {
+    // Links resolve inside the extraction root, so follow them like any reader would.
+    fd = openSync(join(directory, "Info.plist"), constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw new Error(UNREADABLE_INFO_PLIST);
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(UNREADABLE_INFO_PLIST);
+    if (info.size > MAX_INFO_PLIST_BYTES)
+      throw new Error("The Info.plist at the root of the app archive is larger than 1 MiB.");
+    const data = Buffer.alloc(info.size);
+    let read = 0;
+    while (read < data.length) {
+      const count = readSync(fd, data, read, data.length - read, read);
+      if (!count) throw new Error(UNREADABLE_INFO_PLIST);
+      read += count;
+    }
+    try {
+      return infoPlistPackageType(data) === "APPL";
+    } catch (error) {
+      if (error instanceof InfoPlistError) throw new Error(UNREADABLE_INFO_PLIST);
+      throw error;
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// macOS PATH_MAX is 1024 bytes, including the terminating NUL.
+const MAX_PATH_BYTES = 1023;
 
 /**
  * simctl installs only a folder named `*.app`, and the parent accepts only paths inside
  * `directory`. So move the root entries into a new bundle folder there. Links stay valid:
  * they resolve inside the root, and the whole tree moves together.
  */
-function moveRootIntoBundle(directory: string): string {
+function moveRootIntoBundle(directory: string, longestEntryBytes: number): string {
   const entries = readdirSync(directory);
   // Each entry can take at most one candidate name, so one of these is free.
   for (let attempt = 0; attempt <= entries.length; attempt++) {
     const bundle = join(directory, attempt ? `App-${attempt}.app` : "App.app");
+    // Check before moving anything: the new folder makes every path longer.
+    if (Buffer.byteLength(bundle) + 1 + longestEntryBytes > MAX_PATH_BYTES)
+      throw new Error("App archive contains a path that is too long to install.");
     try {
       mkdirSync(bundle, { mode: 0o700 });
     } catch (error) {
@@ -241,10 +308,12 @@ export async function prepareAppInstall(path: string, directory: string): Promis
       }
     }
     // @ref LLP 0003#installing-a-simulator-app — pick the app like the EAS worker, but refuse several
-    if (await isAppBundle(directory)) return moveRootIntoBundle(directory);
-    const apps = findApps(directory);
-    if (apps.length !== 1) throw new Error("App archive must contain exactly one .app bundle.");
-    return apps[0]!;
+    if (isAppBundle(directory)) {
+      let longest = 0;
+      for (const name of names.keys()) longest = Math.max(longest, Buffer.byteLength(name));
+      return moveRootIntoBundle(directory, longest);
+    }
+    return chooseApp(directory);
   } finally {
     closeSync(fd);
   }

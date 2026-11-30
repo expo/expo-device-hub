@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { create } from "tar";
 import { APP_NOT_OPENED } from "../app-install-format";
@@ -135,7 +135,8 @@ test("opens the root app of a flat archive, not its watch app", async () => {
   expect(rest.filter(([verb]) => verb === "launch")).toEqual([
     ["launch", UDID, "com.example.flat"],
   ]);
-  expect(existsSync(extracted)).toBe(false);
+  // The whole extraction folder is gone, not only the bundle folder inside it.
+  expect(existsSync(dirname(extracted))).toBe(false);
 });
 
 test("only installs when launch is not set", async () => {

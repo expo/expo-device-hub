@@ -592,27 +592,42 @@ Both file and folder uploads use the same bounded action-channel writer
 
 `app.install` accepts a simulator `.app` bundle on the host or a gzip tar archive
 of one app. EAS `.tar.gz`/`.tgz` artifacts and
-extensionless staged gzip uploads are supported.
-
-The preparation worker chooses the app in an archive like the EAS worker's
-`downloadBuildAsync` [observed: expo/eas-cli#4984 at `bfb05de`, `downloadBuild.ts`].
-When the archive root holds the bundle contents, as in `tar -C MyApp.app .`, the root
-is the app, even when it contains a nested `Watch/*.app`. The root counts as a bundle
-when its `Info.plist` has `CFBundlePackageType` `APPL`, read with `plutil`. simctl
-needs a folder named `*.app`, and the parent accepts only paths in the extraction
-folder, so the worker
-moves the root entries into a new `App.app` folder there (`App-1.app` and so on when
-an entry has that name). Links stay valid because they resolve inside the root.
-Otherwise the archive must contain exactly one `.app` directory outside other `.app`
-bundles. Links and files named `*.app`, dot entries such as AppleDouble `._*` files, and
-`__MACOSX` folders do not count. Unlike the EAS worker, which takes the first match by
-depth and name, serve-sim refuses an archive with several such apps, because it would
-install and open a guess [observed: `app-install-worker.ts`,
-`app-archive-selection.test.ts`]. The catalog advertises
+extensionless staged gzip uploads are supported. The catalog advertises
 `uploadArchive: "tar.gz"`; clients can use it to package a local `.app` directory
 before uploading. Device `.ipa` builds and `.zip` archives are refused with an
 actionable Simulator-build error before installation. Regular files without a
 gzip header are also refused, including extensionless staged ZIP uploads.
+
+The preparation worker chooses the app in an archive like the EAS worker's
+`downloadBuildAsync` [observed: expo/eas-cli#4984 at `bfb05de`, `downloadBuild.ts`].
+When the archive root holds the bundle contents, as in `tar -C MyApp.app .`, the root
+is the app, even when it contains a nested `Watch/*.app` or `AppClips/*.app`. The root
+counts as a bundle when its `Info.plist` has the string `CFBundlePackageType` equal to
+`APPL`, exactly, as in the EAS worker. The worker parses XML and binary plists itself,
+so no helper process can outlive the action [observed: `info-plist-package-type.ts`].
+Other formats, JSON included, are unreadable. A root `Info.plist` that is unreadable or
+larger than 1 MiB fails the install. The EAS worker searches instead, but that could
+install a nested app. simctl needs a folder named `*.app`, and the parent accepts only
+paths in the extraction folder, so the worker moves the root entries into a new
+`App.app` folder there (`App-1.app` and so on when an entry has that name). Links stay
+valid because they resolve inside the root. When the new folder would make a path longer
+than the 1023 bytes macOS allows, the install fails before anything moves.
+
+Otherwise the archive must contain exactly one `.app` directory outside other `.app`
+bundles. Links and files named `*.app` do not count. Like the EAS worker, the search
+skips dot entries and `__MACOSX` folders. When it finds nothing, it searches again inside
+dot folders such as `.build/`, as serve-sim did before, still skipping AppleDouble `._*`
+entries and `__MACOSX`. So an archive with only `__MACOSX/MyApp.app` has no app. Unlike
+the EAS worker, which takes the first match by depth and name, serve-sim refuses an
+archive with several apps, because it would install and open a guess. The error lists up
+to three of them in the EAS order, without control characters and at most 60 characters
+each [observed: `app-install-worker.ts`, `app-archive-selection.test.ts`].
+
+Unlike the EAS worker, serve-sim still extracts AppleDouble `._*` files and `__MACOSX`
+folders, so they reach the installed bundle. On iOS 26.5, `simctl install` accepts them
+next to files and folders, but an AppleDouble file for an app extension, such as
+`PlugIns/._NotificationService.appex`, fails with `IXErrorDomain` code 2 [observed:
+scratch Simulator, 2026-11-30].
 
 `app.install` takes an optional `launch` flag. With `launch: true`, after a
 successful install the host reads `CFBundleIdentifier` from the bundle it installed
