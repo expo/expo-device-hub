@@ -41,6 +41,14 @@ import {
 import { createAxStreamerCache } from "./ax";
 import { readCameraStatus } from "./camera-helper";
 import {
+  applyCameraActionResult,
+  cameraFrameStreamLost,
+  closeCameraFrameStream,
+  closeCameraFrameStreams,
+  ownsCameraFrameStream,
+  writeCameraFrame,
+} from "./camera-frames";
+import {
   captureRuntime,
   rebootedWithCaptureSince,
   startCaptureForDevice,
@@ -3453,12 +3461,23 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return configuringSession || awaitingAdoption;
     },
     pendingActions,
+    onCameraFrame: (udid, frame, owner) => {
+      if (!isSimulatorUdid(udid) || !ownsCameraFrameStream(udid, owner)) return false;
+      writeCameraFrame(udid, frame, owner);
+      // false ends the claim, so a CLI disable or switch stops a feed whose panel is closed.
+      return !cameraFrameStreamLost(udid);
+    },
+    onCameraClose: closeCameraFrameStreams,
+    onCameraStop: closeCameraFrameStream,
     serveSimBinPath: serveSimBinPath(),
     get singleDevicePolicy() {
       return policy ?? undefined;
     },
     deviceName: bootedDeviceName,
-    onActionResult: (action, params, result) => recordActionEvent(action, params, result),
+    onActionResult: (action, params, result, owner) => {
+      applyCameraActionResult(action, params, result, owner);
+      recordActionEvent(action, params, result);
+    },
     onSseRequest(path, websocketRequest) {
       const url = new URL(path, websocketRequest.url);
       const origin = websocketRequest.headers.get("origin");

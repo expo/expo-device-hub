@@ -254,6 +254,7 @@ const ACTION_SCHEMAS = {
       z.object({ udid: Device, source: z.literal("file"), target: ConfinedPath }),
       z.object({ udid: Device, source: z.literal("webcam"), target: Argument.optional() }),
       z.object({ udid: Device, source: z.literal("placeholder") }),
+      z.object({ udid: Device, source: z.literal("stream") }),
     ])
     .meta({
       description: "Change the simulated camera feed for the device.",
@@ -280,6 +281,11 @@ const ACTION_SCHEMAS = {
         udid: Device,
         mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("placeholder"),
+      }),
+      z.object({
+        udid: Device,
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
+        source: z.literal("stream"),
       }),
     ])
     .meta({
@@ -699,6 +705,7 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       const args = ["camera", "enable", "-d", p.udid, "--quiet"];
       if (p.source === "file") args.push("--file", p.target);
       else if (p.source === "webcam") args.push("--webcam", ...(p.target ? [p.target] : []));
+      else if (p.source === "stream") args.push("--stream");
       args.push("--mirror", p.mirror);
       return serveSim(args);
     }
