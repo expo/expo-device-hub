@@ -102,6 +102,18 @@ describe("runHostActionAsync validation", () => {
         BIN,
       ),
     ).rejects.toThrow(/^caDebug\.set: option /);
+    await expect(
+      runHostActionAsync({ action: "camera.mirror", params: { udid: "U", value: "invalid" } }, BIN),
+    ).rejects.toBeInstanceOf(InvalidHostActionError);
+    await expect(
+      runHostActionAsync(
+        {
+          action: "camera.inject",
+          params: { udid: "U", mirror: "invalid", source: "placeholder" },
+        },
+        BIN,
+      ),
+    ).rejects.toBeInstanceOf(InvalidHostActionError);
   });
 
   it("rejects a bundle id carrying shell metacharacters", async () => {
