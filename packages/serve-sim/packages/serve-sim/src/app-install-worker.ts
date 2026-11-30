@@ -2,12 +2,14 @@ import {
   constants,
   openSync,
   closeSync,
+  existsSync,
   fstatSync,
   writeSync,
   fchmodSync,
   readSync,
   mkdirSync,
   readdirSync,
+  renameSync,
   symlinkSync,
   linkSync,
 } from "node:fs";
@@ -17,6 +19,7 @@ import { untar, TarTypeFlag, streamToAsyncIterable } from "multitars";
 import { appArchiveHeaders } from "./app-archive-headers";
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./app-install-format";
 import { resolveAppSourceLink, type AppSourceLink } from "./app-source-links";
+import { runInvocation } from "./host-actions-utils";
 
 const MAX_BYTES = 2 * 1024 ** 3;
 const MAX_ENTRIES = 100_000;
@@ -31,12 +34,49 @@ function safePath(name: string): boolean {
   );
 }
 
+/**
+ * `.app` directories outside other bundles. Like the EAS worker's search, it skips links, dot
+ * entries such as AppleDouble `._*` files, and `__MACOSX` folders.
+ */
 function findApps(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    if (!entry.isDirectory()) return [];
+    if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "__MACOSX") return [];
     const path = join(directory, entry.name);
     return entry.name.endsWith(".app") ? [path] : findApps(path);
   });
+}
+
+/** True when the extraction root holds an app's contents, as in `tar -C MyApp.app .`. */
+async function isAppBundle(directory: string): Promise<boolean> {
+  const infoPlist = join(directory, "Info.plist");
+  if (!existsSync(infoPlist)) return false;
+  const read = await runInvocation({
+    file: "plutil",
+    args: ["-extract", "CFBundlePackageType", "raw", "-o", "-", infoPlist],
+  });
+  return read.exitCode === 0 && read.stdout.trim() === "APPL";
+}
+
+/**
+ * simctl installs only a folder named `*.app`, and the parent accepts only paths inside
+ * `directory`. So move the root entries into a new bundle folder there. Links stay valid:
+ * they resolve inside the root, and the whole tree moves together.
+ */
+function moveRootIntoBundle(directory: string): string {
+  const entries = readdirSync(directory);
+  // Each entry can take at most one candidate name, so one of these is free.
+  for (let attempt = 0; attempt <= entries.length; attempt++) {
+    const bundle = join(directory, attempt ? `App-${attempt}.app` : "App.app");
+    try {
+      mkdirSync(bundle, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+    for (const entry of entries) renameSync(join(directory, entry), join(bundle, entry));
+    return bundle;
+  }
+  throw new Error("App archive contains conflicting entries.");
 }
 
 /** Only the killable preparation child calls this, never the serving process. */
@@ -200,6 +240,8 @@ export async function prepareAppInstall(path: string, directory: string): Promis
         throw error;
       }
     }
+    // @ref LLP 0003#installing-a-simulator-app — pick the app like the EAS worker, but refuse several
+    if (await isAppBundle(directory)) return moveRootIntoBundle(directory);
     const apps = findApps(directory);
     if (apps.length !== 1) throw new Error("App archive must contain exactly one .app bundle.");
     return apps[0]!;
