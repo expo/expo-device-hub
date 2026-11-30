@@ -12,13 +12,7 @@ import WebSocket from "ws";
 import type { HostActionResult } from "../host-actions";
 import { releaseSessionSync } from "../launch-manager";
 import { runKeychainOperations, type KeychainOperation } from "../sim-keychain";
-import {
-  deleteKeychainValues,
-  listKeychainKeys,
-  setKeychainValues,
-  type KeychainTarget,
-  type KeychainWriteSummary,
-} from "../keychain";
+import { setKeychainValues, type KeychainTarget } from "../keychain";
 import { stateFileForDevice, type ServeSimDeviceState } from "../state";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, useTempStateDir } from "./helpers";
@@ -97,7 +91,18 @@ const RN_SHARED_DELETES = GROUP_FIXTURES.map(({ accessGroup }) => ({
   service: RN_SHARED_SERVICE,
   accessGroup,
 }));
+const ACCESS_KEY = "keychain-access-fixture-token";
+const ACCESS_DATA_KEY = "keychain-access-fixture-data";
+const ACCESS_SERVICES = [APP, " keychain-access-fixture "].map((service) => ({
+  service,
+  options: service === APP ? [] : ["--service", service],
+  deletes: [
+    { op: "delete" as const, service, account: b64(ACCESS_KEY) },
+    { op: "delete" as const, service, account: b64(ACCESS_DATA_KEY), attributesAsData: true },
+  ],
+}));
 const FIXTURE_DELETES: KeychainOperation[] = [
+  ...ACCESS_SERVICES.flatMap(({ deletes }) => deletes),
   ...MIXED_DELETES,
   ...LIST_BUDGET_DELETES,
   ...OTHER_GROUP_DELETES,
@@ -1073,24 +1078,60 @@ describeOrSkip("keychain round trip", () => {
     }
   }, 60_000);
 
-  test("keychain-access stores keys in the bundle ID's service by default", async () => {
-    const access: KeychainTarget = { ...target(), format: "keychain-access" };
-    const key = `e2e-access-${process.pid}`;
-    const ok: KeychainWriteSummary = {
-      applied: true,
-      keys: [{ key, status: 0, ok: true, message: "ok" }],
-    };
-    // Read with a raw list, so a wrong service in the format cannot hide behind its own list.
-    const accounts = async () => {
-      const outcome = await runKeychainOperations(udid!, APP, [{ op: "list", service: APP }], {
-        timeoutMs: 10_000,
-      });
-      return outcome.applied ? outcome.results[0]?.items?.map((item) => item.account) : null;
-    };
-    expect(await setKeychainValues(access, [[key, "v"]])).toEqual(ok);
-    expect(await accounts()).toContain(b64(key));
-    expect(await listKeychainKeys(access)).toContain(key);
-    expect(await deleteKeychainValues(access, [key])).toEqual(ok);
-    expect(await accounts()).not.toContain(b64(key));
-  }, 30_000);
+  test.each(ACCESS_SERVICES)(
+    "the built CLI round trips a KeychainAccess string account ($service)",
+    async ({ service, options, deletes }) => {
+      terminate();
+      launch(
+        "-ServeSimFixtureKeychainGenericService",
+        service,
+        "-ServeSimFixtureKeychainStringAccount",
+        ACCESS_KEY,
+      );
+      const args = ["--format", "keychain-access", ...options];
+      const value = "fixture-keychain-access-value";
+      const ok = {
+        status: 0,
+        output: { applied: true, keys: [{ key: ACCESS_KEY, status: 0, ok: true }] },
+      };
+      try {
+        expect(
+          await runKeychainOperations(udid!, APP, [
+            {
+              op: "set",
+              service,
+              account: b64(ACCESS_DATA_KEY),
+              attributesAsData: true,
+              data: b64("fixture"),
+            },
+          ]),
+        ).toEqual({ applied: true, results: [{ status: 0 }] });
+
+        const beforeSet = seenValues().length;
+        expect(
+          keychainCli(
+            ["set", APP, ...args, "--from-file", "-"],
+            JSON.stringify({ [ACCESS_KEY]: value }),
+          ),
+        ).toMatchObject(ok);
+        await waitForLastSeen(`value=${value}`, { after: beforeSet });
+
+        const { status, output } = keychainCli(["list", APP, ...args]);
+        expect(status).toBe(0);
+        expect(output.keys).toContain(ACCESS_KEY);
+        expect(output.keys).not.toContain(ACCESS_DATA_KEY);
+
+        const beforeDelete = seenValues().length;
+        expect(keychainCli(["delete", APP, ACCESS_KEY, ...args])).toMatchObject(ok);
+        await waitForLastSeen("status=-25300", { after: beforeDelete });
+        const listed = await runKeychainOperations(udid!, APP, [{ op: "list", service }]);
+        const items = listed.applied ? (listed.results[0]?.items ?? []) : [];
+        expect(items.map(({ account }) => account)).toContain(b64(ACCESS_DATA_KEY));
+        expect(items.map(({ account }) => account)).not.toContain(b64(ACCESS_KEY));
+      } finally {
+        await runKeychainOperations(udid!, APP, deletes, { timeoutMs: 10_000 });
+      }
+    },
+    90_000,
+  );
 });

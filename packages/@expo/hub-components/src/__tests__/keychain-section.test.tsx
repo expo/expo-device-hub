@@ -271,6 +271,30 @@ test("displays invisible characters in keychain identifiers", () => {
   expect(displayKeychainIdentifier("token\u200b")).toBe('"token\\u200b"');
 });
 
+test("KeychainAccess displays and targets the app's bundle-ID service by default", async () => {
+  const { client, calls } = keychainClient({}, ["token"]);
+  const s = await setup(client);
+  await s.choose("keychain-access");
+  expect(s.text()).toContain(`Keys for service ${APP}.`);
+  expect(s.text()).toContain("Lists and changes local Keychain items only.");
+  expect(calls.at(-1)).toEqual({ fn: "list", appId: APP, options: { format: "keychain-access" } });
+  await s.click("Delete");
+  expect(calls.find((call) => call.fn === "delete")).toEqual({
+    fn: "delete",
+    appId: APP,
+    arg: ["token"],
+    options: { format: "keychain-access" },
+  });
+
+  await s.type("Keychain service", " auth ");
+  expect(s.text()).toContain(`Keys for service ${APP}.`);
+  expect(s.button("Delete")!.props.disabled).toBe(true);
+  await s.click("List keys");
+  expect(s.text()).toContain(JSON.stringify('Keys for service "\\u0020auth\\u0020".'));
+  expect(calls.at(-1)?.options).toEqual({ format: "keychain-access", service: " auth " });
+  expect(s.button("Delete")!.props.disabled).toBe(false);
+});
+
 test("a multiline paste blocks writes until both identifiers are corrected", async () => {
   const { client, calls } = keychainClient({}, ["token"]);
   const s = await setup(client);
