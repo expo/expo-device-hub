@@ -493,4 +493,207 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       "finished error=-11808",
     ]);
   }, 60_000);
+
+  test("creating an AVCaptureDeviceInput from a retained fake device fails with AVErrorDeviceWasDisconnected after disable", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "disconnected-input").length;
+      const framesBefore = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureRetainedInputAfterDisconnect"]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > framesBefore &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      cli(["disable"]);
+      await waitFor(() => lines(APP, "disconnected-input").length > before);
+      expect(lines(APP, "disconnected-input").at(-1)).toEndWith("\tinput=0 code=-11808");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+
+  test("camera switch hot-swaps the feed without disconnecting or restarting the app", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const framesBefore = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > framesBefore &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      const starts = lines(APP, "start");
+      const disconnectedCount = lines(APP, "disconnected").length;
+      const connectedCount = lines(APP, "connected").length;
+
+      const beforeBlue = lines(APP, "frame").length;
+      cli(["switch", "file", blue]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > beforeBlue &&
+          lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+
+      const beforeRed = lines(APP, "frame").length;
+      cli(["switch", "file", red]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > beforeRed && lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+
+      expect(lines(APP, "disconnected").length).toBe(disconnectedCount);
+      expect(lines(APP, "connected").length).toBe(connectedCount);
+      expect(lines(APP, "start")).toEqual(starts);
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+
+  test("an active preview layer clears its contents on disable and resumes frames on enable", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const stateBefore = lines(APP, "preview-state").length;
+      const framesBefore = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureKeepPreview"]);
+      await waitFor(
+        () =>
+          lines(APP, "preview-state").length > stateBefore &&
+          lines(APP, "preview-state").at(-1)!.endsWith("\tset") &&
+          lines(APP, "frame").length > framesBefore &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+
+      const beforeDisable = lines(APP, "preview-state").length;
+      cli(["disable"]);
+      await waitFor(
+        () =>
+          lines(APP, "preview-state").length > beforeDisable &&
+          lines(APP, "preview-state").at(-1)!.endsWith("\tnil"),
+      );
+
+      const beforeReconnect = lines(APP, "preview-state").length;
+      const framesBeforeReconnect = lines(APP, "frame").length;
+      cli(["enable", "--file", blue]);
+      await waitFor(
+        () =>
+          lines(APP, "preview-state").length > beforeReconnect &&
+          lines(APP, "preview-state").at(-1)!.endsWith("\tset") &&
+          lines(APP, "frame").length > framesBeforeReconnect &&
+          lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+
+  test("camera mirror updates preview mirroring live for back and front cameras", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red, "--mirror", "auto"]);
+    try {
+      // Back camera under auto: not mirrored (0), then on (1), off (0), on (1), auto (0).
+      let before = lines(APP, "mirror-state").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureMirrorWatch"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "on"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "off"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "on"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "auto"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      // Front camera under auto: mirrored (1), then off (0), then auto (1).
+      simctl(["terminate", udid!, APP]);
+      before = lines(APP, "mirror-state").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureCameraFront", "-ServeSimFixtureMirrorWatch"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "off"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "auto"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 90_000);
+
+  test("switching a running session from back to front camera keeps delivering frames", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const switchedBefore = lines(APP, "switched-input").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureSwitchToFront"]);
+      await waitFor(() => lines(APP, "switched-input").length > switchedBefore);
+      // 2 == AVCaptureDevicePositionFront
+      expect(lines(APP, "switched-input").at(-1)).toEndWith("\tpos=2 count=1");
+
+      const framesBeforeBlue = lines(APP, "frame").length;
+      cli(["switch", "file", blue]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > framesBeforeBlue &&
+          lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
 });

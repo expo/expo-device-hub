@@ -566,6 +566,15 @@ describe("serve-sim-backed actions", () => {
       UDID,
       "--quiet",
     ]);
+    expect(await argv("camera.mirror", { udid: UDID, value: "auto" })).toEqual([
+      "serve-sim",
+      "camera",
+      "mirror",
+      "auto",
+      "-d",
+      UDID,
+      "--quiet",
+    ]);
     expect(await argv("camera.stopWebcam", { udid: UDID })).toEqual([
       "serve-sim",
       "camera",
@@ -661,6 +670,13 @@ describe("serve-sim-backed actions", () => {
         source: "placeholder",
       }),
     ).toEqual(["serve-sim", "camera", "enable", "-d", UDID, "--quiet", "--mirror", "on"]);
+    expect(
+      await argv("camera.inject", {
+        udid: UDID,
+        mirror: "auto",
+        source: "placeholder",
+      }),
+    ).toEqual(["serve-sim", "camera", "enable", "-d", UDID, "--quiet", "--mirror", "auto"]);
   });
 
   it("builds the permission actions", async () => {

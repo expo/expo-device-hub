@@ -49,8 +49,12 @@ describe("requestCameraStatus", () => {
   });
 });
 
-test("a live helper with no source is disconnected", () => {
+test("a live helper with no source or connected=false is disconnected", () => {
+  expect(cameraStatusConnected(null)).toBe(false);
+  expect(cameraStatusConnected({ alive: false, source: "image", connected: true })).toBe(false);
   expect(cameraStatusConnected({ alive: true, source: "none" })).toBe(false);
+  expect(cameraStatusConnected({ alive: true, source: "image", connected: false })).toBe(false);
+  expect(cameraStatusConnected({ alive: true, source: "image", connected: true })).toBe(true);
   expect(cameraStatusConnected({ alive: true, source: "image" })).toBe(true);
 });
 
