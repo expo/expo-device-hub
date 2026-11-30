@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import {
   link,
   mkdir,
@@ -13,12 +13,14 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { create } from "tar";
 import { prepareAppInstall } from "../app-install-worker";
+import { installShims } from "./helpers";
 
 // Which bundle an archive installs. The rules match the EAS worker's `downloadBuildAsync`
-// (expo/eas-cli#4984), except that several top-level apps are refused, not ranked.
+// (expo/eas-cli#4984), except that several apps are refused, not ranked, and dot folders
+// still count when nothing else does.
 
 let root: string;
 let source: string;
@@ -31,11 +33,15 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+const xml = (body: string) =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>${body}</dict></plist>\n`;
+
 function plist(fields: Record<string, string>) {
-  const body = Object.entries(fields)
-    .map(([key, value]) => `<key>${key}</key><string>${value}</string>`)
-    .join("");
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>${body}</dict></plist>\n`;
+  return xml(
+    Object.entries(fields)
+      .map(([key, value]) => `<key>${key}</key><string>${value}</string>`)
+      .join(""),
+  );
 }
 
 /** Writes an app bundle under `source`, with an executable named after the last id part. */
@@ -56,7 +62,7 @@ async function bundle(path: string, bundleId: string, packageType = "APPL") {
 }
 
 /** Packs `entries` from `cwd` and returns the prepared app, relative to the extraction folder. */
-async function prepare(cwd: string, entries: string[], system = false) {
+async function prepare(cwd: string, entries: string[], system = false, directory?: string) {
   const archive = join(root, "input.tgz");
   // node-tar's `create` did not finish on a hard link under Bun, so links use macOS tar.
   if (system)
@@ -64,7 +70,7 @@ async function prepare(cwd: string, entries: string[], system = false) {
       env: { ...process.env, COPYFILE_DISABLE: "1" },
     });
   else await create({ cwd, file: archive, gzip: true }, entries);
-  const directory = join(root, "extracted");
+  directory ??= join(root, "extracted");
   return { directory, app: relative(directory, await prepareAppInstall(archive, directory)) };
 }
 
@@ -108,6 +114,19 @@ test("a binary root Info.plist also marks the root bundle", async () => {
   expect(bundleIdentifier(join(directory, prepared))).toBe("com.example.binary");
 });
 
+test("a root Info.plist that is a link inside the archive counts", async () => {
+  const app = await bundle("Linked.app", "com.example.linked");
+  await bundle("Linked.app/Watch/LinkedWatch.app", "com.example.linked.watchkitapp");
+  await mkdir(join(app, "Resources"));
+  await writeFile(join(app, "Resources/Info.plist"), await readFile(join(app, "Info.plist")));
+  await rm(join(app, "Info.plist"));
+  await symlink("Resources/Info.plist", join(app, "Info.plist"));
+  const { directory, app: prepared } = await prepare(app, ["."]);
+  expect(prepared).toBe("App.app");
+  expect(await readlink(join(directory, prepared, "Info.plist"))).toBe("Resources/Info.plist");
+  expect(bundleIdentifier(join(directory, prepared))).toBe("com.example.linked");
+});
+
 test("a normal archive installs the outer bundle, not its watch app", async () => {
   await bundle("MyApp.app", "com.example.myapp");
   await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
@@ -117,33 +136,117 @@ test("a normal archive installs the outer bundle, not its watch app", async () =
 });
 
 test.each([
-  ["a framework's Info.plist", plist({ CFBundlePackageType: "FMWK" })],
-  ["an Info.plist without a package type", plist({ CFBundleIdentifier: "com.example.root" })],
-  ["a file that is not a property list", "not a plist"],
-])("%s at the root does not make the root the app", async (_label, contents) => {
+  ["a framework package type", plist({ CFBundlePackageType: "FMWK" })],
+  ["no package type", plist({ CFBundleIdentifier: "com.example.root" })],
+  ["a padded string", plist({ CFBundlePackageType: " APPL " })],
+  ["a trailing newline", plist({ CFBundlePackageType: "APPL\n" })],
+  // `plutil -extract … raw` prints these as `APPL`.
+  ["data whose Base64 is APPL", xml("<key>CFBundlePackageType</key><data>APPL</data>")],
+  [
+    "a dictionary with the key APPL",
+    xml("<key>CFBundlePackageType</key><dict><key>APPL</key><string>x</string></dict>"),
+  ],
+  [
+    "the key only in a nested dictionary",
+    xml("<key>Nested</key><dict><key>CFBundlePackageType</key><string>APPL</string></dict>"),
+  ],
+  [
+    "an array at the top level",
+    '<?xml version="1.0"?><plist version="1.0"><array><string>APPL</string></array></plist>',
+  ],
+])("a root Info.plist with %s does not make the root the app", async (_label, contents) => {
   await bundle("Payload/Main.app", "com.example.main");
   await writeFile(join(source, "Info.plist"), contents);
   const { app } = await prepare(source, ["Info.plist", "Payload"]);
   expect(app).toBe("Payload/Main.app");
 });
 
-test("macOS metadata and dot entries are never apps", async () => {
+const UNREADABLE = "The Info.plist at the root of the app archive is not a readable property list.";
+
+test.each([
+  ["a file that is not a property list", async () => writeFile(join(source, "Info.plist"), "x")],
+  [
+    "a JSON property list",
+    async () => {
+      await writeFile(join(source, "Info.plist"), plist({ CFBundlePackageType: "APPL" }));
+      execFileSync("plutil", ["-convert", "json", join(source, "Info.plist")]);
+    },
+  ],
+  ["a folder", async () => mkdir(join(source, "Info.plist"))],
+  [
+    "a link to a folder",
+    async () => {
+      await mkdir(join(source, "Folder"));
+      await symlink("Folder", join(source, "Info.plist"));
+    },
+  ],
+])("a root Info.plist that is %s fails the install", async (_label, write) => {
+  await bundle("Payload/Main.app", "com.example.main");
+  await bundle("Payload/Main.app/Watch/W.app", "com.example.main.watchkitapp");
+  await write();
+  await expect(prepare(source, readdirSync(source))).rejects.toThrow(UNREADABLE);
+});
+
+test("a root Info.plist larger than 1 MiB fails the install", async () => {
+  await bundle("Payload/Main.app", "com.example.main");
+  await writeFile(
+    join(source, "Info.plist"),
+    plist({ CFBundlePackageType: "APPL", Padding: "x".repeat(1024 ** 2) }),
+  );
+  await expect(prepare(source, ["Info.plist", "Payload"])).rejects.toThrow(
+    "The Info.plist at the root of the app archive is larger than 1 MiB.",
+  );
+});
+
+test("preparation reads the root Info.plist without a helper process", async () => {
+  const marker = join(root, "plutil-ran");
+  const shims = installShims({ plutil: `#!/bin/sh\ntouch "${marker}"\nexit 1\n` });
+  try {
+    const app = await bundle("MyApp.app", "com.example.myapp");
+    await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
+    expect((await prepare(app, ["."])).app).toBe("App.app");
+    expect(existsSync(marker)).toBe(false);
+  } finally {
+    shims.restore();
+  }
+});
+
+test("macOS metadata and dot entries are never apps when another app exists", async () => {
   await bundle("MyApp.app", "com.example.myapp");
   // AppleDouble files and folders, as macOS tar and Archive Utility add them.
   await writeFile(join(source, "._MyApp.app"), "AppleDouble");
   await bundle("._Ghost.app", "com.example.ghost");
   await bundle("__MACOSX/MyApp.app", "com.example.metadata");
   await bundle("Payload/__MACOSX/Nested.app", "com.example.nested-metadata");
+  // EAS skips dot folders, so an app outside them wins.
   await bundle(".hidden/Hidden.app", "com.example.hidden");
-  const { app } = await prepare(source, [
-    "MyApp.app",
-    "._MyApp.app",
-    "._Ghost.app",
-    "__MACOSX",
-    "Payload",
-    ".hidden",
-  ]);
+  await bundle(".Dot.app", "com.example.dot");
+  const { app } = await prepare(source, readdirSync(source));
   expect(app).toBe("MyApp.app");
+});
+
+test.each([
+  [".build/Debug-iphonesimulator/MyApp.app"],
+  [".derivedData/Build/Products/Debug-iphonesimulator/MyApp.app"],
+  [".MyApp.app"],
+])("an app only in a dot folder still installs: %s", async (path) => {
+  await bundle(path, "com.example.myapp");
+  await bundle(`${path}/Watch/MyWatch.app`, "com.example.myapp.watchkitapp");
+  await writeFile(join(source, "._MyApp.app"), "AppleDouble");
+  const { app } = await prepare(source, readdirSync(source));
+  expect(app).toBe(path);
+});
+
+test.each([
+  ["only __MACOSX", ["__MACOSX/MyApp.app"]],
+  ["only AppleDouble folders", ["._MyApp.app", ".build/._Other.app"]],
+  ["no app", []],
+])("an archive with %s has no app", async (_label, paths) => {
+  for (const path of paths) await bundle(path, "com.example.metadata");
+  await writeFile(join(source, "readme"), "no app");
+  await expect(prepare(source, readdirSync(source))).rejects.toThrow(
+    "App archive contains no .app bundle.",
+  );
 });
 
 test("files and links named like an app are not candidates", async () => {
@@ -156,16 +259,31 @@ test("files and links named like an app are not candidates", async () => {
 });
 
 test.each([
-  ["two top-level apps", ["A.app", "B.app"]],
-  ["apps at different depths", ["Payload/A.app", "B.app"]],
-  ["no app", ["readme"]],
-])("an archive with %s is refused", async (_label, paths) => {
-  for (const path of paths)
-    if (path.endsWith(".app")) await bundle(path, `com.example.${path.replace(/\W/g, "")}`);
-    else await writeFile(join(source, path), "no app");
-  const tops = [...new Set(paths.map((path) => path.split("/")[0]!))];
-  await expect(prepare(source, tops)).rejects.toThrow(
-    "App archive must contain exactly one .app bundle.",
+  ["two top-level apps", ["B.app", "A.app"], "2 .app bundles (A.app, B.app)"],
+  ["apps at different depths", ["Payload/A.app", "B.app"], "2 .app bundles (B.app, Payload/A.app)"],
+  [
+    "more apps than the message lists",
+    ["E.app", "D.app", "C.app", "B.app", "A.app"],
+    "5 .app bundles (A.app, B.app, C.app, …)",
+  ],
+  [
+    "two apps in dot folders",
+    [".build/A.app", ".build/B.app"],
+    "2 .app bundles (.build/A.app, .build/B.app)",
+  ],
+])("an archive with %s is refused", async (_label, paths, listed) => {
+  for (const path of paths) await bundle(path, `com.example.${path.replace(/\W/g, "")}`);
+  await expect(prepare(source, readdirSync(source))).rejects.toThrow(
+    `App archive contains ${listed}. Keep one.`,
+  );
+});
+
+test("the refusal names stay short and printable", async () => {
+  const long = `${"Long".repeat(20)}.app`;
+  await bundle(long, "com.example.long");
+  await bundle("Bad\nName‮.app", "com.example.bad");
+  await expect(prepare(source, readdirSync(source))).rejects.toThrow(
+    `App archive contains 2 .app bundles (Bad?Name?.app, …${long.slice(-59)}). Keep one.`,
   );
 });
 
@@ -188,4 +306,53 @@ test("the root bundle keeps its links and does not reuse an entry's name", async
   expect((await stat(join(wrapped, "linked-copy"))).ino).toBe(
     (await stat(join(wrapped, "linked"))).ino,
   );
+});
+
+test.each([
+  ["a file", async (app: string) => writeFile(join(app, "App.app"), "file")],
+  ["a link", async (app: string) => symlink("linked", join(app, "App.app"))],
+])("a root %s named App.app moves into App-1.app", async (_label, write) => {
+  const app = await bundle("Linked.app", "com.example.linked");
+  await write(app);
+  const { directory, app: prepared } = await prepare(app, ["."]);
+  expect(prepared).toBe("App-1.app");
+  expect(readdirSync(directory)).toEqual(["App-1.app"]);
+  expect(readdirSync(join(directory, prepared)).sort()).toEqual([
+    "App.app",
+    "Info.plist",
+    "linked",
+  ]);
+});
+
+test("a root entry that differs from App.app only in case does not block the move", async () => {
+  const app = await bundle("Cased.app", "com.example.cased");
+  await mkdir(join(app, "app.APP"));
+  await writeFile(join(app, "app.APP/file"), "inside");
+  const { directory, app: prepared } = await prepare(app, ["."]);
+  // On a case-insensitive volume the names collide, so the bundle takes the next name.
+  const probe = join(root, "probe");
+  await mkdir(join(probe, "app.APP"), { recursive: true });
+  expect(prepared).toBe(existsSync(join(probe, "App.app")) ? "App-1.app" : "App.app");
+  expect(await readFile(join(directory, prepared, "app.APP/file"), "utf8")).toBe("inside");
+  expect(bundleIdentifier(join(directory, prepared))).toBe("com.example.cased");
+});
+
+test("a move that would make a path too long fails before it moves anything", async () => {
+  const app = await bundle("Long.app", "com.example.long");
+  const name = "f".repeat(250);
+  await writeFile(join(app, name), "x");
+  // The longest entry still fits once extracted, but not inside the new App.app folder.
+  // macOS allows 1023 bytes per path, after links such as /var are resolved, and 255 per name.
+  // The install folder is under a resolved path too (UPLOAD_DIR).
+  const target = 1023 - 1 - name.length - 4;
+  let directory = realpathSync(root);
+  for (let room = target - directory.length - 1; room > 0; room = target - directory.length - 1)
+    directory = join(directory, "d".repeat(Math.min(200, room)));
+  await mkdir(dirname(directory), { recursive: true });
+  expect(join(directory, name).length).toBeLessThanOrEqual(1023);
+  expect(join(directory, "App.app", name).length).toBeGreaterThan(1023);
+  await expect(prepare(app, ["Info.plist", "long", name], false, directory)).rejects.toThrow(
+    "App archive contains a path that is too long to install.",
+  );
+  expect(readdirSync(directory).sort()).toEqual(["Info.plist", name, "long"].sort());
 });

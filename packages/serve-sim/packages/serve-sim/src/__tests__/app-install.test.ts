@@ -133,16 +133,38 @@ test("finds a single app under wrapper folders but does not count nested watch a
   await app("Payload/Main.app/Watch/Watch.app");
   expect((await install(await archive("wrapper.tgz", ["Payload"]))).exitCode).toBe(0);
 });
+test("installs the root of a flat archive without a helper process and cleans up", async () => {
+  const flat = await app("Flat.app");
+  await writeFile(
+    join(flat, "Info.plist"),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
+  );
+  await app("Flat.app/Watch/Watch.app");
+  const file = join(root, "flat.tgz");
+  await create({ cwd: flat, file, gzip: true }, ["."]);
+  // Preparation reads the root Info.plist itself, so nothing can outlive a killed worker.
+  const marker = join(root, "flat-plutil-ran");
+  await withShimsAsync({ plutil: `#!/bin/sh\ntouch "${marker}"\nexit 1\n` }, async () => {
+    const result = await install(file);
+    expect(result.exitCode).toBe(0);
+    const installed = installedPath(result.stdout);
+    expect(installed).toEndWith("/App.app");
+    expect(existsSync(dirname(installed))).toBe(false);
+  });
+  expect(existsSync(marker)).toBe(false);
+});
 test("rejects archives with zero or multiple app bundles", async () => {
   await writeFile(join(root, "readme"), "no app");
   expect(await install(await archive("empty.tgz", ["readme"]))).toMatchObject({
     exitCode: 1,
-    stderr: expect.stringContaining("exactly one .app"),
+    stderr: expect.stringContaining("App archive contains no .app bundle."),
   });
   await app("Second.app");
   expect(await install(await archive("multiple.tgz", ["My App.app", "Second.app"]))).toMatchObject({
     exitCode: 1,
-    stderr: expect.stringContaining("exactly one .app"),
+    stderr: expect.stringContaining(
+      "App archive contains 2 .app bundles (My App.app, Second.app). Keep one.",
+    ),
   });
 });
 async function headerArchive(
