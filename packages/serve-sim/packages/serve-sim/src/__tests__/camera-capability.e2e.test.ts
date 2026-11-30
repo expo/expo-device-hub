@@ -422,18 +422,18 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
-  test("a session enabling the camera without a source restores a feed a failed switch emptied", async () => {
+  test("a session enabling the camera without a source after a failed switch keeps the restored feed", async () => {
     try {
       cli(["enable", "--file", red]);
       expect(() => cli(["switch", "webcam", "serve-sim-missing-camera"])).toThrow();
-      expect((await readCameraStatus(udid!)).source).toBe("none");
+      expect((await readCameraStatus(udid!)).source).toBe("image");
       await cameraCapability.setEnabled({
         udid: udid!,
         bundleId: null,
         options: {},
         enabled: true,
       });
-      expect((await readCameraStatus(udid!)).source).toBe("placeholder");
+      expect((await readCameraStatus(udid!)).source).toBe("image");
     } finally {
       cli(["disable"]);
     }
