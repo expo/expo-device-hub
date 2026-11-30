@@ -1,0 +1,165 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+
+import { camera } from "../camera-command";
+import { UDID, installShims, useTempStateDir } from "./helpers";
+
+class ExitError extends Error {
+  constructor(readonly code: number) {
+    super(`process.exit(${code})`);
+  }
+}
+
+const BOOTED_SHIM = `#!/bin/sh
+if [ "$1" = simctl ] && [ "$2" = list ]; then
+  printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{"udid":"${UDID}","name":"iPhone 16","state":"Booted"}]}}'
+  exit 0
+fi
+exit 0
+`;
+
+const NO_BOOTED_SHIM = `#!/bin/sh
+if [ "$1" = simctl ] && [ "$2" = list ]; then
+  printf '{"devices":{}}'
+  exit 0
+fi
+exit 0
+`;
+
+let state: ReturnType<typeof useTempStateDir>;
+let shims: ReturnType<typeof installShims>;
+let scratch: string;
+let stdout: string[];
+let stderr: string[];
+let exitSpy: ReturnType<typeof spyOn>;
+let logSpy: ReturnType<typeof spyOn>;
+let errorSpy: ReturnType<typeof spyOn>;
+
+function installDeviceShim(body: string) {
+  shims?.restore();
+  shims = installShims({ xcrun: body });
+}
+
+async function runCamera(args: string[], quiet = false): Promise<number> {
+  stdout = [];
+  stderr = [];
+  try {
+    await camera(args, quiet);
+    return 0;
+  } catch (err) {
+    if (err instanceof ExitError) return err.code;
+    throw err;
+  }
+}
+
+beforeEach(() => {
+  state = useTempStateDir();
+  scratch = mkdtempSync(join(tmpdir(), "serve-sim-camera-cmd-"));
+  installDeviceShim(BOOTED_SHIM);
+  stdout = [];
+  stderr = [];
+  exitSpy = spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+    throw new ExitError(typeof code === "number" ? code : 1);
+  });
+  logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+    stdout.push(args.map(String).join(" "));
+  });
+  errorSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    stderr.push(args.map(String).join(" "));
+  });
+});
+
+afterEach(() => {
+  exitSpy.mockRestore();
+  logSpy.mockRestore();
+  errorSpy.mockRestore();
+  shims?.restore();
+  rmSync(scratch, { recursive: true, force: true });
+  state.restore();
+});
+
+describe("camera CLI argument validation", () => {
+  test("--help prints usage and exits 0", async () => {
+    expect(await runCamera(["--help"])).toBe(0);
+    expect(stdout.join("\n")).toContain("Usage: serve-sim camera enable");
+  });
+
+  test("--restart is rejected", async () => {
+    expect(await runCamera(["enable", "--restart"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Camera controls no longer restart apps");
+  });
+
+  test("rejects unknown subcommands, bare filenames, and extra positionals", async () => {
+    expect(await runCamera(["enabel"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Unknown camera command 'enabel'");
+
+    expect(await runCamera(["red.png"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Unknown camera command 'red.png'");
+
+    expect(await runCamera(["enable", "extra"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Unknown camera command");
+  });
+
+  test("rejects --file and --webcam together", async () => {
+    const img = join(scratch, "red.png");
+    writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    expect(await runCamera(["enable", "--file", img, "--webcam"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Pick one source: --file or --webcam, not both.");
+  });
+
+  test("rejects missing --file path and unrecognized media", async () => {
+    expect(await runCamera(["enable", "--file", join(scratch, "missing.png")])).toBe(1);
+    expect(stderr.join("\n")).toContain("File not found:");
+
+    const txt = join(scratch, "notes");
+    writeFileSync(txt, "not an image");
+    expect(await runCamera(["enable", "--file", txt])).toBe(1);
+    expect(stderr.join("\n")).toContain("Could not detect image/video type for:");
+  });
+
+  test("camera mirror validates mode and requires a running helper", async () => {
+    expect(await runCamera(["mirror"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Usage: serve-sim camera mirror <auto|on|off>");
+
+    expect(await runCamera(["mirror", "bogus"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Usage: serve-sim camera mirror <auto|on|off>");
+
+    for (const mode of ["auto", "on", "off"]) {
+      expect(await runCamera(["mirror", mode])).toBe(1);
+      expect(stderr.join("\n")).toContain("camera helper not running for this device");
+    }
+  });
+
+  test("camera switch validates source arguments and requires a running helper", async () => {
+    expect(await runCamera(["switch"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Usage: serve-sim camera switch");
+
+    expect(await runCamera(["switch", "bogus"])).toBe(1);
+    expect(stderr.join("\n")).toContain("Usage: serve-sim camera switch");
+
+    expect(await runCamera(["switch", "file"])).toBe(1);
+    expect(stderr.join("\n")).toContain("camera switch file <path>");
+
+    const unknown = join(scratch, "unknown-media");
+    writeFileSync(unknown, "not media");
+    expect(await runCamera(["switch", "file", unknown])).toBe(1);
+    expect(stderr.join("\n")).toContain("Could not detect image/video type for:");
+
+    expect(await runCamera(["switch", "placeholder"])).toBe(1);
+    expect(stderr.join("\n")).toContain("camera helper not running for this device");
+  });
+
+  test("handles no booted simulator across disable, mirror, switch, enable, and status", async () => {
+    installDeviceShim(NO_BOOTED_SHIM);
+
+    expect(await runCamera(["status"])).toBe(0);
+    expect(JSON.parse(stdout[0]!)).toEqual({ alive: false, error: "no booted simulator" });
+
+    for (const args of [["disable"], ["mirror", "auto"], ["switch", "placeholder"], ["enable"]]) {
+      expect(await runCamera(args)).toBe(1);
+      expect(stderr.join("\n")).toContain("No booted simulator");
+    }
+  });
+});
