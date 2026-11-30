@@ -110,6 +110,34 @@ test("reads the bundle identifier from an extracted archive before cleanup", asy
   expect(existsSync(extracted)).toBe(false);
 });
 
+test("opens the root app of a flat archive, not its watch app", async () => {
+  const flat = await app("Flat.app");
+  const watch = await app("Flat.app/Watch/FlatWatch.app", "com.example.flat.watchkitapp");
+  for (const [bundle, bundleId] of [
+    [flat, "com.example.flat"],
+    [watch, "com.example.flat.watchkitapp"],
+  ])
+    await writeFile(
+      join(bundle!, "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`,
+    );
+  const archive = join(root, "flat.tgz");
+  await create({ cwd: flat, file: archive, gzip: true }, ["."]);
+  const result = await runHostActionAsync(
+    { action: "app.install", params: { udid: UDID, path: archive, launch: true } },
+    BIN,
+  );
+  expect(result).toMatchObject({ exitCode: 0 });
+  const [install, ...rest] = simctlCalls();
+  const extracted = install![2]!;
+  expect(extracted.startsWith(UPLOAD_DIR)).toBe(true);
+  expect(extracted).toEndWith("/App.app");
+  expect(rest.filter(([verb]) => verb === "launch")).toEqual([
+    ["launch", UDID, "com.example.flat"],
+  ]);
+  expect(existsSync(extracted)).toBe(false);
+});
+
 test("only installs when launch is not set", async () => {
   const bundle = await app("Stays.app", "com.example.stays");
   const result = await runHostActionAsync(
