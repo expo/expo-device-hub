@@ -14,8 +14,8 @@ import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
  * The emulator's `injectAudio` call is fragile, so the injector follows the stream rules of
  * LLP 0026 (Android rules 2 to 5):
  *
- * - It opens the call only while an app records, and only after the recording has been active
- *   for {@link STREAM_OPEN_DELAY_MS}. A call that opens earlier can crash the emulator.
+ * - It opens the call only while an app records. A call that opens with no recording can crash
+ *   the emulator.
  * - It keeps one call open for the life of the emulator, and sends silence when there is no
  *   source. A call that ends while nothing records breaks later calls until the emulator
  *   restarts. So the injector never ends the call on its own, except in {@link dispose}.
@@ -26,9 +26,10 @@ import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
  * microphone is never used never gets a call.
  */
 
-/** LLP 0026 (Android) — a call opened sooner after recording starts crashed the emulator. */
-export const STREAM_OPEN_DELAY_MS = 2_000;
-/** How often the injector reads the recording state while it waits to open the call. */
+/**
+ * How often the injector reads the recording state while it waits to open the call. The start
+ * of the first recording, until the next poll sees it, is silent.
+ */
 export const RECORDING_POLL_MS = 250;
 /** Audio in one packet. */
 export const PACKET_MS = 20;
@@ -46,7 +47,7 @@ export type MicSourceStatus =
 /**
  * - `idle`: no source was ever played, so no call is needed.
  * - `waiting`: waiting for an app to record before the call opens.
- * - `starting`: an app records; the call opens when the delay ends.
+ * - `starting`: an app records, and the call is opening.
  * - `streaming`: the call is open and audio flows.
  */
 export type MicStreamState = "idle" | "waiting" | "starting" | "streaming";
@@ -204,19 +205,15 @@ export class MicInjector {
     }
   }
 
-  /** Resolves when an app has recorded for {@link STREAM_OPEN_DELAY_MS} without a break. */
+  /** Resolves when an app records. */
+  // LLP 0026 (Android) — a call opened with no recording crashed the emulator.
   async #waitForRecording(signal: AbortSignal): Promise<void> {
-    let recordingSince: number | null = null;
     while (true) {
-      const recording = await this.#isRecording(signal);
-      if (!recording) {
-        recordingSince = null;
-        this.#state = "waiting";
-      } else {
-        recordingSince ??= this.#now();
+      if (await this.#isRecording(signal)) {
         this.#state = "starting";
-        if (this.#now() - recordingSince >= STREAM_OPEN_DELAY_MS) return;
+        return;
       }
+      this.#state = "waiting";
       await this.#wait(RECORDING_POLL_MS, signal);
     }
   }
