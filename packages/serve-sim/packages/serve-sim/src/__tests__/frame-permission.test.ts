@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  framePolicyBlocks,
   requestFramePermission,
   shouldAskFrameForClipboardRead,
   takeFramePermissionGrant,
@@ -64,6 +65,40 @@ function withFrame(
     }),
   );
 }
+
+describe("framePolicyBlocks", () => {
+  test("reports a permission the embedding page did not grant", () => {
+    withFrame("permissionsPolicy", ["clipboard-write"], () => {
+      expect(framePolicyBlocks("clipboard-read")).toBe(true);
+    });
+  });
+
+  test("reads the older featurePolicy API", () => {
+    withFrame("featurePolicy", ["clipboard-write"], () => {
+      expect(framePolicyBlocks("clipboard-read")).toBe(true);
+    });
+  });
+
+  test("passes a permission the embedding page granted", () => {
+    withFrame("permissionsPolicy", ["clipboard-read"], () => {
+      expect(framePolicyBlocks("clipboard-read")).toBe(false);
+    });
+  });
+
+  test("passes a page that is not framed", () => {
+    const self: { parent?: unknown } = {};
+    self.parent = self;
+    withGlobals({ window: self, document: {} }, () => {
+      expect(framePolicyBlocks("clipboard-read")).toBe(false);
+    });
+  });
+
+  test("does not guess when the browser has no policy API", () => {
+    withFrame(null, [], () => {
+      expect(framePolicyBlocks("camera")).toBe(false);
+    });
+  });
+});
 
 describe("shouldAskFrameForClipboardRead", () => {
   test("requests help after a failed read when the embedding page did not grant permission", () => {
@@ -131,6 +166,7 @@ describe("frame permission requests", () => {
       expect(takeFramePermissionGrant("clipboard-read")).toBeNull();
 
       frame.allow(["clipboard-read"]);
+      expect(takeFramePermissionGrant("camera")).toBeNull();
       expect(takeFramePermissionGrant("clipboard-read")).toBe("allowed");
       expect(takeFramePermissionGrant("clipboard-read")).toBeNull();
     });
