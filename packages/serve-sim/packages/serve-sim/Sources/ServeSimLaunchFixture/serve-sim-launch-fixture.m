@@ -431,6 +431,9 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
 @property(nonatomic, strong) AVCapturePhotoOutput *photoOutput;
 @property(nonatomic, strong) PhotoRecorder *photoRecorder;
 @property(nonatomic) BOOL photoTaken;
+@property(nonatomic, strong) AVCaptureDeviceInput *currentInput;
+@property(nonatomic) BOOL switchedToFront;
+@property(nonatomic, strong) NSTimer *previewWatchTimer;
 @end
 
 @implementation FixtureSceneDelegate
@@ -495,15 +498,23 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
       self.photoOutput = nil;
     }
     AVCaptureDevice *device = note.object;
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureRetainedInputAfterDisconnect"]) {
+      NSError *inputErr = nil;
+      AVCaptureDeviceInput *retryInput = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputErr];
+      Record(@"disconnected-input", [NSString stringWithFormat:@"input=%d code=%ld",
+          retryInput != nil, (long)inputErr.code]);
+    }
     AVCaptureDevice *legacy = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
     Record(@"disconnected", [NSString stringWithFormat:@"connected=%d legacy=%d devices=%lu permission=%ld",
         device.isConnected, legacy != nil,
         (unsigned long)[AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified].devices.count,
         (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]]);
-    [self.session stopRunning];
-    self.session = nil;
-    [self.preview removeFromSuperlayer];
-    self.preview = nil;
+    if (![NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureKeepPreview"]) {
+      [self.session stopRunning];
+      self.session = nil;
+      [self.preview removeFromSuperlayer];
+      self.preview = nil;
+    }
     self.lastPixel = nil;
     if (self.queuedFrames) {
       dispatch_queue_t queue = self.queuedFrames;
@@ -583,10 +594,14 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
 // Records what it saw either way, so a test can assert the feed without
 // looking at a screenshot.
 - (void)showCameraIn:(UIView *)view {
+  NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+  AVCaptureDevicePosition initialPos = [arguments containsObject:@"-ServeSimFixtureCameraFront"]
+      ? AVCaptureDevicePositionFront
+      : AVCaptureDevicePositionBack;
   AVCaptureDevice *device =
       [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
                                          mediaType:AVMediaTypeVideo
-                                          position:AVCaptureDevicePositionBack];
+                                          position:initialPos];
   if (device == nil) {
     Record(@"camera", @"no device");
     return;
@@ -600,6 +615,7 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
     return;
   }
   [session addInput:input];
+  self.currentInput = input;
   AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
   [output setSampleBufferDelegate:self queue:dispatch_get_main_queue()];
   [session addOutput:output];
@@ -619,6 +635,33 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
   self.session = session;
   self.preview = preview;
   self.lastPixel = nil;
+
+  BOOL keepPreview = [arguments containsObject:@"-ServeSimFixtureKeepPreview"];
+  BOOL watchMirror = [arguments containsObject:@"-ServeSimFixtureMirrorWatch"];
+  if ((keepPreview || watchMirror) && !self.previewWatchTimer) {
+    __block NSString *lastPreviewState = nil;
+    __block NSString *lastMirrorState = nil;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.previewWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(__unused NSTimer *timer) {
+      FixtureSceneDelegate *strongSelf = weakSelf;
+      if (!strongSelf || !strongSelf.preview) return;
+      if (keepPreview) {
+        NSString *state = strongSelf.preview.contents ? @"set" : @"nil";
+        if (![state isEqualToString:lastPreviewState]) {
+          lastPreviewState = state;
+          Record(@"preview-state", state);
+        }
+      }
+      if (watchMirror) {
+        BOOL mirrored = strongSelf.preview.transform.m11 < 0.0;
+        NSString *mState = [NSString stringWithFormat:@"mirrored=%d", mirrored ? 1 : 0];
+        if (![mState isEqualToString:lastMirrorState]) {
+          lastMirrorState = mState;
+          Record(@"mirror-state", mState);
+        }
+      }
+    }];
+  }
 
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     [session startRunning];
@@ -678,6 +721,25 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
   if (![value isEqualToString:self.lastPixel]) {
     Record(@"frame", value);
     self.lastPixel = value;
+  }
+  if (!self.switchedToFront && [arguments containsObject:@"-ServeSimFixtureSwitchToFront"] && self.session && self.currentInput) {
+    AVCaptureDevice *front =
+        [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                           mediaType:AVMediaTypeVideo
+                                            position:AVCaptureDevicePositionFront];
+    NSError *switchErr = nil;
+    AVCaptureDeviceInput *frontInput = front ? [AVCaptureDeviceInput deviceInputWithDevice:front error:&switchErr] : nil;
+    if (frontInput) {
+      self.switchedToFront = YES;
+      [self.session beginConfiguration];
+      [self.session removeInput:self.currentInput];
+      [self.session addInput:frontInput];
+      [self.session commitConfiguration];
+      self.currentInput = frontInput;
+      AVCaptureDeviceInput *active = (AVCaptureDeviceInput *)self.session.inputs.firstObject;
+      Record(@"switched-input", [NSString stringWithFormat:@"pos=%ld count=%lu",
+          (long)active.device.position, (unsigned long)self.session.inputs.count]);
+    }
   }
   CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 }
