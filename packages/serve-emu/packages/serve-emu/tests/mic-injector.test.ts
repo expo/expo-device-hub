@@ -6,7 +6,7 @@ import {
   MicInjector,
   MicInjectors,
   PACKET_MS,
-  STREAM_OPEN_DELAY_MS,
+  RECORDING_POLL_MS,
 } from "../src/mic-injector.ts";
 
 const PACKET_BYTES = 1_764;
@@ -143,23 +143,15 @@ describe("MicInjector", () => {
     expect(injector.status()).toMatchObject({ stream: "idle", source: { kind: "silence" } });
   });
 
-  test("opens the call only after an app records for the open delay", async () => {
+  test("opens the call as soon as an app records", async () => {
     const { clock, injector, streams, formats, setRecording } = setup();
     injector.play(constantPcm(1_000, 100), { label: "tone" });
     await clock.advance(5_000);
     expect(injector.status().stream).toBe("waiting");
-
-    setRecording(true);
-    await clock.advance(1_000);
-    // The recording stops before the delay ends, so the wait starts again.
-    setRecording(false);
-    await clock.advance(500);
-    setRecording(true);
-    await clock.advance(STREAM_OPEN_DELAY_MS - 500);
-    expect(injector.status().stream).toBe("starting");
     expect(streams).toEqual([]);
 
-    await clock.advance(1_000);
+    setRecording(true);
+    await clock.advance(RECORDING_POLL_MS);
     expect(streams.length).toBe(1);
     expect(formats).toEqual([MIC_FORMAT]);
     expect(injector.status().stream).toBe("streaming");
@@ -170,7 +162,7 @@ describe("MicInjector", () => {
     const { clock, injector, streams, setRecording } = setup();
     setRecording(true);
     injector.play(constantPcm(5_000, 100), { label: "tone" });
-    await clock.advance(STREAM_OPEN_DELAY_MS + 500);
+    await clock.advance(500);
     const stream = streams[0]!;
     const before = stream.packets.length;
     await clock.advance(1_000);
@@ -186,7 +178,7 @@ describe("MicInjector", () => {
     const { clock, injector, streams, setRecording } = setup();
     setRecording(true);
     injector.play(constantPcm(60_000, 100), { label: "tone" });
-    await clock.advance(STREAM_OPEN_DELAY_MS + 1_000);
+    await clock.advance(1_000);
     const stream = streams[0]!;
 
     setRecording(false);
@@ -210,7 +202,7 @@ describe("MicInjector", () => {
     const { clock, injector, streams, setRecording } = setup();
     setRecording(true);
     injector.play(constantPcm(100, 100), { label: "once" });
-    await clock.advance(STREAM_OPEN_DELAY_MS + 1_000);
+    await clock.advance(1_000);
     const once = streams[0]!.packets;
     expect(once.slice(0, 5).every((packet) => packet.readInt16LE(0) === 100)).toBe(true);
     expect(isSilent(once.at(-1)!)).toBe(true);
@@ -229,19 +221,15 @@ describe("MicInjector", () => {
     await injector.dispose();
   });
 
-  test("opens a new call after a failure, with the open delay again", async () => {
+  test("opens a new call after a failure while an app records", async () => {
     const { clock, injector, streams, logs, resets, setRecording } = setup();
     setRecording(true);
     injector.play(constantPcm(1_000, 100), { label: "tone" });
-    await clock.advance(STREAM_OPEN_DELAY_MS + 500);
-    streams[0]!.fail(new Error("injectAudio: grpc-status 14"));
     await clock.advance(500);
+    streams[0]!.fail(new Error("injectAudio: grpc-status 14"));
+    await clock.advance(1_000);
     expect(resets()).toBe(1);
-    expect(injector.status()).toMatchObject({ lastError: "injectAudio: grpc-status 14" });
     expect(logs).toEqual(["emulator-5554: injectAudio: grpc-status 14"]);
-    expect(streams.length).toBe(1);
-
-    await clock.advance(STREAM_OPEN_DELAY_MS + 500);
     expect(streams.length).toBe(2);
     expect(injector.status()).toMatchObject({ stream: "streaming", lastError: null });
     await injector.dispose();
@@ -251,7 +239,7 @@ describe("MicInjector", () => {
     const { clock, injector, streams, setRecording } = setup();
     setRecording(true);
     injector.play(constantPcm(1_000, 100), { label: "tone" });
-    await clock.advance(STREAM_OPEN_DELAY_MS + 500);
+    await clock.advance(500);
     await injector.dispose();
     expect(streams[0]!.ended).toBe(true);
     expect(injector.status().stream).toBe("idle");
