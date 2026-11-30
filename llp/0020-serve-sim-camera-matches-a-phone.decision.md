@@ -70,7 +70,7 @@ another session's source [observed: `src/camera-runtime.ts` `ensureHelperWithSou
 ### Feed loss is an interruption
 
 The feed is attached while a live helper publishes the shared memory with its active flag set. When the
-feed goes away (Disable or a helper that exits), each running fake session
+feed goes away (Disable, a helper that exits, a browser stream with no frames), each running fake session
 posts `AVCaptureSessionWasInterruptedNotification` with reason
 `AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient`, and `isInterrupted` becomes YES.
 Preview layers clear their contents. When the feed returns, the session posts
