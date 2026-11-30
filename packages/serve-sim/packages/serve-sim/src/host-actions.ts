@@ -62,6 +62,7 @@ export class InvalidHostActionError extends Error {}
 const APPEARANCES = ["light", "dark"] as const;
 const PERMISSION_ACTIONS = ["grant", "revoke", "reset"] as const;
 const TOGGLE_VALUES = ["on", "off"] as const;
+const CAMERA_MIRROR_VALUES = ["auto", "on", "off"] as const;
 
 const Device = z
   .string()
@@ -282,19 +283,19 @@ const ACTION_SCHEMAS = {
     .discriminatedUnion("source", [
       z.object({
         udid: Device,
-        mirror: z.enum(["auto", "on", "off"]),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("file"),
         target: ConfinedPath,
       }),
       z.object({
         udid: Device,
-        mirror: z.enum(["auto", "on", "off"]),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("webcam"),
         target: Argument.optional(),
       }),
       z.object({
         udid: Device,
-        mirror: z.enum(["auto", "on", "off"]),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("placeholder"),
       }),
     ])
@@ -306,7 +307,7 @@ const ACTION_SCHEMAS = {
       keepUpload: true,
     }),
   "camera.mirror": z
-    .object({ udid: Device, value: z.enum(["auto", "on", "off"]) })
+    .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
   "permissions.set": z
