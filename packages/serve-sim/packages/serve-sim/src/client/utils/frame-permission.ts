@@ -1,4 +1,4 @@
-type FramePermission = "clipboard-read";
+export type FramePermission = "camera" | "clipboard-read";
 
 type PermissionsPolicy = { allowsFeature(feature: string): boolean };
 type PolicyDocument = Document & {
@@ -9,6 +9,13 @@ type PolicyDocument = Document & {
 function framePolicy(): PermissionsPolicy | undefined {
   const doc: PolicyDocument = document;
   return doc.permissionsPolicy ?? doc.featurePolicy;
+}
+
+/** True when this page is framed and the embedding page has not granted the permission. */
+export function framePolicyBlocks(permission: FramePermission): boolean {
+  if (window.parent === window) return false;
+  const policy = framePolicy();
+  return policy ? !policy.allowsFeature(permission) : false;
 }
 
 /**
