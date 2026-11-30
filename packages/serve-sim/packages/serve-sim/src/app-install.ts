@@ -1,13 +1,16 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
   actionTimeoutMs,
   createSerialQueue,
   installAppInvocation,
+  redactHostPaths,
   runInvocation,
   serveSimInvocation,
   ensurePrivateDirAsync,
   type HostActionResult,
+  type Invocation,
 } from "./host-actions-utils";
 import { UPLOAD_DIR } from "./host-paths";
 
@@ -40,7 +43,7 @@ export async function installAppAsync(
     try {
       if (Date.now() < deadline) {
         await ensurePrivateDirAsync(UPLOAD_DIR);
-        const prepared = await runInvocation({
+        const prepared = await runPreparation({
           ...serveSimInvocation(serveSimBinPath, ["_prepare-app-install", path, directory]),
           timeoutMs: remaining(),
         });
@@ -88,4 +91,103 @@ async function readBundleIdAsync(app: string, timeoutMs: number): Promise<string
     timeoutMs,
   });
   return read.exitCode === 0 ? read.stdout.trim() : undefined;
+}
+
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+/** Process groups of running preparations. Each dies with its action or with this process. */
+const preparations = new Set<number>();
+let reaping = false;
+
+function killGroup(group: number) {
+  try {
+    process.kill(-group, "SIGKILL");
+  } catch {
+    // The group has already exited.
+  }
+}
+
+function killPreparations() {
+  for (const group of preparations) killGroup(group);
+}
+
+function onSignal(signal: NodeJS.Signals) {
+  killPreparations();
+  // Another handler, such as the CLI's, shuts down and exits. Without one, keep the default exit.
+  if (process.listenerCount(signal) > 1) return;
+  for (const other of SIGNALS) process.removeListener(other, onSignal);
+  process.kill(process.pid, signal);
+}
+
+/** Waits up to 2 s until no process of the group is left, such as a plutil being killed. */
+async function groupGone(group: number) {
+  for (let tries = 0; tries < 200; tries++) {
+    try {
+      process.kill(-group, 0);
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/**
+ * Runs install preparation in its own process group, so a timeout, an exit, or a signal also
+ * kills the plutil it starts. Resolves only after the whole group is gone, so cleanup never runs
+ * next to a live child.
+ */
+// @ref LLP 0003#installing-a-simulator-app — preparation and its plutil die with the action
+function runPreparation({
+  file,
+  args,
+  timeoutMs,
+}: Invocation & { timeoutMs: number }): Promise<HostActionResult> {
+  if (!reaping) {
+    reaping = true;
+    process.on("exit", killPreparations);
+    for (const signal of SIGNALS) process.on(signal, onSignal);
+  }
+  return new Promise((resolve) => {
+    const child = spawn(file, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const group = child.pid;
+    if (group !== undefined) preparations.add(group);
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (stdout.length < 1024 ** 2) stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      if (stderr.length < 1024 ** 2) stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (group !== undefined) killGroup(group);
+    }, timeoutMs);
+    const finish = async (result: HostActionResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (group !== undefined) {
+        killGroup(group);
+        await groupGone(group);
+        preparations.delete(group);
+      }
+      resolve(result);
+    };
+    child.once("error", (error) => {
+      void finish({
+        stdout: "",
+        stderr: `spawn failed (${(error as NodeJS.ErrnoException).code})`,
+        exitCode: 1,
+      });
+    });
+    child.once("close", (code) => {
+      void finish(
+        timedOut
+          ? { stdout, stderr: "App preparation timed out.", exitCode: 1, timedOut: true }
+          : { stdout, stderr: redactHostPaths(stderr), exitCode: code ?? 1 },
+      );
+    });
+  });
 }

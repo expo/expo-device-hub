@@ -13,6 +13,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -133,7 +134,7 @@ test("finds a single app under wrapper folders but does not count nested watch a
   await app("Payload/Main.app/Watch/Watch.app");
   expect((await install(await archive("wrapper.tgz", ["Payload"]))).exitCode).toBe(0);
 });
-test("installs the root of a flat archive without a helper process and cleans up", async () => {
+test("installs the root of a flat archive and removes the extraction folder", async () => {
   const flat = await app("Flat.app");
   await writeFile(
     join(flat, "Info.plist"),
@@ -142,17 +143,77 @@ test("installs the root of a flat archive without a helper process and cleans up
   await app("Flat.app/Watch/Watch.app");
   const file = join(root, "flat.tgz");
   await create({ cwd: flat, file, gzip: true }, ["."]);
-  // Preparation reads the root Info.plist itself, so nothing can outlive a killed worker.
-  const marker = join(root, "flat-plutil-ran");
-  await withShimsAsync({ plutil: `#!/bin/sh\ntouch "${marker}"\nexit 1\n` }, async () => {
-    const result = await install(file);
-    expect(result.exitCode).toBe(0);
-    const installed = installedPath(result.stdout);
-    expect(installed).toEndWith("/App.app");
-    expect(existsSync(dirname(installed))).toBe(false);
-  });
-  expect(existsSync(marker)).toBe(false);
+  const result = await install(file);
+  expect(result.exitCode).toBe(0);
+  const installed = installedPath(result.stdout);
+  expect(installed).toEndWith("/App.app");
+  expect(existsSync(dirname(installed))).toBe(false);
 });
+test("a timeout kills the plutil that preparation started and removes the extraction folder", async () => {
+  const flat = await app("SlowPlist.app");
+  await writeFile(
+    join(flat, "Info.plist"),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
+  );
+  const file = join(root, "slow-plist.tgz");
+  await create({ cwd: flat, file, gzip: true }, ["."]);
+  const pidFile = join(root, "slow-plutil.pid");
+  const before = new Set(await readdir(UPLOAD_DIR));
+  // The stub becomes the plutil process and outlives any timer in the worker it runs under.
+  await withShimsAsync({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n` }, () =>
+    withActionTimeoutAsync(5000, async () => {
+      expect(await install(file)).toMatchObject({
+        exitCode: 1,
+        stderr: expect.stringContaining("timed out"),
+      });
+    }),
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  expect(() => process.kill(pid, 0)).toThrow();
+  const left = (await readdir(UPLOAD_DIR)).filter(
+    (name) => name.startsWith(".install-extract-") && !before.has(name),
+  );
+  expect(left).toEqual([]);
+}, 30_000);
+test("SIGINT to the serving process kills a running preparation and keeps the default exit", async () => {
+  const flat = await app("SigintPlist.app");
+  await writeFile(
+    join(flat, "Info.plist"),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
+  );
+  const file = join(root, "sigint-plist.tgz");
+  await create({ cwd: flat, file, gzip: true }, ["."]);
+  const pidFile = join(root, "sigint-plutil.pid");
+  const script = join(root, "serve.ts");
+  const module = fileURLToPath(new URL("../app-install.ts", import.meta.url));
+  await writeFile(
+    script,
+    `import { installAppAsync } from ${JSON.stringify(module)};\n` +
+      `void installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 60_000, ${JSON.stringify(BIN)});\n`,
+  );
+  const shims = installShims({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n` });
+  try {
+    const server = spawn("bun", [script], { stdio: "ignore" });
+    for (let tries = 0; !existsSync(pidFile) && tries < 400; tries++) await Bun.sleep(25);
+    const pid = Number(await readFile(pidFile, "utf8"));
+    const exited = new Promise((resolve) =>
+      server.once("exit", (_code, signal) => resolve(signal)),
+    );
+    server.kill("SIGINT");
+    expect(await exited).toBe("SIGINT");
+    for (let tries = 0; tries < 80; tries++) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return;
+      }
+      await Bun.sleep(25);
+    }
+    throw new Error("The plutil of the preparation outlived the serving process.");
+  } finally {
+    shims.restore();
+  }
+}, 30_000);
 test("rejects archives with zero or multiple app bundles", async () => {
   await writeFile(join(root, "readme"), "no app");
   expect(await install(await archive("empty.tgz", ["readme"]))).toMatchObject({

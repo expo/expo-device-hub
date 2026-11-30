@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import {
   link,
   mkdir,
@@ -19,7 +19,6 @@ import { gzipSync } from "node:zlib";
 import { Header } from "tar";
 import { prepareAppInstall } from "../app-install-worker";
 import { redactHostPaths } from "../host-actions-utils";
-import { installShims } from "./helpers";
 
 // Which bundle an archive installs. The rules match the EAS worker's `downloadBuildAsync`
 // (expo/eas-cli#4984), except that several apps are refused, not ranked, and dot folders
@@ -201,19 +200,6 @@ test("a root Info.plist larger than 1 MiB fails the install", async () => {
   );
 });
 
-test("preparation reads the root Info.plist without a helper process", async () => {
-  const marker = join(root, "plutil-ran");
-  const shims = installShims({ plutil: `#!/bin/sh\ntouch "${marker}"\nexit 1\n` });
-  try {
-    const app = await bundle("MyApp.app", "com.example.myapp");
-    await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
-    expect((await prepare(app, ["."])).app).toBe("App.app");
-    expect(existsSync(marker)).toBe(false);
-  } finally {
-    shims.restore();
-  }
-});
-
 test("macOS metadata and dot entries are never apps when another app exists", async () => {
   await bundle("MyApp.app", "com.example.myapp");
   // AppleDouble files and folders, as macOS tar and Archive Utility add them.
@@ -389,62 +375,134 @@ test("a move that would make a path too long fails before it moves anything", as
   expect(readdirSync(directory).sort()).toEqual(["Info.plist", name, "long"].sort());
 });
 
-test.each([
-  ["an incomplete nested dictionary", "<key>X</key><dict><key>a</key></dict>"],
-  ["an unknown value", "<key>X</key><bogus/>"],
-  ["an empty <data/>", "<key>X</key><data/>"],
-])(
-  "a flat archive whose root Info.plist has %s fails, not installs the watch app",
-  async (_label, extra) => {
-    const app = await bundle("MyApp.app", "com.example.myapp");
-    await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
-    const info = join(app, "Info.plist");
-    await writeFile(info, (await readFile(info, "utf8")).replace("</dict>", `${extra}</dict>`));
-    await expect(prepare(app, ["."])).rejects.toThrow(UNREADABLE);
-  },
-);
-
-test("a root Info.plist with an upper-case <STRING> fails, not installs the watch app", async () => {
-  const app = await bundle("MyApp.app", "com.example.myapp");
-  await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
-  await writeFile(
-    join(app, "Info.plist"),
-    xml("<key>CFBundlePackageType</key><STRING>APPL</STRING>"),
-  );
-  await expect(prepare(app, ["."])).rejects.toThrow(UNREADABLE);
-});
-
-test("a binary root Info.plist with a bad reference in another entry fails", async () => {
-  const app = await bundle("MyApp.app", "com.example.myapp");
-  await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
-  // {CFBundlePackageType: APPL, V: object 9, which does not exist}
-  const ascii = (text: string) =>
-    Buffer.concat([
-      Buffer.from(text.length < 15 ? [0x50 | text.length] : [0x5f, 0x10, text.length]),
-      Buffer.from(text),
-    ]);
-  const objects = [
-    Buffer.from([0xd2, 1, 2, 3, 9]),
-    ascii("CFBundlePackageType"),
-    ascii("V"),
-    ascii("APPL"),
-  ];
+/** A binary plist from objects; object 0 is the top. */
+function binaryPlist(objects: Buffer[], offsetSize = 1, refSize = 1) {
   const offsets: number[] = [];
   let next = 8;
   for (const object of objects) {
     offsets.push(next);
     next += object.length;
   }
+  const table = Buffer.alloc(offsets.length * offsetSize);
+  offsets.forEach((offset, i) => table.writeUIntBE(offset, i * offsetSize, offsetSize));
   const trailer = Buffer.alloc(32);
-  trailer[6] = 1;
-  trailer[7] = 1;
-  trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+  trailer[6] = offsetSize;
+  trailer[7] = refSize;
+  trailer.writeBigUInt64BE(BigInt(offsets.length), 8);
   trailer.writeBigUInt64BE(BigInt(next), 24);
-  await writeFile(
-    join(app, "Info.plist"),
-    Buffer.concat([Buffer.from("bplist00"), ...objects, Buffer.from(offsets), trailer]),
+  return Buffer.concat([Buffer.from("bplist00"), ...objects, table, trailer]);
+}
+const ascii = (text: string) =>
+  Buffer.concat([
+    Buffer.from(text.length < 15 ? [0x50 | text.length] : [0x5f, 0x10, text.length]),
+    Buffer.from(text),
+  ]);
+const APP = "<key>CFBundlePackageType</key><string>APPL</string>";
+
+/** A flat archive with a watch app, whose root Info.plist holds `info`. */
+async function flatWithWatch(info: string | Buffer) {
+  const app = await bundle("MyApp.app", "com.example.myapp");
+  await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
+  await writeFile(join(app, "Info.plist"), info);
+  return app;
+}
+
+// plutil refuses each of these, so the install fails instead of picking the watch app.
+test.each([
+  ["an incomplete nested dictionary", xml(`${APP}<key>X</key><dict><key>a</key></dict>`)],
+  ["an unknown value", xml(`${APP}<key>X</key><bogus/>`)],
+  ["an empty <data/>", xml(`${APP}<key>X</key><data/>`)],
+  ["an upper-case <STRING>", xml("<key>CFBundlePackageType</key><STRING>APPL</STRING>")],
+  [
+    "a bad binary reference in another entry",
+    binaryPlist([
+      Buffer.from([0xd2, 1, 2, 3, 9]),
+      ascii("CFBundlePackageType"),
+      ascii("V"),
+      ascii("APPL"),
+    ]),
+  ],
+])("a root Info.plist with %s fails the install", async (_label, info) => {
+  await expect(prepare(await flatWithWatch(info), ["."])).rejects.toThrow(UNREADABLE);
+});
+
+test.each([
+  ["an OpenStep plist", "{ CFBundlePackageType = APPL; }"],
+  ["an OpenStep string", "APPL"],
+])(
+  "a root Info.plist that is %s fails the install, though plutil reads it",
+  async (_label, info) => {
+    await expect(prepare(await flatWithWatch(info), ["."])).rejects.toThrow(UNREADABLE);
+  },
+);
+
+/** What the worker must do with a root Info.plist, from the host plutil's verdict. */
+function plutilOutcome(info: string | Buffer): "refuses" | "App.app" | "Watch/MyWatch.app" {
+  const file = join(root, "verdict.plist");
+  writeFileSync(file, info);
+  if (spawnSync("plutil", ["-lint", "-s", file]).status !== 0) return "refuses";
+  const read = spawnSync(
+    "plutil",
+    ["-extract", "CFBundlePackageType", "raw", "-expect", "string", "-n", "-o", "-", file],
+    { encoding: "utf8" },
   );
-  await expect(prepare(app, ["."])).rejects.toThrow(UNREADABLE);
+  return read.status === 0 && read.stdout === "APPL" ? "App.app" : "Watch/MyWatch.app";
+}
+
+// Cases where a hand-written reader and plutil disagreed. The worker follows plutil.
+const twoKeys = binaryPlist([
+  Buffer.from([0xd2, 1, 1, 2, 3]),
+  ascii("CFBundlePackageType"),
+  ascii("FMWK"),
+  ascii("APPL"),
+]);
+const objects256 = [Buffer.from([0xd1, 1, 2]), ascii("CFBundlePackageType"), ascii("APPL")];
+while (objects256.length < 256) objects256.push(Buffer.from([0x09]));
+test.each([
+  [
+    "a reference with 8 digits",
+    xml("<key>CFBundlePackageType</key><string>&#00000065;PPL</string>"),
+  ],
+  [
+    "a reference with 9 digits",
+    xml("<key>CFBundlePackageType</key><string>&#000000065;PPL</string>"),
+  ],
+  [
+    "a reference with 20 digits",
+    xml("<key>CFBundlePackageType</key><string>&#99999999999999999999;</string>"),
+  ],
+  ["a <!--> comment start", xml(`<!-->${APP}<!-- x -->`)],
+  ["a <!--> comment start and CDATA", xml(`<!-->${APP}<![CDATA[-->]]>${APP}`)],
+  [
+    "an encoding inside standalone",
+    `<?xml version="1.0" standalone="encoding='bogus'"?><plist version="1.0"><dict>${APP}</dict></plist>`,
+  ],
+  [
+    "UTF-7 named inside standalone",
+    `<?xml version="1.0" standalone="encoding='utf-7'"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>AP+AFA-L</string></dict></plist>`,
+  ],
+  ["the key twice in XML", xml(`<key>CFBundlePackageType</key><string>FMWK</string>${APP}`)],
+  ["the key twice in binary", twoKeys],
+  ["256 binary objects with 1-byte references", binaryPlist(objects256, 2, 1)],
+  [
+    "a 1-byte offset table after byte 255",
+    binaryPlist([
+      Buffer.from([0xd1, 1, 2]),
+      ascii("CFBundlePackageType"),
+      ascii("APPL"),
+      Buffer.concat([Buffer.from([0x4f, 0x10, 240]), Buffer.alloc(240)]),
+    ]),
+  ],
+  ["UTF-16LE XML", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml(APP), "utf16le")])],
+  [
+    "UTF-16BE XML",
+    Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(xml(APP), "utf16le").swap16()]),
+  ],
+])("a root Info.plist with %s gets plutil's answer", async (_label, info) => {
+  const expected = plutilOutcome(info);
+  const prepared = prepare(await flatWithWatch(info), ["."]);
+  if (expected === "refuses") await expect(prepared).rejects.toThrow(UNREADABLE);
+  else expect((await prepared).app).toBe(expected);
 });
 
 /** A gzip tar from raw headers, so names can differ only in case or normalization. */
@@ -463,36 +521,68 @@ async function prepareEntries(
   return prepareAppInstall(archive, join(root, "extracted"));
 }
 
-test("a folder spelled in another case cannot hide an app in __MACOSX", async () => {
-  // macOS would put __macosx/Real.app inside __MACOSX/, where both searches skip it.
-  await expect(
-    prepareEntries([
-      ["__MACOSX/", "Directory"],
-      ["__macosx/Real.app/Info.plist", "File", plist({ CFBundlePackageType: "APPL" })],
-      [".build/Fallback.app/Info.plist", "File", plist({ CFBundlePackageType: "APPL" })],
-    ]),
-  ).rejects.toThrow("App archive contains conflicting entries.");
-});
+/** Whether this volume treats two names as one. */
+function collide(first: string, second: string) {
+  const probe = join(root, `probe-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(join(probe, first), { recursive: true });
+  return existsSync(join(probe, second));
+}
 
+const INFO = plist({ CFBundlePackageType: "APPL" });
 test.each([
-  ["decomposed, then composed", "Ké", "Ké"],
-  ["composed, then decomposed", "Ké", "Ké"],
+  ["case", "__MACOSX", "__macosx"],
+  ["composed and decomposed accents", "Ké", "Ké"],
   ["a Kelvin sign", "Key", "Key"],
   ["ß and ss", "Straße", "Strasse"],
-])("names that differ only by %s are refused", async (_label, first, second) => {
-  await expect(
-    prepareEntries([
+  ["ß and ẞ", "Straße", "Straẞe"],
+  // Names that a wide Unicode fold would join, but APFS keeps apart.
+  ["a superscript digit", "x²", "x2"],
+  ["full-width and ASCII", "Ａ", "A"],
+  ["a dotless i", "ı", "i"],
+  ["half-width and full-width katakana", "ｱ", "ア"],
+  ["a circled digit", "icon①", "icon1"],
+])(
+  "folders that differ by %s conflict only when the volume joins them",
+  async (_label, first, second) => {
+    // A folder of each spelling, the second holding the app, as in `__macosx/Real.app`.
+    const prepared = prepareEntries([
       [`${first}/`, "Directory"],
-      [`${second}/MyApp.app/Info.plist`, "File", plist({ CFBundlePackageType: "APPL" })],
-    ]),
-  ).rejects.toThrow("App archive contains conflicting entries.");
-});
+      [`${second}/MyApp.app/Info.plist`, "File", INFO],
+    ]);
+    if (collide(first, second))
+      await expect(prepared).rejects.toThrow("App archive contains conflicting entries.");
+    else expect(relative(join(root, "extracted"), await prepared)).toBe(`${second}/MyApp.app`);
+  },
+);
+
+test.each([
+  ["a superscript digit", "x².png", "x2.png"],
+  ["full-width and ASCII", "Ａ.txt", "A.txt"],
+  ["case", "Foo.dat", "foo.dat"],
+  ["ẞ and ss", "ẞ", "ss"],
+])(
+  "files that differ by %s conflict only when the volume joins them",
+  async (_label, first, second) => {
+    const prepared = prepareEntries([
+      ["MyApp.app/Info.plist", "File", INFO],
+      [`MyApp.app/${first}`, "File", "first"],
+      [`MyApp.app/${second}`, "File", "second"],
+    ]);
+    if (collide(first, second))
+      await expect(prepared).rejects.toThrow("App archive contains conflicting entries.");
+    else {
+      const app = await prepared;
+      expect(await readFile(join(app, first), "utf8")).toBe("first");
+      expect(await readFile(join(app, second), "utf8")).toBe("second");
+    }
+  },
+);
 
 test("the same spelling twice is not a conflict", async () => {
   const app = await prepareEntries([
     ["Ké/", "Directory"],
     ["Ké/", "Directory"],
-    ["Ké/MyApp.app/Info.plist", "File", plist({ CFBundlePackageType: "APPL" })],
+    ["Ké/MyApp.app/Info.plist", "File", INFO],
   ]);
   expect(relative(join(root, "extracted"), app)).toBe("Ké/MyApp.app");
 });
