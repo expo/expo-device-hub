@@ -12,6 +12,7 @@ import {
   symlinkSync,
   linkSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join, posix } from "node:path";
 import { ReadableStream, DecompressionStream } from "node:stream/web";
 import { untar, TarTypeFlag, streamToAsyncIterable } from "multitars";
@@ -19,18 +20,10 @@ import { appArchiveHeaders } from "./app-archive-headers";
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./app-install-format";
 import { resolveAppSourceLink, type AppSourceLink } from "./app-source-links";
 import { redactHostPaths } from "./host-actions-utils";
-import { InfoPlistError, infoPlistPackageType } from "./info-plist-package-type";
 
 const MAX_BYTES = 2 * 1024 ** 3;
 const MAX_ENTRIES = 100_000;
 type ArchiveLink = AppSourceLink & { name: string };
-
-/**
- * A name as APFS may compare it. The default macOS volume is case-insensitive and
- * normalization-insensitive, and it also matches `ß` with `ss` and `ﬁ` with `fi`. This fold is
- * at least as wide, so two spellings it joins are refused, never merged on disk.
- */
-const fold = (path: string) => path.normalize("NFKD").toUpperCase().toLowerCase().normalize("NFKD");
 
 function safePath(name: string): boolean {
   return (
@@ -98,7 +91,7 @@ const UNREADABLE_INFO_PLIST =
 /**
  * True when the extraction root holds an app's contents, as in `tar -C MyApp.app .`: its
  * Info.plist has the string `CFBundlePackageType` `APPL`, as the EAS worker requires. A root
- * Info.plist that cannot be read fails the install; a guess could install a nested app.
+ * Info.plist that plutil refuses fails the install; a search could install a nested app.
  */
 function isAppBundle(directory: string): boolean {
   let fd: number;
@@ -121,15 +114,49 @@ function isAppBundle(directory: string): boolean {
       if (!count) throw new Error(UNREADABLE_INFO_PLIST);
       read += count;
     }
-    try {
-      return infoPlistPackageType(data) === "APPL";
-    } catch (error) {
-      if (error instanceof InfoPlistError) throw new Error(UNREADABLE_INFO_PLIST);
-      throw error;
-    }
+    // XML or binary only: plutil also reads OpenStep text, which no app build writes.
+    if (!isXmlOrBinary(data)) throw new Error(UNREADABLE_INFO_PLIST);
+    return plutilPackageType(data) === "APPL";
   } finally {
     closeSync(fd);
   }
+}
+
+/** A binary plist, or text that starts with `<` after a byte order mark and whitespace. */
+function isXmlOrBinary(data: Buffer): boolean {
+  let text = data.toString("latin1", 0, 64);
+  if (text.startsWith("bplist")) return true;
+  const bom = ["\xef\xbb\xbf", "\xff\xfe", "\xfe\xff"].find((mark) => text.startsWith(mark));
+  if (bom) text = text.slice(bom.length);
+  // UTF-16 puts a NUL byte next to each ASCII character.
+  return text.replaceAll("\0", "").trimStart().startsWith("<");
+}
+
+/**
+ * plutil checks the whole plist and reads `CFBundlePackageType` as macOS does. It gets the bytes
+ * on stdin, so it opens no path in the extraction folder. The parent runs this worker in its own
+ * process group and kills the group on timeout or shutdown, so plutil cannot outlive the action.
+ */
+// @ref LLP 0003#installing-a-simulator-app — plutil decides, on stdin, inside the killable group
+function plutilPackageType(data: Buffer): string | null {
+  const plutil = (args: string[]) => {
+    const run = spawnSync("plutil", [...args, "-"], { input: data, timeout: 30_000 });
+    if (run.error || run.signal)
+      throw new Error("plutil could not check the Info.plist at the root of the app archive.");
+    return run;
+  };
+  if (plutil(["-lint", "-s"]).status !== 0) throw new Error(UNREADABLE_INFO_PLIST);
+  const read = plutil([
+    "-extract",
+    "CFBundlePackageType",
+    "raw",
+    "-expect",
+    "string",
+    "-n",
+    "-o",
+    "-",
+  ]);
+  return read.status === 0 ? read.stdout.toString() : null;
 }
 
 /** The longest path below `directory`, relative to it, in bytes, with the names on disk. */
@@ -205,12 +232,27 @@ export async function prepareAppInstall(path: string, directory: string): Promis
     }
     const links = new Map<string, ArchiveLink>();
     const names = new Map<string, TarTypeFlag>();
-    // @ref LLP 0003#installing-a-simulator-app — one spelling per name, so archive names are disk names
-    const spellings = new Map<string, string>();
-    const claim = (path: string) => {
-      const spelled = spellings.get(fold(path));
-      if (spelled === undefined) spellings.set(fold(path), path);
-      else if (spelled !== path) throw new Error("App archive contains conflicting entries.");
+    // The extraction folder is new and private. A folder or file that already exists under a new
+    // spelling is another spelling of an earlier entry, so the file system decides what collides.
+    // @ref LLP 0003#installing-a-simulator-app — refuse names the volume treats as one
+    const conflict = (error: unknown) =>
+      (error as NodeJS.ErrnoException).code === "EEXIST"
+        ? new Error("App archive contains conflicting entries.")
+        : error;
+    const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    // Each folder is made once, without `recursive`, under its exact archive spelling.
+    const made = new Set<string>([""]);
+    const makeFolder = (path: string) => {
+      const missing: string[] = [];
+      for (let folder = path; !made.has(folder); folder = parentOf(folder)) missing.push(folder);
+      for (const folder of missing.reverse()) {
+        try {
+          mkdirSync(join(directory, folder), { mode: 0o700 });
+        } catch (error) {
+          throw conflict(error);
+        }
+        made.add(folder);
+      }
     };
     const paths = new Map<string, boolean>([["", true]]);
     let bytes = 0,
@@ -256,14 +298,12 @@ export async function prepareAppInstall(path: string, directory: string): Promis
         )
           throw new Error("App archive contains conflicting entries.");
         names.set(normalized, entry.typeflag);
-        claim(normalized);
         const components = normalized.split("/");
         components.pop();
         while (components.length) {
           const parent = components.join("/");
           if (paths.get(parent) === false)
             throw new Error("App archive contains conflicting entries.");
-          claim(parent);
           paths.set(parent, true);
           components.pop();
         }
@@ -283,20 +323,25 @@ export async function prepareAppInstall(path: string, directory: string): Promis
           });
           // Reserve every parent before links exist. Filesystem aliases of a
           // required folder must collide instead of redirecting later writes.
-          mkdirSync(posix.dirname(destination), { recursive: true, mode: 0o700 });
+          makeFolder(parentOf(normalized));
           continue;
         }
         if (entry.typeflag === TarTypeFlag.DIRECTORY) {
-          mkdirSync(destination, { recursive: true, mode: 0o700 });
+          makeFolder(normalized);
           continue;
         }
-        mkdirSync(posix.dirname(destination), { recursive: true, mode: 0o700 });
+        makeFolder(parentOf(normalized));
         const mode = (entry.mode & 0o700) | 0o600;
-        const output = openSync(
-          destination,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-          mode,
-        );
+        let output: number;
+        try {
+          output = openSync(
+            destination,
+            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+            mode,
+          );
+        } catch (error) {
+          throw conflict(error);
+        }
         try {
           for await (const chunk of streamToAsyncIterable(entry.stream())) {
             let written = 0;

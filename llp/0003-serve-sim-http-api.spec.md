@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-11-30 (`app.install` chooses the app in an archive like the EAS worker, reads the root Info.plist in the worker, and refuses name aliases; Claude Code, directed by Krystof Woldrich), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-11-30 (`app.install` chooses the app in an archive like the EAS worker, checks the root Info.plist with plutil in a killable process group, and lets the file system detect name aliases; Claude Code, directed by Krystof Woldrich), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -605,21 +605,24 @@ is the app, even when it contains a nested `Watch/*.app` or `AppClips/*.app`. Th
 is the app when its `Info.plist` has `CFBundlePackageType` equal to the string `APPL`,
 exactly, as in the EAS worker.
 
-The worker reads the root `Info.plist` itself, so no helper process can outlive the
-action [observed: `info-plist-package-type.ts`]. It reads XML plists (UTF-8, or UTF-16
-with a byte order mark) and `bplist00` binary plists. It checks the whole plist first,
-with bounded work: it reads each binary object once, however many references point to
-it. A root `Info.plist` that `plutil -lint` refuses fails here too; a differential fuzz
-against `plutil` found no exception [observed: `info-plist-package-type.test.ts`,
-2026-11-30]. The reader also refuses some plists that `plutil` reads:
-`CFBundlePackageType` twice in the top-level dictionary (`plutil` takes the last key in
-XML and the first in binary), text, processing instructions or a second value around
-the `<plist>` element, OpenStep and JSON plists, `bplist0x` other than `bplist00`,
-declared encodings other than UTF-8 and UTF-16, XML 1.1, more than 254 nested
-containers, and lenient integer, real, date and Base64 forms such as `0x10`, `nan`, or
-`A`. A root `Info.plist` that the reader refuses, or that is larger than 1 MiB, fails
-the install with a clear error. The EAS worker searches instead, but a search could
-install a nested app.
+`plutil` decides whether the root is the app. The worker reads the root `Info.plist`
+(a regular file of at most 1 MiB that starts as XML or as a binary plist) and gives its
+bytes to `plutil` on stdin, so `plutil` opens no path in the extraction folder. A root
+`Info.plist` that `plutil -lint` refuses fails the install with a clear error; the EAS
+worker searches instead, but a search could install a nested app. A valid plist without
+the string `APPL` leads to the search. `plutil` reads OpenStep plists, but no app build
+writes them, so the worker refuses them before it runs `plutil`; `plutil -lint` itself
+refuses JSON. With `CFBundlePackageType` twice in the top-level dictionary, `plutil` and so
+the worker use the last key in XML and the first in binary [observed: `plutilPackageType` in
+`app-install-worker.ts`, `app-archive-selection.test.ts`]. The EAS worker reads the plist with
+the `plist` and `bplist-parser` packages instead [observed: `downloadBuild.ts` imports].
+
+The parent starts the preparation worker in its own process group. On timeout it kills the
+whole group, then waits until no process of the group is left before cleanup removes the
+extraction folder. On exit, and on SIGINT, SIGTERM, or SIGHUP, it kills running groups too.
+When no other handler is registered for the signal, it then re-raises it, so Ctrl-C still
+stops the process. So a `plutil` that the worker starts cannot outlive the action
+[observed: `runPreparation` in `app-install.ts`, `app-install.test.ts`].
 
 simctl needs a folder named `*.app`, and the parent accepts only paths in the
 extraction folder, so the worker moves the root entries into a new `App.app` folder
@@ -708,10 +711,13 @@ including abandoned extraction trees, and exempts live extractions from age prun
 
 Links are resolved against exact entry metadata as a complete graph before creation, independently of archive
 order. All parent directories are created before any links, so case or Unicode aliases cannot redirect
-later writes. Entries through link paths and conflicting entries are rejected. Two entries whose
-names differ only in case, Unicode normalization, or other folding that APFS applies, such as
-`ß` and `ss`, are conflicting entries, so each name on disk has its spelling in the archive
-[observed: `fold` in `app-install-worker.ts`].
+later writes. Entries through link paths and conflicting entries are rejected. The extraction folder is
+new and private, so the worker makes each folder once, without `recursive`, under its exact
+archive spelling, and creates files exclusively. When the volume reports that a folder or file
+already exists under a new spelling, for example a case or Unicode variant, the entries
+conflict. So the file system, not a guess about its folding, decides which spellings are one,
+and each name on disk has its spelling in the archive [observed: `makeFolder` in
+`app-install-worker.ts`].
 Directories remain owner-only, and executable owner bits are preserved. The
 uploaded source remains until the client removes it with `upload.remove`.
 
