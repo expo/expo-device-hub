@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-11-30 (`app.install` chooses the app in an archive like the EAS worker; Claude Code, directed by Krystof Woldrich), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-11-30 (`app.install` chooses the app in an archive like the EAS worker, reads the root Info.plist in the worker, and refuses name aliases; Claude Code, directed by Krystof Woldrich), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -602,26 +602,43 @@ The preparation worker chooses the app in an archive like the EAS worker's
 `downloadBuildAsync` [observed: expo/eas-cli#4984 at `bfb05de`, `downloadBuild.ts`].
 When the archive root holds the bundle contents, as in `tar -C MyApp.app .`, the root
 is the app, even when it contains a nested `Watch/*.app` or `AppClips/*.app`. The root
-counts as a bundle when its `Info.plist` has the string `CFBundlePackageType` equal to
-`APPL`, exactly, as in the EAS worker. The worker parses XML and binary plists itself,
-so no helper process can outlive the action [observed: `info-plist-package-type.ts`].
-Other formats, JSON included, are unreadable. A root `Info.plist` that is unreadable or
-larger than 1 MiB fails the install. The EAS worker searches instead, but that could
-install a nested app. simctl needs a folder named `*.app`, and the parent accepts only
-paths in the extraction folder, so the worker moves the root entries into a new
-`App.app` folder there (`App-1.app` and so on when an entry has that name). Links stay
-valid because they resolve inside the root. When the new folder would make a path longer
-than the 1023 bytes macOS allows, the install fails before anything moves.
+is the app when its `Info.plist` has `CFBundlePackageType` equal to the string `APPL`,
+exactly, as in the EAS worker.
+
+The worker reads the root `Info.plist` itself, so no helper process can outlive the
+action [observed: `info-plist-package-type.ts`]. It reads XML plists (UTF-8, or UTF-16
+with a byte order mark) and `bplist00` binary plists. It checks the whole plist first,
+with bounded work: it reads each binary object once, however many references point to
+it. A root `Info.plist` that `plutil -lint` refuses fails here too; a differential fuzz
+against `plutil` found no exception [observed: `info-plist-package-type.test.ts`,
+2026-11-30]. The reader also refuses some plists that `plutil` reads:
+`CFBundlePackageType` twice in the top-level dictionary (`plutil` takes the last key in
+XML and the first in binary), text, processing instructions or a second value around
+the `<plist>` element, OpenStep and JSON plists, `bplist0x` other than `bplist00`,
+declared encodings other than UTF-8 and UTF-16, XML 1.1, more than 254 nested
+containers, and lenient integer, real, date and Base64 forms such as `0x10`, `nan`, or
+`A`. A root `Info.plist` that the reader refuses, or that is larger than 1 MiB, fails
+the install with a clear error. The EAS worker searches instead, but a search could
+install a nested app.
+
+simctl needs a folder named `*.app`, and the parent accepts only paths in the
+extraction folder, so the worker moves the root entries into a new `App.app` folder
+there (`App-1.app` and so on when an entry has that name). Links stay valid because they
+resolve inside the root. Before it moves anything, the worker measures the longest path
+with the names as they are on disk. When `App.app/` would make that path longer than the
+1023 bytes macOS allows, the install fails.
 
 Otherwise the archive must contain exactly one `.app` directory outside other `.app`
 bundles. Links and files named `*.app` do not count. Like the EAS worker, the search
 skips dot entries and `__MACOSX` folders. When it finds nothing, it searches again inside
 dot folders such as `.build/`, as serve-sim did before, still skipping AppleDouble `._*`
-entries and `__MACOSX`. So an archive with only `__MACOSX/MyApp.app` has no app. Unlike
-the EAS worker, which takes the first match by depth and name, serve-sim refuses an
-archive with several apps, because it would install and open a guess. The error lists up
-to three of them in the EAS order, without control characters and at most 60 characters
-each [observed: `app-install-worker.ts`, `app-archive-selection.test.ts`].
+entries and `__MACOSX`. So an archive whose only app is in `__MACOSX/` or in a `._*`
+folder has no app. Unlike the EAS worker, which takes the first match by depth and name,
+serve-sim refuses an archive with several apps, because it would install and open a
+guess. The error quotes up to three of them in the EAS order. It replaces control,
+format and line separator characters, keeps at most 60 characters of each name, and
+escapes slashes when a name would read as a host path, so redaction keeps it intact
+[observed: `app-install-worker.ts`, `app-archive-selection.test.ts`].
 
 Unlike the EAS worker, serve-sim still extracts AppleDouble `._*` files and `__MACOSX`
 folders, so they reach the installed bundle. On iOS 26.5, `simctl install` accepts them
@@ -691,7 +708,10 @@ including abandoned extraction trees, and exempts live extractions from age prun
 
 Links are resolved against exact entry metadata as a complete graph before creation, independently of archive
 order. All parent directories are created before any links, so case or Unicode aliases cannot redirect
-later writes. Entries through link paths and conflicting entries are rejected.
+later writes. Entries through link paths and conflicting entries are rejected. Two entries whose
+names differ only in case, Unicode normalization, or other folding that APFS applies, such as
+`ß` and `ss`, are conflicting entries, so each name on disk has its spelling in the archive
+[observed: `fold` in `app-install-worker.ts`].
 Directories remain owner-only, and executable owner bits are preserved. The
 uploaded source remains until the client removes it with `upload.remove`.
 

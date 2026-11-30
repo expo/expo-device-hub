@@ -18,11 +18,19 @@ import { untar, TarTypeFlag, streamToAsyncIterable } from "multitars";
 import { appArchiveHeaders } from "./app-archive-headers";
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./app-install-format";
 import { resolveAppSourceLink, type AppSourceLink } from "./app-source-links";
+import { redactHostPaths } from "./host-actions-utils";
 import { InfoPlistError, infoPlistPackageType } from "./info-plist-package-type";
 
 const MAX_BYTES = 2 * 1024 ** 3;
 const MAX_ENTRIES = 100_000;
 type ArchiveLink = AppSourceLink & { name: string };
+
+/**
+ * A name as APFS may compare it. The default macOS volume is case-insensitive and
+ * normalization-insensitive, and it also matches `ß` with `ss` and `ﬁ` with `fi`. This fold is
+ * at least as wide, so two spellings it joins are refused, never merged on disk.
+ */
+const fold = (path: string) => path.normalize("NFKD").toUpperCase().toLowerCase().normalize("NFKD");
 
 function safePath(name: string): boolean {
   return (
@@ -55,10 +63,16 @@ function compareRelativePaths(a: string, b: string): number {
   return 0;
 }
 
-/** Archive names in an error the drop UI shows as is: no control characters, bounded length. */
+/**
+ * An archive path for an error the drop UI shows as is: quoted, with control, format and line
+ * separator characters replaced, at most 60 characters, and unchanged by host path redaction.
+ */
 function displayName(path: string): string {
-  const characters = Array.from(path.replace(/[\p{Cc}\p{Cf}]/gu, "?"));
-  return characters.length > 60 ? `…${characters.slice(-59).join("")}` : characters.join("");
+  const characters = Array.from(path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "?"));
+  const short = characters.length > 60 ? `…${characters.slice(-59).join("")}` : characters.join("");
+  const quoted = `"${short.replace(/[\\"]/g, "\\$&")}"`;
+  // A name such as `Payload/var/folders/x.app` must not read as a host path.
+  return redactHostPaths(quoted) === quoted ? quoted : quoted.replaceAll("/", "\\/");
 }
 
 function chooseApp(directory: string): string {
@@ -116,6 +130,18 @@ function isAppBundle(directory: string): boolean {
   } finally {
     closeSync(fd);
   }
+}
+
+/** The longest path below `directory`, relative to it, in bytes, with the names on disk. */
+function longestPathBytes(directory: string, relative = ""): number {
+  let longest = 0;
+  for (const entry of readdirSync(join(directory, relative), { withFileTypes: true })) {
+    const path = relative ? `${relative}/${entry.name}` : entry.name;
+    longest = Math.max(longest, Buffer.byteLength(path));
+    // Links are not followed: they resolve inside the root, where their targets are counted.
+    if (entry.isDirectory()) longest = Math.max(longest, longestPathBytes(directory, path));
+  }
+  return longest;
 }
 
 // macOS PATH_MAX is 1024 bytes, including the terminating NUL.
@@ -179,6 +205,13 @@ export async function prepareAppInstall(path: string, directory: string): Promis
     }
     const links = new Map<string, ArchiveLink>();
     const names = new Map<string, TarTypeFlag>();
+    // @ref LLP 0003#installing-a-simulator-app — one spelling per name, so archive names are disk names
+    const spellings = new Map<string, string>();
+    const claim = (path: string) => {
+      const spelled = spellings.get(fold(path));
+      if (spelled === undefined) spellings.set(fold(path), path);
+      else if (spelled !== path) throw new Error("App archive contains conflicting entries.");
+    };
     const paths = new Map<string, boolean>([["", true]]);
     let bytes = 0,
       entries = 0;
@@ -223,12 +256,14 @@ export async function prepareAppInstall(path: string, directory: string): Promis
         )
           throw new Error("App archive contains conflicting entries.");
         names.set(normalized, entry.typeflag);
+        claim(normalized);
         const components = normalized.split("/");
         components.pop();
         while (components.length) {
           const parent = components.join("/");
           if (paths.get(parent) === false)
             throw new Error("App archive contains conflicting entries.");
+          claim(parent);
           paths.set(parent, true);
           components.pop();
         }
@@ -308,11 +343,7 @@ export async function prepareAppInstall(path: string, directory: string): Promis
       }
     }
     // @ref LLP 0003#installing-a-simulator-app — pick the app like the EAS worker, but refuse several
-    if (isAppBundle(directory)) {
-      let longest = 0;
-      for (const name of names.keys()) longest = Math.max(longest, Buffer.byteLength(name));
-      return moveRootIntoBundle(directory, longest);
-    }
+    if (isAppBundle(directory)) return moveRootIntoBundle(directory, longestPathBytes(directory));
     return chooseApp(directory);
   } finally {
     closeSync(fd);

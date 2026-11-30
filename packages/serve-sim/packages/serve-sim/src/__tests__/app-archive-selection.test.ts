@@ -15,7 +15,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { create } from "tar";
+import { gzipSync } from "node:zlib";
+import { Header } from "tar";
 import { prepareAppInstall } from "../app-install-worker";
+import { redactHostPaths } from "../host-actions-utils";
 import { installShims } from "./helpers";
 
 // Which bundle an archive installs. The rules match the EAS worker's `downloadBuildAsync`
@@ -259,17 +262,21 @@ test("files and links named like an app are not candidates", async () => {
 });
 
 test.each([
-  ["two top-level apps", ["B.app", "A.app"], "2 .app bundles (A.app, B.app)"],
-  ["apps at different depths", ["Payload/A.app", "B.app"], "2 .app bundles (B.app, Payload/A.app)"],
+  ["two top-level apps", ["B.app", "A.app"], '2 .app bundles ("A.app", "B.app")'],
+  [
+    "apps at different depths",
+    ["Payload/A.app", "B.app"],
+    '2 .app bundles ("B.app", "Payload/A.app")',
+  ],
   [
     "more apps than the message lists",
     ["E.app", "D.app", "C.app", "B.app", "A.app"],
-    "5 .app bundles (A.app, B.app, C.app, …)",
+    '5 .app bundles ("A.app", "B.app", "C.app", …)',
   ],
   [
     "two apps in dot folders",
     [".build/A.app", ".build/B.app"],
-    "2 .app bundles (.build/A.app, .build/B.app)",
+    '2 .app bundles (".build/A.app", ".build/B.app")',
   ],
 ])("an archive with %s is refused", async (_label, paths, listed) => {
   for (const path of paths) await bundle(path, `com.example.${path.replace(/\W/g, "")}`);
@@ -278,13 +285,38 @@ test.each([
   );
 });
 
-test("the refusal names stay short and printable", async () => {
+test("the refusal names stay short, printable, quoted, and intact after redaction", async () => {
   const long = `${"Long".repeat(20)}.app`;
   await bundle(long, "com.example.long");
-  await bundle("Bad\nName‮.app", "com.example.bad");
-  await expect(prepare(source, readdirSync(source))).rejects.toThrow(
-    `App archive contains 2 .app bundles (Bad?Name?.app, …${long.slice(-59)}). Keep one.`,
+  await bundle("Bad\nName‮ .app", "com.example.bad");
+  // Names that read as several entries or as prose.
+  await bundle("A.app, B.app", "com.example.comma");
+  await bundle('Q"(x).app', "com.example.quote");
+  const failure = await prepare(source, readdirSync(source)).catch((error: Error) => error);
+  const message = (failure as Error).message;
+  expect(message).toBe(
+    `App archive contains 4 .app bundles ("A.app, B.app", "Bad?Name??.app", "…${long.slice(-59)}", …). Keep one.`,
   );
+  expect(redactHostPaths(message)).toBe(message);
+});
+
+test("a quote in a name is escaped", async () => {
+  await bundle('Q"(x).app', "com.example.quote");
+  await bundle("R.app", "com.example.r");
+  await expect(prepare(source, readdirSync(source))).rejects.toThrow(
+    'App archive contains 2 .app bundles ("Q\\"(x).app", "R.app"). Keep one.',
+  );
+});
+
+test("a name that looks like a host path survives redaction", async () => {
+  await bundle("Payload/var/folders/x/V.app", "com.example.tmp");
+  await bundle("W.app", "com.example.w");
+  const failure = await prepare(source, readdirSync(source)).catch((error: Error) => error);
+  const message = (failure as Error).message;
+  expect(message).toBe(
+    'App archive contains 2 .app bundles ("W.app", "Payload\\/var\\/folders\\/x\\/V.app"). Keep one.',
+  );
+  expect(redactHostPaths(message)).toBe(message);
 });
 
 test("the root bundle keeps its links and does not reuse an entry's name", async () => {
@@ -355,4 +387,112 @@ test("a move that would make a path too long fails before it moves anything", as
     "App archive contains a path that is too long to install.",
   );
   expect(readdirSync(directory).sort()).toEqual(["Info.plist", name, "long"].sort());
+});
+
+test.each([
+  ["an incomplete nested dictionary", "<key>X</key><dict><key>a</key></dict>"],
+  ["an unknown value", "<key>X</key><bogus/>"],
+  ["an empty <data/>", "<key>X</key><data/>"],
+])(
+  "a flat archive whose root Info.plist has %s fails, not installs the watch app",
+  async (_label, extra) => {
+    const app = await bundle("MyApp.app", "com.example.myapp");
+    await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
+    const info = join(app, "Info.plist");
+    await writeFile(info, (await readFile(info, "utf8")).replace("</dict>", `${extra}</dict>`));
+    await expect(prepare(app, ["."])).rejects.toThrow(UNREADABLE);
+  },
+);
+
+test("a root Info.plist with an upper-case <STRING> fails, not installs the watch app", async () => {
+  const app = await bundle("MyApp.app", "com.example.myapp");
+  await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
+  await writeFile(
+    join(app, "Info.plist"),
+    xml("<key>CFBundlePackageType</key><STRING>APPL</STRING>"),
+  );
+  await expect(prepare(app, ["."])).rejects.toThrow(UNREADABLE);
+});
+
+test("a binary root Info.plist with a bad reference in another entry fails", async () => {
+  const app = await bundle("MyApp.app", "com.example.myapp");
+  await bundle("MyApp.app/Watch/MyWatch.app", "com.example.myapp.watchkitapp");
+  // {CFBundlePackageType: APPL, V: object 9, which does not exist}
+  const ascii = (text: string) =>
+    Buffer.concat([
+      Buffer.from(text.length < 15 ? [0x50 | text.length] : [0x5f, 0x10, text.length]),
+      Buffer.from(text),
+    ]);
+  const objects = [
+    Buffer.from([0xd2, 1, 2, 3, 9]),
+    ascii("CFBundlePackageType"),
+    ascii("V"),
+    ascii("APPL"),
+  ];
+  const offsets: number[] = [];
+  let next = 8;
+  for (const object of objects) {
+    offsets.push(next);
+    next += object.length;
+  }
+  const trailer = Buffer.alloc(32);
+  trailer[6] = 1;
+  trailer[7] = 1;
+  trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+  trailer.writeBigUInt64BE(BigInt(next), 24);
+  await writeFile(
+    join(app, "Info.plist"),
+    Buffer.concat([Buffer.from("bplist00"), ...objects, Buffer.from(offsets), trailer]),
+  );
+  await expect(prepare(app, ["."])).rejects.toThrow(UNREADABLE);
+});
+
+/** A gzip tar from raw headers, so names can differ only in case or normalization. */
+async function prepareEntries(
+  entries: [name: string, type: "File" | "Directory", body?: string][],
+) {
+  const blocks = entries.flatMap(([name, type, body = ""]) => {
+    const header = new Header({ path: name, type, size: Buffer.byteLength(body), mode: 0o755 });
+    header.encode();
+    const padded = Buffer.alloc(Math.ceil(Buffer.byteLength(body) / 512) * 512);
+    padded.write(body);
+    return [Buffer.from(header.block!), padded];
+  });
+  const archive = join(root, "raw.tgz");
+  await writeFile(archive, gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)])));
+  return prepareAppInstall(archive, join(root, "extracted"));
+}
+
+test("a folder spelled in another case cannot hide an app in __MACOSX", async () => {
+  // macOS would put __macosx/Real.app inside __MACOSX/, where both searches skip it.
+  await expect(
+    prepareEntries([
+      ["__MACOSX/", "Directory"],
+      ["__macosx/Real.app/Info.plist", "File", plist({ CFBundlePackageType: "APPL" })],
+      [".build/Fallback.app/Info.plist", "File", plist({ CFBundlePackageType: "APPL" })],
+    ]),
+  ).rejects.toThrow("App archive contains conflicting entries.");
+});
+
+test.each([
+  ["decomposed, then composed", "Ké", "Ké"],
+  ["composed, then decomposed", "Ké", "Ké"],
+  ["a Kelvin sign", "Key", "Key"],
+  ["ß and ss", "Straße", "Strasse"],
+])("names that differ only by %s are refused", async (_label, first, second) => {
+  await expect(
+    prepareEntries([
+      [`${first}/`, "Directory"],
+      [`${second}/MyApp.app/Info.plist`, "File", plist({ CFBundlePackageType: "APPL" })],
+    ]),
+  ).rejects.toThrow("App archive contains conflicting entries.");
+});
+
+test("the same spelling twice is not a conflict", async () => {
+  const app = await prepareEntries([
+    ["Ké/", "Directory"],
+    ["Ké/", "Directory"],
+    ["Ké/MyApp.app/Info.plist", "File", plist({ CFBundlePackageType: "APPL" })],
+  ]);
+  expect(relative(join(root, "extracted"), app)).toBe("Ké/MyApp.app");
 });

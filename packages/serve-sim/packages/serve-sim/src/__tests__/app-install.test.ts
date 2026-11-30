@@ -163,7 +163,7 @@ test("rejects archives with zero or multiple app bundles", async () => {
   expect(await install(await archive("multiple.tgz", ["My App.app", "Second.app"]))).toMatchObject({
     exitCode: 1,
     stderr: expect.stringContaining(
-      "App archive contains 2 .app bundles (My App.app, Second.app). Keep one.",
+      'App archive contains 2 .app bundles ("My App.app", "Second.app"). Keep one.',
     ),
   });
 });
