@@ -1,7 +1,6 @@
 #import "SimCamFrameSource.h"
 #import "SimCamFakes.h"
 #import "SimCamLog.h"
-#import "SimCamSwizzles.h"
 #include "include/SimCamShared.h"
 
 #import <CoreImage/CoreImage.h>
@@ -15,14 +14,14 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <stdatomic.h>
 #include <errno.h>
-#include <signal.h>
 #include <string.h>
 
 #pragma mark - Source globals
 
+static UIImage *gSourceImage = nil;
+static CGImageRef gSourceCGImage = NULL;
 static size_t kFrameWidth = 1280;
 static size_t kFrameHeight = 720;
 static const double kFrameRate = 30.0;
@@ -31,12 +30,6 @@ static SimCamShmHeader *gShmHeader = NULL;
 static SimCamSurfaceTable *gSurfaceTable = NULL;
 static IOSurfaceRef gSurfaces[SIMCAM_SURFACE_RING];  // resolved from global IDs
 static uint64_t gLastSeenSeq = 0;
-static _Atomic bool gConnected = false;
-static _Atomic uint64_t gConnectionGeneration = 0;
-
-BOOL SimCamDeviceIsConnected(void) {
-    return atomic_load_explicit(&gConnected, memory_order_acquire);
-}
 
 #pragma mark - Last-frame cache
 
@@ -133,8 +126,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
         delegate, out, queue, (int)SimCamPositionOf(out),
         (unsigned long)entryCount, (unsigned long)toRemove.count);
 
-    uint64_t generation = atomic_load(&gConnectionGeneration);
-    CVPixelBufferRef cached = SimCamOutputSessionIsRunning(out) ? SimCamAcquireCachedPB() : NULL;
+    CVPixelBufferRef cached = SimCamAcquireCachedPB();
     if (cached) {
         CMVideoFormatDescriptionRef fd = NULL;
         CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, cached, &fd);
@@ -155,9 +147,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
             __weak SimCamWeakRef *weakRef = ref;
             dispatch_async(q, ^{
                 id<AVCaptureVideoDataOutputSampleBufferDelegate> del = weakRef.target;
-                if (SimCamDeviceIsConnected() && generation == atomic_load(&gConnectionGeneration) &&
-                    SimCamOutputSessionIsRunning(outRef) && del &&
-                    [del respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+                if (del && [del respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
                     AVCaptureConnection *conn = SimCamFakeConnectionForOutput(outRef);
                     [del captureOutput:outRef didOutputSampleBuffer:sb fromConnection:conn];
                 }
@@ -186,29 +176,21 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
     [_layers addObject:layer];
     [_lock unlock];
     BOOL mirror = SimCamShouldMirror(SimCamPositionOf(layer));
-    uint64_t generation = atomic_load(&gConnectionGeneration);
     CGImageRef primed = SimCamAcquireCachedCGImage();
+    if (!primed && gSourceCGImage && !gShmHeader) {
+        primed = CGImageRetain(gSourceCGImage);
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         layer.contentsGravity = kCAGravityResizeAspectFill;
         if (mirror) layer.transform = CATransform3DMakeScale(-1.f, 1.f, 1.f);
         if (primed) {
-            if (SimCamDeviceIsConnected() && generation == atomic_load(&gConnectionGeneration))
-                layer.contents = (__bridge id)primed;
+            layer.contents = (__bridge id)primed;
             CGImageRelease(primed);
         }
     });
     simcam_log(@"addPreviewLayer %p (mirror=%d, primed=%s, shm=%s)",
-        layer, (int)mirror, primed ? "yes" : "no", SimCamDeviceIsConnected() ? "yes" : "no");
+        layer, (int)mirror, primed ? "yes" : "no", gShmHeader ? "yes" : "no");
     [self startPumpingIfNeeded];
-}
-
-- (void)removePreviewLayer:(AVCaptureVideoPreviewLayer *)layer {
-    [_lock lock];
-    BOOL tracked = [_layers containsObject:layer];
-    [_layers removeObject:layer];
-    [_lock unlock];
-    if (!tracked) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ layer.contents = nil; });
 }
 
 - (void)reapplyMirrorToLayers {
@@ -227,17 +209,11 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
     });
 }
 
-- (void)disconnectPreviewLayers {
-    [_lock lock];
-    NSArray *layers = _layers.allObjects;
-    [_lock unlock];
-    for (AVCaptureVideoPreviewLayer *layer in layers) layer.contents = nil;
-}
-
-- (void)pushFrameToLayers:(CVPixelBufferRef)pb generation:(uint64_t)generation {
+- (void)pushFrameToLayers:(CVPixelBufferRef)pb {
     if (!pb) return;
-    [_lock lock]; NSUInteger layerCount = _layers.count; [_lock unlock];
-    if (layerCount == 0) return;
+    NSArray *layerSnapshot;
+    [_lock lock]; layerSnapshot = _layers.allObjects; [_lock unlock];
+    if (layerSnapshot.count == 0) return;
 
     CGImageRef cg = NULL;
     NSLock *lock = SimCamFrameCacheLock();
@@ -254,11 +230,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
         if (!cg) return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Read the layers here, so one removed while the image was built stays cleared.
-        NSArray *layerSnapshot;
-        [self->_lock lock]; layerSnapshot = self->_layers.allObjects; [self->_lock unlock];
         for (AVCaptureVideoPreviewLayer *l in layerSnapshot) {
-            if (!SimCamDeviceIsConnected() || generation != atomic_load(&gConnectionGeneration)) continue;
             l.contents = (__bridge id)cg;
         }
         CGImageRelease(cg);
@@ -273,43 +245,40 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 // pixel buffer keeps the surface in use, so the host writer renders into a
 // different ring slot until we release it.
 - (CVPixelBufferRef)newPixelBufferFromSurfaceForceFresh:(BOOL)force CF_RETURNS_RETAINED {
-    @synchronized([SimCamRegistry class]) {
-        if (!SimCamDeviceIsConnected()) return NULL;
-        if (!gShmHeader || !gSurfaceTable) return NULL;
-        if (gShmHeader->magic != SIMCAM_SHM_MAGIC) return NULL;
-        uint64_t seqA = atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire);
-        if (seqA == 0) return NULL;
-        if (!force && seqA == gLastSeenSeq) return NULL;
+    if (!gShmHeader || !gSurfaceTable) return NULL;
+    if (gShmHeader->magic != SIMCAM_SHM_MAGIC) return NULL;
+    uint64_t seqA = atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire);
+    if (seqA == 0) return NULL;
+    if (!force && seqA == gLastSeenSeq) return NULL;
 
-        uint32_t count = gSurfaceTable->surfaceCount;
-        if (count == 0 || count > SIMCAM_SURFACE_RING) return NULL;
-        uint32_t idx = gSurfaceTable->latestIndex;
-        if (idx >= count) return NULL;
-        IOSurfaceRef surface = gSurfaces[idx];
-        if (!surface) {
-            simcam_log(@"missing IOSurface at latest index %u/%u", idx, count);
-            return NULL;
-        }
-
-        CVPixelBufferRef pb = NULL;
-        NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
-        CVReturn r = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface,
-            (__bridge CFDictionaryRef)attrs, &pb);
-        if (r != kCVReturnSuccess || !pb) return NULL;
-
-        uint64_t seqB = atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire);
-        if (!force && seqA != seqB) {
-            CVPixelBufferRelease(pb);
-            return NULL;
-        }
-        gLastSeenSeq = seqA;
-        return pb;
+    uint32_t count = gSurfaceTable->surfaceCount;
+    if (count == 0 || count > SIMCAM_SURFACE_RING) return NULL;
+    uint32_t idx = gSurfaceTable->latestIndex;
+    if (idx >= count) return NULL;
+    IOSurfaceRef surface = gSurfaces[idx];
+    if (!surface) {
+        simcam_log(@"missing IOSurface at latest index %u/%u", idx, count);
+        return NULL;
     }
+
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+    CVReturn r = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface,
+        (__bridge CFDictionaryRef)attrs, &pb);
+    if (r != kCVReturnSuccess || !pb) return NULL;
+
+    uint64_t seqB = atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire);
+    if (!force && seqA != seqB) {
+        CVPixelBufferRelease(pb);
+        return NULL;
+    }
+    gLastSeenSeq = seqA;
+    return pb;
 }
 
 - (CVPixelBufferRef)currentPixelBuffer CF_RETURNS_RETAINED {
-    if (!SimCamDeviceIsConnected()) return NULL;
     CVPixelBufferRef pb = [self newPixelBufferFromSurfaceForceFresh:YES];
+    if (!pb) pb = [self newPixelBufferFromImage];
     return pb;
 }
 
@@ -329,6 +298,33 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
     NSData *data = UIImageJPEGRepresentation(ui, q);
     CGImageRelease(cg);
     return data;
+}
+
+- (CVPixelBufferRef)newPixelBufferFromImage CF_RETURNS_RETAINED {
+    if (!gSourceCGImage) return NULL;
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+    CVReturn r = CVPixelBufferCreate(kCFAllocatorDefault, kFrameWidth, kFrameHeight,
+        kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb);
+    if (r != kCVReturnSuccess || !pb) return NULL;
+    CVPixelBufferLockBaseAddress(pb, 0);
+    void *base = CVPixelBufferGetBaseAddress(pb);
+    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(base, kFrameWidth, kFrameHeight, 8, bpr, cs,
+        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextFillRect(ctx, CGRectMake(0, 0, kFrameWidth, kFrameHeight));
+    size_t iw = CGImageGetWidth(gSourceCGImage), ih = CGImageGetHeight(gSourceCGImage);
+    double sx = (double)kFrameWidth / iw, sy = (double)kFrameHeight / ih;
+    double s = MAX(sx, sy);
+    double dw = iw * s, dh = ih * s;
+    CGRect dst = CGRectMake((kFrameWidth - dw)/2.0, (kFrameHeight - dh)/2.0, dw, dh);
+    CGContextDrawImage(ctx, dst, gSourceCGImage);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
 }
 
 - (CVPixelBufferRef)newPixelBufferNoSignal CF_RETURNS_RETAINED {
@@ -354,38 +350,36 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 }
 
 - (CMSampleBufferRef)newSampleBufferAtTime:(CMTime)pts CF_RETURNS_RETAINED {
-    @synchronized([SimCamRegistry class]) {
-        if (!SimCamDeviceIsConnected()) return NULL;
-        CVPixelBufferRef pb = [self newPixelBufferFromSurface];
-        if (pb) {
-            SimCamCacheFrame(pb);
-        } else {
-            pb = SimCamAcquireCachedPB();
-        }
-        if (!pb) {
-            static dispatch_once_t logOnce;
-            dispatch_once(&logOnce, ^{
-                simcam_log(@"no-signal fallback: shm=%@ frameSeq=%llu cache=empty",
-                    gShmHeader ? @"attached" : @"unattached",
-                    (unsigned long long)(gShmHeader ? atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire) : 0));
-            });
-            pb = [self newPixelBufferNoSignal];
-        }
-        if (!pb) return NULL;
-
-        CMVideoFormatDescriptionRef fd = NULL;
-        CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fd);
-        CMSampleTimingInfo timing = {
-            .duration = CMTimeMake(1, (int32_t)kFrameRate),
-            .presentationTimeStamp = pts,
-            .decodeTimeStamp = kCMTimeInvalid,
-        };
-        CMSampleBufferRef sb = NULL;
-        CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL, fd, &timing, &sb);
-        if (fd) CFRelease(fd);
-        CVPixelBufferRelease(pb);
-        return sb;
+    CVPixelBufferRef pb = [self newPixelBufferFromSurface];
+    if (!pb) pb = [self newPixelBufferFromImage];
+    if (pb) {
+        SimCamCacheFrame(pb);
+    } else {
+        pb = SimCamAcquireCachedPB();
     }
+    if (!pb) {
+        static dispatch_once_t logOnce;
+        dispatch_once(&logOnce, ^{
+            simcam_log(@"no-signal fallback: shm=%@ frameSeq=%llu cache=empty",
+                gShmHeader ? @"attached" : @"unattached",
+                (unsigned long long)(gShmHeader ? atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire) : 0));
+        });
+        pb = [self newPixelBufferNoSignal];
+    }
+    if (!pb) return NULL;
+
+    CMVideoFormatDescriptionRef fd = NULL;
+    CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fd);
+    CMSampleTimingInfo timing = {
+        .duration = CMTimeMake(1, (int32_t)kFrameRate),
+        .presentationTimeStamp = pts,
+        .decodeTimeStamp = kCMTimeInvalid,
+    };
+    CMSampleBufferRef sb = NULL;
+    CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL, fd, &timing, &sb);
+    if (fd) CFRelease(fd);
+    CVPixelBufferRelease(pb);
+    return sb;
 }
 
 - (void)startPumpingIfNeeded {
@@ -399,8 +393,6 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
     __block uint8_t lastMirrorByte = SIMCAM_MIRROR_UNSET;
     dispatch_source_set_event_handler(_timer, ^{
         __strong __typeof(weakSelf) self = weakSelf; if (!self) return;
-        @synchronized([SimCamRegistry class]) {
-        if (!SimCamDeviceIsConnected()) return;
         if (gShmHeader) {
             uint8_t m = gShmHeader->mirrorMode;
             if (m != lastMirrorByte) {
@@ -419,13 +411,11 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
                 }
             }
         }
-        }
-        uint64_t generation = atomic_load(&gConnectionGeneration);
         CMTime pts = CMTimeMake(frameIdx++, (int32_t)kFrameRate);
         CMSampleBufferRef sb = [self newSampleBufferAtTime:pts];
         if (!sb) return;
         CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
-        [self pushFrameToLayers:pb generation:generation];
+        if (gShmHeader || gLastFramePB) [self pushFrameToLayers:pb];
         NSArray *snapshot;
         [self->_lock lock]; snapshot = [self->_entries copy]; [self->_lock unlock];
         BOOL anyDead = NO;
@@ -435,14 +425,12 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
             id<AVCaptureVideoDataOutputSampleBufferDelegate> del = ref.target;
             dispatch_queue_t q = e[@"queue"];
             if (!del) { anyDead = YES; continue; }
-            if (!out || !SimCamOutputSessionIsRunning(out)) continue;
+            if (!out) continue;
             CFRetain(sb);
             __weak SimCamWeakRef *weakRef = ref;
             dispatch_async(q, ^{
                 id<AVCaptureVideoDataOutputSampleBufferDelegate> d = weakRef.target;
-                if (SimCamDeviceIsConnected() && generation == atomic_load(&gConnectionGeneration) &&
-                    SimCamOutputSessionIsRunning(out) && d &&
-                    [d respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+                if (d && [d respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
                     AVCaptureConnection *conn = SimCamFakeConnectionForOutput(out);
                     [d captureOutput:out didOutputSampleBuffer:sb fromConnection:conn];
                 }
@@ -482,24 +470,54 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 #pragma mark - Source loaders
 
 BOOL SimCamFrameSourceIsShmAttached(void) {
-    return SimCamDeviceIsConnected();
+    return gShmHeader != NULL;
 }
 
-// A helper that died before serve-sim reaped it still passes kill(pid, 0).
-static BOOL SimCamOwnerIsAlive(pid_t pid) {
-    if (pid == 0 || kill(pid, 0) != 0) return NO;
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
-    struct kinfo_proc info;
-    size_t size = sizeof(info);
-    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size == 0) return YES;
-    return info.kp_proc.p_stat != SZOMB;
+void SimCamFrameSourceLoadImage(void) {
+    const char *envPath = getenv("SIMCAM_IMAGE_PATH");
+    NSString *path = envPath ? [NSString stringWithUTF8String:envPath] : nil;
+    if (!path.length) {
+        simcam_log(@"SIMCAM_IMAGE_PATH not set — generating gradient placeholder");
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc]
+            initWithSize:CGSizeMake(kFrameWidth, kFrameHeight)];
+        gSourceImage = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            CGContextRef c = ctx.CGContext;
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGFloat colors[] = {0.10,0.45,0.95,1.0,  0.95,0.20,0.55,1.0};
+            CGFloat locs[] = {0.0, 1.0};
+            CGGradientRef g = CGGradientCreateWithColorComponents(cs, colors, locs, 2);
+            CGContextDrawLinearGradient(c, g, CGPointZero,
+                CGPointMake(kFrameWidth, kFrameHeight), 0);
+            CGGradientRelease(g);
+            CGColorSpaceRelease(cs);
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [UIFont boldSystemFontOfSize:96],
+                NSForegroundColorAttributeName: UIColor.whiteColor,
+            };
+            [@"serve-sim camera" drawAtPoint:CGPointMake(60, 60) withAttributes:attrs];
+        }];
+    } else {
+        gSourceImage = [UIImage imageWithContentsOfFile:path];
+        if (!gSourceImage) {
+            simcam_log(@"failed to load image at %@", path);
+            return;
+        }
+        simcam_log(@"loaded source image %@ (%.0fx%.0f)", path,
+                   gSourceImage.size.width, gSourceImage.size.height);
+    }
+    if (gSourceImage.CGImage) {
+        gSourceCGImage = CGImageRetain(gSourceImage.CGImage);
+    }
 }
 
 void SimCamFrameSourceOpenShmIfRequested(void) {
     const char *shmName = getenv("SIMCAM_SHM_NAME");
     if (!shmName || !*shmName) return;
     int fd = shm_open(shmName, O_RDONLY, 0);
-    if (fd < 0) return;
+    if (fd < 0) {
+        simcam_log(@"shm_open(%s) failed: %s", shmName, strerror(errno));
+        return;
+    }
     size_t size = (size_t)SimCamControlSize();
     struct stat st;
     if (fstat(fd, &st) < 0 || (size_t)st.st_size < size) {
@@ -514,9 +532,8 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
         return;
     }
     SimCamShmHeader *hdr = (SimCamShmHeader *)map;
-    if (hdr->magic != SIMCAM_SHM_MAGIC || hdr->version != 3 ||
-        !atomic_load_explicit(&hdr->active, memory_order_acquire) ||
-        !SimCamOwnerIsAlive((pid_t)hdr->ownerPid)) {
+    if (hdr->magic != SIMCAM_SHM_MAGIC) {
+        simcam_log(@"shm magic mismatch: 0x%x", hdr->magic);
         munmap(map, size);
         return;
     }
@@ -557,59 +574,4 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
     kFrameHeight = hdr->height;
     simcam_log(@"shm \"%s\" attached (%ux%u, %u/%u IOSurfaces resolved)",
                shmName, hdr->width, hdr->height, resolved, count);
-}
-
-static void SimCamCloseSource(void) {
-    if (gShmHeader) munmap(gShmHeader, (size_t)SimCamControlSize());
-    gShmHeader = NULL;
-    gSurfaceTable = NULL;
-    gLastSeenSeq = 0;
-    for (uint32_t i = 0; i < SIMCAM_SURFACE_RING; i++) {
-        if (gSurfaces[i]) CFRelease(gSurfaces[i]);
-        gSurfaces[i] = NULL;
-    }
-    NSLock *lock = SimCamFrameCacheLock();
-    [lock lock];
-    if (gLastFramePB) CVPixelBufferRelease(gLastFramePB);
-    if (gLastFrameCGImage) CGImageRelease(gLastFrameCGImage);
-    gLastFramePB = NULL;
-    gLastFrameCGImage = NULL;
-    [lock unlock];
-}
-
-static void SimCamRefreshDevice(void) {
-    BOOL connected;
-    BOOL changed;
-    @synchronized([SimCamRegistry class]) {
-            BOOL wasConnected = SimCamDeviceIsConnected();
-            if (gShmHeader && (!atomic_load_explicit(&gShmHeader->active, memory_order_acquire) ||
-                              !SimCamOwnerIsAlive((pid_t)gShmHeader->ownerPid))) {
-                atomic_store_explicit(&gConnected, false, memory_order_release);
-                SimCamCloseSource();
-            }
-            if (!gShmHeader && !wasConnected) SimCamFrameSourceOpenShmIfRequested();
-            connected = gShmHeader != NULL;
-            changed = wasConnected != connected;
-            atomic_store_explicit(&gConnected, connected, memory_order_release);
-            if (changed) atomic_fetch_add(&gConnectionGeneration, 1);
-    }
-    if (!changed) return;
-    if (!connected) [[SimCamRegistry shared] disconnectPreviewLayers];
-    NSNotificationName name = connected ? AVCaptureDeviceWasConnectedNotification
-                                        : AVCaptureDeviceWasDisconnectedNotification;
-    for (NSNumber *position in @[@(AVCaptureDevicePositionBack), @(AVCaptureDevicePositionFront)]) {
-        AVCaptureDevice *device = SimCamFakeDeviceForPosition((AVCaptureDevicePosition)position.intValue);
-        [NSNotificationCenter.defaultCenter postNotificationName:name object:device];
-    }
-}
-
-void SimCamStartDeviceMonitor(void) {
-    static dispatch_source_t monitor;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(monitor, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
-        dispatch_source_set_event_handler(monitor, ^{ SimCamRefreshDevice(); });
-        dispatch_resume(monitor);
-    });
 }

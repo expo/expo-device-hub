@@ -1,10 +1,17 @@
 import { execFileSync, spawn as nodeSpawn } from "child_process";
-import { existsSync, mkdirSync, openSync, closeSync, unlinkSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  openSync,
+  closeSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "fs";
 import { createHash } from "crypto";
 import { join, resolve } from "path";
 import { dirnameOf, sleepSync } from "./runtime";
 import { hasProcessExited } from "./process-utils";
-import type { CapabilityDefinition } from "./capabilities";
 import type { CamSourceKind, ResolvedSource } from "./camera-media";
 import {
   cameraStateDir as simcamStateDir,
@@ -18,7 +25,7 @@ import {
 
 const __dirname = dirnameOf(import.meta.url);
 
-function locateCameraDylib(): string | null {
+export function locateCameraDylib(): string | null {
   const candidates = [
     join(__dirname, "..", "dist", "simcam", "libSimCameraInjector.dylib"),
     join(__dirname, "simcam", "libSimCameraInjector.dylib"),
@@ -30,7 +37,7 @@ function locateCameraDylib(): string | null {
   return null;
 }
 
-function buildCameraDylib(): string {
+export function buildCameraDylib(): string {
   const buildScript = join(__dirname, "..", "Sources", "SimCameraInjector", "build.sh");
   if (!existsSync(buildScript)) {
     throw new Error(
@@ -120,7 +127,7 @@ export function stopExistingHelper(udid: string) {
   clearInjectedBundles(udid);
 }
 
-function spawnCameraHelper(args: {
+export function spawnCameraHelper(args: {
   udid: string;
   helperBin: string;
   shmName: string;
@@ -129,7 +136,7 @@ function spawnCameraHelper(args: {
   arg?: string;
   width?: number;
   height?: number;
-}): void {
+}): number {
   const camDir = simcamStateDir();
   mkdirSync(camDir, { recursive: true });
   const logPath = join(camDir, `${args.udid}.log`);
@@ -154,86 +161,43 @@ function spawnCameraHelper(args: {
     if (hasProcessExited(child.pid)) {
       throw new Error(`camera helper exited early — see log at ${logPath}`);
     }
-    if (existsSync(args.socketPath)) return;
+    if (existsSync(args.socketPath)) return child.pid;
     sleepSync(50);
   }
-  // Keep the socket error: it names the log.
-  try {
-    stopExistingHelper(args.udid);
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-  }
-  throw new Error(
-    `camera helper did not open its control socket within 3s — see log at ${logPath}`,
-  );
+  return child.pid;
 }
 
-async function ensureHelperWithSource(opts: {
+export async function ensureHelperWithSource(opts: {
   udid: string;
-  source: ResolvedSource | null;
+  source: ResolvedSource;
   forceBuild: boolean;
-}): Promise<string> {
+}): Promise<{ helperPid: number | null; shmName: string; relaunched: boolean }> {
   const shmName = shmNameForUdid(opts.udid);
   const sockPath = helperSocketFile(opts.udid);
   if (isHelperAlive(opts.udid)) {
-    let source = opts.source;
-    // Enabling without a source joins the feed another session picked, unless a failed switch left none.
-    if (!source) {
-      const status = await sendHelperCommand(opts.udid, { action: "status" });
-      if (status.source !== "none") return shmName;
-      source = { kind: "placeholder" };
-    }
     // Hot-swap source via control socket — no relaunch needed.
     const reply = await sendHelperCommand(opts.udid, {
       action: "switch",
-      source: source.kind,
-      arg: source.arg,
+      source: opts.source.kind,
+      arg: opts.source.arg,
     });
     if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
-    return shmName;
+    return {
+      helperPid: Number(readFileSync(helperPidFile(opts.udid), "utf-8").trim()),
+      shmName,
+      relaunched: false,
+    };
   }
   // Need to start a fresh helper. Pre-emptively reap any stale state.
   stopExistingHelper(opts.udid);
   const helper = (!opts.forceBuild && locateCameraHelper()) || buildCameraHelper();
-  const source = opts.source ?? { kind: "placeholder" };
-  spawnCameraHelper({
+  const pid = spawnCameraHelper({
     udid: opts.udid,
     helperBin: helper,
     shmName,
     socketPath: sockPath,
-    source: source.kind,
-    arg: source.arg,
+    source: opts.source.kind,
+    arg: opts.source.arg,
   });
-  return shmName;
+  return { helperPid: pid, shmName, relaunched: true };
 }
-
-export const cameraCapability: CapabilityDefinition = {
-  name: "camera",
-  defaultEnabled: false,
-  scope: "allApps",
-  loadDelayMs: 0,
-  async setEnabled({ udid, options, enabled }) {
-    if (!enabled) {
-      stopExistingHelper(udid);
-      return null;
-    }
-    const forceBuild = options.forceBuild === "1";
-    const dylib = (forceBuild ? null : locateCameraDylib()) ?? buildCameraDylib();
-    const kind = (options.kind ?? "placeholder") as CamSourceKind;
-    const source: ResolvedSource | null = options.arg
-      ? { kind, arg: options.arg }
-      : options.kind
-        ? { kind }
-        : null;
-    const shmName = await ensureHelperWithSource({ udid, source, forceBuild });
-    return {
-      dylib,
-      env: {
-        SIMCAM_SHM_NAME: shmName,
-        ...(options.mirror && options.mirror !== "auto"
-          ? { SIMCAM_MIRROR_MODE: options.mirror }
-          : {}),
-      },
-    };
-  },
-};
