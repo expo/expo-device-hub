@@ -145,17 +145,19 @@ const genericPassword: KeychainFormat = {
   checkKey: nonEmpty,
 };
 
+function keychainAccessService(options: KeychainFormatOptions): string {
+  const service = options.service ?? options.bundleId;
+  if (!service)
+    throw new Error("The keychain-access format needs a service or the app's bundle ID.");
+  return service;
+}
+
 // Mirrors KeychainAccess's Keychain.swift (v4.2.2): `Keychain(service:)` stores the key as a string
 // account in the service, and `Keychain()` uses the bundle ID. A set updates an existing item or
 // adds one, and `allKeys()` lists the accounts in the service.
 const keychainAccess: KeychainFormat = {
   service: "optional",
-  ...accountInService((options) => {
-    const service = options.service ?? options.bundleId;
-    if (!service)
-      throw new Error("The keychain-access format needs a service or the app's bundle ID.");
-    return service;
-  }, "KeychainAccess"),
+  ...accountInService(keychainAccessService, "KeychainAccess"),
   defaultAccessible: "afterFirstUnlock",
   checkKey: nonEmpty,
 };
@@ -361,11 +363,11 @@ export async function deleteKeychainValues(
 export async function listKeychainKeys(target: KeychainTarget): Promise<string[]> {
   const options = formatOptions(target);
   assertKeychainRequest(target.format, [], options);
-  const { accessGroup, service, bundleId } = options;
+  const { accessGroup, service } = options;
   const services =
     target.format === "expo-secure-store"
       ? expoServices(options)
-      : [target.format === "keychain-access" ? service ?? bundleId : service];
+      : [target.format === "keychain-access" ? keychainAccessService(options) : service];
   const operations = services.map((service) => ({ op: "list" as const, service, accessGroup }));
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
   if (!outcome.applied) {

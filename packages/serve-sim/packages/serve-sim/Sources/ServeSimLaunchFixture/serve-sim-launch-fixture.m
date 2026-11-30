@@ -58,7 +58,8 @@ static void RequestIfAsked(void) {
 
 // -ServeSimFixtureKeychain <key> reads the key the way expo-secure-store does and records each
 // value the app sees, so a test can tell what the app itself reads after serve-sim writes it.
-static NSString *ReadKeychainValue(NSString *key, NSString *service, NSString *accessGroup) {
+static NSString *ReadKeychainValue(NSString *key, NSString *service, NSString *accessGroup,
+                                  BOOL stringAccount) {
   NSMutableDictionary *query = [@{
     (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
     (__bridge id)kSecAttrService : service,
@@ -66,9 +67,14 @@ static NSString *ReadKeychainValue(NSString *key, NSString *service, NSString *a
     (__bridge id)kSecReturnData : @YES,
   } mutableCopy];
   if (key != nil) {
-    NSData *account = [key dataUsingEncoding:NSUTF8StringEncoding];
-    query[(__bridge id)kSecAttrGeneric] = account;
-    query[(__bridge id)kSecAttrAccount] = account;
+    if (stringAccount) {
+      query[(__bridge id)kSecAttrAccount] = key;
+      query[(__bridge id)kSecAttrSynchronizable] = (__bridge id)kSecAttrSynchronizableAny;
+    } else {
+      NSData *account = [key dataUsingEncoding:NSUTF8StringEncoding];
+      query[(__bridge id)kSecAttrGeneric] = account;
+      query[(__bridge id)kSecAttrAccount] = account;
+    }
   }
   if (accessGroup != nil) query[(__bridge id)kSecAttrAccessGroup] = accessGroup;
   CFTypeRef found = NULL;
@@ -86,14 +92,16 @@ static NSString *LaunchArgument(NSString *name) {
 
 static void WatchKeychainIfAsked(void) {
   NSString *key = LaunchArgument(@"-ServeSimFixtureKeychain");
-  // react-native-keychain looks up a generic password by service alone.
   NSString *genericService = LaunchArgument(@"-ServeSimFixtureKeychainGenericService");
-  if (key == nil && genericService == nil) return;
+  // React Native Keychain reads by service. KeychainAccess also matches a string account.
+  NSString *stringAccount = LaunchArgument(@"-ServeSimFixtureKeychainStringAccount");
+  if (key == nil && genericService == nil && stringAccount == nil) return;
   NSString *service = genericService ?: LaunchArgument(@"-ServeSimFixtureKeychainService") ?: @"app:no-auth";
+  NSString *lookupKey = stringAccount ?: (genericService == nil ? key : nil);
   NSString *accessGroup = LaunchArgument(@"-ServeSimFixtureKeychainAccessGroup");
   __block NSString *last = nil;
   void (^check)(void) = ^{
-    NSString *seen = ReadKeychainValue(genericService != nil ? nil : key, service, accessGroup);
+    NSString *seen = ReadKeychainValue(lookupKey, service, accessGroup, stringAccount != nil);
     if ([seen isEqualToString:last]) return;
     last = seen;
     Record(@"keychain", seen);

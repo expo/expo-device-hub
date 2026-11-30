@@ -264,7 +264,9 @@ export function KeychainSection({
             <SectionNote role="alert">{`Enter a ${fieldLabel} on one line.`}</SectionNote>
           )}
           {usesService && !missing && (
-            <SectionNote>{`Keys for service ${displayKeychainIdentifier(query.service ?? "app")}.`}</SectionNote>
+            <SectionNote>{`Keys for service ${displayKeychainIdentifier(
+              query.service ?? (query.format === "keychain-access" ? appId : "app"),
+            )}.`}</SectionNote>
           )}
           {shown.note && <SectionNote>{shown.note}</SectionNote>}
           {missing ? (
