@@ -150,32 +150,44 @@ static CIImage *SimCamOrientedImage(CVPixelBufferRef canvas, CGRect content, NSI
             ? CGRectMake(content.origin.x, height - CGRectGetMaxY(content), content.size.width, content.size.height)
             : whole.extent;
         CGFloat scale = MIN(upright.size.width / source.size.width, upright.size.height / source.size.height);
+        CGFloat scaledW = source.size.width * scale;
+        CGFloat scaledH = source.size.height * scale;
         CGAffineTransform place = CGAffineTransformMakeTranslation(-source.origin.x, -source.origin.y);
         place = CGAffineTransformConcat(place, CGAffineTransformMakeScale(scale, scale));
         place = CGAffineTransformConcat(place, CGAffineTransformMakeTranslation(
-            (upright.size.width - source.size.width * scale) / 2, (upright.size.height - source.size.height * scale) / 2));
+            (upright.size.width - scaledW) / 2, (upright.size.height - scaledH) / 2));
         CIImage *fitted = [[whole imageByCroppingToRect:source] imageByApplyingTransform:place];
-        image = [fitted imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
+        // Skip compositing over black when the fitted source already covers the upright frame.
+        if (scaledW + 0.5 < upright.size.width || scaledH + 0.5 < upright.size.height) {
+            image = [fitted imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
+        } else {
+            image = fitted;
+        }
     } else {
         image = [CIImage imageWithColor:[CIColor colorWithRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x18 / 255.0]];
     }
     image = [image imageByCroppingToRect:upright];
     NSInteger turn = ((angle - pose) % 360 + 360) % 360;
     if (turn == 0) return image;
-    // Clockwise in the frame is a negative rotation in Core Image's y-up space.
-    image = [image imageByApplyingTransform:CGAffineTransformMakeRotation(-turn * M_PI / 180.0)];
-    CGPoint origin = image.extent.origin;
-    return [image imageByApplyingTransform:CGAffineTransformMakeTranslation(-round(origin.x), -round(origin.y))];
+    // Exact orthogonal orientation keeps integer pixel coordinates without trig resampling.
+    CGImagePropertyOrientation orient = kCGImagePropertyOrientationUp;
+    if (turn == 90)       orient = kCGImagePropertyOrientationRight;
+    else if (turn == 180) orient = kCGImagePropertyOrientationDown;
+    else if (turn == 270) orient = kCGImagePropertyOrientationLeft;
+    return [image imageByApplyingCGOrientation:orient];
 }
 
 static CIContext *SimCamOrientContext(void) {
     static CIContext *ctx;
     static dispatch_once_t once;
     // No color management, so frames keep the helper's exact pixel values.
+    // Disable intermediate caching and Lanczos downsample to keep per-frame cost low.
     dispatch_once(&once, ^{
         ctx = [CIContext contextWithOptions:@{
             kCIContextWorkingColorSpace: NSNull.null,
             kCIContextOutputColorSpace: NSNull.null,
+            kCIContextCacheIntermediates: @NO,
+            kCIContextHighQualityDownsample: @NO,
         }];
     });
     return ctx;
@@ -204,40 +216,28 @@ static CVPixelBufferRef SimCamRenderOriented(CVPixelBufferRef canvas, CGRect con
     [poolLock unlock];
     CVPixelBufferRef out = NULL;
     // Readers that hold frames too long lose the next ones instead of growing the pool.
-    NSDictionary *limit = @{ (id)kCVPixelBufferPoolAllocationThresholdKey: @8 };
+    NSDictionary *limit = @{ (id)kCVPixelBufferPoolAllocationThresholdKey: @12 };
     if (!pool || CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
             (__bridge CFDictionaryRef)limit, &out) != kCVReturnSuccess) return NULL;
     [SimCamOrientContext() render:image toCVPixelBuffer:out bounds:CGRectMake(0, 0, width, height) colorSpace:nil];
     return out;
 }
 
-static CGImageRef SimCamCreateOrientedCGImage(CVPixelBufferRef canvas, CGRect content, NSInteger angle) CF_RETURNS_RETAINED {
-    CIImage *image = SimCamOrientedImage(canvas, content, angle);
-    CGRect bounds = CGRectMake(0, 0, lround(image.extent.size.width), lround(image.extent.size.height));
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGImageRef cg = [SimCamOrientContext() createCGImage:image fromRect:bounds format:kCIFormatBGRA8 colorSpace:space];
-    CGColorSpaceRelease(space);
-    return cg;
-}
-
-// Frames rendered from the current canvas and pose, one per angle, so ticks without a new frame
-// reuse them. A cached buffer stays out of the pool, so no reader sees it rewritten.
+// Frames rendered from the current canvas and pose, one IOSurface-backed CVPixelBuffer per angle,
+// shared by both preview layers (zero-copy IOSurface contents) and video data outputs.
 static NSLock *gOrientedLock;
 static id gOrientedCanvas;
 static CGRect gOrientedContent;
 static NSInteger gOrientedPose;
 static NSMutableDictionary<NSNumber *, id> *gOrientedBuffers;
-static NSMutableDictionary<NSNumber *, id> *gOrientedImages;
 
-static id SimCamCachedOriented(CVPixelBufferRef canvas, CGRect content, NSInteger angle, BOOL image) {
+static id SimCamCachedOrientedBuffer(CVPixelBufferRef canvas, CGRect content, NSInteger angle) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         gOrientedLock = [NSLock new];
         gOrientedBuffers = [NSMutableDictionary new];
-        gOrientedImages = [NSMutableDictionary new];
     });
     NSInteger pose = SimCamPoseAngle();
-    NSMutableDictionary<NSNumber *, id> *cache = image ? gOrientedImages : gOrientedBuffers;
     [gOrientedLock lock];
     // A tick that outlived a disconnect must not keep a released ring surface alive.
     BOOL connected = SimCamFeedIsAttached();
@@ -247,25 +247,45 @@ static id SimCamCachedOriented(CVPixelBufferRef canvas, CGRect content, NSIntege
         gOrientedContent = content;
         gOrientedPose = pose;
         [gOrientedBuffers removeAllObjects];
-        [gOrientedImages removeAllObjects];
     }
-    id cached = connected ? cache[@(angle)] : nil;
+    id cached = connected ? gOrientedBuffers[@(angle)] : nil;
     [gOrientedLock unlock];
     if (cached) return cached;
-    id made = image ? CFBridgingRelease(SimCamCreateOrientedCGImage(canvas, content, angle))
-                    : CFBridgingRelease(SimCamRenderOriented(canvas, content, angle));
+    id made = CFBridgingRelease(SimCamRenderOriented(canvas, content, angle));
     if (!made) return nil;
     [gOrientedLock lock];
     if (SimCamFeedIsAttached() && (__bridge CVPixelBufferRef)gOrientedCanvas == canvas && gOrientedPose == pose) {
-        cache[@(angle)] = made;
+        gOrientedBuffers[@(angle)] = made;
     }
     [gOrientedLock unlock];
     return made;
 }
 
+static CMVideoFormatDescriptionRef SimCamCachedFormatDescription(CVPixelBufferRef pb) {
+    size_t w = CVPixelBufferGetWidth(pb);
+    size_t h = CVPixelBufferGetHeight(pb);
+    static CMVideoFormatDescriptionRef cached[2];
+    static size_t cachedW[2], cachedH[2];
+    static NSLock *fdLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ fdLock = [NSLock new]; });
+    NSUInteger slot = w > h ? 1 : 0;
+    [fdLock lock];
+    if (!cached[slot] || cachedW[slot] != w || cachedH[slot] != h) {
+        if (cached[slot]) { CFRelease(cached[slot]); cached[slot] = NULL; }
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &cached[slot]) == noErr) {
+            cachedW[slot] = w;
+            cachedH[slot] = h;
+        }
+    }
+    CMVideoFormatDescriptionRef fd = cached[slot];
+    if (fd) CFRetain(fd);
+    [fdLock unlock];
+    return fd;
+}
+
 static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pts) CF_RETURNS_RETAINED {
-    CMVideoFormatDescriptionRef fd = NULL;
-    CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fd);
+    CMVideoFormatDescriptionRef fd = SimCamCachedFormatDescription(pb);
     if (!fd) return NULL;
     CMSampleTimingInfo timing = {
         .duration = CMTimeMake(1, (int32_t)kFrameRate),
@@ -280,12 +300,24 @@ static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pt
 
 #pragma mark - Output delegate registry
 
+static char kSimCamLayerHeldBufferKey;
+
+static void SimCamApplyBufferToLayer(CALayer *layer, id buffer) {
+    IOSurfaceRef surf = buffer ? CVPixelBufferGetIOSurface((__bridge CVPixelBufferRef)buffer) : NULL;
+    // Retain the CVPixelBuffer on the layer so the pool will not recycle its IOSurface while displayed.
+    objc_setAssociatedObject(layer, &kSimCamLayerHeldBufferKey, buffer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    layer.contents = (__bridge id)surf;
+}
+
 @implementation SimCamRegistry {
     NSMutableArray *_entries;
     NSHashTable<AVCaptureVideoPreviewLayer *> *_layers;
+    NSMapTable<AVCaptureVideoPreviewLayer *, id> *_layerLastBuffer;
+    NSMapTable<AVCaptureVideoDataOutput *, id> *_outputLastBuffer;
     dispatch_source_t _timer;
     dispatch_queue_t _timerQueue;
     NSLock *_lock;
+    _Atomic bool _backgrounded;
 }
 
 + (instancetype)shared {
@@ -298,10 +330,42 @@ static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pt
     if ((self = [super init])) {
         _entries = [NSMutableArray new];
         _layers = [NSHashTable weakObjectsHashTable];
+        _layerLastBuffer = [NSMapTable weakToWeakObjectsMapTable];
+        _outputLastBuffer = [NSMapTable weakToWeakObjectsMapTable];
         _timerQueue = dispatch_queue_create("dev.servesim.simcam.pump", DISPATCH_QUEUE_SERIAL);
         _lock = [NSLock new];
+        atomic_store(&_backgrounded, false);
+        __weak __typeof(self) weakSelf = self;
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *note) {
+            __strong __typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            atomic_store(&s->_backgrounded, true);
+            [s stopPumping];
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *note) {
+            __strong __typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            atomic_store(&s->_backgrounded, false);
+            [s startPumpingIfNeeded];
+        }];
     }
     return self;
+}
+
+- (void)stopPumpingIfIdle {
+    [_lock lock];
+    BOOL idle = _entries.count == 0 && _layers.allObjects.count == 0;
+    if (idle && _timer) {
+        dispatch_source_cancel(_timer);
+        _timer = NULL;
+    }
+    [_lock unlock];
 }
 
 - (void)addOutput:(AVCaptureVideoDataOutput *)out
@@ -316,11 +380,11 @@ static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pt
         if (e[@"out"] == out) [toRemove addIndex:i];
     }];
     [_entries removeObjectsAtIndexes:toRemove];
-    [_entries addObject:@{
+    [_entries addObject:[@{
         @"out": out,
         @"del": ref,
         @"queue": queue ?: dispatch_get_main_queue(),
-    }];
+    } mutableCopy]];
     NSUInteger entryCount = _entries.count;
     [_lock unlock];
     simcam_log(@"addOutput delegate=%p out=%p queue=%p pos=%d (entries=%lu, replaced=%lu)",
@@ -331,7 +395,7 @@ static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pt
     CGRect content;
     CVPixelBufferRef cached = SimCamOutputSessionIsRunning(out) ? SimCamAcquireCachedPB(&content) : NULL;
     if (cached) {
-        id oriented = SimCamCachedOriented(cached, content, SimCamConnectionAngle(SimCamFakeConnectionForOutput(out)), NO);
+        id oriented = SimCamCachedOrientedBuffer(cached, content, SimCamConnectionAngle(SimCamFakeConnectionForOutput(out)));
         CMSampleBufferRef sb = oriented
             ? SimCamCreateSampleBuffer((__bridge CVPixelBufferRef)oriented, CMTimeMake(0, (int32_t)kFrameRate)) : NULL;
         if (sb) {
@@ -363,6 +427,7 @@ static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pt
     }];
     [_entries removeObjectsAtIndexes:toRemove];
     [_lock unlock];
+    [self stopPumpingIfIdle];
 }
 
 // UIImagePickerController's content layer is a plain CALayer with no videoGravity.
@@ -378,26 +443,30 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
     if (!layer) return;
     [_lock lock];
     [_layers addObject:layer];
+    [_layerLastBuffer removeObjectForKey:layer];
     [_lock unlock];
     BOOL mirror = SimCamShouldMirror(SimCamPositionOf(layer));
     uint64_t generation = atomic_load(&gFeedGeneration);
     CGRect content;
     CVPixelBufferRef cached = SimCamAcquireCachedPB(&content);
-    id primedImage = cached ? SimCamCachedOriented(cached, content,
-        SimCamConnectionAngle(SimCamFakeConnectionForPreviewLayer(layer)), YES) : nil;
-    CGImageRef primed = primedImage ? CGImageRetain((__bridge CGImageRef)primedImage) : NULL;
+    id primedBuf = cached ? SimCamCachedOrientedBuffer(cached, content,
+        SimCamConnectionAngle(SimCamFakeConnectionForPreviewLayer(layer))) : nil;
     if (cached) CVPixelBufferRelease(cached);
     dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         layer.contentsGravity = SimCamContentsGravity(layer);
         if (mirror) layer.transform = CATransform3DMakeScale(-1.f, 1.f, 1.f);
-        if (primed) {
-            if (SimCamFeedIsAttached() && generation == atomic_load(&gFeedGeneration))
-                layer.contents = (__bridge id)primed;
-            CGImageRelease(primed);
+        if (primedBuf && SimCamFeedIsAttached() && generation == atomic_load(&gFeedGeneration)) {
+            SimCamApplyBufferToLayer(layer, primedBuf);
+            [self->_lock lock];
+            [self->_layerLastBuffer setObject:primedBuf forKey:layer];
+            [self->_lock unlock];
         }
+        [CATransaction commit];
     });
     simcam_log(@"addPreviewLayer %p (mirror=%d, primed=%s, shm=%s)",
-        layer, (int)mirror, primed ? "yes" : "no", SimCamFeedIsAttached() ? "yes" : "no");
+        layer, (int)mirror, primedBuf ? "yes" : "no", SimCamFeedIsAttached() ? "yes" : "no");
     [self startPumpingIfNeeded];
 }
 
@@ -405,9 +474,16 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
     [_lock lock];
     BOOL tracked = [_layers containsObject:layer];
     [_layers removeObject:layer];
+    [_layerLastBuffer removeObjectForKey:layer];
     [_lock unlock];
+    [self stopPumpingIfIdle];
     if (!tracked) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ layer.contents = nil; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        SimCamApplyBufferToLayer(layer, nil);
+        [CATransaction commit];
+    });
 }
 
 - (BOOL)tracksPreviewLayer:(AVCaptureVideoPreviewLayer *)layer {
@@ -420,7 +496,10 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
 - (void)reapplyGravityToLayer:(AVCaptureVideoPreviewLayer *)layer {
     if (![self tracksPreviewLayer:layer]) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         layer.contentsGravity = SimCamContentsGravity(layer);
+        [CATransaction commit];
     });
 }
 
@@ -443,25 +522,54 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
 - (void)disconnectPreviewLayers {
     [_lock lock];
     NSArray *layers = _layers.allObjects;
+    [_layerLastBuffer removeAllObjects];
+    [_outputLastBuffer removeAllObjects];
     [_lock unlock];
-    for (AVCaptureVideoPreviewLayer *layer in layers) layer.contents = nil;
+    if (layers.count == 0) return;
+    void (^clear)(void) = ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (AVCaptureVideoPreviewLayer *layer in layers) {
+            SimCamApplyBufferToLayer(layer, nil);
+        }
+        [CATransaction commit];
+    };
+    if (NSThread.isMainThread) clear();
+    else dispatch_async(dispatch_get_main_queue(), clear);
 }
 
 - (void)pushFrameToLayers:(CVPixelBufferRef)canvas content:(CGRect)content generation:(uint64_t)generation {
     NSArray *layerSnapshot;
     [_lock lock]; layerSnapshot = _layers.allObjects; [_lock unlock];
     if (layerSnapshot.count == 0) return;
-    NSMapTable<AVCaptureVideoPreviewLayer *, id> *images = [NSMapTable weakToStrongObjectsMapTable];
+    NSMapTable<AVCaptureVideoPreviewLayer *, id> *updates = nil;
     for (AVCaptureVideoPreviewLayer *l in layerSnapshot) {
-        id image = SimCamCachedOriented(canvas, content, SimCamConnectionAngle(SimCamFakeConnectionForPreviewLayer(l)), YES);
-        if (image) [images setObject:image forKey:l];
+        id buf = SimCamCachedOrientedBuffer(canvas, content, SimCamConnectionAngle(SimCamFakeConnectionForPreviewLayer(l)));
+        if (!buf) continue;
+        [_lock lock];
+        id prev = [_layerLastBuffer objectForKey:l];
+        [_lock unlock];
+        // Skip redundant main-thread dispatches and CoreAnimation commits when the layer already shows this frame.
+        if (prev == buf) continue;
+        if (!updates) updates = [NSMapTable weakToStrongObjectsMapTable];
+        [updates setObject:buf forKey:l];
     }
+    if (!updates) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Only layers still tracked get the image, so one removed meanwhile stays cleared.
-        for (AVCaptureVideoPreviewLayer *l in images) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        // Only layers still tracked get the frame, so one removed meanwhile stays cleared.
+        for (AVCaptureVideoPreviewLayer *l in updates) {
             if (!SimCamFeedIsAttached() || generation != atomic_load(&gFeedGeneration)) continue;
-            if ([self tracksPreviewLayer:l]) l.contents = [images objectForKey:l];
+            if ([self tracksPreviewLayer:l]) {
+                id buf = [updates objectForKey:l];
+                SimCamApplyBufferToLayer(l, buf);
+                [self->_lock lock];
+                [self->_layerLastBuffer setObject:buf forKey:l];
+                [self->_lock unlock];
+            }
         }
+        [CATransaction commit];
     });
 }
 
@@ -538,14 +646,19 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
 }
 
 // The newest canvas, or the last one when the helper has nothing new. NULL means no signal yet.
-- (CVPixelBufferRef)newCanvasWithContent:(CGRect *)content CF_RETURNS_RETAINED {
+- (CVPixelBufferRef)newCanvasWithContent:(CGRect *)content fresh:(BOOL *)isFresh CF_RETURNS_RETAINED {
     @synchronized([SimCamRegistry class]) {
-        if (!SimCamFeedIsAttached()) return NULL;
+        if (!SimCamFeedIsAttached()) {
+            if (isFresh) *isFresh = NO;
+            return NULL;
+        }
         CVPixelBufferRef pb = [self newPixelBufferFromSurfaceWithContent:content];
         if (pb) {
             SimCamCacheFrame(pb, *content);
+            if (isFresh) *isFresh = YES;
             return pb;
         }
+        if (isFresh) *isFresh = NO;
         pb = SimCamAcquireCachedPB(content);
         if (!pb) {
             static dispatch_once_t logOnce;
@@ -560,16 +673,23 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
 }
 
 - (void)startPumpingIfNeeded {
+    if (atomic_load(&_backgrounded)) return;
     [_lock lock];
-    if (_timer) { [_lock unlock]; return; }
+    if (_timer || (_entries.count == 0 && _layers.allObjects.count == 0)) {
+        [_lock unlock];
+        return;
+    }
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _timerQueue);
     uint64_t intervalNs = (uint64_t)(NSEC_PER_SEC / kFrameRate);
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), intervalNs, intervalNs / 10);
     __weak __typeof(self) weakSelf = self;
     __block int64_t frameIdx = 0;
     __block uint8_t lastMirrorByte = SIMCAM_MIRROR_UNSET;
+    __block NSInteger lastPose = -1;
+    __block NSUInteger unchangedTicks = 0;
     dispatch_source_set_event_handler(_timer, ^{
         __strong __typeof(weakSelf) self = weakSelf; if (!self) return;
+        if (atomic_load(&self->_backgrounded)) return;
         @synchronized([SimCamRegistry class]) {
         if (!SimCamFeedIsAttached()) return;
         if (gShmHeader) {
@@ -593,14 +713,26 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
         }
         uint64_t generation = atomic_load(&gFeedGeneration);
         if (!SimCamFeedIsAttached()) return;
-        CMTime pts = CMTimeMake(frameIdx++, (int32_t)kFrameRate);
         CGRect content = CGRectZero;
-        CVPixelBufferRef canvas = [self newCanvasWithContent:&content];
+        BOOL fresh = NO;
+        CVPixelBufferRef canvas = [self newCanvasWithContent:&content fresh:&fresh];
+        NSInteger pose = SimCamPoseAngle();
+        BOOL poseChanged = pose != lastPose;
+        if (fresh || poseChanged) {
+            lastPose = pose;
+            unchangedTicks = 0;
+        } else {
+            unchangedTicks++;
+        }
         [self pushFrameToLayers:canvas content:content generation:generation];
         NSArray *snapshot;
         [self->_lock lock]; snapshot = [self->_entries copy]; [self->_lock unlock];
         BOOL anyDead = NO;
-        // Render once per angle.
+        // Deliver immediately when a new frame/pose arrives or an output's angle changed;
+        // when the source is unchanged (e.g. 15fps browser or static image), keep alive at 5fps
+        // instead of forcing the app's frame processor to run on 30fps duplicates.
+        BOOL keepaliveTick = (unchangedTicks % 6) == 0;
+        CMTime pts = CMTimeMake(frameIdx++, (int32_t)kFrameRate);
         NSMutableDictionary<NSNumber *, id> *samples = [NSMutableDictionary new];
         for (NSDictionary *e in snapshot) {
             AVCaptureVideoDataOutput *out = e[@"out"];
@@ -610,9 +742,16 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
             if (!del) { anyDead = YES; continue; }
             if (!out || !SimCamOutputSessionIsRunning(out)) continue;
             NSNumber *angle = @(SimCamConnectionAngle(SimCamFakeConnectionForOutput(out)));
+            id oriented = SimCamCachedOrientedBuffer(canvas, content, angle.integerValue);
+            if (!oriented) continue;
+            [self->_lock lock];
+            id lastSent = [self->_outputLastBuffer objectForKey:out];
+            BOOL skip = !fresh && !poseChanged && lastSent == oriented && !keepaliveTick;
+            if (!skip) [self->_outputLastBuffer setObject:oriented forKey:out];
+            [self->_lock unlock];
+            if (skip) continue;
             if (!samples[angle]) {
-                id oriented = SimCamCachedOriented(canvas, content, angle.integerValue, NO);
-                CMSampleBufferRef made = oriented ? SimCamCreateSampleBuffer((__bridge CVPixelBufferRef)oriented, pts) : NULL;
+                CMSampleBufferRef made = SimCamCreateSampleBuffer((__bridge CVPixelBufferRef)oriented, pts);
                 if (!made) continue;
                 samples[angle] = CFBridgingRelease(made);
             }
@@ -645,6 +784,7 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
                     (unsigned long)before, (unsigned long)self->_entries.count);
             }
             [self->_lock unlock];
+            [self stopPumpingIfIdle];
         }
         if (canvas) CVPixelBufferRelease(canvas);
     });
@@ -756,7 +896,6 @@ static void SimCamCloseSource(void) {
     [gOrientedLock lock];
     gOrientedCanvas = nil;
     [gOrientedBuffers removeAllObjects];
-    [gOrientedImages removeAllObjects];
     [gOrientedLock unlock];
 }
 
@@ -778,8 +917,12 @@ static void SimCamRefreshFeed(void) {
             if (changed) atomic_fetch_add(&gFeedGeneration, 1);
     }
     if (!changed) return;
-    if (!attached) [[SimCamRegistry shared] disconnectPreviewLayers];
-    SimCamSessionsFeedChanged(attached);
+    void (^notify)(void) = ^{
+        if (!attached) [[SimCamRegistry shared] disconnectPreviewLayers];
+        SimCamSessionsFeedChanged(attached);
+    };
+    if (NSThread.isMainThread) notify();
+    else dispatch_async(dispatch_get_main_queue(), notify);
 }
 
 // An app that looked for a camera before the injector loaded can still pick up the cameras.
@@ -795,11 +938,17 @@ static void SimCamAnnouncePresence(void) {
 
 void SimCamStartDeviceMonitor(void) {
     static dispatch_source_t monitor;
+    static dispatch_queue_t monitorQueue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Attach the feed immediately so apps opening the camera on launch get frames right away,
+        // then poll helper liveness off the main thread.
+        SimCamRefreshFeed();
         SimCamAnnouncePresence();
-        monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(monitor, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
+        monitorQueue = dispatch_queue_create("dev.servesim.simcam.monitor", DISPATCH_QUEUE_SERIAL);
+        monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, monitorQueue);
+        dispatch_source_set_timer(monitor, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5),
+                                  NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
         dispatch_source_set_event_handler(monitor, ^{ SimCamRefreshFeed(); });
         dispatch_resume(monitor);
     });

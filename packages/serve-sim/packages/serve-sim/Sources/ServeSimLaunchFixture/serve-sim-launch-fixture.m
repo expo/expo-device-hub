@@ -5,6 +5,7 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMotion/CoreMotion.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
 
 static void Record(NSString *kind, NSString *detail) {
@@ -481,6 +482,7 @@ static void RecordCameraDiscovery(void) {
 @property(nonatomic, strong) AVCaptureDeviceInput *currentInput;
 @property(nonatomic) BOOL switchedToFront;
 @property(nonatomic, strong) NSTimer *previewWatchTimer;
+@property(nonatomic, strong) id rotationCoordinator;
 @end
 
 @implementation FixtureSceneDelegate
@@ -704,15 +706,28 @@ static void RecordCameraDiscovery(void) {
   // hooks the preview. layerWithSession: sets it without that.
   AVCaptureVideoPreviewLayer *preview = [[AVCaptureVideoPreviewLayer alloc] init];
   preview.session = session;
+  preview.videoGravity = [NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureGravityAspect"]
+      ? AVLayerVideoGravityResizeAspect : AVLayerVideoGravityResizeAspectFill;
+  preview.frame = view.bounds;
+  [view.layer addSublayer:preview];
+  if ([arguments containsObject:@"-ServeSimFixtureRotationCoordinator"]) {
+    if (@available(iOS 17.0, *)) {
+      AVCaptureDeviceRotationCoordinator *coord =
+          [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:device previewLayer:preview];
+      self.rotationCoordinator = coord;
+      CGFloat previewDeg = coord.videoRotationAngleForHorizonLevelPreview;
+      CGFloat captureDeg = coord.videoRotationAngleForHorizonLevelCapture;
+      preview.connection.videoRotationAngle = previewDeg;
+      [output connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = captureDeg;
+      Record(@"rotation-coord", [NSString stringWithFormat:@"preview=%.0f capture=%.0f",
+          (double)previewDeg, (double)captureDeg]);
+    }
+  }
   NSString *previewAngle = FixtureArgument(@"-ServeSimFixturePreviewAngle");
   if (previewAngle) {
     if (@available(iOS 17.0, *)) preview.connection.videoRotationAngle = previewAngle.doubleValue;
     Record(@"preview-connection", preview.connection.videoPreviewLayer == preview ? @"layer" : @"other");
   }
-  preview.videoGravity = [NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureGravityAspect"]
-      ? AVLayerVideoGravityResizeAspect : AVLayerVideoGravityResizeAspectFill;
-  preview.frame = view.bounds;
-  [view.layer addSublayer:preview];
   self.session = session;
   self.preview = preview;
   self.lastPixel = nil;
@@ -885,9 +900,21 @@ static void RecordCameraDiscovery(void) {
 
 // With an aspect-fit preview, where the square source's quadrants land in the drawn layer.
 - (void)recordPreviewQuad {
-  CGImageRef contents = (__bridge CGImageRef)self.preview.contents;
-  if (!contents || ![NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureGravityAspect"]) return;
-  double imageWidth = (double)CGImageGetWidth(contents), imageHeight = (double)CGImageGetHeight(contents);
+  id raw = self.preview.contents;
+  if (!raw || ![NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureGravityAspect"]) return;
+  CFTypeRef ref = (__bridge CFTypeRef)raw;
+  double imageWidth = 0, imageHeight = 0;
+  if (CFGetTypeID(ref) == CGImageGetTypeID()) {
+    CGImageRef img = (CGImageRef)ref;
+    imageWidth = (double)CGImageGetWidth(img);
+    imageHeight = (double)CGImageGetHeight(img);
+  } else if (CFGetTypeID(ref) == IOSurfaceGetTypeID()) {
+    IOSurfaceRef surf = (IOSurfaceRef)ref;
+    imageWidth = (double)IOSurfaceGetWidth(surf);
+    imageHeight = (double)IOSurfaceGetHeight(surf);
+  } else {
+    return;
+  }
   [self renderPreview:^(const unsigned char *bytes, size_t width, size_t height) {
     double scale = MIN((double)width / imageWidth, (double)height / imageHeight);
     Record(@"preview-quad", [NSString stringWithFormat:@"%.0fx%.0f %@", imageWidth, imageHeight,

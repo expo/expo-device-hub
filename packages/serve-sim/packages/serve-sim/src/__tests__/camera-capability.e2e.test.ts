@@ -630,6 +630,32 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("AVCaptureDeviceRotationCoordinator reports portrait 90° and keeps the preview upright", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    try {
+      const beforeCoord = lines(APP, "rotation-coord").length;
+      const beforePreview = lines(APP, "preview-quad").length;
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        "-ServeSimFixtureGravityAspect",
+        "-ServeSimFixtureRotationCoordinator",
+      ]);
+      await waitFor(
+        () =>
+          lines(APP, "rotation-coord").length > beforeCoord &&
+          lines(APP, "preview-quad").length > beforePreview,
+      );
+      expect(lines(APP, "rotation-coord").at(-1)).toEndWith("\tpreview=90 capture=90");
+      expect(lines(APP, "preview-quad").at(-1)).toEndWith("\t720x1280 R,G,B,W");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
   test("a photo follows its connection angle", async () => {
     try {
       simctl(["terminate", udid!, APP]);
