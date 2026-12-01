@@ -194,9 +194,14 @@ export async function startBrowserCamera({
             CAMERA_WIDTH / video.videoWidth,
             CAMERA_HEIGHT / video.videoHeight,
           );
-          canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-          canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-          context.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const targetWidth = Math.max(1, Math.round(video.videoWidth * scale));
+          const targetHeight = Math.max(1, Math.round(video.videoHeight * scale));
+          // Reassigning canvas dimensions unconditionally destroys and reallocates the backing store every frame.
+          if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
+          }
+          context.drawImage(video, 0, 0, targetWidth, targetHeight);
           const blob = await new Promise<Blob | null>((resolve) =>
             canvas.toBlob(resolve, "image/jpeg", CAMERA_QUALITY),
           );
