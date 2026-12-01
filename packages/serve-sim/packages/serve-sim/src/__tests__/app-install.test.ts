@@ -308,7 +308,7 @@ test("a process left in the preparation group keeps its folder until it ends, al
     },
   );
   const pid = Number(await readFile(pidFile, "utf8"));
-  const kept = await left();
+  const kept = (await left()).filter((name) => !name.endsWith(".group"));
   try {
     expect(results[0]).toMatchObject({
       exitCode: 1,
@@ -322,13 +322,70 @@ test("a process left in the preparation group keeps its folder until it ends, al
     expect(await gone(pid)).toBe(false);
     expect(kept).toHaveLength(1);
     expect(existsSync(join(UPLOAD_DIR, kept[0]!))).toBe(true);
+    // The marker tells a later server's upload pruner the same.
+    expect(await readFile(join(UPLOAD_DIR, `${kept[0]}.group`), "utf8")).toMatch(/^\d+$/);
   } finally {
     process.kill(pid, "SIGKILL");
   }
-  // Once the member has ended, the next install removes the folder.
+  // Once the member has ended, the next install removes the folder and its marker.
   expect(await gone(pid)).toBe(true);
   await install(file);
   expect(await left()).toEqual([]);
+}, 30_000);
+
+test("a folder kept for a live preparation survives a new host's upload pruning", async () => {
+  const file = await flatArchive("restart");
+  const pidFile = join(root, "restart.pid");
+  const out = join(root, "restart-host.json");
+  const script = join(root, "restart-host.ts");
+  const hostPaths = fileURLToPath(new URL("../host-paths.ts", import.meta.url));
+  // The first host keeps a folder for a process left in the group, then exits.
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";\nimport { installAppAsync } from ${JSON.stringify(APP_INSTALL)};\n` +
+      `import { UPLOAD_DIR } from ${JSON.stringify(hostPaths)};\n` +
+      `const result = await installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 30_000, ${JSON.stringify(BIN)});\n` +
+      `writeFileSync(${JSON.stringify(out)}, JSON.stringify({ uploadDir: UPLOAD_DIR, result }));\n`,
+  );
+  await withShimsAsync(
+    {
+      plutil: `#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nexit 1\n`,
+    },
+    async () => {
+      const host = spawn("bun", [script], { stdio: "ignore" });
+      await new Promise((resolve) => host.once("exit", resolve));
+    },
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  const { uploadDir, result } = JSON.parse(await readFile(out, "utf8"));
+  const prune = () =>
+    runHostActionAsync(
+      {
+        action: "upload.append",
+        params: { uploadId: "fresh-after-restart", first: true, data: "eA==" },
+      },
+      BIN,
+    );
+  try {
+    expect(result.stderr).toContain("Temporary app files could not be removed");
+    const kept = (await readdir(uploadDir)).filter(
+      (name) => name.startsWith(".install-extract-") && !name.endsWith(".group"),
+    );
+    expect(kept).toHaveLength(1);
+    // A new host prunes the dead host's folder, but not while the process may still write.
+    expect(await prune()).toMatchObject({ exitCode: 0 });
+    expect(existsSync(join(uploadDir, kept[0]!))).toBe(true);
+    expect(await gone(pid)).toBe(false);
+  } finally {
+    process.kill(pid, "SIGKILL");
+  }
+  expect(await gone(pid)).toBe(true);
+  expect(await prune()).toMatchObject({ exitCode: 0 });
+  expect(existsSync(uploadDir)).toBe(false);
+  await runHostActionAsync(
+    { action: "upload.remove", params: { uploadId: "fresh-after-restart" } },
+    BIN,
+  );
 }, 30_000);
 
 test("a preparation that dies by a signal ends at once, though a child holds its output", async () => {

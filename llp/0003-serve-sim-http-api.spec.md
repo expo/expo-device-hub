@@ -606,17 +606,20 @@ is the app when its `Info.plist` has `CFBundlePackageType` equal to the string `
 exactly, as in the EAS worker.
 
 `plutil` decides whether the root is the app. The worker reads the root `Info.plist`, a
-regular file of at most 1 MiB that is a binary plist or XML: after a UTF-8, UTF-16, or UTF-32
-byte order mark and XML whitespace, its text starts with `<?` (a declaration or processing
-instruction), `<!`, or `<plist`. It gives the bytes to `plutil` on stdin, so `plutil` opens no
+regular file of at most 1 MiB that is a binary plist or XML. A binary plist starts with `bplist`
+and two version digits, and its trailer's sizes and offset table fit the file. In XML, after a
+UTF-8, UTF-16, or UTF-32 byte order mark, the root element is `<plist>`, with only whitespace, a
+declaration, processing instructions, comments, and a DOCTYPE before it. It gives the bytes to
+`plutil` on stdin, so `plutil` opens no
 path in the extraction folder, and accepts up to 4 MiB of output: `plutil` prints a string as
 UTF-8, up to three times its size in the plist (one byte of a Windows-1252 plist can become
 three). A root
 `Info.plist` that `plutil -lint` refuses fails the install with a clear error; the EAS
 worker searches instead, but a search could install a nested app. A valid plist without
-the string `APPL` leads to the search. `plutil` reads OpenStep plists, such as `{…}` or the
-data value `<1234>`, but no app build writes them, so the worker refuses them before it runs
-`plutil`; `plutil -lint` itself refuses JSON. With `CFBundlePackageType` twice in the top-level dictionary, `plutil` and so
+the string `APPL` leads to the search. `plutil` reads OpenStep plists, such as `{…}`, the
+data value `<1234>`, or `bplistFoo = bar;`, and XML without a `<plist>` root, but no app build
+writes them, so the worker refuses them before it runs `plutil`; `plutil -lint` itself refuses
+JSON. With `CFBundlePackageType` twice in the top-level dictionary, `plutil` and so
 the worker use the last key in XML and the first in binary [observed: `plutilPackageType` in
 `app-install-worker.ts`, `app-archive-selection.test.ts`]. The EAS worker reads the plist with
 the `plist` and `bplist-parser` packages instead [observed: `downloadBuild.ts` imports].
@@ -628,10 +631,13 @@ delay. While the worker runs, its group ID is reserved. After the worker exits, 
 signals the group only when a process with that group ID exists. If the group ended between that
 check and the signal, a new group could have the number, but macOS hands out process IDs in
 increasing order. Then the parent waits up to 2 s until no process of the group is left. If one
-is still left, cleanup keeps the extraction folder and reports a cleanup warning. Later installs
-in the same process refuse with "Previous app files still need cleanup" and touch nothing while
-a process with that group ID exists; after that, the next install removes the folder [observed:
-`runPreparation` and `keptGroup` in `app-install.ts`, `app-install.test.ts`].
+is still left, cleanup keeps the extraction folder, writes the group ID to a marker file next to
+it, and reports a cleanup warning. Later installs in the same process refuse with "Previous app
+files still need cleanup" and touch nothing while a process with that group ID exists; after
+that, the next install removes the folder and its marker. The upload pruner of any server honors
+the marker too: it keeps the folder, and the folder of the server that exited, while a process
+with that group ID exists [observed: `runPreparation` and `keptGroup` in `app-install.ts`,
+`keptForLiveGroup` in `upload-store.ts`, `app-install.test.ts`].
 
 Preparation and capture share one exit and signal policy [observed: `process-reapers.ts`].
 Its listeners exist only while a child needs them, and it is the first SIGINT, SIGTERM, and
@@ -727,6 +733,7 @@ budget with at most ten additional seconds after the action deadline. Cleanup
 failures retain the original error and add a cleanup warning. A failed cleanup retains the same extraction path;
 preparation refuses to extract another tree into it. Upload pruning reclaims dead-server folders,
 including abandoned extraction trees, and exempts live extractions from age pruning until their deadline.
+It keeps an extraction folder that a live preparation group still owns, as described above.
 
 Links are resolved against exact entry metadata as a complete graph before creation, independently of archive
 order. All parent directories are created before any links, so case or Unicode aliases cannot redirect

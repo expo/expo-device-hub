@@ -123,19 +123,39 @@ function isAppBundle(directory: string): boolean {
 }
 
 /**
- * A binary plist, or XML: after a byte order mark and XML whitespace, the text starts with a
- * processing instruction or declaration (`<?`), `<!`, or `<plist`. OpenStep text, such as `{…}`
- * or the data value `<1234>`, never does.
+ * A binary plist: `bplist`, two version digits, and a trailer whose sizes and offset table fit the
+ * file. Or XML: after a byte order mark, the root element is `<plist>`, with only whitespace, a
+ * declaration, processing instructions, comments, and a DOCTYPE before it. OpenStep text, such as
+ * `{…}`, `<1234>`, or `bplistFoo = bar;`, is neither.
  */
 function isXmlOrBinary(data: Buffer): boolean {
-  if (data.toString("latin1", 0, 6) === "bplist") return true;
+  if (/^bplist\d\d$/.test(data.toString("latin1", 0, 8)) && data.length >= 40) {
+    const trailer = data.length - 32;
+    const table = data.readBigUInt64BE(trailer + 24);
+    return [data[trailer + 6]!, data[trailer + 7]!].every((size) => size >= 1 && size <= 8)
+      ? table >= 8n && table < BigInt(trailer)
+      : false;
+  }
   // UTF-8, UTF-32 (LE, BE), and UTF-16 (BE, LE) byte order marks, longest first.
   const marks = ["efbbbf", "fffe0000", "0000feff", "feff", "fffe"];
   const mark = marks.find((hex) => data.toString("hex", 0, hex.length / 2) === hex);
   // Before the root element only ASCII matters, which UTF-16 and UTF-32 pad with NUL bytes.
   const text = data.toString("latin1", (mark?.length ?? 0) / 2).replaceAll("\0", "");
-  const start = text.search(/[^ \t\r\n]/);
-  return start !== -1 && /^<(?:[?!]|plist)/.test(text.slice(start, start + 6));
+  let at = 0;
+  for (;;) {
+    while (" \t\r\n".includes(text[at] ?? "x")) at++;
+    const [open, close] = text.startsWith("<?", at)
+      ? ["<?", "?>"]
+      : text.startsWith("<!--", at)
+        ? ["<!--", "-->"]
+        : text.startsWith("<!DOCTYPE", at)
+          ? ["<!DOCTYPE", ">"]
+          : [];
+    if (!open) return /^<plist[\s>/]/.test(text.slice(at, at + 7));
+    const end = text.indexOf(close!, at + open.length);
+    if (end === -1) return false;
+    at = end + close!.length;
+  }
 }
 
 /**

@@ -83,6 +83,22 @@ export async function ensurePrivateDirAsync(dir: string): Promise<void> {
   await chmod(dir, 0o700).catch(() => {});
 }
 
+/** Whether a process of the group is left. A kill that is not permitted means one is. */
+export function groupExists(group: number): boolean {
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Next to an extraction folder kept for a preparation group that outlived its install, this file
+ * holds the group ID. No cleanup removes the folder while a process with that group ID is left.
+ */
+export const KEPT_GROUP_SUFFIX = ".group";
+
 /** Drops entries older than maxAgeMs, then reports the bytes the rest still hold. */
 export async function pruneStaleEntriesAsync(
   dir: string,
