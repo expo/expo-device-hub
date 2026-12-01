@@ -382,8 +382,8 @@ static NSDictionary<NSString *, AVCaptureDeviceDiscoverySession *> *CameraDiscov
   return @{};
 }
 
-// Keep sessions created on either side of a camera connection to exercise both transitions.
-static void RecordCameraDiscovery(BOOL beforeConnection) {
+// Keep sessions created once the cameras appear, so later feed changes show in retained sessions.
+static void RecordCameraDiscovery(void) {
   __block NSDictionary<NSString *, AVCaptureDeviceDiscoverySession *> *retained;
   __block NSDictionary *last;
   [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
@@ -391,10 +391,7 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
     NSDictionary<NSString *, AVCaptureDeviceDiscoverySession *> *sessions = retained ?: CameraDiscoverySessions();
     Class fakeDevice = NSClassFromString(@"SimCamFakeDevice");
     BOOL connected = fakeDevice != Nil && [wide isKindOfClass:fakeDevice];
-    BOOL canRetain = beforeConnection
-        ? fakeDevice != Nil && !connected
-        : connected;
-    if (canRetain && !retained) {
+    if (connected && !retained) {
       retained = sessions;
       Record(@"discovery-retained", connected ? @"connected" : @"disconnected");
     }
@@ -461,7 +458,7 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
   UIView *root = self.window.rootViewController.view;
   Record(@"permission", [NSString stringWithFormat:@"%ld", (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]]);
   if ([arguments containsObject:@"-ServeSimFixtureCameraDiscovery"]) {
-    RecordCameraDiscovery([arguments containsObject:@"-ServeSimFixtureDiscoveryBeforeConnection"]);
+    RecordCameraDiscovery();
     return;
   }
   if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureNativeFirst"]) {
@@ -488,33 +485,39 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
     Record(@"connected", ((AVCaptureDevice *)note.object).uniqueID);
     if (openCamera && self.session == nil) [self showCameraIn:root];
   }];
+  // A phone's built-in cameras never disconnect, so a test can assert this stays silent.
   [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureDeviceWasDisconnectedNotification
                                                   object:nil
                                                    queue:NSOperationQueue.mainQueue
                                               usingBlock:^(NSNotification *note) {
-    // An app can keep its session after the camera goes away and still ask for a photo.
+    Record(@"disconnected", ((AVCaptureDevice *)note.object).uniqueID);
+  }];
+  [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureSessionWasInterruptedNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *note) {
+    AVCaptureSession *interrupted = note.object;
+    // An app keeps its session through an interruption and can still ask for a photo.
     if (self.photoOutput) {
       [self.photoOutput capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self.photoRecorder];
       self.photoOutput = nil;
     }
-    AVCaptureDevice *device = note.object;
-    if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureRetainedInputAfterDisconnect"]) {
+    AVCaptureDevice *device = self.currentInput.device;
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureRetainedInputAfterInterruption"]) {
       NSError *inputErr = nil;
       AVCaptureDeviceInput *retryInput = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputErr];
-      Record(@"disconnected-input", [NSString stringWithFormat:@"input=%d code=%ld",
+      Record(@"interrupted-input", [NSString stringWithFormat:@"input=%d code=%ld",
           retryInput != nil, (long)inputErr.code]);
     }
+    Class fakeDevice = NSClassFromString(@"SimCamFakeDevice");
+    NSUInteger fakes = 0;
+    for (AVCaptureDevice *candidate in [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified].devices)
+      if (fakeDevice && [candidate isKindOfClass:fakeDevice]) fakes++;
     AVCaptureDevice *legacy = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
-    Record(@"disconnected", [NSString stringWithFormat:@"connected=%d legacy=%d devices=%lu permission=%ld",
-        device.isConnected, legacy != nil,
-        (unsigned long)[AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified].devices.count,
-        (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]]);
-    if (![NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureKeepPreview"]) {
-      [self.session stopRunning];
-      self.session = nil;
-      [self.preview removeFromSuperlayer];
-      self.preview = nil;
-    }
+    Record(@"interrupted", [NSString stringWithFormat:@"reason=%ld running=%d interrupted=%d connected=%d legacy=%d fakes=%lu permission=%ld",
+        (long)[note.userInfo[AVCaptureSessionInterruptionReasonKey] integerValue], interrupted.running,
+        interrupted.interrupted, device.isConnected, fakeDevice && [legacy isKindOfClass:fakeDevice],
+        (unsigned long)fakes, (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]]);
     self.lastPixel = nil;
     if (self.queuedFrames) {
       dispatch_queue_t queue = self.queuedFrames;
@@ -524,6 +527,13 @@ static void RecordCameraDiscovery(BOOL beforeConnection) {
         dispatch_async(dispatch_get_main_queue(), ^{ Record(@"queue-drained", @""); });
       });
     }
+  }];
+  [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureSessionInterruptionEndedNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *note) {
+    Record(@"interruption-ended", [NSString stringWithFormat:@"interrupted=%d",
+        ((AVCaptureSession *)note.object).interrupted]);
   }];
   // Opening the camera later than the capability loader's load delay, to tell a
   // capability that arrived late from one that never arrived.

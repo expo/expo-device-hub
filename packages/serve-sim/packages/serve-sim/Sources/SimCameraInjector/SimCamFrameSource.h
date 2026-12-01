@@ -23,7 +23,6 @@
 
 void SimCamFrameSourceOpenShmIfRequested(void);
 
-BOOL SimCamFrameSourceIsShmAttached(void);
-
-BOOL SimCamDeviceIsConnected(void);
+// The device is always present; this reports whether a helper feed is attached.
+BOOL SimCamFeedIsAttached(void);
 void SimCamStartDeviceMonitor(void);

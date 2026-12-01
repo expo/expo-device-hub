@@ -196,7 +196,8 @@ static char kFakePositionKey;
     AVCaptureDeviceFormat *f = SimCamSharedFakeFormat();
     return f ? @[f] : @[];
 }
-- (BOOL)isConnected { return SimCamDeviceIsConnected(); }
+// The built-in cameras of a phone never disconnect; a missing feed interrupts sessions instead.
+- (BOOL)isConnected { return YES; }
 - (BOOL)isSuspended { return NO; }
 - (BOOL)lockForConfiguration:(NSError **)e { return YES; }
 - (void)unlockForConfiguration { }

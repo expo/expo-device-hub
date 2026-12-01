@@ -31,11 +31,11 @@ static SimCamShmHeader *gShmHeader = NULL;
 static SimCamSurfaceTable *gSurfaceTable = NULL;
 static IOSurfaceRef gSurfaces[SIMCAM_SURFACE_RING];  // resolved from global IDs
 static uint64_t gLastSeenSeq = 0;
-static _Atomic bool gConnected = false;
-static _Atomic uint64_t gConnectionGeneration = 0;
+static _Atomic bool gFeedAttached = false;
+static _Atomic uint64_t gFeedGeneration = 0;
 
-BOOL SimCamDeviceIsConnected(void) {
-    return atomic_load_explicit(&gConnected, memory_order_acquire);
+BOOL SimCamFeedIsAttached(void) {
+    return atomic_load_explicit(&gFeedAttached, memory_order_acquire);
 }
 
 #pragma mark - Last-frame cache
@@ -133,7 +133,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
         delegate, out, queue, (int)SimCamPositionOf(out),
         (unsigned long)entryCount, (unsigned long)toRemove.count);
 
-    uint64_t generation = atomic_load(&gConnectionGeneration);
+    uint64_t generation = atomic_load(&gFeedGeneration);
     CVPixelBufferRef cached = SimCamOutputSessionIsRunning(out) ? SimCamAcquireCachedPB() : NULL;
     if (cached) {
         CMVideoFormatDescriptionRef fd = NULL;
@@ -155,7 +155,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
             __weak SimCamWeakRef *weakRef = ref;
             dispatch_async(q, ^{
                 id<AVCaptureVideoDataOutputSampleBufferDelegate> del = weakRef.target;
-                if (SimCamDeviceIsConnected() && generation == atomic_load(&gConnectionGeneration) &&
+                if (SimCamFeedIsAttached() && generation == atomic_load(&gFeedGeneration) &&
                     SimCamOutputSessionIsRunning(outRef) && del &&
                     [del respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
                     AVCaptureConnection *conn = SimCamFakeConnectionForOutput(outRef);
@@ -186,19 +186,19 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
     [_layers addObject:layer];
     [_lock unlock];
     BOOL mirror = SimCamShouldMirror(SimCamPositionOf(layer));
-    uint64_t generation = atomic_load(&gConnectionGeneration);
+    uint64_t generation = atomic_load(&gFeedGeneration);
     CGImageRef primed = SimCamAcquireCachedCGImage();
     dispatch_async(dispatch_get_main_queue(), ^{
         layer.contentsGravity = kCAGravityResizeAspectFill;
         if (mirror) layer.transform = CATransform3DMakeScale(-1.f, 1.f, 1.f);
         if (primed) {
-            if (SimCamDeviceIsConnected() && generation == atomic_load(&gConnectionGeneration))
+            if (SimCamFeedIsAttached() && generation == atomic_load(&gFeedGeneration))
                 layer.contents = (__bridge id)primed;
             CGImageRelease(primed);
         }
     });
     simcam_log(@"addPreviewLayer %p (mirror=%d, primed=%s, shm=%s)",
-        layer, (int)mirror, primed ? "yes" : "no", SimCamDeviceIsConnected() ? "yes" : "no");
+        layer, (int)mirror, primed ? "yes" : "no", SimCamFeedIsAttached() ? "yes" : "no");
     [self startPumpingIfNeeded];
 }
 
@@ -258,7 +258,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
         NSArray *layerSnapshot;
         [self->_lock lock]; layerSnapshot = self->_layers.allObjects; [self->_lock unlock];
         for (AVCaptureVideoPreviewLayer *l in layerSnapshot) {
-            if (!SimCamDeviceIsConnected() || generation != atomic_load(&gConnectionGeneration)) continue;
+            if (!SimCamFeedIsAttached() || generation != atomic_load(&gFeedGeneration)) continue;
             l.contents = (__bridge id)cg;
         }
         CGImageRelease(cg);
@@ -274,7 +274,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 // different ring slot until we release it.
 - (CVPixelBufferRef)newPixelBufferFromSurfaceForceFresh:(BOOL)force CF_RETURNS_RETAINED {
     @synchronized([SimCamRegistry class]) {
-        if (!SimCamDeviceIsConnected()) return NULL;
+        if (!SimCamFeedIsAttached()) return NULL;
         if (!gShmHeader || !gSurfaceTable) return NULL;
         if (gShmHeader->magic != SIMCAM_SHM_MAGIC) return NULL;
         uint64_t seqA = atomic_load_explicit(&gShmHeader->frameSeq, memory_order_acquire);
@@ -308,7 +308,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 }
 
 - (CVPixelBufferRef)currentPixelBuffer CF_RETURNS_RETAINED {
-    if (!SimCamDeviceIsConnected()) return NULL;
+    if (!SimCamFeedIsAttached()) return NULL;
     CVPixelBufferRef pb = [self newPixelBufferFromSurfaceForceFresh:YES];
     return pb;
 }
@@ -355,7 +355,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 
 - (CMSampleBufferRef)newSampleBufferAtTime:(CMTime)pts CF_RETURNS_RETAINED {
     @synchronized([SimCamRegistry class]) {
-        if (!SimCamDeviceIsConnected()) return NULL;
+        if (!SimCamFeedIsAttached()) return NULL;
         CVPixelBufferRef pb = [self newPixelBufferFromSurface];
         if (pb) {
             SimCamCacheFrame(pb);
@@ -400,7 +400,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
     dispatch_source_set_event_handler(_timer, ^{
         __strong __typeof(weakSelf) self = weakSelf; if (!self) return;
         @synchronized([SimCamRegistry class]) {
-        if (!SimCamDeviceIsConnected()) return;
+        if (!SimCamFeedIsAttached()) return;
         if (gShmHeader) {
             uint8_t m = gShmHeader->mirrorMode;
             if (m != lastMirrorByte) {
@@ -420,7 +420,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
             }
         }
         }
-        uint64_t generation = atomic_load(&gConnectionGeneration);
+        uint64_t generation = atomic_load(&gFeedGeneration);
         CMTime pts = CMTimeMake(frameIdx++, (int32_t)kFrameRate);
         CMSampleBufferRef sb = [self newSampleBufferAtTime:pts];
         if (!sb) return;
@@ -440,7 +440,7 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
             __weak SimCamWeakRef *weakRef = ref;
             dispatch_async(q, ^{
                 id<AVCaptureVideoDataOutputSampleBufferDelegate> d = weakRef.target;
-                if (SimCamDeviceIsConnected() && generation == atomic_load(&gConnectionGeneration) &&
+                if (SimCamFeedIsAttached() && generation == atomic_load(&gFeedGeneration) &&
                     SimCamOutputSessionIsRunning(out) && d &&
                     [d respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
                     AVCaptureConnection *conn = SimCamFakeConnectionForOutput(out);
@@ -480,10 +480,6 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
 @end
 
 #pragma mark - Source loaders
-
-BOOL SimCamFrameSourceIsShmAttached(void) {
-    return SimCamDeviceIsConnected();
-}
 
 // A helper that died before serve-sim reaped it still passes kill(pid, 0).
 static BOOL SimCamOwnerIsAlive(pid_t pid) {
@@ -577,39 +573,47 @@ static void SimCamCloseSource(void) {
     [lock unlock];
 }
 
-static void SimCamRefreshDevice(void) {
-    BOOL connected;
+// @ref LLP 0020#feed-loss-is-an-interruption — the cameras stay present; only the feed comes and goes.
+static void SimCamRefreshFeed(void) {
+    BOOL attached;
     BOOL changed;
     @synchronized([SimCamRegistry class]) {
-            BOOL wasConnected = SimCamDeviceIsConnected();
+            BOOL wasAttached = SimCamFeedIsAttached();
             if (gShmHeader && (!atomic_load_explicit(&gShmHeader->active, memory_order_acquire) ||
                               !SimCamOwnerIsAlive((pid_t)gShmHeader->ownerPid))) {
-                atomic_store_explicit(&gConnected, false, memory_order_release);
+                atomic_store_explicit(&gFeedAttached, false, memory_order_release);
                 SimCamCloseSource();
             }
-            if (!gShmHeader && !wasConnected) SimCamFrameSourceOpenShmIfRequested();
-            connected = gShmHeader != NULL;
-            changed = wasConnected != connected;
-            atomic_store_explicit(&gConnected, connected, memory_order_release);
-            if (changed) atomic_fetch_add(&gConnectionGeneration, 1);
+            if (!gShmHeader && !wasAttached) SimCamFrameSourceOpenShmIfRequested();
+            attached = gShmHeader != NULL;
+            changed = wasAttached != attached;
+            atomic_store_explicit(&gFeedAttached, attached, memory_order_release);
+            if (changed) atomic_fetch_add(&gFeedGeneration, 1);
     }
     if (!changed) return;
-    if (!connected) [[SimCamRegistry shared] disconnectPreviewLayers];
-    NSNotificationName name = connected ? AVCaptureDeviceWasConnectedNotification
-                                        : AVCaptureDeviceWasDisconnectedNotification;
-    for (NSNumber *position in @[@(AVCaptureDevicePositionBack), @(AVCaptureDevicePositionFront)]) {
-        AVCaptureDevice *device = SimCamFakeDeviceForPosition((AVCaptureDevicePosition)position.intValue);
-        [NSNotificationCenter.defaultCenter postNotificationName:name object:device];
-    }
+    if (!attached) [[SimCamRegistry shared] disconnectPreviewLayers];
+    SimCamSessionsFeedChanged(attached);
+}
+
+// An app that looked for a camera before the injector loaded can still pick up the cameras.
+static void SimCamAnnouncePresence(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSNumber *position in @[@(AVCaptureDevicePositionBack), @(AVCaptureDevicePositionFront)]) {
+            AVCaptureDevice *device = SimCamFakeDeviceForPosition((AVCaptureDevicePosition)position.intValue);
+            [NSNotificationCenter.defaultCenter postNotificationName:AVCaptureDeviceWasConnectedNotification
+                                                              object:device];
+        }
+    });
 }
 
 void SimCamStartDeviceMonitor(void) {
     static dispatch_source_t monitor;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        SimCamAnnouncePresence();
         monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(monitor, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
-        dispatch_source_set_event_handler(monitor, ^{ SimCamRefreshDevice(); });
+        dispatch_source_set_event_handler(monitor, ^{ SimCamRefreshFeed(); });
         dispatch_resume(monitor);
     });
 }
