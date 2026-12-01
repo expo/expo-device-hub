@@ -446,6 +446,28 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("adding a real audio input to a fake camera session does not crash", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const beforeMic = lines(APP, "mic-input").length;
+      const beforeFrames = lines(APP, "frame").length;
+      // Without a grant, iOS shows a microphone prompt that outlives the app and the suite,
+      // and later suites on this simulator can no longer make their app key.
+      simctl(["privacy", udid!, "grant", "microphone", APP]);
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureAddMicInput"]);
+      await waitFor(
+        () =>
+          lines(APP, "mic-input").length > beforeMic &&
+          lines(APP, "frame").length > beforeFrames &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
   test("a session enabling the camera without a source keeps the current feed", async () => {
     try {
       cli(["enable", "--file", red]);
