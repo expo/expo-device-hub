@@ -29,7 +29,7 @@
 #define SIMCAM_SHM_MAGIC      0x53434D31u  // 'SCM1'
 #define SIMCAM_PIXEL_BGRA     0u
 // The helper publishes the upright source into a canvas, square unless --width/--height say
-// otherwise. The injector fits it into the pose's upright frame (short x long) and rotates that
+// otherwise. The injector crops it to fill the pose's upright frame (short x long) and rotates that
 // by each connection's angle.
 #define SIMCAM_CANVAS_SIZE    1280u
 #define SIMCAM_FRAME_LONG     1280u

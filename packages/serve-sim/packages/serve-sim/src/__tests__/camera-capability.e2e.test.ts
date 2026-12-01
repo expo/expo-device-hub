@@ -91,6 +91,10 @@ const landscapeRed = image("landscape-red.bmp", 255, 0, 16, 9);
 const quad = writeBmp(join(scratch, "quadrants.bmp"), 64, 64, (x, y) =>
   y < 32 ? (x < 32 ? [255, 0, 0] : [0, 255, 0]) : x < 32 ? [0, 0, 255] : [255, 255, 255],
 );
+// The same quadrants in a 16:9 source, so a portrait frame must crop it to fill.
+const wideQuad = writeBmp(join(scratch, "wide-quadrants.bmp"), 64, 36, (x, y) =>
+  y < 18 ? (x < 32 ? [255, 0, 0] : [0, 255, 0]) : x < 32 ? [0, 0, 255] : [255, 255, 255],
+);
 // Quadrant colors (top-left, top-right, bottom-left, bottom-right) after a clockwise turn.
 const TURNED: Record<number, string> = {
   0: "R,G,B,W",
@@ -545,7 +549,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
-  test("landscape image arrives in a portrait frame with opaque black padding", async () => {
+  test("a landscape image fills the portrait frame with no padding", async () => {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
@@ -556,8 +560,8 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       await waitFor(() => lines(APP, "fit").length > before);
       expect(lines(APP, "size").at(-1)).toEndWith("\t720x1280");
       expect(lines(APP, "frame").at(-1)).toEndWith("\t255,0,0");
-      expect(lines(APP, "edge").at(-1)).toEndWith("\t0,0,0,255");
-      expect(lines(APP, "fit").at(-1)).toEndWith("\t0,0,0,255|255,0,0,255");
+      expect(lines(APP, "edge").at(-1)).toEndWith("\t255,0,0,255");
+      expect(lines(APP, "fit").at(-1)).toEndWith("\t255,0,0,255|255,0,0,255");
     } finally {
       cli(["disable"]);
     }
@@ -683,7 +687,67 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
-  test("webcam frames of changing sizes are letterboxed on the GPU", async () => {
+  test("a landscape source fills the preview and the photo the same way in each pose", async () => {
+    const { NativeHid, Orientation } = await import("../native");
+    const hid = new NativeHid(udid!);
+    cli(["enable", "--file", wideQuad]);
+    try {
+      // The fixture's interface is portrait only, like many camera apps. Its outputs use the
+      // coordinator's capture angle, so a capture is upright in every pose. The preview follows
+      // the interface, so with the device on its side it turns with the device, as on a phone.
+      for (const [pose, angle, expected] of [
+        [Orientation.portrait, 90, { size: "720x1280", box: "0,1279,0,719", preview: "R,G,B,W" }],
+        [
+          Orientation.landscapeRight,
+          0,
+          { size: "1280x720", box: "0,719,0,1279", preview: TURNED[90] },
+        ],
+      ] as const) {
+        expect(await hid.orientation(pose)).toBe(true);
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = {
+          box: lines(APP, "box").length,
+          quad: lines(APP, "quad").length,
+          preview: lines(APP, "preview-quad").length,
+          photo: lines(APP, "photo-quad").length,
+          edge: lines(APP, "photo-edge").length,
+        };
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureQuad",
+          "-ServeSimFixturePhoto",
+          "-ServeSimFixtureGravityAspect",
+          "-ServeSimFixtureRotationCoordinator",
+          "-ServeSimFixtureAngle",
+          String(angle),
+        ]);
+        await waitFor(
+          () =>
+            lines(APP, "box").length > before.box &&
+            lines(APP, "quad").length > before.quad &&
+            lines(APP, "preview-quad").length > before.preview &&
+            lines(APP, "photo-quad").length > before.photo &&
+            lines(APP, "photo-edge").length > before.edge,
+        );
+        // No black bars: the source fills the frame edge to edge.
+        expect(lines(APP, "box").at(-1)).toEndWith(`\t${expected.size} ${expected.box}`);
+        expect(lines(APP, "quad").at(-1)).toEndWith(`\t${expected.size} R,G,B,W`);
+        expect(lines(APP, "photo-quad").at(-1)).toEndWith("\tR,G,B,W");
+        expect(lines(APP, "photo-edge").at(-1)).toEndWith(`\t${expected.size} R,R`);
+        // The preview shows the same crop as the capture, a portrait frame turned with the device.
+        expect(lines(APP, "preview-quad").at(-1)).toEndWith(`\t720x1280 ${expected.preview}`);
+      }
+    } finally {
+      await hid.orientation(Orientation.portrait);
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("webcam frames of changing sizes fill the frame on the GPU", async () => {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
@@ -721,11 +785,13 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
         lines(APP, "box")
           .slice(before)
           .map((line) => line.split("\t")[2]!.split(" ")[1]!.split(",").map(Number));
-      const near = (span: number[], expected: number[]) =>
-        span.every((value, i) => Math.abs(value - expected[i]!) <= 2);
-      // 16:9 fills 720x405 of the portrait frame, 3:4 fills 720x960.
-      await waitFor(() => spans().some((span) => near(span, [437, 842, 0, 719])));
-      await waitFor(() => spans().some((span) => near(span, [160, 1119, 0, 719])));
+      // Each size shows for half a second, so two seconds of frames include both.
+      // A no-signal frame before the first source frame has no lit span.
+      const lit = () => spans().filter((span) => span[0]! >= 0);
+      await waitFor(() => lit().length > 0);
+      await Bun.sleep(2_000);
+      // 16:9 and 3:4 both crop to fill the portrait frame.
+      expect(lit()).toEqual(lit().map(() => [0, 1279, 0, 719]));
       expect(lines(APP, "quad").at(-1)).toEndWith("\t720x1280 R,G,B,W");
     } finally {
       synthetic.kill("SIGKILL");
