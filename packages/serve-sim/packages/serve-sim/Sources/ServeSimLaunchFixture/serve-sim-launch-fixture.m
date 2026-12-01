@@ -69,6 +69,25 @@ static NSString *ImageQuadrants(CGImageRef image) {
   return names;
 }
 
+// The image size and the colors just inside its top edge and its left edge, a quarter of the way
+// along each. A photo with black bars shows K there.
+static NSString *ImageEdges(CGImageRef image) {
+  size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+  unsigned char *bytes = calloc(width * height, 4);
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef context = CGBitmapContextCreate(bytes, width, height, 8, width * 4, space,
+      (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGContextDrawImage(context, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
+  const unsigned char *top = bytes + 1 * width * 4 + (width / 4) * 4;
+  const unsigned char *left = bytes + (height / 4) * width * 4 + 1 * 4;
+  NSString *edges = [NSString stringWithFormat:@"%zux%zu %@,%@", width, height,
+      ColorName(top[0], top[1], top[2]), ColorName(left[0], left[1], left[2])];
+  CGContextRelease(context);
+  CGColorSpaceRelease(space);
+  free(bytes);
+  return edges;
+}
+
 static void RecordURLContexts(NSSet<UIOpenURLContext *> *contexts) {
   for (UIOpenURLContext *context in contexts) {
     Record(@"openurl", context.URL.absoluteString);
@@ -377,7 +396,10 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
   UIImage *image = [UIImage imageWithData:photo.fileDataRepresentation];
   Record(@"photo", error ? [NSString stringWithFormat:@"processed error=%ld", (long)error.code]
                          : [NSString stringWithFormat:@"processed %.0fx%.0f", image.size.width, image.size.height]);
-  if (!error) Record(@"photo-quad", ImageQuadrants(image.CGImage));
+  if (!error) {
+    Record(@"photo-quad", ImageQuadrants(image.CGImage));
+    Record(@"photo-edge", ImageEdges(image.CGImage));
+  }
 }
 
 - (void)captureOutput:(AVCapturePhotoOutput *)output
