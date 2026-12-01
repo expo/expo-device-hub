@@ -247,17 +247,21 @@ async function ensureHelperWithSource(opts: {
   return shmName;
 }
 
+// @ref LLP 0020#the-camera-is-present-from-launch — a session arms the camera before apps start, as a phone has one.
 export const cameraCapability: CapabilityDefinition = {
   name: "camera",
-  defaultEnabled: false,
+  defaultEnabled: true,
   scope: "allApps",
   loadDelayMs: 0,
+  defaultNeverBuilds: true,
   async setEnabled({ udid, options, enabled }) {
     if (!enabled) {
       stopExistingHelper(udid);
       return null;
     }
     const forceBuild = options.forceBuild === "1";
+    // Session defaults carry no source. They never build, so a build without camera artifacts starts as before.
+    if (!options.kind && !(locateCameraHelper() && locateCameraDylib())) return null;
     const dylib = (forceBuild ? null : locateCameraDylib()) ?? buildCameraDylib();
     const kind = (options.kind ?? "placeholder") as CamSourceKind;
     const source: ResolvedSource | null = options.arg

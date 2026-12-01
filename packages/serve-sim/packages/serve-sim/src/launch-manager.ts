@@ -797,8 +797,9 @@ export async function enableCapabilities(
 }
 
 // A second session joins the owners. An empty list, from a one-shot enable, stays empty.
+// A one-shot enable of a capability that sessions own keeps their ownership, so it ends with them.
 function ownersFor(previous: RecordedCapability | undefined, ownerPid: number | null): number[] {
-  if (ownerPid === null) return [];
+  if (ownerPid === null) return previous?.ownerPids ?? [];
   if (!previous) return [ownerPid];
   if (previous.ownerPids.length === 0) return [];
   return previous.ownerPids.includes(ownerPid)
@@ -884,6 +885,23 @@ async function relaunchTarget(
   const args = target === state.bundleId ? state.launchArgs : [];
   await terminateForRelaunch(udid, target);
   await simctl(["launch", udid, target, ...args]);
+}
+
+/**
+ * Stops a capability's host resources. While a session owns the capability, apps keep loading it;
+ * without one, it is disabled. Returns whether a session kept it.
+ */
+// @ref LLP 0020#disable-stops-the-feed — a phone's camera stays present; only its feed stops.
+export async function stopCapabilityFeed(
+  udid: string,
+  definition: CapabilityDefinition,
+): Promise<boolean> {
+  return withLaunchStateLock(udid, async () => {
+    const kept = (readLaunchState(udid)?.capabilities[definition.name]?.ownerPids.length ?? 0) > 0;
+    if (!kept) await disableCapabilityUnlocked(udid, null, definition.name, { relaunch: false });
+    await definition.setEnabled({ udid, bundleId: null, options: {}, enabled: false });
+    return kept;
+  });
 }
 
 export async function disableCapability(
