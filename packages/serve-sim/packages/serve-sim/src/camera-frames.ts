@@ -151,11 +151,18 @@ export function writeCameraFrame(udid: string, frame: Buffer, owner: symbol): bo
 
   // Keep at most one frame in the socket's write queue. A helper that stops reading idles out.
   if (!stream.ready || stream.draining) return false;
-  clearTimeout(stream.idle);
-  stream.idle = setTimeout(() => drop(stream), IDLE_TIMEOUT_MS);
-  stream.idle.unref();
+  if (typeof stream.idle.refresh === "function") {
+    stream.idle.refresh();
+  } else {
+    clearTimeout(stream.idle);
+    stream.idle = setTimeout(() => drop(stream), IDLE_TIMEOUT_MS);
+    stream.idle.unref();
+  }
   const header = Buffer.allocUnsafe(4);
   header.writeUInt32BE(frame.length, 0);
-  stream.draining = !stream.socket.write(Buffer.concat([header, frame]));
+  stream.socket.cork();
+  stream.socket.write(header);
+  stream.draining = !stream.socket.write(frame);
+  stream.socket.uncork();
   return true;
 }
