@@ -397,8 +397,18 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
   Record(@"photo", error ? [NSString stringWithFormat:@"processed error=%ld", (long)error.code]
                          : [NSString stringWithFormat:@"processed %.0fx%.0f", image.size.width, image.size.height]);
   if (!error) {
-    Record(@"photo-quad", ImageQuadrants(image.CGImage));
-    Record(@"photo-edge", ImageEdges(image.CGImage));
+    // The stored pixels, before the file's orientation tag is applied.
+    Record(@"photo-raw", [NSString stringWithFormat:@"%zux%zu",
+        CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);
+    // The photo as an app shows it, with the orientation tag applied.
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = 1;
+    UIImage *shown = [[[UIGraphicsImageRenderer alloc] initWithSize:image.size format:format]
+        imageWithActions:^(__unused UIGraphicsImageRendererContext *context) {
+          [image drawInRect:CGRectMake(0, 0, image.size.width, image.size.height)];
+        }];
+    Record(@"photo-quad", ImageQuadrants(shown.CGImage));
+    Record(@"photo-edge", ImageEdges(shown.CGImage));
   }
 }
 
