@@ -21,6 +21,9 @@ const BUNDLE_ID_GRACE_MS = 5_000;
 // One private path per serving process bounds leftovers even if removal fails.
 // The preparation child's exclusive mkdir refuses another extraction into it.
 let extractionDirectory: string | undefined;
+// The group of a preparation that was still alive when its install ended. Its folder stays,
+// and no later install removes it, until no process of that group number is left.
+let keptGroup: number | undefined;
 
 export async function installAppAsync(
   udid: string,
@@ -30,6 +33,13 @@ export async function installAppAsync(
   { readBundleId = false }: { readBundleId?: boolean } = {},
 ): Promise<HostActionResult & { bundleId?: string }> {
   return installArchive(async () => {
+    if (keptGroup !== undefined && groupExists(keptGroup))
+      return {
+        stdout: "",
+        stderr: "Previous app files still need cleanup. Retry the install or check the host logs.",
+        exitCode: 1,
+      };
+    keptGroup = undefined;
     const directory = (extractionDirectory ??= join(
       UPLOAD_DIR,
       `.install-extract-${deadline}-${randomUUID()}`,
@@ -41,15 +51,14 @@ export async function installAppAsync(
       exitCode: 1,
       timedOut: true,
     };
-    let writers = false;
     try {
       if (Date.now() < deadline) {
         await ensurePrivateDirAsync(UPLOAD_DIR);
-        const { writers: left, ...prepared } = await runPreparation({
+        const { writers, ...prepared } = await runPreparation({
           ...serveSimInvocation(serveSimBinPath, ["_prepare-app-install", path, directory]),
           timeoutMs: remaining(),
         });
-        writers = left === true;
+        keptGroup = writers;
         if (prepared.exitCode !== 0) result = prepared;
         else if (Date.now() < deadline) {
           const app: unknown = JSON.parse(prepared.stdout);
@@ -75,13 +84,14 @@ export async function installAppAsync(
       // The preparation group has ended, so no writer is left. Cleanup uses the remaining
       // action budget, with a bounded grace after expiry. If a process of the group was still
       // left, the folder stays, and the next preparation refuses to extract into it.
-      const cleanup = writers
-        ? undefined
-        : await runInvocation({
-            file: "rm",
-            args: ["-rf", "--", directory],
-            timeoutMs: Math.max(CLEANUP_GRACE_MS, remaining()),
-          });
+      const cleanup =
+        keptGroup !== undefined
+          ? undefined
+          : await runInvocation({
+              file: "rm",
+              args: ["-rf", "--", directory],
+              timeoutMs: Math.max(CLEANUP_GRACE_MS, remaining()),
+            });
       if (cleanup?.exitCode !== 0)
         result.stderr += " Temporary app files could not be removed; the host may need cleanup.";
       else extractionDirectory = undefined;
@@ -126,21 +136,22 @@ async function groupEnded(group: number): Promise<boolean> {
 
 /**
  * Runs install preparation in its own process group, so cancellation (a timeout, an exit, or a
- * signal) also kills the plutil it starts. Resolves after the group has ended. `writers` means a
- * process of the group was still left after 2 s, so cleanup must not remove its folder.
+ * signal) also kills the plutil it starts. Resolves after the group has ended. `writers` is the
+ * group, when a process of it was still left after 2 s, so cleanup must not remove its folder.
  */
 // @ref LLP 0003#installing-a-simulator-app — preparation and its plutil die with the action
 function runPreparation({
   file,
   args,
   timeoutMs,
-}: Invocation & { timeoutMs: number }): Promise<HostActionResult & { writers?: true }> {
+}: Invocation & { timeoutMs: number }): Promise<HostActionResult & { writers?: number }> {
   return new Promise((resolve) => {
     const child = spawn(file, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const group = child.pid;
     let leaderRunning = true;
-    // A group ID stays reserved while the leader runs or a member is left, so a kill reaches only
-    // this group. Once the group has ended, nothing signals its ID.
+    // While the leader runs, its group ID is reserved, so a kill reaches only this group. After
+    // it exits, a kill first checks that a process has that group ID. A group that ended in
+    // between could pass the number on, but macOS hands out IDs in increasing order.
     const cancel = () => {
       if (group !== undefined && (leaderRunning || groupExists(group))) killGroup(group);
     };
@@ -159,6 +170,12 @@ function runPreparation({
       timedOut = true;
       cancel();
     }, timeoutMs);
+    // A worker killed by a signal may leave processes that hold its output pipes open, so end
+    // them at its exit instead of waiting for the pipes to close.
+    child.once("exit", (_code, signal) => {
+      leaderRunning = false;
+      if (signal !== null) cancel();
+    });
     const finish = async (result: HostActionResult, abnormal: boolean) => {
       if (settled) return;
       settled = true;
@@ -171,7 +188,7 @@ function runPreparation({
         ended = await groupEnded(group);
         removeReaper(cancel);
       }
-      resolve(ended ? result : { ...result, writers: true });
+      resolve(ended ? result : { ...result, writers: group });
     };
     child.once("error", (error) => {
       void finish(

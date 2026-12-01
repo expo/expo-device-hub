@@ -438,8 +438,26 @@ test.each([
   },
 );
 
-test("XML after 64 spaces still marks the root bundle", async () => {
-  const { app } = await prepare(await flatWithWatch(`${" ".repeat(64)}${xml(APP)}`), ["."]);
+/** Text as UTF-32 with a byte order mark, which Node cannot encode on its own. */
+function utf32(text: string, bigEndian: boolean) {
+  const points = Array.from(text, (character) => character.codePointAt(0)!);
+  const bytes = Buffer.alloc(4 * (points.length + 1));
+  [0xfeff, ...points].forEach((point, i) =>
+    bigEndian ? bytes.writeUInt32BE(point, 4 * i) : bytes.writeUInt32LE(point, 4 * i),
+  );
+  return bytes;
+}
+
+test.each([
+  ["64 spaces", `${" ".repeat(64)}${xml(APP)}`],
+  [
+    "a processing instruction before <plist>",
+    `<?build stamp?><plist version="1.0"><dict>${APP}</dict></plist>`,
+  ],
+  ["UTF-32LE with a byte order mark", utf32(xml(APP), false)],
+  ["UTF-32BE with a byte order mark", utf32(xml(APP), true)],
+])("XML after %s still marks the root bundle", async (_label, info) => {
+  const { app } = await prepare(await flatWithWatch(info), ["."]);
   expect(app).toBe("App.app");
 });
 
