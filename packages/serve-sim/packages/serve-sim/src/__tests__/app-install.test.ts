@@ -13,12 +13,14 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { create, Header, Pax } from "tar";
+import { installAppAsync } from "../app-install";
 import { runHostActionAsync } from "../host-actions";
 import { UPLOAD_DIR, UPLOAD_ROOT } from "../host-paths";
 import { readStagedUploadAsync, withStagedUploadSnapshotAsync } from "../upload-store";
@@ -133,16 +135,384 @@ test("finds a single app under wrapper folders but does not count nested watch a
   await app("Payload/Main.app/Watch/Watch.app");
   expect((await install(await archive("wrapper.tgz", ["Payload"]))).exitCode).toBe(0);
 });
+test("installs the root of a flat archive and removes the extraction folder", async () => {
+  const flat = await app("Flat.app");
+  await writeFile(
+    join(flat, "Info.plist"),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
+  );
+  await app("Flat.app/Watch/Watch.app");
+  const file = join(root, "flat.tgz");
+  await create({ cwd: flat, file, gzip: true }, ["."]);
+  const result = await install(file);
+  expect(result.exitCode).toBe(0);
+  const installed = installedPath(result.stdout);
+  expect(installed).toEndWith("/App.app");
+  expect(existsSync(dirname(installed))).toBe(false);
+});
+test("a timeout kills the plutil that preparation started and removes the extraction folder", async () => {
+  const flat = await app("SlowPlist.app");
+  await writeFile(
+    join(flat, "Info.plist"),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
+  );
+  const file = join(root, "slow-plist.tgz");
+  await create({ cwd: flat, file, gzip: true }, ["."]);
+  const pidFile = join(root, "slow-plutil.pid");
+  const before = new Set(await readdir(UPLOAD_DIR));
+  // The stub becomes the plutil process and outlives any timer in the worker it runs under.
+  await withShimsAsync({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n` }, () =>
+    withActionTimeoutAsync(5000, async () => {
+      expect(await install(file)).toMatchObject({
+        exitCode: 1,
+        stderr: expect.stringContaining("timed out"),
+      });
+    }),
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  expect(() => process.kill(pid, 0)).toThrow();
+  const left = (await readdir(UPLOAD_DIR)).filter(
+    (name) => name.startsWith(".install-extract-") && !before.has(name),
+  );
+  expect(left).toEqual([]);
+}, 30_000);
+const APP_INSTALL = fileURLToPath(new URL("../app-install.ts", import.meta.url));
+const ENGINE = fileURLToPath(new URL("../capture/mitm-engine.ts", import.meta.url));
+
+/** A flat archive whose root Info.plist marks the app, so preparation runs plutil. */
+async function flatArchive(name: string) {
+  const flat = await app(`${name}.app`);
+  await writeFile(
+    join(flat, "Info.plist"),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
+  );
+  const file = join(root, `${name}.tgz`);
+  await create({ cwd: flat, file, gzip: true }, ["."]);
+  return file;
+}
+
+/** Runs a serving process with the install and capture code, signals it once `ready` exists. */
+async function signalHost(body: string, ready: string, signal: NodeJS.Signals) {
+  const script = join(root, `host-${basename(ready)}.ts`);
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";\nimport { installAppAsync } from ${JSON.stringify(APP_INSTALL)};\n` +
+      `import { captureReapersForTest } from ${JSON.stringify(ENGINE)};\nsetInterval(() => {}, 1000);\n${body}\n`,
+  );
+  const host = spawn("bun", [script], { stdio: "ignore" });
+  try {
+    for (let tries = 0; !existsSync(ready) && tries < 400; tries++) await Bun.sleep(25);
+    const exited = new Promise((resolve) =>
+      host.once("exit", (code, signal) => resolve({ code, signal })),
+    );
+    host.kill(signal);
+    return await Promise.race([exited, Bun.sleep(5000).then(() => "still running")]);
+  } finally {
+    if (host.exitCode === null && host.signalCode === null) host.kill("SIGKILL");
+  }
+}
+
+async function gone(pid: number) {
+  for (let tries = 0; tries < 80; tries++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await Bun.sleep(25);
+  }
+  return false;
+}
+
+/** A preparation that ends at once, then the ready file. */
+const finishedInstall = (ready: string) =>
+  `await installAppAsync(${JSON.stringify(UDID)}, "/missing", Date.now() + 10_000, "/usr/bin/false");\n` +
+  `writeFileSync(${JSON.stringify(ready)}, "");`;
+// A host that owns graceful shutdown with its own async cleanup, registered before any install.
+const hostCleanup = `process.once("SIGTERM", async () => { await new Promise((resolve) => setTimeout(resolve, 200)); process.exit(42); });`;
+
+test.each(["SIGINT", "SIGTERM", "SIGHUP"] as const)(
+  "%s keeps its default exit after a capture reaper came and went and a preparation finished",
+  async (signal) => {
+    const ready = join(root, `idle-${signal}`);
+    const body = `const reap = () => {};\ncaptureReapersForTest.add(reap);\ncaptureReapersForTest.remove(reap);\n${finishedInstall(ready)}`;
+    expect(await signalHost(body, ready, signal)).toEqual({ code: null, signal });
+  },
+  30_000,
+);
+
+test("a signal nothing else handles reaps a registered capture proxy and exits", async () => {
+  const ready = join(root, "capture-ready");
+  const marker = join(root, "capture-reaped");
+  const body = `captureReapersForTest.add(() => writeFileSync(${JSON.stringify(marker)}, ""));\n${finishedInstall(ready)}`;
+  expect(await signalHost(body, ready, "SIGINT")).toEqual({ code: null, signal: "SIGINT" });
+  expect(existsSync(marker)).toBe(true);
+}, 30_000);
+
+test("a host's own SIGTERM cleanup finishes after a preparation finished", async () => {
+  const ready = join(root, "host-ready");
+  expect(await signalHost(`${hostCleanup}\n${finishedInstall(ready)}`, ready, "SIGTERM")).toEqual({
+    code: 42,
+    signal: null,
+  });
+}, 30_000);
+
+test.each([
+  [
+    "SIGINT with no other handler keeps the default exit",
+    "",
+    "SIGINT",
+    { code: null, signal: "SIGINT" },
+  ],
+  [
+    "SIGTERM with the host's own cleanup lets it finish",
+    hostCleanup,
+    "SIGTERM",
+    { code: 42, signal: null },
+  ],
+] as const)(
+  "%s and kills a running preparation",
+  async (_label, setup, signal, expected) => {
+    const file = await flatArchive(`running-${signal}`);
+    const pidFile = join(root, `running-${signal}.pid`);
+    const shims = installShims({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n` });
+    try {
+      const body = `${setup}\nvoid installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 60_000, ${JSON.stringify(BIN)});`;
+      expect(await signalHost(body, pidFile, signal)).toEqual(expected);
+      expect(await gone(Number(await readFile(pidFile, "utf8")))).toBe(true);
+    } finally {
+      shims.restore();
+    }
+  },
+  30_000,
+);
+
+test("a process left in the preparation group keeps its folder until it ends, also on a retry", async () => {
+  const file = await flatArchive("straggler");
+  const pidFile = join(root, "straggler.pid");
+  const before = new Set(await readdir(UPLOAD_DIR));
+  const left = async () =>
+    (await readdir(UPLOAD_DIR)).filter(
+      (name) => name.startsWith(".install-extract-") && !before.has(name),
+    );
+  const results: Awaited<ReturnType<typeof install>>[] = [];
+  // The stub leaves a member in the group and exits, so preparation ends without a kill.
+  await withShimsAsync(
+    {
+      plutil: `#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nexit 1\n`,
+    },
+    async () => {
+      results.push(await install(file));
+      // A retry while the member lives must not touch its folder either.
+      results.push(await install(file));
+    },
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  const kept = (await left()).filter((name) => !name.endsWith(".group"));
+  try {
+    expect(results[0]).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Temporary app files could not be removed"),
+    });
+    expect(results[1]).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Previous app files still need cleanup"),
+    });
+    // Nothing killed the member, and its folder stays.
+    expect(await gone(pid)).toBe(false);
+    expect(kept).toHaveLength(1);
+    expect(existsSync(join(UPLOAD_DIR, kept[0]!))).toBe(true);
+    // The marker tells a later server's upload pruner the same.
+    expect(await readFile(join(UPLOAD_DIR, `${kept[0]}.group`), "utf8")).toMatch(/^\d+$/);
+  } finally {
+    process.kill(pid, "SIGKILL");
+  }
+  // Once the member has ended, the next install removes the folder and its marker.
+  expect(await gone(pid)).toBe(true);
+  await install(file);
+  expect(await left()).toEqual([]);
+}, 30_000);
+
+test("a folder kept for a live preparation survives a new host's upload pruning", async () => {
+  const file = await flatArchive("restart");
+  const pidFile = join(root, "restart.pid");
+  const out = join(root, "restart-host.json");
+  const script = join(root, "restart-host.ts");
+  const hostPaths = fileURLToPath(new URL("../host-paths.ts", import.meta.url));
+  // The first host keeps a folder for a process left in the group, then exits.
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";\nimport { installAppAsync } from ${JSON.stringify(APP_INSTALL)};\n` +
+      `import { UPLOAD_DIR } from ${JSON.stringify(hostPaths)};\n` +
+      `const result = await installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 30_000, ${JSON.stringify(BIN)});\n` +
+      `writeFileSync(${JSON.stringify(out)}, JSON.stringify({ uploadDir: UPLOAD_DIR, result }));\n`,
+  );
+  await withShimsAsync(
+    {
+      plutil: `#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nexit 1\n`,
+    },
+    async () => {
+      const host = spawn("bun", [script], { stdio: "ignore" });
+      await new Promise((resolve) => host.once("exit", resolve));
+    },
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  const { uploadDir, result } = JSON.parse(await readFile(out, "utf8"));
+  const prune = () =>
+    runHostActionAsync(
+      {
+        action: "upload.append",
+        params: { uploadId: "fresh-after-restart", first: true, data: "eA==" },
+      },
+      BIN,
+    );
+  try {
+    expect(result.stderr).toContain("Temporary app files could not be removed");
+    const kept = (await readdir(uploadDir)).filter(
+      (name) => name.startsWith(".install-extract-") && !name.endsWith(".group"),
+    );
+    expect(kept).toHaveLength(1);
+    // A new host prunes the dead host's folder, but not while the process may still write.
+    expect(await prune()).toMatchObject({ exitCode: 0 });
+    expect(existsSync(join(uploadDir, kept[0]!))).toBe(true);
+    expect(await gone(pid)).toBe(false);
+  } finally {
+    process.kill(pid, "SIGKILL");
+  }
+  expect(await gone(pid)).toBe(true);
+  expect(await prune()).toMatchObject({ exitCode: 0 });
+  expect(existsSync(uploadDir)).toBe(false);
+  await runHostActionAsync(
+    { action: "upload.remove", params: { uploadId: "fresh-after-restart" } },
+    BIN,
+  );
+}, 30_000);
+
+test("a folder of a preparation whose host was killed survives a new host's upload pruning", async () => {
+  const file = await flatArchive("crash");
+  const pidFile = join(root, "crash.pid");
+  const out = join(root, "crash-host.txt");
+  const script = join(root, "crash-host.ts");
+  const hostPaths = fileURLToPath(new URL("../host-paths.ts", import.meta.url));
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";\nimport { installAppAsync } from ${JSON.stringify(APP_INSTALL)};\n` +
+      `import { UPLOAD_DIR } from ${JSON.stringify(hostPaths)};\nwriteFileSync(${JSON.stringify(out)}, UPLOAD_DIR);\n` +
+      `await installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 60_000, ${JSON.stringify(BIN)});\n`,
+  );
+  const prune = () =>
+    runHostActionAsync(
+      {
+        action: "upload.append",
+        params: { uploadId: "fresh-after-crash", first: true, data: "eA==" },
+      },
+      BIN,
+    );
+  // The stub records its PID and its process group, the preparation's, when it starts.
+  const shims = installShims({
+    plutil: `#!/bin/sh\necho "$$ $(ps -o pgid= -p $$)" > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\nexec sleep 30\n`,
+  });
+  let pid = 0;
+  let group = 0;
+  let uploadDir = "";
+  try {
+    const host = spawn("bun", [script], { stdio: "ignore" });
+    for (let tries = 0; !existsSync(pidFile) && tries < 400; tries++) await Bun.sleep(25);
+    [pid, group] = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number) as [
+      number,
+      number,
+    ];
+    // Only the serving host dies, during preparation; its preparation group lives on.
+    const exited = new Promise((resolve) => host.once("exit", resolve));
+    host.kill("SIGKILL");
+    await exited;
+    uploadDir = await readFile(out, "utf8");
+    const folders = (await readdir(uploadDir)).filter(
+      (name) => name.startsWith(".install-extract-") && !name.endsWith(".group"),
+    );
+    expect(folders).toHaveLength(1);
+    expect(await prune()).toMatchObject({ exitCode: 0 });
+    expect(existsSync(join(uploadDir, folders[0]!))).toBe(true);
+    expect(await gone(pid)).toBe(false);
+  } finally {
+    shims.restore();
+    // End the preparation group by its exact ID; it may have ended already.
+    if (group > 1)
+      try {
+        process.kill(-group, "SIGKILL");
+      } catch {}
+  }
+  expect(await gone(pid)).toBe(true);
+  expect(await prune()).toMatchObject({ exitCode: 0 });
+  expect(existsSync(uploadDir)).toBe(false);
+  await runHostActionAsync(
+    { action: "upload.remove", params: { uploadId: "fresh-after-crash" } },
+    BIN,
+  );
+}, 30_000);
+
+test("a preparation that its server never released creates nothing, so pruning is safe", async () => {
+  const file = await flatArchive("unreleased");
+  // A server folder whose owner has exited, as a new server's pruner sees it.
+  const owner = spawn("true");
+  await new Promise((resolve) => owner.once("exit", resolve));
+  const folder = join(UPLOAD_ROOT, `${owner.pid}-0badc0de`);
+  await mkdir(folder, { recursive: true });
+  const directory = join(folder, `.install-extract-${Date.now() + 60_000}-unreleased`);
+  // The worker runs as the leader of its own group, as in production, and waits for its release.
+  const worker = spawn("node", [BIN, "_prepare-app-install", file, directory], {
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  await Bun.sleep(300);
+  // The pruner lists the folder while the worker waits, before any marker exists.
+  expect(
+    await runHostActionAsync(
+      {
+        action: "upload.append",
+        params: { uploadId: "fresh-unreleased", first: true, data: "eA==" },
+      },
+      BIN,
+    ),
+  ).toMatchObject({ exitCode: 0 });
+  expect(existsSync(folder)).toBe(false);
+  // Its server died before the release, so stdin ends; the worker exits and creates nothing.
+  const exited = new Promise((resolve) => worker.once("exit", (code) => resolve(code)));
+  worker.stdin.end();
+  expect(await exited).toBe(1);
+  expect(existsSync(folder)).toBe(false);
+  await runHostActionAsync(
+    { action: "upload.remove", params: { uploadId: "fresh-unreleased" } },
+    BIN,
+  );
+});
+
+test("a preparation that dies by a signal ends at once, though a child holds its output", async () => {
+  const bin = join(root, "dying-prepare.sh");
+  const pidFile = join(root, "dying-child.pid");
+  // The child inherits the output pipes, so they stay open after the worker dies.
+  await writeFile(bin, `#!/bin/sh\nsleep 5 &\necho $! > "${pidFile}"\nkill -TERM $$\n`, {
+    mode: 0o755,
+  });
+  const started = Date.now();
+  const result = await installAppAsync(UDID, join(root, "unused.tgz"), Date.now() + 3500, bin);
+  expect(Date.now() - started).toBeLessThan(2500);
+  expect(result).toMatchObject({ exitCode: 1 });
+  expect(result.timedOut).toBeUndefined();
+  expect(await gone(Number(await readFile(pidFile, "utf8")))).toBe(true);
+}, 30_000);
 test("rejects archives with zero or multiple app bundles", async () => {
   await writeFile(join(root, "readme"), "no app");
   expect(await install(await archive("empty.tgz", ["readme"]))).toMatchObject({
     exitCode: 1,
-    stderr: expect.stringContaining("exactly one .app"),
+    stderr: expect.stringContaining("App archive contains no .app bundle."),
   });
   await app("Second.app");
   expect(await install(await archive("multiple.tgz", ["My App.app", "Second.app"]))).toMatchObject({
     exitCode: 1,
-    stderr: expect.stringContaining("exactly one .app"),
+    stderr: expect.stringContaining(
+      'App archive contains 2 .app bundles ("My App.app", "Second.app"). Keep one.',
+    ),
   });
 });
 async function headerArchive(
@@ -489,7 +859,9 @@ test("failed cleanup cannot accumulate another extraction tree in this process",
     failing.restore();
     for (const directory of directories) {
       expect(basename(directory).startsWith(".install-extract-")).toBe(true);
+      // The folder and the worker's group marker next to it.
       await rm(directory, { recursive: true, force: true });
+      await rm(`${directory}.group`, { force: true });
     }
   }
 });

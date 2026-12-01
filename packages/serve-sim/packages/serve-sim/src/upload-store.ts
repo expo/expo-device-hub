@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "fs/promises";
 import { basename, dirname, join, relative } from "path";
-import type { Stats } from "fs";
+import { readFileSync, type Stats } from "fs";
 import { z } from "zod";
 
 import {
@@ -20,6 +20,8 @@ import {
   actionTimeoutMs,
   runInvocation,
   ensurePrivateDirAsync,
+  groupExists,
+  KEPT_GROUP_SUFFIX,
   ok,
   pruneStaleEntriesAsync,
 } from "./host-actions-utils";
@@ -91,12 +93,25 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/** Whether `entry`, an extraction folder or its marker, is kept for a live preparation group. */
+function keptForLiveGroup(folder: string, entry: string): boolean {
+  if (!entry.startsWith(".install-extract-")) return false;
+  const marker = entry.endsWith(KEPT_GROUP_SUFFIX) ? entry : entry + KEPT_GROUP_SUFFIX;
+  try {
+    const group = Number(readFileSync(join(folder, marker), "utf8"));
+    return Number.isSafeInteger(group) && group > 1 && groupExists(group);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Removes the folders of servers that exited and every upload past its age, in any server's folder,
  * then reports the bytes all servers still hold. Deleting is safe across servers: a copy that already
  * opened its source keeps reading the unlinked file, and a later open fails instead of mixing bytes.
  * Private snapshots are exempt from upload age until their action deadline; PID reuse cannot
  * preserve an abandoned snapshot indefinitely. Completed tasks remove their copies in finally.
+ * An extraction folder that a live preparation group still owns stays, with its server's folder.
  */
 async function pruneStagingAsync(): Promise<number> {
   let entries: string[];
@@ -110,11 +125,16 @@ async function pruneStagingAsync(): Promise<number> {
     const full = join(UPLOAD_ROOT, entry);
     const owner = SERVER_FOLDER.exec(entry);
     if (!owner) continue;
+    // A preparation that outlived its server keeps that server's folder until its group ends.
     if (full !== UPLOAD_DIR && !isRunning(Number(owner[1]))) {
-      await rm(full, { recursive: true, force: true }).catch(() => {});
-      continue;
+      const names = await readdir(full).catch(() => [] as string[]);
+      if (!names.some((name) => keptForLiveGroup(full, name))) {
+        await rm(full, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
     }
     held += await pruneStaleEntriesAsync(full, MAX_UPLOAD_AGE_MS, (entry) => {
+      if (keptForLiveGroup(full, entry)) return false;
       const deadline = /^\.install-(?:extract|snapshot)-(\d+)-/.exec(entry)?.[1];
       return deadline === undefined || Number(deadline) <= Date.now();
     });

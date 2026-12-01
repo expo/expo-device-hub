@@ -2395,6 +2395,16 @@ program
   .command("_prepare-app-install <source> <directory>", { hidden: true })
   .action(async (source: string, directory: string) => {
     try {
+      // The parent writes one byte to stdin after it has published this group's marker. Without
+      // it, create nothing: a server that died before that cannot protect these files.
+      const released = await new Promise<boolean>((resolve) =>
+        process.stdin
+          .once("data", () => resolve(true))
+          .once("end", () => resolve(false))
+          .once("error", () => resolve(false)),
+      );
+      process.stdin.destroy();
+      if (!released) throw new Error("App preparation was not released.");
       console.log(JSON.stringify(await prepareAppInstall(source, directory)));
     } catch (error) {
       console.error(redactHostPaths(error instanceof Error ? error.message : String(error)));
