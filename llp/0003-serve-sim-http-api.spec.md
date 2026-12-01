@@ -605,24 +605,33 @@ is the app, even when it contains a nested `Watch/*.app` or `AppClips/*.app`. Th
 is the app when its `Info.plist` has `CFBundlePackageType` equal to the string `APPL`,
 exactly, as in the EAS worker.
 
-`plutil` decides whether the root is the app. The worker reads the root `Info.plist`
-(a regular file of at most 1 MiB that starts as XML or as a binary plist) and gives its
-bytes to `plutil` on stdin, so `plutil` opens no path in the extraction folder. A root
+`plutil` decides whether the root is the app. The worker reads the root `Info.plist`, a
+regular file of at most 1 MiB that is a binary plist or XML: after a byte order mark and XML
+whitespace, its text starts with `<?xml`, `<!`, or `<plist`. It gives the bytes to `plutil`
+on stdin, so `plutil` opens no path in the extraction folder, and accepts up to 4 MiB of
+output, because `plutil` prints a string as UTF-8, at most twice its size in the plist. A root
 `Info.plist` that `plutil -lint` refuses fails the install with a clear error; the EAS
 worker searches instead, but a search could install a nested app. A valid plist without
-the string `APPL` leads to the search. `plutil` reads OpenStep plists, but no app build
-writes them, so the worker refuses them before it runs `plutil`; `plutil -lint` itself
-refuses JSON. With `CFBundlePackageType` twice in the top-level dictionary, `plutil` and so
+the string `APPL` leads to the search. `plutil` reads OpenStep plists, such as `{…}` or the
+data value `<1234>`, but no app build writes them, so the worker refuses them before it runs
+`plutil`; `plutil -lint` itself refuses JSON. With `CFBundlePackageType` twice in the top-level dictionary, `plutil` and so
 the worker use the last key in XML and the first in binary [observed: `plutilPackageType` in
 `app-install-worker.ts`, `app-archive-selection.test.ts`]. The EAS worker reads the plist with
 the `plist` and `bplist-parser` packages instead [observed: `downloadBuild.ts` imports].
 
-The parent starts the preparation worker in its own process group. On timeout it kills the
-whole group, then waits until no process of the group is left before cleanup removes the
-extraction folder. On exit, and on SIGINT, SIGTERM, or SIGHUP, it kills running groups too.
-When no other handler is registered for the signal, it then re-raises it, so Ctrl-C still
-stops the process. So a `plutil` that the worker starts cannot outlive the action
-[observed: `runPreparation` in `app-install.ts`, `app-install.test.ts`].
+The parent starts the preparation worker in its own process group. It kills the group on
+cancellation (a timeout, an exit, or a signal) or when the worker dies by a signal, and only
+while the group ID is reserved: while the worker runs or a process of the group is left. Then
+it waits up to 2 s until no process of the group is left. If one is still left, cleanup keeps
+the extraction folder and reports a cleanup warning, and the next preparation refuses to
+extract into it [observed: `runPreparation` in `app-install.ts`, `app-install.test.ts`].
+
+Preparation and capture share one exit and signal policy [observed: `process-reapers.ts`].
+Its listeners exist only while a child needs them, and it is the first SIGINT, SIGTERM, and
+SIGHUP listener. Another listener, such as the CLI shutdown or a host's own handler, owns
+graceful shutdown: on such a signal, preparation groups die at once, and capture proxies only
+at exit, after the owner has flushed them. With no other listener, it reaps every child and
+raises the signal again, so Ctrl-C still stops the process.
 
 simctl needs a folder named `*.app`, and the parent accepts only paths in the
 extraction folder, so the worker moves the root entries into a new `App.app` folder

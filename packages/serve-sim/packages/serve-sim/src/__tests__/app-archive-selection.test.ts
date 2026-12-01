@@ -429,12 +429,32 @@ test.each([
 test.each([
   ["an OpenStep plist", "{ CFBundlePackageType = APPL; }"],
   ["an OpenStep string", "APPL"],
+  ["OpenStep data with digits", "<1234>"],
+  ["OpenStep data with hex letters", "<abcd>"],
 ])(
   "a root Info.plist that is %s fails the install, though plutil reads it",
   async (_label, info) => {
     await expect(prepare(await flatWithWatch(info), ["."])).rejects.toThrow(UNREADABLE);
   },
 );
+
+test("XML after 64 spaces still marks the root bundle", async () => {
+  const { app } = await prepare(await flatWithWatch(`${" ".repeat(64)}${xml(APP)}`), ["."]);
+  expect(app).toBe("App.app");
+});
+
+test("a large binary plist without APPL leads to the search, not a plutil failure", async () => {
+  // 400,000 snowmen: about 800 KB as UTF-16 in the plist, 1.2 MB as UTF-8 from plutil.
+  const file = join(root, "large.plist");
+  writeFileSync(
+    file,
+    xml(`<key>CFBundlePackageType</key><string>${"\u2603".repeat(400_000)}</string>`),
+  );
+  execFileSync("plutil", ["-convert", "binary1", file]);
+  const info = await readFile(file);
+  expect(info.length).toBeLessThan(1024 ** 2);
+  expect((await prepare(await flatWithWatch(info), ["."])).app).toBe("Watch/MyWatch.app");
+});
 
 /** What the worker must do with a root Info.plist, from the host plutil's verdict. */
 function plutilOutcome(info: string | Buffer): "refuses" | "App.app" | "Watch/MyWatch.app" {

@@ -122,14 +122,26 @@ function isAppBundle(directory: string): boolean {
   }
 }
 
-/** A binary plist, or text that starts with `<` after a byte order mark and whitespace. */
+/**
+ * A binary plist, or XML: after a byte order mark and XML whitespace, the text starts with
+ * `<?xml`, `<!`, or `<plist`. OpenStep text, such as `{…}` or the data value `<1234>`, never does.
+ */
 function isXmlOrBinary(data: Buffer): boolean {
-  let text = data.toString("latin1", 0, 64);
-  if (text.startsWith("bplist")) return true;
-  const bom = ["\xef\xbb\xbf", "\xff\xfe", "\xfe\xff"].find((mark) => text.startsWith(mark));
-  if (bom) text = text.slice(bom.length);
-  // UTF-16 puts a NUL byte next to each ASCII character.
-  return text.replaceAll("\0", "").trimStart().startsWith("<");
+  if (data.toString("latin1", 0, 6) === "bplist") return true;
+  const text =
+    data[0] === 0xff && data[1] === 0xfe
+      ? data.toString("utf16le", 2)
+      : data[0] === 0xfe && data[1] === 0xff
+        ? Buffer.from(data.subarray(2, data.length - (data.length % 2)))
+            .swap16()
+            .toString("utf16le")
+        : // UTF-16 without a byte order mark puts a NUL byte next to each ASCII character.
+          data
+            .toString("latin1")
+            .replace(/^\xef\xbb\xbf/, "")
+            .replaceAll("\0", "");
+  const start = text.search(/[^ \t\r\n]/);
+  return start !== -1 && /^<(?:\?xml|!|plist)/.test(text.slice(start, start + 6));
 }
 
 /**
@@ -140,7 +152,12 @@ function isXmlOrBinary(data: Buffer): boolean {
 // @ref LLP 0003#installing-a-simulator-app — plutil decides, on stdin, inside the killable group
 function plutilPackageType(data: Buffer): string | null {
   const plutil = (args: string[]) => {
-    const run = spawnSync("plutil", [...args, "-"], { input: data, timeout: 30_000 });
+    // plutil prints a string as UTF-8, at most twice the size of the plist it came from.
+    const run = spawnSync("plutil", [...args, "-"], {
+      input: data,
+      timeout: 30_000,
+      maxBuffer: 4 * MAX_INFO_PLIST_BYTES,
+    });
     if (run.error || run.signal)
       throw new Error("plutil could not check the Info.plist at the root of the app archive.");
     return run;

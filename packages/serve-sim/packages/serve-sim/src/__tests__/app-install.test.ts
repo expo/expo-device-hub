@@ -175,43 +175,146 @@ test("a timeout kills the plutil that preparation started and removes the extrac
   );
   expect(left).toEqual([]);
 }, 30_000);
-test("SIGINT to the serving process kills a running preparation and keeps the default exit", async () => {
-  const flat = await app("SigintPlist.app");
+const APP_INSTALL = fileURLToPath(new URL("../app-install.ts", import.meta.url));
+const ENGINE = fileURLToPath(new URL("../capture/mitm-engine.ts", import.meta.url));
+
+/** A flat archive whose root Info.plist marks the app, so preparation runs plutil. */
+async function flatArchive(name: string) {
+  const flat = await app(`${name}.app`);
   await writeFile(
     join(flat, "Info.plist"),
     '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>',
   );
-  const file = join(root, "sigint-plist.tgz");
+  const file = join(root, `${name}.tgz`);
   await create({ cwd: flat, file, gzip: true }, ["."]);
-  const pidFile = join(root, "sigint-plutil.pid");
-  const script = join(root, "serve.ts");
-  const module = fileURLToPath(new URL("../app-install.ts", import.meta.url));
+  return file;
+}
+
+/** Runs a serving process with the install and capture code, signals it once `ready` exists. */
+async function signalHost(body: string, ready: string, signal: NodeJS.Signals) {
+  const script = join(root, `host-${basename(ready)}.ts`);
   await writeFile(
     script,
-    `import { installAppAsync } from ${JSON.stringify(module)};\n` +
-      `void installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 60_000, ${JSON.stringify(BIN)});\n`,
+    `import { writeFileSync } from "node:fs";\nimport { installAppAsync } from ${JSON.stringify(APP_INSTALL)};\n` +
+      `import { captureReapersForTest } from ${JSON.stringify(ENGINE)};\nsetInterval(() => {}, 1000);\n${body}\n`,
   );
-  const shims = installShims({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n` });
+  const host = spawn("bun", [script], { stdio: "ignore" });
   try {
-    const server = spawn("bun", [script], { stdio: "ignore" });
-    for (let tries = 0; !existsSync(pidFile) && tries < 400; tries++) await Bun.sleep(25);
-    const pid = Number(await readFile(pidFile, "utf8"));
+    for (let tries = 0; !existsSync(ready) && tries < 400; tries++) await Bun.sleep(25);
     const exited = new Promise((resolve) =>
-      server.once("exit", (_code, signal) => resolve(signal)),
+      host.once("exit", (code, signal) => resolve({ code, signal })),
     );
-    server.kill("SIGINT");
-    expect(await exited).toBe("SIGINT");
-    for (let tries = 0; tries < 80; tries++) {
-      try {
-        process.kill(pid, 0);
-      } catch {
-        return;
-      }
-      await Bun.sleep(25);
-    }
-    throw new Error("The plutil of the preparation outlived the serving process.");
+    host.kill(signal);
+    return await Promise.race([exited, Bun.sleep(5000).then(() => "still running")]);
   } finally {
-    shims.restore();
+    if (host.exitCode === null && host.signalCode === null) host.kill("SIGKILL");
+  }
+}
+
+async function gone(pid: number) {
+  for (let tries = 0; tries < 80; tries++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await Bun.sleep(25);
+  }
+  return false;
+}
+
+/** A preparation that ends at once, then the ready file. */
+const finishedInstall = (ready: string) =>
+  `await installAppAsync(${JSON.stringify(UDID)}, "/missing", Date.now() + 10_000, "/usr/bin/false");\n` +
+  `writeFileSync(${JSON.stringify(ready)}, "");`;
+// A host that owns graceful shutdown with its own async cleanup, registered before any install.
+const hostCleanup = `process.once("SIGTERM", async () => { await new Promise((resolve) => setTimeout(resolve, 200)); process.exit(42); });`;
+
+test.each(["SIGINT", "SIGTERM", "SIGHUP"] as const)(
+  "%s keeps its default exit after a capture reaper came and went and a preparation finished",
+  async (signal) => {
+    const ready = join(root, `idle-${signal}`);
+    const body = `const reap = () => {};\ncaptureReapersForTest.add(reap);\ncaptureReapersForTest.remove(reap);\n${finishedInstall(ready)}`;
+    expect(await signalHost(body, ready, signal)).toEqual({ code: null, signal });
+  },
+  30_000,
+);
+
+test("a signal nothing else handles reaps a registered capture proxy and exits", async () => {
+  const ready = join(root, "capture-ready");
+  const marker = join(root, "capture-reaped");
+  const body = `captureReapersForTest.add(() => writeFileSync(${JSON.stringify(marker)}, ""));\n${finishedInstall(ready)}`;
+  expect(await signalHost(body, ready, "SIGINT")).toEqual({ code: null, signal: "SIGINT" });
+  expect(existsSync(marker)).toBe(true);
+}, 30_000);
+
+test("a host's own SIGTERM cleanup finishes after a preparation finished", async () => {
+  const ready = join(root, "host-ready");
+  expect(await signalHost(`${hostCleanup}\n${finishedInstall(ready)}`, ready, "SIGTERM")).toEqual({
+    code: 42,
+    signal: null,
+  });
+}, 30_000);
+
+test.each([
+  [
+    "SIGINT with no other handler keeps the default exit",
+    "",
+    "SIGINT",
+    { code: null, signal: "SIGINT" },
+  ],
+  [
+    "SIGTERM with the host's own cleanup lets it finish",
+    hostCleanup,
+    "SIGTERM",
+    { code: 42, signal: null },
+  ],
+] as const)(
+  "%s and kills a running preparation",
+  async (_label, setup, signal, expected) => {
+    const file = await flatArchive(`running-${signal}`);
+    const pidFile = join(root, `running-${signal}.pid`);
+    const shims = installShims({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n` });
+    try {
+      const body = `${setup}\nvoid installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 60_000, ${JSON.stringify(BIN)});`;
+      expect(await signalHost(body, pidFile, signal)).toEqual(expected);
+      expect(await gone(Number(await readFile(pidFile, "utf8")))).toBe(true);
+    } finally {
+      shims.restore();
+    }
+  },
+  30_000,
+);
+
+test("a process left in the preparation group after a normal exit keeps the extraction folder", async () => {
+  const file = await flatArchive("straggler");
+  const pidFile = join(root, "straggler.pid");
+  const before = new Set(await readdir(UPLOAD_DIR));
+  let result: Awaited<ReturnType<typeof install>> | undefined;
+  // The stub leaves a member in the group and exits, so preparation ends without a kill.
+  await withShimsAsync(
+    {
+      plutil: `#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nexit 1\n`,
+    },
+    async () => {
+      result = await install(file);
+    },
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  const left = (await readdir(UPLOAD_DIR)).filter(
+    (name) => name.startsWith(".install-extract-") && !before.has(name),
+  );
+  try {
+    expect(result).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Temporary app files could not be removed"),
+    });
+    // Nothing killed the member, and its folder stays for a later cleanup.
+    expect(await gone(pid)).toBe(false);
+    expect(left).toHaveLength(1);
+  } finally {
+    process.kill(pid, "SIGKILL");
+    for (const name of left) await rm(join(UPLOAD_DIR, name), { recursive: true, force: true });
   }
 }, 30_000);
 test("rejects archives with zero or multiple app bundles", async () => {
