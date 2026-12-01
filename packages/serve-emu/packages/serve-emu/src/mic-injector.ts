@@ -40,6 +40,19 @@ const PACKET_BYTES = (MIC_BYTES_PER_SECOND * PACKET_MS) / 1_000;
 const SILENCE = Buffer.alloc(PACKET_BYTES);
 const END_TIMEOUT_MS = 1_000;
 
+/**
+ * Halve each mono 16-bit sample (−6 dB) before sending it to QEMU's `injectAudio`.
+ * LLP 0026 (Android) — QEMU's mono mixeng sums duplicated L+R without dividing by 2.
+ */
+export function attenuateMonoPcmForEmulator(pcm: MicPcm): MicPcm {
+  const length = pcm.length - (pcm.length % 2);
+  const scaled = Buffer.allocUnsafe(length);
+  for (let offset = 0; offset < length; offset += 2) {
+    scaled.writeInt16LE(Math.trunc(pcm.readInt16LE(offset) / 2), offset);
+  }
+  return scaled;
+}
+
 export type MicSourceStatus =
   | { kind: "silence" }
   | { kind: "pcm"; label: string; loop: boolean; positionMs: number; durationMs: number };
@@ -122,10 +135,11 @@ export class MicInjector {
    */
   play(pcm: MicPcm, options: { label: string; loop?: boolean }): MicInjectorStatus {
     if (this.#abort.signal.aborted) throw new Error("microphone injector is disposed");
-    if (pcm.length === 0) throw new Error("audio has no samples");
-    // Whole 16-bit frames only, so a packet never starts in the middle of a sample.
-    const whole = pcm.subarray(0, pcm.length - (pcm.length % 2));
-    this.#source = { pcm: whole, label: options.label, loop: options.loop ?? false, offset: 0 };
+    // Whole 16-bit frames only, so a packet never starts in the middle of a sample and a 1-byte
+    // buffer cannot leave an empty looping source.
+    if (pcm.length < 2) throw new Error("audio has no samples");
+    const scaled = attenuateMonoPcmForEmulator(pcm);
+    this.#source = { pcm: scaled, label: options.label, loop: options.loop ?? false, offset: 0 };
     this.#start();
     return this.status();
   }
@@ -226,16 +240,41 @@ export class MicInjector {
     this.#state = "streaming";
     this.#lastError = null;
     let failure: unknown = null;
-    stream.done.catch((error: unknown) => {
-      failure = error;
-    });
     // The call opened because an app records. Keep the recording state current while it is open.
     let recording = true;
+    let wakePaused: (() => void) | null = null;
+    const wake = () => {
+      const resolve = wakePaused;
+      wakePaused = null;
+      resolve?.();
+    };
+    const waitForResume = (waitSignal: AbortSignal): Promise<void> => {
+      if (recording || failure) return Promise.resolve();
+      if (waitSignal.aborted) return Promise.reject(waitSignal.reason);
+      return new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          if (wakePaused === onWake) wakePaused = null;
+          reject(waitSignal.reason);
+        };
+        const onWake = () => {
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        wakePaused = onWake;
+        waitSignal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+    stream.done.catch((error: unknown) => {
+      failure = error;
+      wake();
+    });
     const watch = (async () => {
       while (!signal.aborted && !failure) {
         await this.#wait(RECORDING_POLL_MS, signal);
         try {
-          recording = await this.#isRecording(signal);
+          const active = await this.#isRecording(signal);
+          recording = active;
+          if (active) wake();
         } catch {
           // Keep the last known state. A real failure also fails the call.
         }
@@ -246,9 +285,11 @@ export class MicInjector {
         stream,
         signal,
         () => recording,
+        waitForResume,
         () => failure,
       );
     } finally {
+      wake();
       await watch;
     }
   }
@@ -257,6 +298,7 @@ export class MicInjector {
     stream: AudioInjectionStream,
     signal: AbortSignal,
     isRecording: () => boolean,
+    waitForResume: (signal: AbortSignal) => Promise<void>,
     failure: () => unknown,
   ): Promise<void> {
     let startedAt = this.#now();
@@ -267,7 +309,7 @@ export class MicInjector {
       if (!isRecording()) {
         // LLP 0026 (Android) — realtime packets that nothing reads corrupt the next recording.
         paused = true;
-        await this.#wait(RECORDING_POLL_MS, signal);
+        await waitForResume(signal);
         continue;
       }
       if (paused) {
