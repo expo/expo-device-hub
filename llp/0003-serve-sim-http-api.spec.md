@@ -635,15 +635,18 @@ delay. While the worker runs, its group ID is reserved. After the worker exits, 
 signals the group only when a process with that group ID exists. If the group ended between that
 check and the signal, a new group could have the number, but macOS hands out process IDs in
 increasing order. Then the parent waits up to 2 s until no process of the group is left. If one
-is still left, cleanup keeps the extraction folder and reports a cleanup warning. Before the
-worker creates the extraction folder, it writes its group ID (its own PID, as the group leader) to
-a marker file next to it, and stops if that write fails, so every extraction has a marker, also
-when the server dies during preparation. Cleanup removes the marker with the folder. Later installs in the same process refuse with "Previous app
+is still left, cleanup keeps the extraction folder and reports a cleanup warning. The parent
+writes the group ID to a marker file next to the extraction folder before it releases the worker
+with one byte on stdin. The worker creates nothing before that byte, and exits when stdin ends
+without it, as it does when the server dies first. An upload pruner deletes a server's folder only
+after it sees that the server is gone, so if a preparation can write files, their marker existed
+before that, and the pruner's listing finds it. Once the group has ended, the parent removes the
+marker, because nothing is left to protect. Later installs in the same process refuse with "Previous app
 files still need cleanup" and touch nothing while a process with that group ID exists; after
 that, the next install removes the folder and its marker. The upload pruner of any server honors
 the marker too: it keeps the folder, and the folder of the server that exited, while a process
 with that group ID exists [observed: `runPreparation` and `keptGroup` in `app-install.ts`,
-the marker write in `app-install-worker.ts`, `keptForLiveGroup` in `upload-store.ts`,
+the release wait of `_prepare-app-install` in `index.ts`, `keptForLiveGroup` in `upload-store.ts`,
 `app-install.test.ts`].
 
 Preparation and capture share one exit and signal policy [observed: `process-reapers.ts`].

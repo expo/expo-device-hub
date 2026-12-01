@@ -13,7 +13,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -408,13 +408,20 @@ test("a folder of a preparation whose host was killed survives a new host's uplo
       },
       BIN,
     );
-  const shims = installShims({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n` });
+  // The stub records its PID and its process group, the preparation's, when it starts.
+  const shims = installShims({
+    plutil: `#!/bin/sh\necho "$$ $(ps -o pgid= -p $$)" > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\nexec sleep 30\n`,
+  });
   let pid = 0;
+  let group = 0;
   let uploadDir = "";
   try {
     const host = spawn("bun", [script], { stdio: "ignore" });
     for (let tries = 0; !existsSync(pidFile) && tries < 400; tries++) await Bun.sleep(25);
-    pid = Number(await readFile(pidFile, "utf8"));
+    [pid, group] = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number) as [
+      number,
+      number,
+    ];
     // Only the serving host dies, during preparation; its preparation group lives on.
     const exited = new Promise((resolve) => host.once("exit", resolve));
     host.kill("SIGKILL");
@@ -429,13 +436,11 @@ test("a folder of a preparation whose host was killed survives a new host's uplo
     expect(await gone(pid)).toBe(false);
   } finally {
     shims.restore();
-    // End the preparation group by its exact ID.
-    const group = Number(
-      execFileSync("ps", ["-o", "pgid=", "-p", String(pid)])
-        .toString()
-        .trim() || 0,
-    );
-    if (group > 1) process.kill(-group, "SIGKILL");
+    // End the preparation group by its exact ID; it may have ended already.
+    if (group > 1)
+      try {
+        process.kill(-group, "SIGKILL");
+      } catch {}
   }
   expect(await gone(pid)).toBe(true);
   expect(await prune()).toMatchObject({ exitCode: 0 });
@@ -445,6 +450,42 @@ test("a folder of a preparation whose host was killed survives a new host's uplo
     BIN,
   );
 }, 30_000);
+
+test("a preparation that its server never released creates nothing, so pruning is safe", async () => {
+  const file = await flatArchive("unreleased");
+  // A server folder whose owner has exited, as a new server's pruner sees it.
+  const owner = spawn("true");
+  await new Promise((resolve) => owner.once("exit", resolve));
+  const folder = join(UPLOAD_ROOT, `${owner.pid}-0badc0de`);
+  await mkdir(folder, { recursive: true });
+  const directory = join(folder, `.install-extract-${Date.now() + 60_000}-unreleased`);
+  // The worker runs as the leader of its own group, as in production, and waits for its release.
+  const worker = spawn("node", [BIN, "_prepare-app-install", file, directory], {
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  await Bun.sleep(300);
+  // The pruner lists the folder while the worker waits, before any marker exists.
+  expect(
+    await runHostActionAsync(
+      {
+        action: "upload.append",
+        params: { uploadId: "fresh-unreleased", first: true, data: "eA==" },
+      },
+      BIN,
+    ),
+  ).toMatchObject({ exitCode: 0 });
+  expect(existsSync(folder)).toBe(false);
+  // Its server died before the release, so stdin ends; the worker exits and creates nothing.
+  const exited = new Promise((resolve) => worker.once("exit", (code) => resolve(code)));
+  worker.stdin.end();
+  expect(await exited).toBe(1);
+  expect(existsSync(folder)).toBe(false);
+  await runHostActionAsync(
+    { action: "upload.remove", params: { uploadId: "fresh-unreleased" } },
+    BIN,
+  );
+});
 
 test("a preparation that dies by a signal ends at once, though a child holds its output", async () => {
   const bin = join(root, "dying-prepare.sh");

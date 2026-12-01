@@ -94,8 +94,8 @@ export function groupExists(group: number): boolean {
 }
 
 /**
- * Next to each extraction folder, the preparation worker writes its group ID before it creates
- * the folder. No cleanup removes the folder while a process with that group ID is left.
+ * Next to each extraction folder, the parent writes the preparation's group ID before it lets the
+ * worker create anything. No cleanup removes the folder while a process with that group ID is left.
  */
 export const KEPT_GROUP_SUFFIX = ".group";
 
