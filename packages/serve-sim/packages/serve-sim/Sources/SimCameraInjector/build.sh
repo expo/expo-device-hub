@@ -35,7 +35,8 @@ xcrun --sdk iphonesimulator clang \
     "$HERE/SimCamLog.m" \
     "$HERE/SimCamFakes.m" \
     "$HERE/SimCamFrameSource.m" \
-    "$HERE/SimCamSwizzles.m"
+    "$HERE/SimCamSwizzles.m" \
+    "$HERE/SimCamMovieOutput.m"
 
 echo "Built: $DYLIB"
 file "$DYLIB"
