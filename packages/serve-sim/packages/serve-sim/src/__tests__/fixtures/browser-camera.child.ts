@@ -57,6 +57,9 @@ let track: Track;
 let errors: string[];
 let media: () => Promise<unknown>;
 let play: () => Promise<void>;
+let constraints: MediaStreamConstraints | undefined;
+let videoSize: { width: number; height: number };
+let drawn: { width: number; height: number }[];
 let controller: AbortController;
 let encoded: (() => void) | undefined;
 let holdEncoding = false;
@@ -78,7 +81,17 @@ beforeEach(() => {
   controller = new AbortController();
   media = async () => ({ getTracks: () => [track], getVideoTracks: () => [track] });
   play = async () => {};
-  globals.navigator = { mediaDevices: { getUserMedia: () => media() } };
+  constraints = undefined;
+  videoSize = { width: 1920, height: 1080 };
+  drawn = [];
+  globals.navigator = {
+    mediaDevices: {
+      getUserMedia: (asked: MediaStreamConstraints) => {
+        constraints = asked;
+        return media();
+      },
+    },
+  };
   pageHideListeners = new Set();
   globals.window = {
     addEventListener(name: string, listener: () => void) {
@@ -91,9 +104,20 @@ beforeEach(() => {
   globals.document = {
     createElement(tag: string) {
       if (tag === "video")
-        return { readyState: 2, videoWidth: 1920, videoHeight: 1080, play: () => play() };
-      return {
-        getContext: () => ({ drawImage() {} }),
+        return {
+          readyState: 2,
+          videoWidth: videoSize.width,
+          videoHeight: videoSize.height,
+          play: () => play(),
+        };
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          drawImage() {
+            drawn.push({ width: canvas.width, height: canvas.height });
+          },
+        }),
         toBlob(callback: (blob: Blob | null) => void) {
           const complete = () =>
             callback(encodeFails ? null : new Blob([new Uint8Array([1, 2, 3])]));
@@ -101,6 +125,7 @@ beforeEach(() => {
           else complete();
         },
       };
+      return canvas;
     },
   };
 });
@@ -146,6 +171,27 @@ test("sends nothing until started and stops tracks exactly once", async () => {
   session.stop();
   controller.abort();
   expect(track.stops).toBe(1);
+});
+
+test("asks for a 4:3 stream and sends frames up to 1280x960", async () => {
+  // A portrait frame crops a landscape source, so a taller source keeps more detail.
+  for (const [width, height, expected] of [
+    [1920, 1080, { width: 1280, height: 720 }],
+    [1600, 1200, { width: 1280, height: 960 }],
+    [640, 480, { width: 640, height: 480 }],
+  ] as const) {
+    videoSize = { width, height };
+    drawn = [];
+    const session = await begin();
+    const video = constraints?.video as MediaTrackConstraints;
+    expect(video.aspectRatio).toEqual({ ideal: 4 / 3 });
+    expect(video.width).toEqual({ ideal: 1280 });
+    expect(video.height).toEqual({ ideal: 960 });
+    session.start();
+    await flush();
+    expect(drawn[0]).toEqual(expected);
+    session.stop();
+  }
 });
 
 test("stopping during encoding discards the late frame", async () => {

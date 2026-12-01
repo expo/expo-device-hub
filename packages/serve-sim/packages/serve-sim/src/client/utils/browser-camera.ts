@@ -6,8 +6,11 @@ import {
 } from "../../socket/client-control";
 import { framePolicyBlocks, requestFramePermission } from "./frame-permission";
 
-const CAMERA_WIDTH = 960;
-const CAMERA_HEIGHT = 540;
+// The injector crops the source to fill the device's frame, and a portrait frame keeps only the
+// middle of a landscape source. 4:3 keeps more of it than 16:9, like an iPhone sensor. The
+// helper's canvas is 1280 square, so 1280 wide is drawn there 1:1.
+const CAMERA_WIDTH = 1280;
+const CAMERA_HEIGHT = 960;
 const CAMERA_FPS = 15;
 const CAMERA_QUALITY = 0.6;
 
@@ -135,6 +138,7 @@ export async function startBrowserCamera({
     video: {
       width: { ideal: CAMERA_WIDTH },
       height: { ideal: CAMERA_HEIGHT },
+      aspectRatio: { ideal: CAMERA_WIDTH / CAMERA_HEIGHT },
       frameRate: { ideal: CAMERA_FPS },
     },
     audio: false,
