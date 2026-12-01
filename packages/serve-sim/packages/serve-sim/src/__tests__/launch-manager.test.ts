@@ -21,6 +21,7 @@ import {
   renderCapabilityConfig,
   launchApp,
   setCapabilityEnabled,
+  stopCapabilityFeed,
   armCapabilityLoader,
   capabilityLoaderPath,
   childLaunchEnv,
@@ -621,6 +622,62 @@ describe("disabling the last capability", () => {
     const calls = await disableAfterOneShotEnable(true);
     expect(calls).not.toContain(`simctl spawn ${UDID} launchctl unsetenv DYLD_INSERT_LIBRARIES`);
     expect(readLaunchState(UDID)?.sessionPids).toEqual([process.pid]);
+    expect(listCapabilities(UDID)).toEqual([]);
+  });
+});
+
+describe("stopping a capability feed", () => {
+  async function stopAfterEnable(sessionOwned: boolean) {
+    const log = join(stateDir(), `simctl-feed-calls-${sessionOwned}`);
+    const quotedLog = "'" + log.replaceAll("'", "'\\''") + "'";
+    const stops: boolean[] = [];
+    const definition = {
+      name: "camera",
+      defaultEnabled: false,
+      scope: "allApps" as const,
+      async setEnabled({ enabled }: { enabled: boolean }) {
+        if (!enabled) stops.push(enabled);
+        return enabled ? { dylib: "/camera.dylib" } : null;
+      },
+    };
+    clearRegisteredCapabilities();
+    registerCapability(definition);
+    try {
+      let kept = false;
+      await withShimsAsync(
+        { xcrun: `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quotedLog}\nexit 0\n` },
+        async () => {
+          await armCapabilityLoader(UDID);
+          if (sessionOwned) {
+            await setCapabilityEnabled(UDID, "camera", { enabled: true, relaunch: false });
+          }
+          // The preview's Enable is a one-shot command.
+          await setCapabilityEnabled(UDID, "camera", {
+            enabled: true,
+            ownerPid: null,
+            relaunch: false,
+          });
+          kept = await stopCapabilityFeed(UDID, definition);
+        },
+      );
+      return { kept, stops };
+    } finally {
+      clearRegisteredCapabilities();
+    }
+  }
+
+  test("keeps a session's capability loaded in apps and stops only its host resources", async () => {
+    const { kept, stops } = await stopAfterEnable(true);
+    expect(kept).toBe(true);
+    expect(stops).toEqual([false]);
+    expect(listCapabilities(UDID)).toEqual(["camera"]);
+    expect(readLaunchState(UDID)?.capabilities.camera?.ownerPids).toEqual([process.pid]);
+  });
+
+  test("disables a capability no session owns", async () => {
+    const { kept, stops } = await stopAfterEnable(false);
+    expect(kept).toBe(false);
+    expect(stops).toEqual([false]);
     expect(listCapabilities(UDID)).toEqual([]);
   });
 });

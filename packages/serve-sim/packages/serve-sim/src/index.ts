@@ -1204,7 +1204,9 @@ let captureStarter: ReturnType<(typeof import("./capture"))["createCaptureStarte
 function canPublishDefaultsWithLoader(overrides: { enable: string[]; disable: string[] }): boolean {
   if (overrides.enable.length > 0 || overrides.disable.length > 0) return false;
   if (!existsSync(capabilityLoaderPath())) return false;
-  return capabilitiesToApply(overrides).every((definition) => definition.prebuiltDylib?.() != null);
+  return capabilitiesToApply(overrides).every(
+    (definition) => definition.defaultNeverBuilds || definition.prebuiltDylib?.() != null,
+  );
 }
 
 /** Why capture is refused on this host, or null: a public preview without the token gate. */

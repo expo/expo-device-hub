@@ -2,9 +2,14 @@ import { execFileSync } from "child_process";
 import { existsSync } from "fs";
 import { resolve } from "path";
 import { findBootedDevice, resolveDevice } from "./device";
-import { setCapabilityEnabled } from "./launch-manager";
+import { setCapabilityEnabled, stopCapabilityFeed } from "./launch-manager";
 import { validatedAdditionalDylibs } from "./additional-dylibs";
-import { locateCameraHelper, buildCameraHelper, shmNameForUdid } from "./camera-runtime";
+import {
+  cameraCapability,
+  locateCameraHelper,
+  buildCameraHelper,
+  shmNameForUdid,
+} from "./camera-runtime";
 import { detectMediaKind, resolveSourceArg, type ResolvedSource } from "./camera-media";
 import {
   isCameraHelperAlive as isHelperAlive,
@@ -88,10 +93,13 @@ export async function camera(args: string[], globalQuiet = false) {
        serve-sim camera --list-webcams
        serve-sim camera disable [-d udid]
 
-Enables one synthetic camera feed for all apps on the simulator. Start a
-serve-sim session before opening apps so they carry the capability loader.
-Enable, disable, source changes, and mirroring never restart apps or change
-camera permissions. Disable disconnects the camera in running apps.
+Sets the synthetic camera feed for all apps on the simulator. A serve-sim
+session gives apps it starts a back and a front camera with the placeholder
+feed, as a phone has cameras from launch. Start the session before opening apps
+so they carry the capability loader. Enable, disable, source changes, and
+mirroring never restart apps or change camera permissions. Disable stops the
+feed: apps keep their cameras and see an interrupted capture session until the
+next enable. Without a session, disable also removes the camera.
 
 Source options (pick one; default is placeholder):
   -f, --file <path>          Image or video file (kind auto-detected)
@@ -136,9 +144,10 @@ Examples:
       console.error("No booted simulator.");
       process.exit(1);
     }
-    await setCapabilityEnabled(udid, "camera", { enabled: false, relaunch: false });
-    if (quiet) console.log(JSON.stringify({ udid, stopped: true, enabled: false }));
-    else console.log(`Camera disconnected on ${udid}`);
+    const kept = await stopCapabilityFeed(udid, cameraCapability);
+    if (quiet) console.log(JSON.stringify({ udid, stopped: true, enabled: false, present: kept }));
+    else if (kept) console.log(`Camera feed stopped on ${udid}; apps see an interrupted camera`);
+    else console.log(`Camera disabled on ${udid}`);
     return;
   }
 

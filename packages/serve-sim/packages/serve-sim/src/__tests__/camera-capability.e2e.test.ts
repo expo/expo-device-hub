@@ -7,11 +7,14 @@ import { join } from "path";
 import { readCameraStatus } from "../camera-helper";
 import { cameraCapability, shmNameForUdid } from "../camera-runtime";
 import {
+  applyDefaultCapabilities,
   clearLaunchState,
   armCapabilityLoader,
   isCapabilityEnabled,
+  releaseCapabilityOwnership,
   removeCapabilityLoaderSync,
 } from "../launch-manager";
+import { clearRegisteredCapabilities, registerCapability } from "../capabilities";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { useTempStateDir } from "./helpers";
 
@@ -213,6 +216,46 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       expect(snapshots().at(-1)).toEqual(present);
       expect(lines(APP, "start")).toEqual(starts);
     } finally {
+      cli(["disable"]);
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+    }
+  }, 90_000);
+
+  test("a session arms the camera, so an app that opens it at launch follows a later enable", async () => {
+    cli(["disable"]);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    registerCapability(cameraCapability);
+    try {
+      expect(await applyDefaultCapabilities(udid!, null)).toContain("camera");
+      const frames = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP]);
+      // The placeholder feed reaches the camera the app opened at launch.
+      await waitFor(() => lines(APP, "frame").length > frames);
+      expect(lines(APP, "camera").at(-1)).toEndWith("Simulated Camera Back (serve-sim)");
+      const starts = lines(APP, "start");
+      const red0 = lines(APP, "frame").length;
+      cli(["enable", "--file", red]);
+      await waitFor(
+        () => lines(APP, "frame").length > red0 && lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      // The session keeps the camera, so disable only stops the feed.
+      const interrupted = lines(APP, "interrupted").length;
+      cli(["disable"]);
+      expect(isCapabilityEnabled(udid!, "camera")).toBe(true);
+      await waitFor(() => lines(APP, "interrupted").length > interrupted);
+      const blue0 = lines(APP, "frame").length;
+      cli(["enable", "--file", blue]);
+      await waitFor(
+        () => lines(APP, "frame").length > blue0 && lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+      expect(lines(APP, "start")).toEqual(starts);
+    } finally {
+      await releaseCapabilityOwnership(udid!, "camera", process.pid);
+      clearRegisteredCapabilities();
       cli(["disable"]);
       try {
         simctl(["terminate", udid!, APP]);

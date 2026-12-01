@@ -33,6 +33,8 @@ export interface CapabilityDefinition {
   loadPhase?: CapabilityLoadPhase;
   /** The dylib path if it is already built, without building it; null when enabling would build it. */
   prebuiltDylib?(): string | null;
+  /** Default enabling uses built artifacts or declines, so it never delays startup with a build. */
+  defaultNeverBuilds?: boolean;
   /** Starts/stops host resources. Return null to decline enabling. */
   setEnabled(ctx: CapabilityContext): Promise<PreparedCapability | null>;
 }
