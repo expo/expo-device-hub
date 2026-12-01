@@ -17,6 +17,7 @@ xcrun --sdk iphonesimulator clang \
     -fobjc-arc \
     -fmodules \
     -fobjc-weak \
+    -O2 \
     -framework Foundation \
     -framework UIKit \
     -framework AVFoundation \
