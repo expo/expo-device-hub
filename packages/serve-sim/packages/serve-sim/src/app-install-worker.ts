@@ -123,25 +123,19 @@ function isAppBundle(directory: string): boolean {
 }
 
 /**
- * A binary plist, or XML: after a byte order mark and XML whitespace, the text starts with
- * `<?xml`, `<!`, or `<plist`. OpenStep text, such as `{…}` or the data value `<1234>`, never does.
+ * A binary plist, or XML: after a byte order mark and XML whitespace, the text starts with a
+ * processing instruction or declaration (`<?`), `<!`, or `<plist`. OpenStep text, such as `{…}`
+ * or the data value `<1234>`, never does.
  */
 function isXmlOrBinary(data: Buffer): boolean {
   if (data.toString("latin1", 0, 6) === "bplist") return true;
-  const text =
-    data[0] === 0xff && data[1] === 0xfe
-      ? data.toString("utf16le", 2)
-      : data[0] === 0xfe && data[1] === 0xff
-        ? Buffer.from(data.subarray(2, data.length - (data.length % 2)))
-            .swap16()
-            .toString("utf16le")
-        : // UTF-16 without a byte order mark puts a NUL byte next to each ASCII character.
-          data
-            .toString("latin1")
-            .replace(/^\xef\xbb\xbf/, "")
-            .replaceAll("\0", "");
+  // UTF-8, UTF-32 (LE, BE), and UTF-16 (BE, LE) byte order marks, longest first.
+  const marks = ["efbbbf", "fffe0000", "0000feff", "feff", "fffe"];
+  const mark = marks.find((hex) => data.toString("hex", 0, hex.length / 2) === hex);
+  // Before the root element only ASCII matters, which UTF-16 and UTF-32 pad with NUL bytes.
+  const text = data.toString("latin1", (mark?.length ?? 0) / 2).replaceAll("\0", "");
   const start = text.search(/[^ \t\r\n]/);
-  return start !== -1 && /^<(?:\?xml|!|plist)/.test(text.slice(start, start + 6));
+  return start !== -1 && /^<(?:[?!]|plist)/.test(text.slice(start, start + 6));
 }
 
 /**
@@ -152,7 +146,8 @@ function isXmlOrBinary(data: Buffer): boolean {
 // @ref LLP 0003#installing-a-simulator-app — plutil decides, on stdin, inside the killable group
 function plutilPackageType(data: Buffer): string | null {
   const plutil = (args: string[]) => {
-    // plutil prints a string as UTF-8, at most twice the size of the plist it came from.
+    // plutil prints a string as UTF-8: up to three times its size in the plist, as one byte
+    // of a Windows-1252 XML plist can become three, so 4 MiB covers a 1 MiB plist.
     const run = spawnSync("plutil", [...args, "-"], {
       input: data,
       timeout: 30_000,

@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { create, Header, Pax } from "tar";
+import { installAppAsync } from "../app-install";
 import { runHostActionAsync } from "../host-actions";
 import { UPLOAD_DIR, UPLOAD_ROOT } from "../host-paths";
 import { readStagedUploadAsync, withStagedUploadSnapshotAsync } from "../upload-store";
@@ -286,36 +287,63 @@ test.each([
   30_000,
 );
 
-test("a process left in the preparation group after a normal exit keeps the extraction folder", async () => {
+test("a process left in the preparation group keeps its folder until it ends, also on a retry", async () => {
   const file = await flatArchive("straggler");
   const pidFile = join(root, "straggler.pid");
   const before = new Set(await readdir(UPLOAD_DIR));
-  let result: Awaited<ReturnType<typeof install>> | undefined;
+  const left = async () =>
+    (await readdir(UPLOAD_DIR)).filter(
+      (name) => name.startsWith(".install-extract-") && !before.has(name),
+    );
+  const results: Awaited<ReturnType<typeof install>>[] = [];
   // The stub leaves a member in the group and exits, so preparation ends without a kill.
   await withShimsAsync(
     {
       plutil: `#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nexit 1\n`,
     },
     async () => {
-      result = await install(file);
+      results.push(await install(file));
+      // A retry while the member lives must not touch its folder either.
+      results.push(await install(file));
     },
   );
   const pid = Number(await readFile(pidFile, "utf8"));
-  const left = (await readdir(UPLOAD_DIR)).filter(
-    (name) => name.startsWith(".install-extract-") && !before.has(name),
-  );
+  const kept = await left();
   try {
-    expect(result).toMatchObject({
+    expect(results[0]).toMatchObject({
       exitCode: 1,
       stderr: expect.stringContaining("Temporary app files could not be removed"),
     });
-    // Nothing killed the member, and its folder stays for a later cleanup.
+    expect(results[1]).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Previous app files still need cleanup"),
+    });
+    // Nothing killed the member, and its folder stays.
     expect(await gone(pid)).toBe(false);
-    expect(left).toHaveLength(1);
+    expect(kept).toHaveLength(1);
+    expect(existsSync(join(UPLOAD_DIR, kept[0]!))).toBe(true);
   } finally {
     process.kill(pid, "SIGKILL");
-    for (const name of left) await rm(join(UPLOAD_DIR, name), { recursive: true, force: true });
   }
+  // Once the member has ended, the next install removes the folder.
+  expect(await gone(pid)).toBe(true);
+  await install(file);
+  expect(await left()).toEqual([]);
+}, 30_000);
+
+test("a preparation that dies by a signal ends at once, though a child holds its output", async () => {
+  const bin = join(root, "dying-prepare.sh");
+  const pidFile = join(root, "dying-child.pid");
+  // The child inherits the output pipes, so they stay open after the worker dies.
+  await writeFile(bin, `#!/bin/sh\nsleep 5 &\necho $! > "${pidFile}"\nkill -TERM $$\n`, {
+    mode: 0o755,
+  });
+  const started = Date.now();
+  const result = await installAppAsync(UDID, join(root, "unused.tgz"), Date.now() + 3500, bin);
+  expect(Date.now() - started).toBeLessThan(2500);
+  expect(result).toMatchObject({ exitCode: 1 });
+  expect(result.timedOut).toBeUndefined();
+  expect(await gone(Number(await readFile(pidFile, "utf8")))).toBe(true);
 }, 30_000);
 test("rejects archives with zero or multiple app bundles", async () => {
   await writeFile(join(root, "readme"), "no app");

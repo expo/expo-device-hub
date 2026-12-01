@@ -606,10 +606,12 @@ is the app when its `Info.plist` has `CFBundlePackageType` equal to the string `
 exactly, as in the EAS worker.
 
 `plutil` decides whether the root is the app. The worker reads the root `Info.plist`, a
-regular file of at most 1 MiB that is a binary plist or XML: after a byte order mark and XML
-whitespace, its text starts with `<?xml`, `<!`, or `<plist`. It gives the bytes to `plutil`
-on stdin, so `plutil` opens no path in the extraction folder, and accepts up to 4 MiB of
-output, because `plutil` prints a string as UTF-8, at most twice its size in the plist. A root
+regular file of at most 1 MiB that is a binary plist or XML: after a UTF-8, UTF-16, or UTF-32
+byte order mark and XML whitespace, its text starts with `<?` (a declaration or processing
+instruction), `<!`, or `<plist`. It gives the bytes to `plutil` on stdin, so `plutil` opens no
+path in the extraction folder, and accepts up to 4 MiB of output: `plutil` prints a string as
+UTF-8, up to three times its size in the plist (one byte of a Windows-1252 plist can become
+three). A root
 `Info.plist` that `plutil -lint` refuses fails the install with a clear error; the EAS
 worker searches instead, but a search could install a nested app. A valid plist without
 the string `APPL` leads to the search. `plutil` reads OpenStep plists, such as `{…}` or the
@@ -620,18 +622,26 @@ the worker use the last key in XML and the first in binary [observed: `plutilPac
 the `plist` and `bplist-parser` packages instead [observed: `downloadBuild.ts` imports].
 
 The parent starts the preparation worker in its own process group. It kills the group on
-cancellation (a timeout, an exit, or a signal) or when the worker dies by a signal, and only
-while the group ID is reserved: while the worker runs or a process of the group is left. Then
-it waits up to 2 s until no process of the group is left. If one is still left, cleanup keeps
-the extraction folder and reports a cleanup warning, and the next preparation refuses to
-extract into it [observed: `runPreparation` in `app-install.ts`, `app-install.test.ts`].
+cancellation (a timeout, an exit, or a signal) or when the worker dies by a signal. It acts at
+the worker's exit, not when its output pipes close, which a process left in the group can
+delay. While the worker runs, its group ID is reserved. After the worker exits, the parent
+signals the group only when a process with that group ID exists. If the group ended between that
+check and the signal, a new group could have the number, but macOS hands out process IDs in
+increasing order. Then the parent waits up to 2 s until no process of the group is left. If one
+is still left, cleanup keeps the extraction folder and reports a cleanup warning. Later installs
+in the same process refuse with "Previous app files still need cleanup" and touch nothing while
+a process with that group ID exists; after that, the next install removes the folder [observed:
+`runPreparation` and `keptGroup` in `app-install.ts`, `app-install.test.ts`].
 
 Preparation and capture share one exit and signal policy [observed: `process-reapers.ts`].
 Its listeners exist only while a child needs them, and it is the first SIGINT, SIGTERM, and
-SIGHUP listener. Another listener, such as the CLI shutdown or a host's own handler, owns
-graceful shutdown: on such a signal, preparation groups die at once, and capture proxies only
-at exit, after the owner has flushed them. With no other listener, it reaps every child and
-raises the signal again, so Ctrl-C still stops the process.
+SIGHUP listener when it registers. Another listener, such as the CLI shutdown or a host's own
+handler, owns graceful shutdown: on such a signal, preparation groups die at once, and capture
+proxies only at exit, after the owner has flushed them. With no other listener, it reaps every
+child and raises the signal again, so Ctrl-C still stops the process. One exception: a `once`
+listener that a host prepends after this policy registered runs first and is gone when the policy
+counts listeners, so that host's async cleanup can be cut short. The serve-sim CLI uses ordinary
+listeners.
 
 simctl needs a folder named `*.app`, and the parent accepts only paths in the
 extraction folder, so the worker moves the root entries into a new `App.app` folder
