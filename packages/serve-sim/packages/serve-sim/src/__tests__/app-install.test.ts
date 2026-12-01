@@ -13,7 +13,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -384,6 +384,64 @@ test("a folder kept for a live preparation survives a new host's upload pruning"
   expect(existsSync(uploadDir)).toBe(false);
   await runHostActionAsync(
     { action: "upload.remove", params: { uploadId: "fresh-after-restart" } },
+    BIN,
+  );
+}, 30_000);
+
+test("a folder of a preparation whose host was killed survives a new host's upload pruning", async () => {
+  const file = await flatArchive("crash");
+  const pidFile = join(root, "crash.pid");
+  const out = join(root, "crash-host.txt");
+  const script = join(root, "crash-host.ts");
+  const hostPaths = fileURLToPath(new URL("../host-paths.ts", import.meta.url));
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";\nimport { installAppAsync } from ${JSON.stringify(APP_INSTALL)};\n` +
+      `import { UPLOAD_DIR } from ${JSON.stringify(hostPaths)};\nwriteFileSync(${JSON.stringify(out)}, UPLOAD_DIR);\n` +
+      `await installAppAsync(${JSON.stringify(UDID)}, ${JSON.stringify(file)}, Date.now() + 60_000, ${JSON.stringify(BIN)});\n`,
+  );
+  const prune = () =>
+    runHostActionAsync(
+      {
+        action: "upload.append",
+        params: { uploadId: "fresh-after-crash", first: true, data: "eA==" },
+      },
+      BIN,
+    );
+  const shims = installShims({ plutil: `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n` });
+  let pid = 0;
+  let uploadDir = "";
+  try {
+    const host = spawn("bun", [script], { stdio: "ignore" });
+    for (let tries = 0; !existsSync(pidFile) && tries < 400; tries++) await Bun.sleep(25);
+    pid = Number(await readFile(pidFile, "utf8"));
+    // Only the serving host dies, during preparation; its preparation group lives on.
+    const exited = new Promise((resolve) => host.once("exit", resolve));
+    host.kill("SIGKILL");
+    await exited;
+    uploadDir = await readFile(out, "utf8");
+    const folders = (await readdir(uploadDir)).filter(
+      (name) => name.startsWith(".install-extract-") && !name.endsWith(".group"),
+    );
+    expect(folders).toHaveLength(1);
+    expect(await prune()).toMatchObject({ exitCode: 0 });
+    expect(existsSync(join(uploadDir, folders[0]!))).toBe(true);
+    expect(await gone(pid)).toBe(false);
+  } finally {
+    shims.restore();
+    // End the preparation group by its exact ID.
+    const group = Number(
+      execFileSync("ps", ["-o", "pgid=", "-p", String(pid)])
+        .toString()
+        .trim() || 0,
+    );
+    if (group > 1) process.kill(-group, "SIGKILL");
+  }
+  expect(await gone(pid)).toBe(true);
+  expect(await prune()).toMatchObject({ exitCode: 0 });
+  expect(existsSync(uploadDir)).toBe(false);
+  await runHostActionAsync(
+    { action: "upload.remove", params: { uploadId: "fresh-after-crash" } },
     BIN,
   );
 }, 30_000);
@@ -760,7 +818,9 @@ test("failed cleanup cannot accumulate another extraction tree in this process",
     failing.restore();
     for (const directory of directories) {
       expect(basename(directory).startsWith(".install-extract-")).toBe(true);
+      // The folder and the worker's group marker next to it.
       await rm(directory, { recursive: true, force: true });
+      await rm(`${directory}.group`, { force: true });
     }
   }
 });

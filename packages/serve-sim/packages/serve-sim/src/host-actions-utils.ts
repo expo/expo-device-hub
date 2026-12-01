@@ -94,8 +94,8 @@ export function groupExists(group: number): boolean {
 }
 
 /**
- * Next to an extraction folder kept for a preparation group that outlived its install, this file
- * holds the group ID. No cleanup removes the folder while a process with that group ID is left.
+ * Next to each extraction folder, the preparation worker writes its group ID before it creates
+ * the folder. No cleanup removes the folder while a process with that group ID is left.
  */
 export const KEPT_GROUP_SUFFIX = ".group";
 

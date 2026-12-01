@@ -11,6 +11,7 @@ import {
   renameSync,
   symlinkSync,
   linkSync,
+  writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, posix } from "node:path";
@@ -19,7 +20,7 @@ import { untar, TarTypeFlag, streamToAsyncIterable } from "multitars";
 import { appArchiveHeaders } from "./app-archive-headers";
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./app-install-format";
 import { resolveAppSourceLink, type AppSourceLink } from "./app-source-links";
-import { redactHostPaths } from "./host-actions-utils";
+import { KEPT_GROUP_SUFFIX, redactHostPaths } from "./host-actions-utils";
 
 const MAX_BYTES = 2 * 1024 ** 3;
 const MAX_ENTRIES = 100_000;
@@ -254,6 +255,14 @@ export async function prepareAppInstall(path: string, directory: string): Promis
       throw new Error(UNSUPPORTED_INSTALL_FORMAT);
     if (source.size > MAX_BYTES) throw new Error("App archive exceeds the compressed size limit.");
     try {
+      // The parent starts this worker as the leader of its own process group, so its PID is the
+      // group ID. Written before the folder exists, the marker covers every file the group writes,
+      // also when the parent dies: no cleanup removes the folder while that group lives.
+      // @ref LLP 0003#installing-a-simulator-app — the marker comes first, or there is no folder
+      writeFileSync(directory + KEPT_GROUP_SUFFIX, String(process.pid), {
+        flag: "wx",
+        mode: 0o600,
+      });
       mkdirSync(directory, { mode: 0o700 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST")

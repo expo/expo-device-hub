@@ -607,7 +607,11 @@ exactly, as in the EAS worker.
 
 `plutil` decides whether the root is the app. The worker reads the root `Info.plist`, a
 regular file of at most 1 MiB that is a binary plist or XML. A binary plist starts with `bplist`
-and two version digits, and its trailer's sizes and offset table fit the file. In XML, after a
+and two version digits, its trailer gives offset and reference sizes of 1 to 8 bytes, and its
+offset table starts inside the file; `plutil` checks the rest, such as the object count. So
+`bplist0a`, which macOS reads, is refused before `plutil` runs; real builds use `bplist00`
+[observed: all 1,407 binary `Info.plist` files of apps, Xcode, and simulator runtimes on one Mac,
+2026-11-30]. In XML, after a
 UTF-8, UTF-16, or UTF-32 byte order mark, the root element is `<plist>`, with only whitespace, a
 declaration, processing instructions, comments, and a DOCTYPE before it. It gives the bytes to
 `plutil` on stdin, so `plutil` opens no
@@ -631,13 +635,16 @@ delay. While the worker runs, its group ID is reserved. After the worker exits, 
 signals the group only when a process with that group ID exists. If the group ended between that
 check and the signal, a new group could have the number, but macOS hands out process IDs in
 increasing order. Then the parent waits up to 2 s until no process of the group is left. If one
-is still left, cleanup keeps the extraction folder, writes the group ID to a marker file next to
-it, and reports a cleanup warning. Later installs in the same process refuse with "Previous app
+is still left, cleanup keeps the extraction folder and reports a cleanup warning. Before the
+worker creates the extraction folder, it writes its group ID (its own PID, as the group leader) to
+a marker file next to it, and stops if that write fails, so every extraction has a marker, also
+when the server dies during preparation. Cleanup removes the marker with the folder. Later installs in the same process refuse with "Previous app
 files still need cleanup" and touch nothing while a process with that group ID exists; after
 that, the next install removes the folder and its marker. The upload pruner of any server honors
 the marker too: it keeps the folder, and the folder of the server that exited, while a process
 with that group ID exists [observed: `runPreparation` and `keptGroup` in `app-install.ts`,
-`keptForLiveGroup` in `upload-store.ts`, `app-install.test.ts`].
+the marker write in `app-install-worker.ts`, `keptForLiveGroup` in `upload-store.ts`,
+`app-install.test.ts`].
 
 Preparation and capture share one exit and signal policy [observed: `process-reapers.ts`].
 Its listeners exist only while a child needs them, and it is the first SIGINT, SIGTERM, and
