@@ -626,6 +626,17 @@ static void RecordCameraDiscovery(void) {
   AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
   [output setSampleBufferDelegate:self queue:dispatch_get_main_queue()];
   [session addOutput:output];
+  if ([arguments containsObject:@"-ServeSimFixtureAddMicInput"]) {
+    AVCaptureDevice *mic = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    NSError *micErr = nil;
+    AVCaptureDeviceInput *micInput = mic ? [AVCaptureDeviceInput deviceInputWithDevice:mic error:&micErr] : nil;
+    if (micInput && [session canAddInput:micInput]) {
+      [session addInput:micInput];
+      Record(@"mic-input", @"added");
+    } else {
+      Record(@"mic-input", mic ? @"skipped" : @"none");
+    }
+  }
   if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixturePhoto"]) {
     self.photoOutput = [AVCapturePhotoOutput new];
     self.photoRecorder = [PhotoRecorder new];

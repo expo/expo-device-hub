@@ -454,6 +454,21 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     return [session simcam_inputs].count > 0;
 }
 
+// While forwarding a real input/output/session mutation to Apple's AVCaptureSession, AVFoundation's
+// internal graph builder queries `[self connections]` / `[self inputs]` / `[self outputs]` and
+// assumes every element has initialized private `_internal` ivars. Hide our fake objects during
+// re-entrant native calls so AVFoundation never dereferences a NULL `_internal` on a fake.
+static _Thread_local NSInteger gSimCamNativeSessionDepth = 0;
+
+static void SimCamWithNativeSession(void (^block)(void)) {
+    gSimCamNativeSessionDepth++;
+    @try {
+        block();
+    } @finally {
+        gSimCamNativeSessionDepth--;
+    }
+}
+
 @interface AVCaptureSession (SimCam)
 @end
 @implementation AVCaptureSession (SimCam)
@@ -476,12 +491,14 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     // A real mic joining a fake session must not take its fake outputs.
     BOOL undecided = !SimCamSessionHasFakeCamera(self);
     if (undecided) SimCamPromoteOpenConfigToNative(self);
-    [self simcam_addInput:input];
+    SimCamWithNativeSession(^{ [self simcam_addInput:input]; });
     if (undecided) [self simcam_handOverHeldOutputs];
 }
 - (BOOL)simcam_canAddInput:(AVCaptureInput *)input {
     if (SimCamIsFakeInput(input)) return YES;
-    return [self simcam_canAddInput:input];
+    __block BOOL res = NO;
+    SimCamWithNativeSession(^{ res = [self simcam_canAddInput:input]; });
+    return res;
 }
 - (void)simcam_addInputWithNoConnections:(AVCaptureInput *)input {
     if (SimCamIsFakeInput(input)) {
@@ -501,7 +518,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     }
     BOOL undecided = !SimCamSessionHasFakeCamera(self);
     if (undecided) SimCamPromoteOpenConfigToNative(self);
-    [self simcam_addInputWithNoConnections:input];
+    SimCamWithNativeSession(^{ [self simcam_addInputWithNoConnections:input]; });
     if (undecided) [self simcam_handOverHeldOutputs];
 }
 - (void)simcam_removeInput:(AVCaptureInput *)input {
@@ -514,25 +531,27 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
             (unsigned long)tracked.count);
         return;
     }
-    [self simcam_removeInput:input];
+    SimCamWithNativeSession(^{ [self simcam_removeInput:input]; });
 }
 - (void)simcam_handOverHeldOutputs {
     NSMutableArray *held = objc_getAssociatedObject(self, &kSimCamSessionOutputsKey);
     if (held.count == 0) return;
     NSArray<AVCaptureOutput *> *replay = [held copy];
     [held removeAllObjects];
-    for (AVCaptureOutput *output in replay) {
-        SimCamUnmarkOutputAttachedToFakeSession(output);
-        // The app routes these itself with addConnection:.
-        BOOL manual = [objc_getAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey) boolValue];
-        if ([self simcam_canAddOutput:output]) {
-            if (manual) [self simcam_addOutputWithNoConnections:output];
-            else [self simcam_addOutput:output];
-            continue;
+    SimCamWithNativeSession(^{
+        for (AVCaptureOutput *output in replay) {
+            SimCamUnmarkOutputAttachedToFakeSession(output);
+            // The app routes these itself with addConnection:.
+            BOOL manual = [objc_getAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey) boolValue];
+            if ([self simcam_canAddOutput:output]) {
+                if (manual) [self simcam_addOutputWithNoConnections:output];
+                else [self simcam_addOutput:output];
+                continue;
+            }
+            simcam_log(@"handOverHeldOutputs: %@ refused by the session, dropping it",
+                NSStringFromClass([output class]));
         }
-        simcam_log(@"handOverHeldOutputs: %@ refused by the session, dropping it",
-            NSStringFromClass([output class]));
-    }
+    });
 }
 
 // startRunning hands held outputs to AVFoundation, so a camera that joins later takes them back.
@@ -540,7 +559,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     for (AVCaptureOutput *output in [[self simcam_outputs] copy]) {
         if (![output isKindOfClass:[AVCaptureVideoDataOutput class]] &&
             ![output isKindOfClass:[AVCapturePhotoOutput class]]) continue;
-        [self simcam_removeOutput:output];
+        SimCamWithNativeSession(^{ [self simcam_removeOutput:output]; });
         if ([objc_getAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey) boolValue])
             [self addOutputWithNoConnections:output];
         else [self addOutput:output];
@@ -550,7 +569,10 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
 - (void)simcam_addOutput:(AVCaptureOutput *)output {
     objc_setAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey, nil,
         OBJC_ASSOCIATION_RETAIN);
-    if (SimCamSessionIsNative(self)) { [self simcam_addOutput:output]; return; }
+    if (SimCamSessionIsNative(self)) {
+        SimCamWithNativeSession(^{ [self simcam_addOutput:output]; });
+        return;
+    }
     SimCamSetPosition(output, SimCamPositionOf(self));
     SimCamMarkOutputAttachedToFakeSession(self, output);
     SimCamRegisterFakeVideoOutput(output);
@@ -563,13 +585,20 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
         (int)SimCamPositionOf(self));
 }
 - (BOOL)simcam_canAddOutput:(AVCaptureOutput *)output {
-    if (SimCamSessionIsNative(self)) return [self simcam_canAddOutput:output];
+    if (SimCamSessionIsNative(self)) {
+        __block BOOL res = NO;
+        SimCamWithNativeSession(^{ res = [self simcam_canAddOutput:output]; });
+        return res;
+    }
     return YES;
 }
 - (void)simcam_addOutputWithNoConnections:(AVCaptureOutput *)output {
     objc_setAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey, @YES,
         OBJC_ASSOCIATION_RETAIN);
-    if (SimCamSessionIsNative(self)) { [self simcam_addOutputWithNoConnections:output]; return; }
+    if (SimCamSessionIsNative(self)) {
+        SimCamWithNativeSession(^{ [self simcam_addOutputWithNoConnections:output]; });
+        return;
+    }
     SimCamSetPosition(output, SimCamPositionOf(self));
     SimCamMarkOutputAttachedToFakeSession(self, output);
     SimCamRegisterFakeVideoOutput(output);
@@ -583,7 +612,10 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
 }
 - (void)simcam_removeOutput:(AVCaptureOutput *)output {
     NSMutableArray *tracked = SimCamSessionTrackedOutputs(self);
-    if (![tracked containsObject:output]) { [self simcam_removeOutput:output]; return; }
+    if (![tracked containsObject:output]) {
+        SimCamWithNativeSession(^{ [self simcam_removeOutput:output]; });
+        return;
+    }
     SimCamUnmarkOutputAttachedToFakeSession(output);
     [tracked removeObject:output];
     simcam_log(@"removeOutput: %@ — untracked (count=%lu)",
@@ -592,12 +624,15 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
 - (void)simcam_beginConfiguration {
     BOOL native = SimCamSessionIsNative(self);
     SimCamPushConfigSide(self, native);
-    if (native) { [self simcam_beginConfiguration]; return; }
+    if (native) {
+        SimCamWithNativeSession(^{ [self simcam_beginConfiguration]; });
+        return;
+    }
     simcam_log(@"beginConfiguration intercepted (session=%p)", self);
 }
 - (void)simcam_commitConfiguration {
     if (SimCamPopConfigSideWasNative(self)) {
-        [self simcam_commitConfiguration];
+        SimCamWithNativeSession(^{ [self simcam_commitConfiguration]; });
         return;
     }
     NSUInteger inCount =
@@ -608,16 +643,24 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
         self, (unsigned long)inCount, (unsigned long)outCount);
 }
 - (BOOL)simcam_canAddConnection:(AVCaptureConnection *)c {
-    if (SimCamSessionIsNative(self)) return [self simcam_canAddConnection:c];
+    if (SimCamSessionIsNative(self)) {
+        __block BOOL res = NO;
+        SimCamWithNativeSession(^{ res = [self simcam_canAddConnection:c]; });
+        return res;
+    }
     return YES;
 }
 - (void)simcam_addConnection:(AVCaptureConnection *)c {
-    if (SimCamSessionIsNative(self)) { [self simcam_addConnection:c]; return; }
+    if (SimCamSessionIsNative(self)) {
+        SimCamWithNativeSession(^{ [self simcam_addConnection:c]; });
+        return;
+    }
     simcam_log(@"addConnection intercepted (session=%p, conn=%p)", self, c);
 }
 - (NSArray<AVCaptureInput *> *)simcam_inputs {
-    NSMutableArray *tracked = objc_getAssociatedObject(self, &kSimCamSessionInputsKey);
     NSArray *native = [self simcam_inputs];
+    if (gSimCamNativeSessionDepth > 0) return native ?: @[];
+    NSMutableArray *tracked = objc_getAssociatedObject(self, &kSimCamSessionInputsKey);
     if (tracked.count == 0) return native ?: @[];
     if (native.count == 0) return [tracked copy];
     NSMutableArray *merged = [tracked mutableCopy];
@@ -627,7 +670,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     return [merged copy];
 }
 - (NSArray<AVCaptureOutput *> *)simcam_outputs {
-    if (SimCamSessionIsNative(self)) return [self simcam_outputs] ?: @[];
+    if (gSimCamNativeSessionDepth > 0 || SimCamSessionIsNative(self)) return [self simcam_outputs] ?: @[];
     NSMutableArray *tracked = objc_getAssociatedObject(self, &kSimCamSessionOutputsKey);
     NSArray *native = [self simcam_outputs];
     if (tracked.count == 0) return native ?: @[];
@@ -639,7 +682,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     return [merged copy];
 }
 - (NSArray<AVCaptureConnection *> *)simcam_connections {
-    if (SimCamSessionIsNative(self)) return [self simcam_connections] ?: @[];
+    if (gSimCamNativeSessionDepth > 0 || SimCamSessionIsNative(self)) return [self simcam_connections] ?: @[];
     NSMutableArray *trackedOut = objc_getAssociatedObject(self, &kSimCamSessionOutputsKey);
     NSArray *native = [self simcam_connections];
     if (trackedOut.count == 0) return native ?: @[];
@@ -657,7 +700,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     if (!SimCamSessionHasFakeCamera(self)) {
         [self simcam_handOverHeldOutputs];
         objc_setAssociatedObject(self, &kSimCamSessionFakeRunKey, @NO, OBJC_ASSOCIATION_RETAIN);
-        [self simcam_startRunning];
+        SimCamWithNativeSession(^{ [self simcam_startRunning]; });
         return;
     }
     objc_setAssociatedObject(self, &kSimCamSessionFakeRunKey, @YES, OBJC_ASSOCIATION_RETAIN);
@@ -686,13 +729,19 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     SimCamTrackRunningFakeSession(self, YES);
 }
 - (void)simcam_stopRunning {
-    if (!SimCamWeStartedSession(self)) { [self simcam_stopRunning]; return; }
+    if (!SimCamWeStartedSession(self)) {
+        SimCamWithNativeSession(^{ [self simcam_stopRunning]; });
+        return;
+    }
     objc_setAssociatedObject(self, &kSimCamSessionRunningKey, @NO, OBJC_ASSOCIATION_RETAIN);
     SimCamTrackRunningFakeSession(self, NO);
     simcam_log(@"stopRunning intercepted");
     // It may also have been started natively before the fake input arrived. Then
     // AVFoundation announces the stop itself.
-    if ([self simcam_isRunning]) { [self simcam_stopRunning]; return; }
+    if ([self simcam_isRunning]) {
+        SimCamWithNativeSession(^{ [self simcam_stopRunning]; });
+        return;
+    }
     [self willChangeValueForKey:@"running"];
     [self didChangeValueForKey:@"running"];
     AVCaptureSession *strong = self;
@@ -978,12 +1027,16 @@ static BOOL SimCamCallerLooksLikeCameraPlaceholder(void) {
     int n = backtrace(frames, 12);
     if (n < 4) return NO;
 
-    static _Atomic uintptr_t cachedFrame = 0;
-    static _Atomic int cachedAnswer = -1;
+    // Small fixed-size cache of recently checked call-site PCs so UIKit icon/image
+    // rendering from multiple call sites does not repeatedly invoke dladdr().
+    enum { kSimCamBacktraceCacheSize = 32 };
+    static _Atomic uintptr_t cachedFrames[kSimCamBacktraceCacheSize];
+    static _Atomic int8_t cachedAnswers[kSimCamBacktraceCacheSize];
     uintptr_t topFrame = (uintptr_t)frames[3];
-    if (atomic_load_explicit(&cachedFrame, memory_order_relaxed) == topFrame) {
-        int v = atomic_load_explicit(&cachedAnswer, memory_order_relaxed);
-        if (v >= 0) return (BOOL)v;
+    size_t slot = ((topFrame >> 2) ^ (topFrame >> 10)) & (kSimCamBacktraceCacheSize - 1);
+    if (atomic_load_explicit(&cachedFrames[slot], memory_order_acquire) == topFrame) {
+        int8_t v = atomic_load_explicit(&cachedAnswers[slot], memory_order_relaxed);
+        return (BOOL)v;
     }
 
     BOOL match = NO;
@@ -1011,8 +1064,8 @@ static BOOL SimCamCallerLooksLikeCameraPlaceholder(void) {
                 strstr(name, "generate")) { match = YES; break; }
         }
     }
-    atomic_store_explicit(&cachedFrame, topFrame, memory_order_relaxed);
-    atomic_store_explicit(&cachedAnswer, (int)match, memory_order_relaxed);
+    atomic_store_explicit(&cachedAnswers[slot], (int8_t)match, memory_order_relaxed);
+    atomic_store_explicit(&cachedFrames[slot], topFrame, memory_order_release);
     return match;
 }
 
