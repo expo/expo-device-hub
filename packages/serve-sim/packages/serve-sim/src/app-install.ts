@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   actionTimeoutMs,
@@ -9,6 +10,8 @@ import {
   runInvocation,
   serveSimInvocation,
   ensurePrivateDirAsync,
+  groupExists,
+  KEPT_GROUP_SUFFIX,
   type HostActionResult,
   type Invocation,
 } from "./host-actions-utils";
@@ -22,7 +25,8 @@ const BUNDLE_ID_GRACE_MS = 5_000;
 // The preparation child's exclusive mkdir refuses another extraction into it.
 let extractionDirectory: string | undefined;
 // The group of a preparation that was still alive when its install ended. Its folder stays,
-// and no later install removes it, until no process of that group number is left.
+// and no later install removes it, until no process of that group number is left. A marker next
+// to the folder tells the upload pruner of a later server the same.
 let keptGroup: number | undefined;
 
 export async function installAppAsync(
@@ -84,12 +88,14 @@ export async function installAppAsync(
       // The preparation group has ended, so no writer is left. Cleanup uses the remaining
       // action budget, with a bounded grace after expiry. If a process of the group was still
       // left, the folder stays, and the next preparation refuses to extract into it.
+      if (keptGroup !== undefined)
+        await writeFile(directory + KEPT_GROUP_SUFFIX, String(keptGroup)).catch(() => {});
       const cleanup =
         keptGroup !== undefined
           ? undefined
           : await runInvocation({
               file: "rm",
-              args: ["-rf", "--", directory],
+              args: ["-rf", "--", directory, directory + KEPT_GROUP_SUFFIX],
               timeoutMs: Math.max(CLEANUP_GRACE_MS, remaining()),
             });
       if (cleanup?.exitCode !== 0)
@@ -114,16 +120,6 @@ function killGroup(group: number) {
     process.kill(-group, "SIGKILL");
   } catch {
     // The group has already ended.
-  }
-}
-
-/** Whether a process of the group is left. A kill that is not permitted means one is. */
-function groupExists(group: number): boolean {
-  try {
-    process.kill(-group, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 

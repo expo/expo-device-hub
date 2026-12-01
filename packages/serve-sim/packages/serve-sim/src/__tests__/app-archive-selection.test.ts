@@ -431,6 +431,17 @@ test.each([
   ["an OpenStep string", "APPL"],
   ["OpenStep data with digits", "<1234>"],
   ["OpenStep data with hex letters", "<abcd>"],
+  [
+    "OpenStep text that starts like a binary header",
+    "bplistFoo = bar; CFBundlePackageType = APPL;",
+  ],
+  ["OpenStep text with a binary version", "bplist00 = bar; CFBundlePackageType = APPL;"],
+  // Without a <plist> root, the processing instruction does not matter.
+  ["XML without a <plist> root", `<dict>${APP}</dict>`],
+  [
+    "XML without a <plist> root after a processing instruction",
+    `<?build stamp?><dict>${APP}</dict>`,
+  ],
 ])(
   "a root Info.plist that is %s fails the install, though plutil reads it",
   async (_label, info) => {
@@ -450,6 +461,7 @@ function utf32(text: string, bigEndian: boolean) {
 
 test.each([
   ["64 spaces", `${" ".repeat(64)}${xml(APP)}`],
+  ["a comment before <plist>", `<!-- built --><plist version="1.0"><dict>${APP}</dict></plist>`],
   [
     "a processing instruction before <plist>",
     `<?build stamp?><plist version="1.0"><dict>${APP}</dict></plist>`,
