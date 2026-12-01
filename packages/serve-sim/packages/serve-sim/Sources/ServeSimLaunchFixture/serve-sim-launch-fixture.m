@@ -419,6 +419,44 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 }
 @end
 
+// Reads a finished movie back the way a player shows it: the track's stored size, and a frame with
+// the track transform applied.
+@interface MovieRecorder : NSObject <AVCaptureFileOutputRecordingDelegate>
+@end
+
+@implementation MovieRecorder
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didStartRecordingToOutputFileAtURL:(NSURL *)fileURL
+                       fromConnections:(NSArray<AVCaptureConnection *> *)connections {
+  Record(@"movie", @"started");
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
+                        fromConnections:(NSArray<AVCaptureConnection *> *)connections
+                                  error:(NSError *)error {
+  BOOL ok = error == nil || [error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] boolValue];
+  Record(@"movie", [NSString stringWithFormat:@"finished ok=%d error=%ld", ok, (long)error.code]);
+  if (!ok) return;
+  AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outputFileURL options:nil];
+  AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+  Record(@"movie-raw", [NSString stringWithFormat:@"%.0fx%.0f", track.naturalSize.width,
+      track.naturalSize.height]);
+  Record(@"movie-duration", CMTimeGetSeconds(asset.duration) >= 0.5 ? @"long" : @"short");
+  AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+  generator.appliesPreferredTrackTransform = YES;
+  NSError *frameError = nil;
+  CGImageRef frame = [generator copyCGImageAtTime:CMTimeMake(1, 4) actualTime:NULL error:&frameError];
+  if (!frame) {
+    Record(@"movie-quad", [NSString stringWithFormat:@"error %ld", (long)frameError.code]);
+    return;
+  }
+  Record(@"movie-quad", [NSString stringWithFormat:@"%zux%zu %@", CGImageGetWidth(frame),
+      CGImageGetHeight(frame), ImageQuadrants(frame)]);
+  CGImageRelease(frame);
+}
+@end
+
 @interface RunningChangeCounter : NSObject
 @property(nonatomic) int changes;
 @end
@@ -511,6 +549,8 @@ static void RecordCameraDiscovery(void) {
 @property(nonatomic, strong) AVCapturePhotoOutput *photoOutput;
 @property(nonatomic, strong) PhotoRecorder *photoRecorder;
 @property(nonatomic) BOOL photoTaken;
+@property(nonatomic, strong) AVCaptureMovieFileOutput *movieOutput;
+@property(nonatomic, strong) MovieRecorder *movieRecorder;
 @property(nonatomic, strong) AVCaptureDeviceInput *currentInput;
 @property(nonatomic) BOOL switchedToFront;
 @property(nonatomic, strong) NSTimer *previewWatchTimer;
@@ -729,11 +769,17 @@ static void RecordCameraDiscovery(void) {
     self.photoRecorder = [PhotoRecorder new];
     [session addOutput:self.photoOutput];
   }
+  if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureMovie"]) {
+    self.movieOutput = [AVCaptureMovieFileOutput new];
+    self.movieRecorder = [MovieRecorder new];
+    [session addOutput:self.movieOutput];
+  }
   NSString *angle = FixtureArgument(@"-ServeSimFixtureAngle");
   if (angle) {
     if (@available(iOS 17.0, *)) {
       [output connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = angle.doubleValue;
       [self.photoOutput connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = angle.doubleValue;
+      [self.movieOutput connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = angle.doubleValue;
     }
   }
 
@@ -813,6 +859,18 @@ static void RecordCameraDiscovery(void) {
   if (self.photoOutput && !self.photoTaken) {
     self.photoTaken = YES;
     [self.photoOutput capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self.photoRecorder];
+  }
+  if (self.movieOutput && !self.movieOutput.recording) {
+    AVCaptureMovieFileOutput *movie = self.movieOutput;
+    self.movieOutput = nil;
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"fixture-%d.mov", getpid()]]];
+    [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+    [movie startRecordingToOutputFileURL:url recordingDelegate:self.movieRecorder];
+    Record(@"movie", [NSString stringWithFormat:@"recording=%d", movie.recording]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      [movie stopRecording];
+    });
   }
   if (!self.queuedOutput && [arguments containsObject:@"-ServeSimFixtureQueuedFrames"]) {
     self.queuedOutput = [AVCaptureVideoDataOutput new];
