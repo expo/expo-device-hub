@@ -2,6 +2,7 @@
 #import "SimCamFakes.h"
 #import "SimCamFrameSource.h"
 #import "SimCamLog.h"
+#import "SimCamMovieOutput.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -66,6 +67,10 @@ static BOOL SwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
         method_exchangeImplementations(o, s);
     }
     return YES;
+}
+
+BOOL SimCamSwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
+    return SwizzleInstanceMethod(cls, orig, swiz);
 }
 
 #pragma mark - NSNotificationCenter swizzle (suppress AVF runtime error)
@@ -213,6 +218,12 @@ static NSError *SimCamInterruptedError(void) {
     if (SimCamIsFakeInput(self)) return @[];
     return [self simcam_ports];
 }
+// AVFoundation reads this when it prices a session's movie outputs, and a fake input has no
+// internal state behind it.
+- (CMTime)simcam_videoMinFrameDurationOverride {
+    if (SimCamIsFakeInput(self)) return kCMTimeInvalid;
+    return [self simcam_videoMinFrameDurationOverride];
+}
 @end
 
 #pragma mark - AVCaptureSession swizzles
@@ -280,6 +291,9 @@ static void SimCamRegisterFakeVideoOutput(AVCaptureOutput *output) {
 static BOOL SimCamOutputAttachedToFakeSession(AVCaptureOutput *output) {
     if (!output) return NO;
     return [objc_getAssociatedObject(output, &kSimCamOutputAttachedToFakeSessionKey) boolValue];
+}
+BOOL SimCamOutputIsOnFakeSession(AVCaptureOutput *output) {
+    return SimCamOutputAttachedToFakeSession(output);
 }
 static void SimCamRefreshAttachedOutputInputsForSession(AVCaptureSession *s) {
     AVCaptureInput *input = SimCamFirstFakeInputForSession(s);
@@ -1353,6 +1367,8 @@ void SimCamInstallSwizzles(void) {
         @selector(simcam_initWithDevice:error:));
     SwizzleInstanceMethod(input, @selector(device), @selector(simcam_device));
     SwizzleInstanceMethod(input, @selector(ports), @selector(simcam_ports));
+    SwizzleInstanceMethod(input, @selector(videoMinFrameDurationOverride),
+        @selector(simcam_videoMinFrameDurationOverride));
 
     Class sess = [AVCaptureSession class];
     SwizzleInstanceMethod(sess, @selector(addInput:), @selector(simcam_addInput:));
@@ -1470,6 +1486,7 @@ void SimCamInstallSwizzles(void) {
 
     SimCamInstallRotationCoordinatorSwizzles();
     SimCamInstallPickerSwizzles();
+    SimCamInstallMovieOutputSwizzles();
 }
 
 #pragma mark - AVCaptureDeviceRotationCoordinator swizzle (iOS 17+)
