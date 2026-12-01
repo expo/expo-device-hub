@@ -624,7 +624,7 @@ export function CameraTool({ udid }: { udid: string }) {
             ].join(" ")}
             title={
               enabled
-                ? "Disconnect the camera from all apps"
+                ? "Stop the camera feed in all apps"
                 : "Enable the selected camera feed for all apps"
             }
             aria-pressed={enabled}

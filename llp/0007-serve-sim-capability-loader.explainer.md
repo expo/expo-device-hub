@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -249,7 +249,10 @@ A capability loaded after the app has already asked a question cannot retract th
 answer the app was given. An app that looks for cameras during launch and is told
 there are none will show no camera, however correctly the dylib loads afterwards.
 
-Two things mitigate this, and neither is perfect:
+For the camera, the session prevents this case: it arms the camera as a default
+capability before apps start, so apps that the session starts carry the injector
+from launch ([LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md)).
+For an app that started earlier, two things mitigate it, and neither is perfect:
 
 - The injector posts `AVCaptureDeviceWasConnectedNotification` once its swizzles
   are installed. That is AVFoundation's hot-plug signal, so an app that watches
@@ -275,6 +278,8 @@ something that reliably removes it:
 
 - The session arms the capability loader before apps launch, even with no capabilities
   enabled. Stopping the camera leaves it armed until session teardown.
+- A one-shot enable of a capability that sessions own keeps those owners, so the
+  capability still ends with its sessions.
 - Re-executed stream helpers carry `SERVE_SIM_STREAM_HELPER=1` and skip arming,
   because they can outlive the session that owns the insert.
 - The process that arms it registers the teardown first, on `exit` and on
@@ -304,7 +309,10 @@ For the CLI's boot/install/launch ordering and readiness boundary, see
 
 The capability loader loads capability code; it does not unload swizzles or control
 camera device availability. The camera owns runtime enable/disable, frame
-liveness, and connection notifications. See [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md).
+liveness, and session interruptions. The cameras stay present once the injector
+loads; Disable stops the feed and, while a session owns the camera, keeps the
+capability record ([LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md)).
+See [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md).
 
 Camera commands use only the capability loader loading path. They do not insert a
 camera dylib alongside it, change permissions, or restart a process.
