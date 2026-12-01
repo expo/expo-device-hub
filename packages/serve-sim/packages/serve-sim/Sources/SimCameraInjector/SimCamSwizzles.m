@@ -896,6 +896,17 @@ static void SimCamWithNativeSession(void (^block)(void)) {
 
 #pragma mark - AVCapturePhotoOutput swizzle
 
+// The tag that turns the sensor frame clockwise by `angle`, then flips it left to right when
+// mirrored, so a reader shows what the connection at `angle` would show.
+static CGImagePropertyOrientation SimCamPhotoOrientation(NSInteger angle, BOOL mirrored) {
+    switch (((angle % 360) + 360) % 360) {
+        case 90:  return mirrored ? kCGImagePropertyOrientationLeftMirrored : kCGImagePropertyOrientationRight;
+        case 180: return mirrored ? kCGImagePropertyOrientationDownMirrored : kCGImagePropertyOrientationDown;
+        case 270: return mirrored ? kCGImagePropertyOrientationRightMirrored : kCGImagePropertyOrientationLeft;
+        default:  return mirrored ? kCGImagePropertyOrientationUpMirrored : kCGImagePropertyOrientationUp;
+    }
+}
+
 @interface AVCapturePhotoOutput (SimCam)
 @end
 @implementation AVCapturePhotoOutput (SimCam)
@@ -909,8 +920,10 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         return;
     }
     if (!delegate) return;
-    CVPixelBufferRef pb = [[SimCamRegistry shared]
-        newPixelBufferAtAngle:SimCamConnectionAngle([self connectionWithMediaType:AVMediaTypeVideo])];
+    // A real photo output keeps the sensor's landscape pixels and records the connection's angle
+    // and mirroring in the orientation tag. Apps such as expo-camera crop the pixels on that basis.
+    NSInteger angle = SimCamConnectionAngle([self connectionWithMediaType:AVMediaTypeVideo]);
+    CVPixelBufferRef pb = [[SimCamRegistry shared] newPixelBufferAtAngle:0];
     NSError *error = pb || SimCamFeedIsAttached() ? nil : SimCamInterruptedError();
     AVCaptureDevicePosition p = SimCamPositionOf(self);
     if (p == 0) p = AVCaptureDevicePositionFront;
@@ -924,7 +937,6 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     CGImageRef cg = NULL;
     if (pb) {
         CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
-        if (mirror) ci = [ci imageByApplyingOrientation:kCGImagePropertyOrientationUpMirrored];
         static CIContext *ctx = nil; static dispatch_once_t once;
         dispatch_once(&once, ^{ ctx = [CIContext contextWithOptions:nil]; });
         cg = [ctx createCGImage:ci fromRect:ci.extent];
@@ -944,7 +956,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     }
     SimCamFakePhoto *photo = [SimCamFakePhoto photoFromImage:cg
                                                   jpegQuality:0.92
-                                                     mirrored:mirror];
+                                                  orientation:SimCamPhotoOrientation(angle, mirror)];
     if (cg) CGImageRelease(cg);
     AVCaptureResolvedPhotoSettings *resolved = photo.resolvedSettings;
     simcam_log(@"capturePhoto intercepted (pos=%d, mirror=%d, jpeg=%lu bytes, dims=%dx%d)",
