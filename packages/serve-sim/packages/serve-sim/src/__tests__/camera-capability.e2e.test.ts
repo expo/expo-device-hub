@@ -735,6 +735,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
           .slice(before)
           .find((line) => line.includes("\tprocessed ")),
       ).toEndWith("\tprocessed 1280x720");
+      expect(lines(APP, "photo-raw").at(-1)).toEndWith("\t1280x720");
       expect(lines(APP, "photo-quad").at(-1)).toEndWith(`\t${TURNED[270]}`);
     } finally {
       cli(["disable"]);
@@ -790,6 +791,8 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
         // No black bars: the source fills the frame edge to edge.
         expect(lines(APP, "box").at(-1)).toEndWith(`\t${expected.size} ${expected.box}`);
         expect(lines(APP, "quad").at(-1)).toEndWith(`\t${expected.size} R,G,B,W`);
+        // Like a phone sensor, the photo stores landscape pixels and its orientation tag turns them.
+        expect(lines(APP, "photo-raw").at(-1)).toEndWith("\t1280x720");
         expect(lines(APP, "photo-quad").at(-1)).toEndWith("\tR,G,B,W");
         expect(lines(APP, "photo-edge").at(-1)).toEndWith(`\t${expected.size} R,R`);
         // The preview shows the same crop as the capture, a portrait frame turned with the device.
@@ -797,6 +800,47 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       }
     } finally {
       await hid.orientation(Orientation.portrait);
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("a mirrored front photo stores unmirrored landscape pixels and a mirrored orientation tag", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    cli(["mirror", "on"]);
+    try {
+      for (const angle of [90, 0]) {
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = {
+          raw: lines(APP, "photo-raw").length,
+          quad: lines(APP, "photo-quad").length,
+        };
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureCameraFront",
+          "-ServeSimFixturePhoto",
+          "-ServeSimFixtureAngle",
+          String(angle),
+        ]);
+        await waitFor(
+          () =>
+            lines(APP, "photo-raw").length > before.raw &&
+            lines(APP, "photo-quad").length > before.quad,
+        );
+        expect(lines(APP, "photo-raw").at(-1)).toEndWith("\t1280x720");
+        // Shown, the photo is the frame at its angle, flipped left to right.
+        const turned = angle === 90 ? "R,G,B,W" : TURNED[270]!;
+        const [a, b, c, d] = turned.split(",");
+        expect(lines(APP, "photo-quad").at(-1)).toEndWith(`\t${b},${a},${d},${c}`);
+      }
+    } finally {
+      cli(["mirror", "auto"]);
       cli(["disable"]);
     }
   }, 90_000);

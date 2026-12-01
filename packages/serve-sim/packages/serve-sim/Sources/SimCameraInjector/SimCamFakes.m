@@ -5,6 +5,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -619,17 +620,25 @@ AVCaptureDeviceInput *SimCamFakeInputForPosition(AVCaptureDevicePosition p) {
 }
 + (instancetype)photoFromImage:(CGImageRef)cgImage
                    jpegQuality:(CGFloat)q
-                      mirrored:(BOOL)mirrored {
+                   orientation:(CGImagePropertyOrientation)orientation {
     if (!cgImage) return nil;
     SimCamFakePhoto *p = [SimCamFakePhoto alloc];
     if (p) {
         p->_cgImage = CGImageRetain(cgImage);
-        UIImage *ui = [UIImage imageWithCGImage:cgImage];
-        p->_jpegData = UIImageJPEGRepresentation(ui, q);
-        UInt32 exifOrient = mirrored ? 2u : 1u;
         p->_metadata = @{
-            (NSString *)kCGImagePropertyOrientation: @(exifOrient),
+            (NSString *)kCGImagePropertyOrientation: @(orientation),
         };
+        // The tag goes into the file, so UIImage(data:) and other readers apply it.
+        NSMutableData *jpeg = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)jpeg, CFSTR("public.jpeg"), 1, NULL);
+        if (dest) {
+            NSMutableDictionary *props = [p->_metadata mutableCopy];
+            props[(NSString *)kCGImageDestinationLossyCompressionQuality] = @(q);
+            CGImageDestinationAddImage(dest, cgImage, (__bridge CFDictionaryRef)props);
+            if (CGImageDestinationFinalize(dest)) p->_jpegData = jpeg;
+            CFRelease(dest);
+        }
         CMVideoDimensions dims = {
             (int32_t)CGImageGetWidth(cgImage),
             (int32_t)CGImageGetHeight(cgImage),
