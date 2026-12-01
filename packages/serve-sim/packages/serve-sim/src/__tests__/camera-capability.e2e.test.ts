@@ -741,6 +741,54 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("a movie stores sensor pixels and a track transform for its connection angle", async () => {
+    cli(["enable", "--file", quad]);
+    try {
+      // The mirrored front camera shows the frame at its angle, flipped left to right.
+      for (const [angle, front, shown] of [
+        [90, false, "720x1280 R,G,B,W"],
+        [0, false, `1280x720 ${TURNED[270]}`],
+        [90, true, "720x1280 G,R,W,B"],
+      ] as const) {
+        cli(["mirror", front ? "on" : "auto"]);
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = {
+          movie: lines(APP, "movie").length,
+          quad: lines(APP, "movie-quad").length,
+        };
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureMovie",
+          "-ServeSimFixtureAngle",
+          String(angle),
+          ...(front ? ["-ServeSimFixtureCameraFront"] : []),
+        ]);
+        await waitFor(() =>
+          lines(APP, "movie")
+            .slice(before.movie)
+            .some((line) => line.includes("\tfinished ")),
+        );
+        expect(lines(APP, "movie").slice(before.movie)).toEqual([
+          expect.stringMatching(/\trecording=1$/),
+          expect.stringMatching(/\tstarted$/),
+          expect.stringMatching(/\tfinished ok=1 error=0$/),
+        ]);
+        await waitFor(() => lines(APP, "movie-quad").length > before.quad);
+        // Like a phone, the track keeps the sensor's landscape pixels and its transform turns them.
+        expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
+        expect(lines(APP, "movie-duration").at(-1)).toEndWith("\tlong");
+        expect(lines(APP, "movie-quad").at(-1)).toEndWith(`\t${shown}`);
+      }
+    } finally {
+      cli(["mirror", "auto"]);
+      cli(["disable"]);
+    }
+  }, 90_000);
   test("a landscape source fills the preview and the photo the same way in each pose", async () => {
     const { NativeHid, Orientation } = await import("../native");
     const hid = new NativeHid(udid!);
