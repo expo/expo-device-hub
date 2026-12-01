@@ -133,9 +133,11 @@ NSInteger SimCamConnectionAngle(AVCaptureConnection *connection) {
     }
 }
 
-// What a connection at `angle` receives: the source fitted into the pose's upright frame with black
-// bars, then turned clockwise by angle minus the pose, like a sensor fixed to the device. Without a
-// canvas it is a gray no-signal frame of the same shape.
+// What a connection at `angle` receives: the source scaled to fill the pose's upright frame and
+// cropped at the center, then turned clockwise by angle minus the pose, like a sensor fixed to the
+// device. A phone camera has no black bars, so a landscape source in a portrait frame keeps only its
+// middle, and every output and the preview show that same crop. Without a canvas it is a gray
+// no-signal frame of the same shape.
 static CIImage *SimCamOrientedImage(CVPixelBufferRef canvas, CGRect content, NSInteger angle) {
     NSInteger pose = SimCamPoseAngle();
     BOOL portrait = pose == kPortraitAngle || pose == kPortraitAngle + 180;
@@ -149,20 +151,16 @@ static CIImage *SimCamOrientedImage(CVPixelBufferRef canvas, CGRect content, NSI
         CGRect source = content.size.width > 0
             ? CGRectMake(content.origin.x, height - CGRectGetMaxY(content), content.size.width, content.size.height)
             : whole.extent;
-        CGFloat scale = MIN(upright.size.width / source.size.width, upright.size.height / source.size.height);
+        CGFloat scale = MAX(upright.size.width / source.size.width, upright.size.height / source.size.height);
         CGFloat scaledW = source.size.width * scale;
         CGFloat scaledH = source.size.height * scale;
         CGAffineTransform place = CGAffineTransformMakeTranslation(-source.origin.x, -source.origin.y);
         place = CGAffineTransformConcat(place, CGAffineTransformMakeScale(scale, scale));
         place = CGAffineTransformConcat(place, CGAffineTransformMakeTranslation(
             (upright.size.width - scaledW) / 2, (upright.size.height - scaledH) / 2));
-        CIImage *fitted = [[whole imageByCroppingToRect:source] imageByApplyingTransform:place];
-        // Skip compositing over black when the fitted source already covers the upright frame.
-        if (scaledW + 0.5 < upright.size.width || scaledH + 0.5 < upright.size.height) {
-            image = [fitted imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
-        } else {
-            image = fitted;
-        }
+        // Clamp first, so resampling at the crop edge repeats the edge pixels instead of blending
+        // in transparent black.
+        image = [[[whole imageByCroppingToRect:source] imageByClampingToExtent] imageByApplyingTransform:place];
     } else {
         image = [CIImage imageWithColor:[CIColor colorWithRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x18 / 255.0]];
     }
