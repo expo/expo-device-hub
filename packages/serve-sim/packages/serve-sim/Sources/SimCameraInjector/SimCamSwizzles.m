@@ -108,14 +108,14 @@ static BOOL SwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
 @end
 @implementation AVCaptureDevice (SimCam)
 + (AVCaptureDevice *)simcam_defaultDeviceWithMediaType:(AVMediaType)mediaType {
-    if ([mediaType isEqualToString:AVMediaTypeVideo] && SimCamDeviceIsConnected())
+    if ([mediaType isEqualToString:AVMediaTypeVideo])
         return SimCamFakeDeviceForPosition(AVCaptureDevicePositionBack);
     return [self simcam_defaultDeviceWithMediaType:mediaType];
 }
 + (AVCaptureDevice *)simcam_defaultDeviceWithDeviceType:(AVCaptureDeviceType)t
                                               mediaType:(AVMediaType)m
                                                position:(AVCaptureDevicePosition)p {
-    if (SimCamDeviceIsConnected() && [t isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera] &&
+    if ([t isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera] &&
         ([m isEqualToString:AVMediaTypeVideo] || m == nil)) {
         AVCaptureDevicePosition resolved =
             (p == AVCaptureDevicePositionBack) ? AVCaptureDevicePositionBack
@@ -127,7 +127,7 @@ static BOOL SwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
     return [self simcam_defaultDeviceWithDeviceType:t mediaType:m position:p];
 }
 + (NSArray<AVCaptureDevice *> *)simcam_devicesWithMediaType:(AVMediaType)m {
-    if (SimCamDeviceIsConnected() && [m isEqualToString:AVMediaTypeVideo]) {
+    if ([m isEqualToString:AVMediaTypeVideo]) {
         return @[
             SimCamFakeDeviceForPosition(AVCaptureDevicePositionFront),
             SimCamFakeDeviceForPosition(AVCaptureDevicePositionBack),
@@ -137,7 +137,6 @@ static BOOL SwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
 }
 + (NSArray<AVCaptureDevice *> *)simcam_devices {
     NSArray *real = [self simcam_devices];
-    if (!SimCamDeviceIsConnected()) return real;
     NSArray *fakes = @[
         SimCamFakeDeviceForPosition(AVCaptureDevicePositionFront),
         SimCamFakeDeviceForPosition(AVCaptureDevicePositionBack),
@@ -169,7 +168,7 @@ static char kSimCamDiscoveryTypesKey;
     NSNumber *position = objc_getAssociatedObject(self, &kSimCamDiscoveryPositionKey);
     NSArray<AVCaptureDeviceType> *types = objc_getAssociatedObject(self, &kSimCamDiscoveryTypesKey);
     NSArray<AVCaptureDevice *> *native = [self simcam_devices];
-    if (!position || !SimCamDeviceIsConnected() ||
+    if (!position ||
         ![types containsObject:AVCaptureDeviceTypeBuiltInWideAngleCamera]) return native;
     NSMutableArray *devices = native ? [native mutableCopy] : [NSMutableArray new];
     if (position.intValue == AVCaptureDevicePositionUnspecified || position.intValue == AVCaptureDevicePositionFront)
@@ -180,9 +179,9 @@ static char kSimCamDiscoveryTypesKey;
 }
 @end
 
-static NSError *SimCamDisconnectedError(void) {
-    return [NSError errorWithDomain:AVFoundationErrorDomain code:AVErrorDeviceWasDisconnected
-                           userInfo:@{NSLocalizedDescriptionKey: @"The simulated camera is disconnected. Enable the camera feed and try again."}];
+static NSError *SimCamInterruptedError(void) {
+    return [NSError errorWithDomain:AVFoundationErrorDomain code:AVErrorSessionWasInterrupted
+                           userInfo:@{NSLocalizedDescriptionKey: @"The simulated camera has no feed. Enable the camera feed and try again."}];
 }
 
 #pragma mark - AVCaptureDeviceInput swizzle
@@ -192,10 +191,6 @@ static NSError *SimCamDisconnectedError(void) {
 @implementation AVCaptureDeviceInput (SimCam)
 - (instancetype)simcam_initWithDevice:(AVCaptureDevice *)device error:(NSError **)err {
     if ([device isKindOfClass:[SimCamFakeDevice class]]) {
-        if (!SimCamDeviceIsConnected()) {
-            if (err) *err = SimCamDisconnectedError();
-            return nil;
-        }
         if (err) *err = nil;
         struct objc_super sup = { self, [NSObject class] };
         id obj = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, @selector(init));
@@ -382,6 +377,74 @@ static BOOL SimCamPopConfigSideWasNative(id session) {
 
 static BOOL SimCamWeStartedSession(id session) {
     return [objc_getAssociatedObject(session, &kSimCamSessionFakeRunKey) boolValue];
+}
+
+#pragma mark - Feed interruptions
+
+// @ref LLP 0020#feed-loss-is-an-interruption — a phone reports a camera it cannot use as an interrupted session.
+static char kSimCamSessionInterruptedKey;
+static NSHashTable<AVCaptureSession *> *gSimCamRunningFakeSessions;
+
+static NSHashTable<AVCaptureSession *> *SimCamRunningFakeSessions(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gSimCamRunningFakeSessions = [NSHashTable weakObjectsHashTable]; });
+    return gSimCamRunningFakeSessions;
+}
+
+static BOOL SimCamSessionIsInterrupted(AVCaptureSession *session) {
+    return [objc_getAssociatedObject(session, &kSimCamSessionInterruptedKey) boolValue];
+}
+
+// A stopped session ends its interruption without an InterruptionEnded notification, as AVFoundation does.
+static void SimCamSetSessionInterrupted(AVCaptureSession *session, BOOL interrupted, BOOL notify) {
+    @synchronized(session) {
+        if (SimCamSessionIsInterrupted(session) == interrupted) return;
+        [session willChangeValueForKey:@"interrupted"];
+        objc_setAssociatedObject(session, &kSimCamSessionInterruptedKey, @(interrupted), OBJC_ASSOCIATION_RETAIN);
+        [session didChangeValueForKey:@"interrupted"];
+    }
+    if (!notify) return;
+    simcam_log(@"session %p %@", session, interrupted ? @"interrupted (no feed)" : @"interruption ended");
+    AVCaptureSession *strong = session;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (interrupted) {
+            [NSNotificationCenter.defaultCenter
+                postNotificationName:AVCaptureSessionWasInterruptedNotification
+                              object:strong
+                            userInfo:@{AVCaptureSessionInterruptionReasonKey:
+                                           @(AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient)}];
+        } else {
+            [NSNotificationCenter.defaultCenter
+                postNotificationName:AVCaptureSessionInterruptionEndedNotification
+                              object:strong];
+        }
+    });
+}
+
+void SimCamSessionsFeedChanged(BOOL attached) {
+    NSArray<AVCaptureSession *> *sessions;
+    NSHashTable *running = SimCamRunningFakeSessions();
+    @synchronized(running) { sessions = running.allObjects; }
+    for (AVCaptureSession *session in sessions) SimCamSetSessionInterrupted(session, !attached, YES);
+}
+
+static void SimCamTrackRunningFakeSession(AVCaptureSession *session, BOOL running) {
+    NSHashTable *table = SimCamRunningFakeSessions();
+    @synchronized(table) {
+        if (running) [table addObject:session];
+        else [table removeObject:session];
+    }
+    if (running) {
+        // Queued after DidStartRunning, so observers hear the start first, as on a device.
+        AVCaptureSession *strong = session;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL stillRunning;
+            @synchronized(table) { stillRunning = [table containsObject:strong]; }
+            if (stillRunning && !SimCamFeedIsAttached()) SimCamSetSessionInterrupted(strong, YES, YES);
+        });
+    } else {
+        SimCamSetSessionInterrupted(session, NO, NO);
+    }
 }
 
 // The injector loads into every app. A fake input makes a session ours, a real input with
@@ -608,7 +671,10 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
         (unsigned long)inCount, (unsigned long)outCount);
     [[SimCamRegistry shared] startPumpingIfNeeded];
     // A session started before its fake input arrived already announced that it runs.
-    if ([self simcam_isRunning]) return;
+    if ([self simcam_isRunning]) {
+        SimCamTrackRunningFakeSession(self, YES);
+        return;
+    }
     [self willChangeValueForKey:@"running"];
     [self didChangeValueForKey:@"running"];
     AVCaptureSession *strong = self;
@@ -617,10 +683,12 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
             postNotificationName:AVCaptureSessionDidStartRunningNotification
                           object:strong];
     });
+    SimCamTrackRunningFakeSession(self, YES);
 }
 - (void)simcam_stopRunning {
     if (!SimCamWeStartedSession(self)) { [self simcam_stopRunning]; return; }
     objc_setAssociatedObject(self, &kSimCamSessionRunningKey, @NO, OBJC_ASSOCIATION_RETAIN);
+    SimCamTrackRunningFakeSession(self, NO);
     simcam_log(@"stopRunning intercepted");
     // It may also have been started natively before the fake input arrived. Then
     // AVFoundation announces the stop itself.
@@ -638,6 +706,10 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     if (!SimCamWeStartedSession(self)) return [self simcam_isRunning];
     NSNumber *v = objc_getAssociatedObject(self, &kSimCamSessionRunningKey);
     return v.boolValue;
+}
+- (BOOL)simcam_isInterrupted {
+    if (!SimCamWeStartedSession(self)) return [self simcam_isInterrupted];
+    return SimCamSessionIsInterrupted(self);
 }
 @end
 
@@ -780,7 +852,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     }
     if (!delegate) return;
     CVPixelBufferRef pb = [[SimCamRegistry shared] currentPixelBuffer];
-    NSError *error = pb || SimCamDeviceIsConnected() ? nil : SimCamDisconnectedError();
+    NSError *error = pb || SimCamFeedIsAttached() ? nil : SimCamInterruptedError();
     AVCaptureDevicePosition p = SimCamPositionOf(self);
     if (p == 0) p = AVCaptureDevicePositionFront;
     BOOL mirror = SimCamShouldMirror(p);
@@ -1214,6 +1286,7 @@ void SimCamInstallSwizzles(void) {
     SwizzleInstanceMethod(sess, @selector(startRunning), @selector(simcam_startRunning));
     SwizzleInstanceMethod(sess, @selector(stopRunning), @selector(simcam_stopRunning));
     SwizzleInstanceMethod(sess, @selector(isRunning), @selector(simcam_isRunning));
+    SwizzleInstanceMethod(sess, @selector(isInterrupted), @selector(simcam_isInterrupted));
     SwizzleInstanceMethod(sess, @selector(inputs), @selector(simcam_inputs));
     SwizzleInstanceMethod(sess, @selector(outputs), @selector(simcam_outputs));
     SwizzleInstanceMethod(sess, @selector(connections), @selector(simcam_connections));
@@ -1535,17 +1608,17 @@ static void SimCamWalkPickerTree(UIView *view) {
 @implementation UIImagePickerController (SimCam)
 
 + (BOOL)simcam_isSourceTypeAvailable:(UIImagePickerControllerSourceType)t {
-    if (t == UIImagePickerControllerSourceTypeCamera) return SimCamDeviceIsConnected();
+    if (t == UIImagePickerControllerSourceTypeCamera) return YES;
     return [self simcam_isSourceTypeAvailable:t];
 }
 + (NSArray<NSString *> *)simcam_availableMediaTypesForSourceType:(UIImagePickerControllerSourceType)t {
-    if (t == UIImagePickerControllerSourceTypeCamera) return SimCamDeviceIsConnected() ? @[SimCamPickerUTImage] : nil;
+    if (t == UIImagePickerControllerSourceTypeCamera) return @[SimCamPickerUTImage];
     return [self simcam_availableMediaTypesForSourceType:t];
 }
 + (NSArray<NSNumber *> *)simcam_availableCaptureModesForCameraDevice:(UIImagePickerControllerCameraDevice)d {
     (void)d; return @[ @(UIImagePickerControllerCameraCaptureModePhoto) ];
 }
-+ (BOOL)simcam_isCameraDeviceAvailable:(UIImagePickerControllerCameraDevice)d { (void)d; return SimCamDeviceIsConnected(); }
++ (BOOL)simcam_isCameraDeviceAvailable:(UIImagePickerControllerCameraDevice)d { (void)d; return YES; }
 + (BOOL)simcam_isFlashAvailableForCameraDevice:(UIImagePickerControllerCameraDevice)d { (void)d; return NO; }
 
 - (void)simcam_viewDidAppear:(BOOL)animated {
