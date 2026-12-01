@@ -13,6 +13,7 @@ import {
   type Invocation,
 } from "./host-actions-utils";
 import { UPLOAD_DIR } from "./host-paths";
+import { addReaper, removeReaper } from "./process-reapers";
 
 const installArchive = createSerialQueue();
 const CLEANUP_GRACE_MS = 10_000;
@@ -40,13 +41,15 @@ export async function installAppAsync(
       exitCode: 1,
       timedOut: true,
     };
+    let writers = false;
     try {
       if (Date.now() < deadline) {
         await ensurePrivateDirAsync(UPLOAD_DIR);
-        const prepared = await runPreparation({
+        const { writers: left, ...prepared } = await runPreparation({
           ...serveSimInvocation(serveSimBinPath, ["_prepare-app-install", path, directory]),
           timeoutMs: remaining(),
         });
+        writers = left === true;
         if (prepared.exitCode !== 0) result = prepared;
         else if (Date.now() < deadline) {
           const app: unknown = JSON.parse(prepared.stdout);
@@ -69,14 +72,17 @@ export async function installAppAsync(
       result = { stdout: "", stderr: "App preparation failed.", exitCode: 1 };
     } finally {
       if (result.timedOut) result.stderr = "App installation timed out.";
-      // Preparation has exited, closing all writers before removal. Cleanup
-      // uses the remaining action budget, with a bounded grace after expiry.
-      const cleanup = await runInvocation({
-        file: "rm",
-        args: ["-rf", "--", directory],
-        timeoutMs: Math.max(CLEANUP_GRACE_MS, remaining()),
-      });
-      if (cleanup.exitCode !== 0)
+      // The preparation group has ended, so no writer is left. Cleanup uses the remaining
+      // action budget, with a bounded grace after expiry. If a process of the group was still
+      // left, the folder stays, and the next preparation refuses to extract into it.
+      const cleanup = writers
+        ? undefined
+        : await runInvocation({
+            file: "rm",
+            args: ["-rf", "--", directory],
+            timeoutMs: Math.max(CLEANUP_GRACE_MS, remaining()),
+          });
+      if (cleanup?.exitCode !== 0)
         result.stderr += " Temporary app files could not be removed; the host may need cleanup.";
       else extractionDirectory = undefined;
     }
@@ -93,63 +99,52 @@ async function readBundleIdAsync(app: string, timeoutMs: number): Promise<string
   return read.exitCode === 0 ? read.stdout.trim() : undefined;
 }
 
-const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-/** Process groups of running preparations. Each dies with its action or with this process. */
-const preparations = new Set<number>();
-let reaping = false;
-
 function killGroup(group: number) {
   try {
     process.kill(-group, "SIGKILL");
   } catch {
-    // The group has already exited.
+    // The group has already ended.
   }
 }
 
-function killPreparations() {
-  for (const group of preparations) killGroup(group);
+/** Whether a process of the group is left. A kill that is not permitted means one is. */
+function groupExists(group: number): boolean {
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
-function onSignal(signal: NodeJS.Signals) {
-  killPreparations();
-  // Another handler, such as the CLI's, shuts down and exits. Without one, keep the default exit.
-  if (process.listenerCount(signal) > 1) return;
-  for (const other of SIGNALS) process.removeListener(other, onSignal);
-  process.kill(process.pid, signal);
-}
-
-/** Waits up to 2 s until no process of the group is left, such as a plutil being killed. */
-async function groupGone(group: number) {
-  for (let tries = 0; tries < 200; tries++) {
-    try {
-      process.kill(-group, 0);
-    } catch {
-      return;
-    }
+/** Waits up to 2 s for the group to end. False means a process of it is still left. */
+async function groupEnded(group: number): Promise<boolean> {
+  for (let tries = 0; tries < 200 && groupExists(group); tries++)
     await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  return !groupExists(group);
 }
 
 /**
- * Runs install preparation in its own process group, so a timeout, an exit, or a signal also
- * kills the plutil it starts. Resolves only after the whole group is gone, so cleanup never runs
- * next to a live child.
+ * Runs install preparation in its own process group, so cancellation (a timeout, an exit, or a
+ * signal) also kills the plutil it starts. Resolves after the group has ended. `writers` means a
+ * process of the group was still left after 2 s, so cleanup must not remove its folder.
  */
 // @ref LLP 0003#installing-a-simulator-app — preparation and its plutil die with the action
 function runPreparation({
   file,
   args,
   timeoutMs,
-}: Invocation & { timeoutMs: number }): Promise<HostActionResult> {
-  if (!reaping) {
-    reaping = true;
-    process.on("exit", killPreparations);
-    for (const signal of SIGNALS) process.on(signal, onSignal);
-  }
+}: Invocation & { timeoutMs: number }): Promise<HostActionResult & { writers?: true }> {
   return new Promise((resolve) => {
     const child = spawn(file, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const group = child.pid;
-    if (group !== undefined) preparations.add(group);
+    let leaderRunning = true;
+    // A group ID stays reserved while the leader runs or a member is left, so a kill reaches only
+    // this group. Once the group has ended, nothing signals its ID.
+    const cancel = () => {
+      if (group !== undefined && (leaderRunning || groupExists(group))) killGroup(group);
+    };
+    if (group !== undefined) addReaper(cancel, true);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -162,31 +157,38 @@ function runPreparation({
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      if (group !== undefined) killGroup(group);
+      cancel();
     }, timeoutMs);
-    const finish = async (result: HostActionResult) => {
+    const finish = async (result: HostActionResult, abnormal: boolean) => {
       if (settled) return;
       settled = true;
+      leaderRunning = false;
       clearTimeout(timer);
+      let ended = true;
       if (group !== undefined) {
-        killGroup(group);
-        await groupGone(group);
-        preparations.delete(group);
+        // A normal exit leaves nothing running, so only a cancelled or killed leader leads to a kill.
+        if (timedOut || abnormal) cancel();
+        ended = await groupEnded(group);
+        removeReaper(cancel);
       }
-      resolve(result);
+      resolve(ended ? result : { ...result, writers: true });
     };
     child.once("error", (error) => {
-      void finish({
-        stdout: "",
-        stderr: `spawn failed (${(error as NodeJS.ErrnoException).code})`,
-        exitCode: 1,
-      });
+      void finish(
+        {
+          stdout: "",
+          stderr: `spawn failed (${(error as NodeJS.ErrnoException).code})`,
+          exitCode: 1,
+        },
+        false,
+      );
     });
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       void finish(
         timedOut
           ? { stdout, stderr: "App preparation timed out.", exitCode: 1, timedOut: true }
           : { stdout, stderr: redactHostPaths(stderr), exitCode: code ?? 1 },
+        signal !== null,
       );
     });
   });
