@@ -29,6 +29,7 @@ static SimCamShmHeader *gHeader = NULL;
 static SimCamSurfaceTable *gSurfaceTable = NULL;
 static SimCamContentRect *gContentRects = NULL;
 static IOSurfaceRef gSurfaces[SIMCAM_SURFACE_RING];
+static CGRect gSurfaceClearedRect[SIMCAM_SURFACE_RING];
 static uint32_t gWriteIndex = 0;            // last ring slot rendered into
 static uint32_t gWidth = SIMCAM_CANVAS_SIZE;
 static uint32_t gHeight = SIMCAM_CANVAS_SIZE;
@@ -100,6 +101,7 @@ static BOOL PublishFrame(const uint8_t *bgra, CGRect content) {
         }
     }
     IOSurfaceUnlock(surface, 0, NULL);
+    gSurfaceClearedRect[idx] = content;
     CommitSurface(idx, content);
     return YES;
 }
@@ -141,11 +143,28 @@ static void FillBlack(uint8_t *bgra, size_t size) {
     memset_pattern4(bgra, &black, size);
 }
 
+static CGColorSpaceRef SimCamDeviceRGB(void) {
+    static CGColorSpaceRef cs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cs = CGColorSpaceCreateDeviceRGB(); });
+    return cs;
+}
+
 // Whole pixels only, so the injector's crop never picks up a half-covered edge.
 static CGRect AspectFitRect(size_t srcW, size_t srcH) {
     double scale = MIN((double)gWidth / srcW, (double)gHeight / srcH);
     double w = MAX(1.0, floor(srcW * scale)), h = MAX(1.0, floor(srcH * scale));
     return CGRectMake(floor((gWidth - w) / 2.0), floor((gHeight - h) / 2.0), w, h);
+}
+
+// Live stream frames that already fit in the canvas are drawn 1:1 (no CPU upscale);
+// larger frames downscale to fit. The injector crops to `SimCamContentRect`.
+static CGRect NoUpscaleFitRect(size_t srcW, size_t srcH) {
+    if (srcW <= gWidth && srcH <= gHeight) {
+        double w = (double)srcW, h = (double)srcH;
+        return CGRectMake(floor((gWidth - w) / 2.0), floor((gHeight - h) / 2.0), w, h);
+    }
+    return AspectFitRect(srcW, srcH);
 }
 
 static CGRect WholeCanvas(void) { return CGRectMake(0, 0, gWidth, gHeight); }
@@ -189,17 +208,25 @@ static id<MTLTexture> SurfaceTexture(uint32_t idx) {
     return gSurfaceTextures[idx];
 }
 
+typedef NS_ENUM(NSInteger, SimCamScaleResult) {
+    SimCamScaleResultPublished,
+    // Every ring slot is busy. A CPU fallback would hit the same full ring, so drop the frame.
+    SimCamScaleResultRingFull,
+    // The GPU path cannot run for this frame (bad input, no Metal, or a failed command buffer).
+    SimCamScaleResultUnavailable,
+};
+
 // Letterbox a BGRA pixel buffer into the next ring surface on the GPU.
-static BOOL ScalePixelBufferIntoSurface(CVPixelBufferRef pb) {
-    if (!gHeader || !pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) return NO;
+static SimCamScaleResult ScalePixelBufferIntoSurface(CVPixelBufferRef pb) {
+    if (!gHeader || !pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) return SimCamScaleResultUnavailable;
     size_t srcW = CVPixelBufferGetWidth(pb), srcH = CVPixelBufferGetHeight(pb);
-    if (srcW == 0 || srcH == 0 || !MetalScalerReady()) return NO;
+    if (srcW == 0 || srcH == 0 || !MetalScalerReady()) return SimCamScaleResultUnavailable;
     uint32_t idx;
-    if (!AcquireSurface(&idx)) return NO;
+    if (!AcquireSurface(&idx)) return SimCamScaleResultRingFull;
     id<MTLTexture> dst = SurfaceTexture(idx);
     CVMetalTextureRef srcRef = NULL;
     if (!dst || CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, gMetalTextureCache, pb, NULL,
-            MTLPixelFormatBGRA8Unorm, srcW, srcH, 0, &srcRef) != kCVReturnSuccess) return NO;
+            MTLPixelFormatBGRA8Unorm, srcW, srcH, 0, &srcRef) != kCVReturnSuccess) return SimCamScaleResultUnavailable;
     CGRect fit = AspectFitRect(srcW, srcH);
     id<MTLCommandBuffer> commands = [gMetalQueue commandBuffer];
     MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -216,13 +243,17 @@ static BOOL ScalePixelBufferIntoSurface(CVPixelBufferRef pb) {
     [commands commit];
     [commands waitUntilCompleted];
     CFRelease(srcRef);
-    if (commands.status != MTLCommandBufferStatusCompleted) return NO;
+    if (commands.status != MTLCommandBufferStatusCompleted) return SimCamScaleResultUnavailable;
+    gSurfaceClearedRect[idx] = fit;
     CommitSurface(idx, fit);
-    return YES;
+    return SimCamScaleResultPublished;
 }
 
 static BOOL PublishPixelBufferScaled(CVPixelBufferRef pb) {
-    if (ScalePixelBufferIntoSurface(pb)) return YES;
+    SimCamScaleResult result = ScalePixelBufferIntoSurface(pb);
+    if (result == SimCamScaleResultPublished) return YES;
+    // A full ring means the reader still holds every other slot; the next frame takes its place.
+    if (result == SimCamScaleResultRingFull) return NO;
     static dispatch_once_t logged;
     dispatch_once(&logged, ^{ fprintf(stderr, "[serve-sim-camera] a webcam frame could not be published\n"); });
     return NO;
@@ -561,28 +592,42 @@ static void StopSyntheticSource(void) {
 
 #pragma mark Image source
 
-// Aspect-fit a decoded image into a fresh shm-sized BGRA buffer and publish it.
-static BOOL PublishCGImage(CGImageRef img, NSString **err) {
-    size_t bpr = (size_t)gWidth * 4;
-    uint8_t *buf = malloc(bpr * gHeight);
-    if (!buf) { if (err) *err = @"the host is out of memory for a camera frame"; return NO; }
-    FillBlack(buf, bpr * gHeight);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(buf, gWidth, gHeight, 8, bpr, cs,
+// Draw a decoded image directly into the next ring IOSurface (no transient 6.5 MB heap copy).
+// Only clears the canvas bars when this ring slot's previous content rect differs.
+static BOOL PublishCGImage(CGImageRef img, BOOL allowUpscale, NSString **err) {
+    size_t srcW = CGImageGetWidth(img), srcH = CGImageGetHeight(img);
+    if (srcW == 0 || srcH == 0) {
+        if (err) *err = @"the camera frame was empty";
+        return NO;
+    }
+    uint32_t idx;
+    if (!AcquireSurface(&idx)) {
+        if (err) *err = @"no writable camera frame buffer was available";
+        return NO;
+    }
+    CGRect fit = allowUpscale ? AspectFitRect(srcW, srcH) : NoUpscaleFitRect(srcW, srcH);
+    IOSurfaceRef surface = gSurfaces[idx];
+    IOSurfaceLock(surface, 0, NULL);
+    uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+    size_t dstStride = IOSurfaceGetBytesPerRow(surface);
+    if (!CGRectEqualToRect(gSurfaceClearedRect[idx], fit)) {
+        FillBlack(dst, dstStride * gHeight);
+        gSurfaceClearedRect[idx] = fit;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(dst, gWidth, gHeight, 8, dstStride, SimCamDeviceRGB(),
         kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
     if (!ctx) {
-        free(buf);
+        IOSurfaceUnlock(surface, 0, NULL);
         if (err) *err = @"the camera frame could not be prepared";
         return NO;
     }
-    CGRect fit = AspectFitRect(CGImageGetWidth(img), CGImageGetHeight(img));
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
     CGContextDrawImage(ctx, FlipY(fit), img);
     CGContextRelease(ctx);
-    BOOL published = PublishFrame(buf, fit);
-    free(buf);
-    if (!published && err) *err = @"no writable camera frame buffer was available";
-    return published;
+    IOSurfaceUnlock(surface, 0, NULL);
+    CommitSurface(idx, fit);
+    return YES;
 }
 
 static BOOL StartImageSource(NSString *path, NSString **err) {
@@ -595,7 +640,7 @@ static BOOL StartImageSource(NSString *path, NSString **err) {
     if (!img) { if (err) *err = @"could not decode image"; return NO; }
 
     NSString *reason = nil;
-    BOOL published = PublishCGImage(img, &reason);
+    BOOL published = PublishCGImage(img, YES, &reason);
     CGImageRelease(img);
     if (!published) {
         if (err) *err = [NSString stringWithFormat:@"could not publish image: %@",
@@ -654,7 +699,7 @@ static BOOL PublishEncodedFrame(NSData *encoded) {
     CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)options);
     CFRelease(src);
     if (!img) return NO;
-    BOOL published = PublishCGImage(img, NULL);
+    BOOL published = PublishCGImage(img, NO, NULL);
     CGImageRelease(img);
     return published;
 }
@@ -767,33 +812,34 @@ static void RunVideoLoop(AVAsset *asset, AVAssetTrack *track, AVAssetReader *rea
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
             CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
             if (pb) {
-                CGRect content;
-                uint8_t *frame = RenderPixelBufferToShmSize(pb, &content);
-                if (frame) {
-                    // Pace against wall clock: don't publish until the
-                    // frame's PTS has caught up. Skips backwards (e.g.
-                    // first frame of each loop) without sleeping.
-                    if (CMTIME_IS_VALID(pts) && pts.timescale > 0) {
-                        uint64_t targetNs = loopStartNs +
-                            (uint64_t)((double)pts.value * 1e9 / pts.timescale);
-                        uint64_t nowNs = MachAbsToNs(mach_absolute_time());
-                        if (targetNs > nowNs) {
-                            uint64_t sleepNs = targetNs - nowNs;
-                            // Cap waits to 100ms slices so cancellation
-                            // is responsive on long-PTS gaps.
-                            while (sleepNs > 0 && !atomic_load(&gVideoCancelled)) {
-                                uint64_t slice = sleepNs > 100000000ULL ? 100000000ULL : sleepNs;
-                                struct timespec ts = {
-                                    .tv_sec = (time_t)(slice / 1000000000ULL),
-                                    .tv_nsec = (long)(slice % 1000000000ULL),
-                                };
-                                nanosleep(&ts, NULL);
-                                sleepNs -= slice;
-                            }
+                // Pace against wall clock before publishing.
+                if (CMTIME_IS_VALID(pts) && pts.timescale > 0) {
+                    uint64_t targetNs = loopStartNs +
+                        (uint64_t)((double)pts.value * 1e9 / pts.timescale);
+                    uint64_t nowNs = MachAbsToNs(mach_absolute_time());
+                    if (targetNs > nowNs) {
+                        uint64_t sleepNs = targetNs - nowNs;
+                        while (sleepNs > 0 && !atomic_load(&gVideoCancelled)) {
+                            uint64_t slice = sleepNs > 100000000ULL ? 100000000ULL : sleepNs;
+                            struct timespec ts = {
+                                .tv_sec = (time_t)(slice / 1000000000ULL),
+                                .tv_nsec = (long)(slice % 1000000000ULL),
+                            };
+                            nanosleep(&ts, NULL);
+                            sleepNs -= slice;
                         }
                     }
-                    PublishFrame(frame, content);
-                    free(frame);
+                }
+                // Draw on the CPU only when the GPU path cannot run. When the ring is full,
+                // PublishFrame would find no free slot either, so drop the frame.
+                if (!atomic_load(&gVideoCancelled) &&
+                    ScalePixelBufferIntoSurface(pb) == SimCamScaleResultUnavailable) {
+                    CGRect content;
+                    uint8_t *frame = RenderPixelBufferToShmSize(pb, &content);
+                    if (frame) {
+                        PublishFrame(frame, content);
+                        free(frame);
+                    }
                 }
             }
             CFRelease(sb);
@@ -1326,7 +1372,11 @@ static BOOL CreateSurfaces(void) {
             fprintf(stderr, "[serve-sim-camera] IOSurfaceCreate failed at %u\n", i);
             return NO;
         }
+        IOSurfaceLock(s, 0, NULL);
+        FillBlack((uint8_t *)IOSurfaceGetBaseAddress(s), IOSurfaceGetBytesPerRow(s) * gHeight);
+        IOSurfaceUnlock(s, 0, NULL);
         gSurfaces[i] = s;
+        gSurfaceClearedRect[i] = CGRectZero;
         gSurfaceTable->ids[i] = IOSurfaceGetID(s);
     }
     gSurfaceTable->surfaceCount = SIMCAM_SURFACE_RING;
