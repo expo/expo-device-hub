@@ -52,7 +52,20 @@ image picker check, whatever the feed state. `isConnected` is always YES [observ
 
 When the injector loads into an app that is already running, it posts
 `AVCaptureDeviceWasConnectedNotification` once, so an app that listens for new cameras can still find
-them. This covers an app that started before the camera was enabled.
+them. This applies only to apps that started before the session armed the camera.
+
+### The camera is present from launch
+
+`cameraCapability` is a default capability. A serve-sim session arms it with the loader, before apps start,
+and starts the helper with the placeholder feed. Apps that the session starts load the injector at launch
+and see a back and a front camera when they first look [observed: `src/camera-runtime.ts`,
+`src/index.ts` `canPublishDefaultsWithLoader`].
+
+Session defaults never build the camera. Without built camera artifacts, the session starts with no
+camera, as before. An explicit `serve-sim camera enable` still builds them (`defaultNeverBuilds`).
+
+Session arming names no source, so it joins a feed that is already running and does not replace
+another session's source [observed: `src/camera-runtime.ts` `ensureHelperWithSource`].
 
 ### Feed loss is an interruption
 
@@ -67,11 +80,22 @@ session ends its interruption without a notification.
 
 A photo taken with no feed fails with `AVErrorSessionWasInterrupted` (-11818).
 
+### Disable stops the feed
+
+`serve-sim camera disable` (and the preview's Disable) stops the helper. While a session owns the camera
+record, the record stays, so apps launched later still get cameras. Without a session, Disable also removes
+the record, as before, because no process would remove it later [observed: `src/launch-manager.ts`
+`stopCapabilityFeed`].
+
+A one-shot `camera enable` keeps the session owners of an existing record, so the camera still ends with
+its session (`ownersFor`).
+
 ## Consequences
 
-- An app that opened its camera after the injector loaded follows every later source change, Disable and
-  Enable, without a remount.
-- Disable still removes the capability record, so apps launched afterwards see no camera, and apps see no
-  camera before the injector loads. Arming the camera at session start is a separate change.
-- Apps that started before the camera was enabled have no injector. Only a restart reaches them unless they
-  handle `AVCaptureDeviceWasConnectedNotification` (LLP 0007, "Arriving late").
+- An app in a serve-sim session can open its camera before anyone enables a feed, and it follows every
+  later source change without a remount.
+- Every app in a session loads the injector at launch, also when it never uses the camera.
+- The "no camera" state of the stock simulator is not available in a session.
+- Apps that started before the session armed the camera have no loader. Only a restart reaches them
+  (LLP 0007, "Arriving late").
+- Each session runs a camera helper process from startup.

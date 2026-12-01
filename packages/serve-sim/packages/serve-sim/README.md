@@ -109,7 +109,7 @@ serve-sim camera mirror <auto|on|off> [-d udid]
 serve-sim camera status [-d udid]     Print helper state as JSON ({alive, source, ...})
 serve-sim camera --list-webcams       List host camera devices
 serve-sim camera disable [-d udid]
-                                      Disconnect the camera from all apps on the device
+                                      Stop the feed; apps keep the camera and see an interrupted session
 
 Options:
   -p, --port <port>   Starting port (preview default: 3200; helper default: 3100)
@@ -306,7 +306,7 @@ for the startup order, readiness boundary, and teardown ownership.
 
 `serve-sim camera enable` provides a single camera feed to all eligible apps on the simulator. Start a serve-sim session before opening the apps: its lightweight capability loader loads the camera implementation safely inside each app. Enable and Disable never launch or terminate apps and never modify camera permissions.
 
-`serve-sim camera disable` disconnects the fake camera from running apps and stops frame delivery. Enabling again reconnects those apps to the selected source. Apps receive AVFoundation device connection/disconnection notifications; an app that does not handle device changes may need to reopen its camera UI. The capability loader stays armed until the serve-sim session ends.
+`serve-sim camera disable` stops the feed. Apps keep their cameras, as on a phone, and each running capture session is interrupted (`AVCaptureSessionWasInterruptedNotification` with reason `AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient`). Enabling again ends the interruption, and frames resume in the same session. Apps get no device connection or disconnection notifications. Without a serve-sim session, Disable also removes the camera. The capability loader stays armed until the serve-sim session ends.
 
 Source changes (`camera switch`) and mirror changes (`camera mirror`) update the same device-wide feed. A legacy bundle-id argument is accepted for compatibility but does not target or restart that app. `--restart` is rejected. Camera permission APIs retain their real values.
 
