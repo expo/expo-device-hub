@@ -51,9 +51,11 @@ void SimCamLogSwallowedRuntimeError(NSString *via, id object, NSDictionary *user
 @end
 
 @interface SimCamFakePhoto : AVCapturePhoto
+// `cgImage` is the sensor's landscape frame. Like a real photo output, the connection's angle and
+// mirroring go into the orientation tag, and the pixels are not turned.
 + (instancetype)photoFromImage:(CGImageRef)cgImage
                    jpegQuality:(CGFloat)q
-                      mirrored:(BOOL)mirrored;
+                   orientation:(CGImagePropertyOrientation)orientation;
 @end
 
 @interface SimCamAttitude : CMAttitude
