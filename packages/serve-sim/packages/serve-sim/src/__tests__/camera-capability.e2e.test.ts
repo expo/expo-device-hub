@@ -155,89 +155,74 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     expect(readInsert(udid!)).toContain("libServeSimCapabilityLoader.dylib");
   }, 30_000);
 
-  for (const beforeConnection of [false, true]) {
-    test(`discovery honors filters across reconnects (retain ${beforeConnection ? "before" : "after"} connection)`, async () => {
-      type Device = { id: string | null; type: string | null; position: number; video: boolean };
-      type Snapshot = { connected: boolean } & Record<string, Device[] | Device | boolean | null>;
-      const wide = "AVCaptureDeviceTypeBuiltInWideAngleCamera";
-      const snapshots = () =>
-        lines(APP, "discovery")
-          .slice(before)
-          .map((line) => JSON.parse(line.split("\t")[2]!) as Snapshot);
+  test("discovery keeps the cameras through disable and enable, and honors filters", async () => {
+    type Device = { id: string | null; type: string | null; position: number; video: boolean };
+    type Snapshot = { connected: boolean } & Record<string, Device[] | Device | boolean | null>;
+    const wide = "AVCaptureDeviceTypeBuiltInWideAngleCamera";
+    const snapshots = () =>
+      lines(APP, "discovery")
+        .slice(before)
+        .map((line) => JSON.parse(line.split("\t")[2]!) as Snapshot);
+    cli(["disable"]);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const before = lines(APP, "discovery").length;
+    try {
+      simctl(["launch", udid!, APP, "-ServeSimFixtureCameraDiscovery"]);
+      await waitFor(() => snapshots().length > 0);
+      // No session armed the camera before this launch, so the app starts with the stock simulator's devices.
+      const native = snapshots().at(-1)!;
+      expect(native.connected).toBe(false);
+      const starts = lines(APP, "start");
+      cli(["enable", "--file", red]);
+      await waitFor(() => snapshots().at(-1)?.connected === true);
+      const present = snapshots().at(-1)!;
+      for (const name of [
+        "external",
+        "triple",
+        "audio",
+        "microphone",
+        "defaultExternal",
+        "defaultTriple",
+        "defaultAudio",
+      ]) {
+        expect(present[name]).toEqual(native[name]);
+      }
+      for (const [name, positions] of [
+        ["mixed", [1, 2]],
+        ["copied", [1, 2]],
+        ["front", [2]],
+        ["back", [1]],
+      ] as const) {
+        const original = native[name] as Device[];
+        const devices = present[name] as Device[];
+        for (const device of original) expect(devices).toContainEqual(device);
+        const added = devices.filter((device) => !original.some(({ id }) => device.id === id));
+        expect(added.map(({ position }) => position).sort()).toEqual([...positions]);
+        for (const device of added) expect(device).toMatchObject({ type: wide, video: true });
+      }
+      expect(present.defaultBack).toMatchObject({ type: wide, position: 1, video: true });
+      expect(present.defaultFront).toMatchObject({ type: wide, position: 2, video: true });
+      expect(lines(APP, "discovery-retained").at(-1)).toEndWith("\tconnected");
+      // A phone's cameras stay listed while no feed is available.
+      const count = snapshots().length;
+      cli(["disable"]);
+      await Bun.sleep(1000);
+      expect(snapshots().length).toBe(count);
+      cli(["enable", "--file", blue]);
+      await Bun.sleep(1000);
+      expect(snapshots().at(-1)).toEqual(present);
+      expect(lines(APP, "start")).toEqual(starts);
+    } finally {
       cli(["disable"]);
       try {
         simctl(["terminate", udid!, APP]);
       } catch {}
-      const before = lines(APP, "discovery").length;
-      try {
-        const retained = lines(APP, "discovery-retained").length;
-        if (beforeConnection) cli(["enable", "--file", red]);
-        simctl([
-          "launch",
-          udid!,
-          APP,
-          CAMERA,
-          "-ServeSimFixtureCameraDiscovery",
-          ...(beforeConnection ? ["-ServeSimFixtureDiscoveryBeforeConnection"] : []),
-        ]);
-        await waitFor(() => snapshots().length > 0);
-        if (beforeConnection) {
-          // Load the injector, disconnect, then retain discovery sessions before the next enable.
-          await waitFor(() => snapshots().at(-1)?.connected === true);
-          cli(["disable"]);
-          await waitFor(() => lines(APP, "discovery-retained").length > retained);
-          expect(lines(APP, "discovery-retained").at(-1)).toEndWith("\tdisconnected");
-          await waitFor(() => snapshots().at(-1)?.connected === false);
-        }
-        const native = snapshots().at(-1)!;
-        expect(native.connected).toBe(false);
-        const starts = lines(APP, "start");
-        cli(["enable", "--file", red]);
-        await waitFor(() => snapshots().at(-1)?.connected === true);
-        const connected = snapshots().at(-1)!;
-        for (const name of [
-          "external",
-          "triple",
-          "audio",
-          "microphone",
-          "defaultExternal",
-          "defaultTriple",
-          "defaultAudio",
-        ]) {
-          expect(connected[name]).toEqual(native[name]);
-        }
-        for (const [name, positions] of [
-          ["mixed", [1, 2]],
-          ["copied", [1, 2]],
-          ["front", [2]],
-          ["back", [1]],
-        ] as const) {
-          const original = native[name] as Device[];
-          const devices = connected[name] as Device[];
-          for (const device of original) expect(devices).toContainEqual(device);
-          const added = devices.filter((device) => !original.some(({ id }) => device.id === id));
-          expect(added.map(({ position }) => position).sort()).toEqual([...positions]);
-          for (const device of added) expect(device).toMatchObject({ type: wide, video: true });
-        }
-        expect(connected.defaultBack).toMatchObject({ type: wide, position: 1, video: true });
-        expect(connected.defaultFront).toMatchObject({ type: wide, position: 2, video: true });
-        cli(["disable"]);
-        await waitFor(() => snapshots().at(-1)?.connected === false);
-        expect(snapshots().at(-1)).toEqual(native);
-        cli(["enable", "--file", blue]);
-        await waitFor(() => snapshots().at(-1)?.connected === true);
-        expect(snapshots().at(-1)).toEqual(connected);
-        expect(lines(APP, "start")).toEqual(starts);
-      } finally {
-        cli(["disable"]);
-        try {
-          simctl(["terminate", udid!, APP]);
-        } catch {}
-      }
-    }, 90_000);
-  }
+    }
+  }, 90_000);
 
-  test("two running apps disconnect and reconnect to a new image without relaunching", async () => {
+  test("two running apps keep their cameras through disable and follow a new image without relaunching", async () => {
     for (const app of [APP, SECOND_APP]) {
       simctl(["launch", udid!, app, CAMERA]);
       await waitFor(() => lines(app, "camera").some((line) => line.endsWith("no device")));
@@ -245,6 +230,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     const starts = [APP, SECOND_APP].map((app) => lines(app, "start"));
     const permissions = [APP, SECOND_APP].map((app) => lines(app, "permission")[0]!.split("\t")[2]);
     const springboard = springboardPid();
+    const ended = [APP, SECOND_APP].map((app) => lines(app, "interruption-ended").length);
     for (const [source, expected] of [
       [red, "255,0,0"],
       [blue, "0,0,255"],
@@ -262,14 +248,16 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
         expect(lines(app, "frame").at(-1)).toEndWith(expected!);
         expect(lines(app, "start")).toEqual(starts[i]!);
       }
-      const disconnected = [APP, SECOND_APP].map((app) => lines(app, "disconnected").length);
+      const interrupted = [APP, SECOND_APP].map((app) => lines(app, "interrupted").length);
       cli(["disable"]);
       for (const [i, app] of [APP, SECOND_APP].entries()) {
         simctl(["launch", udid!, app, CAMERA]);
-        await waitFor(() => lines(app, "disconnected").length > disconnected[i]!);
-        expect(lines(app, "disconnected").at(-1)).toEndWith(
-          `connected=0 legacy=0 devices=0 permission=${permissions[i]}`,
+        await waitFor(() => lines(app, "interrupted").length > interrupted[i]!);
+        // Reason 3 is AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient.
+        expect(lines(app, "interrupted").at(-1)).toEndWith(
+          `reason=3 running=1 interrupted=1 connected=1 legacy=1 fakes=2 permission=${permissions[i]}`,
         );
+        expect(lines(app, "disconnected")).toEqual([]);
         expect(lines(app, "start")).toEqual(starts[i]!);
         const samples = lines(app, "sample").length;
         await Bun.sleep(400);
@@ -277,6 +265,10 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       }
       expect(springboardPid()).toBe(springboard);
       expect(readInsert(udid!)).toContain("libServeSimCapabilityLoader.dylib");
+    }
+    // The second and third enables end the interruptions that the first two disables started.
+    for (const [i, app] of [APP, SECOND_APP].entries()) {
+      expect(lines(app, "interruption-ended").length).toBe(ended[i]! + 2);
     }
   }, 180_000);
   test("a session started before the fake camera connects announces one start and one stop once it joins", async () => {
@@ -335,9 +327,9 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
         ),
       );
       await waitFor(() => lines(APP, "frame").at(-1)!.endsWith("0,0,255"));
-      const disconnected = lines(APP, "disconnected").length;
+      const interrupted = lines(APP, "interrupted").length;
       process.kill(pid, "SIGKILL");
-      await waitFor(() => lines(APP, "disconnected").length > disconnected);
+      await waitFor(() => lines(APP, "interrupted").length > interrupted);
       cli(["enable", "--file", red]);
       await waitFor(() => lines(APP, "frame").at(-1)!.endsWith("255,0,0"));
     } finally {
@@ -455,7 +447,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     expect(() => cli(["red.png"])).toThrow();
     expect(isCapabilityEnabled(udid!, "camera")).toBe(false);
   }, 60_000);
-  test("queued cached frames do not arrive after disconnect", async () => {
+  test("queued cached frames do not arrive after the feed stops", async () => {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
@@ -469,7 +461,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     await waitFor(() => lines(APP, "queue-drained").length > drained);
     expect(lines(APP, "queued-sample").length).toBe(samples);
   }, 60_000);
-  test("a photo is delivered while connected and reports a disconnect after disable", async () => {
+  test("a photo is delivered with a feed and reports an interruption after disable", async () => {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
@@ -492,28 +484,28 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     await waitFor(() => steps().length >= 6);
     expect(steps().slice(3)).toEqual([
       "captured",
-      "processed error=-11808",
-      "finished error=-11808",
+      "processed error=-11818",
+      "finished error=-11818",
     ]);
   }, 60_000);
 
-  test("creating an AVCaptureDeviceInput from a retained fake device fails with AVErrorDeviceWasDisconnected after disable", async () => {
+  test("a retained fake device still creates an AVCaptureDeviceInput after disable", async () => {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
     cli(["enable", "--file", red]);
     try {
-      const before = lines(APP, "disconnected-input").length;
+      const before = lines(APP, "interrupted-input").length;
       const framesBefore = lines(APP, "frame").length;
-      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureRetainedInputAfterDisconnect"]);
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureRetainedInputAfterInterruption"]);
       await waitFor(
         () =>
           lines(APP, "frame").length > framesBefore &&
           lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
       );
       cli(["disable"]);
-      await waitFor(() => lines(APP, "disconnected-input").length > before);
-      expect(lines(APP, "disconnected-input").at(-1)).toEndWith("\tinput=0 code=-11808");
+      await waitFor(() => lines(APP, "interrupted-input").length > before);
+      expect(lines(APP, "interrupted-input").at(-1)).toEndWith("\tinput=1 code=0");
     } finally {
       cli(["disable"]);
     }
@@ -535,6 +527,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       const starts = lines(APP, "start");
       const disconnectedCount = lines(APP, "disconnected").length;
       const connectedCount = lines(APP, "connected").length;
+      const interruptedCount = lines(APP, "interrupted").length;
 
       const beforeBlue = lines(APP, "frame").length;
       cli(["switch", "file", blue]);
@@ -553,6 +546,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
 
       expect(lines(APP, "disconnected").length).toBe(disconnectedCount);
       expect(lines(APP, "connected").length).toBe(connectedCount);
+      expect(lines(APP, "interrupted").length).toBe(interruptedCount);
       expect(lines(APP, "start")).toEqual(starts);
     } finally {
       cli(["disable"]);
