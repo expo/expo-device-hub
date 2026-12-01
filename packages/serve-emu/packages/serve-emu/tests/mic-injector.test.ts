@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AudioFormatRequest, AudioInjectionStream } from "../src/emulator-grpc.ts";
 import { MIC_FORMAT } from "../src/mic-audio.ts";
 import {
+  attenuateMonoPcmForEmulator,
   MAX_AHEAD_MS,
   MicInjector,
   MicInjectors,
@@ -170,7 +171,7 @@ describe("MicInjector", () => {
     expect(sent).toBeGreaterThanOrEqual(1_000 - PACKET_MS);
     expect(sent).toBeLessThanOrEqual(1_000 + MAX_AHEAD_MS);
     expect(stream.packets.every((packet) => packet.length === PACKET_BYTES)).toBe(true);
-    expect(stream.packets[0]!.readInt16LE(0)).toBe(100);
+    expect(stream.packets[0]!.readInt16LE(0)).toBe(50);
     await injector.dispose();
   });
 
@@ -191,6 +192,9 @@ describe("MicInjector", () => {
     expect(injector.status().source).toEqual(position);
 
     setRecording(true);
+    // Resumes on the very next poll instead of waiting a second RECORDING_POLL_MS.
+    await clock.advance(RECORDING_POLL_MS);
+    expect(stream.packets.length).toBeGreaterThan(paused);
     await clock.advance(1_000);
     expect(stream.packets.length).toBeGreaterThan(paused + 30);
     expect(streams.length).toBe(1);
@@ -204,11 +208,11 @@ describe("MicInjector", () => {
     injector.play(constantPcm(100, 100), { label: "once" });
     await clock.advance(1_000);
     const once = streams[0]!.packets;
-    expect(once.slice(0, 5).every((packet) => packet.readInt16LE(0) === 100)).toBe(true);
+    expect(once.slice(0, 5).every((packet) => packet.readInt16LE(0) === 50)).toBe(true);
     expect(isSilent(once.at(-1)!)).toBe(true);
     expect(injector.status().source).toEqual({ kind: "silence" });
 
-    injector.play(constantPcm(100, 7), { label: "loop", loop: true });
+    injector.play(constantPcm(100, 14), { label: "loop", loop: true });
     const start = once.length;
     await clock.advance(1_000);
     expect(once.slice(start).every((packet) => packet.readInt16LE(0) === 7)).toBe(true);
@@ -246,9 +250,28 @@ describe("MicInjector", () => {
     expect(() => injector.play(constantPcm(100, 1), { label: "late" })).toThrow("disposed");
   });
 
-  test("rejects empty audio", () => {
+  test("rejects empty or sub-frame audio", () => {
     const { injector } = setup();
     expect(() => injector.play(Buffer.alloc(0), { label: "empty" })).toThrow("no samples");
+    expect(() => injector.play(Buffer.alloc(1), { label: "half-sample", loop: true })).toThrow(
+      "no samples",
+    );
+  });
+
+  test("attenuateMonoPcmForEmulator halves samples without mutating input", () => {
+    const input = Buffer.alloc(13); // 6 whole samples + 1 trailing byte
+    const values = [32_767, -32_768, 100, -100, 1, -1];
+    values.forEach((value, index) => input.writeInt16LE(value, index * 2));
+    input[12] = 0x7f;
+
+    const scaled = attenuateMonoPcmForEmulator(input);
+    expect(scaled.length).toBe(12);
+    const out: number[] = [];
+    for (let offset = 0; offset < scaled.length; offset += 2) out.push(scaled.readInt16LE(offset));
+    expect(out).toEqual([16_383, -16_384, 50, -50, 0, 0]);
+    // Input buffer stays untouched.
+    expect(input.readInt16LE(0)).toBe(32_767);
+    expect(input.readInt16LE(2)).toBe(-32_768);
   });
 });
 
