@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   actionTimeoutMs,
@@ -24,8 +26,8 @@ const BUNDLE_ID_GRACE_MS = 5_000;
 // The preparation child's exclusive mkdir refuses another extraction into it.
 let extractionDirectory: string | undefined;
 // The group of a preparation that was still alive when its install ended. Its folder stays,
-// and no later install removes it, until no process of that group number is left. The worker's
-// marker next to the folder tells the upload pruner of any server the same.
+// and no later install removes it, until no process of that group number is left. The marker
+// next to the folder tells the upload pruner of any server the same.
 let keptGroup: number | undefined;
 
 export async function installAppAsync(
@@ -60,6 +62,7 @@ export async function installAppAsync(
         const { writers, ...prepared } = await runPreparation({
           ...serveSimInvocation(serveSimBinPath, ["_prepare-app-install", path, directory]),
           timeoutMs: remaining(),
+          marker: directory + KEPT_GROUP_SUFFIX,
         });
         keptGroup = writers;
         if (prepared.exitCode !== 0) result = prepared;
@@ -84,15 +87,18 @@ export async function installAppAsync(
       result = { stdout: "", stderr: "App preparation failed.", exitCode: 1 };
     } finally {
       if (result.timedOut) result.stderr = "App installation timed out.";
-      // The preparation group has ended, so no writer is left. Cleanup uses the remaining
-      // action budget, with a bounded grace after expiry. If a process of the group was still
-      // left, the folder stays, and the next preparation refuses to extract into it.
+      // The preparation group has ended, so no writer is left, and its marker protects nothing.
+      // Cleanup uses the remaining action budget, with a bounded grace after expiry. If a process
+      // of the group was still left, the folder and its marker stay, and the next preparation
+      // refuses to extract into it.
+      if (keptGroup === undefined)
+        await rm(directory + KEPT_GROUP_SUFFIX, { force: true }).catch(() => {});
       const cleanup =
         keptGroup !== undefined
           ? undefined
           : await runInvocation({
               file: "rm",
-              args: ["-rf", "--", directory, directory + KEPT_GROUP_SUFFIX],
+              args: ["-rf", "--", directory],
               timeoutMs: Math.max(CLEANUP_GRACE_MS, remaining()),
             });
       if (cleanup?.exitCode !== 0)
@@ -137,10 +143,29 @@ function runPreparation({
   file,
   args,
   timeoutMs,
-}: Invocation & { timeoutMs: number }): Promise<HostActionResult & { writers?: number }> {
+  marker,
+}: Invocation & { timeoutMs: number; marker: string }): Promise<
+  HostActionResult & { writers?: number }
+> {
   return new Promise((resolve) => {
-    const child = spawn(file, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(file, args, { detached: true, stdio: ["pipe", "pipe", "pipe"] });
     const group = child.pid;
+    // Publish the group ID next to the folder, then release the worker, which creates nothing
+    // before that. An upload pruner deletes a server's folder only after that server is gone,
+    // so if this preparation can write files, the pruner sees their marker.
+    // @ref LLP 0003#installing-a-simulator-app — the marker comes first, then the release
+    let unreleased: string | undefined;
+    if (group !== undefined)
+      try {
+        writeFileSync(marker, String(group), { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        unreleased =
+          (error as NodeJS.ErrnoException).code === "EEXIST"
+            ? "Previous app files still need cleanup. Retry the install or check the host logs."
+            : "App preparation could not write its group marker.";
+      }
+    child.stdin.on("error", () => {});
+    child.stdin.end(unreleased === undefined ? "1" : "");
     let leaderRunning = true;
     // While the leader runs, its group ID is reserved, so a kill reaches only this group. After
     // it exits, a kill first checks that a process has that group ID. A group that ended in
@@ -197,7 +222,9 @@ function runPreparation({
       void finish(
         timedOut
           ? { stdout, stderr: "App preparation timed out.", exitCode: 1, timedOut: true }
-          : { stdout, stderr: redactHostPaths(stderr), exitCode: code ?? 1 },
+          : unreleased !== undefined
+            ? { stdout: "", stderr: unreleased, exitCode: 1 }
+            : { stdout, stderr: redactHostPaths(stderr), exitCode: code ?? 1 },
         signal !== null,
       );
     });
