@@ -1331,6 +1331,7 @@ static void InstallCoreMotionSwizzles(void) {
 
 #pragma mark - Install
 
+static void SimCamInstallRotationCoordinatorSwizzles(void); // defined below
 static void SimCamInstallPickerSwizzles(void); // defined below
 
 void SimCamInstallSwizzles(void) {
@@ -1471,7 +1472,157 @@ void SimCamInstallSwizzles(void) {
         @selector(imageWithActions:),
         @selector(simcam_imageWithActions:));
 
+    SimCamInstallRotationCoordinatorSwizzles();
     SimCamInstallPickerSwizzles();
+}
+
+#pragma mark - AVCaptureDeviceRotationCoordinator swizzle (iOS 17+)
+
+static char kSimCamRotationCoordStateKey;
+
+static NSInteger SimCamAngleForInterfaceOrientation(UIInterfaceOrientation orientation) {
+    switch (orientation) {
+        case UIInterfaceOrientationPortrait:           return 90;
+        case UIInterfaceOrientationPortraitUpsideDown: return 270;
+        case UIInterfaceOrientationLandscapeRight:     return 0;
+        case UIInterfaceOrientationLandscapeLeft:      return 180;
+        default:                                       return -1;
+    }
+}
+
+static NSInteger SimCamPreviewInterfaceAngle(CALayer *layer) {
+    if (!NSThread.isMainThread) return -1;
+    for (CALayer *cur = layer; cur != nil; cur = cur.superlayer) {
+        id del = cur.delegate;
+        if ([del isKindOfClass:[UIView class]]) {
+            UIWindow *win = ((UIView *)del).window;
+            if (win.windowScene) {
+                NSInteger a = SimCamAngleForInterfaceOrientation(win.windowScene.interfaceOrientation);
+                if (a >= 0) return a;
+            }
+        }
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] &&
+            scene.activationState == UISceneActivationStateForegroundActive) {
+            NSInteger a = SimCamAngleForInterfaceOrientation(((UIWindowScene *)scene).interfaceOrientation);
+            if (a >= 0) return a;
+        }
+    }
+    return -1;
+}
+
+@interface SimCamRotationCoordinatorState : NSObject
+@property (nonatomic, weak) id coordinator;
+@property (nonatomic, weak) CALayer *previewLayer;
+@property (atomic, assign) CGFloat previewAngle;
+@property (atomic, assign) CGFloat captureAngle;
+@property (nonatomic, strong) id orientationObserver;
+- (instancetype)initWithCoordinator:(id)coordinator previewLayer:(CALayer *)previewLayer;
+- (void)refreshAngles;
+@end
+
+@implementation SimCamRotationCoordinatorState
+- (instancetype)initWithCoordinator:(id)coordinator previewLayer:(CALayer *)previewLayer {
+    if ((self = [super init])) {
+        _coordinator = coordinator;
+        _previewLayer = previewLayer;
+        SimCamStartPoseTracking();
+        NSInteger pose = SimCamPoseAngle();
+        NSInteger iface = SimCamPreviewInterfaceAngle(previewLayer);
+        _captureAngle = (CGFloat)pose;
+        _previewAngle = (CGFloat)(iface >= 0 ? iface : pose);
+        __weak __typeof(self) weakSelf = self;
+        _orientationObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:UIDeviceOrientationDidChangeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+            __strong __typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf refreshAngles];
+            // UIKit may update windowScene.interfaceOrientation on the next turn.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf refreshAngles];
+            });
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf refreshAngles];
+        });
+    }
+    return self;
+}
+- (void)refreshAngles {
+    id coord = self.coordinator;
+    if (!coord) return;
+    NSInteger nextCapture = SimCamPoseAngle();
+    NSInteger iface = SimCamPreviewInterfaceAngle(self.previewLayer);
+    NSInteger nextPreview = iface >= 0 ? iface : nextCapture;
+    if (self.previewAngle != (CGFloat)nextPreview) {
+        [coord willChangeValueForKey:@"videoRotationAngleForHorizonLevelPreview"];
+        self.previewAngle = (CGFloat)nextPreview;
+        [coord didChangeValueForKey:@"videoRotationAngleForHorizonLevelPreview"];
+    }
+    if (self.captureAngle != (CGFloat)nextCapture) {
+        [coord willChangeValueForKey:@"videoRotationAngleForHorizonLevelCapture"];
+        self.captureAngle = (CGFloat)nextCapture;
+        [coord didChangeValueForKey:@"videoRotationAngleForHorizonLevelCapture"];
+    }
+}
+- (void)dealloc {
+    if (_orientationObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_orientationObserver];
+    }
+}
+@end
+
+@interface SimCamRotationCoordinatorMethods : NSObject
+- (instancetype)simcam_initWithDevice:(AVCaptureDevice *)device
+                         previewLayer:(CALayer *)previewLayer __attribute__((objc_method_family(init)));
+- (CGFloat)simcam_videoRotationAngleForHorizonLevelPreview;
+- (CGFloat)simcam_videoRotationAngleForHorizonLevelCapture;
+@end
+
+@implementation SimCamRotationCoordinatorMethods
+- (instancetype)simcam_initWithDevice:(AVCaptureDevice *)device previewLayer:(CALayer *)previewLayer {
+    id obj = [self simcam_initWithDevice:device previewLayer:previewLayer];
+    if (obj && [device isKindOfClass:[SimCamFakeDevice class]]) {
+        SimCamRotationCoordinatorState *state =
+            [[SimCamRotationCoordinatorState alloc] initWithCoordinator:obj previewLayer:previewLayer];
+        objc_setAssociatedObject(obj, &kSimCamRotationCoordStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        simcam_log(@"AVCaptureDeviceRotationCoordinator fake init → preview=%.0f capture=%.0f",
+            (double)state.previewAngle, (double)state.captureAngle);
+    }
+    return obj;
+}
+- (CGFloat)simcam_videoRotationAngleForHorizonLevelPreview {
+    SimCamRotationCoordinatorState *state = objc_getAssociatedObject(self, &kSimCamRotationCoordStateKey);
+    if (state) return state.previewAngle;
+    return [self simcam_videoRotationAngleForHorizonLevelPreview];
+}
+- (CGFloat)simcam_videoRotationAngleForHorizonLevelCapture {
+    SimCamRotationCoordinatorState *state = objc_getAssociatedObject(self, &kSimCamRotationCoordStateKey);
+    if (state) return state.captureAngle;
+    return [self simcam_videoRotationAngleForHorizonLevelCapture];
+}
+@end
+
+static void SimCamInstallRotationCoordinatorSwizzles(void) {
+    Class coord = NSClassFromString(@"AVCaptureDeviceRotationCoordinator");
+    if (!coord) return;
+    Class src = [SimCamRotationCoordinatorMethods class];
+    SEL pairs[][2] = {
+        { NSSelectorFromString(@"initWithDevice:previewLayer:"), @selector(simcam_initWithDevice:previewLayer:) },
+        { NSSelectorFromString(@"videoRotationAngleForHorizonLevelPreview"), @selector(simcam_videoRotationAngleForHorizonLevelPreview) },
+        { NSSelectorFromString(@"videoRotationAngleForHorizonLevelCapture"), @selector(simcam_videoRotationAngleForHorizonLevelCapture) },
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        Method m = class_getInstanceMethod(src, pairs[i][1]);
+        if (!m) continue;
+        class_addMethod(coord, pairs[i][1], method_getImplementation(m), method_getTypeEncoding(m));
+        SwizzleInstanceMethod(coord, pairs[i][0], pairs[i][1]);
+    }
+    simcam_log(@"AVCaptureDeviceRotationCoordinator swizzles installed");
 }
 
 #pragma mark - UIImagePickerController native-UI bridge
