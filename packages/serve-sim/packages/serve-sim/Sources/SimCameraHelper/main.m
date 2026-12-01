@@ -1014,49 +1014,62 @@ static void HandleClient(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableData *buf = [NSMutableData new];
+        NSUInteger readPos = 0;
         BOOL frameMode = NO;
         uint64_t owner = 0;
         BOOL broken = NO;
-        uint8_t tmp[16384];
+        uint8_t tmp[65536];
         while (!broken) {
             ssize_t n = read(fd, tmp, sizeof(tmp));
             if (n <= 0) break;
             [buf appendBytes:tmp length:(size_t)n];
             while (!broken) {
+                NSUInteger avail = buf.length - readPos;
                 if (!frameMode) {
-                    const uint8_t *bytes = buf.bytes;
-                    const uint8_t *newline = memchr(bytes, '\n', buf.length);
+                    const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
+                    const uint8_t *newline = memchr(bytes, '\n', avail);
                     if (!newline) {
-                        if (buf.length > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
+                        if (avail > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
                         break;
                     }
                     NSUInteger length = (NSUInteger)(newline - bytes);
                     if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
-                    NSData *line = [buf subdataWithRange:NSMakeRange(0, length)];
-                    [buf replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
+                    NSData *line = [NSData dataWithBytes:bytes length:length];
+                    readPos += length + 1;
                     if (length > 0 && HandleControlLine(fd, line, &owner)) frameMode = YES;
                     continue;
                 }
-                if (buf.length < 4) break;
-                const uint8_t *bytes = buf.bytes;
-                uint32_t size = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
-                              | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
-                if (size == 0 || size > SIMCAM_MAX_PUSHED_FRAME_BYTES) {
-                    fprintf(stderr, "[serve-sim-camera] frame stream out of sync (%u bytes) — closing\n", size);
-                    broken = YES;
-                    break;
+                // Drain all complete frames currently buffered and decode only the latest one.
+                NSData *latestFrame = nil;
+                while (buf.length - readPos >= 4) {
+                    const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
+                    uint32_t size = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
+                                  | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+                    if (size == 0 || size > SIMCAM_MAX_PUSHED_FRAME_BYTES) {
+                        fprintf(stderr, "[serve-sim-camera] frame stream out of sync (%u bytes) — closing\n", size);
+                        broken = YES;
+                        break;
+                    }
+                    if (buf.length - readPos < (NSUInteger)size + 4) break;
+                    latestFrame = [NSData dataWithBytes:bytes + 4 length:size];
+                    readPos += (NSUInteger)size + 4;
                 }
-                if (buf.length < (NSUInteger)size + 4) break;
+                if (readPos == buf.length) {
+                    buf.length = 0;
+                    readPos = 0;
+                } else if (readPos >= 65536) {
+                    [buf replaceBytesInRange:NSMakeRange(0, readPos) withBytes:NULL length:0];
+                    readPos = 0;
+                }
+                if (broken || !latestFrame) break;
                 __block BOOL stale = NO;
                 @autoreleasepool {
-                    NSData *frame = [buf subdataWithRange:NSMakeRange(4, size)];
-                    [buf replaceBytesInRange:NSMakeRange(0, size + 4) withBytes:NULL length:0];
                     dispatch_sync(gSourceQueue, ^{
                         if (gActiveSource != SimCamSourceStream || gStreamOwner != owner || gShouldExit) {
                             stale = YES;
                             return;
                         }
-                        if (PublishEncodedFrame(frame)) {
+                        if (PublishEncodedFrame(latestFrame)) {
                             gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
                             atomic_store_explicit(&gHeader->active, 1, memory_order_release);
                         }
