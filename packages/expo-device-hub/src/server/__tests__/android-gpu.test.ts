@@ -13,6 +13,33 @@ const mustNotRead = async () => {
 };
 
 describe("handleAndroidGpuRequest", () => {
+  test("an iOS-only Hub refuses the probe without running device discovery", async () => {
+    const response = await handleAndroidGpuRequest(request("?serial=emulator-5554"), {
+      platform: "ios",
+      listSerials: mustNotRead,
+      detectGpu: mustNotRead,
+      readRenderer: mustNotRead,
+    });
+    expect(response.status).toBe(404);
+  });
+
+  test.each([undefined, "android"] as const)(
+    "passes cancellation to Android-only discovery on a %s Hub",
+    async (platform) => {
+      const gpuRequest = request("?serial=emulator-5554");
+      const response = await handleAndroidGpuRequest(gpuRequest, {
+        platform,
+        listSerials: async (signal) => {
+          expect(signal).toBe(gpuRequest.signal);
+          return LISTED;
+        },
+        detectGpu: async () => false,
+        readRenderer: async () => ({ value: SOFTWARE, error: null }),
+      });
+      expect(response.status).toBe(200);
+    },
+  );
+
   test("reads the renderer of the requested emulator and reports the host's GPU", async () => {
     const gpuRequest = request("?serial=emulator-5556");
     const response = await handleAndroidGpuRequest(gpuRequest, {

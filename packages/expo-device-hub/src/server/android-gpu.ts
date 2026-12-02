@@ -8,11 +8,13 @@
 
 import {
   detectBareMetalAppleSilicon,
+  listOnlineDeviceSerials,
   type AndroidRenderer,
   readAndroidRenderer,
 } from "@expo/hub-android-utils";
 
 import { isSessionDevice, type SingleDevice, singleDeviceRefusal } from "./single-device";
+import type { PlatformFilter } from "../platform-filter";
 
 export const ANDROID_GPU_ROUTE = "/api/devices/gpu";
 
@@ -27,12 +29,18 @@ export interface AndroidGpuResponse {
 }
 
 export interface AndroidGpuDependencies {
-  /** The serials of the running Android devices that the Hub lists. */
-  listSerials: () => Promise<readonly string[]>;
+  /** An iOS-only Hub must not query Android devices. */
+  platform?: PlatformFilter;
+  /** Defaults to bounded adb-only discovery; no simulator or AVD inventory is needed. */
+  listSerials?: (signal: AbortSignal) => Promise<readonly string[]>;
   /** The session's only device, if this Hub serves one device. */
   singleDevice?: SingleDevice;
   detectGpu?: () => Promise<boolean>;
   readRenderer?: typeof readAndroidRenderer;
+}
+
+async function onlineSerials(signal: AbortSignal): Promise<string[]> {
+  return (await listOnlineDeviceSerials({ signal })).value;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -42,7 +50,8 @@ function json(body: unknown, status = 200): Response {
 export async function handleAndroidGpuRequest(
   request: Request,
   {
-    listSerials,
+    platform,
+    listSerials = onlineSerials,
     singleDevice,
     detectGpu = detectBareMetalAppleSilicon,
     readRenderer = readAndroidRenderer,
@@ -52,8 +61,9 @@ export async function handleAndroidGpuRequest(
   const serial = new URL(request.url).searchParams.get("serial");
   if (!serial) return json({ error: "Expected ?serial=<adb serial>" }, 400);
   if (!isSessionDevice(singleDevice, "android", serial)) return singleDeviceRefusal();
-  // adb takes the serial as one argument, but only a device the Hub lists may be read.
-  if (!(await listSerials()).includes(serial)) {
+  if (platform === "ios") return json({ error: "Android is unavailable on this Hub" }, 404);
+  // adb takes the serial as one argument; only an online device in this session may be read.
+  if (!(await listSerials(request.signal)).includes(serial)) {
     return json({ error: "Not a running Android device of this Hub" }, 404);
   }
 

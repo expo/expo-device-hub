@@ -240,7 +240,7 @@ async function routeRequest(request: Request): Promise<Response | null> {
 
   if (pathname === ANDROID_GPU_ROUTE) {
     return handleAndroidGpuRequest(request, {
-      listSerials: listRunningAndroidSerials,
+      platform: SERVER_PLATFORM_FILTER,
       singleDevice: SERVER_SINGLE_DEVICE,
     });
   }
@@ -342,12 +342,6 @@ export const webSocketHandlers = {
   [`${SIM_PREFIX}/helper/ws`]: gatedSocket(simWebSocketHandler),
   [`${EMU_PREFIX}/ws`]: gatedSocket(emuWebSocketHandler),
 };
-
-/** The running Android devices that the Hub lists, after its platform and session filters. */
-async function listRunningAndroidSerials(): Promise<string[]> {
-  const { emulators } = await listDevices(SERVER_PLATFORM_FILTER);
-  return emulators.filter((device) => device.booted).map((device) => device.id);
-}
 
 function filterBooted(list: HubDeviceList): HubDeviceList {
   return {
