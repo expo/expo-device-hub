@@ -520,9 +520,10 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     if (immediateTail(mode)) {
       {
         std::lock_guard<std::mutex> guard(asyncMutex_);
-        tail_.post(handle, elapsedUs);
-        tailGenerations_ = selectedGenerations;
-        tailPts_ = selectedPts;
+        if (tail_.post(handle, elapsedUs)) {
+          tailGenerations_ = selectedGenerations;
+          tailPts_ = selectedPts;
+        }
       }
       asyncWake_.notify_one();
     }
@@ -578,8 +579,10 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     {
       std::lock_guard<std::mutex> guard(asyncMutex_);
       postSequence = tail_.post(handle, elapsedUs);
-      tailGenerations_ = selectedGenerations;
-      tailPts_ = selectedPts;
+      if (postSequence) {
+        tailGenerations_ = selectedGenerations;
+        tailPts_ = selectedPts;
+      }
       if (mode == ReadMode::LagAsync && anyTaken) {
         // captureLoop() copies the frame, so the post does not wait for the read. A newer
         // request replaces one that it has not taken, for the roles of both.
