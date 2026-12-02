@@ -919,10 +919,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       const result = await action(payload as Record<string, unknown>);
       return Response.json(result);
     } catch (err) {
-      return Response.json(
-        { ok: false, error: err instanceof Error ? err.message : String(err) },
-        { status: 400 },
-      );
+      return permissionQueueErrorResponse(err) ?? middlewareFailure(errMsg(err), 400);
     }
   };
 

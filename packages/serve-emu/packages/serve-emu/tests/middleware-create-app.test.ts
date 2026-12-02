@@ -246,11 +246,25 @@ test("returns permission queue overload to mounted clients", async () => {
     runPermissionRequest(session.serial, "com.example.test", () => blocked.promise, "read"),
   );
   try {
-    const result = await app.handleRequest(
+    const httpRequests = [
       new Request("http://middleware.test/api/apps/permissions?packageName=com.example.test"),
-    );
-    expect(result.status).toBe(429);
-    expect(await result.json()).toMatchObject({ ok: false, code: "queue-full" });
+      ...["grant", "revoke", "reset-permissions"].map(
+        (action) =>
+          new Request(`http://middleware.test/api/apps/${action}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              packageName: "com.example.test",
+              permission: "android.permission.CAMERA",
+            }),
+          }),
+      ),
+    ];
+    for (const request of httpRequests) {
+      const result = await app.handleRequest(request);
+      expect(result.status, request.url).toBe(429);
+      expect(await result.json()).toMatchObject({ ok: false, code: "queue-full" });
+    }
   } finally {
     blocked.resolve();
     await Promise.all(requests);
