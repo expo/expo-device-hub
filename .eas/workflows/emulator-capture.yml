@@ -45,7 +45,7 @@ jobs:
       - name: Install x264 build headers
         run: |
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libx264-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++ clang make pkg-config libx264-dev
       - uses: eas/install_node_modules
       - name: Build Linux agent
         run: bunx turbo run build:linux-x64 --filter=expo-emulator-capture
