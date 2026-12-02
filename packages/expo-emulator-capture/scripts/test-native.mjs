@@ -22,7 +22,7 @@ await $`./build/gfxstream-startup-test`;
 }
 
 const staticFrameFlags = process.platform === "darwin" ? ["-framework", "CoreVideo"] : [];
-if (process.platform === "darwin") {
+{
   await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -I tests/fixtures/agent-gum tests/agent-static-reconnect.test.cpp ${staticFrameFlags} -o build/agent-static-reconnect-test`;
   await $`./build/agent-static-reconnect-test`;
 }
