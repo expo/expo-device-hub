@@ -12,33 +12,31 @@ import {
 import { tmpdir } from "os";
 import { join } from "path";
 import WebSocket from "ws";
-import { freePortAsync } from "./helpers";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  simctl as simctlExec,
+} from "./e2e-helpers";
+import { freePortAsync, waitFor as waitForHelper } from "./helpers";
 
 // Destructive opt-in: reboots the simulator and restarts BackBoard. Use only
 // a dedicated, booted iOS 27 iPhone, never an automatically selected device.
 // SERVE_SIM_TEST_UDID=... SERVE_SIM_HID_OWNERSHIP_E2E=1 bun run test:e2e -- \
 //   packages/serve-sim/src/__tests__/hid-ownership.e2e.test.ts
 const enabled = process.env.SERVE_SIM_HID_OWNERSHIP_E2E === "1";
-const CLI = join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const OWNER = "com.apple.coredevice.dtuhidd.active";
 
 function simctl(...args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: args[0] === "bootstatus" ? 180_000 : 60_000,
-  });
+  return simctlExec(args);
 }
 
-async function waitFor(check: () => boolean, message: string, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await Bun.sleep(250);
-  }
-  throw new Error(message);
+function waitFor(check: () => boolean, message: string, timeoutMs = 15_000): Promise<void> {
+  return waitForHelper(check, { timeoutMs, intervalMs: 250, message });
 }
 
 test
@@ -70,14 +68,8 @@ test
     let server: ChildProcess | undefined;
     const serverLog = join(stateDir, "foreground.log");
     const serverExited = () => server?.exitCode != null || server?.signalCode != null;
-    let fixtureLog = "";
-    const lines = () => {
-      try {
-        return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-      } catch {
-        return [];
-      }
-    };
+    const fixtureLog = createFixtureLogReader(udid);
+    const lines = () => fixtureLog.lines(APP);
     const restartBackBoard = async (owner: number) => {
       simctl("spawn", udid, "notifyutil", "-s", OWNER, String(owner));
       simctl("spawn", udid, "notifyutil", "-p", OWNER);
@@ -283,10 +275,7 @@ test
       simctl("boot", udid);
       simctl("bootstatus", udid, "-b");
       simctl("install", udid, FIXTURE);
-      fixtureLog = join(
-        simctl("get_app_container", udid, APP, "data").trim(),
-        "Documents/launches.tsv",
-      );
+      fixtureLog.invalidate(APP);
       await restartBackBoard(0);
       if (transport === "preview") await startServer();
       await launchFixture();
@@ -315,10 +304,7 @@ test
           expect(response.ok, `preview ${action}: ${await response.text()}`).toBe(true);
         }
         simctl("install", udid, FIXTURE);
-        fixtureLog = join(
-          simctl("get_app_container", udid, APP, "data").trim(),
-          "Documents/launches.tsv",
-        );
+        fixtureLog.invalidate(APP);
         await launchFixture();
         await tapFixture("same-server reboot recovery");
         expect(serverExited()).toBe(false);

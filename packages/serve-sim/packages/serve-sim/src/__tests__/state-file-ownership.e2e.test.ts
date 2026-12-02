@@ -9,7 +9,7 @@ import {
   stateFileForDevice,
   writeServeSimState,
 } from "../state";
-import { freePortAsync, useTempStateDir } from "./helpers";
+import { freePortAsync, isProcessAlive, pollUntil, useTempStateDir } from "./helpers";
 
 const CLI_PATH = join(import.meta.dir, "../index.ts");
 
@@ -100,15 +100,7 @@ describeWithSim(`serve-sim state ownership e2e (booted sim ${bootedUdid ?? "<ski
   }
 
   async function waitForExit(pid: number, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-      } catch {
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    await pollUntil(() => !isProcessAlive(pid), timeoutMs, 25);
   }
 
   beforeAll(() => {

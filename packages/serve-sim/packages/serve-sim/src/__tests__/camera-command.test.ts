@@ -7,29 +7,19 @@ import { camera } from "../camera-command";
 import * as cameraHelper from "../capabilities/camera/helper";
 import * as device from "../device";
 import * as launchManager from "../capabilities/runtime/manager";
-import { UDID, installShims, useTempStateDir } from "./helpers";
+import {
+  BOOTED_SIM_SHIM,
+  NO_BOOTED_SIM_SHIM,
+  UDID,
+  installShims,
+  useTempStateDir,
+} from "./helpers";
 
 class ExitError extends Error {
   constructor(readonly code: number) {
     super(`process.exit(${code})`);
   }
 }
-
-const BOOTED_SHIM = `#!/bin/sh
-if [ "$1" = simctl ] && [ "$2" = list ]; then
-  printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{"udid":"${UDID}","name":"iPhone 16","state":"Booted"}]}}'
-  exit 0
-fi
-exit 0
-`;
-
-const NO_BOOTED_SHIM = `#!/bin/sh
-if [ "$1" = simctl ] && [ "$2" = list ]; then
-  printf '{"devices":{}}'
-  exit 0
-fi
-exit 0
-`;
 
 let state: ReturnType<typeof useTempStateDir>;
 let shims: ReturnType<typeof installShims>;
@@ -48,7 +38,7 @@ function installDeviceShim(body: string) {
   shims = installShims({ xcrun: body });
   bootedSpy?.mockRestore();
   bootedSpy = spyOn(device, "findBootedDevice").mockReturnValue(
-    body === NO_BOOTED_SHIM ? null : UDID,
+    body === NO_BOOTED_SIM_SHIM ? null : UDID,
   );
 }
 
@@ -67,7 +57,7 @@ async function runCamera(args: string[], quiet = false): Promise<number> {
 beforeEach(() => {
   state = useTempStateDir();
   scratch = mkdtempSync(join(tmpdir(), "serve-sim-camera-cmd-"));
-  installDeviceShim(BOOTED_SHIM);
+  installDeviceShim(BOOTED_SIM_SHIM);
   stdout = [];
   stderr = [];
   exitSpy = spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
@@ -218,7 +208,7 @@ describe("camera CLI argument validation", () => {
   });
 
   test("handles no booted simulator across disable, mirror, switch, enable, and status", async () => {
-    installDeviceShim(NO_BOOTED_SHIM);
+    installDeviceShim(NO_BOOTED_SIM_SHIM);
 
     expect(await runCamera(["status"])).toBe(0);
     expect(JSON.parse(stdout[0]!)).toEqual({ alive: false, error: "no booted simulator" });

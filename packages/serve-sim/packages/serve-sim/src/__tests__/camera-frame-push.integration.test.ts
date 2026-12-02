@@ -9,6 +9,8 @@ import { cameraHelperSocketFile } from "../capabilities/camera/helper";
 
 type Relay = typeof relay;
 
+import { pollUntil } from "./helpers";
+
 const HELPER_PATH =
   process.env.SERVE_SIM_CAMERA_HELPER_PATH ??
   join(import.meta.dir, "../../dist/simcam/serve-sim-camera-helper");
@@ -65,13 +67,8 @@ async function openShmSeqReader(
   };
 }
 
-async function waitFor(check: () => boolean, budgetMs: number): Promise<boolean> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    if (check()) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return false;
+function waitFor(check: () => boolean, budgetMs: number): Promise<boolean> {
+  return pollUntil(check, budgetMs, 50);
 }
 
 /** Opens a control connection and runs one command, keeping the socket open. */

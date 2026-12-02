@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import { createServer } from "http";
-import { join } from "path";
 import { WebSocket, WebSocketServer } from "ws";
 import { locateNativeAddon } from "../native";
 import { createClipboardSession } from "../capabilities/clipboard";
@@ -9,11 +8,17 @@ import { closeDeviceSession, getDeviceSession } from "../device-session";
 import { getUiOption, setUiOption } from "../ui-settings";
 import { simctlSync } from "../simctl";
 import { WS_MSG_INPUT_ADMITTED } from "../socket/input-protocol";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  createFixtureLogReader,
+} from "./e2e-helpers";
+import { waitForValue } from "./helpers";
 import { pasteboardTool as tool } from "./pasteboard-sim";
 import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const udid = e2eDevice();
 
 const appReady = !!(udid && tool && existsSync(FIXTURE) && locateNativeAddon());
@@ -26,24 +31,19 @@ function simctl(...args: string[]): string {
 
 describeApp(`simulator app paste (booted sim ${udid ?? "<skipped>"})`, () => {
   let previousKeyboard: string;
-  let fixtureLog: string;
+  const fixtureLog = udid ? createFixtureLogReader(udid) : null;
   const clipboard = createClipboardSession();
 
   function fixtureLines(): string[] {
-    try {
-      return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-    } catch {
-      return [];
-    }
+    return fixtureLog!.lines(APP);
   }
 
-  async function waitFor<T>(read: () => T, expected: T): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      if (read() === expected) return;
-      await Bun.sleep(50);
-    }
-    expect(read(), fixtureLines().join("\n")).toBe(expected);
+  function waitFor<T>(read: () => T, expected: T): Promise<void> {
+    return waitForValue(read, expected as Awaited<T>, {
+      timeoutMs: 10_000,
+      intervalMs: 50,
+      message: () => fixtureLines().join("\n"),
+    });
   }
 
   beforeAll(async () => {
@@ -51,11 +51,8 @@ describeApp(`simulator app paste (booted sim ${udid ?? "<skipped>"})`, () => {
       simctl("uninstall", udid!, APP);
     } catch {}
     simctl("install", udid!, FIXTURE);
+    fixtureLog?.invalidate(APP);
     simctl("privacy", udid!, "grant", "pasteboard", APP);
-    fixtureLog = join(
-      simctl("get_app_container", udid!, APP, "data").trim(),
-      "Documents/launches.tsv",
-    );
     previousKeyboard = await getUiOption(udid!, "hardware-keyboard");
     // Launch with OFF and no preparatory shortcut or focused-app toggle. The first
     // Paste must reach the field, not just the simulator pasteboard.

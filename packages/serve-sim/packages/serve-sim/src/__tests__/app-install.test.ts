@@ -22,7 +22,7 @@ import { create, Header, Pax } from "tar";
 import { runHostActionAsync } from "../host-actions";
 import { UPLOAD_DIR, UPLOAD_ROOT } from "../host-paths";
 import { readStagedUploadAsync, withStagedUploadSnapshotAsync } from "../upload-store";
-import { UDID, installShims, withActionTimeoutAsync, withShimsAsync } from "./helpers";
+import { EXIT_1_SHIM, UDID, installShims, withActionTimeoutAsync, withShimsAsync } from "./helpers";
 const BIN = fileURLToPath(new URL("../../dist/serve-sim.js", import.meta.url));
 let root: string;
 let shims: ReturnType<typeof installShims>;
@@ -474,7 +474,7 @@ test.each([false, true])(
 
 test("failed cleanup cannot accumulate another extraction tree in this process", async () => {
   const archive = await rawArchive("cleanup-retry.tgz", bundleEntries);
-  const failing = installShims({ rm: "#!/bin/sh\nexit 1\n" });
+  const failing = installShims({ rm: EXIT_1_SHIM });
   const directories = new Set<string>();
   try {
     const first = await install(archive);

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import * as fsPromises from "fs/promises";
-import { UDID, installShims } from "../helpers";
+import { EXIT_0_SHIM, UDID, installShims } from "../helpers";
 
 let active = 1;
 let unavailable = false;
@@ -91,7 +91,7 @@ const { runHostActionAsync } = await import("../../host-actions");
 const shims = installShims({
   xcrun:
     '#!/bin/sh\nif [ "$2" = list ]; then printf \'%s\' "$SERVE_SIM_TEST_DEVICES_JSON"; exit 0; fi\nprintf \'%s\\n\' "$@" > "$SERVE_SIM_DISPLAY_ARGV"\nprintf \'PNG:%s\' "$5" > "$6"\n',
-  cp: "#!/bin/sh\nexit 0\n",
+  cp: EXIT_0_SHIM,
 });
 const log = join(shims.dir, "argv");
 process.env.SERVE_SIM_DISPLAY_ARGV = log;

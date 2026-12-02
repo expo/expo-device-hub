@@ -9,13 +9,18 @@ import { RTCPeerConnection, RTCRtpCodecParameters } from "werift";
 import { NativeCapture } from "../native";
 import { summarizeMp4 } from "./mp4-helpers";
 
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  simctl as simctlExec,
+} from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
 
-const CLI =
-  process.env.SERVE_SIM_RECOVERY_CLI ?? join(import.meta.dir, "../..", "dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../..", "dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI = process.env.SERVE_SIM_RECOVERY_CLI ?? SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(CLI) && existsSync(FIXTURE);
@@ -93,10 +98,9 @@ function centerPixel(jpeg: Uint8Array): [number, number, number] {
 const isGreen = ([r, g, b]: [number, number, number]) => r < 110 && g > 160 && b < 140;
 
 function simctl(...args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf-8",
+  return simctlExec(args, {
     stdio: ["ignore", "pipe", "ignore"],
-    timeout: 180_000,
+    timeoutMs: 180_000,
   });
 }
 
