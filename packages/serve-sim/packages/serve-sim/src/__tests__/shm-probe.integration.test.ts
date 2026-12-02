@@ -4,7 +4,7 @@ import { existsSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import net from "net";
 
-import { writeBmp } from "./helpers";
+import { pollUntil, writeBmp } from "./helpers";
 
 const HELPER_PATH = join(import.meta.dir, "../../dist/simcam/serve-sim-camera-helper");
 
@@ -241,16 +241,8 @@ function sendHelperCommand(socketPath: string, cmd: object, timeoutMs = 3000): P
   });
 }
 
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  budgetMs: number,
-): Promise<boolean> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return false;
+function waitFor(check: () => boolean | Promise<boolean>, budgetMs: number): Promise<boolean> {
+  return pollUntil(check, budgetMs, 50);
 }
 
 const describeIf = shouldRun ? describe : describe.skip;

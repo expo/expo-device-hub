@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { UDID, installShims, useTempStateDir } from "../helpers";
+import { EXIT_0_SHIM, UDID, installShims, useTempStateDir } from "../helpers";
 import * as native from "../../native";
 import * as ui from "../../ui-settings";
 import type { StreamEncoderSettings } from "../../stream-settings";
@@ -125,7 +125,7 @@ const shims = installShims({
     'fi\nif [ "$4" = enumerate ]; then probe=enumerate; ' +
     probeScript +
     'fi\nif [ "$2" = list ]; then printf \'%s\' "$SERVE_SIM_HTTP_DEVICES"; exit 0; fi\nif [ "$4" = enumerate ]; then printf \'%s\' "$SERVE_SIM_HTTP_ENUMERATE"; exit 0; fi\nfor last; do :; done\nprintf \'%s\\n\' "$*" >> "$SERVE_SIM_HTTP_SHOTS"\nprintf \'\\211PNG\\r\\n\\032\\n%s\' "$*" > "$last"\nif [ -n "$SERVE_SIM_HTTP_CAPTURE_FAILURE" ]; then printf \'%s\' "$last" > "$SERVE_SIM_HTTP_CAPTURE_FAILURE"; printf \'capture failed: %s\\n\' "$last" >&2; exit 1; fi\n',
-  cp: "#!/bin/sh\nexit 0\n",
+  cp: EXIT_0_SHIM,
   plutil: "#!/bin/sh\nprobe=plutil\n" + probeScript + 'exec cat "$5"\n',
 });
 const devicetypes = [

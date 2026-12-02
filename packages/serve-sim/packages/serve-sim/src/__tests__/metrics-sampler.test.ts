@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
+import { waitFor } from "./helpers";
+
 import {
   createMetricsSamplerCache,
   findUserAppProcesses,
@@ -198,11 +200,12 @@ describe("NetworkThroughputMonitor", () => {
     return { run, calls };
   }
 
-  async function until(pred: () => boolean, budgetMs = 500): Promise<void> {
-    for (let waited = 0; !pred() && waited < budgetMs; waited += 5) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    if (!pred()) throw new Error("condition not met within budget");
+  function until(pred: () => boolean, budgetMs = 500): Promise<void> {
+    return waitFor(pred, {
+      timeoutMs: budgetMs,
+      intervalMs: 5,
+      message: "condition not met within budget",
+    });
   }
 
   const netWindow = (bytesIn: number): string =>

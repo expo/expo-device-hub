@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installAppAsync } from "../app-install";
-import { installShims, UDID } from "./helpers";
+import { EXIT_0_SHIM, installShims, UDID } from "./helpers";
 import { UPLOAD_DIR, UPLOAD_ROOT } from "../host-paths";
 import { appendUploadChunkAsync, removeUploadAsync } from "../upload-store";
 
@@ -162,7 +162,7 @@ test.each(["js", "ts"])(
   "preparation launches a non-executable %s CLI with its runtime",
   async (extension) => {
     const directory = await mkdtemp(join(tmpdir(), "install-cli-runtime-"));
-    const shims = installShims({ xcrun: "#!/bin/sh\nexit 0\n" });
+    const shims = installShims({ xcrun: EXIT_0_SHIM });
     try {
       const cli = join(directory, `prepare.${extension}`);
       await copyFile(join(import.meta.dir, `fixtures/app-install-source.child.${extension}`), cli);
@@ -183,7 +183,7 @@ test.each([
   "%s",
   async (_name, delay, budgetMs) => {
     const shims = installShims({
-      xcrun: "#!/bin/sh\nexit 0\n",
+      xcrun: EXIT_0_SHIM,
       prepare: '#!/bin/sh\nprintf \'"%s"\\n\' "$2"\n',
       rm: `#!/bin/sh\nsleep ${delay}\nexec /bin/rm "$@"\n`,
     });

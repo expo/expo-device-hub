@@ -8,7 +8,7 @@ import { RTCPeerConnection, RTCRtpCodecParameters } from "werift";
 import { sendHingeAngleToWs } from "../hinge-command";
 import { inProcessServeSimState } from "../state";
 import { restoreHingeState, selectPose, waitForHingeConfig } from "./duo-hinge-helpers";
-import { freePortAsync } from "./helpers";
+import { freePortAsync, pollUntil } from "./helpers";
 
 // Regression test for the frame pump's cadence. A production trace showed the
 // pump silently degrading to send-on-arrival on virtualized hosts: over a 55 s
@@ -22,16 +22,8 @@ import { freePortAsync } from "./helpers";
 const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = join(PKG_DIR, "dist/serve-sim.js");
 
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  budgetMs: number,
-): Promise<boolean> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return false;
+function waitFor(check: () => boolean | Promise<boolean>, budgetMs: number): Promise<boolean> {
+  return pollUntil(check, budgetMs, 100);
 }
 
 type CaptureCounts = {

@@ -9,7 +9,7 @@ import { cameraHelperSocketFile } from "../camera-helper";
 import { clearEventLogForTests, readEventLog } from "../event-log";
 import * as hostActions from "../host-actions";
 import { simMiddleware } from "../middleware";
-import { useTempStateDir } from "./helpers";
+import { useTempStateDir, waitFor } from "./helpers";
 
 const TOKEN = "camera-frame-middleware-test";
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
@@ -124,12 +124,8 @@ async function injectStream(socket: Socket, udid: string, id: number): Promise<v
   expect(await socket.reply((reply) => reply.id === id)).toMatchObject({ id, exitCode: 0 });
 }
 
-async function until(check: () => boolean, timeout = 2000): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("condition timed out");
-    await Bun.sleep(5);
-  }
+function until(check: () => boolean, timeout = 2000): Promise<void> {
+  return waitFor(check, { timeoutMs: timeout, intervalMs: 5, message: "condition timed out" });
 }
 
 function middleware() {

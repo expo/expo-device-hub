@@ -1,10 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "child_process";
 import { existsSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  createFixtureLogReader,
+  simctl,
+} from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { pollUntil } from "./helpers";
 import { launchAppAsync } from "../launch-app";
 import {
   capabilityConfigPath,
@@ -18,23 +24,15 @@ import {
 
 const DIST = join(import.meta.dir, "../../dist/capability-loader");
 const PROBE = join(DIST, "libServeSimProbe.dylib");
-const FIXTURE = join(DIST, "ServeSimLaunchFixture.app");
+const FIXTURE = LAUNCH_FIXTURE_APP;
 const MARKER = join(tmpdir(), `serve-sim-probe-e2e-${process.pid}.txt`);
-const APP = "dev.expo.serve-sim.launch-fixture";
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const OTHER_APP = "com.apple.mobilesafari";
 
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(PROBE) && existsSync(FIXTURE);
 
 requireE2E("launch manager capabilities", ready);
-
-function simctl(args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 60_000,
-  });
-}
 
 // `simctl terminate` exits non-zero when the app is not running.
 function terminate(device: string, bundleId: string): void {
@@ -51,18 +49,13 @@ function markerLines(): string[] {
   }
 }
 
+const fixtureLog = udid ? createFixtureLogReader(udid) : null;
+
 // What the fixture itself saw, as "<kind>\t<pid>\t<detail>" lines. Reading it
 // back from the app's own container is the only way to tell a launch that
 // carried the arguments from one that started.
 function fixtureLines(): string[] {
-  try {
-    const container = simctl(["get_app_container", udid!, APP, "data"]).trim();
-    return readFileSync(join(container, "Documents/launches.tsv"), "utf-8")
-      .split("\n")
-      .filter((line) => line !== "" && !line.startsWith("start\t"));
-  } catch {
-    return [];
-  }
+  return fixtureLog!.lines(APP).filter((line) => !line.startsWith("start\t"));
 }
 
 async function waitForMatch(
@@ -70,13 +63,16 @@ async function waitForMatch(
   match: (line: string) => boolean,
   timeoutMs = 20_000,
 ): Promise<string[]> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const lines = read();
-    if (lines.some(match)) return lines;
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  return read();
+  let latest = read();
+  await pollUntil(
+    () => {
+      latest = read();
+      return latest.some(match);
+    },
+    timeoutMs,
+    250,
+  );
+  return latest;
 }
 
 async function waitForLines(
@@ -84,13 +80,16 @@ async function waitForLines(
   before: number,
   timeoutMs = 20_000,
 ): Promise<string[]> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const lines = read();
-    if (lines.length > before) return lines;
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  return read();
+  let latest = read();
+  await pollUntil(
+    () => {
+      latest = read();
+      return latest.length > before;
+    },
+    timeoutMs,
+    250,
+  );
+  return latest;
 }
 
 beforeAll(() => {

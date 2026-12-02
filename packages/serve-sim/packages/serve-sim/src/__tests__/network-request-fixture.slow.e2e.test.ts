@@ -8,8 +8,9 @@ import WebSocket from "ws";
 import type { HarEntry } from "../capture/har";
 import { locateMitmdump } from "../capture/mitm-engine";
 import { simctlSync } from "../simctl";
+import { createFixtureLogReader } from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
-import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
+import { freePortAsync, killHelpersForDevice, useTempStateDir, waitFor } from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = join(PKG_DIR, "dist/serve-sim.js");
@@ -39,13 +40,8 @@ type AxNode = {
   children: AxNode[];
 };
 
-async function waitForAsync(
-  check: () => boolean | Promise<boolean>,
-  timeoutMs = 90_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!(await check()) && Date.now() < deadline) await Bun.sleep(250);
-  expect(await check()).toBe(true);
+function waitForAsync(check: () => boolean | Promise<boolean>, timeoutMs = 90_000): Promise<void> {
+  return waitFor(check, { timeoutMs, intervalMs: 250 });
 }
 
 const describeOrSkip = ready ? describe : describe.skip;
@@ -253,10 +249,15 @@ describeOrSkip("network request fixture", () => {
     return ((await response.json()) as { log: { entries: HarEntry[] } }).log.entries;
   }
 
+  const fixtureLog = udid
+    ? createFixtureLogReader(udid, {
+        defaultApp: APP,
+        relativePath: "Documents/network-requests.tsv",
+      })
+    : null;
+
   function appResults(): string {
-    const container = simctlSync(["get_app_container", udid!, APP, "data"]);
-    const path = join(container, "Documents/network-requests.tsv");
-    return existsSync(path) ? readFileSync(path, "utf-8") : "";
+    return fixtureLog!.readRaw(APP);
   }
 
   async function tapButton(id: string): Promise<void> {

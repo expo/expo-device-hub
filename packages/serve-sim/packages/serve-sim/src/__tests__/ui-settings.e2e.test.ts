@@ -1,8 +1,7 @@
+import { SERVE_SIM_CLI, runServeSimCli, simctl } from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "child_process";
 import { existsSync } from "fs";
-import { join } from "path";
 
 // Drives the built CLI's `ui` verb against whatever simulator is already
 // booted (the CI `sim-test.yml` job boots one before running this directory).
@@ -11,8 +10,7 @@ import { join } from "path";
 // com.apple.UIKit — or `simctl ui` for the options it natively reports,
 // rather than trusting the value the CLI itself echoes back.
 
-const PKG_DIR = join(import.meta.dir, "../..");
-const CLI = join(PKG_DIR, "dist/serve-sim.js");
+const CLI = SERVE_SIM_CLI;
 
 const udid = e2eDevice();
 
@@ -34,11 +32,7 @@ function simctlUiUsable(): boolean {
     return false;
   }
   try {
-    execFileSync("xcrun", ["simctl", "ui", udid, "appearance"], {
-      encoding: "utf-8",
-      timeout: 15_000,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    simctl(["ui", udid, "appearance"], { timeoutMs: 15_000 });
     return true;
   } catch {
     console.warn("[ui-settings.e2e] skipping: `simctl ui` is not functional on this host");
@@ -57,18 +51,13 @@ const describeIfSim = ready && simctlUiUsable() ? describe : describe.skip;
 const EXEC_TIMEOUT_MS = 15_000;
 
 function cli(...args: string[]): string {
-  return execFileSync("node", [CLI, "ui", ...args, "-d", udid!], {
-    encoding: "utf-8",
-    timeout: EXEC_TIMEOUT_MS,
-  }).trim();
+  return runServeSimCli(["ui", ...args, "-d", udid!], { timeoutMs: EXEC_TIMEOUT_MS }).trim();
 }
 
 function simDefault(domain: string, key: string): string {
   try {
-    return execFileSync("xcrun", ["simctl", "spawn", udid!, "defaults", "read", domain, key], {
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: EXEC_TIMEOUT_MS,
+    return simctl(["spawn", udid!, "defaults", "read", domain, key], {
+      timeoutMs: EXEC_TIMEOUT_MS,
     }).trim();
   } catch {
     return "<missing>";
@@ -76,10 +65,7 @@ function simDefault(domain: string, key: string): string {
 }
 
 function simctlUi(subcommand: string): string {
-  return execFileSync("xcrun", ["simctl", "ui", udid!, subcommand], {
-    encoding: "utf-8",
-    timeout: EXEC_TIMEOUT_MS,
-  }).trim();
+  return simctl(["ui", udid!, subcommand], { timeoutMs: EXEC_TIMEOUT_MS }).trim();
 }
 
 describeIfSim("serve-sim ui (simulator-wide options)", () => {

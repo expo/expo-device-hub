@@ -20,14 +20,23 @@ import {
   closeCameraFrameStreams,
   claimCameraFrameStream,
 } from "../camera-frames";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  runServeSimCli,
+  simctl,
+  springboardPid as readSpringboardPid,
+} from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
-import { useTempStateDir, writeBmp } from "./helpers";
+import { isProcessAlive, useTempStateDir, waitFor, writeBmp } from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
-const CLI = join(PKG_DIR, "dist/serve-sim.js");
-const FIXTURE = join(PKG_DIR, "dist/capability-loader/ServeSimLaunchFixture.app");
+const CLI = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
 const HELPER = join(PKG_DIR, "dist/simcam/serve-sim-camera-helper");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const SECOND_APP = "dev.expo.serve-sim.camera-second";
 // The fixture opens a camera session only when asked, as an app with a camera screen does.
 const CAMERA = "-ServeSimFixtureCamera";
@@ -38,48 +47,15 @@ const scratch = mkdtempSync(join(tmpdir(), "serve-sim-camera-lifecycle-"));
 const stateDir = useTempStateDir();
 requireE2E("camera lifecycle", ready);
 
-function simctl(args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 30_000,
-  });
-}
 function cli(args: string[]): string {
-  // Bun's execFileSync ignores later process.env changes.
-  return execFileSync("node", [CLI, "camera", ...args, "-d", udid!, "--quiet"], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 60_000,
-    env: process.env,
-  });
+  return runServeSimCli(["camera", ...args, "-d", udid!, "--quiet"]);
 }
-// get_app_container blocks for ~0.5s, and waitFor calls lines() twice per poll.
-const containers = new Map<string, string>();
+const fixtureLog = udid ? createFixtureLogReader(udid) : null;
 function lines(app: string, kind: string): string[] {
-  let container = containers.get(app);
-  if (!container) {
-    container = simctl(["get_app_container", udid!, app, "data"]).trim();
-    containers.set(app, container);
-  }
-  const path = join(container, "Documents/launches.tsv");
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf-8")
-    .split("\n")
-    .filter((line) => line.startsWith(`${kind}\t`));
-}
-async function waitFor(check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (!check() && Date.now() < deadline) await Bun.sleep(100);
-  expect(check()).toBe(true);
+  return fixtureLog!.lines(app, kind);
 }
 function springboardPid(): string {
-  const entry = simctl(["spawn", udid!, "launchctl", "list"])
-    .split("\n")
-    .find((line) => line.endsWith("\tcom.apple.SpringBoard"));
-  const pid = entry?.split("\t")[0] ?? "";
-  expect(pid).toMatch(/^\d+$/);
-  return pid;
+  return readSpringboardPid(udid!);
 }
 function image(name: string, red: number, blue: number, width = 4, height = 4): string {
   return writeBmp(join(scratch, name), width, height, () => [red, 0, blue]);
@@ -346,14 +322,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     const first = Number(enabled![1] ?? enabled![2]);
     process.kill(first, "SIGTERM");
     // A helper that exits after its replacement starts unlinks the replacement's shm name.
-    await waitFor(() => {
-      try {
-        process.kill(first, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitFor(() => !isProcessAlive(first));
     // sleep never reaps, so the helper it inherits stays a zombie after it dies.
     const parent = spawn(
       "/bin/sh",
@@ -847,14 +816,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     expect(enabled).not.toBeNull();
     const first = Number(enabled![1] ?? enabled![2]);
     process.kill(first, "SIGTERM");
-    await waitFor(() => {
-      try {
-        process.kill(first, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitFor(() => !isProcessAlive(first));
     // The synthetic source feeds generated frames through the webcam's scaler.
     const synthetic = spawn(
       HELPER,

@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import WebSocket from "ws";
 
 import { gridDeviceState, gridStateToken, simMiddleware } from "../middleware";
 import { servePreview, type PreviewServer } from "../runtime";
+import { connectJsonWebSocket } from "./helpers";
 
 const PORT = 3467;
 const TOKEN = "exec-ws-restricted-token";
@@ -36,44 +36,10 @@ interface Reply {
   error?: string;
 }
 
-function connect(): Promise<{
-  next: () => Promise<Reply>;
-  send: (body: Record<string, unknown>) => void;
-  close: () => void;
-}> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/exec-ws`, [`serve-sim.token.${TOKEN}`]);
-    const queue: Reply[] = [];
-    const waiters: Array<(r: Reply) => void> = [];
-    const timer = setTimeout(() => reject(new Error("connect timeout")), 5000);
-    ws.onopen = () => {
-      clearTimeout(timer);
-      resolve({
-        next: () =>
-          new Promise<Reply>((r, rej) => {
-            const queued = queue.shift();
-            if (queued) return r(queued);
-            const bail = setTimeout(() => rej(new Error("reply timeout")), 5000);
-            waiters.push((reply) => {
-              clearTimeout(bail);
-              r(reply);
-            });
-          }),
-        send: (body) => ws.send(JSON.stringify(body)),
-        close: () => ws.close(),
-      });
-    };
-    ws.onmessage = (event) => {
-      const reply = JSON.parse(String(event.data)) as Reply;
-      const waiter = waiters.shift();
-      if (waiter) waiter(reply);
-      else queue.push(reply);
-    };
-    ws.onerror = () => {
-      clearTimeout(timer);
-      reject(new Error("socket error"));
-    };
-  });
+function connect() {
+  return connectJsonWebSocket<Reply>(`ws://127.0.0.1:${PORT}/exec-ws`, [
+    `serve-sim.token.${TOKEN}`,
+  ]);
 }
 
 describe("gated POST refusals keep their status", () => {

@@ -13,6 +13,7 @@ import {
   MAX_CAMERA_FRAME_BYTES,
   writeCameraFrame,
 } from "../camera-frames";
+import { waitFor } from "./helpers";
 
 const owners: symbol[] = [];
 const servers: net.Server[] = [];
@@ -25,12 +26,12 @@ function owner(): symbol {
   return value;
 }
 
-async function until(check: () => boolean, timeout = 1000): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("camera transport condition timed out");
-    await Bun.sleep(5);
-  }
+function until(check: () => boolean, timeout = 1000): Promise<void> {
+  return waitFor(check, {
+    timeoutMs: timeout,
+    intervalMs: 5,
+    message: "camera transport condition timed out",
+  });
 }
 
 async function helper(connected: (socket: net.Socket) => void): Promise<string> {
