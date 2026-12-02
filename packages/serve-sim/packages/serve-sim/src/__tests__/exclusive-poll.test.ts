@@ -1,15 +1,14 @@
 import { describe, expect, test } from "bun:test";
 
 import { startExclusivePoll } from "../client/utils/exclusive-poll";
+import { waitFor } from "./helpers";
 
-async function waitUntil(predicate: () => boolean, timeoutMs = 500): Promise<void> {
-  const started = Date.now();
-  while (!predicate()) {
-    if (Date.now() - started > timeoutMs) {
-      throw new Error("timed out waiting for exclusive poll");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+function waitUntil(predicate: () => boolean, timeoutMs = 500): Promise<void> {
+  return waitFor(predicate, {
+    timeoutMs,
+    intervalMs: 5,
+    message: "timed out waiting for exclusive poll",
+  });
 }
 
 describe("startExclusivePoll", () => {

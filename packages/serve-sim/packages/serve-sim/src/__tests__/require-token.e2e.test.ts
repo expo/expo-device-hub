@@ -6,7 +6,7 @@ import { connect } from "net";
 import { join } from "path";
 import WebSocket from "ws";
 
-import { freePortAsync } from "./helpers";
+import { freePortAsync, pollUntil } from "./helpers";
 
 /**
  * The gate, against the shipped artifact.
@@ -18,13 +18,8 @@ import { freePortAsync } from "./helpers";
 const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = join(PKG_DIR, "dist/serve-sim.js");
 
-async function waitFor(check: () => Promise<boolean>, budgetMs: number): Promise<boolean> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return false;
+function waitFor(check: () => Promise<boolean>, budgetMs: number): Promise<boolean> {
+  return pollUntil(check, budgetMs, 100);
 }
 
 const udid = e2eDevice();

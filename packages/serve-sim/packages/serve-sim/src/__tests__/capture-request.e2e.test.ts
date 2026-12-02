@@ -1,21 +1,31 @@
 // Verify a real HTTP request reaches capture; this does not test HTTPS decryption.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "child_process";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import { createServer, type Server } from "http";
 import { join } from "path";
 
 import { captureRuntime } from "../capture";
 import { releaseSessionSync } from "../launch-manager";
 import { locateMitmdump } from "../capture/mitm-engine";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  createFixtureLogReader,
+  simctl,
+} from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
-import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
+import {
+  freePortAsync,
+  killHelpersForDevice,
+  useTempStateDir,
+  waitFor as waitForHelper,
+} from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
-const FIXTURE = join(PKG_DIR, "dist/capability-loader/ServeSimLaunchFixture.app");
+const FIXTURE = LAUNCH_FIXTURE_APP;
 const DYLIB = join(PKG_DIR, "dist/simnet/libSimNetProxy.dylib");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const PATH_MARKER = "/capture-e2e-marker";
 
 const udid = e2eDevice();
@@ -23,18 +33,8 @@ const ready =
   udid !== null && existsSync(FIXTURE) && existsSync(DYLIB) && locateMitmdump() !== null;
 requireE2E("capture request round trip", ready);
 
-function simctl(args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 60_000,
-  });
-}
-
-async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check() && Date.now() < deadline) await Bun.sleep(200);
-  expect(check()).toBe(true);
+function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
+  return waitForHelper(check, { timeoutMs, intervalMs: 200 });
 }
 
 const describeOrSkip = ready ? describe : describe.skip;
@@ -93,15 +93,10 @@ describeOrSkip("capture request round trip", () => {
     );
   }
 
+  const fixtureLog = udid ? createFixtureLogReader(udid) : null;
   // Each row is kind, pid, detail; the test only cares what the app reported.
   function fixtureDetails(kind: string): string[] {
-    const container = simctl(["get_app_container", udid!, APP, "data"]).trim();
-    const path = join(container, "Documents/launches.tsv");
-    if (!existsSync(path)) return [];
-    return readFileSync(path, "utf-8")
-      .split("\n")
-      .filter((line) => line.startsWith(`${kind}\t`))
-      .map((line) => line.split("\t").at(-1) ?? "");
+    return fixtureLog!.lines(APP, kind).map((line) => line.split("\t").at(-1) ?? "");
   }
 
   test("records a request the app made through the capture proxy", async () => {

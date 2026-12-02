@@ -32,7 +32,7 @@ import { registerCapability, clearRegisteredCapabilities } from "../capabilities
 import { launchAppAsync } from "../launch-app";
 import { stateDir } from "../state";
 import { assertDeviceOwnership } from "../launch-state";
-import { useTempStateDir, withShimsAsync } from "./helpers";
+import { EXIT_0_SHIM, useTempStateDir, withShimsAsync } from "./helpers";
 
 const UDID = "LAUNCH-MANAGER-TEST-" + process.pid;
 
@@ -991,7 +991,7 @@ describe("device reservation with shared capabilities", () => {
         capabilities: { camera: capability([]) },
       }),
     );
-    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, () =>
+    await withShimsAsync({ xcrun: EXIT_0_SHIM }, () =>
       disableCapability(UDID, null, "camera", { relaunch: false }),
     );
     expect(readLaunchState(UDID)?.exclusivePid).toBe(process.pid);

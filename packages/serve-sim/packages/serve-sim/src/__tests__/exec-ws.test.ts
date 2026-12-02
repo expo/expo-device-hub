@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { clearEventLogForTests, recordEventLogEvent } from "../event-log";
 import { simMiddleware } from "../middleware";
 import { servePreview, type PreviewServer } from "../runtime";
+import { connectJsonWebSocket } from "./helpers";
 
 // The control channel is the ONLY transport the preview page uses for execs,
 // simulator settings, and SSE side-channels — there is deliberately no HTTP
@@ -35,51 +36,10 @@ interface Reply {
   data?: string;
 }
 
-function connect(token: string): Promise<{
-  next: () => Promise<Reply>;
-  send: (body: Record<string, unknown>) => void;
-  close: () => void;
-  closed: Promise<void>;
-}> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/exec-ws`, [`serve-sim.token.${token}`]);
-    const queue: Reply[] = [];
-    const waiters: Array<(r: Reply) => void> = [];
-    let closeResolve: () => void;
-    const closed = new Promise<void>((r) => {
-      closeResolve = r;
-    });
-    const timer = setTimeout(() => reject(new Error("connect timeout")), 5000);
-    ws.onopen = () => {
-      clearTimeout(timer);
-      resolve({
-        next: () =>
-          new Promise<Reply>((r, rej) => {
-            const queued = queue.shift();
-            if (queued) return r(queued);
-            const bail = setTimeout(() => rej(new Error("reply timeout")), 5000);
-            waiters.push((reply) => {
-              clearTimeout(bail);
-              r(reply);
-            });
-          }),
-        send: (body) => ws.send(JSON.stringify(body)),
-        close: () => ws.close(),
-        closed,
-      });
-    };
-    ws.onmessage = (event) => {
-      const reply = JSON.parse(String(event.data)) as Reply;
-      const waiter = waiters.shift();
-      if (waiter) waiter(reply);
-      else queue.push(reply);
-    };
-    ws.onerror = () => {
-      clearTimeout(timer);
-      reject(new Error("socket error"));
-    };
-    ws.onclose = () => closeResolve();
-  });
+function connect(token: string) {
+  return connectJsonWebSocket<Reply>(`ws://127.0.0.1:${server.port}/exec-ws`, [
+    `serve-sim.token.${token}`,
+  ]);
 }
 
 describe("exec-ws control channel", () => {

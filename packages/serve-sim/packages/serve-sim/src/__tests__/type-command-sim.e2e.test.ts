@@ -1,11 +1,19 @@
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { execFileSync, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { stateDir } from "../state";
 import { parseDetachState } from "./detach-state";
-import { freePortAsync, useTempStateDir } from "./helpers";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  runServeSimCli,
+  simctl as simctlExec,
+} from "./e2e-helpers";
+import { freePortAsync, useTempStateDir, waitForValue } from "./helpers";
 import { sendKeyEventsToWs } from "../text-to-keys";
 import {
   restoreHingeState,
@@ -32,9 +40,9 @@ import type { StreamConfig } from "../client/types";
  * `bun test packages/serve-sim/src/__tests__/`, so it runs there.
  */
 
-const CLI_PATH = join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI_PATH = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 
 // Match the existing Duo E2E opt-in. The guest-delivery regression changes the
 // physical pose and needs a Duo; the original dispatch test runs on any sim.
@@ -47,33 +55,21 @@ requireE2E("serve-sim typing", ready);
 const describeWithSim = ready ? describe : describe.skip;
 
 function cli(...args: string[]): string {
-  return execFileSync("node", [CLI_PATH, ...args], {
-    encoding: "utf8",
-    timeout: 15_000,
-    env: { ...process.env },
-  });
+  return runServeSimCli(args, { cliPath: CLI_PATH, timeoutMs: 15_000 });
 }
 
 function simctl(...args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: 30_000,
-  });
+  return simctlExec(args, { timeoutMs: 30_000 });
 }
 
 describeWithSim(`serve-sim type e2e (booted sim ${bootedUdid ?? "<skipped>"})`, () => {
   let logFile: string;
-  let fixtureLog: string;
+  const fixtureLog = bootedUdid ? createFixtureLogReader(bootedUdid) : null;
   let state: ServeSimDeviceState;
   let tempState: ReturnType<typeof useTempStateDir>;
 
   function fixtureLines(): string[] {
-    try {
-      return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-    } catch {
-      return [];
-    }
+    return fixtureLog!.lines(APP);
   }
 
   async function screenConfig(): Promise<StreamConfig> {
@@ -85,17 +81,12 @@ describeWithSim(`serve-sim type e2e (booted sim ${bootedUdid ?? "<skipped>"})`, 
     return response.json();
   }
 
-  async function waitFor<T>(
+  function waitFor<T>(
     read: () => T | Promise<T>,
     expected: Awaited<T>,
     timeoutMs = 10_000,
   ): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if ((await read()) === expected) return;
-      await Bun.sleep(100);
-    }
-    expect(await read()).toBe(expected);
+    return waitForValue(read, expected, { timeoutMs, intervalMs: 100 });
   }
 
   beforeAll(async () => {
@@ -105,8 +96,7 @@ describeWithSim(`serve-sim type e2e (booted sim ${bootedUdid ?? "<skipped>"})`, 
         simctl("uninstall", bootedUdid!, APP);
       } catch {}
       simctl("install", bootedUdid!, FIXTURE);
-      const container = simctl("get_app_container", bootedUdid!, APP, "data").trim();
-      fixtureLog = join(container, "Documents/launches.tsv");
+      fixtureLog?.invalidate(APP);
     }
 
     const startPort = await freePortAsync();

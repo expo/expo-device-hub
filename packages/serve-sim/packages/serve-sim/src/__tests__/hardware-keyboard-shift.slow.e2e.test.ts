@@ -1,18 +1,25 @@
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import WebSocket from "ws";
 import { parseDetachState } from "./detach-state";
-import { freePortAsync, useTempStateDir } from "./helpers";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  simctl as simctlExec,
+} from "./e2e-helpers";
+import { freePortAsync, useTempStateDir, waitForValue } from "./helpers";
 import { sendKeyEventsToWs, textToKeyEvents } from "../text-to-keys";
 import { WS_MSG_INPUT_ADMITTED } from "../socket/input-protocol";
 import type { ServeSimDeviceState } from "../state";
 
-const CLI_PATH = join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI_PATH = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 
 type AxNode = {
   AXLabel?: string;
@@ -48,35 +55,21 @@ function cli(...args: string[]): string {
 }
 
 function simctl(...args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    env: { ...process.env },
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: 30_000,
-  });
+  return simctlExec(args, { timeoutMs: 30_000 });
 }
 
 describeWithSim(`desktop Shift with the hardware keyboard off (sim ${udid ?? "<skipped>"})`, () => {
   let state: ServeSimDeviceState;
-  let fixtureLog: string;
+  const fixtureLog = udid ? createFixtureLogReader(udid) : null;
   let tempState: ReturnType<typeof useTempStateDir>;
   const sockets: WebSocket[] = [];
 
   function fixtureLines(): string[] {
-    try {
-      return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-    } catch {
-      return [];
-    }
+    return fixtureLog!.lines(APP);
   }
 
-  async function waitFor<T>(read: () => T, expected: T, timeoutMs = 10_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (read() === expected) return;
-      await Bun.sleep(100);
-    }
-    expect(read()).toBe(expected);
+  function waitFor<T>(read: () => T, expected: T, timeoutMs = 10_000): Promise<void> {
+    return waitForValue(read, expected as Awaited<T>, { timeoutMs, intervalMs: 100 });
   }
 
   async function openSocket(): Promise<WebSocket> {
@@ -235,10 +228,7 @@ describeWithSim(`desktop Shift with the hardware keyboard off (sim ${udid ?? "<s
       simctl("uninstall", udid!, APP);
     } catch {}
     simctl("install", udid!, FIXTURE);
-    fixtureLog = join(
-      simctl("get_app_container", udid!, APP, "data").trim(),
-      "Documents/launches.tsv",
-    );
+    fixtureLog?.invalidate(APP);
 
     state = await startPreview();
   }, 180_000);

@@ -1,20 +1,26 @@
 // Verify the CLI captures requests from the app’s first launch.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync, spawn, type ChildProcess } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { createServer, type Server } from "http";
 import { join } from "path";
 
 import { locateMitmdump } from "../capture/mitm-engine";
+import { LAUNCH_FIXTURE_APP, LAUNCH_FIXTURE_BUNDLE_ID, SERVE_SIM_CLI, simctl } from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
-import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
+import {
+  freePortAsync,
+  killHelpersForDevice,
+  useTempStateDir,
+  waitFor as waitForHelper,
+} from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
-const CLI = join(PKG_DIR, "dist/serve-sim.js");
-const FIXTURE = join(PKG_DIR, "dist/capability-loader/ServeSimLaunchFixture.app");
+const CLI = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
 const DYLIB = join(PKG_DIR, "dist/simnet/libSimNetProxy.dylib");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const PATH_MARKER = "/capture-launch-order";
 
 const udid = e2eDevice();
@@ -26,18 +32,8 @@ const ready =
   locateMitmdump() !== null;
 requireE2E("capture arms before launch", ready);
 
-function simctl(args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 60_000,
-  });
-}
-
-async function waitFor(check: () => boolean, timeoutMs = 90_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check() && Date.now() < deadline) await Bun.sleep(250);
-  expect(check()).toBe(true);
+function waitFor(check: () => boolean, timeoutMs = 90_000): Promise<void> {
+  return waitForHelper(check, { timeoutMs, intervalMs: 250 });
 }
 
 const describeOrSkip = ready ? describe : describe.skip;

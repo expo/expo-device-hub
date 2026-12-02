@@ -1,6 +1,7 @@
+import { SERVE_SIM_CLI, runServeSimCli } from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync, execSync } from "child_process";
+import { execSync } from "child_process";
 import { existsSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
@@ -15,8 +16,7 @@ const FAKE_BUNDLE = "com.serve-sim.permissions-e2e";
 // Location goes through `simctl privacy`, which no-ops on a bundle id that
 // isn't installed — so location assertions need a real stock app.
 const REAL_APP = "com.apple.mobilecal";
-const PKG_DIR = join(import.meta.dir, "../..");
-const CLI = join(PKG_DIR, "dist/serve-sim.js");
+const CLI = SERVE_SIM_CLI;
 
 const udid = e2eDevice();
 // Needs both a booted iOS sim and the built CLI. CI builds serve-sim before
@@ -25,7 +25,7 @@ const describeIfSim = udid && existsSync(CLI) ? describe : describe.skip;
 requireE2E("permissions.e2e", Boolean(udid && existsSync(CLI)));
 
 function cli(...args: string[]): string {
-  return execFileSync("node", [CLI, "permissions", ...args, "-d", udid!], { encoding: "utf-8" });
+  return runServeSimCli(["permissions", ...args, "-d", udid!]);
 }
 
 function libDir(): string {

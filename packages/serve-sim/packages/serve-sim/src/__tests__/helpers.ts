@@ -1,3 +1,4 @@
+import { expect } from "bun:test";
 import { execFileSync } from "child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { createServer } from "net";
@@ -8,8 +9,65 @@ import { stateDir, stateFileForDevice } from "../state";
 
 export const UDID = "404F2659-7202-4450-8465-912BD2AB744B";
 export const EXIT_0_SHIM = "#!/bin/sh\nexit 0\n";
+export const EXIT_1_SHIM = "#!/bin/sh\nexit 1\n";
 export const SCREENSHOT_SHIM =
   '#!/bin/sh\nif [ "$1" = simctl ] && [ "$2" = list ]; then printf \'{ "devices": {} }\'; exit 0; fi\nfor output; do :; done\nprintf PNG > "$output"\n';
+
+export interface SimctlListDevice {
+  udid: string;
+  name?: string;
+  state: string;
+}
+
+export function simctlListJson(devices: Record<string, SimctlListDevice[]> = {}): string {
+  return JSON.stringify({ devices });
+}
+
+export function bootedDevicesJson(
+  udid = UDID,
+  name = "iPhone 16",
+  runtime = "com.apple.CoreSimulator.SimRuntime.iOS-18-0",
+): string {
+  return simctlListJson({ [runtime]: [{ udid, name, state: "Booted" }] });
+}
+
+/**
+ * Builds an `xcrun` shim script that answers `simctl list ...` with JSON device data.
+ *
+ * Non-list calls exit with `otherExit` (default `0`). Pass `otherStderr` to also print a message
+ * to stderr on unexpected invocations.
+ */
+export function simctlListShim(options?: {
+  devices?: Record<string, SimctlListDevice[]>;
+  otherExit?: number;
+  otherStderr?: string;
+}): string {
+  const payload = simctlListJson(options?.devices ?? {});
+  const otherExit = options?.otherExit ?? 0;
+  const lines = [
+    "#!/bin/sh",
+    'if [ "$1" = simctl ] && [ "$2" = list ]; then',
+    "  cat <<'SERVE_SIM_DEVICES'",
+    payload,
+    "SERVE_SIM_DEVICES",
+    "  exit 0",
+    "fi",
+  ];
+  if (options?.otherStderr) {
+    lines.push(`echo ${options.otherStderr} >&2`);
+  }
+  lines.push(`exit ${otherExit}`, "");
+  return lines.join("\n");
+}
+
+export const NO_BOOTED_SIM_SHIM = simctlListShim();
+export const BOOTED_SIM_SHIM = simctlListShim({
+  devices: {
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+      { udid: UDID, name: "iPhone 16", state: "Booted" },
+    ],
+  },
+});
 
 /** Puts throwaway executables first on PATH; `restore` puts PATH back and removes them. */
 export function installShims(shims: Record<string, string>): { dir: string; restore(): void } {
@@ -182,4 +240,126 @@ export function writeBmp(
   }
   writeFileSync(path, bmp);
   return path;
+}
+
+export interface WaitForOptions {
+  timeoutMs?: number;
+  intervalMs?: number;
+  message?: string | (() => string | Promise<string>);
+}
+
+/** Polls `check` until it returns `true` or `timeoutMs` elapses, returning whether it succeeded. */
+export async function pollUntil(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs: number,
+  intervalMs = 100,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (await check()) return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(intervalMs);
+  }
+}
+
+/** Polls `check` until it returns `true`, or fails the test via `expect`. */
+export async function waitFor(
+  check: () => boolean | Promise<boolean>,
+  options: WaitForOptions = {},
+): Promise<void> {
+  const { timeoutMs = 15_000, intervalMs = 100, message } = options;
+  if (await pollUntil(check, timeoutMs, intervalMs)) return;
+  const detail = typeof message === "function" ? await message() : message;
+  if (detail !== undefined) {
+    expect(false, detail).toBe(true);
+  } else {
+    expect(false).toBe(true);
+  }
+}
+
+/** Polls `read` until it equals `expected`, or fails the test via `expect(value).toBe(expected)`. */
+export async function waitForValue<T>(
+  read: () => T | Promise<T>,
+  expected: Awaited<T>,
+  options: WaitForOptions = {},
+): Promise<void> {
+  const { timeoutMs = 10_000, intervalMs = 100, message } = options;
+  const deadline = Date.now() + timeoutMs;
+  let value = await read();
+  while (value !== expected && Date.now() < deadline) {
+    await Bun.sleep(intervalMs);
+    value = await read();
+  }
+  if (value !== expected) {
+    const detail = typeof message === "function" ? await message() : message;
+    if (detail !== undefined) {
+      expect(value, detail).toBe(expected);
+    } else {
+      expect(value).toBe(expected);
+    }
+  }
+}
+
+/** Returns whether `pid` is currently alive according to `process.kill(pid, 0)`. */
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface JsonWebSocketClient<Reply> {
+  next: () => Promise<Reply>;
+  send: (body: Record<string, unknown>) => void;
+  close: () => void;
+  closed: Promise<void>;
+}
+
+/** Connects a WebSocket that queues parsed JSON messages for sequential `next()` reads. */
+export function connectJsonWebSocket<Reply = Record<string, unknown>>(
+  url: string,
+  protocols?: string | string[],
+  timeoutMs = 5000,
+): Promise<JsonWebSocketClient<Reply>> {
+  return new Promise((resolve, reject) => {
+    const ws = protocols === undefined ? new WebSocket(url) : new WebSocket(url, protocols);
+    const queue: Reply[] = [];
+    const waiters: Array<(reply: Reply) => void> = [];
+    let closeResolve: () => void = () => {};
+    const closed = new Promise<void>((r) => {
+      closeResolve = r;
+    });
+    const timer = setTimeout(() => reject(new Error("connect timeout")), timeoutMs);
+    ws.onopen = () => {
+      clearTimeout(timer);
+      resolve({
+        next: () =>
+          new Promise<Reply>((r, rej) => {
+            const queued = queue.shift();
+            if (queued !== undefined) return r(queued);
+            const bail = setTimeout(() => rej(new Error("reply timeout")), timeoutMs);
+            waiters.push((reply) => {
+              clearTimeout(bail);
+              r(reply);
+            });
+          }),
+        send: (body) => ws.send(JSON.stringify(body)),
+        close: () => ws.close(),
+        closed,
+      });
+    };
+    ws.onmessage = (event) => {
+      const reply = JSON.parse(String(event.data)) as Reply;
+      const waiter = waiters.shift();
+      if (waiter) waiter(reply);
+      else queue.push(reply);
+    };
+    ws.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error("socket error"));
+    };
+    ws.onclose = () => closeResolve();
+  });
 }

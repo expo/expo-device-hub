@@ -15,12 +15,13 @@ import { join } from "node:path";
 import { c as createTar } from "tar";
 import { CHROME, startTestBrowser } from "./browser-e2e";
 import { parseDetachState } from "./detach-state";
+import { LAUNCH_FIXTURE_APP, SERVE_SIM_CLI, simctl as simctlExec } from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
-import { freePortAsync } from "./helpers";
+import { freePortAsync, waitFor } from "./helpers";
 import type { ServeSimDeviceState } from "../state";
 
-const CLI = join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
+const CLI = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
 const APP = "dev.expo.serve-sim.drop-fixture";
 const sourceUdid = e2eDevice();
 let udid: string | undefined;
@@ -40,27 +41,22 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
   const replies = new Map<number, { exitCode?: number; stderr?: string }>();
 
   function simctl(...args: string[]): string {
-    return execFileSync("xcrun", ["simctl", ...args], {
-      encoding: "utf8",
-      timeout: 30000,
-      stdio: "pipe",
-    });
+    return simctlExec(args, { timeoutMs: 30_000 });
   }
 
-  async function until(check: () => boolean | Promise<boolean>, message: string, budget = 30000) {
-    const deadline = Date.now() + budget;
-    while (Date.now() < deadline) {
-      if (await check()) return;
-      await Bun.sleep(100);
-    }
-    const body = browser
-      ? await browser.cdp.evaluate<string>(
-          "[...document.querySelectorAll('[data-testid=upload-toast]')].map(el => el.textContent).join('\\n')",
-        )
-      : "";
-    throw new Error(
-      `${message}: ${JSON.stringify({ body, requests: sent.map(({ id, action }) => ({ action, reply: replies.get(id) })) })}`,
-    );
+  function until(check: () => boolean | Promise<boolean>, message: string, budget = 30000) {
+    return waitFor(check, {
+      timeoutMs: budget,
+      intervalMs: 100,
+      message: async () => {
+        const body = browser
+          ? await browser.cdp.evaluate<string>(
+              "[...document.querySelectorAll('[data-testid=upload-toast]')].map(el => el.textContent).join('\\n')",
+            )
+          : "";
+        return `${message}: ${JSON.stringify({ body, requests: sent.map(({ id, action }) => ({ action, reply: replies.get(id) })) })}`;
+      },
+    });
   }
 
   function photoCount(): number {
