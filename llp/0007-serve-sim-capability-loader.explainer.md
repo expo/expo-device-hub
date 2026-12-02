@@ -304,7 +304,7 @@ For the CLI's boot/install/launch ordering and readiness boundary, see
 
 The capability loader loads capability code; it does not unload swizzles or control
 camera device availability. The camera owns runtime enable/disable, frame
-liveness, and connection notifications. See [the camera design](../packages/serve-sim/packages/serve-sim/Sources/SimCameraInjector/DESIGN.md).
+liveness, and connection notifications. See [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md).
 
 Camera commands use only the capability loader loading path. They do not insert a
 camera dylib alongside it, change permissions, or restart a process.
