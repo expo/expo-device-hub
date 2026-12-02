@@ -72,6 +72,10 @@ function launch(argv) {
   const socket = values.socket ?? (port ? defaultSocketPath(`emulator-${port}`) : null);
   if (!socket) fail("pass -port to the emulator or --socket so the capture socket path is known.");
   const library = agentLibraryPath();
+  if (process.platform === "linux" && /[:\s]/.test(library))
+    fail(
+      `Linux capture library path contains an LD_PRELOAD separator: ${library}. Move it to a path without whitespace or colons.`,
+    );
   if (!existsSync(library))
     fail(`agent library missing at ${library}; run the package build first.`);
   // Spawn the emulator directly: on macOS, a shell or another SIP-protected

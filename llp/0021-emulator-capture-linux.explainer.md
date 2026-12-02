@@ -6,6 +6,7 @@
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-11-04
 **Revised:** 2026-11-06 (x264 build 165 from the system instead of OpenH264; rotation; `-gpu lavapipe`; the EAS emulator step; the release job; fixes from a deep review; the frame rate compared with the gRPC stream); 2026-11-14 (the frame of the post before, read on a capture thread; the read with lavapipe, from a timing matrix); all by Claude Code, directed by Krystof Woldrich; 2026-11-14 (capture-worker tail deadlines and retry ownership; shared tail pacing; loader-cache preflight), by Codex (gpt-6.1-sol), directed by Krystof Woldrich
+**Revised:** 2026-12-02 (generation-safe asynchronous reads, post timestamps, cached preflight, loader paths and build coverage), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
 **Related:** LLP 0000, LLP 0020
 
 > File paths in `src/` are relative to `packages/expo-emulator-capture` unless the text names a package.
@@ -174,3 +175,9 @@ Without the capture, the Hub streams an emulator from the emulator's gRPC screen
 
 - Should the agent name its socket by the console port, so that one EAS step can start several emulators with the agent?
 - Should the Linux agent use VAAPI or NVENC, or `-gpu host`, when the host has a GPU?
+
+## Follow-up review corrections
+
+Every completed read carries its connection generation, checked again before enqueueing, and the post's selection timestamp. A read that finishes after a connection reset cannot displace the new session's first frame. Queued and final lag reads retain their post timestamp rather than receiving a timestamp at completion [observed: Agent::capturePost, captureLoop].
+
+The Hub caches its encoder preflight for request handlers and refreshes it at startup and each boot. Linux library search paths accept colons and semicolons; an empty variable does not disable preflight. Preload library paths containing whitespace or colons are rejected before launch. Prebuilt Linux agents require glibc 2.38 or newer; source builds may have a different floor [observed: emulator-capture.ts, cli.mjs; reviewer artifact inspection of the prebuilt ELF].

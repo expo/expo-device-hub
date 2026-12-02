@@ -221,6 +221,7 @@ class Agent {
 
   // How posts read frames, chosen at each consumer's settings (see chooseCaptureModes()).
   std::atomic<ReadMode> readMode_{ReadMode::Auto};
+  uint64_t previousPts_ = 0;
   uint32_t previousHandle_ = 0;  // Lag read; guarded by postMutex_.
   LagTail tail_;  // Guarded by asyncMutex_, including the worker wait.
   std::atomic<uint64_t> lagTails_{0};
@@ -229,6 +230,7 @@ class Agent {
   std::condition_variable asyncWake_;
   uint32_t asyncHandle_ = 0;
   uint64_t asyncPts_ = 0;
+  uint64_t asyncGeneration_ = 0, tailGeneration_ = 0, tailPts_ = 0;
   std::atomic<uint64_t> asyncReplaced_{0};  // Requests replaced before captureLoop() took them.
 
   // Encoder thread inputs, guarded by encodeMutex_. Only the encoder thread
@@ -373,7 +375,10 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (lag) {
     // The frame of this post waits for the next post, or for the capture worker's tail rule.
     readHandle = previousHandle_;
+    uint64_t postedPts = pending.ptsUs;
+    pending.ptsUs = previousPts_;
     previousHandle_ = handle;
+    previousPts_ = postedPts;
   }
   bool take = false;
   if (readHandle) {
@@ -393,10 +398,13 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
       // cannot claim this tail and then receive older work from the same post.
       std::lock_guard<std::mutex> guard(asyncMutex_);
       tail_.post(handle, elapsedUs);
+      tailGeneration_ = pending.generation;
+      tailPts_ = previousPts_;
       if (mode == ReadMode::LagAsync && take) {
         if (asyncHandle_) asyncReplaced_++;
         asyncHandle_ = readHandle;
-        asyncPts_ = nextPts();
+        asyncPts_ = pending.ptsUs;
+        asyncGeneration_ = pending.generation;
       }
     }
     asyncWake_.notify_one();
@@ -432,7 +440,10 @@ bool Agent::captureFinalPost(PendingFrame& out) {
     out.generation = generation_;
   }
   int64_t elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start_).count();
-  if (!pacer_.take(elapsed, captureFps_.load())) return false;
+  {
+    std::lock_guard<std::mutex> pace(pacerMutex_);
+    if (!pacer_.take(elapsed, captureFps_.load())) return false;
+  }
   std::string error;
   if (!frames_->capture(handle, out.frame, error)) {
     if (captureErrors_++ % 300 == 0) logLine("final-frame capture failed: %s", error.c_str());
@@ -450,7 +461,7 @@ bool Agent::captureFinalPost(PendingFrame& out) {
 void Agent::captureLoop() {
   for (;;) {
     uint32_t handle = 0;
-    uint64_t ptsUs = 0;
+    uint64_t ptsUs = 0, generation = 0;
     std::optional<LagTail::Request> tail;
     {
       std::unique_lock<std::mutex> lock(asyncMutex_);
@@ -462,12 +473,15 @@ void Agent::captureLoop() {
         tail = tail_.takeIfDue(nowUs);
         if (tail) {
           handle = tail->handle;
+          ptsUs = tailPts_;
+          generation = tailGeneration_;
           asyncHandle_ = 0;  // Older queued work cannot follow this newer frame.
           break;
         }
         if (asyncHandle_) {
           handle = asyncHandle_;
           ptsUs = asyncPts_;
+          generation = asyncGeneration_;
           asyncHandle_ = 0;
           break;
         }
@@ -496,17 +510,20 @@ void Agent::captureLoop() {
         if (!tail_.pace(*tail, pacer_, nowUs, captureFps_.load())) continue;
       }
       PendingFrame pending;
+      pending.generation = generation;
+      pending.ptsUs = ptsUs;
       std::string error;
       if (!frames_->capture(handle, pending.frame, error)) {
         if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
         retryTail();
         continue;
       }
-      pending.ptsUs = tail ? nextPts() : ptsUs;
+      // Preserve the timestamp selected at the post, not the later read completion.
       if (tail) lagTails_++;
       captured_++;
       {
         std::lock_guard<std::mutex> guard(encodeMutex_);
+        if (!active_ || generation_ != pending.generation) continue;
         if (pending_.size() >= kMaxPendingFrames) {
           droppedBusy_++;
           if (!tail) continue;

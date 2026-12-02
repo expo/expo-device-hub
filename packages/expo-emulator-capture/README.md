@@ -1,7 +1,7 @@
 # expo-emulator-capture
 
 Experimental Android Emulator screen capture for **macOS on Apple silicon** (M1, M2,
-M3, M4 and later) and **Linux x86-64**.
+M3, M4 and later) and **Linux x86-64 (glibc 2.38+)**.
 
 - On macOS, it copies each displayed frame on the GPU when the emulator renders with the
   host GPU, and encodes it to H.264 with VideoToolbox, on the hardware encoder when the
@@ -211,7 +211,7 @@ job, and fails without either.
 - The EAS macOS VMs cannot run the Android Emulator (Hypervisor.framework reports
   `HV_UNSUPPORTED` there), so the macOS agent was tested only on a physical Mac.
 - The Linux agent was tested only on EAS Linux VMs without a GPU. It reads every frame
-  back on the renderer's thread, and it supports only x264 build 165.
+  back on the CPU, on a capture thread, one post late, and it supports only x264 build 165.
 
 ## Licenses
 
