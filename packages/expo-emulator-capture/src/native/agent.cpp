@@ -826,6 +826,7 @@ void Agent::disconnect(const char* reason) {
     generation_++;
     pending_.clear();
     finalPostPending_ = false;
+    finalHandle_ = 0;
     keyRequested_ = false;
   }
   {
