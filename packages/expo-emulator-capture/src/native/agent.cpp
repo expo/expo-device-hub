@@ -385,7 +385,6 @@ class Agent {
   // encoders' callbacks never take encodeMutex_.
   std::mutex encodeMutex_;
   RoleState roles_[kRoleCount];
-  uint32_t latestPostHandle_ = 0; // Guarded by encodeMutex_, reset when all roles stop.
   uint64_t lastPts_ = 0;
   std::mutex ptsMutex_;
 
@@ -502,7 +501,6 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) { selectedGenerations[role] = roles_[role].generation; selectedActive = true; }
     if (!selectedActive) return;
     selectedPts = nextPts();
-    latestPostHandle_ = handle;
   }
   auto entered = Clock::now();
   struct PostTimer {
@@ -828,7 +826,6 @@ bool Agent::captureNow(PendingFrame& out) {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (const RoleState& state : roles_) if (!state.pending.empty()) return false;
     handle = lastPostedHandle(g_);
-    if (latestPostHandle_ && handle != latestPostHandle_) return false;
     out.ptsUs = nextPts();
     for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) out.generations[role] = roles_[role].generation;
   }
@@ -1596,9 +1593,6 @@ void Agent::disconnect(uint64_t generation, const char* reason) {
         state.active = false;
         state.keyRequested = false;
         state.pending.clear();  // Back to the frame source's pool.
-        bool anyActive = false;
-        for (const RoleState& candidate : roles_) anyActive |= candidate.active.load();
-        if (!anyActive) latestPostHandle_ = 0;
       }
     }
     state.wake.notify_one();
