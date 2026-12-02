@@ -568,11 +568,21 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     });
 }
 
+static BOOL SimCamIsFakeVideoOutputClass(AVCaptureOutput *output) {
+    return [output isKindOfClass:[AVCaptureVideoDataOutput class]] ||
+        [output isKindOfClass:[AVCapturePhotoOutput class]] ||
+        [output isKindOfClass:[AVCaptureMovieFileOutput class]];
+}
+
 // startRunning hands held outputs to AVFoundation, so a camera that joins later takes them back.
 - (void)simcam_takeBackHandedOverOutputs {
     for (AVCaptureOutput *output in [[self simcam_outputs] copy]) {
         if (![output isKindOfClass:[AVCaptureVideoDataOutput class]] &&
-            ![output isKindOfClass:[AVCapturePhotoOutput class]]) continue;
+            ![output isKindOfClass:[AVCapturePhotoOutput class]]) {
+            simcam_log(@"takeBackHandedOverOutputs: leaving %@ on native session=%p",
+                NSStringFromClass([output class]), self);
+            continue;
+        }
         SimCamWithNativeSession(^{ [self simcam_removeOutput:output]; });
         if ([objc_getAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey) boolValue])
             [self addOutputWithNoConnections:output];
@@ -586,6 +596,11 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     if (SimCamSessionIsNative(self)) {
         SimCamWithNativeSession(^{ [self simcam_addOutput:output]; });
         return;
+    }
+    if (!SimCamIsFakeVideoOutputClass(output)) {
+        simcam_log(@"WARN addOutput: intercepting non-video output %@ on %@ session=%p",
+            NSStringFromClass([output class]),
+            SimCamSessionHasFakeCamera(self) ? @"fake" : @"undecided", self);
     }
     SimCamSetPosition(output, SimCamPositionOf(self));
     SimCamMarkOutputAttachedToFakeSession(self, output);
@@ -612,6 +627,11 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     if (SimCamSessionIsNative(self)) {
         SimCamWithNativeSession(^{ [self simcam_addOutputWithNoConnections:output]; });
         return;
+    }
+    if (!SimCamIsFakeVideoOutputClass(output)) {
+        simcam_log(@"WARN addOutputWithNoConnections: intercepting non-video output %@ on %@ session=%p",
+            NSStringFromClass([output class]),
+            SimCamSessionHasFakeCamera(self) ? @"fake" : @"undecided", self);
     }
     SimCamSetPosition(output, SimCamPositionOf(self));
     SimCamMarkOutputAttachedToFakeSession(self, output);
@@ -724,8 +744,13 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         ((NSArray *)objc_getAssociatedObject(self, &kSimCamSessionInputsKey)).count;
     NSUInteger outCount =
         ((NSArray *)objc_getAssociatedObject(self, &kSimCamSessionOutputsKey)).count;
-    simcam_log(@"startRunning intercepted (fake inputs=%lu outputs=%lu)",
-        (unsigned long)inCount, (unsigned long)outCount);
+    NSUInteger nativeInCount = [self simcam_inputs].count;
+    if (nativeInCount > 0) {
+        simcam_log(@"WARN startRunning: intercepting fake session=%p while %lu native input(s) are attached",
+            self, (unsigned long)nativeInCount);
+    }
+    simcam_log(@"startRunning intercepted (fake inputs=%lu outputs=%lu nativeInputs=%lu)",
+        (unsigned long)inCount, (unsigned long)outCount, (unsigned long)nativeInCount);
     [[SimCamRegistry shared] startPumpingIfNeeded];
     // A session started before its fake input arrived already announced that it runs.
     if ([self simcam_isRunning]) {
@@ -1030,8 +1055,11 @@ static BOOL SimCamLooksLikeCameraDropPath(NSString *path) {
     if (SimCamLooksLikeCameraDropPath(path)) {
         NSData *snap = [[SimCamRegistry shared] currentSnapshotJPEGAtQuality:0.92];
         if (snap.length > 0) {
-            simcam_log(@"NSData writeToURL → substituted %lu→%lu bytes (%@)",
-                (unsigned long)self.length, (unsigned long)snap.length, path.lastPathComponent);
+            simcam_log(@"NSData writeToURL → substituted %lu→%lu bytes (cameraInUse=%d, %@/%@)",
+                (unsigned long)self.length, (unsigned long)snap.length,
+                (int)SimCamCameraIsInUse(),
+                path.stringByDeletingLastPathComponent.lastPathComponent,
+                path.lastPathComponent);
             return [snap simcam_writeToURL:url options:opts error:err];
         }
     }
@@ -1044,8 +1072,11 @@ static BOOL SimCamLooksLikeCameraDropPath(NSString *path) {
     if (SimCamLooksLikeCameraDropPath(path)) {
         NSData *snap = [[SimCamRegistry shared] currentSnapshotJPEGAtQuality:0.92];
         if (snap.length > 0) {
-            simcam_log(@"NSData writeToFile → substituted %lu→%lu bytes (%@)",
-                (unsigned long)self.length, (unsigned long)snap.length, path.lastPathComponent);
+            simcam_log(@"NSData writeToFile → substituted %lu→%lu bytes (cameraInUse=%d, %@/%@)",
+                (unsigned long)self.length, (unsigned long)snap.length,
+                (int)SimCamCameraIsInUse(),
+                path.stringByDeletingLastPathComponent.lastPathComponent,
+                path.lastPathComponent);
             return [snap simcam_writeToFile:path options:opts error:err];
         }
     }
@@ -1076,6 +1107,7 @@ static BOOL SimCamCallerLooksLikeCameraPlaceholder(void) {
     }
 
     BOOL match = NO;
+    const char *matchedSymbol = NULL;
     int end = (n < 12) ? n : 12;
     for (int i = 3; i < end; i++) {
         Dl_info info;
@@ -1091,14 +1123,21 @@ static BOOL SimCamCallerLooksLikeCameraPlaceholder(void) {
             strstr(name, "PhotoForSimulator") ||
             strstr(name, "ImageForSimulator") ||
             strstr(name, "mockPhoto") ||
-            strstr(name, "fakePhoto")) { match = YES; break; }
+            strstr(name, "fakePhoto")) { match = YES; matchedSymbol = name; break; }
         if (strstr(name, "Camera") || strstr(name, "camera")) {
             if (strstr(name, "Simulator") ||
                 strstr(name, "simulator") ||
                 strstr(name, "Placeholder") ||
                 strstr(name, "placeholder") ||
-                strstr(name, "generate")) { match = YES; break; }
+                strstr(name, "generate")) { match = YES; matchedSymbol = name; break; }
         }
+    }
+    if (match) {
+        Dl_info topInfo;
+        const char *caller = (dladdr(frames[3], &topInfo) != 0 && topInfo.dli_sname)
+            ? topInfo.dli_sname : "<unknown>";
+        simcam_log(@"UIGraphicsImageRenderer matched placeholder symbol=%s caller=%s",
+            matchedSymbol ?: "<unknown>", caller);
     }
     atomic_store_explicit(&cachedAnswers[slot], (int8_t)match, memory_order_relaxed);
     atomic_store_explicit(&cachedFrames[slot], topFrame, memory_order_release);

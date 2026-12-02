@@ -13,6 +13,8 @@ const CAMERA_WIDTH = 1280;
 const CAMERA_HEIGHT = 960;
 const CAMERA_FPS = 15;
 const CAMERA_QUALITY = 0.6;
+const CONSECUTIVE_DROP_WARN_THRESHOLD = 10;
+const CONSECUTIVE_DROP_WARN_REPEAT = 30;
 
 export const BROWSER_CAMERA_UNSUPPORTED =
   "This browser has no camera API. Open the preview over HTTPS or localhost, then pick Browser camera again.";
@@ -146,6 +148,7 @@ export async function startBrowserCamera({
   let stopped = false;
   let started = false;
   let paused = false;
+  let consecutiveDrops = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let video: HTMLVideoElement | undefined;
   let unsubscribe: (() => void) | undefined;
@@ -214,9 +217,26 @@ export async function startBrowserCamera({
             throw new Error("Could not encode a camera frame. Pick Browser camera to retry.");
           const frame = new Uint8Array(await blob.arrayBuffer());
           if (stopped) return;
-          if (sendCameraFrame(udid, frame) === "disconnected") {
+          const sendResult = sendCameraFrame(udid, frame);
+          if (sendResult === "disconnected") {
             fail("The preview connection closed. Reconnect, then pick Browser camera again.");
             return;
+          }
+          if (sendResult === "dropped") {
+            consecutiveDrops++;
+            if (
+              consecutiveDrops === CONSECUTIVE_DROP_WARN_THRESHOLD ||
+              (consecutiveDrops > CONSECUTIVE_DROP_WARN_THRESHOLD &&
+                (consecutiveDrops - CONSECUTIVE_DROP_WARN_THRESHOLD) %
+                  CONSECUTIVE_DROP_WARN_REPEAT ===
+                  0)
+            ) {
+              console.warn(
+                `[serve-sim] browser camera dropped ${consecutiveDrops} consecutive frames (last frame ${frame.length} bytes)`,
+              );
+            }
+          } else {
+            consecutiveDrops = 0;
           }
         }
       } catch (error) {
