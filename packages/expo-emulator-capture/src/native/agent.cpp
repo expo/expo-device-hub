@@ -385,6 +385,7 @@ class Agent {
   // encoders' callbacks never take encodeMutex_.
   std::mutex encodeMutex_;
   RoleState roles_[kRoleCount];
+  uint32_t latestPostHandle_ = 0; // Guarded by encodeMutex_, reset when all roles stop.
   uint64_t lastPts_ = 0;
   std::mutex ptsMutex_;
 
@@ -493,8 +494,14 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     skippedLocked_++;
     return;
   }
-  const auto selectedGenerations = generations();
-  const uint64_t selectedPts = nextPts();
+  std::array<uint64_t, kRoleCount> selectedGenerations{};
+  uint64_t selectedPts;
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) selectedGenerations[role] = roles_[role].generation;
+    selectedPts = nextPts();
+    latestPostHandle_ = handle;
+  }
   auto entered = Clock::now();
   struct PostTimer {
     std::atomic<uint64_t>& total;
@@ -811,9 +818,15 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, std::string& error) {
 }
 
 bool Agent::captureNow(PendingFrame& out) {
-  out.ptsUs = nextPts();
-  out.generations = generations();
-  uint32_t handle = lastPostedHandle(g_);
+  uint32_t handle;
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    for (const RoleState& state : roles_) if (!state.pending.empty()) return false;
+    handle = lastPostedHandle(g_);
+    if (latestPostHandle_ && handle != latestPostHandle_) return false;
+    out.ptsUs = nextPts();
+    for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) out.generations[role] = roles_[role].generation;
+  }
   if (!handle) return false;
   std::string error;
   if (!readFrame(handle, out.frame, error)) {
@@ -1328,6 +1341,16 @@ void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     previous = roles_[role].generation;
   }
+  // A close behind a final command must release the old role before this reconnect.
+  for (int batch = 0; batch < 2 && previous && previous != generation; batch++) {
+    Connection* old = find(previous);
+    if (!old) break;
+    readCommands(*old);
+  }
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    previous = roles_[role].generation;
+  }
   if (previous != 0 && previous != generation) {
     sendReplaced(connection);
     disconnect(generation, "capture role already in use");
@@ -1520,8 +1543,8 @@ void Agent::flushOutput(Connection& connection) {
   }
 }
 
-// @ref LLP 0020#socket-protocol — a replaced consumer learns why it closes
-// Tells a consumer that a new one of its role replaces it, so that it does not take the agent
+// @ref LLP 0020#socket-protocol — a rejected consumer learns why it closes
+// Tells a consumer that its requested role is already owned, so that it does not take the agent
 // back at once: two consumers would otherwise replace each other in a loop. Best effort on the
 // non-blocking socket: it finishes a partly sent record first, and a consumer that stopped
 // reading gets only the close.
@@ -1568,6 +1591,9 @@ void Agent::disconnect(uint64_t generation, const char* reason) {
         state.active = false;
         state.keyRequested = false;
         state.pending.clear();  // Back to the frame source's pool.
+        bool anyActive = false;
+        for (const RoleState& candidate : roles_) anyActive |= candidate.active.load();
+        if (!anyActive) latestPostHandle_ = 0;
       }
     }
     state.wake.notify_one();

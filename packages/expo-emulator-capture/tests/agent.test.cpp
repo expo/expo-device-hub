@@ -68,7 +68,13 @@ int main() {
  connected=connect(second,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
  socketAgent.accept(); socketAgent.assignRole(*socketAgent.connections_.back(),StreamSettings{});
  assert(socketAgent.roles_[0].generation==owner && socketAgent.connections_.size()==1);
- close(first); close(second); socketAgent.disconnect(owner,"test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
+ close(second); ssize_t sent=write(first,"K",1); assert(sent==1); close(first);
+ int retry=socket(AF_UNIX,SOCK_STREAM,0);
+ connected=connect(retry,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
+ socketAgent.accept(); uint64_t newOwner=socketAgent.connections_.back()->generation;
+ socketAgent.assignRole(*socketAgent.connections_.back(),StreamSettings{});
+ assert(socketAgent.roles_[0].generation==newOwner && socketAgent.connections_.size()==1);
+ close(retry); socketAgent.disconnect(newOwner,"test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
  unlink(path.c_str()); unlink((path+".lock").c_str()); rmdir(dir);
  puts("real two-role agent frame freshness, generation, decoder recovery and first-owner checks passed");
 }
