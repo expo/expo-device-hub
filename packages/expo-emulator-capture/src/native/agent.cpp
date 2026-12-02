@@ -346,8 +346,8 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     if (!active_) return;
     pending.ptsUs = nextPts(); // Serialize selection with on-demand reads.
     pending.generation = generation_;
+    finalHandle_ = handle;
     if (effectiveReadMode() == ReadMode::Post) {
-      finalHandle_ = handle;
       finalPts_ = pending.ptsUs;
       finalPostPending_ = true;
     }
