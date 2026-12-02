@@ -14,10 +14,13 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
 #include <mach/mach_time.h>
@@ -36,6 +39,26 @@ static uint32_t gHeight = SIMCAM_CANVAS_SIZE;
 static const char *gShmName = NULL;
 static volatile sig_atomic_t gShouldExit = 0;
 static atomic_uint_fast64_t gFrameSeq = 0;
+static atomic_uint_fast64_t gRingBusyDrops = 0;
+static atomic_uint_fast64_t gStreamRejectedFrames = 0;
+
+static void HelperLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void HelperLog(const char *fmt, ...) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tm;
+    gmtime_r(&tv.tv_sec, &tm);
+    char ts[32];
+    snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+        tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    fprintf(stderr, "%s [serve-sim-camera pid=%d] %s\n", ts, (int)getpid(), msg);
+}
 
 static uint64_t MachAbsToNs(uint64_t t) {
     static mach_timebase_info_data_t tb = {0,0};
@@ -67,6 +90,20 @@ static BOOL AcquireSurface(uint32_t *outIdx) {
             *outIdx = idx;
             return YES;
         }
+    }
+    uint64_t drops = atomic_fetch_add(&gRingBusyDrops, 1) + 1;
+    static atomic_uint_fast64_t lastWarnNs = 0;
+    uint64_t nowNs = MachAbsToNs(mach_absolute_time());
+    uint64_t prevNs = atomic_load(&lastWarnNs);
+    if (nowNs - prevNs >= 5ull * NSEC_PER_SEC &&
+        atomic_compare_exchange_strong(&lastWarnNs, &prevNs, nowNs)) {
+        HelperLog("WARN all %u ring surfaces busy (latest=%u, inUse=[%d,%d,%d,%d], drops=%llu)",
+            count, latest,
+            count > 0 && gSurfaces[0] ? (int)IOSurfaceIsInUse(gSurfaces[0]) : -1,
+            count > 1 && gSurfaces[1] ? (int)IOSurfaceIsInUse(gSurfaces[1]) : -1,
+            count > 2 && gSurfaces[2] ? (int)IOSurfaceIsInUse(gSurfaces[2]) : -1,
+            count > 3 && gSurfaces[3] ? (int)IOSurfaceIsInUse(gSurfaces[3]) : -1,
+            (unsigned long long)drops);
     }
     return NO;
 }
@@ -671,7 +708,11 @@ static BOOL StartStreamSource(NSString **_err) {
         dispatch_source_set_event_handler(gStreamIdleTimer, ^{
             if (gActiveSource == SimCamSourceStream && gStreamOwner &&
                 MachAbsToNs(mach_absolute_time()) - gLastStreamFrameNs >= SIMCAM_STREAM_IDLE_NS) {
-                atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+                uint8_t wasActive = atomic_exchange_explicit(&gHeader->active, 0, memory_order_acq_rel);
+                if (wasActive) {
+                    HelperLog("stream idle timeout (>2s), detaching feed (owner=%llu)",
+                        (unsigned long long)gStreamOwner);
+                }
             }
         });
         dispatch_resume(gStreamIdleTimer);
@@ -684,23 +725,46 @@ static void StopStreamSource(void) {
     gStreamGeneration++;
 }
 
+static void LogStreamRejectRateLimited(const char *reason, uint64_t width, uint64_t height) {
+    uint64_t total = atomic_fetch_add(&gStreamRejectedFrames, 1) + 1;
+    static atomic_uint_fast64_t lastWarnNs = 0;
+    uint64_t nowNs = MachAbsToNs(mach_absolute_time());
+    uint64_t prevNs = atomic_load(&lastWarnNs);
+    if (nowNs - prevNs >= 5ull * NSEC_PER_SEC &&
+        atomic_compare_exchange_strong(&lastWarnNs, &prevNs, nowNs)) {
+        HelperLog("WARN rejected pushed frame (%s, dims=%llux%llu, totalRejected=%llu)",
+            reason, (unsigned long long)width, (unsigned long long)height,
+            (unsigned long long)total);
+    }
+}
+
 static BOOL PublishEncodedFrame(NSData *encoded) {
     NSDictionary *options = @{ (id)kCGImageSourceShouldCache: @NO };
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)encoded, (__bridge CFDictionaryRef)options);
-    if (!src) return NO;
+    if (!src) {
+        LogStreamRejectRateLimited("invalid-image-source", 0, 0);
+        return NO;
+    }
     NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
     uint64_t width = [properties[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
     uint64_t height = [properties[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
     if (!width || !height || width > SIMCAM_MAX_PUSHED_IMAGE_DIMENSION ||
         height > SIMCAM_MAX_PUSHED_IMAGE_DIMENSION || width * height > SIMCAM_MAX_PUSHED_IMAGE_PIXELS) {
+        LogStreamRejectRateLimited("bad-dimensions", width, height);
         CFRelease(src);
         return NO;
     }
     CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)options);
     CFRelease(src);
-    if (!img) return NO;
+    if (!img) {
+        LogStreamRejectRateLimited("decode-failed", width, height);
+        return NO;
+    }
     BOOL published = PublishCGImage(img, NO, NULL);
     CGImageRelease(img);
+    if (!published) {
+        LogStreamRejectRateLimited("publish-failed", width, height);
+    }
     return published;
 }
 
@@ -999,7 +1063,9 @@ static void StopVideoSource(void) {
     if (!gVideoStopped) return;
     atomic_store(&gVideoCancelled, true);
     // Wait up to 1s for the decode loop to bail.
-    dispatch_semaphore_wait(gVideoStopped, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
+    if (dispatch_semaphore_wait(gVideoStopped, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC)) != 0) {
+        HelperLog("WARN video decode loop did not stop within 1s");
+    }
     gVideoStopped = nil;
 }
 
@@ -1135,6 +1201,14 @@ static NSData *EncodeReply(NSDictionary *dict) {
         if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
         if (gInitialError) m[@"initialError"] = gInitialError;
         if (gActiveSource == SimCamSourceStream) m[@"streamSelection"] = @(gStreamSelection);
+        m[@"frameSeq"] = @((unsigned long long)atomic_load(&gFrameSeq));
+        m[@"ringBusyDrops"] = @((unsigned long long)atomic_load(&gRingBusyDrops));
+        m[@"streamRejectedFrames"] = @((unsigned long long)atomic_load(&gStreamRejectedFrames));
+        uint32_t inUse = 0;
+        for (uint32_t i = 0; i < SIMCAM_SURFACE_RING; i++) {
+            if (gSurfaces[i] && IOSurfaceIsInUse(gSurfaces[i])) inUse++;
+        }
+        m[@"surfacesInUse"] = @(inUse);
     });
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
@@ -1251,11 +1325,20 @@ static void HandleClient(int fd) {
                     const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
                     const uint8_t *newline = memchr(bytes, '\n', avail);
                     if (!newline) {
-                        if (avail > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
+                        if (avail > SIMCAM_MAX_CONTROL_LINE_BYTES) {
+                            HelperLog("WARN control line exceeded %u bytes — closing client",
+                                SIMCAM_MAX_CONTROL_LINE_BYTES);
+                            broken = YES;
+                        }
                         break;
                     }
                     NSUInteger length = (NSUInteger)(newline - bytes);
-                    if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
+                    if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) {
+                        HelperLog("WARN control line exceeded %u bytes — closing client",
+                            SIMCAM_MAX_CONTROL_LINE_BYTES);
+                        broken = YES;
+                        break;
+                    }
                     NSData *line = [NSData dataWithBytes:bytes length:length];
                     readPos += length + 1;
                     if (length > 0 && HandleControlLine(fd, line, &owner)) frameMode = YES;
@@ -1293,12 +1376,20 @@ static void HandleClient(int fd) {
                         }
                         if (PublishEncodedFrame(latestFrame)) {
                             gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
-                            atomic_store_explicit(&gHeader->active, 1, memory_order_release);
+                            uint8_t wasActive = atomic_exchange_explicit(&gHeader->active, 1, memory_order_acq_rel);
+                            if (!wasActive) {
+                                HelperLog("stream active (owner=%llu, bytes=%lu)",
+                                    (unsigned long long)owner, (unsigned long)latestFrame.length);
+                            }
                         }
                     });
                 }
                 // Close a stale connection so the server reconnects instead of sending dropped frames.
-                if (stale) { broken = YES; break; }
+                if (stale) {
+                    HelperLog("closing stale stream client (owner=%llu)", (unsigned long long)owner);
+                    broken = YES;
+                    break;
+                }
             }
         }
         close(fd);
@@ -1467,20 +1558,20 @@ int main(int argc, const char *argv[]) {
         }
 
         if (OpenShm(gShmName) < 0) return 1;
-        fprintf(stderr, "[serve-sim-camera] shm \"%s\" + %u IOSurfaces (%ux%u BGRA)\n",
-                gShmName, SIMCAM_SURFACE_RING, gWidth, gHeight);
+        HelperLog("shm \"%s\" + %u IOSurfaces (%ux%u BGRA)",
+            gShmName, SIMCAM_SURFACE_RING, gWidth, gHeight);
 
         gSourceQueue = dispatch_queue_create("simcam.helper.source", DISPATCH_QUEUE_SERIAL);
 
         SimCamSourceKind k = ParseSourceName(initialSource);
         if (k == (SimCamSourceKind)-1) {
-            fprintf(stderr, "[serve-sim-camera] unknown --source %s, defaulting to placeholder\n",
+            HelperLog("unknown --source %s, defaulting to placeholder",
                 initialSource.UTF8String);
             k = SimCamSourcePlaceholder;
         }
         NSString *err = nil;
         if (!SwitchSource(k, initialArg, &err)) {
-            fprintf(stderr, "[serve-sim-camera] initial source failed: %s — falling back to placeholder\n",
+            HelperLog("initial source failed: %s — falling back to placeholder",
                 err.UTF8String ?: "?");
             (void)SwitchSource(SimCamSourcePlaceholder, nil, NULL);
             gInitialError = err ?: @"the source could not start";
@@ -1489,16 +1580,16 @@ int main(int argc, const char *argv[]) {
         // @ref LLP 0007.001#the-first-source — the socket appears only once the first source is known.
         if (socketPath) {
             if (OpenControlSocket(socketPath) < 0) {
-                fprintf(stderr, "[serve-sim-camera] control socket open failed: %s\n", socketPath);
+                HelperLog("control socket open failed: %s", socketPath);
             } else {
-                fprintf(stderr, "[serve-sim-camera] control socket %s\n", socketPath);
+                HelperLog("control socket %s", socketPath);
             }
         }
 
         signal(SIGINT, HandleSig);
         signal(SIGTERM, HandleSig);
 
-        fprintf(stderr, "[serve-sim-camera] running — Ctrl+C to stop\n");
+        HelperLog("running — Ctrl+C to stop");
         while (!gShouldExit) {
             [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
         }
@@ -1508,7 +1599,10 @@ int main(int argc, const char *argv[]) {
         SwitchSource(SimCamSourceNone, nil, NULL);
         dispatch_sync(gSourceQueue, ^{ ReleaseSurfaces(); });
         if (gShmName) shm_unlink(gShmName);
-        fprintf(stderr, "[serve-sim-camera] stopped\n");
+        HelperLog("stopped (frameSeq=%llu, ringBusyDrops=%llu, streamRejectedFrames=%llu)",
+            (unsigned long long)atomic_load(&gFrameSeq),
+            (unsigned long long)atomic_load(&gRingBusyDrops),
+            (unsigned long long)atomic_load(&gStreamRejectedFrames));
         return 0;
     }
 }
