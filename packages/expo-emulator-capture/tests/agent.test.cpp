@@ -68,6 +68,27 @@ int main() {
  uint64_t newestPts=ordered.tailPts_;
  holdPacer.unlock(); earlier.join();
  assert(ordered.tailPts_==newestPts && newestPts>ordered.roles_[0].pending.front().ptsUs);
+ // A new recording must not inherit the previous stream post's old timestamp.
+ for (ReadMode mode : {ReadMode::Lag, ReadMode::LagAsync}) {
+  Agent joined; joined.frames_=std::make_unique<Source>(); joined.readMode_=mode;
+  joined.roles_[0].active=true; joined.roles_[0].generation=11;
+  joined.onPost(40,true);
+  joined.previousPts_=1; // An image posted before a long static interval.
+  joined.roles_[1].active=true; joined.roles_[1].generation=22;
+  joined.roles_[1].pacer.nextUs=0;
+  joined.onPost(41,true); // The recording joins before its first on-demand read.
+  assert(joined.roles_[1].pending.empty());
+  assert(joined.roles_[1].pacer.nextUs==0 && "old pixels must not consume new-role budget");
+  if (mode==ReadMode::LagAsync) {
+   assert(joined.asyncHandle_==40 && joined.asyncGenerations_[1]==0 && !joined.asyncTake_[1]);
+  } else {
+   assert(joined.roles_[0].pending.back().frame.width==40);
+  }
+  auto tail=joined.tail_.takeIfDue(int64_t(joined.clockUs())+LagTail::delayUs);
+  assert(tail); joined.captureTail(*tail,tail->postUs+LagTail::delayUs);
+  assert(joined.roles_[1].pending.size()==1);
+  assert(joined.roles_[1].pending.back().frame.width==41 && joined.roles_[1].pending.back().ptsUs>1);
+ }
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
  std::string path=std::string(dir)+"/agent.sock", error;
  Agent socketAgent; socketAgent.frames_=std::make_unique<Source>(); socketAgent.g_.getFB=[]()->void*{return nullptr;};

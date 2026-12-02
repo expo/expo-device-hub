@@ -232,3 +232,5 @@ The later Opus review corrections from #570 also apply to both roles: serialized
 A post superseded by a newer busy post cannot overwrite that newer tail’s saved PTS or generations; metadata changes only when LagTail accepts the matching sequence [observed: capturePost; native concurrent-post regression].
 
 The full native socket/encoder-loop static-reconnect regression also runs against protocol 3; an inactive render hook does not restore a last-post selection after the last role disconnects [observed: capturePost; scripts/test-native.mjs and tests/agent-static-reconnect.test.cpp].
+
+A lagged previous-post read retains that post's per-role generations as well as its PTS. A newly joined or reconnected recording role neither receives nor spends pacing budget on a frame selected before that role began; the current post's tail keeps current-role generations. This prevents a long preceding static interval from backdating a duration-limited recording [observed: `capturePost`; synchronous/async lag join regressions in `tests/agent.test.cpp`].
