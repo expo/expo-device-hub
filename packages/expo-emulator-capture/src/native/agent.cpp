@@ -338,7 +338,6 @@ bool Agent::captureNow(PendingFrame& out) {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     if (!pending_.empty() || finalPostPending_) return false;
     handle = lastPostedHandle(g_);
-    if (finalHandle_ && handle != finalHandle_) return false;
     out.ptsUs = nextPts();
     out.generation = generation_;
   }

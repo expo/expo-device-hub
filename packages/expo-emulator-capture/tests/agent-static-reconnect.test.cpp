@@ -117,6 +117,19 @@ int main() {
   agent->onPost(20, true);  // Render thread posts handle 20 while session 1 streams.
   if (!waitFor([] { return encodedWidth == 20; }, 1000)) return 2;
   printf("[repro] session 1 encoded handle %d\n", encodedWidth.load());
+
+  // A post made with the renderer lock held is intentionally skipped by the hook.
+  // An on-demand keyframe must still read the renderer's current static buffer.
+  latest = 22;
+  agent->onPost(22, false);
+  encodedWidth = 0;
+  uint8_t keyframe = kCommandKeyFrame;
+  if (write(first, &keyframe, 1) != 1) return 2;
+  if (!waitFor([] { return encodedWidth == 22; }, 2000)) {
+    fprintf(stderr, "locked-post keyframe: FAILED (encoded handle %d)\n", encodedWidth.load());
+    return 1;
+  }
+  printf("locked-post keyframe: passed\n");
   close(first);
   if (!waitFor([&] { return !active(); }, 1000)) return 2;
 
