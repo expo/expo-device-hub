@@ -69,6 +69,15 @@ const click = (title: string) =>
 const focusWindow = () => act(async () => focus?.());
 const view = () => JSON.stringify(renderer.toJSON());
 
+test("a null permission response or row shows the invalid-response message", async () => {
+  await mount();
+  await respond(takeRead(), { stdout: "null" });
+  expect(view()).toContain("Invalid permissions response");
+  await focusWindow();
+  await respond(takeRead(), { stdout: '{"permissions":[null]}' });
+  expect(view()).toContain("Invalid permissions response");
+});
+
 function respond(request: Request, result: Partial<ExecResult> = {}) {
   return act(async () => request.resolve({ exitCode: 0, stdout: "", stderr: "", ...result }));
 }

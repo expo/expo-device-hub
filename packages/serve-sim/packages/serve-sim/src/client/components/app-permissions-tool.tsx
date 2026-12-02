@@ -38,10 +38,10 @@ export function AppPermissionsTool({ udid, bundleId }: { udid: string; bundleId:
       if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "Could not read permissions");
       const payload = JSON.parse(res.stdout);
       if (
-        !Array.isArray(payload.permissions) ||
+        !Array.isArray(payload?.permissions) ||
         !payload.permissions.every(
           (p: any) =>
-            typeof p.id === "string" &&
+            typeof p?.id === "string" &&
             ["granted", "denied", "limited", "undetermined"].includes(p.state),
         )
       )
