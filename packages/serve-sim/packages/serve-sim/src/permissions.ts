@@ -154,6 +154,9 @@ export function parsePermissionsArgs(args: string[]): ParsedArgs | { error: stri
   // applesimutils' `permission grant photos limited` shape.
   if (!value && positional[3]) value = positional[3];
 
+  if (spec.kind === "notifications" && verb !== "grant" && value === "critical") {
+    return { error: 'Only notification grant accepts --value "critical"' };
+  }
   if (value !== undefined) {
     if (!spec.values || !spec.values.includes(value)) {
       const allowed = spec.values ? spec.values.join(", ") : "(none)";

@@ -52,6 +52,14 @@ describe("allPermissionNames", () => {
 });
 
 describe("parsePermissionsArgs", () => {
+  test.each(["revoke", "deny", "reset"])("rejects critical on notification %s", (verb) => {
+    expect(parsePermissionsArgs([verb, "notifications", "com.foo", "--value", "critical"])).toEqual(
+      {
+        error: 'Only notification grant accepts --value "critical"',
+      },
+    );
+  });
+
   test("grant camera with a bundle id", () => {
     expect(parsePermissionsArgs(["grant", "camera", "com.foo.bar"])).toEqual({
       verb: "grant",
