@@ -181,3 +181,5 @@ Without the capture, the Hub streams an emulator from the emulator's gRPC screen
 Every completed read carries its connection generation, checked again before enqueueing, and the post's selection timestamp. A read that finishes after a connection reset cannot displace the new session's first frame. Queued and final lag reads retain their post timestamp rather than receiving a timestamp at completion [observed: Agent::capturePost, captureLoop].
 
 The Hub caches its encoder preflight for request handlers and refreshes it at startup and each boot. Linux library search paths accept colons and semicolons; an empty variable does not disable preflight. Preload library paths containing whitespace or colons are rejected before launch. Prebuilt Linux agents require glibc 2.38 or newer; source builds may have a different floor [observed: emulator-capture.ts, cli.mjs; reviewer artifact inspection of the prebuilt ELF].
+
+On-demand selection also compares the renderer’s published handle with the latest post selected by the agent, so a hook whose original post has not yet published cannot make an older handle look newer [observed: capturePost and captureNow].
