@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -124,12 +125,15 @@ struct OutputRecord {
 struct PendingFrame {
   CapturedFrame frame;
   uint64_t ptsUs = 0;
+  std::array<uint64_t, kRoleCount> generations{};
   // When the frame's own post entered, in microseconds since the agent started; -1 for a frame
   // that the agent captured on demand.
   int64_t postUs = -1;
 };
 
 enum class ReadMode { Auto, Post, Lag, LagAsync };
+
+bool immediateTail(ReadMode mode) { return mode == ReadMode::Post; }
 
 const char* readModeName(ReadMode mode) {
   switch (mode) {
@@ -318,8 +322,10 @@ class Agent {
   void encoderLoop(int role);
   void captureLoop();
   void capturePost(uint32_t handle, bool needLockAndBind);
-  void deliver(PendingFrame& pending, const bool (&take)[kRoleCount]);
-  bool deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount]);
+  std::array<bool, kRoleCount> deliver(PendingFrame& pending, const bool (&take)[kRoleCount]);
+  bool deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount], std::array<uint64_t, kRoleCount> generations, uint64_t pts);
+  std::array<uint64_t, kRoleCount> generations();
+  void captureTail(LagTail::Request request, int64_t nowUs, std::array<uint64_t, kRoleCount> generations = {}, uint64_t pts = 0);
   ReadMode effectiveReadMode() const;
   void chooseCaptureModes();
   std::string sessionOption(const char* file, const char* variable) const;
@@ -359,6 +365,9 @@ class Agent {
   std::atomic<ReadMode> readMode_{ReadMode::Auto};
   uint32_t previousHandle_ = 0;  // Lag read; guarded by postMutex_, as previousPostUs_.
   int64_t previousPostUs_ = -1;
+  uint64_t previousPts_ = 0;
+  std::array<uint64_t, kRoleCount> asyncGenerations_{}, tailGenerations_{};
+  uint64_t tailPts_ = 0;
   std::atomic<uint64_t> lagTails_{0};
   // Lag read: what captureLoop() reads next, guarded by asyncMutex_. A request is the newest
   // frame for the roles that took it; the tail is the last post's frame, read once no post
@@ -484,6 +493,8 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     skippedLocked_++;
     return;
   }
+  const auto selectedGenerations = generations();
+  const uint64_t selectedPts = nextPts();
   auto entered = Clock::now();
   struct PostTimer {
     std::atomic<uint64_t>& total;
@@ -493,30 +504,48 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
           std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - entered).count());
     }
   } timer{postUs_, entered};
-  std::unique_lock<std::mutex> postLock(postMutex_, std::try_to_lock);
-  if (!postLock.owns_lock()) {
-    droppedBusy_++;
-    return;
-  }
   int64_t elapsedUs =
       std::chrono::duration_cast<std::chrono::microseconds>(entered - start_).count();
   ReadMode mode = effectiveReadMode();
+  std::unique_lock<std::mutex> postLock(postMutex_, std::try_to_lock);
+  if (!postLock.owns_lock()) {
+    droppedBusy_++;
+    if (immediateTail(mode)) {
+      {
+        std::lock_guard<std::mutex> guard(asyncMutex_);
+        tail_.post(handle, elapsedUs);
+        tailGenerations_ = selectedGenerations;
+        tailPts_ = selectedPts;
+      }
+      asyncWake_.notify_one();
+    }
+    return;
+  }
   const bool lag = mode == ReadMode::Lag || mode == ReadMode::LagAsync;
+  // @ref LLP 0020#socket-protocol — retain paced-out final posts without resending served roles
+  // Serialize immediate posts with their idle retry through delivery, so an older
+  // tail cannot overtake a new post or copy a frame an accepted role already got.
+  std::unique_lock<std::mutex> immediatePacer(pacerMutex_, std::defer_lock);
+  if (immediateTail(mode)) immediatePacer.lock();
   uint32_t readHandle = handle;
   int64_t readPostUs = elapsedUs;
+  uint64_t readPts = selectedPts;
   if (lag) {
     // The frame of this post waits for the next post, or for the tail rule in captureLoop().
     readHandle = previousHandle_;
     readPostUs = previousPostUs_;
     previousHandle_ = handle;
     previousPostUs_ = elapsedUs;
+    readPts = previousPts_;
+    previousPts_ = selectedPts;
   }
   // @ref LLP 0023#agent-protocol-3 — one copy for every role that takes the post
   // Each role paces itself, so the copy runs at the highest rate of the active roles.
   bool take[kRoleCount] = {};
   bool anyTaken = false;
   if (readHandle) {
-    std::lock_guard<std::mutex> guard(pacerMutex_);
+    std::unique_lock<std::mutex> guard(pacerMutex_, std::defer_lock);
+    if (!immediatePacer.owns_lock()) guard.lock();
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
       if (!state.active.load()) continue;
@@ -537,16 +566,20 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
       anyTaken |= take[role];
     }
   }
-  if (lag) {
+  uint64_t postSequence = 0;
+  if (lag || immediateTail(mode)) {
     {
       std::lock_guard<std::mutex> guard(asyncMutex_);
-      tail_.post(handle, elapsedUs);
+      postSequence = tail_.post(handle, elapsedUs);
+      tailGenerations_ = selectedGenerations;
+      tailPts_ = selectedPts;
       if (mode == ReadMode::LagAsync && anyTaken) {
         // captureLoop() copies the frame, so the post does not wait for the read. A newer
         // request replaces one that it has not taken, for the roles of both.
         if (asyncHandle_) asyncReplaced_++;
         asyncHandle_ = readHandle;
-        asyncPts_ = nextPts();
+        asyncPts_ = readPts;
+        asyncGenerations_ = selectedGenerations;
         asyncPostUs_ = readPostUs;
         for (int role = 0; role < kRoleCount; role++) asyncTake_[role] |= take[role];
       }
@@ -556,25 +589,37 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   }
   if (!anyTaken) return;
   PendingFrame pending;
+  pending.ptsUs = readPts;
+  pending.generations = selectedGenerations;
   std::string error;
   if (!readFrame(readHandle, pending.frame, error)) {
     if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
     return;
   }
-  pending.ptsUs = nextPts();
   pending.postUs = readPostUs;
   captured_++;
-  deliver(pending, take);
+  auto queued = deliver(pending, take);
+  if (immediatePacer.owns_lock() && postSequence) {
+    for (int role = 0; role < kRoleCount; role++)
+      if (queued[role]) roles_[role].tailSequence = postSequence;
+  }
+}
+
+std::array<uint64_t, kRoleCount> Agent::generations() {
+  std::lock_guard<std::mutex> guard(encodeMutex_);
+  std::array<uint64_t, kRoleCount> out{};
+  for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) out[role] = roles_[role].generation;
+  return out;
 }
 
 // Queues one captured frame for every active role that took it.
-void Agent::deliver(PendingFrame& pending, const bool (&take)[kRoleCount]) {
-  bool queued[kRoleCount] = {};
+std::array<bool, kRoleCount> Agent::deliver(PendingFrame& pending, const bool (&take)[kRoleCount]) {
+  std::array<bool, kRoleCount> queued{};
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
-      if (!take[role] || !state.active) continue;
+      if (!take[role] || !state.active || state.generation != pending.generations[role]) continue;
       if (state.pending.size() >= kMaxPendingFrames) {
         droppedBusy_++;
         state.queueFull++;
@@ -587,18 +632,20 @@ void Agent::deliver(PendingFrame& pending, const bool (&take)[kRoleCount]) {
   }
   for (int role = 0; role < kRoleCount; role++)
     if (queued[role]) roles_[role].wake.notify_one();
+  return queued;
 }
 
 // The tail rule: no post came after the last one, so no post reads its frame. Every active role
 // gets it within its pacing budget, replacing an old pending frame if its queue is full.
-bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount]) {
+bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount], std::array<uint64_t, kRoleCount> generations, uint64_t pts) {
   PendingFrame pending;
+  pending.generations = generations;
+  pending.ptsUs = pts;
   std::string error;
   if (!readFrame(handle, pending.frame, error)) {
     if (captureErrors_++ % 300 == 0) logLine("tail capture failed: %s", error.c_str());
     return false;
   }
-  pending.ptsUs = nextPts();
   captured_++;
   pending.postUs = postUs;
   lagTails_++;
@@ -607,7 +654,7 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
-      if (!take[role] || !state.active) continue;
+      if (!take[role] || !state.active || state.generation != pending.generations[role]) continue;
       if (state.pending.size() >= kMaxPendingFrames) {
         state.pending.pop_front();
         state.queueFull++;
@@ -620,6 +667,36 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
   for (int role = 0; role < kRoleCount; role++)
     if (queued[role]) roles_[role].wake.notify_one();
   return true;
+}
+
+// A paced-out post still owns an idle deadline. Lag reads use this same
+// scheduling, but keep the expensive CPU read outside the post's pacer lock.
+void Agent::captureTail(LagTail::Request request, int64_t nowUs, std::array<uint64_t, kRoleCount> selectedGenerations, uint64_t pts) {
+  if (!pts) { pts = nextPts(); selectedGenerations = generations(); }
+  ReadMode mode = effectiveReadMode();
+  if (mode != ReadMode::Lag && mode != ReadMode::LagAsync && !immediateTail(mode)) return;
+  bool take[kRoleCount] = {};
+  bool anyTaken = false;
+  std::unique_lock<std::mutex> pacerGuard(pacerMutex_);
+  {
+    std::lock_guard<std::mutex> tailGuard(asyncMutex_);
+    for (int role = 0; role < kRoleCount; role++) {
+      RoleState& state = roles_[role];
+      if (!state.active || state.tailSequence == request.sequence) continue;
+      take[role] = tail_.pace(request, state.pacer, nowUs, state.fps.load());
+      anyTaken |= take[role];
+    }
+  }
+  if (!immediateTail(mode)) pacerGuard.unlock();
+  if (!anyTaken) return;
+  if (!deliverTail(request.handle, request.postUs, take, selectedGenerations, pts)) {
+    std::lock_guard<std::mutex> tailGuard(asyncMutex_);
+    tail_.retry(request, int64_t(clockUs()));
+    return;
+  }
+  if (!pacerGuard.owns_lock()) pacerGuard.lock();
+  for (int role = 0; role < kRoleCount; role++)
+    if (take[role]) roles_[role].tailSequence = request.sequence;
 }
 
 // Lag read: copies the frame of the post before on its own thread (lag + async), and the last
@@ -639,6 +716,7 @@ void Agent::captureLoop() {
   for (;;) {
     uint32_t handle = 0;
     uint64_t ptsUs = 0;
+    std::array<uint64_t, kRoleCount> selectedGenerations{};
     int64_t postUs = -1;
     bool take[kRoleCount] = {};
     std::optional<LagTail::Request> tail;
@@ -653,6 +731,8 @@ void Agent::captureLoop() {
         if (tail) {
           handle = tail->handle;
           postUs = tail->postUs;
+          ptsUs = tailPts_;
+          selectedGenerations = tailGenerations_;
           asyncHandle_ = 0;
           for (bool& role : asyncTake_) role = false;
           break;
@@ -660,6 +740,7 @@ void Agent::captureLoop() {
         if (asyncHandle_) {
           handle = asyncHandle_;
           ptsUs = asyncPts_;
+          selectedGenerations = asyncGenerations_;
           postUs = asyncPostUs_;
           for (int role = 0; role < kRoleCount; role++) {
             take[role] = asyncTake_[role];
@@ -686,35 +767,11 @@ void Agent::captureLoop() {
       stats.maybeLog(anyActive, readModeName(effectiveReadMode()), renderThread_.load());
       if (!anyActive || (!handle && !tail)) continue;
       if (tail) {
-        ReadMode mode = effectiveReadMode();
-        if (mode == ReadMode::Lag || mode == ReadMode::LagAsync) {
-          bool anyTaken = false;
-          {
-            // Match the post's pacer -> async lock order after releasing the wait lock.
-            // Keep the posts' try-lock free so a final post cannot lose its handle.
-            std::lock_guard<std::mutex> pacerGuard(pacerMutex_);
-            std::lock_guard<std::mutex> tailGuard(asyncMutex_);
-            int64_t nowUs = int64_t(clockUs());
-            for (int role = 0; role < kRoleCount; role++) {
-              RoleState& state = roles_[role];
-              if (!state.active || state.tailSequence == tail->sequence) continue;
-              take[role] = tail_.pace(*tail, state.pacer, nowUs, state.fps.load());
-              anyTaken |= take[role];
-            }
-          }
-          if (anyTaken) {
-            if (!deliverTail(handle, postUs, take)) {
-              retryTail();
-            } else {
-              std::lock_guard<std::mutex> pacerGuard(pacerMutex_);
-              for (int role = 0; role < kRoleCount; role++)
-                if (take[role]) roles_[role].tailSequence = tail->sequence;
-            }
-          }
-        }
+        captureTail(*tail, int64_t(clockUs()), selectedGenerations, ptsUs);
         continue;
       }
       PendingFrame pending;
+      pending.generations = selectedGenerations;
       std::string error;
       if (!readFrame(handle, pending.frame, error)) {
         if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
@@ -754,14 +811,15 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, std::string& error) {
 }
 
 bool Agent::captureNow(PendingFrame& out) {
+  out.ptsUs = nextPts();
+  out.generations = generations();
   uint32_t handle = lastPostedHandle(g_);
   if (!handle) return false;
   std::string error;
   if (!readFrame(handle, out.frame, error)) {
-    logLine("on-demand capture failed: %s", error.c_str());
+    if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.c_str());
     return false;
   }
-  out.ptsUs = nextPts();
   captured_++;
   return true;
 }
@@ -829,7 +887,8 @@ void Agent::encoderLoop(int role) {
         canvasHeight = state.canvasHeight;
         while (!state.pending.empty()) {  // Keep only the newest frame.
           if (havePending) stats.superseded++;
-          pending = std::move(state.pending.front());
+          if (!havePending || state.pending.front().ptsUs > pending.ptsUs)
+            pending = std::move(state.pending.front());
           state.pending.pop_front();
           havePending = true;
         }
@@ -857,6 +916,10 @@ void Agent::encoderLoop(int role) {
       }
       // A frame that a post or the capture thread captured while this thread captured a newer
       // one on demand is older than the last encoded frame; consumers need increasing timestamps.
+      {
+        std::lock_guard<std::mutex> guard(encodeMutex_);
+        if (!state.active || state.generation != generation || pending.generations[role] != generation) continue;
+      }
       if (pending.ptsUs <= lastEncodedPts) {
         stats.stale++;
         if (forceKey) {
@@ -1012,6 +1075,25 @@ void Agent::sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint
                        uint32_t fps, const uint8_t* payload, size_t length, uint64_t ptsUs,
                        bool droppable) {
   if (length > kMaxPayloadBytes) {
+    int requestRole = -1;
+    {
+      std::lock_guard<std::mutex> guard(outputMutex_);
+      Connection* connection = find(generation);
+      if (!connection) return;
+      if (flags == kKeyFrame || flags == kFrame) {
+        int role = connection->role < 0 ? kRoleStream : connection->role;
+        connection->dropUntilKey = true;
+        connection->keyAfterDrain = connection->outputBytes > kMaxQueuedOutputBytes[role] / 2;
+        if (!connection->keyAfterDrain) requestRole = role;
+      }
+    }
+    if (requestRole >= 0) {
+      std::lock_guard<std::mutex> guard(encodeMutex_);
+      if (roles_[requestRole].generation == generation) {
+        roles_[requestRole].keyNeededByOutput = true;
+        roles_[requestRole].wake.notify_one();
+      }
+    }
     logLine("dropping an oversized %zu byte record", length);
     return;
   }
@@ -1236,9 +1318,8 @@ void Agent::accept() {
   logLine("consumer connected; native %dx%d", width, height);
 }
 
-// @ref LLP 0023#agent-protocol-3 — a consumer replaces only the consumer of its own role
-// The connection's first 'S' gives it its role. A consumer of that role that was there
-// before gets a replaced record and closes; the other role goes on.
+// @ref LLP 0023#agent-protocol-3 — preserve the first consumer of each role
+// A new consumer of an occupied role closes; the owner and the other role go on.
 void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
   int role = connection.requestedRole;
   uint64_t generation = connection.generation;
@@ -1248,10 +1329,9 @@ void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
     previous = roles_[role].generation;
   }
   if (previous != 0 && previous != generation) {
-    if (Connection* replaced = find(previous)) {
-      sendReplaced(*replaced);
-      disconnect(previous, "replaced by a new consumer");
-    }
+    sendReplaced(connection);
+    disconnect(generation, "capture role already in use");
+    return;
   }
   Connection* self = find(generation);
   if (!self) return;

@@ -23,9 +23,13 @@ await $`./build/gfxstream-startup-test`;
 
 const staticFrameFlags = process.platform === "darwin" ? ["-framework", "CoreVideo"] : [];
 {
-  await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -I tests/fixtures/agent-gum tests/agent-static-reconnect.test.cpp ${staticFrameFlags} -o build/agent-static-reconnect-test`;
+  await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -DTEST_CAPTURE_ROLES -I tests/fixtures/agent-gum tests/agent-static-reconnect.test.cpp ${staticFrameFlags} -o build/agent-static-reconnect-test`;
   await $`./build/agent-static-reconnect-test`;
 }
+
+const frameFlags = process.platform === "darwin" ? ["-framework", "CoreVideo"] : [];
+await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -I tests/fixtures/agent-gum tests/agent-tail.test.cpp ${frameFlags} -o build/agent-tail-test`;
+await $`./build/agent-tail-test`;
 
 if (process.platform === "darwin" && process.arch === "arm64") {
   for (const test of ["videotoolbox", "videotoolbox-letterbox"]) {
