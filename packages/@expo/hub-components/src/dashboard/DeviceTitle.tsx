@@ -1,5 +1,5 @@
 import { Content, Description, Root, Title, Trigger } from "@radix-ui/react-dialog";
-import { type CSSProperties, type ReactNode, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
 
 import { type ConnectionStatus, type DeviceScreenRecordingStatus } from "@expo/hub-client";
 import {
@@ -147,56 +147,45 @@ export function DeviceTitle({
     </span>
   );
 
-  if (status === "streaming" && renderingOnCpu) {
-    return <CpuRenderingTitle name={name} onToggleId={toggleId} recordingLabel={recordingLabel} />;
-  }
-
-  const appearance = STATUS_APPEARANCE[status];
   return (
-    <Button
-      theme="tertiary"
-      size={DEVICE_TITLE_SIZE}
-      onClick={toggleId}
-      leftSlot={name}
-      rightSlot={
-        <>
-          <StatusDot tone={appearance.tone} size={STATUS_DOT_SIZE} ring pulse={appearance.pulse} />
-          <StatusLabel appearance={appearance} />
-          {recordingLabel}
-        </>
-      }
-      style={{
-        ...PILL_STYLE,
-        gap: 6,
-        paddingInline: PILL_INSET,
-        borderWidth: 0.5,
-        borderColor: border.default,
-        borderRadius: radius.full,
-      }}
+    <TitlePill
+      name={name}
+      onToggleId={toggleId}
+      recordingLabel={recordingLabel}
+      status={status}
+      cpuWarning={status === "streaming" && renderingOnCpu}
     />
   );
 }
 
 /**
- * The pill of a live stream that renders on the CPU. The name keeps its own
- * button, and the status is a second button that opens a non-modal popover.
+ * Keep the name button mounted as the renderer probe updates. A CPU warning
+ * adds a second button for the status that opens a non-modal popover.
  * Radix's trigger gives it `aria-haspopup`, `aria-expanded` and `aria-controls`;
  * Escape and a click outside close the popover, and Escape returns the focus.
  */
 // @ref LLP 0024#warning — the status pill carries the warning; a recommendation only
-function CpuRenderingTitle({
+function TitlePill({
   name,
   onToggleId,
   recordingLabel,
+  status,
+  cpuWarning,
 }: {
   name: ReactNode;
   onToggleId: () => void;
   recordingLabel: ReactNode;
+  status: ConnectionStatus;
+  cpuWarning: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const reducedMotion = usePrefersReducedMotion();
+  const appearance = STATUS_APPEARANCE[status];
+  useEffect(() => {
+    if (!cpuWarning) setOpen(false);
+  }, [cpuWarning]);
   return (
-    <Root open={open} onOpenChange={setOpen} modal={false}>
+    <Root open={cpuWarning && open} onOpenChange={setOpen} modal={false}>
       <div
         style={{
           ...PILL_STYLE,
@@ -213,52 +202,68 @@ function CpuRenderingTitle({
           size={DEVICE_TITLE_SIZE}
           onClick={onToggleId}
           leftSlot={name}
+          rightSlot={
+            !cpuWarning && (
+              <>
+                <StatusDot
+                  tone={appearance.tone}
+                  size={STATUS_DOT_SIZE}
+                  ring
+                  pulse={appearance.pulse}
+                />
+                <StatusLabel appearance={appearance} />
+                {recordingLabel}
+              </>
+            )
+          }
           style={{
             ...SEGMENT_STYLE,
             flex: "0 1 auto",
             minWidth: 0,
-            paddingInline: `${PILL_INSET}px ${SPLIT_INSET}px`,
+            paddingInline: cpuWarning ? `${PILL_INSET}px ${SPLIT_INSET}px` : PILL_INSET,
           }}
         />
-        <Trigger asChild>
-          <Button
-            theme="tertiary"
-            size={DEVICE_TITLE_SIZE}
-            aria-label={CPU_RENDERING_STATUS_LABEL}
-            rightSlot={
-              <>
-                <StatusDot
-                  tone={CPU_RENDERING_APPEARANCE.tone}
-                  size={STATUS_DOT_SIZE}
-                  ring
-                  pulse={false}
-                />
-                <StatusLabel appearance={CPU_RENDERING_APPEARANCE} />
-                <SmallChevronDownIcon
-                  color={icon.warning}
-                  style={{
-                    flexShrink: 0,
-                    // Points up while the details are open.
-                    transform: open ? "rotate(180deg)" : "rotate(0deg)",
-                    transition: reducedMotion ? undefined : "transform 150ms ease",
-                  }}
-                />
-              </>
-            }
-            style={{
-              ...SEGMENT_STYLE,
-              flexShrink: 0,
-              paddingInline: `${SPLIT_INSET}px ${recordingLabel ? SPLIT_INSET : PILL_INSET}px`,
-            }}
-          />
-        </Trigger>
-        {recordingLabel && (
+        {cpuWarning && (
+          <Trigger asChild>
+            <Button
+              theme="tertiary"
+              size={DEVICE_TITLE_SIZE}
+              aria-label={CPU_RENDERING_STATUS_LABEL}
+              rightSlot={
+                <>
+                  <StatusDot
+                    tone={CPU_RENDERING_APPEARANCE.tone}
+                    size={STATUS_DOT_SIZE}
+                    ring
+                    pulse={false}
+                  />
+                  <StatusLabel appearance={CPU_RENDERING_APPEARANCE} />
+                  <SmallChevronDownIcon
+                    color={icon.warning}
+                    style={{
+                      flexShrink: 0,
+                      // Points up while the details are open.
+                      transform: open ? "rotate(180deg)" : "rotate(0deg)",
+                      transition: reducedMotion ? undefined : "transform 150ms ease",
+                    }}
+                  />
+                </>
+              }
+              style={{
+                ...SEGMENT_STYLE,
+                flexShrink: 0,
+                paddingInline: `${SPLIT_INSET}px ${recordingLabel ? SPLIT_INSET : PILL_INSET}px`,
+              }}
+            />
+          </Trigger>
+        )}
+        {cpuWarning && recordingLabel && (
           <span style={{ display: "flex", paddingInline: `${SPLIT_INSET}px ${PILL_INSET}px` }}>
             {recordingLabel}
           </span>
         )}
         {/* Mounted only while open: there is no exit animation to wait for. */}
-        {open && (
+        {cpuWarning && open && (
           <Content
             style={{
               position: "absolute",

@@ -99,7 +99,7 @@ afterEach(async () => {
   restoreGlobals();
 });
 
-async function renderPill({ reducedMotion = false } = {}) {
+async function renderPill({ reducedMotion = false, renderingOnCpu = true } = {}) {
   dom = new Window();
   const prefersReducedMotion = (query: string) => ({
     matches: reducedMotion && query === "(prefers-reduced-motion: reduce)",
@@ -135,7 +135,9 @@ async function renderPill({ reducedMotion = false } = {}) {
   dom.document.body.append(container, outside);
   root = createRoot(container as unknown as HTMLDivElement);
   await act(async () =>
-    root!.render(<DeviceTitle device={DEVICE} status="streaming" renderingOnCpu />),
+    root!.render(
+      <DeviceTitle device={DEVICE} status="streaming" renderingOnCpu={renderingOnCpu} />,
+    ),
   );
   const status = container.querySelector("button[aria-haspopup]") as unknown as HTMLButtonElement;
   const name = container.querySelector("button:not([aria-haspopup])") as unknown as HTMLElement;
@@ -146,6 +148,28 @@ async function renderPill({ reducedMotion = false } = {}) {
 }
 
 describe("the CPU rendering popover", () => {
+  test("keeps the name button and keyboard focus when the CPU warning arrives or clears", async () => {
+    const { dom, container, name, dialog } = await renderPill({ renderingOnCpu: false });
+    name.focus();
+    expect(dom.document.activeElement === (name as unknown)).toBe(true);
+
+    for (const renderingOnCpu of [true, false]) {
+      await act(async () =>
+        root!.render(
+          <DeviceTitle device={DEVICE} status="streaming" renderingOnCpu={renderingOnCpu} />,
+        ),
+      );
+      expect(container.querySelector("button:not([aria-haspopup])") === (name as unknown)).toBe(
+        true,
+      );
+      expect(dom.document.activeElement === (name as unknown)).toBe(true);
+      expect(dialog()).toBeNull();
+      // The still-focused name button retains its original action.
+      await act(async () => name.click());
+      expect(name.textContent).toContain(renderingOnCpu ? DEVICE.id : DEVICE.name);
+    }
+  });
+
   test("turns the chevron up while the details are open, and down again when they close", async () => {
     const { dom, status, dialog, chevron } = await renderPill();
     expect(chevron().style.transform).toBe("rotate(0deg)");
