@@ -80,6 +80,7 @@ import {
   GPU_CAPTURE_REPLACED_CODE,
   GpuCaptureReplacedError,
   GpuCaptureUnavailableError,
+  GpuCaptureMissingAgentError,
 } from "./gpu-session.ts";
 import { loadDeviceGrid } from "./device-grid.ts";
 import { getHardwareEncoderError } from "./h264-encoder.ts";
@@ -3174,7 +3175,7 @@ export function createRouter(
       }
 
       try {
-        // An explicit choice takes the agent back from another consumer.
+        // An explicit choice retries capture ownership without evicting an existing owner.
         if (streamMode === "emulator-capture") captureTakenOver.delete(serial);
         const app = await switchStreamMode(serial, streamMode, grpcImageMode, inputSource, encoder);
         return Response.json(streamModeResponse(serial, app));
@@ -3183,11 +3184,7 @@ export function createRouter(
           return streamModeConflictResponse(err);
         }
         // A socket that a killed emulator left behind answers nothing: say why, not ECONNREFUSED.
-        if (
-          streamMode === "emulator-capture" &&
-          err instanceof GpuCaptureUnavailableError &&
-          !(err instanceof GpuCaptureReplacedError)
-        ) {
+        if (streamMode === "emulator-capture" && err instanceof GpuCaptureMissingAgentError) {
           return streamModeUnavailableResponse(
             new Error(emulatorCaptureMissingAgent(serial, defaults.emulatorCapture)),
           );

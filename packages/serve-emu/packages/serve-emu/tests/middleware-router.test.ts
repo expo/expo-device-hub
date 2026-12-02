@@ -9,6 +9,8 @@ import {
   GPU_CAPTURE_REPLACED_CODE,
   GpuCaptureReplacedError,
   GpuCaptureUnavailableError,
+  GpuCaptureMissingAgentError,
+  GpuCaptureBusyError,
 } from "../src/gpu-session.ts";
 import { ControlInputQueue } from "../src/control-input-queue.ts";
 import {
@@ -2072,7 +2074,7 @@ describe("createRouter emulator capture", () => {
         ...dependencies,
         createApp: async (options) => {
           if (options.streamMode === "emulator-capture")
-            throw new GpuCaptureUnavailableError("connect ECONNREFUSED");
+            throw new GpuCaptureMissingAgentError("connect ECONNREFUSED");
           return createApp(options);
         },
       },
@@ -2084,6 +2086,39 @@ describe("createRouter emulator capture", () => {
       );
       expect(refused.ok).toBe(false);
       expect(JSON.stringify(await responseJson(refused))).toContain("Restart it.");
+    } finally {
+      await router.stopAll();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    new GpuCaptureBusyError(),
+    new GpuCaptureUnavailableError("timed out waiting for decodable H.264 output"),
+  ])("explicit capture preserves the actual failure: %s", async (failure) => {
+    const directory = await withAgentSocket();
+    const state = twoEmulators();
+    const dependencies = routerDependencies(state);
+    const createApp = dependencies.createApp!;
+    const router = createRouter(
+      { emulatorCapture: { socketDirectory: directory, missingAgentReason: "Restart it." } },
+      {
+        ...dependencies,
+        createApp: async (options) => {
+          if (options.streamMode === "emulator-capture") throw failure;
+          return createApp(options);
+        },
+      },
+    );
+    try {
+      await streamMode(router, "emulator-5554");
+      const response = await router.handleRequest(
+        put("/api/stream-mode?device=emulator-5554", { mode: "emulator-capture" }),
+      );
+      expect(response.status).toBe(503);
+      const body = JSON.stringify(await responseJson(response));
+      expect(body).toContain(failure.message);
+      expect(body).not.toContain("Restart it.");
     } finally {
       await router.stopAll();
       await rm(directory, { recursive: true, force: true });

@@ -26,7 +26,7 @@ enum RecordFlags : uint32_t {
   kHello = 2,       // Native display size; payload is a JSON object.
   kConfigured = 3,  // Stream settings in effect; width and height are the stream size.
   kResized = 4,     // Native display size changed; a kConfigured record follows.
-  kReplaced = 5,    // Sent to a consumer that a new consumer replaces, just before the close.
+  kReplaced = 5,    // Ownership unavailable; legacy agents used this for consumer replacement.
 };
 
 // Commands from the consumer: 'K' requests a keyframe. 'S' is followed by three

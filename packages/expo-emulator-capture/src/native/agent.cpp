@@ -147,7 +147,6 @@ class Agent {
   void accept();
   void readCommands();
   void flushOutput();
-  void sendReplaced();
   void disconnect(const char* reason);
   void sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint32_t height,
                   uint32_t fps, const uint8_t* payload, size_t length, uint64_t ptsUs = 0,
@@ -259,10 +258,10 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     return;
   }
   PendingFrame pending;
-  pending.ptsUs = nextPts(); // Timestamp selection, never completion of a slow copy.
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     if (!active_) return;
+    pending.ptsUs = nextPts(); // Serialize selection with on-demand reads.
     pending.generation = generation_;
     finalHandle_ = handle;
     finalPts_ = pending.ptsUs;
@@ -334,12 +333,15 @@ uint64_t Agent::nextPts() {
 }
 
 bool Agent::captureNow(PendingFrame& out) {
-  out.ptsUs = nextPts();
+  uint32_t handle;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
+    if (!pending_.empty() || finalPostPending_) return false;
+    handle = lastPostedHandle(g_);
+    if (finalHandle_ && handle != finalHandle_) return false;
+    out.ptsUs = nextPts();
     out.generation = generation_;
   }
-  uint32_t handle = lastPostedHandle(g_);
   if (!handle) return false;
   std::string error;
   if (!frames_->capture(handle, out.frame, error)) {
@@ -656,6 +658,8 @@ void Agent::accept() {
   int noPipe = 1;
   setsockopt(next, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, sizeof(noPipe));
 #endif
+  // Drain bounded pending commands so a close behind K/R is visible before a reconnect.
+  for (int batch = 0; batch < 2 && client_ >= 0; batch++) readCommands();
   if (client_ >= 0) {
     // First consumer keeps ownership. Tell the rejected peer before closing it.
     uint8_t bytes[kHeaderBytes];
@@ -809,31 +813,6 @@ void Agent::flushOutput() {
       keyNeededByOutput_ = true;
       encodeWake_.notify_one();
     }
-  }
-}
-
-// @ref LLP 0020#socket-protocol — a replaced consumer learns why it closes
-// Tells the current consumer that a new one replaces it, so that it does not take the agent
-// back at once: two consumers would otherwise replace each other in a loop. Best effort on the
-// non-blocking socket: it finishes a partly sent record first, and a consumer that stopped
-// reading gets only the close.
-void Agent::sendReplaced() {
-  std::vector<uint8_t> bytes;
-  {
-    std::lock_guard<std::mutex> guard(outputMutex_);
-    if (outputOffset_ > 0 && !output_.empty())
-      bytes.assign(output_.front().bytes.begin() + ptrdiff_t(outputOffset_),
-                   output_.front().bytes.end());
-  }
-  size_t start = bytes.size();
-  bytes.resize(start + kHeaderBytes);
-  encodeHeader(bytes.data() + start, 0, 0, kReplaced, 0, 0, 0);
-  size_t sent = 0;
-  while (sent < bytes.size()) {
-    ssize_t n = send(client_, bytes.data() + sent, bytes.size() - sent, kSendFlags);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return;
-    sent += size_t(n);
   }
 }
 

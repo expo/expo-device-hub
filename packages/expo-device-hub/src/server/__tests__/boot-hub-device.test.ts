@@ -14,6 +14,7 @@ import type {
 import { bootHubDevice, shutdownHubDevice, type EmulatorCameraFeeds } from "../device-actions";
 
 const calls: string[] = [];
+let reservedPorts: ReadonlySet<number> | undefined;
 const signals: { pid: number; signal: string | number | undefined }[] = [];
 let killSpy: ReturnType<typeof spyOn<typeof process, "kill">>;
 
@@ -45,7 +46,8 @@ const androidUtils = await import("@expo/hub-android-utils");
 
 mock.module("@expo/hub-android-utils", () => ({
   ...androidUtils,
-  freeEmulatorPort: async () => {
+  freeEmulatorPort: async (_list?: unknown, reserved?: ReadonlySet<number>) => {
+    reservedPorts = reserved;
     calls.push("freeEmulatorPort");
     return { value: scenario.port, error: null };
   },
@@ -339,4 +341,18 @@ describe("shutdownHubDevice", () => {
     expect(calls).toEqual(["shutdownDevice emulator-5560"]);
     expect(result.ok).toBe(false);
   });
+});
+
+test("a spawned process keeps its port reserved until it exits", async () => {
+  let exited!: (exit: EmulatorExit) => void;
+  scenario.exited = new Promise((resolve) => {
+    exited = resolve;
+  });
+  const result = await bootHubDevice(bootRequest(), cameraFeeds());
+  expect(result.ok).toBe(true);
+  expect(reservedPorts?.has(scenario.port!)).toBe(true);
+  exited({ code: 0, signal: null, error: null });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(reservedPorts?.has(scenario.port!)).toBe(false);
 });
