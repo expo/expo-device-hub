@@ -123,14 +123,22 @@ test("the iOS device hook refreshes on reconnect and drops a backgrounded permis
       for (const tick of [...intervals.values()]) tick();
     });
   expect(permissionReads()).toBe(before);
-  await act(async () => {
-    channel.onclose?.();
-    await new Promise((resolve) => setTimeout(resolve, 1600));
-  });
-  const reconnected = sockets.filter((socket) => socket.url.endsWith("/exec-ws")).at(-1)!;
-  expect(reconnected).not.toBe(channel);
-  await act(async () => reconnected.reply({ ready: true }));
+  async function reconnect(previous: Socket) {
+    await act(async () => {
+      previous.onclose?.();
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+    });
+    const connected = sockets.filter((socket) => socket.url.endsWith("/exec-ws")).at(-1)!;
+    expect(connected).not.toBe(previous);
+    await act(async () => connected.reply({ ready: true }));
+    return connected;
+  }
+  const reconnected = await reconnect(channel);
+  expect(permissionReads()).toBe(before);
+  await act(async () => client.refreshPermissions());
   expect(permissionReads()).toBe(before + 1);
+  await reconnect(reconnected);
+  expect(permissionReads()).toBe(before + 2);
   expect(client.permissions?.[0].state).toBe("denied");
 
   await act(async () => appEvents[0].listeners.get("foreground-clear")?.());
@@ -143,5 +151,5 @@ test("the iOS device hook refreshes on reconnect and drops a backgrounded permis
   });
   expect(actions).not.toContain("permissions.set");
   expect(actions).not.toContain("permissions.resetAll");
-  expect(permissionReads()).toBe(before + 1);
+  expect(permissionReads()).toBe(before + 2);
 });

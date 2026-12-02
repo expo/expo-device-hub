@@ -2638,16 +2638,18 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     backend: permissionsBackend,
   });
   const refreshAppPermissions = appPermissions.refreshPermissions;
+  const shouldRefreshPermissions =
+    appPermissions.permissions !== null || appPermissions.permissionsPending.size > 0;
   // @ref LLP 0013#app-permissions — recover pending writes on reconnect even with the inspector closed
   useEffect(() => {
-    if (!active || !permissionsBackend || !foregroundApp?.id) return;
+    if (!shouldRefreshPermissions) return;
     const stop = controlSocket?.onConnectionChange((ready) => {
       if (ready) refreshAppPermissions();
     });
     return () => {
       stop?.();
     };
-  }, [active, permissionsBackend, foregroundApp?.id, refreshAppPermissions, controlSocket]);
+  }, [shouldRefreshPermissions, refreshAppPermissions, controlSocket]);
 
   useEffect(() => {
     setEventLogState(createIosEventLogState());

@@ -271,8 +271,8 @@ An older serve-sim without normalized permission readback reports an update erro
 The iOS inspector keeps the Permissions section and its expanded state while
 the connection starts. The Hub and standalone preview clear the app target on a
 serve-sim `foreground-clear` event ([LLP 0003](0003-serve-sim-http-api.spec.md#routes)). The Hub
-refreshes after reconnect when it has a foreground app, even with the inspector
-closed, so it can recover pending writes. [observed: `useIosDevice.ts`;
+refreshes after reconnect when the foreground app has loaded rows or pending
+writes, even with the inspector closed. [observed: `useIosDevice.ts`;
 `packages/@expo/hub-components/src/dashboard/InspectorSections.tsx`; serve-sim
 `src/client/client.tsx`]
 

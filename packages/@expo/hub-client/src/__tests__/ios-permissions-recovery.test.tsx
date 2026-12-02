@@ -32,6 +32,16 @@ afterEach(async () => {
   await act(async () => renderer?.unmount());
 });
 
+test.each(["", "invalid JSON"])("iOS permissions report invalid stdout (%j)", async (stdout) => {
+  const backend = iosPermissionsBackend(
+    async () => ({ exitCode: 0, stdout, stderr: "" }),
+    "device",
+  );
+  await expect(backend.list("app")).rejects.toThrow(
+    "Invalid iOS permissions response. Update serve-sim on the host.",
+  );
+});
+
 test("a slow permission reset keeps controls pending through the host deadline and readback", async () => {
   const { runHostAction } = await import("../exec-ws");
   const calls: string[] = [];

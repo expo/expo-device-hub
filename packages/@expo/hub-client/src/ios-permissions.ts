@@ -35,7 +35,14 @@ export function iosPermissionsBackend(run: RunHostAction, udid: string): Permiss
     return result.stdout;
   }
   async function list(bundleId: string) {
-    return parseIosPermissions(JSON.parse(await action("permissions.list", { bundleId })));
+    const stdout = await action("permissions.list", { bundleId });
+    let payload: unknown;
+    try {
+      payload = JSON.parse(stdout);
+    } catch {
+      return parseIosPermissions(null);
+    }
+    return parseIosPermissions(payload);
   }
   return {
     list,
