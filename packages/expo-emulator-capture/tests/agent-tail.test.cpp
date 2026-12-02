@@ -47,36 +47,36 @@ int main() {
   auto* reads = source.get();
   capture.frames_ = std::move(source);
   capture.readMode_ = ReadMode::Post;
-  capture.roles_[0].active = true;
-  capture.roles_[0].fps = 60;
-  capture.roles_[1].active = true;
-  capture.roles_[1].fps = 30;
+  // Every consumer slot is active: even slots at 60 FPS, odd slots at 30 FPS, as two Hubs that
+  // each stream and record. One read serves them all.
+  for (int slot = 0; slot < kMaxConsumers; slot++) {
+    capture.slots_[slot].active = true;
+    capture.slots_[slot].fps = slot % 2 ? 30 : 60;
+  }
   capture.onPost(1, true);
   assert(reads->handles == std::vector<uint32_t>{1});
-  assert(capture.roles_[0].pending.size() == 1);
-  assert(capture.roles_[1].pending.size() == 1);
-  // Both roles have just used their budget. The final update arrives before
+  for (auto& slot : capture.slots_) assert(slot.pending.size() == 1);
+  // Every slot has just used its budget. The final update arrives before
   // either deadline, and the display then becomes still.
-  for (auto& role : capture.roles_) role.pacer.nextUs = double(capture.clockUs() + 1'000'000);
+  for (auto& slot : capture.slots_) slot.pacer.nextUs = double(capture.clockUs() + 1'000'000);
   capture.onPost(2, true);
   assert(reads->handles.size() == 1);
   assert(capture.tail_.pending() && "a paced-out final post must schedule a tail read");
   auto final = capture.tail_.takeIfDue(int64_t(capture.clockUs()) + LagTail::delayUs);
   assert(final && final->handle == 2);
-  int64_t budgetAt = int64_t(capture.roles_[1].pacer.nextUs);
+  int64_t budgetAt = int64_t(capture.slots_[1].pacer.nextUs);
   capture.captureTail(*final, final->postUs + LagTail::delayUs);
   assert(reads->handles.size() == 1 && capture.tail_.pending());
   auto due = capture.tail_.takeIfDue(budgetAt);
   assert(due && due->handle == 2);
   capture.captureTail(*due, budgetAt);
   assert((reads->handles == std::vector<uint32_t>{1, 2}));
-  assert(capture.roles_[0].pending.back().frame.width == 2);
-  assert(capture.roles_[1].pending.back().frame.width == 2);
+  for (auto& slot : capture.slots_) assert(slot.pending.back().frame.width == 2);
 
   // An accepted post must not be sent twice when its idle deadline expires.
-  for (auto& role : capture.roles_) {
-    role.pending.clear();
-    role.pacer.nextUs = 0;
+  for (auto& slot : capture.slots_) {
+    slot.pending.clear();
+    slot.pacer.nextUs = 0;
   }
   capture.onPost(3, true);
   auto accepted = capture.tail_.takeIfDue(int64_t(capture.clockUs()) + LagTail::delayUs);
@@ -84,28 +84,30 @@ int main() {
   size_t copies = reads->handles.size();
   capture.captureTail(*accepted, accepted->postUs + LagTail::delayUs);
   assert(reads->handles.size() == copies && !capture.tail_.pending());
-  for (auto& role : capture.roles_) assert(role.pending.size() == 1);
+  for (auto& slot : capture.slots_) assert(slot.pending.size() == 1);
 
-  // Only the slower role needs the tail; the stream must not get a duplicate.
-  for (auto& role : capture.roles_) role.pending.clear();
-  capture.roles_[0].pacer.nextUs = 0;
-  capture.roles_[1].pacer.nextUs = double(capture.clockUs() + 1'000'000);
-  budgetAt = int64_t(capture.roles_[1].pacer.nextUs);
+  // Only the slower slots need the tail; the faster slots must not get a duplicate.
+  for (auto& slot : capture.slots_) slot.pending.clear();
+  const double slowBudget = double(capture.clockUs() + 1'000'000);
+  for (int slot = 0; slot < kMaxConsumers; slot++)
+    capture.slots_[slot].pacer.nextUs = slot % 2 ? slowBudget : 0;
+  budgetAt = int64_t(slowBudget);
   capture.onPost(4, true);
   auto mixed = capture.tail_.takeIfDue(int64_t(capture.clockUs()) + LagTail::delayUs);
   assert(mixed);
   copies = reads->handles.size();
   capture.captureTail(*mixed, mixed->postUs + LagTail::delayUs);
   assert(reads->handles.size() == copies);
-  assert(capture.roles_[0].pending.size() == 1 && capture.roles_[1].pending.empty());
+  for (int slot = 0; slot < kMaxConsumers; slot++)
+    assert(capture.slots_[slot].pending.size() == (slot % 2 ? 0u : 1u));
   due = capture.tail_.takeIfDue(budgetAt);
   assert(due);
   capture.captureTail(*due, budgetAt);
   assert(reads->handles.size() == copies + 1);
-  for (auto& role : capture.roles_) {
-    assert(role.pending.size() == 1 && role.pending.back().frame.width == 4);
-    role.pending.clear();
-    role.pacer.nextUs = 0;
+  for (auto& slot : capture.slots_) {
+    assert(slot.pending.size() == 1 && slot.pending.back().frame.width == 4);
+    slot.pending.clear();
+    slot.pacer.nextUs = 0;
   }
 
   // A failed immediate copy remains eligible; success, not reservation, marks
@@ -114,13 +116,13 @@ int main() {
   capture.onPost(5, true);
   auto failed = capture.tail_.takeIfDue(int64_t(capture.clockUs()) + LagTail::delayUs);
   assert(failed);
-  for (auto& role : capture.roles_) role.pending.resize(kMaxPendingFrames);
+  for (auto& slot : capture.slots_) slot.pending.resize(kMaxPendingFrames);
   capture.captureTail(*failed, failed->postUs + LagTail::delayUs);
-  for (auto& role : capture.roles_) {
-    assert(role.pending.size() == kMaxPendingFrames);
-    assert(role.pending.back().frame.width == 5);
-    role.pending.clear();
-    role.pacer.nextUs = 0;
+  for (auto& slot : capture.slots_) {
+    assert(slot.pending.size() == kMaxPendingFrames);
+    assert(slot.pending.back().frame.width == 5);
+    slot.pending.clear();
+    slot.pacer.nextUs = 0;
   }
   // A post skipped because another post owns the render-hook mutex still
   // publishes its final handle, without waiting on that mutex in the hook.
@@ -132,6 +134,6 @@ int main() {
   auto busy = capture.tail_.takeIfDue(int64_t(capture.clockUs()) + LagTail::delayUs);
   assert(busy && busy->handle == 6);
   capture.captureTail(*busy, busy->postUs + LagTail::delayUs);
-  for (auto& role : capture.roles_) assert(role.pending.back().frame.width == 6);
-  puts("real agent post/tail pacing, role deduplication, failure and full-queue checks passed");
+  for (auto& slot : capture.slots_) assert(slot.pending.back().frame.width == 6);
+  puts("real agent post/tail pacing, slot deduplication, failure and full-queue checks passed");
 }

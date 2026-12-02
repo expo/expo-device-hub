@@ -109,7 +109,8 @@ static void rotation() {
 }
 
 static void roles() {
-  assert(kProtocolVersion == 3);
+  assert(kProtocolVersion == 4);
+  assert(kMaxConsumers == 4);
   uint8_t command[kRoleCommandBytes] = {'U'};
   int parsed = -1;
   writeU32(command + 1, 0);

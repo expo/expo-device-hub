@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define GL_SILENCE_DEPRECATION
 #include "frame-source.h"
+#include "protocol.h"
 #include "log.h"
 #import <Foundation/Foundation.h>
 #include <Accelerate/Accelerate.h>
@@ -23,9 +24,9 @@ constexpr int kEglDraw = 0x3059;
 constexpr int kEglRead = 0x305A;
 constexpr uint32_t kGlRgba = 0x1908;
 constexpr uint32_t kGlUnsignedByte = 0x1401;
-// Cached IOSurface targets. The stream and the recording each hold up to three frames (two
-// pending, one encoding), and one more is being captured.
-constexpr size_t kMaxTargets = 12;
+// Cached IOSurface targets. Each consumer slot holds up to three frames (two pending, one
+// encoding), one more is being captured, and a few spare targets avoid a flush at the limit.
+constexpr size_t kMaxTargets = size_t(kMaxConsumers) * 3 + 4;
 
 using Clock = std::chrono::steady_clock;
 double msSince(Clock::time_point start) {
