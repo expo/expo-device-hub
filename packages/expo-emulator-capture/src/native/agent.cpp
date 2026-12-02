@@ -366,6 +366,7 @@ class Agent {
   uint32_t previousHandle_ = 0;  // Lag read; guarded by postMutex_, as previousPostUs_.
   int64_t previousPostUs_ = -1;
   uint64_t previousPts_ = 0;
+  std::array<uint64_t, kRoleCount> previousGenerations_{}; // Guarded by postMutex_.
   std::array<uint64_t, kRoleCount> asyncGenerations_{}, tailGenerations_{};
   uint64_t tailPts_ = 0;
   std::atomic<uint64_t> lagTails_{0};
@@ -538,6 +539,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   uint32_t readHandle = handle;
   int64_t readPostUs = elapsedUs;
   uint64_t readPts = selectedPts;
+  auto readGenerations = selectedGenerations;
   if (lag) {
     // The frame of this post waits for the next post, or for the tail rule in captureLoop().
     readHandle = previousHandle_;
@@ -546,6 +548,8 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     previousPostUs_ = elapsedUs;
     readPts = previousPts_;
     previousPts_ = selectedPts;
+    readGenerations = previousGenerations_;
+    previousGenerations_ = selectedGenerations;
   }
   // @ref LLP 0023#agent-protocol-3 — one copy for every role that takes the post
   // Each role paces itself, so the copy runs at the highest rate of the active roles.
@@ -556,7 +560,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     if (!immediatePacer.owns_lock()) guard.lock();
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
-      if (!state.active.load()) continue;
+      if (!state.active.load() || (lag && readGenerations[role] != selectedGenerations[role])) continue;
       take[role] = state.pacer.take(elapsedUs, state.fps.load());
       if (!take[role]) state.pacerSkipped++;
       anyTaken |= take[role];
@@ -589,7 +593,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
         if (asyncHandle_) asyncReplaced_++;
         asyncHandle_ = readHandle;
         asyncPts_ = readPts;
-        asyncGenerations_ = selectedGenerations;
+        asyncGenerations_ = readGenerations;
         asyncPostUs_ = readPostUs;
         for (int role = 0; role < kRoleCount; role++) asyncTake_[role] |= take[role];
       }
@@ -600,7 +604,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (!anyTaken) return;
   PendingFrame pending;
   pending.ptsUs = readPts;
-  pending.generations = selectedGenerations;
+  pending.generations = readGenerations;
   std::string error;
   if (!readFrame(readHandle, pending.frame, error)) {
     if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
