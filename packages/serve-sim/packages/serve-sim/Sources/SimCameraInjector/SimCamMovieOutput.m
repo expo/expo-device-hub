@@ -82,6 +82,7 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
     NSInteger _angle;
     BOOL _mirrored;
     NSUInteger _frames;
+    NSUInteger _droppedFrames;
     BOOL _stopping;
     CMTime _firstTime;
     CMTime _lastTime;
@@ -145,6 +146,8 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
     video[AVVideoWidthKey] = @(w);
     video[AVVideoHeightKey] = @(h);
     if (![_writer canApplyOutputSettings:video forMediaType:AVMediaTypeVideo]) {
+        simcam_log(@"movie: outputSettings rejected (codec=%@), falling back to H.264",
+            video[AVVideoCodecKey] ?: @"<nil>");
         video = [@{ AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(w), AVVideoHeightKey: @(h) } mutableCopy];
     }
     _input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:video];
@@ -192,6 +195,7 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
     }
     CVPixelBufferRelease(pb);
     if (!appended) {
+        _droppedFrames++;
         if (_writer.status == AVAssetWriterStatusFailed) {
             [self finishWithError:_writer.error];
         }
@@ -285,8 +289,8 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         if (self->_finished) return;
         self->_finished = YES;
         [self cancelTimer];
-        simcam_log(@"movie: finished %@ (frames=%lu, error=%ld)", self->_url.lastPathComponent,
-            (unsigned long)self->_frames, (long)error.code);
+        simcam_log(@"movie: finished %@ (frames=%lu, dropped=%lu, error=%ld)", self->_url.lastPathComponent,
+            (unsigned long)self->_frames, (unsigned long)self->_droppedFrames, (long)error.code);
         id<AVCaptureFileOutputRecordingDelegate> d = self->_delegate;
         self->_delegate = nil;
         [d captureOutput:self->_output didFinishRecordingToOutputFileAtURL:self->_url

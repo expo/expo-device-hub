@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, openSync, closeSync, unlinkSync, writeFileSync }
 import { createHash } from "crypto";
 import { join, resolve } from "path";
 import { dirnameOf, sleepSync } from "./runtime";
+import { debugCamera } from "./debug";
 import { hasProcessExited } from "./process-utils";
 import type { CapabilityDefinition } from "./capabilities";
 import type { CamSourceKind, ResolvedSource } from "./camera-media";
@@ -93,11 +94,19 @@ export function stopExistingHelper(udid: string) {
   if (!existsSync(pf)) return;
   const pid = readCameraHelperPid(udid);
   if (pid !== null && !hasProcessExited(pid)) {
+    const start = Date.now();
+    debugCamera("stopping helper pid=%d on %s with SIGTERM", pid, udid);
     try {
       process.kill(pid, "SIGTERM");
     } catch {}
     // Give it a moment to clean up the shm region.
     if (!waitForExit(pid, 1500)) {
+      debugCamera(
+        "helper pid=%d on %s ignored SIGTERM after %dms; escalating to SIGKILL",
+        pid,
+        udid,
+        Date.now() - start,
+      );
       try {
         process.kill(pid, "SIGKILL");
       } catch {}
@@ -109,6 +118,7 @@ export function stopExistingHelper(udid: string) {
         );
       }
     }
+    debugCamera("helper pid=%d on %s exited in %dms", pid, udid, Date.now() - start);
   }
   try {
     unlinkSync(pf);
@@ -152,9 +162,25 @@ function spawnCameraHelper(args: {
   const start = Date.now();
   while (Date.now() - start < 3000) {
     if (hasProcessExited(child.pid)) {
+      debugCamera(
+        "helper pid=%d on %s exited early after %dms",
+        child.pid,
+        args.udid,
+        Date.now() - start,
+      );
       throw new Error(`camera helper exited early — see log at ${logPath}`);
     }
-    if (existsSync(args.socketPath)) return;
+    if (existsSync(args.socketPath)) {
+      debugCamera(
+        "helper pid=%d on %s ready in %dms (source=%s shm=%s)",
+        child.pid,
+        args.udid,
+        Date.now() - start,
+        args.source,
+        args.shmName,
+      );
+      return;
+    }
     sleepSync(50);
   }
   // Keep the socket error: it names the log.
@@ -221,7 +247,10 @@ export const cameraCapability: CapabilityDefinition = {
     }
     const forceBuild = options.forceBuild === "1";
     // Session defaults carry no source. They never build, so a build without camera artifacts starts as before.
-    if (!options.kind && !(locateCameraHelper() && locateCameraDylib())) return null;
+    if (!options.kind && !(locateCameraHelper() && locateCameraDylib())) {
+      debugCamera("declining default camera capability on %s: native artifacts not built", udid);
+      return null;
+    }
     const dylib = (forceBuild ? null : locateCameraDylib()) ?? buildCameraDylib();
     const kind = (options.kind ?? "placeholder") as CamSourceKind;
     const source: ResolvedSource | null = options.arg

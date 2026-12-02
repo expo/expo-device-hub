@@ -22,6 +22,10 @@ export interface CameraHelperReply {
   source?: string;
   arg?: string;
   mirror?: string;
+  frameSeq?: number;
+  ringBusyDrops?: number;
+  streamRejectedFrames?: number;
+  surfacesInUse?: number;
   error?: string;
 }
 

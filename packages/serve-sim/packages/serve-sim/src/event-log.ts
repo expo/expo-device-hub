@@ -465,16 +465,32 @@ export function eventLogEventForAction(
     case "camera.switch":
     case "camera.inject":
     case "camera.mirror":
-    case "camera.stopWebcam":
+    case "camera.stopWebcam": {
+      const subAction = action.slice("camera.".length);
+      const source = stringValue(params?.source);
+      const allowedSource =
+        source === "placeholder" || source === "file" || source === "webcam" || source === "stream"
+          ? source
+          : undefined;
+      const mirrorValue = stringValue(params?.value);
+      const allowedMirror =
+        mirrorValue === "auto" || mirrorValue === "on" || mirrorValue === "off"
+          ? mirrorValue
+          : undefined;
       return {
         device,
         source: "exec",
         kind: "camera",
-        action: "toggle",
+        action: subAction,
         status,
-        summary: `Camera ${action.slice("camera.".length)}`,
-        details,
+        summary: `Camera ${subAction}`,
+        details: {
+          ...details,
+          ...(allowedSource ? { source: allowedSource } : {}),
+          ...(action === "camera.mirror" && allowedMirror ? { value: allowedMirror } : {}),
+        },
       };
+    }
     case "home.watch":
     case "home.springboard":
       return {

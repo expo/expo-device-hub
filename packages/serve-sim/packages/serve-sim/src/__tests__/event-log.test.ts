@@ -99,6 +99,46 @@ describe("eventLogEventForAction", () => {
 
     expect(JSON.stringify(event)).not.toContain("secret.png");
   });
+
+  test("records allowlisted camera source and mirror values without leaking paths", () => {
+    const inject = eventLogEventForAction(
+      "camera.inject",
+      { udid: "DEVICE-A", source: "file", target: "/Users/someone/secret.mp4", mirror: "on" },
+      { exitCode: 0 },
+    );
+    expect(inject).toMatchObject({
+      kind: "camera",
+      action: "inject",
+      summary: "Camera inject",
+      details: { exitCode: 0, source: "file" },
+    });
+    expect(JSON.stringify(inject)).not.toContain("secret.mp4");
+
+    const mirror = eventLogEventForAction(
+      "camera.mirror",
+      { udid: "DEVICE-A", value: "off" },
+      { exitCode: 0 },
+    );
+    expect(mirror).toMatchObject({
+      kind: "camera",
+      action: "mirror",
+      summary: "Camera mirror",
+      details: { exitCode: 0, value: "off" },
+    });
+
+    const invalid = eventLogEventForAction(
+      "camera.switch",
+      { udid: "DEVICE-A", source: "not-a-source" },
+      { exitCode: 1 },
+    );
+    expect(invalid).toMatchObject({
+      kind: "camera",
+      action: "switch",
+      summary: "Camera switch",
+      status: "error",
+      details: { exitCode: 1 },
+    });
+  });
 });
 
 describe("eventLogEventForScreenshot", () => {
