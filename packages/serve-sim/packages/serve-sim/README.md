@@ -310,7 +310,7 @@ for the startup order, readiness boundary, and teardown ownership.
 
 Source changes (`camera switch`) and mirror changes (`camera mirror`) update the same device-wide feed. A legacy bundle-id argument is accepted for compatibility but does not target or restart that app. `--restart` is rejected. Camera permission APIs retain their real values.
 
-The native lifecycle and its validation are described in [the camera design](Sources/SimCameraInjector/DESIGN.md).
+The native lifecycle and its validation are described in [the camera design](https://github.com/expo/expo-device-hub/blob/main/llp/0007.000-serve-sim-camera-lifecycle.explainer.md).
 
 Sources:
 
