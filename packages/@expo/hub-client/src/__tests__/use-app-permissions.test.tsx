@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { startTransition, Suspense, useLayoutEffect } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { androidPermissionsBackend } from "../android-permissions";
 import { useAppPermissions } from "../useAppPermissions";
@@ -39,6 +40,47 @@ function Harness({
 }
 afterEach(async () => {
   await act(async () => renderer?.unmount());
+});
+
+test("a suspended backend replacement leaves the committed target intact", async () => {
+  const backend: PermissionsBackend = {
+    list: async () => rows("granted"),
+    write: async () => [],
+    reset: async () => [],
+  };
+  const replacement = { ...backend, list: async () => rows("denied") };
+  const suspended = deferred<never>();
+  let attempted = false;
+  function Target({ blocked }: { blocked: boolean }) {
+    const value = useAppPermissions({
+      active: true,
+      backend: blocked ? replacement : backend,
+      appId: "app",
+      targetId: "host",
+    });
+    useLayoutEffect(() => {
+      client = value;
+    });
+    if (blocked) {
+      attempted = true;
+      throw suspended.promise;
+    }
+    return null;
+  }
+  const tree = (blocked: boolean) => (
+    <Suspense fallback={null}>
+      <Target blocked={blocked} />
+    </Suspense>
+  );
+  await act(async () => {
+    renderer = create(tree(false));
+  });
+  const empty = client.permissionsPending;
+  await act(async () => startTransition(() => renderer.update(tree(true))));
+  expect(attempted).toBe(true);
+  await act(async () => client.refreshPermissions());
+  expect(client.permissions?.[0]?.state).toBe("granted");
+  expect(client.permissionsPending).toBe(empty);
 });
 
 test("a read started before a write cannot overwrite that write's confirmed state", async () => {

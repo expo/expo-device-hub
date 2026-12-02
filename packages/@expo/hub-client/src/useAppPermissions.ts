@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import {
   applyPermissionsRead,
@@ -31,6 +31,7 @@ function createTargetState() {
 }
 type TargetState = ReturnType<typeof createTargetState>;
 type Target = { appId: string; state: TargetState };
+type CommittedTarget = Target & { key: string; backend: PermissionsBackend };
 function applyRead(
   state: TargetState,
   next: AppPermission[],
@@ -58,9 +59,14 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
   // @ref LLP 0013#app-permissions — retain ownership until authoritative readback, including after disconnects
   const states = useRef(new Map<string, TargetState>());
   const [, render] = useState(0);
-  const target = useMemo(() => {
-    if (!active || !backend || !appId || !targetId) return null;
-    const key = JSON.stringify([targetId, appId]);
+  const [committedTarget, setCommittedTarget] = useState<CommittedTarget | null>(null);
+  const targetRef = useRef<CommittedTarget | null>(null);
+  const key = active && backend && appId && targetId ? JSON.stringify([targetId, appId]) : null;
+  useLayoutEffect(() => {
+    if (!key || !backend || !appId) {
+      setCommittedTarget(null);
+      return;
+    }
     let state = states.current.get(key);
     if (!state) {
       state = createTargetState();
@@ -75,10 +81,15 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
     }
     for (const [otherKey, other] of states.current)
       if (otherKey !== key && other.writes.size === 0) states.current.delete(otherKey);
-    return { appId, state };
-  }, [active, backend, appId, targetId]);
-  const targetRef = useRef(target);
-  targetRef.current = target;
+    const next = { appId, state, key, backend };
+    targetRef.current = next;
+    setCommittedTarget(next);
+    return () => {
+      targetRef.current = null;
+    };
+  }, [appId, backend, key]);
+  const target =
+    committedTarget?.key === key && committedTarget.backend === backend ? committedTarget : null;
   const publish = useCallback((state: TargetState) => {
     if (targetRef.current?.state === state) render((version) => version + 1);
   }, []);
@@ -127,7 +138,7 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
       ids: readonly string[],
       run: (backend: PermissionsBackend, app: string) => Promise<AppPermission[]>,
     ) => {
-      if (!target || !target.state.backend || ids.length === 0) return;
+      if (!target || targetRef.current !== target || ids.length === 0) return;
       const { state, appId } = target;
       if (ids.some((id) => state.writes.has(id))) return;
       const tokens = new Map(ids.map((id) => [id, { needsReadback: false }]));
@@ -143,7 +154,7 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
       void (async () => {
         let confirmed = false;
         try {
-          const next = await run(state.backend!, appId);
+          const next = await run(target.backend, appId);
           confirmed = applyRead(state, next, generation, versions, pending, ids);
         } catch (error) {
           if (error instanceof PermissionReadbackError) {
@@ -182,11 +193,13 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
     [write, permissions],
   );
   const refreshPermissions = useCallback(() => {
-    if (target) void refreshTarget(target);
+    if (target && targetRef.current === target) void refreshTarget(target);
   }, [target, refreshTarget]);
   return {
     permissions,
-    permissionsPending: target ? new Set(target.state.writes.keys()) : NO_PENDING_PERMISSION_WRITES,
+    permissionsPending: target?.state.writes.size
+      ? new Set(target.state.writes.keys())
+      : NO_PENDING_PERMISSION_WRITES,
     permissionsError: target
       ? [target.state.writeError, target.state.readError].filter(Boolean).join(". Readback: ") ||
         null
