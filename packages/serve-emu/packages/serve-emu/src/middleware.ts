@@ -2658,7 +2658,7 @@ export function createRouter(
     captureTakenOver.add(serial);
     if (streamModeOverrides.get(serial) === "emulator-capture") streamModeOverrides.delete(serial);
     console.warn(
-      `[emulator capture] ${serial}: another program took over the capture; using grpc-screenshot until emulator capture is selected again`,
+      `[emulator capture] ${serial}: the capture agent refused this Hub (every consumer slot is in use) or another program took over the capture; using grpc-screenshot until emulator capture is selected again`,
     );
   };
 
@@ -3048,6 +3048,16 @@ export function createRouter(
         },
       });
     } catch (error) {
+      console.warn(
+        `[emulator capture] ${serial}: the recording takes the stream's packets (${errMsg(error)})`,
+      );
+      return null;
+    }
+    try {
+      // @ref LLP 0028#serve-emu — a Hub that the agent refuses at its limit records the stream
+      await source.accepted;
+    } catch (error) {
+      source.close();
       console.warn(
         `[emulator capture] ${serial}: the recording takes the stream's packets (${errMsg(error)})`,
       );

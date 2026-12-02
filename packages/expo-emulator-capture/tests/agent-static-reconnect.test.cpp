@@ -106,7 +106,7 @@ int main() {
   std::thread([agent] { agent->serve(); }).detach();
 #if defined(TEST_CAPTURE_ROLES)
   std::thread([agent] { agent->encoderLoop(0); }).detach();
-  auto active = [&] {return agent->roles_[0].active.load();};
+  auto active = [&] {return agent->slots_[0].active.load();};
 #else
   std::thread([agent] { agent->encoderLoop(); }).detach();
   auto active = [&] {return agent->active_.load();};

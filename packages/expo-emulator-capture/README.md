@@ -218,8 +218,9 @@ agent, without x264 headers; it needs clang, make and pkg-config, but no GPU or 
   missing.
 - The agent loads only when the emulator starts with it. Attaching to an emulator that is
   already running is not implemented.
-- Only the main display is captured. One consumer per role (stream and recording):
-  the first keeps ownership; a second Hub falls back to gRPC. Fan-out is a follow-up.
+- Only the main display is captured. Up to four consumers at the same time, of any role
+  (two Hubs that each stream and record). A fifth consumer is refused: its Hub streams with
+  gRPC and records the stream's packets.
 - The EAS macOS VMs cannot run the Android Emulator (Hypervisor.framework reports
   `HV_UNSUPPORTED` there), so the macOS agent was tested only on a physical Mac.
 - The default Linux agent reads frames back on a capture worker and supports only x264

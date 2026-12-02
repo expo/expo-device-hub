@@ -13,7 +13,11 @@ import {
   splitGpuAccessUnit,
   type GpuRecord,
 } from "./gpu-packet.ts";
-import { GpuCaptureEncoderError, GpuCaptureUnavailableError } from "./gpu-session.ts";
+import {
+  GpuCaptureBusyError,
+  GpuCaptureEncoderError,
+  GpuCaptureUnavailableError,
+} from "./gpu-session.ts";
 import {
   screenForImage,
   type RecordingGeometry,
@@ -44,12 +48,23 @@ export type CaptureRecordingSourceOptions = {
   connect?: (path: string) => Socket;
   /** How long the agent has to answer a connection with hello. */
   helloTimeoutMs?: number;
+  /** How long the agent has, after hello, to configure the recording's encoder. */
+  acceptTimeoutMs?: number;
   log?: (message: string) => void;
 };
 
 export type CaptureRecordingSource = {
   /** The size of every recorded frame. */
   readonly canvas: DisplaySize;
+  /**
+   * Resolves once the agent configured the recording's encoder. Rejects with
+   * `GpuCaptureBusyError` when the agent refused this consumer because every consumer slot is
+   * in use (other Hubs stream or record the emulator), with `GpuCaptureEncoderError` when the
+   * agent cannot encode the recording, and with `GpuCaptureUnavailableError` when it did not
+   * configure the recording in time or the source closed first. No frame reaches the recorder
+   * before it resolves, so the caller can still record the stream's packets instead.
+   */
+  readonly accepted: Promise<void>;
   /** Closes the agent connection; the recording itself is the caller's to finish. */
   close(): void;
 };
@@ -81,6 +96,8 @@ export function captureRecordingEncoding(
 }
 
 const HELLO_TIMEOUT_MS = 5_000;
+/** The agent refuses a consumer at once, but its first configured record waits for a frame. */
+const ACCEPT_TIMEOUT_MS = 10_000;
 /** How often the source checks that its recording still runs, for a still screen. */
 const ACTIVE_CHECK_MS = 1_000;
 /** More reconnects than this within the window finish the captured footage. */
@@ -182,6 +199,27 @@ export async function startCaptureRecordingSource(
   let current: Socket | null = null;
   const reconnects: number[] = [];
 
+  // @ref LLP 0028#serve-emu — a refused recording falls back before its first frame
+  // The agent refuses a consumer when every slot is in use, before any configured record.
+  let settleAccepted!: (error?: unknown) => void;
+  let acceptTimer: ReturnType<typeof setTimeout> | undefined;
+  let acceptSettled = false;
+  let isAccepted = false;
+  const accepted = new Promise<void>((resolve, reject) => {
+    settleAccepted = (error?: unknown) => {
+      if (acceptSettled) return;
+      acceptSettled = true;
+      clearTimeout(acceptTimer);
+      if (error === undefined) {
+        isAccepted = true;
+        resolve();
+      } else reject(error);
+    };
+  });
+  // A caller that never awaits it, such as a source closed during startup, must not leave an
+  // unhandled rejection.
+  accepted.catch(() => {});
+
   // A still screen sends no frames, so a recording that the duration limit finished is seen here.
   const activeCheck = setInterval(() => {
     if (!recorder.active) close();
@@ -192,6 +230,14 @@ export async function startCaptureRecordingSource(
     clearInterval(activeCheck);
     current?.destroy();
     current = null;
+    settleAccepted(
+      new GpuCaptureUnavailableError("The recording source closed before the agent configured it"),
+    );
+  };
+  /** Ends a source that the agent refused, or that failed before its first configured record. */
+  const refuse = (error: unknown) => {
+    settleAccepted(error);
+    close();
   };
 
   const ended = (reason: string) => {
@@ -228,6 +274,7 @@ export async function startCaptureRecordingSource(
     if (!recorder.active) return close();
     if (!canvas || offsetUs === null) throw new Error("Capture recording arrived before hello");
     if (record.flags === GPU_RECORD.replaced) {
+      if (!isAccepted) return refuse(new GpuCaptureBusyError());
       interrupted("another program took the recording role");
       return;
     }
@@ -255,6 +302,7 @@ export async function startCaptureRecordingSource(
       const fromPts = details.fromPts;
       if (details.role !== "recording" || !contentRect || !Number.isSafeInteger(fromPts))
         throw new Error("The capture agent did not configure a recording");
+      settleAccepted();
       geometries.push({
         fromPts: BigInt(fromPts as number),
         geometry: {
@@ -408,6 +456,7 @@ export async function startCaptureRecordingSource(
         try {
           reader.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
         } catch (error) {
+          if (started && !isAccepted) return refuse(error);
           if (started && current === socket && recorder.active) recorder.fail(error);
           fail(error);
         }
@@ -449,10 +498,23 @@ export async function startCaptureRecordingSource(
     close();
     throw error;
   }
+  if (!acceptSettled) {
+    acceptTimer = setTimeout(
+      () =>
+        refuse(
+          new GpuCaptureUnavailableError(
+            "The emulator capture agent did not configure the recording",
+          ),
+        ),
+      options.acceptTimeoutMs ?? ACCEPT_TIMEOUT_MS,
+    );
+    acceptTimer.unref?.();
+  }
   return {
     get canvas() {
       return canvas!;
     },
+    accepted,
     close,
   };
 }

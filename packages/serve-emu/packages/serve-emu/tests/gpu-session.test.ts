@@ -806,7 +806,7 @@ test("rejection before hello reports busy without starting scrcpy controls", asy
   const fixture = await gpuFixture();
   try {
     fixture.onConnect((socket) => socket.end(record(GPU_RECORD.replaced)));
-    await expect(fixture.start()).rejects.toThrow("already in use");
+    await expect(fixture.start()).rejects.toThrow("no free consumer slot");
     expect(fixture.controls).toHaveLength(0);
   } finally {
     await fixture.close();

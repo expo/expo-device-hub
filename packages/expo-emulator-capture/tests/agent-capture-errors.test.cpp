@@ -42,10 +42,12 @@ class FailingSource final : public expo_capture::FrameSource {
 void connect(expo_capture::Agent& a, int role, uint64_t generation) {
   using namespace expo_capture;
   auto connection = std::make_unique<Connection>();
-  connection->role = role;
+  connection->slot = role;
+  connection->requestedRole = role;
   connection->generation = generation;
   a.connections_.push_back(std::move(connection));
   auto& state = a.roles_[role];
+  state.role = role;
   state.active = true;
   state.generation = generation;
   state.captureFailures = 0;
@@ -110,7 +112,7 @@ int main() {
   replacement->generation = 3;
   auto* next = replacement.get();
   a.connections_.push_back(std::move(replacement));
-  a.assignRole(*next, StreamSettings{});
+  a.assignSlot(*next, StreamSettings{});
   assert(a.roles_[0].captureFailures == 0 && a.roles_[0].active);
   fail->succeed = true;
   post();
@@ -127,7 +129,7 @@ int main() {
     connect(b, 0, uint64_t(100 + path));
     if (path == 0) b.onPost(10, true);
     else if (path == 1) {
-      bool take[kRoleCount] = {}; take[0] = true;
+      bool take[kMaxConsumers] = {}; take[0] = true;
       b.deliverTail(10, 0, take, b.generations(), 1);
     } else {
       b.roles_[0].announcedWidth = b.roles_[0].announcedHeight = 0;

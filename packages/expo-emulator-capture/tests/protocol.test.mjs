@@ -4,6 +4,7 @@ import {
   canvasCommand,
   FLAGS,
   HEADER_BYTES,
+  MULTI_CONSUMER_PROTOCOL,
   RecordReader,
   ROLE_PROTOCOL,
   roleCommand,
@@ -82,6 +83,7 @@ describe("rotationCommand", () => {
 describe("roleCommand", () => {
   test("encodes the U command with the consumer role", () => {
     expect(ROLE_PROTOCOL).toBe(3);
+    expect(MULTI_CONSUMER_PROTOCOL).toBe(4);
     expect([...roleCommand("stream")]).toEqual([0x55, 0, 0, 0, 0]);
     expect([...roleCommand("recording")]).toEqual([0x55, 0, 0, 0, 1]);
     expect([...roleCommand(1)]).toEqual([0x55, 0, 0, 0, 1]);
