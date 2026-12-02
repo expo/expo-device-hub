@@ -47,7 +47,7 @@ await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -I
 runTest(`./build/agent-tail-test`);
 
 await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -DEXPO_EMULATOR_CAPTURE_NVIDIA -I tests/fixtures/agent-gum tests/agent-tail.test.cpp -o build/nvidia-agent-tail-test`;
-await $`./build/nvidia-agent-tail-test`;
+runTest(`./build/nvidia-agent-tail-test`);
 
 if (process.platform === "darwin" && process.arch === "arm64") {
   for (const test of ["videotoolbox", "videotoolbox-letterbox"]) {
