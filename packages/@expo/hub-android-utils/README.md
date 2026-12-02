@@ -82,9 +82,9 @@ if (created) {
 - `bootDevice(options)` launches the AVD headlessly via the `emulator` binary
   (`-no-window -no-audio -no-metrics -gpu <mode> -no-boot-anim`), with usage metrics
   collection disabled to avoid the consent warning or prompt. `options.gpu` sets
-  the mode. Without it, the mode is `host` on an Apple silicon Mac that is not a
-  virtual machine, where a headless `auto` picks a software renderer, and `auto`
-  everywhere else (`defaultEmulatorGpu()`). The emulator is
+  the mode; `null` omits the flag. Without an explicit mode, saved AVD GPU
+  settings (including Auto) are preserved. A readable AVD without GPU settings
+  gets `host` on a physical Apple-silicon Mac, `auto` elsewhere. The emulator is
   detached so it keeps running after the parent exits. Returns as soon as the
   process is spawned — not once Android has finished booting — so wait for boot
   with adb using the returned `value.serial` (`emulator-<port>`).

@@ -10,8 +10,8 @@ import {
   type ButtonSize,
   font,
   heading,
-  icon,
   LOADING_LABEL,
+  motion,
   radius,
   shadow,
   SmallChevronDownIcon,
@@ -239,12 +239,14 @@ function TitlePill({
                   />
                   <StatusLabel appearance={CPU_RENDERING_APPEARANCE} />
                   <SmallChevronDownIcon
-                    color={icon.warning}
+                    color={tone[CPU_RENDERING_APPEARANCE.tone].icon}
                     style={{
                       flexShrink: 0,
                       // Points up while the details are open.
                       transform: open ? "rotate(180deg)" : "rotate(0deg)",
-                      transition: reducedMotion ? undefined : "transform 150ms ease",
+                      transition: reducedMotion
+                        ? undefined
+                        : `transform ${motion.fast} ${motion.ease}`,
                     }}
                   />
                 </>
