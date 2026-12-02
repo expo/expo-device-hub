@@ -76,7 +76,7 @@ const CPU_RENDERING_APPEARANCE: StatusAppearance = {
 export const CPU_RENDERING_STATUS_LABEL = "Live, rendering on the CPU. Show details";
 export const CPU_RENDERING_TITLE = "Rendering on the CPU";
 export const CPU_RENDERING_TEXT =
-  "This emulator renders on the CPU, so the stream is usually slow: 15 to 30 FPS. Reboot the emulator with GPU rendering (automatic when booting through the Hub) for better performance. Performance also depends on the emulator host's load and, for remote devices, network conditions.";
+  "This emulator renders on the CPU, so the stream is usually slow: 15 to 30 FPS. Where available, enable hardware GPU rendering in its settings or launch options on the host machine, then restart it. The Hub preserves saved settings and GPU overrides; restarting alone does not switch Software mode. Performance also depends on host load and, for remote devices, network conditions.";
 
 const DEVICE_TITLE_SIZE: ButtonSize = "xs";
 /** Rendered height of the title pill, for layouts that reserve room above the frame. */
