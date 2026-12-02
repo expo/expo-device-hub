@@ -5,7 +5,6 @@ import {
   resetPermissions,
 } from "../src/app-permissions.ts";
 import { grantPermission, revokePermission } from "../src/app-management.ts";
-import { DEFAULT_EXEC_MAX_QUEUED } from "../src/exec.ts";
 import type { ExecOpts, ExecResult, execText } from "../src/exec.ts";
 
 const DUMP = `
@@ -323,7 +322,7 @@ describe("permission request ordering", () => {
         return recordingExec([])(cmd, args);
       },
     };
-    const writes = Array.from({ length: DEFAULT_EXEC_MAX_QUEUED }, () =>
+    const writes = Array.from({ length: 32 }, () =>
       grantPermission("capacity-device", "com.example.app", "android.permission.CAMERA", deps),
     );
     try {

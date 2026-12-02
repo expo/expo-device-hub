@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { DeviceSessionState } from "../src/device-session-state.ts";
 import { createApp, type AppClock, type CreateAppDependencies } from "../src/middleware.ts";
+import { runPermissionRequest } from "../src/permission-requests.ts";
 import { ScreenRecording } from "../src/screen-recording.ts";
 import { type ScrcpySession, type VideoFrame, type VideoPacket } from "../src/scrcpy.ts";
 import {
@@ -230,6 +231,32 @@ async function openWebRtcViewer(app: {
   );
   expect(response.status).toBe(200);
 }
+
+test("returns permission queue overload to mounted clients", async () => {
+  const { session } = fakeScrcpySession(0);
+  const app = await createApp(
+    { serial: session.serial },
+    {
+      readOrientation: readNoOrientation,
+      startSession: async () => adaptScrcpySession(session),
+    },
+  );
+  const blocked = Promise.withResolvers<void>();
+  const requests = Array.from({ length: 32 }, () =>
+    runPermissionRequest(session.serial, "com.example.test", () => blocked.promise, "read"),
+  );
+  try {
+    const result = await app.handleRequest(
+      new Request("http://middleware.test/api/apps/permissions?packageName=com.example.test"),
+    );
+    expect(result.status).toBe(429);
+    expect(await result.json()).toMatchObject({ ok: false, code: "queue-full" });
+  } finally {
+    blocked.resolve();
+    await Promise.all(requests);
+    await app.stop();
+  }
+});
 
 test("advertises viewer transports and lazily creates WebRTC for a websocket default", async () => {
   const { session } = fakeScrcpySession(0);

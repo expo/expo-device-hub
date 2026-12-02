@@ -1,4 +1,3 @@
-import { DEFAULT_EXEC_MAX_QUEUED } from "../src/exec.ts";
 import * as executor from "../src/exec.ts";
 import { runPermissionRequest } from "../src/permission-requests.ts";
 import { EventEmitter } from "node:events";
@@ -967,10 +966,11 @@ describe("server shutdown and errors", () => {
 
 describe("permission queue HTTP errors", () => {
   test("returns overload from the real grant route without dispatching ADB", async () => {
-    const harness = await createHarness();
+    const serial = "http-queue-test";
+    const harness = await createHarness({ serial });
     const blocked = deferred<void>();
-    const requests = Array.from({ length: DEFAULT_EXEC_MAX_QUEUED }, () =>
-      runPermissionRequest("http-queue-test", "com.example.test", () => blocked.promise),
+    const requests = Array.from({ length: 32 }, () =>
+      runPermissionRequest(serial, "com.example.test", () => blocked.promise),
     );
     try {
       const res = await response(

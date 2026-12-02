@@ -10,7 +10,8 @@ import {
   readCameraWiring,
 } from "./camera.ts";
 import { captureScreenshot, screenshotResponse } from "./screenshot-response.ts";
-import { ExecError, getExecSnapshot } from "./exec.ts";
+import { getExecSnapshot } from "./exec.ts";
+import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { applyFoldRequest, getFoldStatus } from "./fold.ts";
 import { getHardwareEncoderError } from "./h264-encoder.ts";
 import {
@@ -865,6 +866,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   };
 
   const errorResponse = (err: unknown, fallbackStatus = 400) => {
+    const permissionError = permissionQueueErrorResponse(err);
+    if (permissionError) return permissionError;
     const error = err instanceof Error ? err.message : String(err);
     if (err instanceof SessionChangedError) {
       return Response.json({ ok: false, code: err.code, error }, { status: 409 });
@@ -895,12 +898,6 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       } as const;
       status = mapped[err.code].status;
       code = mapped[err.code].code;
-    } else if (
-      err instanceof ExecError &&
-      (err.code === "deadline-exceeded" || err.code === "queue-full")
-    ) {
-      status = err.code === "queue-full" ? 429 : 504;
-      code = err.code;
     } else if (err instanceof AppManagementError) {
       status = err.code === "adb-timeout" ? 504 : 502;
       code = err.code;

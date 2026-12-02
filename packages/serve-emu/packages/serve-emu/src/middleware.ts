@@ -63,6 +63,7 @@ import {
   packageName,
 } from "./app-management.ts";
 import { listPermissions, resetPermissions } from "./app-permissions.ts";
+import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { getForegroundApp } from "./app-info.ts";
 import { readAppDetails } from "./apk-icon.ts";
 import { availableStreamModesForSerial, isEmulatorSerial } from "./device-capabilities.ts";
@@ -313,7 +314,7 @@ const uiModeResponse = ({ mode, raw }: NightModeStatus): Response => {
 const middlewareRequestFailure = (error: unknown): Response =>
   error instanceof HttpBodyError
     ? middlewareFailure(error.code, error.status)
-    : middlewareFailure(errMsg(error), 400);
+    : (permissionQueueErrorResponse(error) ?? middlewareFailure(errMsg(error), 400));
 
 const STATIC_CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",

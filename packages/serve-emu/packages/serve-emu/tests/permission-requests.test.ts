@@ -121,14 +121,15 @@ describe("permission request queue", () => {
     const blocked = gate();
     const active = run("device", "app", () => blocked.promise);
     await flush();
-    const queued = Array.from({ length: DEFAULT_EXEC_MAX_QUEUED - 1 }, () =>
+    const queued = Array.from({ length: 31 }, () =>
       run("device", "app", async () => {
         throw new Error("expired operation ran");
       }).catch((e: unknown) => e),
     );
-    for (let i = 1; i < DEFAULT_EXEC_MAX_QUEUED; i++) clock.fire(i);
+    for (let i = 1; i <= queued.length; i++) clock.fire(i);
     expect((await Promise.all(queued)).every((e) => e instanceof ExecError)).toBe(true);
-    await expect(run("other", "app", async () => {})).rejects.toThrow("queue is full");
+    await expect(run("device", "other-app", async () => {})).rejects.toThrow("queue is full");
+    expect(await run("other", "app", async () => "available")).toBe("available");
     blocked.release();
     await active;
     await flush();
@@ -143,7 +144,7 @@ test("queued reads keep their bounded slots while waiting beyond ten seconds for
   const active = run("device", "app", () => blocked.promise);
   await flush();
   let reads = 0;
-  const waiting = Array.from({ length: DEFAULT_EXEC_MAX_QUEUED - 1 }, () =>
+  const waiting = Array.from({ length: 31 }, () =>
     run(
       "device",
       "app",
@@ -157,11 +158,28 @@ test("queued reads keep their bounded slots while waiting beyond ten seconds for
   expect(clock.timers).toHaveLength(1); // Only the mutation had a wait timer; it cleared on admission.
   expect(clock.timers[0]!.active).toBe(false);
   expect(reads).toBe(0);
-  await expect(run("other", "app", async () => {})).rejects.toThrow("queue is full");
+  await expect(run("device", "other-app", async () => {})).rejects.toThrow("queue is full");
+  expect(await run("other", "app", async () => "available", "read")).toBe("available");
   blocked.release();
   await Promise.all([active, ...waiting]);
-  expect(reads).toBe(DEFAULT_EXEC_MAX_QUEUED - 1);
+  expect(reads).toBe(waiting.length);
   expect(await run("device", "app", async () => "available", "read")).toBe("available");
+});
+
+test("the shared cap still applies across emulators", async () => {
+  const run = createPermissionRequestQueue(new ManualClock());
+  const blocked = gate();
+  const requests = Array.from({ length: DEFAULT_EXEC_MAX_QUEUED }, (_, index) =>
+    run(`device-${index % 2}`, "app", () => blocked.promise, "read"),
+  );
+  try {
+    await expect(run("third-device", "app", async () => {}, "read")).rejects.toThrow(
+      "queue is full",
+    );
+  } finally {
+    blocked.release();
+    await Promise.all(requests);
+  }
 });
 
 test("production permission lists wait for earlier work without a mutation deadline", async () => {

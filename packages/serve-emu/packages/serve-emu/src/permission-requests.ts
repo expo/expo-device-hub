@@ -1,6 +1,7 @@
 import { DEFAULT_EXEC_MAX_QUEUED, ExecError, type ExecClock } from "./exec.ts";
 
 const WRITE_WAIT_TIMEOUT_MS = 10_000;
+const MAX_PENDING_PER_EMULATOR = 32;
 const SYSTEM_CLOCK: ExecClock = {
   now: () => performance.now(),
   setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
@@ -9,6 +10,7 @@ const SYSTEM_CLOCK: ExecClock = {
 
 export function createPermissionRequestQueue(clock: ExecClock = SYSTEM_CLOCK) {
   const requests = new Map<string, Promise<unknown>>();
+  const pendingBySerial = new Map<string, number>();
   let pending = 0;
 
   return function runPermissionRequest<T>(
@@ -18,12 +20,14 @@ export function createPermissionRequestQueue(clock: ExecClock = SYSTEM_CLOCK) {
     kind: "read" | "write" = "write",
   ): Promise<T> {
     // @ref LLP 0013#app-permissions — a recovery read must wait for earlier writes, even after HTTP disconnects
-    if (pending >= DEFAULT_EXEC_MAX_QUEUED) {
+    const serialPending = pendingBySerial.get(serial) ?? 0;
+    if (pending >= DEFAULT_EXEC_MAX_QUEUED || serialPending >= MAX_PENDING_PER_EMULATOR) {
       return Promise.reject(new ExecError("queue-full", "permission request queue is full"));
     }
     const key = JSON.stringify([serial, pkg]);
     const previous = requests.get(key) ?? Promise.resolve();
     pending++;
+    pendingBySerial.set(serial, serialPending + 1);
     const deadline = kind === "write" ? clock.now() + WRITE_WAIT_TIMEOUT_MS : Infinity;
     const timeoutError = new ExecError(
       "deadline-exceeded",
@@ -49,6 +53,9 @@ export function createPermissionRequestQueue(clock: ExecClock = SYSTEM_CLOCK) {
       })
       .finally(() => {
         pending--;
+        const remaining = pendingBySerial.get(serial)! - 1;
+        if (remaining === 0) pendingBySerial.delete(serial);
+        else pendingBySerial.set(serial, remaining);
         if (requests.get(key) === current) requests.delete(key);
       });
     requests.set(key, current);
@@ -58,3 +65,12 @@ export function createPermissionRequestQueue(clock: ExecClock = SYSTEM_CLOCK) {
 }
 
 export const runPermissionRequest = createPermissionRequestQueue();
+
+export function permissionQueueErrorResponse(error: unknown): Response | undefined {
+  if (!(error instanceof ExecError)) return;
+  if (error.code !== "queue-full" && error.code !== "deadline-exceeded") return;
+  return Response.json(
+    { ok: false, code: error.code, error: error.message },
+    { status: error.code === "queue-full" ? 429 : 504 },
+  );
+}

@@ -256,19 +256,19 @@ Android's server serializes permission grants, revokes, resets and reads per
 serial/package. Reset holds its slot across both its initial read and its final
 mutation. A lost HTTP response does not cancel the operation, so a later recovery
 read waits for earlier work instead of unlocking controls with pre-write state.
-Different targets can run concurrently; the operation queue is bounded to the ADB
-executor's queue limit. A mutation waiting for its turn fails after ten seconds
+Different targets can run concurrently. The queue holds up to 64 operations
+overall and 32 per emulator so one emulator cannot take every slot. A mutation
+waiting for its turn fails after ten seconds
 and never executes. Timer expiry is final even if the timer fires before the
 monotonic deadline; the deadline also rejects overdue work when the timer callback
 is delayed. Status reads share the same ordering and capacity limit but have no
 queue-wait deadline: a readback must wait behind another active mutation instead
 of turning an acknowledged write into a persistent timeout error. Its ADB call
 still has the existing ten-second timeout, including executor queue time.
-The standalone HTTP API returns `504` with `deadline-exceeded` for mutation
-queue expiry and `429` with `queue-full` for overload. It disables Bun's HTTP idle
+Both HTTP paths return `504` with `deadline-exceeded` for mutation queue expiry
+and `429` with `queue-full` for overload. The standalone API disables Bun's HTTP idle
 timeout for permission operations so the queue and ADB can return their result.
-POST bodies still use the default timeout during parsing. The Hub middleware
-retains its existing `400` response with the error message. An expired mutation keeps
+POST bodies still use the default timeout during parsing. An expired mutation keeps
 its slot until earlier work finishes, so callers cannot bypass a running mutation
 or grow an unbounded chain. Each ADB call retains its existing timeout. This order
 is local to the server process and does not survive a server restart. [observed:
