@@ -498,7 +498,9 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   uint64_t selectedPts;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) selectedGenerations[role] = roles_[role].generation;
+    bool selectedActive = false;
+    for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) { selectedGenerations[role] = roles_[role].generation; selectedActive = true; }
+    if (!selectedActive) return;
     selectedPts = nextPts();
     latestPostHandle_ = handle;
   }

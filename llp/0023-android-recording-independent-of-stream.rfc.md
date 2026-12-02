@@ -230,3 +230,5 @@ The macOS reliability fixes from #570 apply to both roles: immediate posts retai
 The later Opus review corrections from #570 also apply to both roles: serialized on-demand selection and bounded draining of a closed role owner before rejecting a reconnect. The expected last-post handle resets when all roles stop, so a later static session can start [observed: captureNow, assignRole, disconnect and native ownership regression].
 
 A post superseded by a newer busy post cannot overwrite that newer tail’s saved PTS or generations; metadata changes only when LagTail accepts the matching sequence [observed: capturePost; native concurrent-post regression].
+
+The full native socket/encoder-loop static-reconnect regression also runs against protocol 3; an inactive render hook does not restore a last-post selection after the last role disconnects [observed: capturePost; scripts/test-native.mjs and tests/agent-static-reconnect.test.cpp].
