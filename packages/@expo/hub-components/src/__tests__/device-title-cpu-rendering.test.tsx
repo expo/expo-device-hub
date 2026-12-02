@@ -10,7 +10,7 @@ import {
   CPU_RENDERING_TITLE,
   DeviceTitle,
 } from "../dashboard/DeviceTitle";
-import { border, icon, text } from "../theme/tokens";
+import { border, icon, motion, text, tone } from "../theme/tokens";
 import { createGlobalStubs } from "./test-globals";
 
 const DEVICE = { id: "emulator-5554", name: "Medium Phone" };
@@ -173,7 +173,8 @@ describe("the CPU rendering popover", () => {
   test("turns the chevron up while the details are open, and down again when they close", async () => {
     const { dom, status, dialog, chevron } = await renderPill();
     expect(chevron().style.transform).toBe("rotate(0deg)");
-    expect(chevron().style.transition).toContain("transform");
+    expect(chevron().style.transition).toBe(`transform ${motion.fast} ${motion.ease}`);
+    expect(chevron().querySelector("path")?.getAttribute("stroke")).toBe(tone.warning.icon);
 
     await act(async () => status.click());
     expect(dialog()).not.toBeNull();
