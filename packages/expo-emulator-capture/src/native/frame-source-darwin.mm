@@ -110,6 +110,8 @@ class IOSurfaceFrameSource final : public FrameSource {
   unsigned readFramebuffer_ = 0;
   std::unordered_map<uint32_t, Target> targets_;  // By IOSurface ID.
   bool flushTargets_ = false;
+  unsigned consecutiveGpuFailures_ = 0;
+  bool gpuCopyFailed_ = false;
   std::vector<uint8_t> scratch_;
   std::atomic<bool> gpuUnavailable_{false};
 };
@@ -130,8 +132,12 @@ bool IOSurfaceFrameSource::capture(uint32_t handle, CapturedFrame& out, std::str
   auto start = Clock::now();
   bool ok = false;
   if (!gpuUnavailable_) {
+    gpuCopyFailed_ = false;
     ok = captureGpu(fb, handle, out, error);
-    if (!ok && !gpuUnavailable_) return false;  // A transient GPU error; do not mask it.
+    if (ok) consecutiveGpuFailures_ = 0;
+    else if (!gpuUnavailable_ && gpuCopyFailed_ && ++consecutiveGpuFailures_ >= 30)
+      disableGpu("30 consecutive GPU capture failures: " + error);
+    if (!ok && !gpuUnavailable_) return false; // Short-lived failures can recover on the GPU.
   }
   if (!ok) ok = captureCpu(fb, handle, out, error);
   out.captureMs = msSince(start);
@@ -181,6 +187,7 @@ bool IOSurfaceFrameSource::captureGpu(void* fb, uint32_t handle, CapturedFrame& 
     }
   }
   if (!blit(colorBufferGl, *gl, target, error)) {
+    gpuCopyFailed_ = true;
     CVPixelBufferRelease(target);
     return false;
   }
@@ -284,7 +291,18 @@ bool IOSurfaceFrameSource::captureCpu(void* fb, uint32_t handle, CapturedFrame& 
                      bytes);
   CVPixelBufferRef target = takeBuffer(width, height, error);
   if (!target) return false;
-  CVPixelBufferLockBaseAddress(target, 0);
+  CVReturn locked = CVPixelBufferLockBaseAddress(target, 0);
+  if (locked != kCVReturnSuccess) {
+    CVPixelBufferRelease(target);
+    error = "could not lock renderer pixel buffer";
+    return false;
+  }
+  if (!CVPixelBufferGetBaseAddress(target)) {
+    CVPixelBufferUnlockBaseAddress(target, 0);
+    CVPixelBufferRelease(target);
+    error = "renderer pixel buffer has no base address";
+    return false;
+  }
   vImage_Buffer source{scratch_.data(), vImagePixelCount(height), vImagePixelCount(width),
                        size_t(width) * 4};
   vImage_Buffer destination{CVPixelBufferGetBaseAddress(target), vImagePixelCount(height),

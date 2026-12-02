@@ -13,11 +13,13 @@ constexpr auto kIdleKeyFrameDelay = std::chrono::milliseconds(40);
 template <class Ready>
 void waitForEncoderWork(std::condition_variable& wake, std::unique_lock<std::mutex>& lock,
                         bool& keyRequested, const std::atomic<bool>& outputKeyRequested,
-                        Ready&& ready) {
+                        Ready&& ready, const std::atomic<bool>* finalPost = nullptr) {
   const bool keyOnEntry = keyRequested;
-  wake.wait_for(lock, keyOnEntry ? kIdleKeyFrameDelay : std::chrono::seconds(1),
+  const bool tailOnEntry = finalPost && finalPost->load();
+  wake.wait_for(lock, (keyOnEntry || tailOnEntry) ? kIdleKeyFrameDelay : std::chrono::seconds(1),
                 [&] {
-                  return ready() || (!keyOnEntry && keyRequested) || outputKeyRequested.load();
+                  return ready() || (!keyOnEntry && keyRequested) || outputKeyRequested.load() ||
+                         (finalPost && !tailOnEntry && finalPost->load());
                 });
 }
 

@@ -414,7 +414,8 @@ export type DeviceInputSource = "scrcpy" | "grpc";
 export interface DeviceStreamSourceStatus {
   /** Effective idle frame repeat interval; omitted by older Android servers. Zero disables repeats. */
   repeatFrameMs?: number;
-  mode: DeviceStreamSource;
+  /** An unrecognized future source stays switchable to known available sources. */
+  mode: DeviceStreamSource | "unknown";
   grpcImageMode: DeviceGrpcImageMode;
   encoder: DeviceGrpcEncoder;
   /** Active ffmpeg encoder; null before capture starts or when using scrcpy. */

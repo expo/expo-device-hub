@@ -32,6 +32,7 @@ type GpuSessionDependencies = {
   /** For tests: replaces the rotation poll timer. */
   setInterval?: (callback: () => void, intervalMs: number) => { unref?(): void };
   clearInterval?: (timer: unknown) => void;
+  startupTimeoutMs?: number;
 };
 
 /**
@@ -49,6 +50,13 @@ export function uprightTouchSize(
 
 /** The capture socket refused or vanished before it said hello: the emulator has no agent. */
 export class GpuCaptureUnavailableError extends Error {}
+
+/** The agent is already owned; a rejected second Hub must use another source. */
+export class GpuCaptureBusyError extends GpuCaptureUnavailableError {
+  constructor() {
+    super("Emulator capture is already in use by another program");
+  }
+}
 
 /** The failure code of a session that another consumer of the agent replaced. */
 export const GPU_CAPTURE_REPLACED_CODE = "gpu-capture-replaced";
@@ -127,9 +135,11 @@ export async function startGpuCaptureSession(
     ((timer: unknown) => clearInterval(timer as ReturnType<typeof setInterval>));
 
   let receivedBytes = 0;
+  const failure: { cause: Error | null } = { cause: null };
   const fail = (error: unknown) => {
     if (failed || closed) return;
     const cause = error instanceof Error ? error : new Error(String(error));
+    failure.cause = cause;
     failed = {
       message: cause.message,
       code:
@@ -232,8 +242,9 @@ export async function startGpuCaptureSession(
       void negotiate().catch(fail);
       return;
     }
+    if (record.flags === GPU_RECORD.replaced)
+      throw hello ? new GpuCaptureReplacedError() : new GpuCaptureBusyError();
     if (!hello) throw new Error("GPU stream did not start with a handshake");
-    if (record.flags === GPU_RECORD.replaced) throw new GpuCaptureReplacedError();
     if (record.flags === GPU_RECORD.resized) {
       // The native display changed (fold or unfold); touches target it directly.
       nativeSize.width = record.width;
@@ -319,9 +330,24 @@ export async function startGpuCaptureSession(
     return closeTask;
   };
   try {
-    await startup.wait(signal, STARTUP_TIMEOUT_MS);
+    try {
+      await startup.wait(signal, dependencies.startupTimeoutMs ?? STARTUP_TIMEOUT_MS);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (failure.cause)
+        throw failure.cause instanceof GpuCaptureReplacedError
+          ? failure.cause
+          : new GpuCaptureUnavailableError(failure.cause.message, { cause: failure.cause });
+      throw new GpuCaptureUnavailableError(error instanceof Error ? error.message : String(error), {
+        cause: error,
+      });
+    }
     control = await (dependencies.startScrcpyControl ?? startScrcpyControl)(options);
-    if (signal.aborted || failed) throw new Error("Emulator capture startup interrupted");
+    if (failure.cause)
+      throw failure.cause instanceof GpuCaptureReplacedError
+        ? failure.cause
+        : new GpuCaptureUnavailableError(failure.cause.message, { cause: failure.cause });
+    signal.throwIfAborted();
     const writer = new SocketControlWriter(control.controlSocket);
     control.controlSocket.on("error", fail);
     control.proc.on("exit", () => fail(new Error("Emulator capture control process exited")));
