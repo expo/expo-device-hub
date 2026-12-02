@@ -21,6 +21,12 @@ if (process.platform === "darwin") {
   await $`./build/agent-test`;
 }
 
+const staticFrameFlags = process.platform === "darwin" ? ["-framework", "CoreVideo"] : [];
+if (process.platform === "darwin") {
+  await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -I tests/fixtures/agent-gum tests/agent-static-reconnect.test.cpp ${staticFrameFlags} -o build/agent-static-reconnect-test`;
+  await $`./build/agent-static-reconnect-test`;
+}
+
 if (process.platform === "darwin" && process.arch === "arm64") {
   await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra tests/videotoolbox.test.mm src/native/encoder-videotoolbox.mm -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -o build/videotoolbox-test`;
   await $`./build/videotoolbox-test`;

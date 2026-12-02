@@ -61,12 +61,12 @@ export class GpuCaptureBusyError extends GpuCaptureUnavailableError {
   }
 }
 
-/** The failure code of a session that another consumer of the agent replaced. */
+/** Legacy agents only: a session that another consumer replaced. */
 export const GPU_CAPTURE_REPLACED_CODE = "gpu-capture-replaced";
 
 // @ref LLP 0020#integration — a replaced session does not take the agent back
 /**
- * Another consumer, such as a second Hub, connected to the agent, and the agent closed this
+ * Legacy agents only: another consumer connected to the agent, which closed this
  * one. A default capture then uses gRPC, so the two do not replace each other in a loop.
  */
 export class GpuCaptureReplacedError extends GpuCaptureUnavailableError {
