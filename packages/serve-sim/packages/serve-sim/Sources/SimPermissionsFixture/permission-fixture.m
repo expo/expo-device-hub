@@ -21,6 +21,8 @@
 @property(nonatomic, strong) NSString *folder;
 @property(nonatomic) NSInteger launches;
 @property(nonatomic, strong) NSMutableArray *events;
+@property(nonatomic) NSUInteger sampleSequence;
+@property(nonatomic) NSUInteger publishedSample;
 - (void)tick;
 - (void)performCommand:(NSDictionary *)command;
 @end
@@ -97,6 +99,8 @@ static NSString *authorizationName(NSInteger value) {
     } else {
       [store requestAccessToEntityType:[action isEqual:@"calendar"] ? EKEntityTypeEvent : EKEntityTypeReminder completion:completion];
     }
+  } else {
+    [self event:@{@"event":@"command", @"error":@"Unknown action"}];
   }
 }
 - (void)requestPermission:(UIButton *)sender {
@@ -111,13 +115,18 @@ static NSString *authorizationName(NSInteger value) {
   NSData *data = [NSData dataWithContentsOfFile:path];
   if (data) {
     [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
-    [self performCommand:[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]];
+    id command = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if ([command isKindOfClass:NSDictionary.class]) [self performCommand:command];
+    else [self event:@{@"event":@"command", @"error":@"Invalid command.json"}];
   }
+  NSUInteger sequence = ++self.sampleSequence;
   [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
     [UNUserNotificationCenter.currentNotificationCenter getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *notifications) {
       NSMutableArray *ids = [NSMutableArray array];
       for (UNNotification *notification in notifications) [ids addObject:notification.request.identifier];
       dispatch_async(dispatch_get_main_queue(), ^{
+        if (sequence <= self.publishedSample) return;
+        self.publishedSample = sequence;
         NSDictionary *sample = @{
           @"timestamp":@([NSDate date].timeIntervalSince1970), @"pid":@(getpid()), @"launchCount":@(self.launches),
           @"notifications":@(settings.authorizationStatus), @"alertSetting":@(settings.alertSetting), @"notificationCenterSetting":@(settings.notificationCenterSetting), @"lockScreenSetting":@(settings.lockScreenSetting),
