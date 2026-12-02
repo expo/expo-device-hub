@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, openSync, closeSync, unlinkSync, writeFileSync }
 import { createHash } from "crypto";
 import { basename, join, resolve } from "path";
 import { dirnameOf, sleepSync } from "./runtime";
+import { debugCamera } from "./debug";
 import { hasProcessExited, isProcessAlive } from "./process-utils";
 import { ensureStateDir } from "./state-paths";
 import type { CapabilityDefinition } from "./capabilities";
@@ -141,9 +142,17 @@ export function stopExistingHelper(udid: string, readName: ProcessNameReader = r
   if (!existsSync(pf)) return;
   const pid = readCameraHelperPid(udid);
   // A PID that another process reused is stale state: remove the files, send no signal.
+  const start = Date.now();
   if (pid !== null && !hasProcessExited(pid) && signalHelper(pid, udid, "SIGTERM", readName)) {
+    debugCamera("stopping helper pid=%d on %s with SIGTERM", pid, udid);
     // Give it a moment to clean up the shm region.
     if (!waitForExit(pid, 1500) && signalHelper(pid, udid, "SIGKILL", readName)) {
+      debugCamera(
+        "helper pid=%d on %s ignored SIGTERM after %dms; escalated to SIGKILL",
+        pid,
+        udid,
+        Date.now() - start,
+      );
       // Keep the pid file: dropping it would hide a helper that still holds the shm.
       if (!waitForExit(pid, 1500)) {
         throw new Error(
@@ -152,6 +161,7 @@ export function stopExistingHelper(udid: string, readName: ProcessNameReader = r
         );
       }
     }
+    debugCamera("helper pid=%d on %s exited in %dms", pid, udid, Date.now() - start);
   }
   try {
     unlinkSync(pf);
@@ -211,9 +221,25 @@ function spawnCameraHelper(args: SpawnHelperArgs): number {
   const start = Date.now();
   while (Date.now() - start < 3000) {
     if (hasProcessExited(child.pid)) {
+      debugCamera(
+        "helper pid=%d on %s exited early after %dms",
+        child.pid,
+        args.udid,
+        Date.now() - start,
+      );
       throw new Error(`camera helper exited early — see log at ${logPath}`);
     }
-    if (existsSync(args.socketPath)) return child.pid;
+    if (existsSync(args.socketPath)) {
+      debugCamera(
+        "helper pid=%d on %s ready in %dms (source=%s shm=%s)",
+        child.pid,
+        args.udid,
+        Date.now() - start,
+        args.source,
+        args.shmName,
+      );
+      return child.pid;
+    }
     sleepSync(50);
   }
   // Keep the socket error: it names the log.
@@ -437,7 +463,10 @@ export function createCameraCapability(
       }
       const forceBuild = options.forceBuild === "1";
       // Session defaults carry no source. They never build, so a build without camera artifacts starts as before.
-      if (!options.kind && !(deps.locateHelper() && deps.locateDylib())) return null;
+      if (!options.kind && !(deps.locateHelper() && deps.locateDylib())) {
+        debugCamera("declining default camera capability on %s: native artifacts not built", udid);
+        return null;
+      }
       // Publication needs the loader. Check it before a helper starts, so a failed enable leaves none running.
       deps.assertLoaderBuilt(udid);
       const dylib = (forceBuild ? null : deps.locateDylib()) ?? deps.buildDylib();

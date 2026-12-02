@@ -2,10 +2,12 @@ import { existsSync } from "fs";
 import net from "net";
 
 import { cameraHelperSocketFile } from "./camera-helper";
+import { debugCamera } from "./debug";
 
 const HANDSHAKE_TIMEOUT_MS = 3_000;
 const IDLE_TIMEOUT_MS = 10_000;
 const MAX_HANDSHAKE_BYTES = 4096;
+const DRAIN_LOG_INTERVAL_MS = 5_000;
 export const MAX_CAMERA_FRAME_BYTES = 8 * 1024 * 1024;
 
 interface FrameStream {
@@ -13,6 +15,8 @@ interface FrameStream {
   socket: net.Socket;
   ready: boolean;
   draining: boolean;
+  drainDrops: number;
+  lastDrainLogAt: number;
   idle: ReturnType<typeof setTimeout>;
   handshake: ReturnType<typeof setTimeout>;
 }
@@ -28,8 +32,17 @@ const claims = new Map<string, Claim>();
 // Stops a reconnect on every frame once the helper has left the stream source.
 const refused = new Set<string>();
 
-function drop(stream: FrameStream): void {
-  if (streams.get(stream.udid) === stream) streams.delete(stream.udid);
+function drop(stream: FrameStream, reason?: string): void {
+  if (streams.get(stream.udid) === stream) {
+    streams.delete(stream.udid);
+    if (reason)
+      debugCamera(
+        "frame stream %s closed (%s, drainDrops=%d)",
+        stream.udid,
+        reason,
+        stream.drainDrops,
+      );
+  }
   clearTimeout(stream.idle);
   clearTimeout(stream.handshake);
   stream.socket.destroy();
@@ -37,16 +50,22 @@ function drop(stream: FrameStream): void {
 
 function openStream(udid: string): FrameStream | null {
   const socketPath = cameraHelperSocketFile(udid);
-  if (!existsSync(socketPath)) return null;
+  if (!existsSync(socketPath)) {
+    debugCamera("frame stream %s: helper socket missing (%s)", udid, socketPath);
+    return null;
+  }
 
+  debugCamera("frame stream %s: connecting to %s", udid, socketPath);
   const socket = net.createConnection(socketPath);
   const stream: FrameStream = {
     udid,
     socket,
     ready: false,
     draining: false,
-    idle: setTimeout(() => drop(stream), IDLE_TIMEOUT_MS),
-    handshake: setTimeout(() => drop(stream), HANDSHAKE_TIMEOUT_MS),
+    drainDrops: 0,
+    lastDrainLogAt: 0,
+    idle: setTimeout(() => drop(stream, "idle-timeout"), IDLE_TIMEOUT_MS),
+    handshake: setTimeout(() => drop(stream, "handshake-timeout"), HANDSHAKE_TIMEOUT_MS),
   };
   stream.idle.unref();
   stream.handshake.unref();
@@ -58,15 +77,15 @@ function openStream(udid: string): FrameStream | null {
     socket.write(`${JSON.stringify({ action: "frames", ...(selection ? { selection } : {}) })}\n`);
   });
   let handshake = Buffer.alloc(0);
-  const refuse = () => {
+  const refuse = (reason: string) => {
     refused.add(udid);
     if (claims.get(udid) === claim) claims.delete(udid);
-    drop(stream);
+    drop(stream, reason);
   };
   socket.on("data", (chunk: Buffer) => {
     if (stream.ready) return;
     if (handshake.length + chunk.length > MAX_HANDSHAKE_BYTES) {
-      drop(stream);
+      drop(stream, "handshake-too-large");
       return;
     }
     handshake = Buffer.concat([handshake, chunk]);
@@ -77,15 +96,20 @@ function openStream(udid: string): FrameStream | null {
       reply = JSON.parse(handshake.toString("utf8", 0, newline));
     } catch {
       // A reply that is not JSON does not come from a helper that will accept frames later.
-      refuse();
+      refuse("handshake-invalid-json");
       return;
     }
     if (reply && typeof reply === "object" && "ok" in reply && reply.ok === true) {
       clearTimeout(stream.handshake);
       handshake = Buffer.alloc(0);
       stream.ready = true;
+      debugCamera("frame stream %s: handshake ready", udid);
     } else {
-      refuse();
+      const err =
+        reply && typeof reply === "object" && "error" in reply && typeof reply.error === "string"
+          ? reply.error
+          : "helper-refused";
+      refuse(`handshake-refused:${err}`);
     }
   });
   socket.on("drain", () => {
@@ -98,16 +122,18 @@ function openStream(udid: string): FrameStream | null {
       (error.code === "ECONNREFUSED" || error.code === "ENOENT" || error.code === "ENOTSOCK")
     )
       refused.add(udid);
-    drop(stream);
+    drop(stream, `socket-error:${error.code ?? error.message}`);
   });
-  socket.on("close", () => drop(stream));
+  socket.on("close", () => drop(stream, "socket-close"));
   return stream;
 }
 
 export function claimCameraFrameStream(udid: string, owner: symbol, selection?: number): void {
+  const replaced = claims.has(udid) && claims.get(udid)?.owner !== owner;
   closeCameraFrameStream(udid);
   refused.delete(udid);
   claims.set(udid, { owner, selection });
+  debugCamera("frame stream %s: claimed%s", udid, replaced ? " (replaced prior owner)" : "");
 }
 
 function streamSelection(stdout: string | undefined): number | undefined {
@@ -143,9 +169,10 @@ export function cameraFrameStreamLost(udid: string): boolean {
 
 export function closeCameraFrameStream(udid: string, owner?: symbol): void {
   if (owner !== undefined && claims.get(udid)?.owner !== owner) return;
-  claims.delete(udid);
+  const hadClaim = claims.delete(udid);
   const stream = streams.get(udid);
-  if (stream) drop(stream);
+  if (stream) drop(stream, "released");
+  else if (hadClaim) debugCamera("frame stream %s: claim released", udid);
 }
 
 export function closeCameraFrameStreams(owner: symbol): void {
@@ -170,12 +197,26 @@ export function writeCameraFrame(udid: string, frame: Buffer, owner: symbol): bo
   if (!stream) return false;
 
   // Keep at most one frame in the socket's write queue. A helper that stops reading idles out.
-  if (!stream.ready || stream.draining) return false;
+  if (!stream.ready || stream.draining) {
+    if (stream.draining) {
+      stream.drainDrops += 1;
+      const now = Date.now();
+      if (now - stream.lastDrainLogAt >= DRAIN_LOG_INTERVAL_MS) {
+        stream.lastDrainLogAt = now;
+        debugCamera(
+          "frame stream %s: dropping frames while draining (total=%d)",
+          udid,
+          stream.drainDrops,
+        );
+      }
+    }
+    return false;
+  }
   if (typeof stream.idle.refresh === "function") {
     stream.idle.refresh();
   } else {
     clearTimeout(stream.idle);
-    stream.idle = setTimeout(() => drop(stream), IDLE_TIMEOUT_MS);
+    stream.idle = setTimeout(() => drop(stream, "idle-timeout"), IDLE_TIMEOUT_MS);
     stream.idle.unref();
   }
   const header = Buffer.allocUnsafe(4);

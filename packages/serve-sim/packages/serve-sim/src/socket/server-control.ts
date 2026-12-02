@@ -1,3 +1,4 @@
+import { debugCamera } from "../debug";
 import {
   MAX_CAMERA_WS_FRAME_BYTES,
   messageToString,
@@ -303,15 +304,27 @@ function wireExecSocket(
         return;
       }
       const parsed = parseBinaryCameraFrame(packet);
+      if (!parsed) {
+        debugCamera(
+          "exec-ws ignored malformed binary packet (opcode=%d bytes=%d)",
+          packet[0] ?? -1,
+          packet.length,
+        );
+        return;
+      }
       if (
-        parsed &&
         opts.onCameraFrame?.(parsed.udid, parsed.frame, cameraOwner) === false &&
         !stoppedCameras.has(parsed.udid)
       ) {
         if (stoppedCameras.size === MAX_STOPPED_CAMERAS_PER_SOCKET) {
+          debugCamera(
+            "exec-ws closing socket after %d stopped-camera rejections",
+            MAX_STOPPED_CAMERAS_PER_SOCKET,
+          );
           ws.close();
           return;
         }
+        debugCamera("exec-ws notifying client cameraStopped for %s", parsed.udid);
         stoppedCameras.add(parsed.udid);
         send({ cameraStopped: parsed.udid });
       }
