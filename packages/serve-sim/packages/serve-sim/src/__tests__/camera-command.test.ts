@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 
 import { camera } from "../camera-command";
+import * as device from "../device";
 import { UDID, installShims, useTempStateDir } from "./helpers";
 
 class ExitError extends Error {
@@ -36,10 +37,17 @@ let stderr: string[];
 let exitSpy: ReturnType<typeof spyOn>;
 let logSpy: ReturnType<typeof spyOn>;
 let errorSpy: ReturnType<typeof spyOn>;
+let bootedSpy: ReturnType<typeof spyOn> | undefined;
 
+// Bun 1.3.14 (the pinned version) does not pass a changed process.env.PATH to execSync,
+// so the xcrun shim alone lets findBootedDevice see a real booted simulator. Stub it too.
 function installDeviceShim(body: string) {
   shims?.restore();
   shims = installShims({ xcrun: body });
+  bootedSpy?.mockRestore();
+  bootedSpy = spyOn(device, "findBootedDevice").mockReturnValue(
+    body === NO_BOOTED_SHIM ? null : UDID,
+  );
 }
 
 async function runCamera(args: string[], quiet = false): Promise<number> {
@@ -76,6 +84,8 @@ afterEach(() => {
   logSpy.mockRestore();
   errorSpy.mockRestore();
   shims?.restore();
+  bootedSpy?.mockRestore();
+  bootedSpy = undefined;
   rmSync(scratch, { recursive: true, force: true });
   state.restore();
 });
