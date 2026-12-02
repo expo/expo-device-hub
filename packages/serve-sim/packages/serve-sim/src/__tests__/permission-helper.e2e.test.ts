@@ -58,6 +58,12 @@ describe.skipIf(!ready)("native permission helper", () => {
       expect(result.status, result.stderr).toBe(0);
       expect(JSON.parse(result.stdout)).toEqual(state);
     }
+    for (const path of [`${clients}/child`, import.meta.path]) {
+      const result = run("location", "get", bundle, path);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("Cannot read locationd clients plist");
+    }
   }, 150_000);
 
   test("TCC accepts camera changes and rejects an unknown service", () => {
@@ -80,6 +86,9 @@ describe.skipIf(!ready)("native permission helper", () => {
   test("invalid actions and unsupported operations fail without a success reply", () => {
     for (const [args, error] of [
       [["notifications", "invalid", bundle], "Unknown permission action"],
+      [["notifications", "grant", bundle, "unknown"], "Invalid notification arguments"],
+      [["notifications", "revoke", bundle, "critical"], "Invalid notification arguments"],
+      [["notifications", "grant", bundle, "critical", "extra"], "Invalid notification arguments"],
       [["tcc", "get", bundle], "Unsupported permission operation"],
     ] as const) {
       const result = run(...args);

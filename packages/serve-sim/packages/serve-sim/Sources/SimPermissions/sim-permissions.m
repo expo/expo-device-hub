@@ -1,6 +1,8 @@
 // Runs inside the Simulator. No app injection, relaunch, or backing-store writes.
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <errno.h>
+#import <sys/stat.h>
 
 @interface NSObject (SimulatorPermissions)
 + (id)defaultSectionInfoForType:(NSUInteger)type;
@@ -60,13 +62,12 @@ static id notifications(NSString *action, NSString *bundle, NSString *value) {
   if (allowed) {
     [changes addEntriesFromDictionary:@{@"alertType":@1, @"lockScreenSetting":@2,
       @"notificationCenterSetting":@2}];
-    requireSelector(info, @"lockScreenSetting");
-    requireSelector(info, @"notificationCenterSetting");
   }
   // Validate all required selectors before publishing any change.
   for (NSString *key in changes) {
     NSString *setter = [NSString stringWithFormat:@"set%@%@:", [[key substringToIndex:1] uppercaseString], [key substringFromIndex:1]];
     requireSelector(info, setter);
+    if (![key isEqual:@"alertType"]) requireSelector(info, key);
   }
   // allowsNotifications also updates authorizationStatus. Publish status last,
   // otherwise a reset can silently become a denial.
@@ -115,14 +116,26 @@ int main(int argc, char **argv) { @autoreleasepool { @try {
   NSString *value = argc > 4 ? @(argv[4]) : @"";
   if (![@[@"get", @"grant", @"revoke", @"reset"] containsObject:action]) fail(@"Unknown permission action");
   id result;
-  if ([family isEqual:@"notifications"]) result = notifications(action, bundle, value);
+  if ([family isEqual:@"notifications"]) {
+    if (argc > 5 || (value.length && !([action isEqual:@"grant"] && [value isEqual:@"critical"])))
+      fail(@"Invalid notification arguments. Only grant accepts critical.");
+    result = notifications(action, bundle, value);
+  }
   else if ([family isEqual:@"location"] && [action isEqual:@"get"] && argc == 5) {
-    if (![[NSFileManager defaultManager] fileExistsAtPath:value]) result = [NSNull null];
-    else {
+    struct stat info;
+    if (stat(value.fileSystemRepresentation, &info) != 0) {
+      if (errno != ENOENT) fail(@"Cannot read locationd clients plist");
+      result = [NSNull null];
+    } else {
       NSDictionary *clients = [NSDictionary dictionaryWithContentsOfFile:value];
       if (!clients) fail(@"Cannot read locationd clients plist");
-      NSNumber *authorization = clients[[NSString stringWithFormat:@"i%@:", bundle]][@"Authorization"];
-      result = authorization ? @{@"Authorization":authorization} : [NSNull null];
+      id client = clients[[NSString stringWithFormat:@"i%@:", bundle]];
+      if (!client) result = [NSNull null];
+      else {
+        id authorization = [client isKindOfClass:NSDictionary.class] ? client[@"Authorization"] : nil;
+        if (![authorization isKindOfClass:NSNumber.class]) fail(@"Invalid locationd authorization");
+        result = @{@"Authorization":authorization};
+      }
     }
   }
   else if ([family isEqual:@"tcc"] && ![action isEqual:@"get"] && argc == 6) {
