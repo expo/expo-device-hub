@@ -322,6 +322,8 @@ class Agent {
   void encoderLoop(int role);
   void captureLoop();
   void capturePost(uint32_t handle, bool needLockAndBind);
+  uint64_t rememberTail(uint32_t handle, int64_t postUs,
+                        std::array<uint64_t, kRoleCount> generations, uint64_t pts);
   std::array<bool, kRoleCount> deliver(PendingFrame& pending, const bool (&take)[kRoleCount]);
   bool deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount], std::array<uint64_t, kRoleCount> generations, uint64_t pts);
   std::array<uint64_t, kRoleCount> generations();
@@ -483,6 +485,18 @@ ReadMode Agent::effectiveReadMode() const {
 #endif
 }
 
+// @ref LLP 0023#2026-12-02-stack-integration — accept tail pixels and metadata at the same sequence
+// The caller holds asyncMutex_: pixels and their metadata advance as one accepted post.
+uint64_t Agent::rememberTail(uint32_t handle, int64_t postUs,
+                             std::array<uint64_t, kRoleCount> generations, uint64_t pts) {
+  uint64_t sequence = tail_.post(handle, postUs);
+  if (sequence) {
+    tailGenerations_ = generations;
+    tailPts_ = pts;
+  }
+  return sequence;
+}
+
 void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   posts_++;
   renderThread_.store(threadId(), std::memory_order_relaxed);
@@ -521,10 +535,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     if (immediateTail(mode)) {
       {
         std::lock_guard<std::mutex> guard(asyncMutex_);
-        if (tail_.post(handle, elapsedUs)) {
-          tailGenerations_ = selectedGenerations;
-          tailPts_ = selectedPts;
-        }
+        rememberTail(handle, elapsedUs, selectedGenerations, selectedPts);
       }
       asyncWake_.notify_one();
     }
@@ -582,11 +593,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (lag || immediateTail(mode)) {
     {
       std::lock_guard<std::mutex> guard(asyncMutex_);
-      postSequence = tail_.post(handle, elapsedUs);
-      if (postSequence) {
-        tailGenerations_ = selectedGenerations;
-        tailPts_ = selectedPts;
-      }
+      postSequence = rememberTail(handle, elapsedUs, selectedGenerations, selectedPts);
       if (mode == ReadMode::LagAsync && anyTaken) {
         // captureLoop() copies the frame, so the post does not wait for the read. A newer
         // request replaces one that it has not taken, for the roles of both.
