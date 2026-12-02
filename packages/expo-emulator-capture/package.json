@@ -49,7 +49,8 @@
     "capture": "node src/cli.mjs",
     "test": "bun run test:native && bun test tests",
     "test:native": "bun scripts/test-native.mjs",
-    "prepublishOnly": "node scripts/check-dist.mjs"
+    "prepublishOnly": "node scripts/check-dist.mjs",
+    "test:emulator:local": "node scripts/test-emulator-local.mjs"
   },
   "engines": {
     "node": ">=18"

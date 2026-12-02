@@ -21,17 +21,21 @@ int main() {
       },
       [](const std::string&) { assert(false && "unexpected encoder error"); });
   std::string error;
-  assert(encoder->configure(32, 32, 30, 1'000'000, 0, error));
+  bool configured = encoder->configure(32, 32, 30, 1'000'000, 0, error);
+  assert(configured);
   CVPixelBufferRef pixels = nullptr;
-  assert(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA,
-                             nullptr, &pixels) == kCVReturnSuccess);
-  assert(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess);
+  bool created = CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA,
+                             nullptr, &pixels) == kCVReturnSuccess;
+  assert(created);
+  CVReturn locked = CVPixelBufferLockBaseAddress(pixels, 0);
+  assert(locked == kCVReturnSuccess);
   memset(CVPixelBufferGetBaseAddress(pixels), 128, CVPixelBufferGetBytesPerRow(pixels) * 32);
   CVPixelBufferUnlockBaseAddress(pixels, 0);
   CapturedFrame frame;
   frame.pixels = FramePixels(pixels);
   frame.width = frame.height = 32;
-  assert(encoder->encode(frame, 1, true, error));
+  bool encoded = encoder->encode(frame, 1, true, error);
+  assert(encoded);
   // Wait for the real VideoToolbox callback. A thrown sink must not terminate this process.
   encoder->invalidate();
   assert(packets > 0 && errors == packets);

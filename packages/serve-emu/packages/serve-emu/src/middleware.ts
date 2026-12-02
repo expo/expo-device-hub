@@ -2678,9 +2678,11 @@ export function createRouter(
         // A default capture that cannot start (nothing answers the socket of an emulator that
         // exited, or another program has the agent): use gRPC, as for an emulator without a
         // socket.
-        if (!(error instanceof GpuCaptureUnavailableError) || streamModeOverrides.has(serial)) {
+        if (!(error instanceof GpuCaptureUnavailableError)) {
           throw error;
         }
+        if (streamModeOverrides.get(serial) === "emulator-capture")
+          streamModeOverrides.delete(serial);
         console.warn(
           `[emulator capture] ${serial}: capture unavailable (${error.message}); using grpc-screenshot`,
         );

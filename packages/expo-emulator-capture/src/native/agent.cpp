@@ -102,6 +102,7 @@ struct OutputRecord {
 struct PendingFrame {
   CapturedFrame frame;
   uint64_t ptsUs = 0;
+  uint64_t generation = 0;
 };
 
 double threadCpuSeconds() {
@@ -142,6 +143,7 @@ class Agent {
   void encoderLoop();
   void capturePost(uint32_t handle, bool needLockAndBind);
   bool captureNow(PendingFrame& out);
+  bool captureFinalPost(PendingFrame& out);
   void accept();
   void readCommands();
   void flushOutput();
@@ -165,6 +167,10 @@ class Agent {
       captureErrors_{0};
   std::mutex postMutex_;  // Guards pacer_ if more than one thread posts.
   FramePacer pacer_;
+  // Retain a paced/busy final post until its next frame slot. Guarded by encodeMutex_.
+  uint32_t finalHandle_ = 0;
+  uint64_t finalPts_ = 0;
+  std::atomic<bool> finalPostPending_{false};
 
   // Encoder thread inputs, guarded by encodeMutex_. Only the encoder thread
   // owns the H264Encoder; its callbacks never take encodeMutex_.
@@ -252,6 +258,17 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     skippedLocked_++;
     return;
   }
+  PendingFrame pending;
+  pending.ptsUs = nextPts(); // Timestamp selection, never completion of a slow copy.
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    if (!active_) return;
+    pending.generation = generation_;
+    finalHandle_ = handle;
+    finalPts_ = pending.ptsUs;
+    finalPostPending_ = true;
+  }
+  encodeWake_.notify_one();
   std::unique_lock<std::mutex> postLock(postMutex_, std::try_to_lock);
   if (!postLock.owns_lock()) {
     droppedBusy_++;
@@ -267,19 +284,45 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
       return;
     }
   }
-  PendingFrame pending;
   std::string error;
   if (!frames_->capture(handle, pending.frame, error)) {
     if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
     return;
   }
-  pending.ptsUs = nextPts();
   captured_++;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
+    if (!active_ || generation_ != pending.generation) return;
+    if (finalPts_ == pending.ptsUs) finalPostPending_ = false;
     pending_.push_back(std::move(pending));
   }
   encodeWake_.notify_one();
+}
+
+// @ref LLP 0020#socket-protocol — a skipped final post uses the same pacing budget
+bool Agent::captureFinalPost(PendingFrame& out) {
+  std::unique_lock<std::mutex> postLock(postMutex_, std::try_to_lock);
+  if (!postLock.owns_lock()) return false;
+  uint32_t handle;
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    if (!active_ || !finalPostPending_) return false;
+    handle = finalHandle_;
+    out.ptsUs = finalPts_;
+    out.generation = generation_;
+  }
+  int64_t elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start_).count();
+  if (!pacer_.take(elapsed, captureFps_.load())) return false;
+  std::string error;
+  if (!frames_->capture(handle, out.frame, error)) {
+    if (captureErrors_++ % 300 == 0) logLine("final-frame capture failed: %s", error.c_str());
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(encodeMutex_);
+  if (!active_ || generation_ != out.generation) return false;
+  if (finalPts_ == out.ptsUs) finalPostPending_ = false;
+  captured_++;
+  return true;
 }
 
 uint64_t Agent::nextPts() {
@@ -291,14 +334,18 @@ uint64_t Agent::nextPts() {
 }
 
 bool Agent::captureNow(PendingFrame& out) {
+  out.ptsUs = nextPts();
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    out.generation = generation_;
+  }
   uint32_t handle = lastPostedHandle(g_);
   if (!handle) return false;
   std::string error;
   if (!frames_->capture(handle, out.frame, error)) {
-    logLine("on-demand capture failed: %s", error.c_str());
+    if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.c_str());
     return false;
   }
-  out.ptsUs = nextPts();
   captured_++;
   return true;
 }
@@ -323,7 +370,7 @@ void Agent::encoderLoop() {
       {
         std::unique_lock<std::mutex> lock(encodeMutex_);
         waitForEncoderWork(encodeWake_, lock, keyRequested_, keyNeededByOutput_,
-                           [&] { return !pending_.empty() || settingsChanged_; });
+                           [&] { return !pending_.empty() || settingsChanged_; }, &finalPostPending_);
         active = active_;
         generation = generation_;
         configure = settingsChanged_;
@@ -331,7 +378,8 @@ void Agent::encoderLoop() {
         settings = settings_;
         rotation = rotation_;
         while (!pending_.empty()) {  // Keep only the newest frame.
-          pending = std::move(pending_.front());
+          if (!havePending || pending_.front().ptsUs > pending.ptsUs)
+            pending = std::move(pending_.front());
           pending_.pop_front();
           havePending = true;
         }
@@ -345,7 +393,8 @@ void Agent::encoderLoop() {
         encoderGeneration = generation;
       }
       if (!active) continue;
-      if (!havePending && (forceKey || !encoder) &&
+      if (!havePending) havePending = captureFinalPost(pending);
+      if (!havePending && !finalPostPending_ && (forceKey || !encoder) &&
           Clock::now() - lastFrameAt >= kIdleKeyFrameDelay) {
         // A static screen posts nothing; capture the last posted frame instead.
         havePending = captureNow(pending);
@@ -357,8 +406,11 @@ void Agent::encoderLoop() {
         }
         continue;
       }
-      // A frame that the render thread captured while this thread captured a newer one on
-      // demand is older than the last encoded frame; consumers need increasing timestamps.
+      {
+        std::lock_guard<std::mutex> guard(encodeMutex_);
+        if (!active_ || generation_ != pending.generation) continue;
+      }
+      // PTS is reserved before reading pixels: a slow older read cannot displace a newer post.
       if (pending.ptsUs <= lastEncodedPts) {
         if (forceKey) {
           std::lock_guard<std::mutex> guard(encodeMutex_);
@@ -441,6 +493,21 @@ void Agent::sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint
                        uint32_t fps, const uint8_t* payload, size_t length, uint64_t ptsUs,
                        bool droppable) {
   if (length > kMaxPayloadBytes) {
+    bool request = false;
+    {
+      std::lock_guard<std::mutex> guard(outputMutex_);
+      if (generation != clientGeneration_) return;
+      if (flags == kKeyFrame || flags == kFrame) {
+        dropUntilKey_ = true;
+        keyAfterDrain_ = outputBytes_ > kMaxQueuedOutputBytes / 2;
+        request = !keyAfterDrain_;
+      }
+    }
+    if (request) {
+      std::lock_guard<std::mutex> guard(encodeMutex_);
+      keyNeededByOutput_ = true;
+      encodeWake_.notify_one();
+    }
     logLine("dropping an oversized %zu byte record", length);
     return;
   }
@@ -585,9 +652,17 @@ void Agent::serve() {
 void Agent::accept() {
   int next = ::accept(listener_, nullptr, nullptr);
   if (next < 0) return;
+#if defined(SO_NOSIGPIPE)
+  int noPipe = 1;
+  setsockopt(next, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, sizeof(noPipe));
+#endif
   if (client_ >= 0) {
-    sendReplaced();
-    disconnect("replaced by a new consumer");
+    // First consumer keeps ownership. Tell the rejected peer before closing it.
+    uint8_t bytes[kHeaderBytes];
+    encodeHeader(bytes, 0, 0, kReplaced, 0, 0, 0);
+    send(next, bytes, sizeof(bytes), MSG_DONTWAIT | kSendFlags);
+    close(next);
+    return;
   }
   fcntl(next, F_SETFD, FD_CLOEXEC);
   fcntl(next, F_SETFL, O_NONBLOCK);
@@ -770,6 +845,8 @@ void Agent::disconnect(const char* reason) {
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     generation_++;
+    pending_.clear();
+    finalPostPending_ = false;
     keyRequested_ = false;
   }
   {

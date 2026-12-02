@@ -137,7 +137,8 @@ SHA-256 digest.
 
 ```sh
 bun run build   # dist/darwin-arm64/libexpo_emulator_capture.dylib
-bun run test    # protocol unit tests (C++ and JavaScript)
+bun run test    # native agent/framework and JavaScript checks; no Android tooling
+# Real emulator checks: see TESTING.md (raw Apple silicon only).
 ```
 
 On other hosts the build scripts print a warning and produce no binary. The release
@@ -149,10 +150,8 @@ builds the agent on an EAS macOS job, and a publish without the binary fails.
   renderer symbols; it refuses to capture when they are missing.
 - The agent loads only when the emulator starts with it. Attaching to an emulator that is
   already running is not implemented.
-- Only the main display is captured. One consumer at a time: a new one replaces the old,
-  which gets a `replaced` record first. The Hub then streams that emulator with gRPC until
-  you select "Emulator capture" again, so two Hubs do not take the capture from each other
-  in a loop.
+- Only the main display is captured. One consumer at a time: the first keeps capture;
+  another Hub falls back to gRPC. Multiple-consumer fan-out is a separate follow-up.
 - The EAS macOS VMs cannot run the Android Emulator (Hypervisor.framework reports
   `HV_UNSUPPORTED` there), so the macOS agent was tested only on a physical Mac.
 

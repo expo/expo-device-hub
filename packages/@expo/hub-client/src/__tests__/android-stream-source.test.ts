@@ -209,3 +209,19 @@ test("a status with only a new unavailable reason is a change", () => {
   expect(sameAndroidStreamSource(installing, status())).toBe(false);
   expect(sameAndroidStreamSource(null, installing)).toBe(false);
 });
+
+for (const mode of ["scrcpy", "future-source"]) {
+  test(`unknown availability keeps ${mode} readable and switchable`, () => {
+    const parsed = parseAndroidStreamSource({
+      ok: true,
+      mode,
+      grpcImageMode: "png",
+      inputSource: "scrcpy",
+      availableInputSources: ["scrcpy"],
+      availableModes: ["scrcpy", "future-source"],
+      sessionGeneration: 1,
+    });
+    expect(parsed?.mode).toBe(mode === "scrcpy" ? "scrcpy" : "unknown");
+    expect(parsed?.availableModes).toEqual(["scrcpy"]);
+  });
+}

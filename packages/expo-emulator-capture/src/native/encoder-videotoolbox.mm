@@ -2,6 +2,8 @@
 // H.264 through VideoToolbox, on the hardware encoder when the Mac has one.
 #include "encoder.h"
 #include "callback.h"
+#include "log.h"
+#include <atomic>
 #import <Foundation/Foundation.h>
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
@@ -70,6 +72,7 @@ class VideoToolboxEncoder final : public H264Encoder {
   CVPixelBufferPoolRef rotatedPool_ = nullptr;
   int rotatedWidth_ = 0, rotatedHeight_ = 0;
   int quarterTurns_ = 0;
+  std::atomic<uint64_t> droppedCallbacks_{0};
   bool hardware_ = false;
   std::string encoderId_;
 };
@@ -328,7 +331,13 @@ void VideoToolboxEncoder::didEncode(void* refcon, void*, OSStatus status, VTEnco
       self->onError_(osStatus("H.264 encoding", status));
       return;
     }
-    if (!sample || (flags & kVTEncodeInfo_FrameDropped)) return;
+    if (flags & kVTEncodeInfo_FrameDropped) {
+      auto count = ++self->droppedCallbacks_;
+      if (count == 1 || count % 300 == 0)
+        logLine("VideoToolbox dropped callbacks: %llu", (unsigned long long)count);
+      return;
+    }
+    if (!sample) return;
     self->emit(sample);
   });
 }

@@ -1,3 +1,4 @@
+import { reserveEmulatorPort, waitForOptionalCapture } from "./emulator-boot-reservation";
 /**
  * Device lifecycle actions for the Expo Hub DevTools server: creating,
  * booting, shutting down, and removing simulators/emulators.
@@ -13,7 +14,6 @@ import {
   bootDevice as bootAndroidEmulator,
   createDevice as createAndroidDevice,
   emulatorSerial,
-  freeEmulatorPort,
   removeDevice as removeAndroidDevice,
   shutdownDevice as shutdownAndroidDevice,
   waitForAdbOffline,
@@ -299,9 +299,8 @@ async function bootAndroidHubDevice(
   cameraFeeds: EmulatorCameraFeeds,
   capture: EmulatorCapture | null,
 ): Promise<BootDeviceResult> {
-  // The first boot after the Hub starts may wait for the agent package to finish installing.
-  // It waits before it picks a port: the port is free only until an emulator takes it, so two
-  // boots during the install would otherwise get the same one.
+  const bootStartedAt = Date.now();
+  // Bound the optional install; its shared task continues for later boots.
   let captureError: SerializableError | null = null;
   const withoutAgent = (error: unknown) => {
     captureError = toSerializableError({
@@ -310,7 +309,9 @@ async function bootAndroidHubDevice(
     });
     return null;
   };
-  let captureLibrary = capture ? await capture.library().catch(withoutAgent) : null;
+  let captureLibrary = capture
+    ? await waitForOptionalCapture(capture.library()).catch(withoutAgent)
+    : null;
   if (capture && captureLibrary) {
     captureLibrary = await ensurePrivateDirectory(capture.socketDirectory).then(
       () => captureLibrary,
@@ -318,7 +319,7 @@ async function bootAndroidHubDevice(
     );
   }
 
-  const allocated = await freeEmulatorPort();
+  const allocated = await reserveEmulatorPort();
   if (allocated.error || allocated.value === null) {
     return {
       ok: false,
@@ -327,112 +328,121 @@ async function bootAndroidHubDevice(
     };
   }
 
-  const serial = emulatorSerial(allocated.value);
-  let seedError: SerializableError | null = null;
+  let spawnedExit: Promise<unknown> | null = null;
   try {
-    await cameraFeeds.seedPlaceholders(serial);
-  } catch (error) {
-    seedError = toSerializableError({
-      message: `Failed to prepare camera feeds for ${avdName}`,
-      error,
+    const serial = emulatorSerial(allocated.value);
+    let seedError: SerializableError | null = null;
+    try {
+      await cameraFeeds.seedPlaceholders(serial);
+    } catch (error) {
+      seedError = toSerializableError({
+        message: `Failed to prepare camera feeds for ${avdName}`,
+        error,
+      });
+    }
+
+    const captureEnv =
+      capture && captureLibrary
+        ? emulatorCaptureEnv({ ...capture, library: captureLibrary }, serial)
+        : null;
+    if (capture && captureEnv) {
+      // A log from an earlier emulator on this serial would give a stale reason.
+      await rm(emulatorCaptureLogPath(capture.socketDirectory, serial), { force: true }).catch(
+        () => {},
+      );
+    }
+    const preBootErrors = [...errorList(seedError), ...errorList(captureError)];
+    const extraArgs = [
+      ...(seedError === null ? cameraFeeds.launchArgs(serial) : []),
+      ...(capture ? emulatorCaptureArgs(capture.platform) : []),
+    ];
+    const bootedResult = await bootAndroidEmulator({
+      name: avdName,
+      port: allocated.value,
+      ...(extraArgs.length > 0 ? { extraArgs } : {}),
+      ...(captureEnv ? { env: captureEnv } : {}),
     });
-  }
+    const booted = bootedResult.value;
+    if (bootedResult.error || !booted) {
+      return {
+        ok: false,
+        error: `Failed to spawn emulator for ${avdName}`,
+        errors: [...preBootErrors, ...errorList(toSerializableError(bootedResult.error))],
+      };
+    }
 
-  const captureEnv =
-    capture && captureLibrary
-      ? emulatorCaptureEnv({ ...capture, library: captureLibrary }, serial)
-      : null;
-  if (capture && captureEnv) {
-    // A log from an earlier emulator on this serial would give a stale reason.
-    await rm(emulatorCaptureLogPath(capture.socketDirectory, serial), { force: true }).catch(
-      () => {},
-    );
-  }
-  const preBootErrors = [...errorList(seedError), ...errorList(captureError)];
-  const extraArgs = [
-    ...(seedError === null ? cameraFeeds.launchArgs(serial) : []),
-    ...(capture ? emulatorCaptureArgs(capture.platform) : []),
-  ];
-  const bootedResult = await bootAndroidEmulator({
-    name: avdName,
-    port: allocated.value,
-    ...(extraArgs.length > 0 ? { extraArgs } : {}),
-    ...(captureEnv ? { env: captureEnv } : {}),
-  });
-  const booted = bootedResult.value;
-  if (bootedResult.error || !booted) {
-    return {
-      ok: false,
-      error: `Failed to spawn emulator for ${avdName}`,
-      errors: [...preBootErrors, ...errorList(toSerializableError(bootedResult.error))],
-    };
-  }
+    spawnedExit = booted.exited;
+    const abort = new AbortController();
+    const outcome = await Promise.race([
+      waitForAdbOnline(
+        booted.serial,
+        Math.max(1, BOOT_READY_TIMEOUT_MS - (Date.now() - bootStartedAt)),
+        { signal: abort.signal },
+      ).then((online) => ({ kind: "wait" as const, online })),
+      booted.exited.then((exit) => ({ kind: "exited" as const, exit })),
+    ]);
+    abort.abort();
 
-  const abort = new AbortController();
-  const outcome = await Promise.race([
-    waitForAdbOnline(booted.serial, BOOT_READY_TIMEOUT_MS, { signal: abort.signal }).then(
-      (online) => ({ kind: "wait" as const, online }),
-    ),
-    booted.exited.then((exit) => ({ kind: "exited" as const, exit })),
-  ]);
-  abort.abort();
-
-  if (outcome.kind === "exited") {
-    const ended =
-      outcome.exit.code != null
-        ? `exited with code ${outcome.exit.code}`
-        : outcome.exit.signal
-          ? `was killed by ${outcome.exit.signal}`
-          : "exited";
-    return {
-      ok: false,
-      id: booted.serial,
-      serial: booted.serial,
-      error:
-        `The emulator process for "${avdName}" ${ended} before coming online.\n\n` +
-        `For details, try running it manually:\n${booted.command}`,
-      errors: [...preBootErrors, ...errorList(toSerializableError(outcome.exit.error))],
-    };
-  }
-
-  if (outcome.online.error) {
-    return {
-      ok: false,
-      id: booted.serial,
-      serial: booted.serial,
-      error: `Failed while waiting for ${avdName} to come online`,
-      errors: [...preBootErrors, ...errorList(toSerializableError(outcome.online.error))],
-    };
-  }
-
-  const runningAvd = outcome.online.value;
-  if (runningAvd !== null && runningAvd !== avdName) {
-    // Another emulator already held this console port, so the process we
-    // spawned can never become this serial; left alone it lingers, holding
-    // the AVD and its memory. Stop it by our own PID: the serial, and so
-    // `adb emu kill`, belongs to the other emulator.
-    const stopError = stopSpawnedEmulator(avdName, booted.pid);
-    return {
-      ok: false,
-      error:
-        `"${runningAvd}" is already running on ${booted.serial}, so "${avdName}" could not ` +
-        `start on that port. ` +
-        (stopError === null
-          ? "The new emulator was told to stop; boot it again once it has exited."
-          : "The new emulator could not be stopped; stop it before booting again."),
-      errors: [...preBootErrors, ...errorList(stopError)],
-    };
-  }
-
-  return runningAvd !== null
-    ? { ok: true, id: booted.serial, serial: booted.serial, errors: preBootErrors }
-    : {
+    if (outcome.kind === "exited") {
+      const ended =
+        outcome.exit.code != null
+          ? `exited with code ${outcome.exit.code}`
+          : outcome.exit.signal
+            ? `was killed by ${outcome.exit.signal}`
+            : "exited";
+      return {
         ok: false,
         id: booted.serial,
         serial: booted.serial,
-        error: "Timed out waiting for the emulator to come online",
-        errors: preBootErrors,
+        error:
+          `The emulator process for "${avdName}" ${ended} before coming online.\n\n` +
+          `For details, try running it manually:\n${booted.command}`,
+        errors: [...preBootErrors, ...errorList(toSerializableError(outcome.exit.error))],
       };
+    }
+
+    if (outcome.online.error) {
+      return {
+        ok: false,
+        id: booted.serial,
+        serial: booted.serial,
+        error: `Failed while waiting for ${avdName} to come online`,
+        errors: [...preBootErrors, ...errorList(toSerializableError(outcome.online.error))],
+      };
+    }
+
+    const runningAvd = outcome.online.value;
+    if (runningAvd !== null && runningAvd !== avdName) {
+      // Another emulator already held this console port, so the process we
+      // spawned can never become this serial; left alone it lingers, holding
+      // the AVD and its memory. Stop it by our own PID: the serial, and so
+      // `adb emu kill`, belongs to the other emulator.
+      const stopError = stopSpawnedEmulator(avdName, booted.pid);
+      return {
+        ok: false,
+        error:
+          `"${runningAvd}" is already running on ${booted.serial}, so "${avdName}" could not ` +
+          `start on that port. ` +
+          (stopError === null
+            ? "The new emulator was told to stop; boot it again once it has exited."
+            : "The new emulator could not be stopped; stop it before booting again."),
+        errors: [...preBootErrors, ...errorList(stopError)],
+      };
+    }
+
+    return runningAvd !== null
+      ? { ok: true, id: booted.serial, serial: booted.serial, errors: preBootErrors }
+      : {
+          ok: false,
+          id: booted.serial,
+          serial: booted.serial,
+          error: "Timed out waiting for the emulator to come online",
+          errors: preBootErrors,
+        };
+  } finally {
+    if (spawnedExit) void spawnedExit.then(allocated.release, allocated.release);
+    else allocated.release();
+  }
 }
 
 /**

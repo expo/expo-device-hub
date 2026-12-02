@@ -32,14 +32,18 @@ int main() {
   assert(logged == "foreign: unknown exception");
 
   int sockets[2];
-  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-  assert(fcntl(sockets[1], F_SETFL, O_NONBLOCK) == 0);
+  bool created = socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0;
+  assert(created);
+  bool nonblocking = fcntl(sockets[1], F_SETFL, O_NONBLOCK) == 0;
+  assert(nonblocking);
   std::vector<uint8_t> pending;
   // A peer leaves far more data readable than one poll is allowed to consume.
   uint8_t flood[4096];
   memset(flood, 'K', sizeof(flood));
-  assert(write(sockets[0], flood, sizeof(flood)) == ssize_t(sizeof(flood)));
-  assert(readCommandBatch(sockets[1], pending) == 256);
+  bool floodWritten = write(sockets[0], flood, sizeof(flood)) == ssize_t(sizeof(flood));
+  assert(floodWritten);
+  bool batchRead = readCommandBatch(sockets[1], pending) == 256;
+  assert(batchRead);
   assert(pending.size() == 256);
   // Forgetting to parse a batch cannot grow the receive buffer without a bound.
   bool rejected = false;
@@ -49,12 +53,15 @@ int main() {
   while (readCommandBatch(sockets[1], pending) > 0) pending.clear();
   // A partial command is preserved when the rest arrives in another batch.
   pending = {'S', 0, 0};
-  assert(write(sockets[0], "\0\0", 2) == 2);
-  assert(readCommandBatch(sockets[1], pending) == 2);
+  bool partialWritten = write(sockets[0], "\0\0", 2) == 2;
+  assert(partialWritten);
+  bool partialRead = readCommandBatch(sockets[1], pending) == 2;
+  assert(partialRead);
   assert(pending.size() == 5 && pending[0] == 'S');
   close(sockets[0]);
   pending.clear();
-  assert(readCommandBatch(sockets[1], pending) == 0);
+  bool ended = readCommandBatch(sockets[1], pending) == 0;
+  assert(ended);
   close(sockets[1]);
   puts("native callback and bounded socket input checks passed");
 }

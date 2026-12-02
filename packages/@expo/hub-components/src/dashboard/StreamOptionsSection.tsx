@@ -348,11 +348,18 @@ export function StreamOptionsSection({
         // while the client has not reported its sources: it is then locked.
         <>
           <SidebarRow label="Source">
-            <Select
+            <Select<DeviceStreamSource | "">
               ariaLabel="Stream source"
               options={sourceOptions}
-              value={(streamSource?.mode ?? "") as DeviceStreamSource}
-              disabled={sourceDisabled || sourceOptions.length < 2}
+              value={
+                streamSource?.mode === "unknown"
+                  ? ""
+                  : ((streamSource?.mode ?? "") as DeviceStreamSource)
+              }
+              placeholder={streamSource?.mode === "unknown" ? "Unknown" : undefined}
+              disabled={
+                sourceDisabled || sourceOptions.length < (streamSource?.mode === "unknown" ? 1 : 2)
+              }
               disabledReason={
                 sourceDisabledReason ??
                 (sourceOptions.length >= 2
@@ -361,7 +368,9 @@ export function StreamOptionsSection({
                     ? SINGLE_SOURCE_REASON
                     : STREAM_SETTING_UNKNOWN_REASON)
               }
-              onChange={client.setStreamSource}
+              onChange={(source) => {
+                if (source) client.setStreamSource(source);
+              }}
             />
           </SidebarRow>
           {unavailableSources.map(({ option, reason }) => (

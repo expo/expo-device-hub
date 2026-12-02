@@ -75,6 +75,7 @@ async function gpuFixture() {
   const controls: ScrcpyControlSession[] = [];
   let controlCloses = 0;
   let controlError: Error | null = null;
+  let controlGate: (() => Promise<void>) | null = null;
   let commands = Buffer.alloc(0);
   const parsedCommands: Buffer[] = [];
   let receivedSettings!: (command: Buffer) => void;
@@ -131,6 +132,9 @@ async function gpuFixture() {
     onConnect(handler: typeof connect) {
       connect = handler;
     },
+    delayControl(gate: () => Promise<void>) {
+      controlGate = gate;
+    },
     failControl(error: Error | null) {
       controlError = error;
     },
@@ -143,7 +147,7 @@ async function gpuFixture() {
       path = socketPath,
       timers: Pick<
         Parameters<typeof startGpuCaptureSession>[2] & {},
-        "setInterval" | "clearInterval"
+        "setInterval" | "clearInterval" | "startupTimeoutMs"
       > = {},
     ) {
       const session = await startGpuCaptureSession(
@@ -152,6 +156,7 @@ async function gpuFixture() {
         {
           ...timers,
           async startScrcpyControl() {
+            await controlGate?.();
             if (controlError) throw controlError;
             const control: ScrcpyControlSession = {
               transport: "scrcpy-control",
@@ -312,7 +317,7 @@ describe("GPU capture session", () => {
       });
       const failure = fixture.start();
       await expect(failure).rejects.toThrow(error);
-      await expect(failure).rejects.not.toBeInstanceOf(GpuCaptureUnavailableError);
+      await expect(failure).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
       expect(fixture.controls).toHaveLength(0);
       fixture.onConnect((socket) => {
         socket.write(readyStream);
@@ -579,13 +584,13 @@ describe("GPU capture session", () => {
     }
   });
 
-  test("rejects a truncated stream as a broken agent, not a missing one", async () => {
+  test("reports a truncated stream as unavailable while retaining the protocol error", async () => {
     const fixture = await gpuFixture();
     try {
       fixture.onConnect((socket) => socket.end(hello.subarray(0, 16)));
       const failure = fixture.start();
       await expect(failure).rejects.toThrow("Truncated GPU stream record");
-      await expect(failure).rejects.not.toBeInstanceOf(GpuCaptureUnavailableError);
+      await expect(failure).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
     } finally {
       await fixture.close();
     }
@@ -680,4 +685,53 @@ describe("emulator capture availability", () => {
       "scrcpy",
     ]);
   });
+});
+
+test("hello without video becomes unavailable so automatic startup can fall back", async () => {
+  const fixture = await gpuFixture();
+  try {
+    fixture.onConnect((socket) => socket.write(hello));
+    await expect(
+      fixture.start({}, fixture.socketPath, { startupTimeoutMs: 20 }),
+    ).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("preserves ownership rejection while scrcpy controls are still starting", async () => {
+  const fixture = await gpuFixture();
+  let entered!: () => void, release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fixture.delayControl(async () => {
+    entered();
+    await gate;
+  });
+  try {
+    const start = fixture.start();
+    await waiting;
+    fixture.send(record(GPU_RECORD.replaced));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    await expect(start).rejects.toBeInstanceOf(GpuCaptureReplacedError);
+  } finally {
+    release();
+    await fixture.close();
+  }
+});
+
+test("rejection before hello reports busy without starting scrcpy controls", async () => {
+  const fixture = await gpuFixture();
+  try {
+    fixture.onConnect((socket) => socket.end(record(GPU_RECORD.replaced)));
+    await expect(fixture.start()).rejects.toThrow("already in use");
+    expect(fixture.controls).toHaveLength(0);
+  } finally {
+    await fixture.close();
+  }
 });
