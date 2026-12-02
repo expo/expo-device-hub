@@ -130,12 +130,12 @@ int main(int argc, char **argv) { @autoreleasepool { @try {
       NSDictionary *clients = [NSDictionary dictionaryWithContentsOfFile:value];
       if (!clients) fail(@"Cannot read locationd clients plist");
       id client = clients[[NSString stringWithFormat:@"i%@:", bundle]];
-      if (!client) result = [NSNull null];
-      else {
-        id authorization = [client isKindOfClass:NSDictionary.class] ? client[@"Authorization"] : nil;
-        if (![authorization isKindOfClass:NSNumber.class]) fail(@"Invalid locationd authorization");
-        result = @{@"Authorization":authorization};
-      }
+      if (client && ![client isKindOfClass:NSDictionary.class]) fail(@"Invalid locationd client");
+      // An app entry without Authorization has no saved decision.
+      id authorization = client[@"Authorization"];
+      if (authorization && ![authorization isKindOfClass:NSNumber.class])
+        fail(@"Invalid locationd authorization");
+      result = authorization ? @{@"Authorization":authorization} : [NSNull null];
     }
   }
   else if ([family isEqual:@"tcc"] && ![action isEqual:@"get"] && argc == 6) {

@@ -52,6 +52,7 @@ describe.skipIf(!ready)("native permission helper", () => {
       [bundle, clients, { Authorization: 4 }],
       ["dev.expo.serve-sim.helper-reset", clients, { Authorization: 0 }],
       ["dev.expo.serve-sim.helper-missing", clients, null],
+      ["dev.expo.serve-sim.helper-no-authorization", clients, null],
       [bundle, `${clients}.missing`, null],
     ] as const) {
       const result = run("location", "get", bundleId, path);
@@ -64,6 +65,15 @@ describe.skipIf(!ready)("native permission helper", () => {
       expect(result.stdout).toBe("");
       expect(result.stderr).toContain("Cannot read locationd clients plist");
     }
+    const invalid = run(
+      "location",
+      "get",
+      "dev.expo.serve-sim.helper-invalid-authorization",
+      clients,
+    );
+    expect(invalid.status).toBe(1);
+    expect(invalid.stdout).toBe("");
+    expect(invalid.stderr).toContain("Invalid locationd authorization");
   }, 150_000);
 
   test("TCC accepts camera changes and rejects an unknown service", () => {
