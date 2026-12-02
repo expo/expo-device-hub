@@ -826,7 +826,8 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
 
   test("browser frame transport interrupts and resumes the running app", async () => {
     cli(["disable"]);
-    simctl(["launch", udid!, APP, CAMERA]);
+    const pid = simctl(["launch", udid!, APP, CAMERA]).trim().split(": ").at(-1);
+    await waitFor(() => lines(APP, "start").some((line) => line.startsWith(`start\t${pid}\t`)));
     const starts = lines(APP, "start");
     for (const [source, expected] of [
       [red, "255,0,0"],
