@@ -55,6 +55,19 @@ int main() {
  a.sendRecord(1,kKeyFrame,100,100,60,&delta,1,3,false);
  a.sendRecord(1,kFrame,100,100,60,&delta,1,4,true);
  assert(!consumer->dropUntilKey && consumer->output.size()==2);
+ // A delayed older post cannot overwrite the newer busy-post tail's timestamp.
+ Agent ordered; ordered.frames_=std::make_unique<Source>(); ordered.readMode_=ReadMode::Post;
+ ordered.roles_[0].active=true; ordered.roles_[0].generation=1;
+ std::unique_lock<std::mutex> holdPacer(ordered.pacerMutex_);
+ std::thread earlier([&]{ordered.onPost(10,true);});
+ for (;;) {
+   if (!ordered.postMutex_.try_lock()) break;
+   ordered.postMutex_.unlock(); std::this_thread::yield();
+ }
+ std::thread later([&]{ordered.onPost(20,true);}); later.join();
+ uint64_t newestPts=ordered.tailPts_;
+ holdPacer.unlock(); earlier.join();
+ assert(ordered.tailPts_==newestPts && newestPts>ordered.roles_[0].pending.front().ptsUs);
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
  std::string path=std::string(dir)+"/agent.sock", error;
  Agent socketAgent; socketAgent.frames_=std::make_unique<Source>(); socketAgent.g_.getFB=[]()->void*{return nullptr;};
