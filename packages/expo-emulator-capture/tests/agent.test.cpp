@@ -55,19 +55,19 @@ int main() {
  a.sendRecord(1,kKeyFrame,100,100,60,&delta,1,3,false);
  a.sendRecord(1,kFrame,100,100,60,&delta,1,4,true);
  assert(!consumer->dropUntilKey && consumer->output.size()==2);
- // A delayed older post cannot overwrite the newer busy-post tail's timestamp.
- Agent ordered; ordered.frames_=std::make_unique<Source>(); ordered.readMode_=ReadMode::Post;
- ordered.roles_[0].active=true; ordered.roles_[0].generation=1;
- std::unique_lock<std::mutex> holdPacer(ordered.pacerMutex_);
- std::thread earlier([&]{ordered.onPost(10,true);});
- for (;;) {
-   if (!ordered.postMutex_.try_lock()) break;
-   ordered.postMutex_.unlock(); std::this_thread::yield();
+ // A delayed older post cannot overwrite newer pixels or their metadata. Exercise the
+ // real retention boundary directly: probing postMutex_ with try_lock can itself make
+ // capturePost's one-shot try_lock fail, leaving the old coordination loop spinning forever.
+ Agent ordered;
+ {
+  std::lock_guard<std::mutex> guard(ordered.asyncMutex_);
+  uint64_t newer=ordered.rememberTail(20,200,{2,3},200);
+  uint64_t older=ordered.rememberTail(10,100,{1,0},100);
+  assert(newer && !older);
+  assert(ordered.tailPts_==200 && ordered.tailGenerations_[0]==2 && ordered.tailGenerations_[1]==3);
+  auto retained=ordered.tail_.takeIfDue(200+LagTail::delayUs);
+  assert(retained && retained->handle==20 && retained->postUs==200);
  }
- std::thread later([&]{ordered.onPost(20,true);}); later.join();
- uint64_t newestPts=ordered.tailPts_;
- holdPacer.unlock(); earlier.join();
- assert(ordered.tailPts_==newestPts && newestPts>ordered.roles_[0].pending.front().ptsUs);
  // A new recording must not inherit the previous stream post's old timestamp.
  for (ReadMode mode : {ReadMode::Lag, ReadMode::LagAsync}) {
   Agent joined; joined.frames_=std::make_unique<Source>(); joined.readMode_=mode;
