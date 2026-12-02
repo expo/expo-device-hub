@@ -83,15 +83,12 @@ export function emulatorCaptureEncoderProblem(
 ): string | null {
   if (platform !== "linux") return null;
   const directories = [
-    ...(env.LD_LIBRARY_PATH ?? "").split(":").filter(isAbsolute),
+    ...(env.LD_LIBRARY_PATH ?? "").split(/[:;]/).filter(isAbsolute),
     ...LIBRARY_DIRECTORIES,
   ];
   if (directories.some((directory) => exists(join(directory, X264_LIBRARY)))) return null;
   // Relative and empty entries depend on QEMU's working directory, not the Hub's.
-  if (
-    env.LD_LIBRARY_PATH !== undefined &&
-    env.LD_LIBRARY_PATH.split(":").some((p) => !isAbsolute(p))
-  )
+  if (env.LD_LIBRARY_PATH && env.LD_LIBRARY_PATH.split(/[:;]/).some((p) => !isAbsolute(p)))
     return null;
   const cache = loaderCache();
   if (cache === null) return null;
@@ -143,6 +140,7 @@ export function readEmulatorCapture(
       `${EMULATOR_CAPTURE_LIBRARY_ENV} must be the absolute path of the agent library (libexpo_emulator_capture.dylib or .so); ${localLibrary} does not exist`,
     );
   }
+  let encoderStatus = encoderProblem(host);
   let pending: Promise<string> | null = null;
   let problem: string | null = null;
   /** Installs the package once; after a failure, the next call tries again. */
@@ -166,9 +164,19 @@ export function readEmulatorCapture(
   };
   const library = (): Promise<string> => {
     // Checked at every boot, so an encoder that the user installs meanwhile counts.
-    const encoder = encoderProblem(host);
+    const encoder = (encoderStatus = encoderProblem(host));
     if (encoder !== null) return Promise.reject(new Error(encoder));
-    return localLibrary !== undefined ? Promise.resolve(localLibrary) : installed();
+    return (localLibrary !== undefined ? Promise.resolve(localLibrary) : installed()).then(
+      (path) => {
+        if (host === "linux" && /[:\s]/.test(path))
+          throw new Error(
+            "Linux capture library path contains an LD_PRELOAD separator (space, whitespace or colon): " +
+              path +
+              ". Move the library to a path without these characters.",
+          );
+        return path;
+      },
+    );
   };
   if (localLibrary === undefined) {
     problem = `Installing ${EMULATOR_CAPTURE_PACKAGE}…`;
@@ -178,14 +186,14 @@ export function readEmulatorCapture(
       console.warn(`[emulator capture] ${error instanceof Error ? error.message : String(error)}`);
     });
   }
-  const startupProblem = encoderProblem(host);
+  const startupProblem = encoderStatus;
   if (startupProblem !== null) console.warn(`[emulator capture] ${startupProblem}`);
   // The same default directory as `expo-emulator-capture launch`, so emulators
   // started either way are found by serial.
   return {
     library,
     // An encoder problem needs the user, so it comes before the install state.
-    problem: () => encoderProblem(host) ?? problem,
+    problem: () => encoderStatus ?? problem,
     socketDirectory: join(tmpdir(), "expo-emulator-capture"),
     platform: host,
   };

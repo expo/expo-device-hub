@@ -298,3 +298,40 @@ test("on Linux, the agent loads with LD_PRELOAD and the emulator renders with la
     EXPO_EMULATOR_CAPTURE_LOG: "/tmp/capture/emulator-5554.log",
   });
 });
+
+test("Linux preflight accepts semicolons and still checks an empty library search path", () => {
+  expect(
+    emulatorCaptureEncoderProblem(
+      "linux",
+      { LD_LIBRARY_PATH: "/a;/b" },
+      (p) => p === "/b/libx264.so.165",
+      () => "",
+    ),
+  ).toBeNull();
+  expect(
+    emulatorCaptureEncoderProblem(
+      "linux",
+      { LD_LIBRARY_PATH: "" },
+      () => false,
+      () => "",
+    ),
+  ).toContain("missing");
+});
+test("request-time problem reporting uses the cached preflight; a boot refreshes it", async () => {
+  let checks = 0;
+  const capture = readEmulatorCapture(
+    { [EMULATOR_CAPTURE_ENV]: "1" },
+    "linux",
+    "x64",
+    async () => "/tmp/agent.so",
+    () => {
+      checks++;
+      return checks > 1 ? null : "missing x264";
+    },
+  )!;
+  for (let n = 0; n < 10; n++) expect(capture.problem()).toBe("missing x264");
+  expect(checks).toBe(1);
+  await capture.library();
+  expect(checks).toBe(2);
+  expect(capture.problem()).toBeNull();
+});

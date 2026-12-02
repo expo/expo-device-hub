@@ -11,6 +11,7 @@ GumInvocationListener* gum_make_call_listener(GumInvocationCallback, GumInvocati
 int gum_interceptor_attach(GumInterceptor*, void*, GumInvocationListener*, gpointer) { return -1; }
 namespace expo_capture {
 uint32_t latest = 1;
+std::string h264EncoderProblem() {return "";}
 std::string resolveGfxstream(GumModule*, Gfxstream&) { return "fixture"; }
 uint32_t lastPostedHandle(const Gfxstream&) { return latest; }
 bool colorBufferSize(const Gfxstream&, uint32_t, int&, int&) { return false; }
@@ -44,7 +45,7 @@ struct Source : expo_capture::FrameSource {
 int main() {
  using namespace expo_capture;
  Agent a; auto source=std::make_unique<Source>(); auto* s=source.get(); a.frames_=std::move(source);
- a.active_=true; a.captureFps_=5;
+ a.active_=true; a.captureFps_=5; a.readMode_=ReadMode::Post;
  a.onPost(10,true); a.onPost(20,true);
  assert(a.pending_.size()==1 && a.pending_.back().frame.width==10);
  // No new post or keyframe request: retry the retained final post at the next slot.
@@ -73,7 +74,7 @@ int main() {
  if(child==0) {
   Agent* timed=new Agent;
   timed->frames_=std::make_unique<Source>(); timed->active_=true; timed->captureFps_=5;
-  timed->settings_.fps=5;
+  timed->settings_.fps=5; timed->readMode_=ReadMode::Post;
   std::thread([timed]{timed->encoderLoop();}).detach();
   timed->onPost(10,true);
   for(int n=0;n<100 && encodedWidth!=10;n++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -93,6 +94,28 @@ int main() {
   retry->onPost(40,true);
   for(int n=0;n<200 && forcedFrames<2;n++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
   _exit(forcedFrames>=2 ? 0 : 1);
+ }
+ waitpid(child,&status,0); assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
+ // A worker read completing after a session reset cannot enter the new queue.
+ child=fork(); assert(child>=0);
+ if(child==0) {
+  Agent* worker=new Agent;
+  auto readSource=std::make_unique<Source>();
+  std::atomic<bool> done{false};
+  readSource->during=[&](uint32_t) {
+    std::lock_guard<std::mutex> guard(worker->encodeMutex_);
+    worker->generation_=2;
+    PendingFrame fresh; fresh.frame.width=2; fresh.frame.height=100; fresh.ptsUs=100; fresh.generation=2;
+    worker->pending_.push_back(std::move(fresh));
+    done=true;
+  };
+  worker->frames_=std::move(readSource); worker->active_=true; worker->generation_=1;
+  worker->asyncHandle_=1; worker->asyncPts_=1; worker->asyncGeneration_=1;
+  std::thread([worker]{worker->captureLoop();}).detach();
+  for(int n=0;n<100 && !done;n++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  std::lock_guard<std::mutex> guard(worker->encodeMutex_);
+  _exit(done && worker->pending_.size()==1 && worker->pending_.front().frame.width==2 ? 0 : 1);
  }
  waitpid(child,&status,0); assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
  // Exercise the real accept path with two sockets: the second cannot evict the owner.

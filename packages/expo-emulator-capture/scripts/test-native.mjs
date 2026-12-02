@@ -15,8 +15,8 @@ await $`${compiler} -std=c++17 -O2 -Wall -Wextra -I tests/fixtures/gum tests/gfx
 await $`./build/gfxstream-startup-test`;
 
 // Real agent queues and socket ownership with simulated frames; no emulator or SDK.
-if (process.platform === "darwin") {
-  const frameFlags = ["-framework", "CoreVideo"];
+{
+  const frameFlags = process.platform === "darwin" ? ["-framework", "CoreVideo"] : [];
   await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -I tests/fixtures/agent-gum tests/agent.test.cpp ${frameFlags} -o build/agent-test`;
   await $`./build/agent-test`;
 }
