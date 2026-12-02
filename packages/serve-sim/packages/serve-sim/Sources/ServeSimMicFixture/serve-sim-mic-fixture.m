@@ -31,6 +31,7 @@
 //   MICFIX result <mode> status=ok fileRate=<Hz> frames=<N> seconds=<s>
 //                        wantSeconds=<s> rmsDb=<dB> peakHz=<Hz> file=<name>
 //   MICFIX result <mode> status=<failure> [step=<step>] [error=<error>]
+//                        (an unknown mode gives status=unknown-mode and no start line)
 //   MICFIX health present=<0|1> flags=0x<hex> pid=<pid> when=<after-setup|after-recording>
 //   MICFIX done   <mode> pid=<pid>
 //
@@ -63,29 +64,46 @@ static NSString *Field(id value) {
   return s;
 }
 
-static void Report(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
-static void Report(NSString *fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-  va_end(ap);
-  NSString *line = [NSString stringWithFormat:@"MICFIX\t%@\n", body];
-  // Reports come from the recording thread, the audio session's notification
-  // threads and the main thread. The lock keeps each line whole.
+// Reports come from the recording thread, the audio session's notification
+// threads and the main thread. The lock keeps each line whole.
+static NSLock *ReportLock(void) {
   static NSLock *lock;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     lock = [[NSLock alloc] init];
   });
-  [lock lock];
-  fputs(line.UTF8String, stdout);
-  fflush(stdout);
-  FILE *f = fopen(DocPath(@"results.tsv").fileSystemRepresentation, "a");
-  if (f != NULL) {
-    fputs(line.UTF8String, f);
-    fclose(f);
+  return lock;
+}
+
+static void Report(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void Report(NSString *fmt, ...) {
+  @autoreleasepool {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"MICFIX\t%@\n", body];
+    NSLock *lock = ReportLock();
+    [lock lock];
+    fputs(line.UTF8String, stdout);
+    fflush(stdout);
+    FILE *f = fopen(DocPath(@"results.tsv").fileSystemRepresentation, "a");
+    if (f != NULL) {
+      fputs(line.UTF8String, f);
+      fclose(f);
+    }
+    [lock unlock];
   }
-  [lock unlock];
+}
+
+// Ends the process from the recording thread. Each report is flushed when it
+// is written, so _exit loses nothing, and it does not run the exit handlers
+// that could race with the main thread and the audio threads. The lock is
+// held, and never released, so no line is cut short.
+static void ExitNow(void) __attribute__((noreturn));
+static void ExitNow(void) {
+  [ReportLock() lock];
+  _exit(0);
 }
 
 static NSString *Arg(NSString *name, NSString *fallback) {
@@ -164,8 +182,8 @@ static NSString *RecordPermissionName(void) {
       case AVAudioApplicationRecordPermissionUndetermined: return @"undetermined";
       case AVAudioApplicationRecordPermissionDenied: return @"denied";
       case AVAudioApplicationRecordPermissionGranted: return @"granted";
+      default: return @"unknown";  // a value from a later SDK
     }
-    return @"unknown";
   }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -173,9 +191,9 @@ static NSString *RecordPermissionName(void) {
     case AVAudioSessionRecordPermissionUndetermined: return @"undetermined";
     case AVAudioSessionRecordPermissionDenied: return @"denied";
     case AVAudioSessionRecordPermissionGranted: return @"granted";
+    default: return @"unknown";
   }
 #pragma clang diagnostic pop
-  return @"unknown";
 }
 
 static void RequestRecordPermission(void (^done)(BOOL granted)) {
@@ -229,8 +247,9 @@ static void ObserveEvents(void) {
     UIApplicationWillEnterForegroundNotification : @"willEnterForeground",
     UIApplicationDidBecomeActiveNotification : @"didBecomeActive",
   };
-  [plain enumerateKeysAndObjectsUsingBlock:^(NSNotificationName name, NSString *label, BOOL *stop) {
-    [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+  [plain enumerateKeysAndObjectsUsingBlock:^(NSNotificationName name, NSString *label,
+                                             __unused BOOL *stop) {
+    [nc addObserverForName:name object:nil queue:nil usingBlock:^(__unused NSNotification *n) {
       Report(@"event\tt=%.2f\t%@", T(), label);
     }];
   }];
@@ -260,7 +279,7 @@ static void ScheduleOverride(void) {
 
 #pragma mark - Analysis
 
-// The strongest frequency in a Hann window of 2^log2n samples.
+// The strongest frequency in a Hann window of 2^log2n samples, or 0 for silence.
 static double PeakHz(const float *x, vDSP_Length log2n, double rate) {
   vDSP_Length n = (vDSP_Length)1 << log2n;
   FFTSetup setup = vDSP_create_fftsetup(log2n, kFFTRadix2);
@@ -282,11 +301,16 @@ static double PeakHz(const float *x, vDSP_Length log2n, double rate) {
     vDSP_Length maxi = 0;
     vDSP_maxvi(mag + 1, 1, &maxv, &maxi, n / 2 - 2);
     maxi += 1;
-    // Parabolic interpolation between the bins next to the peak.
-    double a = mag[maxi - 1], b = mag[maxi], c = mag[maxi + 1];
-    double d = a - 2 * b + c;
-    double off = d != 0 ? 0.5 * (a - c) / d : 0;
-    peakHz = ((double)maxi + off) * rate / (double)n;
+    // maxv is 0 for digital silence, which has no strongest frequency.
+    if (maxv > 0) {
+      // Parabolic interpolation between the bins next to the peak. It applies
+      // only to a real local maximum; the first and last bins of the search
+      // can be the largest without being one.
+      double a = mag[maxi - 1], b = mag[maxi], c = mag[maxi + 1];
+      double d = a - 2 * b + c;
+      double off = b >= a && b >= c && d < 0 ? 0.5 * (a - c) / d : 0;
+      peakHz = ((double)maxi + off) * rate / (double)n;
+    }
   }
   free(win);
   free(tmp);
@@ -309,19 +333,24 @@ static void Analyze(NSString *mode, NSString *path, double wantSeconds) {
     Report(@"result\t%@\tstatus=no-file\terror=%@", mode, ErrStr(err));
     return;
   }
-  AVAudioFrameCount frames = (AVAudioFrameCount)file.length;
   double rate = file.processingFormat.sampleRate;
-  if (frames == 0) {
+  if (file.length <= 0 || file.length > UINT32_MAX || !(rate > 0)) {
     Report(@"result\t%@\tstatus=empty\tfileRate=%.0f", mode, rate);
     return;
   }
+  AVAudioFrameCount frames = (AVAudioFrameCount)file.length;
   AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat
                                                         frameCapacity:frames];
   if (buf == nil || ![file readIntoBuffer:buf error:&err]) {
     Report(@"result\t%@\tstatus=read-failed\terror=%@", mode, ErrStr(err));
     return;
   }
+  // A file can give fewer frames than its length says, or none.
   frames = buf.frameLength;
+  if (frames == 0 || buf.floatChannelData == NULL) {
+    Report(@"result\t%@\tstatus=empty\tfileRate=%.0f", mode, rate);
+    return;
+  }
   const float *x = buf.floatChannelData[0];
   float rms = 0;
   vDSP_rmsqv(x, 1, &rms, frames);
@@ -355,6 +384,7 @@ typedef struct {
   float *render;
   _Atomic int renderErr;
   _Atomic int callbacks;
+  _Atomic bool stopping;  // AudioQueue: do not give buffers back to the queue
 } Sink;
 
 static void SinkFree(Sink *s) {
@@ -384,12 +414,14 @@ static Sink *SinkCreate(double rate, double seconds, BOOL forRender) {
   return s;
 }
 
-// Only the one audio thread writes `used`.
+// Only the one audio thread writes `used`. The recording thread reads it
+// after the audio has stopped.
 static void SinkAppend(Sink *s, const float *src, size_t n) {
-  size_t used = atomic_load(&s->used);
+  size_t used = atomic_load_explicit(&s->used, memory_order_relaxed);
+  if (src == NULL || n == 0 || used >= s->cap) return;
   if (n > s->cap - used) n = s->cap - used;
   memcpy(s->data + used, src, n * sizeof(float));
-  atomic_store(&s->used, used + n);
+  atomic_store_explicit(&s->used, used + n, memory_order_release);
 }
 
 static BOOL WriteFloats(NSString *path, const float *data, size_t n, double rate, NSError **err) {
@@ -404,7 +436,10 @@ static BOOL WriteFloats(NSString *path, const float *data, size_t n, double rate
   if (n == 0) return YES;
   AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt
                                                       frameCapacity:(AVAudioFrameCount)n];
-  if (b == nil) return NO;
+  if (b == nil) {
+    if (err != NULL) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
+    return NO;
+  }
   memcpy(b.floatChannelData[0], data, n * sizeof(float));
   b.frameLength = (AVAudioFrameCount)n;
   return [f writeFromBuffer:b error:err];
@@ -438,27 +473,34 @@ static AudioStreamBasicDescription MonoFloat(double rate) {
 #pragma mark - IO units (RemoteIO, VoiceProcessingIO)
 
 static OSStatus InputProc(void *ref, AudioUnitRenderActionFlags *flags,
-                          const AudioTimeStamp *ts, UInt32 bus, UInt32 frames,
-                          AudioBufferList *unused) {
+                          const AudioTimeStamp *ts, __unused UInt32 bus, UInt32 frames,
+                          __unused AudioBufferList *io) {
   Sink *s = ref;
-  atomic_fetch_add(&s->callbacks, 1);
-  if (frames > kMaxRenderFrames) frames = kMaxRenderFrames;
-  s->abl->mNumberBuffers = 1;
-  s->abl->mBuffers[0].mNumberChannels = 1;
-  s->abl->mBuffers[0].mData = s->render;
-  s->abl->mBuffers[0].mDataByteSize = frames * (UInt32)sizeof(float);
-  OSStatus e = AudioUnitRender(s->unit, flags, ts, 1, frames, s->abl);
+  atomic_fetch_add_explicit(&s->callbacks, 1, memory_order_relaxed);
+  // RunIOUnit sets the unit's maximum slice to kMaxRenderFrames.
+  OSStatus e = kAudioUnitErr_TooManyFramesToProcess;
+  if (frames <= kMaxRenderFrames) {
+    s->abl->mNumberBuffers = 1;
+    s->abl->mBuffers[0].mNumberChannels = 1;
+    s->abl->mBuffers[0].mData = s->render;
+    s->abl->mBuffers[0].mDataByteSize = frames * (UInt32)sizeof(float);
+    e = AudioUnitRender(s->unit, flags, ts, 1, frames, s->abl);
+  }
   if (e != noErr) {
-    atomic_store(&s->renderErr, (int)e);
+    atomic_store_explicit(&s->renderErr, (int)e, memory_order_relaxed);
     return e;
   }
-  SinkAppend(s, s->abl->mBuffers[0].mData, frames);
+  // The unit says how much it gave, and can give less than was asked.
+  if (s->abl->mNumberBuffers == 0) return noErr;
+  size_t got = s->abl->mBuffers[0].mDataByteSize / sizeof(float);
+  if (got > frames) got = frames;
+  SinkAppend(s, s->abl->mBuffers[0].mData, got);
   return noErr;
 }
 
-static OSStatus SilenceProc(void *ref, AudioUnitRenderActionFlags *flags,
-                            const AudioTimeStamp *ts, UInt32 bus, UInt32 frames,
-                            AudioBufferList *io) {
+static OSStatus SilenceProc(__unused void *ref, AudioUnitRenderActionFlags *flags,
+                            __unused const AudioTimeStamp *ts, __unused UInt32 bus,
+                            __unused UInt32 frames, AudioBufferList *io) {
   for (UInt32 i = 0; i < io->mNumberBuffers; i++) {
     memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
   }
@@ -469,6 +511,10 @@ static OSStatus SilenceProc(void *ref, AudioUnitRenderActionFlags *flags,
 // Makes s->unit, records for `seconds` and stops the unit.
 static BOOL RunIOUnit(NSString *mode, AudioComponent comp, Sink *s, double rate, double seconds) {
   CHECK("new", AudioComponentInstanceNew(comp, &s->unit));
+  UInt32 maxFrames = kMaxRenderFrames;
+  CHECK("max-frames", AudioUnitSetProperty(s->unit, kAudioUnitProperty_MaximumFramesPerSlice,
+                                           kAudioUnitScope_Global, 0, &maxFrames,
+                                           sizeof(maxFrames)));
   UInt32 one = 1;
   CHECK("enable-input", AudioUnitSetProperty(s->unit, kAudioOutputUnitProperty_EnableIO,
                                              kAudioUnitScope_Input, 1, &one, sizeof(one)));
@@ -512,9 +558,10 @@ static BOOL RecordIOUnit(NSString *mode, OSType subtype, double rate, double sec
     AudioComponentInstanceDispose(s->unit);
   }
   if (ok) {
-    size_t used = atomic_load(&s->used);
-    Report(@"io\t%@\tcallbacks=%d\trenderErr=%@\tframes=%zu", mode, atomic_load(&s->callbacks),
-           OSStr(atomic_load(&s->renderErr)), used);
+    size_t used = atomic_load_explicit(&s->used, memory_order_acquire);
+    Report(@"io\t%@\tcallbacks=%d\trenderErr=%@\tframes=%zu", mode,
+           atomic_load_explicit(&s->callbacks, memory_order_relaxed),
+           OSStr(atomic_load_explicit(&s->renderErr, memory_order_relaxed)), used);
     NSError *err = nil;
     ok = WriteFloats(path, s->data, used, rate, &err);
     if (!ok) Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@", mode, ErrStr(err));
@@ -526,11 +573,18 @@ static BOOL RecordIOUnit(NSString *mode, OSType subtype, double rate, double sec
 #pragma mark - AudioQueue
 
 static void QueueProc(void *ref, AudioQueueRef q, AudioQueueBufferRef b,
-                      const AudioTimeStamp *ts, UInt32 n, const AudioStreamPacketDescription *d) {
+                      __unused const AudioTimeStamp *ts, __unused UInt32 n,
+                      __unused const AudioStreamPacketDescription *d) {
   Sink *s = ref;
-  atomic_fetch_add(&s->callbacks, 1);
-  SinkAppend(s, b->mAudioData, b->mAudioDataByteSize / sizeof(float));
-  AudioQueueEnqueueBuffer(q, b, 0, NULL);
+  if (b == NULL) return;
+  // A stop hands back the buffers it holds, and those can be empty.
+  if (b->mAudioData != NULL && b->mAudioDataByteSize > 0) {
+    atomic_fetch_add_explicit(&s->callbacks, 1, memory_order_relaxed);
+    SinkAppend(s, b->mAudioData, b->mAudioDataByteSize / sizeof(float));
+  }
+  if (!atomic_load_explicit(&s->stopping, memory_order_acquire)) {
+    AudioQueueEnqueueBuffer(q, b, 0, NULL);
+  }
 }
 
 // Makes *q, records for `seconds` and stops the queue.
@@ -539,12 +593,14 @@ static BOOL RunQueue(NSString *mode, AudioQueueRef *q, Sink *s, double rate, dou
   CHECK("new-input", AudioQueueNewInput(&fmt, QueueProc, s, NULL, NULL, 0, q));
   for (int i = 0; i < 3; i++) {
     AudioQueueBufferRef b = NULL;
-    // 100 ms for each buffer.
-    CHECK("alloc", AudioQueueAllocateBuffer(*q, (UInt32)(rate / 10) * (UInt32)sizeof(float), &b));
+    // 100 ms for each buffer, and not less than one frame.
+    UInt32 bufferFrames = MAX((UInt32)1, (UInt32)(rate / 10));
+    CHECK("alloc", AudioQueueAllocateBuffer(*q, bufferFrames * (UInt32)sizeof(float), &b));
     CHECK("enqueue", AudioQueueEnqueueBuffer(*q, b, 0, NULL));
   }
   CHECK("start", AudioQueueStart(*q, NULL));
   [NSThread sleepForTimeInterval:seconds];
+  atomic_store_explicit(&s->stopping, true, memory_order_release);
   AudioQueueStop(*q, true);
   return YES;
 }
@@ -561,8 +617,9 @@ static BOOL RecordQueue(NSString *mode, double rate, double seconds, NSString *p
   // Disposal also frees the queue's buffers.
   if (q != NULL) AudioQueueDispose(q, true);
   if (ok) {
-    size_t used = atomic_load(&s->used);
-    Report(@"io\t%@\tcallbacks=%d\tframes=%zu", mode, atomic_load(&s->callbacks), used);
+    size_t used = atomic_load_explicit(&s->used, memory_order_acquire);
+    Report(@"io\t%@\tcallbacks=%d\tframes=%zu", mode,
+           atomic_load_explicit(&s->callbacks, memory_order_relaxed), used);
     NSError *err = nil;
     ok = WriteFloats(path, s->data, used, rate, &err);
     if (!ok) Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@", mode, ErrStr(err));
@@ -629,38 +686,70 @@ static BOOL RecordEngine(NSString *mode, double seconds, NSString *path) {
     return NO;
   }
   NSError *err = nil;
-  AVAudioFile *file = [[AVAudioFile alloc] initForWriting:[NSURL fileURLWithPath:path]
-                                                 settings:fmt.settings
-                                             commonFormat:AVAudioPCMFormatFloat32
-                                              interleaved:NO
-                                                    error:&err];
+  __block AVAudioFile *file = [[AVAudioFile alloc] initForWriting:[NSURL fileURLWithPath:path]
+                                                         settings:fmt.settings
+                                                     commonFormat:AVAudioPCMFormatFloat32
+                                                      interleaved:NO
+                                                            error:&err];
   if (file == nil) {
     Report(@"result\t%@\tstatus=fail\tstep=file\terror=%@", mode, ErrStr(err));
     return NO;
   }
-  __block _Atomic int taps = 0;
+  // The tap block runs on an audio thread and can still run while the engine
+  // stops. The lock guards the file and the counts; after `stopped` is set,
+  // a late block writes nothing, so the file is complete when it is read.
+  NSLock *lock = [[NSLock alloc] init];
+  __block BOOL stopped = NO;
+  __block int taps = 0;
+  __block int writeErrors = 0;
+  __block NSError *writeErr = nil;
   [input installTapOnBus:0
               bufferSize:kMaxRenderFrames
                   format:fmt
-                   block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-                     atomic_fetch_add(&taps, 1);
-                     [file writeFromBuffer:buffer error:NULL];
+                   block:^(AVAudioPCMBuffer *buffer, __unused AVAudioTime *when) {
+                     [lock lock];
+                     if (!stopped) {
+                       taps++;
+                       NSError *e = nil;
+                       if (![file writeFromBuffer:buffer error:&e]) {
+                         writeErrors++;
+                         if (writeErr == nil) writeErr = e;
+                       }
+                     }
+                     [lock unlock];
                    }];
   [engine prepare];
-  if (![engine startAndReturnError:&err]) {
-    [input removeTapOnBus:0];
+  BOOL started = [engine startAndReturnError:&err];
+  if (started) [NSThread sleepForTimeInterval:seconds];
+  [engine stop];
+  [input removeTapOnBus:0];
+  [lock lock];
+  stopped = YES;
+  // Before iOS 18 the file closes when the last reference to it goes.
+  if (@available(iOS 18.0, *)) [file close];
+  file = nil;
+  int tapCount = taps, failedWrites = writeErrors;
+  NSError *firstWriteErr = writeErr;
+  [lock unlock];
+  if (!started) {
     Report(@"result\t%@\tstatus=fail\tstep=start\terror=%@", mode, ErrStr(err));
     return NO;
   }
-  [NSThread sleepForTimeInterval:seconds];
-  [input removeTapOnBus:0];
-  [engine stop];
-  Report(@"io\t%@\ttaps=%d", mode, atomic_load(&taps));
+  Report(@"io\t%@\ttaps=%d\twriteErrors=%d", mode, tapCount, failedWrites);
+  if (failedWrites > 0) {
+    Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@", mode, ErrStr(firstWriteErr));
+    return NO;
+  }
   return YES;
 }
 
 #pragma mark - Driver
 
+static BOOL IsKnownMode(NSString *mode) {
+  return [@[ @"recorder", @"engine", @"remoteio", @"vpio", @"queue" ] containsObject:mode];
+}
+
+// `mode` is a known mode. It is part of the recording's file name.
 static void RunOnce(NSString *mode, BOOL aac, double rate, double seconds, int n) {
   NSString *path = DocPath([NSString stringWithFormat:@"%@-%d.%@", mode, n, aac ? @"m4a" : @"caf"]);
   [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
@@ -678,8 +767,6 @@ static void RunOnce(NSString *mode, BOOL aac, double rate, double seconds, int n
     ok = RecordIOUnit(mode, kAudioUnitSubType_VoiceProcessingIO, rate, seconds, path);
   } else if ([mode isEqualToString:@"queue"]) {
     ok = RecordQueue(mode, rate, seconds, path);
-  } else {
-    Report(@"result\t%@\tstatus=unknown-mode", mode);
   }
   if (ok) Analyze(mode, path, seconds);
 }
@@ -711,11 +798,16 @@ static void Run(void) {
   ReportSession(@"after-setup");
   ReportHealth(@"after-setup");
 
-  if (delayMs > 0) [NSThread sleepForTimeInterval:delayMs / 1000];
-  for (int i = 1; i <= repeat; i++) RunOnce(mode, aac, rate, seconds, i);
+  if (IsKnownMode(mode)) {
+    if (delayMs > 0) [NSThread sleepForTimeInterval:delayMs / 1000];
+    for (int i = 1; i <= repeat; i++) RunOnce(mode, aac, rate, seconds, i);
+  } else {
+    // No start line: the fixture records nothing and touches no file.
+    Report(@"result\t%@\tstatus=unknown-mode", mode);
+  }
   ReportHealth(@"after-recording");
   Report(@"done\t%@\tpid=%d", mode, getpid());
-  if (ArgIsOne(@"-exit")) exit(0);
+  if (ArgIsOne(@"-exit")) ExitNow();
 }
 
 #pragma mark - App
