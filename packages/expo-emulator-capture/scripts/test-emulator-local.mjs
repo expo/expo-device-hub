@@ -62,6 +62,7 @@ async function sample(maxSize, rotation = 0, rejectSecond = false) {
     });
     if (rejectSecond) {
       second = createConnection(socketPath);
+      second.resume(); // Consume the rejection record so Node can observe the peer close.
       await new Promise((resolve, reject) => {
         const timer = setTimeout(
           () => reject(new Error("Second consumer was not rejected")),

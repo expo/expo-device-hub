@@ -10,7 +10,7 @@ export const GPU_RECORD = {
   hello: 2,
   configured: 3,
   resized: 4,
-  /** A new consumer replaced this one; the agent closes the socket next. */
+  /** Ownership unavailable (legacy: replaced); the agent closes the socket next. */
   replaced: 5,
 } as const;
 

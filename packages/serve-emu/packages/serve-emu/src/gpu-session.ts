@@ -51,6 +51,9 @@ export function uprightTouchSize(
 /** The capture socket refused or vanished before it said hello: the emulator has no agent. */
 export class GpuCaptureUnavailableError extends Error {}
 
+/** No bytes answered this connection; a stale socket can use the missing-agent hint. */
+export class GpuCaptureMissingAgentError extends GpuCaptureUnavailableError {}
+
 /** The agent is already owned; a rejected second Hub must use another source. */
 export class GpuCaptureBusyError extends GpuCaptureUnavailableError {
   constructor() {
@@ -138,7 +141,11 @@ export async function startGpuCaptureSession(
   const failure: { cause: Error | null } = { cause: null };
   const fail = (error: unknown) => {
     if (failed || closed) return;
-    const cause = error instanceof Error ? error : new Error(String(error));
+    const original = error instanceof Error ? error : new Error(String(error));
+    const cause =
+      receivedBytes === 0 && !(original instanceof GpuCaptureUnavailableError)
+        ? new GpuCaptureMissingAgentError(original.message, { cause: original })
+        : original;
     failure.cause = cause;
     failed = {
       message: cause.message,
@@ -335,16 +342,20 @@ export async function startGpuCaptureSession(
     } catch (error) {
       if (signal.aborted) throw error;
       if (failure.cause)
-        throw failure.cause instanceof GpuCaptureReplacedError
+        throw failure.cause instanceof GpuCaptureUnavailableError
           ? failure.cause
           : new GpuCaptureUnavailableError(failure.cause.message, { cause: failure.cause });
-      throw new GpuCaptureUnavailableError(error instanceof Error ? error.message : String(error), {
-        cause: error,
-      });
+      throw receivedBytes === 0
+        ? new GpuCaptureMissingAgentError(error instanceof Error ? error.message : String(error), {
+            cause: error,
+          })
+        : new GpuCaptureUnavailableError(error instanceof Error ? error.message : String(error), {
+            cause: error,
+          });
     }
     control = await (dependencies.startScrcpyControl ?? startScrcpyControl)(options);
     if (failure.cause)
-      throw failure.cause instanceof GpuCaptureReplacedError
+      throw failure.cause instanceof GpuCaptureUnavailableError
         ? failure.cause
         : new GpuCaptureUnavailableError(failure.cause.message, { cause: failure.cause });
     signal.throwIfAborted();

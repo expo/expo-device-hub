@@ -3,16 +3,21 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
-static bool failLock = false, nullBase = false;
+static bool failLock = false, nullBase = false, failAllocation = false;
+static CVReturn testAllocate(CFAllocatorRef a, CVPixelBufferPoolRef p, CVPixelBufferRef* b) {
+  return failAllocation ? kCVReturnWouldExceedAllocationThreshold : CVPixelBufferPoolCreatePixelBuffer(a,p,b);
+}
 static CVReturn testLock(CVPixelBufferRef buffer, CVPixelBufferLockFlags flags) {
   return failLock ? kCVReturnError : CVPixelBufferLockBaseAddress(buffer, flags);
 }
 static void* testBase(CVPixelBufferRef buffer) {
   return nullBase ? nullptr : CVPixelBufferGetBaseAddress(buffer);
 }
+#define CVPixelBufferPoolCreatePixelBuffer testAllocate
 #define CVPixelBufferLockBaseAddress testLock
 #define CVPixelBufferGetBaseAddress testBase
 #include "../src/native/frame-source-darwin.mm"
+#undef CVPixelBufferPoolCreatePixelBuffer
 #undef CVPixelBufferLockBaseAddress
 #undef CVPixelBufferGetBaseAddress
 namespace expo_capture {
@@ -50,6 +55,17 @@ int main() {
   g.getGlobalTexName = [](unsigned n)->unsigned { return n; };
   g.waitSync = [](void*,bool) {};
   source = createFrameSource(g);
+  auto& real = static_cast<IOSurfaceFrameSource&>(*source);
+  real.consecutiveGpuFailures_ = 12;
+  g.findColorBuffer = [](void*,uint32_t)->ColorBufferRef { return {}; };
+  for(int n=0;n<35;n++) { ok=source->capture(1,frame,error); assert(!ok && !source->gpuUnavailable()); }
+  assert(real.consecutiveGpuFailures_ == 12);
+  g.findColorBuffer = [](void*,uint32_t)->ColorBufferRef { return std::make_shared<int>(1); };
+  failAllocation = true;
+  for(int n=0;n<35;n++) { ok=source->capture(1,frame,error); assert(!ok && !source->gpuUnavailable()); }
+  assert(real.consecutiveGpuFailures_ == 12);
+  failAllocation = false;
+  real.consecutiveGpuFailures_ = 0;
   for(int n=0;n<29;n++) { ok=source->capture(1,frame,error); assert(!ok && !source->gpuUnavailable()); }
   ok=source->capture(1,frame,error);
   assert(ok && source->gpuUnavailable() && frame.path==FramePath::Cpu);

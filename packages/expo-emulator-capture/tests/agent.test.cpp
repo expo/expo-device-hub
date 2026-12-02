@@ -45,7 +45,7 @@ int main() {
  a.pending_.clear(); a.pacer_.nextUs=0;
  PendingFrame tail; bool captured=a.captureFinalPost(tail);
  assert(captured && tail.frame.width==20 && !a.finalPostPending_);
- a.pacer_.nextUs=0;
+ a.pacer_.nextUs=0; a.finalHandle_=0;
  s->during=[&](uint32_t h){ if(h==1) a.onPost(2,true); };
  PendingFrame old; bool copied=a.captureNow(old);
  assert(copied && old.frame.width==1 && a.pending_.back().frame.width==2 && old.ptsUs<a.pending_.back().ptsUs);
@@ -92,8 +92,14 @@ int main() {
  connected=connect(second,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
  socketAgent.accept();
  uint8_t rejected[kHeaderBytes]; ssize_t readBytes=read(second,rejected,sizeof(rejected));
- assert(readBytes==kHeaderBytes && socketAgent.client_==owner);
- close(first); close(second); socketAgent.disconnect("test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
+ assert(readBytes==kHeaderBytes && rejected[19]==kReplaced && socketAgent.client_==owner);
+ close(second);
+ ssize_t written=write(first,"K",1); assert(written==1); close(first);
+ int retry=socket(AF_UNIX,SOCK_STREAM,0);
+ connected=connect(retry,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
+ uint64_t oldGeneration=socketAgent.generation_; socketAgent.accept();
+ assert(socketAgent.client_>=0 && socketAgent.generation_>oldGeneration);
+ close(retry); socketAgent.disconnect("test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
  unlink(path.c_str()); unlink((path+".lock").c_str()); rmdir(dir);
  puts("real agent final-post, frame order, generation, output recovery and ownership checks passed");
 }

@@ -145,7 +145,7 @@ function record(argv) {
       }
       socket.write(command);
     } else if (entry.flags === FLAGS.replaced) {
-      fail("another consumer connected to the capture socket and replaced this recording");
+      fail("capture is already in use by another consumer");
     } else if (entry.flags === FLAGS.resized) {
       stats.resizes++;
       console.log(`resized: native ${entry.width}x${entry.height}`);
