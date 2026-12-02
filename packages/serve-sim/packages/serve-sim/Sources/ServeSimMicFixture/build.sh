@@ -17,8 +17,8 @@ xcrun --sdk iphonesimulator clang \
     -isysroot "$SDK" \
     -fobjc-arc \
     -O2 \
-    -Wall -Wextra -Werror -Wconversion -Wshadow -Wno-unused-parameter \
-    -framework UIKit -framework Foundation -framework AVFoundation -framework AudioToolbox -framework Accelerate -framework CoreGraphics \
+    -Wall -Wextra -Werror -Wconversion -Wshadow \
+    -framework UIKit -framework Foundation -framework AVFoundation -framework AudioToolbox -framework Accelerate \
     -o "$APP/ServeSimMicFixture" \
     "$HERE/serve-sim-mic-fixture.m"
 

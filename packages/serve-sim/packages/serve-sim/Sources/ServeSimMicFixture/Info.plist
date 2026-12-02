@@ -24,17 +24,6 @@
   <array>
     <string>iPhoneSimulator</string>
   </array>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleURLName</key>
-      <string>dev.expo.serve-sim.mic-fixture</string>
-      <key>CFBundleURLSchemes</key>
-      <array>
-        <string>serve-sim-mic-fixture</string>
-      </array>
-    </dict>
-  </array>
   <key>MinimumOSVersion</key>
   <string>15.0</string>
   <key>UIDeviceFamily</key>
