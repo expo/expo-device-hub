@@ -5,8 +5,7 @@
 **Systems:** EmulatorCapture, ServeEmu, Hub, Release
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-11-04
-**Revised:** 2026-11-06 (x264 build 165 from the system instead of OpenH264; rotation; `-gpu lavapipe`; the EAS emulator step; the release job; fixes from a deep review; the frame rate compared with the gRPC stream); 2026-11-14 (the frame of the post before, read on a capture thread; the read with lavapipe, from a timing matrix); all by Claude Code, directed by Krystof Woldrich; 2026-11-14 (capture-worker tail deadlines and retry ownership; shared tail pacing; loader-cache preflight), by Codex (gpt-6.1-sol), directed by Krystof Woldrich
-**Revised:** 2026-12-02 (generation-safe asynchronous reads, post timestamps, cached preflight, loader paths and build coverage), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
+**Revised:** 2026-11-06 (x264 build 165 from the system instead of OpenH264; rotation; `-gpu lavapipe`; the EAS emulator step; the release job; fixes from a deep review; the frame rate compared with the gRPC stream); 2026-11-14 (the frame of the post before, read on a capture thread; the read with lavapipe, from a timing matrix); all by Claude Code, directed by Krystof Woldrich; 2026-11-14 (capture-worker tail deadlines and retry ownership; shared tail pacing; loader-cache preflight), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-12-02 (generation-safe asynchronous reads, post timestamps, cached preflight, loader paths and build coverage), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
 **Related:** LLP 0000, LLP 0020
 
 > File paths in `src/` are relative to `packages/expo-emulator-capture` unless the text names a package.
