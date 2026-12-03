@@ -584,10 +584,7 @@ describeWithSim(`desktop keyboard focus (sim ${udid ?? "<skipped>"})`, () => {
       })()`);
       await clickOnce(await waitForClickable(HOME_BUTTON));
       await waitFor(() => homeExit, 0);
-      await waitFor(
-        () => foregroundData.includes("event: foreground-cleared\ndata: null\n\n"),
-        true,
-      );
+      await waitFor(() => foregroundData.includes("event: foreground-clear\ndata: null\n\n"), true);
       expect(
         await poll(() => cdp.evaluate<boolean>("window.sawForegroundClear"), Boolean, 10_000),
       ).toBe(true);

@@ -186,13 +186,13 @@ test("keeps the result of a relaunch while the foreground app changes", async ()
   expect(s.text()).toContain("Set accessToken in com.example.app. The app restarted.");
 });
 
-test("explains that an unanswered write is queued and expires", async () => {
+test("asks users to verify an unconfirmed write", async () => {
   const { client } = keychainClient({ setKeychainValues: async () => ({ applied: false }) });
   const s = await setup(client);
   await s.type("Keychain key", "a");
   await s.click("Set");
   expect(s.text()).toContain(
-    "Change queued for com.example.app. The request expires in one hour. If the app is open, use Set and relaunch.",
+    "The app did not confirm the change. Verify it in the app before retrying.",
   );
 });
 

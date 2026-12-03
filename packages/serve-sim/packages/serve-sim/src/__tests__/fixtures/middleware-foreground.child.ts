@@ -42,19 +42,20 @@ test("foreground clear invalidates pending details and allows the same app and P
     const reader = response!.body!.getReader();
     const read = async () => new TextDecoder().decode((await reader.read()).value);
     expect(await read()).toBe(":\n\n");
+    expect(await read()).toBe("event: foreground-clear\ndata: null\n\n");
 
     const app = { bundleId: "com.example.app", pid: 17 };
     report(app);
     expect(await read()).toContain(app.bundleId);
     report(null);
-    expect(await read()).toBe("event: foreground-cleared\ndata: null\n\n");
+    expect(await read()).toBe("event: foreground-clear\ndata: null\n\n");
     releaseDetails();
     await Bun.sleep(0);
     report(app);
     expect(await read()).toContain('"label":"current name"');
 
     report({ bundleId: "com.example.second", pid: 18 });
-    expect(await read()).toBe("event: foreground-cleared\ndata: null\n\n");
+    expect(await read()).toBe("event: foreground-clear\ndata: null\n\n");
     expect(await read()).toContain("com.example.second");
   } finally {
     request.abort();
