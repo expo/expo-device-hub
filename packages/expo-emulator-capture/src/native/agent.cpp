@@ -483,7 +483,7 @@ void Agent::onPost(uint32_t handle, bool needLockAndBind) {
 ReadMode Agent::effectiveReadMode() const {
   ReadMode mode = readMode_.load(std::memory_order_relaxed);
   if (mode != ReadMode::Auto) return mode;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
   // @ref LLP 0021#frame-path — on Linux, the render thread does not wait for the read
   // The read of this post's frame waits for the renderer to finish it, and the copy takes
   // several ms. The frame of the post before is finished, so the capture thread reads it.
@@ -1053,6 +1053,12 @@ void Agent::encoderLoop(int role) {
         config.letterbox = recording;
         std::string error;
         if (!next->configure(config, error)) {
+          // @ref LLP 0021#nvidia-integration — failed settings reach the consumer, not a keyframe timeout
+#if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+          std::string details = "{\"encoderError\":\"" + jsonEscape(error) + "\"}";
+          sendRecord(generation, kConfigured, uint32_t(width), uint32_t(height), fps,
+                     reinterpret_cast<const uint8_t*>(details.data()), details.size());
+#endif
           // A missing encoder fails every 200 ms until the host changes; log each error once.
           if (error != lastConfigureError) logLine("%s", error.c_str());
           lastConfigureError = error;
