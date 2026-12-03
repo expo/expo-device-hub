@@ -7,9 +7,15 @@ import {
   uploadDroppedFile,
   uploadDroppedAppFolder,
 } from "../utils/drop";
-import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "../utils/app-drop-folder";
+import {
+  APP_FOLDER_GUIDANCE,
+  APP_FOLDER_UNREADABLE,
+} from "../../../../../../@expo/hub-client/src/app-drop/folder";
 
-import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "../../app-install-format";
+import {
+  isUnsupportedAppArchive,
+  UNSUPPORTED_INSTALL_FORMAT,
+} from "../../../../../../@expo/hub-client/src/app-drop/format";
 
 type UploadCallbacks = {
   onUploadStart: (name: string, kind: DropKind, queued?: boolean) => string;

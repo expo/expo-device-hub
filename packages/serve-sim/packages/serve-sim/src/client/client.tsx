@@ -88,7 +88,7 @@ import { useGridDevices } from "./hooks/use-grid-devices";
 import { useStreamSettings } from "./hooks/use-stream-settings";
 import type { DeviceKitChromeDescriptor } from "./utils/grid";
 import { avccFallbackReducer, initialAvccFallback, AVCC_FRAME_TIMEOUT_MS } from "./avcc-fallback";
-import { UNSUPPORTED_DROP } from "./utils/upload-error";
+import { UNSUPPORTED_DROP } from "../../../../../@expo/hub-client/src/app-drop/errors";
 import { openHostEventStream, runHostAction } from "../socket/client-control";
 import { hidUsageForCode } from "./utils/hid";
 import { keydownForward, shiftedCharacter } from "./utils/mobile-keyboard";

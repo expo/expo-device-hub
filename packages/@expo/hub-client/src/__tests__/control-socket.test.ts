@@ -107,6 +107,16 @@ test("each client owns its credentials, request IDs and disposal", async () => {
   expect((await pb).stdout).toBe("B");
   expect(wa.closed).toBe(true);
 });
+test("a request after dispose rejects at once and opens no connection", async () => {
+  const { channel, sockets, ready } = setup();
+  const first = channel.request({ action: "first" }, 100).catch((error) => error);
+  ready();
+  channel.dispose();
+  expect(String(await first)).toContain("exec-ws closed");
+  await expect(channel.request({ action: "A" }, 100)).rejects.toThrow("exec-ws closed");
+  expect(sockets).toHaveLength(1);
+  expect(sockets[0]!.sent.some((msg) => msg.action === "A")).toBe(false);
+});
 test("a dropped action rejects without replay while subscriptions reconnect", async () => {
   const { channel, sockets, ready } = setup();
   const data: string[] = [];
