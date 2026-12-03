@@ -37,6 +37,7 @@ mock.module("../../capabilities/camera", () => ({
   ...cameraModule,
   stopCameraHelperDuringShutdown: () => {},
 }));
+mock.module("../../mic-helper", () => ({ stopMicHelper: () => {} }));
 mock.module("../../state", () => ({
   clearServeSimState: (udid: string) => calls.push(`unpublish ${udid}`),
   gridDeviceState: () => ({}),
