@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -10,21 +12,11 @@
 // The calls run inside the app, so they use the app's keychain entitlements and
 // its default access group, which no process outside the app has.
 
-static const unsigned long long kMaxRequestBytes = 1024 * 1024;
-
-static NSString *mailbox(void) {
-  const char *tmp = getenv("TMPDIR");
-  if (tmp == NULL || tmp[0] == '\0') return nil;
-  return [[NSString stringWithUTF8String:tmp] stringByAppendingPathComponent:@"serve-sim-keychain"];
-}
+static const size_t kMaxRequestBytes = 1024 * 1024;
+static const NSUInteger kMaxOperations = 256;
 
 static BOOL isNonce(id value) {
-  if (![value isKindOfClass:NSString.class]) return NO;
-  NSString *nonce = value;
-  if (nonce.length == 0 || nonce.length > 64) return NO;
-  NSCharacterSet *allowed = [NSCharacterSet
-      characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"];
-  return [nonce rangeOfCharacterFromSet:allowed.invertedSet].location == NSNotFound;
+  return [value isKindOfClass:NSString.class] && [[NSUUID alloc] initWithUUIDString:value] != nil;
 }
 
 static CFStringRef accessibleConstant(NSString *name) {
@@ -140,25 +132,36 @@ static NSDictionary *setItem(NSDictionary *operation) {
   // Validate before writing: a replacement must never delete the value we are about to set.
   // Generic is not identity, account bytes can arrive as string or data, and an omitted group
   // searches all the app's allowed groups. Only two different explicit groups are disjoint.
+  id groupKey = (__bridge id)kSecAttrAccessGroup;
+  id specifiedGroup = query[groupKey];
+  OSStatus targetStatus = scopeMutation(query, &error);
+  if (targetStatus != errSecSuccess && targetStatus != errSecItemNotFound)
+    return result(targetStatus, error);
+  NSString *resolvedGroup = query[groupKey];
   NSMutableArray<NSDictionary *> *replacements = [NSMutableArray array];
   for (id other in replaces) {
     if (![other isKindOfClass:NSDictionary.class])
       return @{@"status" : @(errSecParam), @"error" : @"replacement must be an item"};
     NSMutableDictionary *replacement = itemQuery(other, &error);
     if (replacement == nil) return @{@"status" : @(errSecParam), @"error" : error};
-    id group = query[(__bridge id)kSecAttrAccessGroup];
-    id otherGroup = replacement[(__bridge id)kSecAttrAccessGroup];
+    id otherGroup = replacement[groupKey];
     if ([operation[@"service"] isEqual:other[@"service"]]
         && [base64(operation[@"account"]) isEqual:base64(other[@"account"])]
-        && (group == nil || otherGroup == nil || [group isEqual:otherGroup])) {
+        && (specifiedGroup == nil || otherGroup == nil || [specifiedGroup isEqual:otherGroup])) {
       return @{@"status" : @(errSecParam), @"error" : @"replacement can match the item being set"};
     }
     OSStatus status = scopeMutation(replacement, &error);
     if (status == errSecItemNotFound) continue;
     if (status != errSecSuccess) return result(status, error);
+    NSString *replacementGroup = replacement[groupKey];
+    if (resolvedGroup != nil && ![resolvedGroup isEqualToString:replacementGroup])
+      return result(errSecParam, @"select an accessGroup for this item");
+    resolvedGroup = replacementGroup;
     [replacements addObject:replacement];
   }
-  OSStatus status = scopeMutation(query, &error);
+  // An insert replacing an alias stays in the alias's group.
+  if (resolvedGroup != nil) query[groupKey] = resolvedGroup;
+  OSStatus status = targetStatus;
   if (status == errSecSuccess) {
     status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
   }
@@ -223,66 +226,107 @@ static NSDictionary *run(id operation) {
   return @{@"status" : @(errSecParam), @"error" : @"unknown op"};
 }
 
-static BOOL publish(NSString *responses, NSString *nonce, NSArray *results) {
-  NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"nonce" : nonce, @"results" : results} options:0 error:nil];
-  NSString *pending = [responses stringByAppendingPathComponent:
-      [NSString stringWithFormat:@".%@.%d.pending", nonce, getpid()]];
-  NSString *done = [responses stringByAppendingPathComponent:[nonce stringByAppendingPathExtension:@"json"]];
-  if (body == nil || ![body writeToFile:pending atomically:NO] || rename(pending.fileSystemRepresentation, done.fileSystemRepresentation) != 0) {
-    unlink(pending.fileSystemRepresentation);
-    return NO;
+static BOOL publish(int directory, NSString *nonce, NSArray *results, BOOL expired) {
+  NSMutableDictionary *answer = [@{@"nonce" : nonce, @"results" : results} mutableCopy];
+  if (expired) answer[@"expired"] = @YES;
+  NSData *body = [NSJSONSerialization dataWithJSONObject:answer options:0 error:nil];
+  if (body == nil) return NO;
+  NSString *pending = [NSString stringWithFormat:@".%@.%d.pending", nonce, getpid()];
+  NSString *done = [nonce stringByAppendingPathExtension:@"json"];
+  int fd = openat(directory, pending.UTF8String, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return NO;
+  size_t written = 0;
+  while (written < body.length) {
+    ssize_t count = write(fd, (const char *)body.bytes + written, body.length - written);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) break;
+    written += (size_t)count;
   }
-  return YES;
+  close(fd);
+  if (written == body.length && renameat(directory, pending.UTF8String, directory, done.UTF8String) == 0)
+    return YES;
+  unlinkat(directory, pending.UTF8String, 0);
+  return NO;
 }
 
-static void answer(NSString *root, NSString *name) {
-  NSString *requests = [root stringByAppendingPathComponent:@"requests"];
-  NSString *path = [requests stringByAppendingPathComponent:name];
+static NSData *readRequest(int directory, const char *name) {
+  int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return nil;
+  struct stat info;
+  NSData *body = nil;
+  if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == getuid() &&
+      info.st_nlink == 1 && info.st_size >= 0 && (size_t)info.st_size <= kMaxRequestBytes) {
+    size_t size = (size_t)info.st_size;
+    NSMutableData *data = [NSMutableData dataWithLength:size + 1];
+    size_t used = 0;
+    while (used < data.length) {
+      ssize_t count = read(fd, (char *)data.mutableBytes + used, data.length - used);
+      if (count < 0 && errno == EINTR) continue;
+      if (count < 0) { used = data.length; break; }
+      if (count == 0) break;
+      used += (size_t)count;
+    }
+    if (used == size) {
+      data.length = used;
+      body = data;
+    }
+  }
+  close(fd);
+  return body;
+}
+
+static void answer(int requests, int responses, NSString *name) {
   // Claimed names drop the .json suffix, so a second process skips them.
-  NSString *claimed = [path stringByAppendingFormat:@".%d.claimed", getpid()];
-  if (rename(path.fileSystemRepresentation, claimed.fileSystemRepresentation) != 0) return;
-  // Only a regular file: a symlink or a FIFO could pass the size check and then block or overread.
-  NSDictionary *info = [NSFileManager.defaultManager attributesOfItemAtPath:claimed error:nil];
-  NSData *body = [info.fileType isEqualToString:NSFileTypeRegular] && info.fileSize <= kMaxRequestBytes
-      ? [NSData dataWithContentsOfFile:claimed]
-      : nil;
+  NSString *claimed = [name stringByAppendingFormat:@".%d.claimed", getpid()];
+  if (renameat(requests, name.UTF8String, requests, claimed.UTF8String) != 0) return;
+  NSData *body = readRequest(requests, claimed.UTF8String);
   // The request can carry secrets; it leaves the disk before anything else runs.
-  unlink(claimed.fileSystemRepresentation);
-  NSDictionary *request = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
-  if (![request isKindOfClass:NSDictionary.class] || !isNonce(request[@"nonce"])
-      || ![request[@"operations"] isKindOfClass:NSArray.class]
-      || ![request[@"expiresAt"] isKindOfClass:NSNumber.class]) {
-    fprintf(stderr, "[serve-sim] keychain: ignored an unreadable request %s\n", name.UTF8String);
-    // No results: the host reads that as an answer it cannot use, not as an app that quit.
-    if ([request isKindOfClass:NSDictionary.class] && isNonce(request[@"nonce"]))
-      publish([root stringByAppendingPathComponent:@"responses"], request[@"nonce"], @[]);
+  unlinkat(requests, claimed.UTF8String, 0);
+  id request = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+  if (![request isKindOfClass:NSDictionary.class] || !isNonce(request[@"nonce"])) return;
+  NSString *nonce = request[@"nonce"];
+  if (![nonce isEqualToString:[name substringWithRange:NSMakeRange(16, 36)]]) return;
+  id operations = request[@"operations"];
+  if (![operations isKindOfClass:NSArray.class] || [operations count] > kMaxOperations ||
+      ![request[@"expiresAt"] isKindOfClass:NSNumber.class]) {
+    fprintf(stderr, "[serve-sim] keychain: ignored an unreadable request\n");
+    publish(responses, nonce, @[], NO);
     return;
   }
-  // A request queued for a closed app must not overwrite values the app stored much later.
   if ([request[@"expiresAt"] doubleValue] < NSDate.date.timeIntervalSince1970 * 1000) {
-    fprintf(stderr, "[serve-sim] keychain: dropped an expired request %s\n", name.UTF8String);
+    publish(responses, nonce, @[], YES);
     return;
   }
   NSMutableArray *results = [NSMutableArray array];
-  for (id operation in request[@"operations"]) {
+  for (id operation in operations) {
     @autoreleasepool {
       [results addObject:run(operation)];
     }
   }
-  if (!publish([root stringByAppendingPathComponent:@"responses"], request[@"nonce"], results))
-    fprintf(stderr, "[serve-sim] keychain: could not publish the answer to %s\n", name.UTF8String);
+  if (!publish(responses, nonce, results, NO))
+    fprintf(stderr, "[serve-sim] keychain: could not publish the answer\n");
 }
 
-static void drain(NSString *root) {
-  NSString *requests = [root stringByAppendingPathComponent:@"requests"];
-  NSArray *names = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:requests error:nil]
-      sortedArrayUsingSelector:@selector(compare:)];
-  for (NSString *name in names) {
-    if ([name hasPrefix:@"."] || ![name.pathExtension isEqual:@"json"]) continue;
+static void drain(int requests, int responses) {
+  DIR *directory = fdopendir(requests);
+  if (directory == NULL) {
+    close(requests);
+    return;
+  }
+  NSMutableArray<NSString *> *names = [NSMutableArray array];
+  struct dirent *entry;
+  while ((entry = readdir(directory)) != NULL) {
+    NSString *name = [NSString stringWithUTF8String:entry->d_name];
+    if (name.length == 57 && [name hasSuffix:@".json"] &&
+        [name characterAtIndex:15] == '-' && isNonce([name substringWithRange:NSMakeRange(16, 36)]))
+      [names addObject:name];
+  }
+  for (NSString *name in [names sortedArrayUsingSelector:@selector(compare:)]) {
     @autoreleasepool {
-      answer(root, name);
+      answer(dirfd(directory), responses, name);
     }
   }
+  closedir(directory);
 }
 
 // Polled like the clipboard reader. Creating the folders on each pass also covers an app that
@@ -292,24 +336,38 @@ static const int64_t kPollIntervalNs = 100 * NSEC_PER_MSEC;
 // Held for the life of the app; ARC would otherwise release it when the setup function returns.
 static dispatch_source_t pollTimer;
 
-static void poll(NSString *root) {
-  for (NSString *dir in @[root, [root stringByAppendingPathComponent:@"requests"],
-                          [root stringByAppendingPathComponent:@"responses"]]) {
-    if (mkdir(dir.fileSystemRepresentation, 0700) != 0 && errno != EEXIST) return;
+static int mailboxDirectory(int parent, const char *name) {
+  if (mkdirat(parent, name, 0700) != 0 && errno != EEXIST) return -1;
+  return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static void poll(NSString *temp) {
+  int tmp = open(temp.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (tmp < 0) return;
+  int root = mailboxDirectory(tmp, "serve-sim-keychain");
+  close(tmp);
+  if (root < 0) return;
+  int responses = mailboxDirectory(root, "responses");
+  if (responses >= 0) {
+    int requests = mailboxDirectory(root, "requests");
+    if (requests >= 0) drain(requests, responses);
+    close(responses);
   }
-  drain(root);
+  close(root);
 }
 
 __attribute__((constructor))
 static void sim_keychain_init(void) {
-  NSString *root = mailbox();
-  if (root == nil) return;
+  const char *tmp = getenv("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') return;
+  NSString *temp = [[NSString stringWithUTF8String:tmp] stringByStandardizingPath];
+  if (temp == nil) return;
   dispatch_queue_t queue = dispatch_queue_create("dev.expo.serve-sim.keychain", DISPATCH_QUEUE_SERIAL);
   pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
   dispatch_source_set_timer(pollTimer, DISPATCH_TIME_NOW, kPollIntervalNs, kPollIntervalNs / 4);
   dispatch_source_set_event_handler(pollTimer, ^{
     @autoreleasepool {
-      poll(root);
+      poll(temp);
     }
   });
   dispatch_resume(pollTimer);

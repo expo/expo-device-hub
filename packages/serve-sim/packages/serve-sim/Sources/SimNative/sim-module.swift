@@ -381,19 +381,38 @@ private func u32(_ v: Int) -> UInt32 {
 
 // MARK: - Accessibility
 
-/// Run a blocking accessibility query off the JS event loop (on a background
-/// queue) and resolve with its result, mirroring the old napi_async_work path.
-private func axQuery<T: Sendable>(
-    _ udid: String, _ body: @escaping @Sendable (String) throws -> T
+/// Run blocking native work off the JS event loop.
+private func runBlocking<T: Sendable>(
+    _ input: String, _ body: @escaping @Sendable (String) throws -> T
 ) async throws -> T {
     try await withCheckedThrowingContinuation { cont in
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                cont.resume(returning: try body(udid))
+                cont.resume(returning: try body(input))
             } catch {
                 cont.resume(throwing: error)
             }
         }
+    }
+}
+
+@NodeClass @NodeActor final class KeychainMailbox {
+    private let container: String
+
+    @NodeConstructor init(_ container: String) {
+        self.container = container
+    }
+
+    @NodeMethod func publish(_ nonce: String, _ body: String, _ now: Double) async throws -> String {
+        try await runBlocking(container) { try KeychainMailboxIO.publish($0, nonce: nonce, body: body, now: now) }
+    }
+
+    @NodeMethod func readAnswer(_ nonce: String) async throws -> String? {
+        try await runBlocking(container) { try KeychainMailboxIO.read($0, nonce: nonce) }
+    }
+
+    @NodeMethod func finish(_ name: String, _ keepQueued: Bool) async throws -> Bool {
+        try await runBlocking(container) { try KeychainMailboxIO.finish($0, name: name, keepQueued: keepQueued) }
     }
 }
 
@@ -408,9 +427,10 @@ private let screenshotConverter = ScreenshotEncoder()
     },
     "SimHID": SimHID.deferredConstructor,
     "SimCapture": SimCapture.deferredConstructor,
+    "KeychainMailbox": KeychainMailbox.deferredConstructor,
     // axDescribe(udid): Promise<string> — axe-shaped accessibility JSON.
     "axDescribe": try NodeFunction { (udid: String) async throws -> String in
-        try await axQuery(udid) { udid in
+        try await runBlocking(udid) { udid in
             SimFrameworks.load()  // /ax may be hit before capture/HID load them
             let data = try AccessibilityBridge.shared.describeUI(udid: udid)
             return String(decoding: data, as: UTF8.self)
@@ -418,7 +438,7 @@ private let screenshotConverter = ScreenshotEncoder()
     },
     // axFrontmost(udid): Promise<string> — JSON `{ bundleId, pid }`.
     "axFrontmost": try NodeFunction { (udid: String) async throws -> String in
-        try await axQuery(udid) { udid in
+        try await runBlocking(udid) { udid in
             SimFrameworks.load()
             let info = try AccessibilityBridge.shared.frontmostApp(udid: udid)
             let data = try JSONSerialization.data(withJSONObject: info)
@@ -426,13 +446,13 @@ private let screenshotConverter = ScreenshotEncoder()
         }
     },
     "axKeyboardVisible": try NodeFunction { (udid: String) async throws -> Bool in
-        try await axQuery(udid) { udid in
+        try await runBlocking(udid) { udid in
             SimFrameworks.load()
             return try AccessibilityBridge.shared.isSoftwareKeyboardVisible(udid: udid)
         }
     },
     "axTypeKeyboardCharacter": try NodeFunction { (udid: String, character: String) async throws -> Bool in
-        try await axQuery(udid) { udid in
+        try await runBlocking(udid) { udid in
             SimFrameworks.load()
             return try AccessibilityBridge.shared.typeKeyboardCharacter(udid: udid, character: character)
         }

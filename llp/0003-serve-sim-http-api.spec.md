@@ -146,7 +146,9 @@ to the existing authentication and origin gates; it never grants access
 Path-only `file.readBase64` and `app.infoPlist` actions retain their existing
 host-scoped allowed roots, including files belonging to another Simulator. The
 device policy does not sandbox filesystem reads [confirmed: Gabe Debes,
-2026-10-26, accepted host-scoped reads; observed: `src/host-actions.ts`].
+2026-10-26, accepted host-scoped reads; observed: `src/host-actions.ts`]. The
+path filter excludes Simulator Keychain databases and app Keychain mailboxes
+[observed: `leadsIntoProtectedLocation` in `src/host-paths.ts`].
 
 Start and shutdown share lifecycle-body validation and refusal responses
 [observed: `src/middleware.ts`, `resolveLifecycleDevice`].

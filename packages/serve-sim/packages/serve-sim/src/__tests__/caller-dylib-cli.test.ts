@@ -39,8 +39,17 @@ beforeAll(async () => {
 });
 afterAll(() => rmSync(bundleDir, { recursive: true, force: true }));
 
-test.each(["none", "publish", "stop", "missing-loader", "lock-timeout", "rollback"] as const)(
-  "plain default initialization handles %s",
+test.each([
+  "none",
+  "token-default",
+  "token-opt-in",
+  "publish",
+  "stop",
+  "missing-loader",
+  "lock-timeout",
+  "rollback",
+] as const)(
+  "initialization handles %s",
   async (failureMode) => {
     const failFirst =
       failureMode === "publish" || failureMode === "stop" || failureMode === "rollback";
@@ -112,7 +121,18 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
         async () => {
           const port = await freePortAsync();
           const child = Bun.spawn(
-            ["node", "--require", preload, entrypoint, UDID, "--quiet", "--port", String(port)],
+            [
+              "node",
+              "--require",
+              preload,
+              entrypoint,
+              UDID,
+              "--quiet",
+              "--port",
+              String(port),
+              ...(failureMode.startsWith("token-") ? ["--require-token"] : []),
+              ...(failureMode === "token-opt-in" ? ["--enable", "keychain"] : []),
+            ],
             {
               env: {
                 ...process.env,
@@ -180,7 +200,9 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
             const launch = JSON.parse(readFileSync(join(state.dir, `launch-${UDID}.json`), "utf8"));
             expect(launch.sessionPids).toEqual([child.pid]);
             expect(launch.capabilities.clipboard.ownerPids).toEqual([child.pid]);
-            expect(launch.capabilities.keychain.ownerPid).toBe(child.pid);
+            if (failureMode === "token-default")
+              expect(launch.capabilities.keychain).toBeUndefined();
+            else expect(launch.capabilities.keychain.ownerPid).toBe(child.pid);
             const trace: string[][] = readFileSync(calls, "utf8")
               .trim()
               .split("\n")
