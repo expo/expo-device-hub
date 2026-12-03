@@ -363,7 +363,8 @@ shared device-lifecycle boot paths verify resident identity before skipping a re
 only the locked startup may boot a pending enrollment. Ordinary boot commands
 reject a pending enrollment or a bound page. Loader publication rechecks the
 bound boot after reading launchctl and before changing the configuration or
-insert list. Capture/clipboard health
+insert list. Preview app launch uses the same check for launch environment
+snapshot, app actions and rollback. Capture/clipboard health
 checks use the same pinned loader path as publication. Policy updates also reject
 another live owner using the existing session/capability records
 [observed: startup, device, device-lifecycle and launch-manager source].

@@ -300,7 +300,22 @@ interface CapabilityLaunchSnapshot {
   startupDylibs: string[];
 }
 
-async function snapshotCapabilityLaunch(udid: string): Promise<CapabilityLaunchSnapshot> {
+function residentBootVerifier(
+  udid: string,
+  state: LaunchState | null,
+  expected?: SimulatorBootIdentity,
+): (() => Promise<unknown>) | undefined {
+  const resident = state?.capabilities.egressGuard?.resident;
+  if (!resident && !expected) return;
+  const boot = expected ?? resident?.boot;
+  if (!boot) throw new Error(`Resident Simulator boot identity is unavailable on ${udid}`);
+  return () => checkResidentEgressBootUnlocked(udid, boot);
+}
+
+async function snapshotCapabilityLaunch(
+  udid: string,
+  verifyBoot?: () => Promise<unknown>,
+): Promise<CapabilityLaunchSnapshot> {
   let config: string | null = null;
   try {
     config = readFileSync(capabilityConfigPath(udid), "utf8");
@@ -312,6 +327,7 @@ async function snapshotCapabilityLaunch(udid: string): Promise<CapabilityLaunchS
   const configPath = (
     await simctl(["spawn", udid, "launchctl", "getenv", CONFIG_VAR], ARMING_TIMEOUT_MS)
   ).trim();
+  if (verifyBoot) await verifyBoot();
   return { config, configPath, insert, startupDylibs };
 }
 
@@ -369,15 +385,8 @@ async function publishLaunchState(
   assertResidentConfigRetained(udid, config);
   const desiredStartupDylibs = startupDylibs(state.capabilities);
   validateStartupDylibs(desiredStartupDylibs);
-  const resident = state.capabilities.egressGuard?.resident;
-  if (resident && !verifyBoot) {
-    if (!resident.boot)
-      throw new Error(`Resident Simulator boot identity is unavailable on ${udid}`);
-    const boot = resident.boot;
-    verifyBoot = () => checkResidentEgressBootUnlocked(udid, boot);
-  }
-  const previous = snapshot ?? (await snapshotCapabilityLaunch(udid));
-  if (verifyBoot) await verifyBoot();
+  verifyBoot ??= residentBootVerifier(udid, state);
+  const previous = snapshot ?? (await snapshotCapabilityLaunch(udid, verifyBoot));
   // Running apps' loaders watch the config. Removals go out before arming, so an app launched
   // next cannot load a withdrawn capability. Additions wait until launchd accepts the insert, so
   // a failed update never lets a running app load something rollback cannot take back.
@@ -597,7 +606,7 @@ export async function launchApp(
 ): Promise<void> {
   await withLaunchStateLock(udid, async () => {
     const previous = readLaunchState(udid);
-    const verifyBoot = residentBoot && (() => checkResidentEgressBootUnlocked(udid, residentBoot));
+    const verifyBoot = residentBootVerifier(udid, previous, residentBoot);
     const state: LaunchState = {
       ...previous,
       bundleId,
@@ -612,7 +621,9 @@ export async function launchApp(
     }
     const hasCapabilities = Object.keys(state.capabilities).length > 0;
     if (hasCapabilities) validateStartupDylibs(startupDylibs(state.capabilities));
-    const previousEnvironment = hasCapabilities ? await snapshotCapabilityLaunch(udid) : undefined;
+    const previousEnvironment = hasCapabilities
+      ? await snapshotCapabilityLaunch(udid, verifyBoot)
+      : undefined;
     const wasArmed = armedHere.has(udid);
     if (!hasCapabilities && verifyBoot) await verifyBoot();
     try {
@@ -657,7 +668,7 @@ export async function launchApp(
       throw error;
     }
     // Keep scheme approval and delivery in the same device lock as launch.
-    if (openUrl) await openUrlInAppUnlocked(udid, bundleId, openUrl, residentBoot);
+    if (openUrl) await openUrlInAppUnlocked(udid, bundleId, openUrl, verifyBoot);
   });
 }
 
@@ -665,11 +676,11 @@ async function openUrlInAppUnlocked(
   udid: string,
   bundleId: string,
   openUrl: string,
-  residentBoot?: SimulatorBootIdentity,
+  verifyBoot?: () => Promise<unknown>,
 ): Promise<void> {
-  if (residentBoot) await checkResidentEgressBootUnlocked(udid, residentBoot);
+  if (verifyBoot) await verifyBoot();
   await preapproveUrlSchemeAsync(udid, bundleId, openUrl);
-  if (residentBoot) await checkResidentEgressBootUnlocked(udid, residentBoot);
+  if (verifyBoot) await verifyBoot();
   await simctl(["openurl", udid, openUrl]);
 }
 

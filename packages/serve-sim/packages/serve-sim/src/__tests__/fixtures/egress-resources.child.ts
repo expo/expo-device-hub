@@ -611,35 +611,47 @@ test("corrupt ownership metadata prevents enrollment even without an existing gu
   expect(existsSync(config.capabilityConfigPath(udid))).toBe(false);
 });
 
-test("loader arming refuses to publish if reading launchctl crosses a boot replacement", async () => {
-  await prepareResidentEgress(udid, "passthrough");
-  writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
-  await bootFixture();
-  const { rearmCapabilityLoader } = await import("../../launch-manager");
-  const log = join(state.dir, "loader-native-calls");
-  const configPath = config.capabilityConfigPath(udid);
-  const before = readFileSync(configPath);
-  await withShimsAsync(
-    {
-      xcrun: `#!/usr/bin/env node
+for (const operation of ["loader arming", "preview app launch"] as const) {
+  test(`${operation} refuses to publish if reading launchctl crosses a boot replacement`, async () => {
+    await prepareResidentEgress(udid, "passthrough");
+    writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+    await bootFixture();
+    const { rearmCapabilityLoader } = await import("../../launch-manager");
+    const log = join(state.dir, "loader-native-calls");
+    const configPath = config.capabilityConfigPath(udid);
+    const before = readFileSync(configPath);
+    await withShimsAsync(
+      {
+        xcrun: `#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 fs.writeFileSync(${JSON.stringify(bootFile)}, JSON.stringify({pid:1234,startedAt:"1720000001:42"}));
 `,
-    },
-    async () => {
-      await expect(rearmCapabilityLoader(udid)).rejects.toThrow("boot changed");
-    },
-  );
-  expect(readFileSync(configPath)).toEqual(before);
-  const calls = readFileSync(log, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  expect(calls).toHaveLength(2);
-  expect(calls.every((args) => args[4] === "getenv")).toBe(true);
-});
+      },
+      async () => {
+        if (operation === "loader arming") {
+          await expect(rearmCapabilityLoader(udid)).rejects.toThrow("boot changed");
+        } else {
+          const { runHostActionAsync } = await import("../../host-actions");
+          const result = await runHostActionAsync(
+            { action: "app.launch", params: { udid, bundleId: "com.example.test" } },
+            "unused",
+          );
+          expect(result.exitCode).toBe(1);
+          expect(result.stderr).toContain("boot changed");
+        }
+      },
+    );
+    expect(readFileSync(configPath)).toEqual(before);
+    const calls = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(calls).toHaveLength(2);
+    expect(calls.every((args) => args[4] === "getenv")).toBe(true);
+  });
+}
 
 test("a replacement boot during the wait cannot run callbacks or publish ready", async () => {
   await prepareResidentEgress(udid, "passthrough");
