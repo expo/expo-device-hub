@@ -564,8 +564,8 @@ connection to the server closes, the host can still finish the install, so the t
 check the device before a retry. Pass `false` as a fourth argument when the error came before
 `progress(null)`, that is, before the install request was sent. The format
 checks (`isAppArchiveName`, `isUnsupportedAppArchive`) and their messages
-(`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`) are exported too, so a drop target can
-refuse a file before it uploads.
+(`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`, `UNSUPPORTED_DROP`) are exported too,
+so a drop target can refuse a file before it uploads.
 
 ## Remote connections
 
