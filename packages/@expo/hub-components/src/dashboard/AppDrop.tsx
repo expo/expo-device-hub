@@ -27,8 +27,8 @@ export function useAppDrop(
   const update = (id: string, message: string, done = false) =>
     setMessages((current) => ({ ...current, [id]: { deviceId, message, done } }));
   // The same title, body and details as the serve-sim preview's drop errors.
-  const fail = (id: string, name: string, error: string) => {
-    const text = describeUploadError(name, "app", error);
+  const fail = (id: string, name: string, error: string, installStarted?: boolean) => {
+    const text = describeUploadError(name, "app", error, installStarted);
     setMessages((current) => ({
       ...current,
       [id]: { deviceId, message: text.body, done: true, ...text },
@@ -59,20 +59,24 @@ export function useAppDrop(
       }
       update(id, `Waiting to upload ${file.name}…`);
       const install = async () => {
-        const progress = (value: number | null) =>
+        // progress(null) comes just before the install request is sent.
+        let installStarted = false;
+        const progress = (value: number | null) => {
+          if (value === null) installStarted = true;
           update(
             id,
             value === null
               ? `Installing ${file.name}…`
               : `Uploading ${file.name}… ${Math.round(value * 100)}%`,
           );
+        };
         progress(0);
         try {
           if (folder) await backend.installFolder(entry!, progress);
           else await backend.installFile(file, progress);
           update(id, `Installed ${file.name}`, true);
         } catch (error) {
-          fail(id, file.name, error instanceof Error ? error.message : "");
+          fail(id, file.name, error instanceof Error ? error.message : "", installStarted);
         }
       };
       queue.current = queue.current.then(install, install);
