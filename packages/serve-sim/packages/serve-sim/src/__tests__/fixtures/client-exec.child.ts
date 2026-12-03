@@ -183,6 +183,17 @@ describe("client runHostAction", () => {
     expect([...frame.subarray(2 + frame[1]!)]).toEqual([7, 8]);
   });
 
+  it("drops a camera frame that would not fit in one control socket message", async () => {
+    const { MAX_CAMERA_WS_FRAME_BYTES } = await import("../../socket/control-utils");
+    const udid = "11111111-2222-3333-4444-555555555555";
+    expect(sendCameraFrame(udid, new Uint8Array(MAX_CAMERA_WS_FRAME_BYTES))).toBe("sent");
+    expect(binaryFrames.at(-1)!.length).toBe(4 * 1024 * 1024);
+    const baseline = binaryFrames.length;
+    expect(sendCameraFrame(udid, new Uint8Array(MAX_CAMERA_WS_FRAME_BYTES + 1))).toBe("dropped");
+    expect(binaryFrames).toHaveLength(baseline);
+    expect(socket.readyState).toBe(socket.OPEN);
+  });
+
   it("disconnects only the selected browser frame channel", () => {
     stopCameraFrames("11111111-2222-3333-4444-555555555555");
     const frame = binaryFrames.at(-1)!;
