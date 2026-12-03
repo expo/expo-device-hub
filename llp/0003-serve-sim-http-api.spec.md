@@ -628,16 +628,21 @@ only, and replies exit 0 without metadata, so exit 0 alone does not mean that
 the app opened [observed: `host-actions.ts`, `app-install-launch.test.ts`].
 When the install used the whole action budget, the bundle identifier read still
 gets 5 s. The launch starts after the install and the action deadline does not
-bound it, so `app.install` with `launch: true` can reply after `actionTimeoutMs`
-by the launch's `simctl` time limits, twice when a timed-out launch is tried
-again. Clients set no deadline for `app.install` [observed: `host-actions.ts`,
-`launchWithOneRetry`; `exec-ws.ts`; `client-control.ts`]. A failed
+bound it, so `app.install` with `launch: true` can reply after `actionTimeoutMs`:
+the launch waits up to 90 s for the device's launch-state lock, `simctl launch`
+has a 30 s time limit, and a `simctl` timeout gets one retry that can wait both
+times again. Clients set no deadline for `app.install` [observed: `host-actions.ts`,
+`launchWithOneRetry`; `launch-state-lock.ts` `LOCK_TIMEOUT_MS`; `simctl.ts`
+`DEFAULT_TIMEOUT_MS`; `exec-ws.ts`; `client-control.ts`]. A failed
 launch keeps any install warning, such as a cleanup failure, after the cause
 [observed: `host-actions.ts`, `app-install.ts`, `app-install-launch.test.ts`].
 
 The preview classifies `.tar.gz` and `.tgz` files as app drops, streams them through
 `upload.append`, calls `app.install` with `launch: true`, and removes the staged source
-on success or failure. Device `.ipa`/`.zip` drops are rejected before upload.
+on success or failure. Device `.ipa`/`.zip` drops are rejected before upload. Its
+success toast says "Installed and opened" only when the reply has
+`metadata.opened`, and "Installed" otherwise [observed: `client/utils/drop.ts`,
+`components/app-toasts.tsx`, `media-drop.test.ts`].
 HubClient's `appInstall` sends `launch: true` unless the caller passes
 `{ launch: false }`. It resolves `{ opened }` from the reply's `metadata.opened`,
 so an install only, or an older host, gives `opened: false` [observed: HubClient
