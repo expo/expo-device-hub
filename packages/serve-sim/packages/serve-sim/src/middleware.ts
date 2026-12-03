@@ -2009,12 +2009,16 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           // @ref LLP 0010#reading-when-simctl-pbpaste-fails — explicit Clipboard opt-out removes an existing reader.
           preserveForeignOwnerOnDisable: false,
         });
-  const keychainOption = options?.keychain ?? true;
-  // Without the dylib the capability declines: no session tries to set it up, and clients show no
-  // controls that would always fail.
-  const keychainAdvertised = keychainOption !== false && locateKeychainDylib() !== null;
+  // @ref LLP 0020#where-the-capability-starts — a preview bearer is not Keychain authority.
+  const trustedLocalKeychain =
+    options?.loopbackOnly === true && !requirePreviewToken && !allowAnyHostWhenInsecure;
+  const allowKeychainControls = () => trustedLocalKeychain && !shareUrl;
+  const keychainOption = options?.keychain ?? allowKeychainControls();
+  const keychainAvailable = locateKeychainDylib() !== null;
+  const keychainAdvertised = () =>
+    allowKeychainControls() && keychainOption !== false && keychainAvailable;
   const keychain =
-    keychainOption === "unmanaged" || (keychainOption === true && !keychainAdvertised)
+    keychainOption === "unmanaged" || (keychainOption === true && !keychainAvailable)
       ? null
       : createCapabilitySession(keychainCapability, keychainOption);
   const initializeCapabilities = async (udid: string, rebooted = false): Promise<void> => {
@@ -2296,7 +2300,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
             shareUrl,
             disableShare,
             policy?.device,
-            keychainAdvertised,
+            keychainAdvertised(),
           ),
         );
         const configScript = `<script>window.__SIM_PREVIEW__=${config}</script>`;
@@ -2777,7 +2781,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
-                keychainAdvertised,
+                keychainAdvertised(),
               )
             : null,
         ),
@@ -3133,7 +3137,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
-                keychainAdvertised,
+                keychainAdvertised(),
               )
             : null,
         );
@@ -3474,6 +3478,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     path: `${base}/exec-ws`,
     execToken,
     streamSettings,
+    allowKeychainControls,
     prepareKeychain: async (udid) => {
       if (keychainOption === false) {
         throw new Error("The keychain capability is off on this server.");

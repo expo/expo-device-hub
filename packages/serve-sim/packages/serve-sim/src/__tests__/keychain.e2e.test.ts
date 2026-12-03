@@ -753,10 +753,13 @@ describeOrSkip("keychain round trip", () => {
       const [message] = await once(ws, "message", { signal: AbortSignal.timeout(15_000) });
       return JSON.parse(String(message));
     }
-    async function call(id: number, action: string, params: Record<string, unknown> = {}) {
+    async function request(id: number, action: string, params: Record<string, unknown> = {}) {
       const pending = nextReply<HostActionResult & { id: number }>();
       ws.send(JSON.stringify({ id, action, params: { bundleId: APP, ...params } }));
-      const reply = await pending;
+      return pending;
+    }
+    async function call(id: number, action: string, params?: Record<string, unknown>) {
+      const reply = await request(id, action, params);
       expect(reply).toMatchObject({ id, exitCode: 0, stderr: "" });
       return reply.stdout;
     }
@@ -781,6 +784,20 @@ describeOrSkip("keychain round trip", () => {
         keys: [{ key: KEY, ok: true }],
       });
       await waitForLastSeen("status=-25300", { after: beforeDelete });
+
+      const requests = join(dataContainer(), "tmp", "serve-sim-keychain", "requests");
+      terminate();
+      const result = await request(4, "keychain.set", { values: { [KEY]: "must-not-queue" } });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("did not answer");
+      expect(readdirSync(requests)).toEqual([]);
+      const deletion = await request(5, "keychain.delete", {
+        keys: [KEY],
+        format: "generic-password",
+        service: "fixture",
+      });
+      expect(deletion.exitCode).toBe(1);
+      expect(readdirSync(requests)).toEqual([]);
     } finally {
       ws.terminate();
     }

@@ -769,49 +769,11 @@ Command+C to the current selection and waits for new text. `clipboard.write`
 takes `{udid, text}` without pasting. `clipboard.paste` takes `{udid, text?}`:
 omitting text pastes the existing simulator clipboard, while `""` writes and
 pastes an empty string. Write and Paste return `{ok: true, cleanupWarning?}`.
-These are in-process actions under the usual `/exec-ws` token and Origin policy.
-
-The UDID must identify one simulator and is normalized to uppercase. Text is
-limited to 4 MiB of UTF-8; the 4 MiB `/exec-ws` message limit also includes the
-JSON envelope and escaping. Copy and Paste start the device input session if
-needed, wait for capture readiness, and share the viewer input queue and
-pasteboard lock. A session created before its viewer uses the owning middleware's
-configured transport and encoder settings; action parameters cannot supply those
-settings [observed: `src/middleware.ts`, `src/socket/server-control.ts`,
-`src/host-actions.ts`]. Errors return a nonzero `exitCode` and explanatory `stderr`,
-including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.explainer.md).
-
-### Keychain actions
-
-All three take `{udid, bundleId, format?, service?, accessGroup?}`. `format` is
-`expo-secure-store` (default) or `generic-password`; `service` is SecureStore's
-`keychainService`, or the item service for `generic-password`, where it is required.
-
-- `keychain.set` also takes `values` (an object of 1 to 200 string keys and values),
-  `accessible?`, and `relaunch?`. It returns
-  `{applied: true, keys: [{key, status, ok, message}]}`, or `{applied: false}` when the app
-  did not answer and applies the change at its next launch.
-- `keychain.delete` takes `keys` and `relaunch?`. It returns the same result shape after
-  the helper answers. A generic-password delete can return `{applied: false}` and queue.
-  An unanswered SecureStore delete is withdrawn and fails with a nonzero `exitCode`.
-  Open the app or pass `relaunch: true` to retry. A missing key counts as deleted
-  with `ok: true` and a "not found" message.
-- `keychain.list` returns `{keys}`, and fails when the app does not answer. Values are
-  never returned.
-
-Managed middleware awaits keychain setup for the target device before these actions.
-`keychain: false` refuses all three even if another session enabled the shared device
-capability; `keychain: "unmanaged"` leaves setup to its owner. A setup failure refuses
-the action before accessing the app's keychain. During setup backoff, actions keep
-reporting the last setup error until a retry succeeds [observed: `prepare` in
-`src/capability-session.ts`, `prepareKeychain` in `src/middleware.ts`,
-`runKeychainAction` in `src/host-actions.ts`].
-
-These are in-process actions under the usual `/exec-ws` token and Origin policy, so
-values never reach a child process's arguments, and the event log does not record
-them. The preview config (`/api` and the inlined page config) has `keychain: true`
-unless the middleware runs with `keychain: false` (`--disable keychain`) or the
-keychain library is not built; a client shows keychain controls only then. A key that failed sets a nonzero `exitCode` and keeps the per-key results in
+These in-process actions require the regular `/exec-ws` token and a same-origin
+loopback request on a loopback-only listener. Token-gated or shared previews and
+listeners that allow insecure hosts refuse them before setup. Single-device mode
+uses its pinned Simulator. The preview config advertises `keychain: true` when
+the serving policy permits the actions and the helper is available. A key that failed sets a nonzero `exitCode` and keeps the per-key results in
 `stdout`; other errors return a nonzero `exitCode` and `stderr` [observed:
 `runKeychainAction` in `src/host-actions.ts`]. See
 [LLP 0020](0020-serve-sim-keychain.explainer.md).

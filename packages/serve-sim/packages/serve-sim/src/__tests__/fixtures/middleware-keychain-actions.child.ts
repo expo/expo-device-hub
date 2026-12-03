@@ -10,14 +10,17 @@ import { installShims, recordState, UDID, useTempStateDir } from "../helpers";
 const OPTIONS = {
   basePath: "/",
   execToken: "test-token",
-  requirePreviewToken: true,
   loopbackOnly: true,
   clipboard: "unmanaged" as const,
 };
 
-function connection(middleware: ReturnType<typeof simMiddleware>) {
+function connection(
+  middleware: ReturnType<typeof simMiddleware>,
+  { host = "127.0.0.1:3200", origin }: { host?: string; origin?: string } = {},
+) {
   let receive!: (data: string) => void;
-  const waiting = new Map<number, (reply: { exitCode: number; stderr: string }) => void>();
+  type Reply = { exitCode: number; stderr: string; error?: string };
+  const waiting = new Map<number, (reply: Reply) => void>();
   const socket: UpgradeHandlerWebSocket = {
     OPEN: 1,
     readyState: 1,
@@ -31,15 +34,19 @@ function connection(middleware: ReturnType<typeof simMiddleware>) {
     close() {},
   };
   middleware.handleWebSocket?.(
-    new Request("http://127.0.0.1:3200/exec-ws", {
-      headers: { "Sec-WebSocket-Protocol": "serve-sim.token.test-token" },
+    new Request(`http://${host}/exec-ws`, {
+      headers: {
+        Host: host,
+        "Sec-WebSocket-Protocol": "serve-sim.token.test-token",
+        ...(origin ? { Origin: origin } : {}),
+      },
     }),
     socket,
   );
   let id = 0;
   return (action: string, params: Record<string, unknown> = {}) => {
     const requestId = ++id;
-    return new Promise<{ exitCode: number; stderr: string }>((resolve) => {
+    return new Promise<Reply>((resolve) => {
       waiting.set(requestId, resolve);
       receive(
         JSON.stringify({
@@ -51,6 +58,47 @@ function connection(middleware: ReturnType<typeof simMiddleware>) {
     });
   };
 }
+
+const allowedOrigins = ["https://example.test"];
+
+test.each([
+  { scenario: "a preview bearer", options: { requirePreviewToken: true } },
+  { scenario: "an ungated non-loopback listener", options: { loopbackOnly: false } },
+  { scenario: "an insecure tunnel", options: { allowAnyHostWhenInsecure: true } },
+  { scenario: "a shared preview", options: { shareUrl: "https://example.test/preview" } },
+  { scenario: "a non-loopback request", options: {}, host: "192.0.2.15:3200" },
+  {
+    scenario: "a cross-origin request",
+    options: { corsOrigins: allowedOrigins },
+    origin: "https://example.test",
+  },
+])("Keychain Controls refuse $scenario before setup", async ({ options, host, origin }) => {
+  const state = useTempStateDir();
+  const set = spyOn(keychain, "setKeychainValues").mockResolvedValue({ applied: true, keys: [] });
+  const list = spyOn(keychain, "listKeychainKeys").mockResolvedValue([]);
+  const prepare = mock(async () => {});
+  const create = spyOn(capabilitySessions, "createCapabilitySession").mockReturnValue({
+    initialize: async () => {},
+    dispose: async () => {},
+    prepare,
+  });
+  const middleware = simMiddleware({ ...OPTIONS, ...options, keychain: true });
+  try {
+    const request = connection(middleware, { host, origin });
+    const message = "Keychain Controls are available only in a local preview.";
+    expect((await request("keychain.set", { values: { token: "fixture" } })).error).toBe(message);
+    expect((await request("keychain.list")).error).toBe(message);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+  } finally {
+    await middleware.dispose();
+    create.mockRestore();
+    set.mockRestore();
+    list.mockRestore();
+    state.restore();
+  }
+});
 
 for (const [action, params] of [
   ["keychain.set", { values: { token: "test-value" } }],
