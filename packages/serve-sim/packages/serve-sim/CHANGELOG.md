@@ -1,5 +1,45 @@
 # @expo/serve-sim
 
+## 0.14.6
+
+### Patch Changes
+
+- 9f38980: Re-releasing because promotion to `latest` failed.
+
+## 0.14.5
+
+### Patch Changes
+
+- a90df2c: Capture reboots no longer fail when a just-booted simulator is slow to start processes.
+
+## 0.14.4
+
+### Patch Changes
+
+- 8e6fc4e: Follow each exec-ws binary screenshot with a `{id, screenshotMetadata}` JSON frame, with the same metadata as the HTTP `X-Expo-Screenshot-Metadata` header for that request. `actions.describe` advertises it with `binaryMetadataFrame: true` on the `output` property.
+- 8ceda40: Show SpringBoard with its name, default icon, and app installation guidance. Replace raw app metadata errors with “Unable to read app details”.
+
+## 0.14.3
+
+### Patch Changes
+
+- e169141: Show the name of the foreground iOS app on hosts where the simulator runtime is mounted outside serve-sim's allowed paths, for example Safari and Settings in an EAS simulator session. serve-sim now sends `label` with each `/appstate` event. It reads the name from the bundle path that simctl reports, so the client no longer needs `app.infoPlist` for the name. hub-client uses that label, and a bundle read that finds no name no longer clears it.
+- 913e47c: Report physical device pose separately from app orientation so clients can follow external turns on supported iOS runtimes. Support physical rotations on iPhone Duo independently of the active panel; temporary screenshot captures do not start pose observation.
+
+## 0.14.2
+
+### Patch Changes
+
+- 0c9742e: Populate screenshot dimensions, screen rotation, and display identity from native capture state. Older native helpers and the simctl fallback keep unknown metadata values.
+- 5ece7f9: Add a screenshot metadata response contract with zero/null defaults for unknown values. Existing paths and PNG output remain unchanged.
+
+## 0.14.1
+
+### Patch Changes
+
+- d033e46: Avoid Darwin filesystem metadata lookups when discovering TCP listeners, so unrelated mounts do not delay port reclamation when starting a server.
+- 154e80a: Capture default Simulator screenshots, including resized and JPEG requests, without starting video when the device profile and runtime enumeration verify one usable display. Keep native display selection when the evidence is missing, ambiguous, or conflicting. Reuse native capture for existing sessions, including sessions created during display verification.
+
 ## 0.14.0
 
 ### Minor Changes

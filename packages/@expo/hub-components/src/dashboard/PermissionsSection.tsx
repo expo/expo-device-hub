@@ -17,37 +17,53 @@ const STATE_LABELS: Record<AppPermissionState, string> = {
 export function PermissionsSection({
   client,
   defaultOpen = false,
+  unavailableNote,
 }: {
   client: DeviceClient;
   /** Whether the section is initially expanded. */
   defaultOpen?: boolean;
+  unavailableNote?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const { permissions, permissionsPending, permissionsError, refreshPermissions } = client;
-  const appId = client.foregroundApp?.id ?? null;
+  const {
+    permissions,
+    permissionsPending,
+    permissionsError,
+    permissionsCanRetry,
+    refreshPermissions,
+  } = client;
+  const appId = unavailableNote ? null : (client.foregroundApp?.id ?? null);
 
+  // @ref LLP 0013#app-permissions — retry failed reads while the section is visible
   useEffect(() => {
-    if (open && appId) refreshPermissions();
+    if (!open || !appId) return;
+    refreshPermissions();
+    const timer = setInterval(refreshPermissions, 5000);
+    window.addEventListener("focus", refreshPermissions);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", refreshPermissions);
+    };
   }, [open, appId, refreshPermissions]);
 
   return (
     <CollapsibleSection title="Permissions" open={open} onOpenChange={setOpen}>
-      {appId === null ? (
+      {unavailableNote ? (
+        <SectionNote>{unavailableNote}</SectionNote>
+      ) : appId === null ? (
         <SectionNote>No app is in the foreground.</SectionNote>
       ) : permissions === null ? (
-        permissionsError ? (
-          <div style={{ padding: "0 0 12px" }}>
-            <Button theme="secondary" size="xs" onClick={refreshPermissions}>
-              Retry
-            </Button>
-          </div>
-        ) : (
-          <SectionNote>Reading permissions…</SectionNote>
-        )
+        !permissionsError && <SectionNote>Reading permissions…</SectionNote>
       ) : permissions.length === 0 ? (
         <SectionNote>This app declares no runtime permissions.</SectionNote>
       ) : (
         <>
+          {client.platform === "ios" && (
+            <SectionNote>
+              Shows service authorization. Some apps cache status until relaunch. Notifications may
+              need the app’s normal request to enable alerts.
+            </SectionNote>
+          )}
           {permissions.map((permission) => {
             const pending = permissionsPending.has(permission.id);
             return (
@@ -89,7 +105,18 @@ export function PermissionsSection({
           </div>
         </>
       )}
-      {permissionsError && <SectionNote role="alert">{permissionsError}</SectionNote>}
+      {!unavailableNote && permissionsError && (
+        <>
+          <SectionNote role="alert">{permissionsError}</SectionNote>
+          {permissionsCanRetry !== false && (
+            <div style={{ padding: "0 0 12px" }}>
+              <Button theme="secondary" size="xs" onClick={refreshPermissions}>
+                Retry
+              </Button>
+            </div>
+          )}
+        </>
+      )}
     </CollapsibleSection>
   );
 }

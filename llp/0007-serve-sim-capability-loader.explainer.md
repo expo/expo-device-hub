@@ -51,6 +51,10 @@ concrete Simulator boot-inheritance policy. Callers import these modules directl
 the registry, armed-device set, pending-update
 set, state filenames and lock namespace each have one implementation
 [confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/runtime/`].
+The runtime and host state reader use `src/state-paths.ts` for the same state
+directory and preview filename. The runtime can resolve those paths without
+loading the host's preview discovery and cleanup code [observed: `src/state.ts`,
+`src/capabilities/runtime/{state,lock,config}.ts`].
 
 App launching stays in the host. `src/launch-app.ts` owns its launch, stop and
 URL entry points; `src/app-launch-host.ts` supplies the existing native app operations.
@@ -85,6 +89,8 @@ next layer until the current head has been reviewed and its relevant CI is clear
    `sim-pasteboard*` and `sim-command-shortcut.ts` root files are removed. Actual
    HID dispatch, input turns and HTTP/UI adaptation remain with the host
    [observed: `src/capabilities/clipboard/`, `src/device-session.ts`].
+   The host action dispatcher uses narrow Clipboard imports to keep
+   foreground-app lookup lazy [observed: `src/host-actions.ts`].
 3. **Network Capture:** move the full existing `src/capture/` module into
    `capabilities/network-capture/`. Its `index.ts` explicitly exports the existing
    runtime/factory, errors, types and host-facing helpers. Keep implementation in
