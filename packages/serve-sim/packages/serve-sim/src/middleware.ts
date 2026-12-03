@@ -2012,13 +2012,20 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   // @ref LLP 0020#where-the-capability-starts — a preview bearer is not Keychain authority.
   const trustedLocalKeychain =
     options?.loopbackOnly === true && !requirePreviewToken && !allowAnyHostWhenInsecure;
-  const allowKeychainControls = () => trustedLocalKeychain && !shareUrl;
-  const keychainOption = options?.keychain ?? allowKeychainControls();
+  let keychainClosed = false;
+  const allowKeychainControls = () => trustedLocalKeychain && !shareUrl && !keychainClosed;
+  // An embedder that cannot attest its mount leaves any existing helper with its owner.
+  const keychainOption = options?.keychain ?? (allowKeychainControls() ? true : undefined);
   const keychainAvailable = locateKeychainDylib() !== null;
   const keychainAdvertised = () =>
-    allowKeychainControls() && keychainOption !== false && keychainAvailable;
+    allowKeychainControls() &&
+    keychainOption !== undefined &&
+    keychainOption !== false &&
+    keychainAvailable;
   const keychain =
-    keychainOption === "unmanaged" || (keychainOption === true && !keychainAvailable)
+    keychainOption === undefined ||
+    keychainOption === "unmanaged" ||
+    (keychainOption === true && !keychainAvailable)
       ? null
       : createCapabilitySession(keychainCapability, keychainOption);
   const initializeCapabilities = async (udid: string, rebooted = false): Promise<void> => {
@@ -3663,6 +3670,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     configuringSession = false;
   };
   fetchMiddleware.dispose = async () => {
+    keychainClosed = true;
     // In turn: the last session to release a device also releases its capability loader.
     const failures: unknown[] = [];
     for (const session of [clipboard, keychain]) {

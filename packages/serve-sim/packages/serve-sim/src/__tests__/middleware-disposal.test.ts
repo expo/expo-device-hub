@@ -23,7 +23,7 @@ test("middleware disposal preserves both capability failures in release order", 
   try {
     let failure: unknown;
     try {
-      await simMiddleware().dispose();
+      await simMiddleware({ keychain: false }).dispose();
     } catch (error) {
       failure = error;
     }
