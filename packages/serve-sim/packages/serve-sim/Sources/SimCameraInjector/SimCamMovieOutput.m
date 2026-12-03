@@ -70,7 +70,11 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
 }
 
 @implementation SimCamMovieRecording {
-    __weak AVCaptureMovieFileOutput *_output;
+    // An app can release the session and the output without stopping the recording. The
+    // recording keeps itself and the output until it finishes, so the movie is still closed.
+    // finishWithError: breaks both cycles.
+    AVCaptureMovieFileOutput *_output;
+    SimCamMovieRecording *_keepAlive;
     id<AVCaptureFileOutputRecordingDelegate> _delegate;
     NSArray<AVCaptureConnection *> *_connections;
     dispatch_queue_t _queue;
@@ -119,6 +123,7 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
 }
 
 - (void)start {
+    _keepAlive = self;
     if ([NSFileManager.defaultManager fileExistsAtPath:_url.path]) {
         [self finishWithError:SimCamMovieError(AVErrorFileAlreadyExists, NO, @"The file already exists.")];
         return;
@@ -293,6 +298,8 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         self->_delegate = nil;
         [d captureOutput:self->_output didFinishRecordingToOutputFileAtURL:self->_url
             fromConnections:self->_connections error:error];
+        self->_output = nil;
+        self->_keepAlive = nil;
     };
     if (dispatch_get_specific((__bridge const void *)self) == (__bridge void *)self) finish();
     else dispatch_async(_queue, finish);
