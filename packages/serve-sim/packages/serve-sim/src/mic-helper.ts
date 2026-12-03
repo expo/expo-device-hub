@@ -53,15 +53,31 @@ export interface MicStatusReply extends MicHelperReply {
   udid: string;
   alive: boolean;
   helperPid?: number | null;
+  /** Set when apps loaded the injector but its CoreAudio hooks did not bind. Not a helper error. */
+  hookHealthError?: string;
+}
+
+/**
+ * Explains a hook failure that apps reported through the ring. Returns nothing while the hooks
+ * are healthy and before any app has loaded the injector.
+ */
+export function micHookHealthError(hookHealth: MicHookHealth | undefined): string | undefined {
+  if (hookHealth?.missingSymbol === true) {
+    return "Microphone HAL hooks could not bind all CoreAudio symbols on this simulator runtime.";
+  }
+  if (hookHealth?.initialized === true && hookHealth.hooksBound === false) {
+    return "Microphone HAL hooks initialized without binding CoreAudio symbols on this simulator runtime.";
+  }
+  return undefined;
 }
 
 export function micHelperPidFile(udid: string): string {
-  return join(micStateDir(), `${udid}.pid`);
+  return join(micStateDir(), `${udid.toUpperCase()}.pid`);
 }
 
 export function micHelperSocketFile(udid: string): string {
   // POSIX sun_path is 104 chars on macOS, so keep this short.
-  const short = createHash("sha1").update(udid).digest("hex").slice(0, 12);
+  const short = createHash("sha1").update(udid.toUpperCase()).digest("hex").slice(0, 12);
   return `/tmp/serve-sim-mic-${short}.sock`;
 }
 
@@ -131,8 +147,18 @@ export async function readMicStatus(udid: string): Promise<MicStatusReply> {
 
   const helperPid = readMicHelperPid(udid);
   try {
-    const reply = await sendMicHelperCommand(udid, { action: "status" });
-    return { ...reply, udid, alive: true, helperPid };
+    // hookHealthError derives from hookHealth only, so the helper's reply cannot set it.
+    const { hookHealthError: _reported, ...reply } = await sendMicHelperCommand(udid, {
+      action: "status",
+    });
+    const hookHealthError = micHookHealthError(reply.hookHealth);
+    return {
+      ...reply,
+      udid,
+      alive: true,
+      helperPid,
+      ...(hookHealthError ? { hookHealthError } : {}),
+    };
   } catch (error) {
     return {
       udid,
