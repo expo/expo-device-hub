@@ -818,6 +818,10 @@ static void RecordCameraDiscovery(void) {
       + (CVPixelBufferGetWidth(pixelBuffer) / 2) * 4;
   Record(@"sample", @"");
   NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+  if ([arguments containsObject:@"-ServeSimFixturePts"]) {
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    Record(@"pts", [NSString stringWithFormat:@"%lld/%d", pts.value, pts.timescale]);
+  }
   if (self.photoOutput && !self.photoTaken) {
     self.photoTaken = YES;
     [self.photoOutput capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self.photoRecorder];

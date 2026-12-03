@@ -895,6 +895,41 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 90_000);
+  test("sample timestamps keep increasing after the app returns from the background", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "pts").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixturePts"]);
+      const samples = () => lines(APP, "pts").slice(before);
+      await waitFor(() => samples().length >= 5);
+      const pid = samples()[0]!.split("\t")[1];
+      // Another app in front sends the fixture to the background with its session still running.
+      simctl(["launch", udid!, "com.apple.Preferences"]);
+      // A still image keeps samples coming at 5 fps, so a quiet second means the pump stopped.
+      let backgrounded = samples().length;
+      for (let quiet = false; !quiet; ) {
+        await Bun.sleep(1_000);
+        const count = samples().length;
+        quiet = count === backgrounded;
+        backgrounded = count;
+      }
+      // Launching a running app brings the same process back to the foreground.
+      simctl(["launch", udid!, APP]);
+      await waitFor(() => samples().length >= backgrounded + 5);
+      const times = samples().map((line) => {
+        const [, linePid, detail] = line.split("\t");
+        expect(linePid).toBe(pid);
+        const [value, timescale] = detail!.split("/").map(Number);
+        return value! / timescale!;
+      });
+      for (let i = 1; i < times.length; i++) expect(times[i]!).toBeGreaterThan(times[i - 1]!);
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
   test("queued cached frames do not arrive after the feed stops", async () => {
     try {
       simctl(["terminate", udid!, APP]);
