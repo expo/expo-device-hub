@@ -100,6 +100,17 @@ test.each([
   }
 });
 
+test("an embedder without a local-only mount leaves Keychain setup alone", async () => {
+  const create = spyOn(capabilitySessions, "createCapabilitySession");
+  try {
+    const middleware = simMiddleware({ ...OPTIONS, loopbackOnly: undefined });
+    await middleware.dispose();
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    create.mockRestore();
+  }
+});
+
 for (const [action, params] of [
   ["keychain.set", { values: { token: "test-value" } }],
   ["keychain.delete", { keys: ["token"] }],
@@ -192,6 +203,8 @@ test("unmanaged keychain actions leave setup to the owning process", async () =>
       values: { token: "test-value" },
     });
     expect(result.exitCode).toBe(0);
+    await middleware.dispose();
+    expect((await connection(middleware)("keychain.list")).error).toContain("local preview");
     expect(create).not.toHaveBeenCalled();
     expect(set).toHaveBeenCalledTimes(1);
   } finally {
