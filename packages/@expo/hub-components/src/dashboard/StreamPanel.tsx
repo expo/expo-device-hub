@@ -91,7 +91,10 @@ export function StreamPanel({
   onClipboardFallback?: (request: ClipboardRequest) => void;
 }) {
   const viewport = useMobileViewport();
-  const appDrop = useAppDrop(client.appInstall, client.status === "streaming", device.id);
+  const appDrop = useAppDrop(client.appInstall, client.status === "streaming", device.id, {
+    // On mobile, the controls bar is the last item at the bottom of the panel.
+    bottom: viewport.mobile ? STREAM_CONTROLS_HEIGHT + 16 : 16,
+  });
   const [presentation, setPresentation] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const keyboardRef = useRef<HTMLInputElement | null>(null);
