@@ -1,5 +1,5 @@
 import { messageToString, requestHost, type SseRequestHandler } from "./control-utils";
-import { isWebOrigin, originMatches } from "../middleware-utils";
+import { isLoopbackHost, isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
 import type { StreamSettings } from "../stream-settings";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
@@ -87,6 +87,8 @@ interface ExecChannelOptions {
   deviceName?: (udid: string) => string | undefined;
   /** Trusted initial settings from the owning middleware, never from action parameters. */
   streamSettings?: StreamSettings;
+  /** Whether the owner permits Keychain Controls for this preview. */
+  allowKeychainControls?: () => boolean;
   /** Owning middleware policy/setup, awaited before Keychain actions. */
   prepareKeychain?: (udid: string) => Promise<void>;
 }
@@ -324,6 +326,15 @@ function wireExecSocket(
     const { id, action } = msg;
     if (action.startsWith("capture.") && !isSameOriginRequest(upgradeAuthHeaders(request))) {
       send({ id, error: "Network capture is same-origin only." });
+      return;
+    }
+    if (
+      action.startsWith("keychain.") &&
+      (!opts.allowKeychainControls?.() ||
+        !isLoopbackHost(new URL(request.url).hostname) ||
+        !isSameOriginRequest(upgradeAuthHeaders(request)))
+    ) {
+      send({ id, error: "Keychain Controls are available only in a local preview." });
       return;
     }
     if (!reserveAction(id)) return;

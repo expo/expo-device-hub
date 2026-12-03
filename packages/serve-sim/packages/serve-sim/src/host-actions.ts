@@ -42,6 +42,7 @@ import {
   type KeychainTarget,
   type KeychainWriteSummary,
 } from "./keychain";
+import { errorWithCauses } from "./runtime";
 import { KEYCHAIN_ACCESSIBLE, type KeychainAccessible } from "./sim-keychain";
 import type { StreamSettings } from "./stream-settings";
 import {
@@ -873,7 +874,7 @@ async function runKeychainAction(
   } catch (error) {
     return {
       stdout: "",
-      stderr: redactHostPaths(error instanceof Error ? error.message : String(error)),
+      stderr: redactHostPaths(errorWithCauses(error)),
       exitCode: 1,
     };
   }
@@ -930,6 +931,7 @@ async function runProcedureAsync(
         keychainWriteResult(
           await setKeychainValues(keychainTarget(p), Object.entries(p.values), {
             relaunch: p.relaunch,
+            keepQueued: false,
           }),
         ),
       );
@@ -938,7 +940,10 @@ async function runProcedureAsync(
       const p = parseParams(action, raw);
       return runKeychainAction(p.udid, prepareKeychain, async () =>
         keychainWriteResult(
-          await deleteKeychainValues(keychainTarget(p), p.keys, { relaunch: p.relaunch }),
+          await deleteKeychainValues(keychainTarget(p), p.keys, {
+            relaunch: p.relaunch,
+            keepQueued: false,
+          }),
         ),
       );
     }
@@ -1271,7 +1276,14 @@ export async function runHostActionAsync(
     action !== "permissions.list"
   )
     return publicActionResult(
-      await runHostActionUnqueuedAsync(action, params, binPath, streamSettings, deviceName, prepareKeychain),
+      await runHostActionUnqueuedAsync(
+        action,
+        params,
+        binPath,
+        streamSettings,
+        deviceName,
+        prepareKeychain,
+      ),
     );
   const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);
   let expired = false;
