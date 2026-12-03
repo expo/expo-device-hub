@@ -59,6 +59,7 @@ import {
   dismissInputSocketError,
   showCameraFrameGrant,
   showInputSocketError,
+  showMicrophoneFrameGrant,
 } from "./components/app-toasts";
 import { createInputSocket } from "../socket/client-input";
 import { WS_MSG_CONFIG } from "../socket/input-protocol";
@@ -135,6 +136,7 @@ import {
   SIMULATOR_RESIZE_VIEWPORT_INSET_FOR_PRESENTATION,
 } from "./utils/simulator-resize";
 import { stopBrowserCameraExcept } from "./utils/browser-camera";
+import { stopBrowserMicExcept } from "./utils/browser-mic";
 import {
   webRtcFallbackDecision,
   type WebRtcCodec,
@@ -211,6 +213,7 @@ function App() {
   useEffect(() => {
     const timer = setTimeout(() => {
       showCameraFrameGrant();
+      showMicrophoneFrameGrant();
     }, 0);
     return () => clearTimeout(timer);
   }, []);
@@ -531,6 +534,7 @@ function App() {
   // A browser feed for a device that is no longer shown has no control anywhere.
   useEffect(() => {
     stopBrowserCameraExcept(effectiveUdid);
+    stopBrowserMicExcept(effectiveUdid);
   }, [effectiveUdid]);
 
   let mainView: ReactNode;

@@ -1,4 +1,4 @@
-export type FramePermission = "camera" | "clipboard-read";
+export type FramePermission = "camera" | "microphone" | "clipboard-read";
 
 type PermissionsPolicy = { allowsFeature(feature: string): boolean };
 type PolicyDocument = Document & {
