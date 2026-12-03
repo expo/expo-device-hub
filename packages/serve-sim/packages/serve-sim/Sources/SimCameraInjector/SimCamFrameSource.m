@@ -282,6 +282,12 @@ static CMVideoFormatDescriptionRef SimCamCachedFormatDescription(CVPixelBufferRe
     return fd;
 }
 
+// Host clock time, as a real capture session stamps its samples. The pump stops in the background
+// while outputs stay registered, so a per-timer counter would restart at zero for the same output.
+static CMTime SimCamSampleTime(void) {
+    return CMClockGetTime(CMClockGetHostTimeClock());
+}
+
 static CMSampleBufferRef SimCamCreateSampleBuffer(CVPixelBufferRef pb, CMTime pts) CF_RETURNS_RETAINED {
     CMVideoFormatDescriptionRef fd = SimCamCachedFormatDescription(pb);
     if (!fd) return NULL;
@@ -395,7 +401,7 @@ static void SimCamApplyBufferToLayer(CALayer *layer, id buffer) {
     if (cached) {
         id oriented = SimCamCachedOrientedBuffer(cached, content, SimCamConnectionAngle(SimCamFakeConnectionForOutput(out)));
         CMSampleBufferRef sb = oriented
-            ? SimCamCreateSampleBuffer((__bridge CVPixelBufferRef)oriented, CMTimeMake(0, (int32_t)kFrameRate)) : NULL;
+            ? SimCamCreateSampleBuffer((__bridge CVPixelBufferRef)oriented, SimCamSampleTime()) : NULL;
         if (sb) {
             AVCaptureVideoDataOutput *outRef = out;
             dispatch_queue_t q = queue ?: dispatch_get_main_queue();
@@ -683,7 +689,6 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
     uint64_t intervalNs = (uint64_t)(NSEC_PER_SEC / kFrameRate);
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), intervalNs, intervalNs / 10);
     __weak __typeof(self) weakSelf = self;
-    __block int64_t frameIdx = 0;
     __block uint8_t lastMirrorByte = SIMCAM_MIRROR_UNSET;
     __block NSInteger lastPose = -1;
     __block NSUInteger unchangedTicks = 0;
@@ -732,7 +737,7 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
         // when the source is unchanged (e.g. 15fps browser or static image), keep alive at 5fps
         // instead of forcing the app's frame processor to run on 30fps duplicates.
         BOOL keepaliveTick = (unchangedTicks % 6) == 0;
-        CMTime pts = CMTimeMake(frameIdx++, (int32_t)kFrameRate);
+        CMTime pts = SimCamSampleTime();
         NSMutableDictionary<NSNumber *, id> *samples = [NSMutableDictionary new];
         for (NSDictionary *e in snapshot) {
             AVCaptureVideoDataOutput *out = e[@"out"];
