@@ -104,7 +104,7 @@ export function EgressGuardTool({ udid }: { udid: string }) {
     };
   }, [refresh]);
 
-  const expanded = open ?? status?.available === true;
+  const expanded = open ?? (status?.available === true || error !== null);
   useEffect(() => {
     if (!expanded || typeof window === "undefined") return;
     const onFocus = () => void refresh();

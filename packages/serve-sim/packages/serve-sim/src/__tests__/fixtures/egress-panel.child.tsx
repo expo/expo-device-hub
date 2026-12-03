@@ -91,6 +91,7 @@ test("failed initial read can be retried without remounting", async () => {
     calls[0]!.reply({ stdout: "", stderr: "Temporary read failure", exitCode: 1 }),
   );
   expect(toggle().props.disabled).toBe(true);
+  expect(details().props.open).toBe(true);
   const retry = rendered!.root
     .findAllByType("button")
     .find((button) => button.children.includes("Retry"))!;
@@ -110,6 +111,7 @@ test("a failed post-mutation read offers retry and never displays an unverified 
     calls[2]!.reply({ stdout: "", stderr: "Temporary read failure", exitCode: 1 }),
   );
   expect(toggle().props.disabled).toBe(true);
+  expect(details().props.open).toBe(true);
   const retry = rendered!.root
     .findAllByType("button")
     .find((button) => button.children.includes("Retry"))!;
