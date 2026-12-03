@@ -403,7 +403,7 @@ describeOrSkip("keychain round trip", () => {
     }
   }, 90_000);
 
-  test("rejects cross-group replacements and keeps a new item in its alias group", async () => {
+  test("uses only existing aliases to scope Keychain replacements", async () => {
     const firstGroup = GROUP_FIXTURES[0]!.accessGroup;
     const sharedGroup = GROUP_FIXTURES[1]!.accessGroup;
     const target = { ...OTHER_GROUP_TARGET, accessGroup: firstGroup };
@@ -419,9 +419,20 @@ describeOrSkip("keychain round trip", () => {
     const operations = (items: KeychainOperation[]) =>
       runKeychainOperations(udid!, APP, items, { timeoutMs: 10_000 });
     try {
+      const cleared = await operations(OTHER_GROUP_DELETES);
+      expect(
+        cleared.applied && cleared.results.every(({ status }) => status === 0 || status === -25300),
+      ).toBe(true);
+      const insert = { ...set("initial-default"), ...OTHER_GROUP_TARGET, replaces: [alias] };
+      const inserted = await operations([insert, { op: "list", service: target.service }]);
+      expect(inserted.applied && inserted.results[0]?.status).toBe(0);
+      expect(
+        inserted.applied && inserted.results[1]?.items?.map((item) => item.accessGroup),
+      ).toEqual([firstGroup]);
+
       expect(
         await operations([
-          { ...set("before-cross-group"), ...target },
+          { ...insert, data: b64("before-cross-group") },
           { ...set("alias-before-cross-group"), ...alias },
         ]),
       ).toEqual({ applied: true, results: [{ status: 0 }, { status: 0 }] });
@@ -429,7 +440,7 @@ describeOrSkip("keychain round trip", () => {
       const change = {
         ...set("after-cross-group"),
         ...OTHER_GROUP_TARGET,
-        replaces: [OTHER_GROUP_ALIAS],
+        replaces: [alias],
       };
       expect(await operations([change])).toEqual({
         applied: true,

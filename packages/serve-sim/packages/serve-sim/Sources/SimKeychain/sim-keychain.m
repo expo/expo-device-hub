@@ -73,10 +73,9 @@ static NSDictionary *result(OSStatus status, NSString *error) {
   return error == nil ? @{@"status" : @(status)} : @{@"status" : @(status), @"error" : error};
 }
 
-// @ref LLP 0020#the-mailbox — resolve an omitted access group before mutating.
-static OSStatus scopeMutation(NSMutableDictionary *query, NSString **error) {
+// @ref LLP 0020#the-mailbox — only a matching alias can determine the write's group.
+static OSStatus scopeMatchingItem(NSMutableDictionary *query, NSString **error) {
   id groupKey = (__bridge id)kSecAttrAccessGroup;
-  if (query[groupKey] != nil) return errSecSuccess;
   NSMutableDictionary *lookup = [query mutableCopy];
   lookup[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
   lookup[(__bridge id)kSecReturnAttributes] = @YES;
@@ -100,6 +99,12 @@ static OSStatus scopeMutation(NSMutableDictionary *query, NSString **error) {
   if (group == nil) return errSecItemNotFound;
   query[groupKey] = group;
   return errSecSuccess;
+}
+
+// @ref LLP 0020#the-mailbox — resolve an omitted access group before mutating.
+static OSStatus scopeMutation(NSMutableDictionary *query, NSString **error) {
+  if (query[(__bridge id)kSecAttrAccessGroup] != nil) return errSecSuccess;
+  return scopeMatchingItem(query, error);
 }
 
 static NSDictionary *deleteItem(NSDictionary *operation) {
@@ -153,7 +158,7 @@ static NSDictionary *setItem(NSDictionary *operation) {
         && (specifiedGroup == nil || otherGroup == nil || [specifiedGroup isEqual:otherGroup])) {
       return @{@"status" : @(errSecParam), @"error" : @"replacement can match the item being set"};
     }
-    OSStatus status = scopeMutation(replacement, &error);
+    OSStatus status = scopeMatchingItem(replacement, &error);
     if (status == errSecItemNotFound) continue;
     if (status != errSecSuccess) return result(status, error);
     NSString *replacementGroup = replacement[groupKey];
