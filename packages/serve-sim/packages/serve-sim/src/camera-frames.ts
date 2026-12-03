@@ -18,7 +18,13 @@ interface FrameStream {
 }
 
 const streams = new Map<string, FrameStream>();
-const claims = new Map<string, symbol>();
+interface Claim {
+  owner: symbol;
+  // The helper's ID for the stream selection that made this claim. Other processes can select
+  // the stream again, so the helper refuses a reconnect that names an older selection.
+  selection?: number;
+}
+const claims = new Map<string, Claim>();
 // Stops a reconnect on every frame once the helper has left the stream source.
 const refused = new Set<string>();
 
@@ -46,10 +52,17 @@ function openStream(udid: string): FrameStream | null {
   stream.handshake.unref();
   streams.set(udid, stream);
 
+  const claim = claims.get(udid);
   socket.once("connect", () => {
-    socket.write(`${JSON.stringify({ action: "frames" })}\n`);
+    const selection = claim?.selection;
+    socket.write(`${JSON.stringify({ action: "frames", ...(selection ? { selection } : {}) })}\n`);
   });
   let handshake = Buffer.alloc(0);
+  const refuse = () => {
+    refused.add(udid);
+    if (claims.get(udid) === claim) claims.delete(udid);
+    drop(stream);
+  };
   socket.on("data", (chunk: Buffer) => {
     if (stream.ready) return;
     if (handshake.length + chunk.length > MAX_HANDSHAKE_BYTES) {
@@ -64,8 +77,7 @@ function openStream(udid: string): FrameStream | null {
       reply = JSON.parse(handshake.toString("utf8", 0, newline));
     } catch {
       // A reply that is not JSON does not come from a helper that will accept frames later.
-      refused.add(udid);
-      drop(stream);
+      refuse();
       return;
     }
     if (reply && typeof reply === "object" && "ok" in reply && reply.ok === true) {
@@ -73,8 +85,7 @@ function openStream(udid: string): FrameStream | null {
       handshake = Buffer.alloc(0);
       stream.ready = true;
     } else {
-      refused.add(udid);
-      drop(stream);
+      refuse();
     }
   });
   socket.on("drain", () => {
@@ -93,17 +104,26 @@ function openStream(udid: string): FrameStream | null {
   return stream;
 }
 
-export function claimCameraFrameStream(udid: string, owner: symbol): void {
+export function claimCameraFrameStream(udid: string, owner: symbol, selection?: number): void {
   closeCameraFrameStream(udid);
   refused.delete(udid);
-  claims.set(udid, owner);
+  claims.set(udid, { owner, selection });
+}
+
+function streamSelection(stdout: string | undefined): number | undefined {
+  try {
+    const value = (JSON.parse(stdout ?? "") as { streamSelection?: unknown }).streamSelection;
+    return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A stream source claims the feed for the socket that set it; any other source ends the claim. */
 export function applyCameraActionResult(
   action: string,
   params: Record<string, unknown> | undefined,
-  result: { exitCode: number },
+  result: { exitCode: number; stdout?: string },
   owner: symbol | null,
 ): void {
   if (result.exitCode !== 0 || typeof params?.udid !== "string") return;
@@ -112,7 +132,7 @@ export function applyCameraActionResult(
   if (action === "camera.stopWebcam" || params.source !== "stream") {
     closeCameraFrameStream(params.udid);
   } else if (owner) {
-    claimCameraFrameStream(params.udid, owner);
+    claimCameraFrameStream(params.udid, owner, streamSelection(result.stdout));
   }
 }
 
@@ -122,20 +142,20 @@ export function cameraFrameStreamLost(udid: string): boolean {
 }
 
 export function closeCameraFrameStream(udid: string, owner?: symbol): void {
-  if (owner !== undefined && claims.get(udid) !== owner) return;
+  if (owner !== undefined && claims.get(udid)?.owner !== owner) return;
   claims.delete(udid);
   const stream = streams.get(udid);
   if (stream) drop(stream);
 }
 
 export function closeCameraFrameStreams(owner: symbol): void {
-  for (const [udid, claimant] of claims) {
-    if (claimant === owner) closeCameraFrameStream(udid, owner);
+  for (const [udid, claim] of claims) {
+    if (claim.owner === owner) closeCameraFrameStream(udid, owner);
   }
 }
 
 export function ownsCameraFrameStream(udid: string, owner: symbol): boolean {
-  return claims.get(udid) === owner;
+  return claims.get(udid)?.owner === owner;
 }
 
 export function writeCameraFrame(udid: string, frame: Buffer, owner: symbol): boolean {
