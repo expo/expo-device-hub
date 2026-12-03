@@ -115,56 +115,200 @@ exit 1
   20_000,
 );
 
-test("Keychain CLI withdraws an unanswered SecureStore delete and tells the caller to retry", async () => {
-  const state = useTempStateDir();
-  const bundleId = "dev.example.fixture";
-  const container = join(state.dir, "app");
-  const requests = join(container, "tmp", "serve-sim-keychain", "requests");
-  try {
-    mkdirSync(container);
-    writeLaunchState(UDID, {
-      launchArgs: [],
-      capabilities: { keychain: keychainCapability },
-    });
-    await withShimsAsync(
-      {
-        xcrun: `#!/bin/sh
+test.each([
+  {
+    verb: "delete",
+    format: "expo-secure-store",
+    input: "token",
+    options: ["--service", "auth"],
+    queued: false,
+  },
+  { verb: "delete", format: "react-native-keychain", input: "token", options: [], queued: false },
+  {
+    verb: "delete",
+    format: "generic-password",
+    input: "token",
+    options: ["--service", "auth"],
+    queued: true,
+  },
+  {
+    verb: "set",
+    format: "react-native-keychain",
+    input: "token=synthetic",
+    options: [],
+    queued: false,
+  },
+  { verb: "set", format: "expo-secure-store", input: "token=synthetic", options: [], queued: true },
+])(
+  "Keychain CLI handles an unanswered $format $verb (queued: $queued)",
+  async ({ verb, format, input, options, queued }) => {
+    const state = useTempStateDir();
+    const bundleId = "dev.example.fixture";
+    const container = join(state.dir, "app");
+    const requests = join(container, "tmp", "serve-sim-keychain", "requests");
+    try {
+      mkdirSync(container);
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        capabilities: { keychain: keychainCapability },
+      });
+      await withShimsAsync(
+        {
+          xcrun: `#!/bin/sh
 case "$2" in
   get_app_container) printf '%s\\n' "$SERVE_SIM_TEST_APP_CONTAINER" ;;
   spawn) exit 0 ;;
   *) exit 1 ;;
 esac
 `,
-      },
-      async () => {
-        const command = ["node", entrypoint, "keychain", "delete", bundleId, "token"];
-        const target = ["-d", UDID, "--service", "auth", "--json"];
-        const deleteKey = (format: string) =>
-          Bun.spawnSync([...command, ...target, "--format", format], {
-            env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
-            timeout: 10_000,
-          });
-        const refused = deleteKey("expo-secure-store");
-        expect(refused.exitCode).toBe(1);
-        expect(refused.stdout.toString()).toBe("");
-        expect(refused.stderr.toString()).toContain("the delete was withdrawn");
-        expect(refused.stderr.toString()).toContain("pass --relaunch");
-        expect(existsSync(requests)).toBe(false);
+        },
+        async () => {
+          const result = Bun.spawnSync(
+            [
+              "node",
+              entrypoint,
+              "keychain",
+              verb,
+              bundleId,
+              input,
+              "-d",
+              UDID,
+              "--json",
+              "--format",
+              format,
+              ...options,
+            ],
+            { env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container }, timeout: 10_000 },
+          );
+          if (queued) {
+            expect(result.exitCode).toBe(0);
+            expect(JSON.parse(result.stdout.toString())).toEqual({
+              udid: UDID,
+              bundleId,
+              applied: false,
+            });
+            expect(readdirSync(requests)).toHaveLength(1);
+          } else {
+            expect(result.exitCode).toBe(1);
+            expect(result.stdout.toString()).toBe("");
+            expect(result.stderr.toString()).toContain(`the ${verb} was withdrawn`);
+            expect(result.stderr.toString()).toContain("pass --relaunch");
+            expect(existsSync(requests)).toBe(false);
+          }
+        },
+      );
+    } finally {
+      state.restore();
+    }
+  },
+  25_000,
+);
 
-        const queued = deleteKey("generic-password");
-        expect(queued.exitCode).toBe(0);
-        expect(JSON.parse(queued.stdout.toString())).toEqual({
-          udid: UDID,
-          bundleId,
-          applied: false,
-        });
-        expect(readdirSync(requests)).toHaveLength(1);
-      },
-    );
-  } finally {
-    state.restore();
-  }
-}, 25_000);
+test.each([
+  { verb: "set", args: ["auth=synthetic", "--username", "alice"], op: "clear-set" },
+  { verb: "delete", args: ["auth"], op: "delete-service" },
+])(
+  "Keychain CLI reports a legacy helper's refusal to $verb a service",
+  async ({ verb, args, op }) => {
+    const state = useTempStateDir();
+    const bundleId = "dev.example.fixture";
+    const container = join(state.dir, "app");
+    const mailbox = join(container, "tmp", "serve-sim-keychain");
+    const requests = join(mailbox, "requests");
+    try {
+      mkdirSync(container);
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        capabilities: { keychain: keychainCapability },
+      });
+      await withShimsAsync(
+        {
+          xcrun: `#!/bin/sh
+case "$2" in
+  get_app_container) printf '%s\\n' "$SERVE_SIM_TEST_APP_CONTAINER" ;;
+  spawn) printf '123  0  UIKitApplication:${bundleId}\\n' ;;
+  *) exit 1 ;;
+esac
+`,
+        },
+        async () => {
+          const child = Bun.spawn(
+            [
+              "node",
+              entrypoint,
+              "keychain",
+              verb,
+              bundleId,
+              ...args,
+              "-d",
+              UDID,
+              "--format",
+              "react-native-keychain",
+              "--json",
+            ],
+            {
+              env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
+              stdout: "pipe",
+              stderr: "pipe",
+              signal: AbortSignal.timeout(10_000),
+            },
+          );
+          try {
+            const deadline = Date.now() + 5_000;
+            let name: string | undefined;
+            while (!name && child.exitCode === null && Date.now() < deadline) {
+              if (existsSync(requests))
+                name = readdirSync(requests).find((entry) => entry.endsWith(".json"));
+              if (!name) await Bun.sleep(20);
+            }
+            if (!name) {
+              if (child.exitCode === null) child.kill();
+              throw new Error(
+                `Keychain request was not published. ${await new Response(child.stderr).text()}`,
+              );
+            }
+            const request = join(requests, name);
+            const claimed = `${request}.${process.pid}.claimed`;
+            renameSync(request, claimed);
+            const { nonce, operations } = JSON.parse(readFileSync(claimed, "utf8"));
+            expect(operations).toMatchObject([{ op, service: "auth" }]);
+            const reply = join(mailbox, "responses", `${nonce}.json`);
+            const pending = join(mailbox, "responses", `.${nonce}.${process.pid}.pending`);
+            writeFileSync(
+              pending,
+              JSON.stringify({ nonce, results: [{ status: -50, error: "unknown op" }] }),
+            );
+            renameSync(pending, reply);
+            rmSync(claimed);
+            const [exit, output] = await Promise.all([
+              child.exited,
+              new Response(child.stdout).json(),
+            ]);
+            expect(exit).toBe(1);
+            expect(output).toMatchObject({
+              applied: true,
+              keys: [
+                {
+                  key: "auth",
+                  ok: false,
+                  message: expect.stringContaining(
+                    "Update and restart serve-sim, then reopen the app",
+                  ),
+                },
+              ],
+            });
+          } finally {
+            if (child.exitCode === null) child.kill();
+            await child.exited;
+          }
+        },
+      );
+    } finally {
+      state.restore();
+    }
+  },
+  15_000,
+);
 
 test("Keychain CLI flushes the full JSON result when a write in the batch fails", async () => {
   const state = useTempStateDir();
