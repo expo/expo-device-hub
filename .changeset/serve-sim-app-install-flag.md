@@ -2,4 +2,4 @@
 "@expo/serve-sim": minor
 ---
 
-Advertise `appInstall` in the `/api` config, so Device Hub offers app drops only on servers that can install them.
+Advertise `appInstall` in the `/api` config, so clients such as `@expo/hub-client` can tell that the server installs dropped apps.
