@@ -189,3 +189,15 @@ export function gpuCanvasCommand(width: number, height: number): Buffer {
   command.writeUInt32BE(height, 5);
   return command;
 }
+
+/** Inode-bound recording capability alias; never longer than the primary Unix address. */
+export function recordingSocketPath(path: string): string {
+  const start = path.lastIndexOf("/") + 1;
+  const base = path.slice(start);
+  if (!base) return path;
+  let hash = 2166136261;
+  for (const byte of Buffer.from(path)) hash = Math.imul(hash ^ byte, 16777619) >>> 0;
+  let name = `r-${hash.toString(16).padStart(8, "0")}`.slice(0, Buffer.byteLength(base));
+  if (name === base) name = `R${name.slice(1)}`;
+  return path.slice(0, start) + name;
+}

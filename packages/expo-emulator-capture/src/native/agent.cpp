@@ -409,11 +409,17 @@ Agent* agent = nullptr;
 // do not find a socket that nothing serves. A killed emulator leaves it behind;
 // consumers and the next agent treat an unanswered socket as gone.
 char boundSocketPath[sizeof(sockaddr_un::sun_path)] = {};
+char boundRecordingSocketPath[sizeof(sockaddr_un::sun_path)] = {};
+dev_t boundSocketDevice = 0;
+ino_t boundSocketInode = 0;
+void unlinkOwnedSocket(const char* path) {
+  struct stat info{};
+  if (path[0] && lstat(path, &info) == 0 && S_ISSOCK(info.st_mode) &&
+      info.st_dev == boundSocketDevice && info.st_ino == boundSocketInode) unlink(path);
+}
 void unlinkBoundSocket() {
-  if (boundSocketPath[0]) {
-    unlink((std::string(boundSocketPath) + ".recording").c_str());
-    unlink(boundSocketPath);
-  }
+  unlinkOwnedSocket(boundRecordingSocketPath);
+  unlinkOwnedSocket(boundSocketPath);
 }
 
 int64_t steadyNs() {
@@ -854,9 +860,17 @@ bool Agent::captureNow(PendingFrame& out, int role) {
     const RoleState& requested = roles_[role];
     if (requested.postedPts > requested.deliveredPostPts) return false;
     for (const RoleState& state : roles_) if (!state.pending.empty()) return false;
-    handle = lastPostedHandle(g_);
     out.ptsUs = nextPts();
     for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) out.generations[role] = roles_[role].generation;
+  }
+  handle = lastPostedHandle(g_); // May wait for the renderer; encodeMutex_ must be free.
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    const RoleState& requested = roles_[role];
+    if (!requested.active || requested.generation != out.generations[role] ||
+        requested.postedPts > requested.deliveredPostPts || requested.postedPts > out.ptsUs)
+      return false;
+    for (const auto& state : roles_) if (!state.pending.empty()) return false;
   }
   if (!handle) return false;
   std::string error;
@@ -1243,7 +1257,13 @@ bool Agent::listen(const std::string& path, std::string& error) {
     return false;
   }
   socketLock_ = lock;  // Released when the process exits.
-  unlink((path + ".recording").c_str());
+  const std::string recordingPath = recordingSocketPath(path);
+  struct stat previous{}, alias{};
+  // Only an alias of this old socket is ours to remove; preserve every other collision.
+  if (lstat(path.c_str(), &previous) == 0 && S_ISSOCK(previous.st_mode) &&
+      previous.st_uid == geteuid() && lstat(recordingPath.c_str(), &alias) == 0 &&
+      S_ISSOCK(alias.st_mode) && alias.st_dev == previous.st_dev && alias.st_ino == previous.st_ino)
+    unlink(recordingPath.c_str());
   unlink(path.c_str());
   listener_ = socket(AF_UNIX, SOCK_STREAM, 0);
   if (listener_ < 0 || bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
@@ -1256,8 +1276,15 @@ bool Agent::listen(const std::string& path, std::string& error) {
   fcntl(listener_, F_SETFD, FD_CLOEXEC);
   // A hard link binds the advertisement to this socket inode. A stale alias cannot
   // point at a later legacy agent that reuses the primary pathname.
-  if (path.size() + strlen(".recording") < sizeof(address.sun_path) &&
-      link(path.c_str(), (path + ".recording").c_str()) != 0)
+  struct stat bound{};
+  if (lstat(path.c_str(), &bound) == 0) {
+    boundSocketDevice = bound.st_dev;
+    boundSocketInode = bound.st_ino;
+  }
+  boundRecordingSocketPath[0] = 0;
+  if (link(path.c_str(), recordingPath.c_str()) == 0)
+    snprintf(boundRecordingSocketPath, sizeof(boundRecordingSocketPath), "%s", recordingPath.c_str());
+  else
     logLine("recording socket unavailable: %s", strerror(errno));
   fcntl(listener_, F_SETFL, O_NONBLOCK);
   path_ = path;

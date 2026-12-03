@@ -11,9 +11,14 @@ GumInvocationListener* gum_make_call_listener(GumInvocationCallback, GumInvocati
 int gum_interceptor_attach(GumInterceptor*, void*, GumInvocationListener*, gpointer) { return -1; }
 namespace expo_capture {
 uint32_t latest = 1;
+std::mutex rendererLock;
+std::atomic<bool> modelRendererLock{false}, handleReadEntered{false};
 std::string h264EncoderProblem() {return "";}
 std::string resolveGfxstream(GumModule*, Gfxstream&) { return "fixture"; }
-uint32_t lastPostedHandle(const Gfxstream&) { return latest; }
+uint32_t lastPostedHandle(const Gfxstream&) {
+ if(modelRendererLock){handleReadEntered=true;std::lock_guard<std::mutex> guard(rendererLock);return latest;}
+ return latest;
+}
 bool colorBufferSize(const Gfxstream&, uint32_t, int&, int&) { return false; }
 std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullptr; }
 std::atomic<int> encodedWidth{0}, forcedFrames{0};
@@ -111,12 +116,24 @@ int main() {
   _exit(forcedFrames>=2?0:1);
  }
  int status=0;waitpid(child,&status,0);assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
+ // The renderer lock and encoder mutex cannot form a cycle during a recording's K.
+ child=fork();assert(child>=0);
+ if(child==0){
+  alarm(2);Agent lockAgent;lockAgent.readMode_=ReadMode::Post;lockAgent.frames_=std::make_unique<Source>();
+  lockAgent.roles_[0].active=true;lockAgent.roles_[0].generation=1;
+  modelRendererLock=true;handleReadEntered=false;rendererLock.lock();
+  std::thread reader([&]{PendingFrame f;lockAgent.captureNow(f);});
+  for(int n=0;n<200 && !handleReadEntered;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  if(!handleReadEntered)_exit(2);
+  lockAgent.onPost(2,false);rendererLock.unlock();reader.join();_exit(0);
+ }
+ waitpid(child,&status,0);assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
  std::string path=std::string(dir)+"/agent.sock", error;
  Agent socketAgent; socketAgent.frames_=std::make_unique<Source>(); socketAgent.g_.getFB=[]()->void*{return nullptr;};
  bool listening=socketAgent.listen(path,error); assert(listening);
  struct stat primary{}, recording{};
- assert(stat(path.c_str(),&primary)==0 && stat((path+".recording").c_str(),&recording)==0);
+ assert(stat(path.c_str(),&primary)==0 && stat(recordingSocketPath(path).c_str(),&recording)==0);
  assert(primary.st_ino==recording.st_ino && primary.st_dev==recording.st_dev);
  sockaddr_un address{}; address.sun_family=AF_UNIX; strcpy(address.sun_path,path.c_str());
  int first=socket(AF_UNIX,SOCK_STREAM,0);
@@ -134,6 +151,29 @@ int main() {
  socketAgent.assignRole(*socketAgent.connections_.back(),StreamSettings{});
  assert(socketAgent.roles_[0].generation==newOwner && socketAgent.connections_.size()==1);
  close(retry); socketAgent.disconnect(newOwner,"test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
- unlink((path+".recording").c_str()); unlink(path.c_str()); unlink((path+".lock").c_str()); rmdir(dir);
+ unlink(recordingSocketPath(path).c_str()); unlink(path.c_str()); unlink((path+".lock").c_str());
+ auto listener=[&](Agent& instance,const std::string& name){
+  instance.frames_=std::make_unique<Source>(); instance.g_.getFB=[]()->void*{return nullptr;};
+  assert(instance.listen(name,error));
+ };
+ // A neighboring file is never owned by the primary socket's lock.
+ std::string collision=std::string(dir)+"/collision.sock", alias=recordingSocketPath(collision);
+ int file=open(alias.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(file>=0);
+ assert(write(file,"keep",4)==4);close(file);
+ Agent occupied;listener(occupied,collision);unlinkBoundSocket();
+ struct stat preserved{};assert(lstat(alias.c_str(),&preserved)==0 && S_ISREG(preserved.st_mode));
+ close(occupied.listener_);close(occupied.socketLock_);unlink(alias.c_str());unlink((collision+".lock").c_str());
+ // Nor may exit delete a file that replaced an alias we did create.
+ Agent replaced;listener(replaced,collision);unlink(alias.c_str());
+ file=open(alias.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(file>=0);close(file);
+ unlinkBoundSocket();assert(lstat(alias.c_str(),&preserved)==0 && S_ISREG(preserved.st_mode));
+ close(replaced.listener_);close(replaced.socketLock_);unlink(alias.c_str());unlink((collision+".lock").c_str());
+ // The recording endpoint still fits when the primary uses 100 address bytes.
+ std::string longPath=std::string(dir)+"/"+std::string(100-strlen(dir)-1,'x');
+ Agent longAgent;listener(longAgent,longPath);
+ assert(recordingSocketPath(longPath).size()<=longPath.size());
+ assert(lstat(recordingSocketPath(longPath).c_str(),&preserved)==0 && S_ISSOCK(preserved.st_mode));
+ unlinkBoundSocket();close(longAgent.listener_);close(longAgent.socketLock_);unlink((longPath+".lock").c_str());
+ rmdir(dir);
  puts("real two-role agent frame freshness, generation, decoder recovery and first-owner checks passed");
 }

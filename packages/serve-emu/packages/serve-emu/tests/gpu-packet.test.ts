@@ -148,3 +148,21 @@ describe("GPU capture recording commands", () => {
     expect(() => gpuCanvasCommand(1080, 4098)).toThrow("Invalid recording canvas");
   });
 });
+
+test("recording socket aliases match native spelling and fit custom Unix addresses", async () => {
+  const { recordingSocketPath } = await import("../src/gpu-packet.ts");
+  expect(recordingSocketPath("/tmp/capture-test/emulator-5554.sock")).toBe(
+    "/tmp/capture-test/r-e60a1377",
+  );
+  for (const path of [
+    "/tmp/r",
+    "/tmp/R",
+    `/tmp/${"x".repeat(95)}`,
+    "/tmp/ディレクトリ/端末.sock",
+  ]) {
+    expect(Buffer.byteLength(recordingSocketPath(path))).toBeLessThanOrEqual(
+      Buffer.byteLength(path),
+    );
+    expect(recordingSocketPath(path)).not.toBe(path);
+  }
+});
