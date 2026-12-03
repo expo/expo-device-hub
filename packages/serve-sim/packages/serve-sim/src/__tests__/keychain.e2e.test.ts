@@ -54,7 +54,14 @@ const OTHER_GROUP_TARGET = { ...ITEM, service: "group-replacement-target" };
 const OTHER_GROUP_DELETES = [OTHER_GROUP_ALIAS, OTHER_GROUP_TARGET].flatMap((item) =>
   GROUP_FIXTURES.map(({ accessGroup }) => ({ op: "delete" as const, ...item, accessGroup })),
 );
+const LIST_BUDGET_SERVICE = "keychain-fixture-list-" + "a".repeat(208);
+const LIST_BUDGET_ITEMS = Array.from({ length: 48 }, (_, index) => ({
+  service: LIST_BUDGET_SERVICE,
+  account: b64(`budget-item-${index}`),
+}));
+const LIST_BUDGET_DELETES = LIST_BUDGET_ITEMS.map((item) => ({ op: "delete" as const, ...item }));
 const FIXTURE_DELETES: KeychainOperation[] = [
+  ...LIST_BUDGET_DELETES,
   ...OTHER_GROUP_DELETES,
   ...GROUP_FIXTURES.map(({ accessGroup }) => ({
     op: "delete" as const,
@@ -363,6 +370,38 @@ describeOrSkip("keychain round trip", () => {
     expect(outcome).toEqual({ applied: true, results: [{ status: 0 }] });
     await waitForLastSeen("status=-25300");
   }, 30_000);
+
+  test("an oversized list batch preserves the accompanying mutation status", async () => {
+    const timeout = { timeoutMs: 20_000 };
+    const seed: KeychainOperation[] = LIST_BUDGET_ITEMS.map((item) => ({
+      op: "set",
+      ...item,
+      data: b64("fixture"),
+    }));
+    try {
+      const seeded = await runKeychainOperations(udid!, APP, seed, timeout);
+      expect(seeded.applied && seeded.results.every(({ status }) => status === 0)).toBe(true);
+      const lists: KeychainOperation[] = Array.from({ length: 100 }, () => ({
+        op: "list",
+        service: LIST_BUDGET_SERVICE,
+      }));
+      const outcome = await runKeychainOperations(
+        udid!,
+        APP,
+        [...lists, { ...set("bounded-reply-fixture"), ...LIST_BUDGET_ITEMS[0]! }],
+        timeout,
+      );
+      if (!outcome.applied) throw new Error("The helper did not confirm the mixed batch.");
+      expect(outcome.results[0]?.items).toHaveLength(LIST_BUDGET_ITEMS.length);
+      expect(outcome.results).toContainEqual({
+        status: -50,
+        error: "keychain list exceeds the answer size limit",
+      });
+      expect(outcome.results.at(-1)).toEqual({ status: 0 });
+    } finally {
+      await runKeychainOperations(udid!, APP, LIST_BUDGET_DELETES, timeout);
+    }
+  }, 90_000);
 
   test("rejects cross-group replacements and keeps a new item in its alias group", async () => {
     const firstGroup = GROUP_FIXTURES[0]!.accessGroup;

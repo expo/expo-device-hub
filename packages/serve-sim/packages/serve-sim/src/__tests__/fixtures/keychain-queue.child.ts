@@ -1,6 +1,6 @@
 import { requestKeychain } from "../../sim-keychain";
 
-const [container, clock, values] = process.argv.slice(2);
+const [container, clock, values, timeoutMs] = process.argv.slice(2);
 Date.now = () => Number(clock);
 for (const value of JSON.parse(values!) as string[]) {
   await requestKeychain(
@@ -13,6 +13,6 @@ for (const value of JSON.parse(values!) as string[]) {
         data: Buffer.from(value).toString("base64"),
       },
     ],
-    { timeoutMs: 0, keepQueued: true },
+    { timeoutMs: Number(timeoutMs ?? 0), keepQueued: timeoutMs === undefined },
   );
 }

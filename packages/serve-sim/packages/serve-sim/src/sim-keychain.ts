@@ -10,7 +10,7 @@ import { isCapabilityEnabled } from "./launch-manager";
 import { createKeychainMailbox } from "./native";
 import { dirnameOf } from "./runtime";
 import { APP_NOT_INSTALLED, isContainerPath, simctl } from "./simctl";
-import { withStateLock } from "./state-lock";
+import { STATE_LOCK_POLL_MS } from "./state-lock";
 
 const __dirname = dirnameOf(import.meta.url);
 
@@ -131,19 +131,20 @@ export async function requestKeychain(
   if (!isContainerPath(container)) throw new Error(`Not an app data container: ${container}`);
   const canonicalContainer = await fs.realpath(container);
   const lock = await keychainLockPath(canonicalContainer);
-  // Keep the host lock outside the app's temporary directory, which the app can clear.
-  return withStateLock(
-    lock,
-    60_000,
-    () => new Error(`Timed out waiting for another keychain request in ${container}.`),
-    () =>
-      requestKeychainUnlocked(
-        createKeychainMailbox(canonicalContainer),
-        operations,
-        timeoutMs,
-        keepQueued,
-      ),
-  );
+  const mailbox = createKeychainMailbox(canonicalContainer);
+  // The OS releases this lock if the writer exits before its finally block runs.
+  const deadline = performance.now() + 60_000;
+  while (!mailbox.tryLock(lock)) {
+    if (performance.now() >= deadline) {
+      throw new Error(`Timed out waiting for another keychain request in ${container}.`);
+    }
+    await sleep(STATE_LOCK_POLL_MS);
+  }
+  try {
+    return await requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued);
+  } finally {
+    mailbox.unlock();
+  }
 }
 
 async function requestKeychainUnlocked(

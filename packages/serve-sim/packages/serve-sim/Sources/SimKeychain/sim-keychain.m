@@ -13,6 +13,9 @@
 // its default access group, which no process outside the app has.
 
 static const size_t kMaxRequestBytes = 1024 * 1024;
+static const size_t kMaxAnswerBytes = 1024 * 1024;
+// Leave room for the envelope plus up to 256 op statuses and short, fixed error messages.
+static const size_t kAnswerOverheadBytes = 64 * 1024;
 static const NSUInteger kMaxOperations = 256;
 
 static BOOL isNonce(id value) {
@@ -188,7 +191,7 @@ static NSString *attributeBase64(id value) {
 }
 
 // Attributes only. Values never leave the app through this channel.
-static NSDictionary *listItems(NSDictionary *operation) {
+static NSDictionary *listItems(NSDictionary *operation, size_t *metadataBudget) {
   NSMutableDictionary *query = [@{
     (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
     (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitAll,
@@ -205,6 +208,7 @@ static NSDictionary *listItems(NSDictionary *operation) {
   OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
   NSArray *rows = status == errSecSuccess ? (__bridge_transfer NSArray *)found : @[];
   NSMutableArray *items = [NSMutableArray array];
+  size_t used = 0;
   for (NSDictionary *row in rows) {
     NSString *service = row[(__bridge id)kSecAttrService];
     NSString *account = attributeBase64(row[(__bridge id)kSecAttrAccount]);
@@ -212,17 +216,23 @@ static NSDictionary *listItems(NSDictionary *operation) {
     NSMutableDictionary *item = [@{@"service" : service, @"account" : account} mutableCopy];
     NSString *group = row[(__bridge id)kSecAttrAccessGroup];
     if ([group isKindOfClass:NSString.class]) item[@"accessGroup"] = group;
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:item options:0 error:nil];
+    size_t bytes = encoded.length + 1; // Include the array delimiter.
+    if (encoded == nil || bytes > *metadataBudget - used)
+      return result(errSecParam, @"keychain list exceeds the answer size limit");
+    used += bytes;
     [items addObject:item];
   }
+  *metadataBudget -= used;
   return @{@"status" : @(status == errSecItemNotFound ? errSecSuccess : status), @"items" : items};
 }
 
-static NSDictionary *run(id operation) {
+static NSDictionary *run(id operation, size_t *metadataBudget) {
   if (![operation isKindOfClass:NSDictionary.class]) return @{@"status" : @(errSecParam), @"error" : @"not an object"};
   NSString *op = operation[@"op"];
   if ([op isEqual:@"set"]) return setItem(operation);
   if ([op isEqual:@"delete"]) return deleteItem(operation);
-  if ([op isEqual:@"list"]) return listItems(operation);
+  if ([op isEqual:@"list"]) return listItems(operation, metadataBudget);
   return @{@"status" : @(errSecParam), @"error" : @"unknown op"};
 }
 
@@ -230,7 +240,7 @@ static BOOL publish(int directory, NSString *nonce, NSArray *results, BOOL expir
   NSMutableDictionary *answer = [@{@"nonce" : nonce, @"results" : results} mutableCopy];
   if (expired) answer[@"expired"] = @YES;
   NSData *body = [NSJSONSerialization dataWithJSONObject:answer options:0 error:nil];
-  if (body == nil) return NO;
+  if (body == nil || body.length > kMaxAnswerBytes) return NO;
   NSString *pending = [NSString stringWithFormat:@".%@.%d.pending", nonce, getpid()];
   NSString *done = [nonce stringByAppendingPathExtension:@"json"];
   int fd = openat(directory, pending.UTF8String, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -298,9 +308,10 @@ static void answer(int requests, int responses, NSString *name) {
     return;
   }
   NSMutableArray *results = [NSMutableArray array];
+  size_t metadataBudget = kMaxAnswerBytes - kAnswerOverheadBytes;
   for (id operation in operations) {
     @autoreleasepool {
-      [results addObject:run(operation)];
+      [results addObject:run(operation, &metadataBudget)];
     }
   }
   if (!publish(responses, nonce, results, NO))

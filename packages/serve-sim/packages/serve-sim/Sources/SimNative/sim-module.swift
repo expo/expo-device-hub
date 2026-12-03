@@ -398,9 +398,24 @@ private func runBlocking<T: Sendable>(
 
 @NodeClass @NodeActor final class KeychainMailbox {
     private let container: String
+    private var lock: Int32?
 
     @NodeConstructor init(_ container: String) {
         self.container = container
+    }
+
+    deinit {
+        if let lock { close(lock) }
+    }
+
+    @NodeMethod func tryLock(_ path: String) throws -> Bool {
+        if lock == nil { lock = try KeychainMailboxIO.tryLock(path) }
+        return lock != nil
+    }
+
+    @NodeMethod func unlock() {
+        if let lock { close(lock) }
+        lock = nil
     }
 
     @NodeMethod func publish(_ nonce: String, _ body: String, _ now: Double) async throws -> String {
