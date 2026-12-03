@@ -98,6 +98,7 @@ describe("previewConfigForState", () => {
       captureEndpoint: "/preview/network-capture?device=DEVICE-B",
       axEndpoint: "/preview/ax?device=DEVICE-B",
       cameraStatusEndpoint: "/preview/helper/DEVICE-B/camera/status",
+      micStatusEndpoint: "/preview/helper/DEVICE-B/mic/status",
       devtoolsEndpoint: "/preview/devtools?device=DEVICE-B",
       streamSettingsEndpoint: "http://127.0.0.1:3101/stream-settings",
       chrome: null,
@@ -203,6 +204,19 @@ describe("previewConfigForState", () => {
     expect(previewConfigForState(states[0]!, "", "token-xyz").cameraStatusEndpoint).toBe(
       "/helper/DEVICE-A/camera/status",
     );
+  });
+
+  test("builds the mic status endpoint at the root mount and escapes the device", () => {
+    expect(previewConfigForState(states[0]!, "", "token-xyz").micStatusEndpoint).toBe(
+      "/helper/DEVICE-A/mic/status",
+    );
+    expect(previewConfigForState(states[0]!, "/", "token-xyz").micStatusEndpoint).toBe(
+      "/helper/DEVICE-A/mic/status",
+    );
+    expect(
+      previewConfigForState({ ...states[0]!, device: "a/b c" }, "/preview", "token-xyz")
+        .micStatusEndpoint,
+    ).toBe("/preview/helper/a%2Fb%20c/mic/status");
   });
 });
 

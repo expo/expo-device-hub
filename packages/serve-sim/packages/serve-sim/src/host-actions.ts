@@ -141,6 +141,17 @@ const CaptureFieldList = z
   .max(CAPTURE_FIELDS.length)
   .refine((fields) => new Set(fields).size === fields.length, "list each capture field once");
 
+const MicSource = z.discriminatedUnion("source", [
+  z.object({
+    udid: Device,
+    source: z.literal("file"),
+    target: ConfinedPath,
+    loop: z.boolean().optional(),
+  }),
+  z.object({ udid: Device, source: z.literal("silence") }),
+  z.object({ udid: Device, source: z.literal("stream") }),
+]);
+
 const ACTION_SCHEMAS = {
   // @ref LLP 0003#egress-policy-controls — policy actions cannot enroll or claim a session
   "egress.status": z
@@ -324,6 +335,24 @@ const ACTION_SCHEMAS = {
     .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
+  // The host microphone is never a source, so neither action accepts one.
+  "mic.enable": MicSource.meta({
+    description: "Enable the simulated microphone feed for the device.",
+    args: ["source", "target"],
+    upload: "target",
+    uploadWhen: { source: "file" },
+    keepUpload: true,
+  }),
+  "mic.switch": MicSource.meta({
+    description: "Change the simulated microphone feed for the device.",
+    args: ["source", "target"],
+    upload: "target",
+    uploadWhen: { source: "file" },
+    keepUpload: true,
+  }),
+  "mic.disable": z.object({ udid: Device }).meta({
+    description: "Stop the simulated microphone feed for the device.",
+  }),
   "permissions.set": z
     .object({
       udid: Device,
@@ -755,6 +784,29 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
     case "camera.stopWebcam": {
       const p = parseParams(action, raw);
       return serveSim(["camera", "--stop-webcam", "-d", p.udid]);
+    }
+    case "mic.enable": {
+      const p = parseParams(action, raw);
+      const args = ["mic", "enable", "-d", p.udid, "--quiet"];
+      if (p.source === "file") args.push("--file", p.target, ...(p.loop ? ["--loop"] : []));
+      else if (p.source === "stream") args.push("--stream");
+      return serveSim(args);
+    }
+    case "mic.switch": {
+      const p = parseParams(action, raw);
+      return serveSim([
+        "mic",
+        "switch",
+        p.source,
+        ...(p.source === "file" ? [p.target, ...(p.loop ? ["--loop"] : [])] : []),
+        "-d",
+        p.udid,
+        "--quiet",
+      ]);
+    }
+    case "mic.disable": {
+      const p = parseParams(action, raw);
+      return serveSim(["mic", "disable", "-d", p.udid, "--quiet"]);
     }
     case "app.container": {
       const p = parseParams(action, raw);
