@@ -588,11 +588,12 @@ Android parity remains outside this serve-sim rollout.
 
 The preview and HubClient share one browser drop implementation. Its source is
 in HubClient's `src/app-drop`; serve-sim imports it by relative path and bundles
-it into the preview. The host serves no drop code to HubClient, only data over
-`/exec-ws`: `upload.append`, `app.install` and `upload.remove`. The `/api` config
-advertises `appInstall: true`, and HubClient offers `appInstall` only when the
-flag is present, so an older host shows no drop UI [observed: `previewConfigForState`
-in `middleware.ts`; `useIosDevice.ts`].
+it into the preview and the host (host actions and the install worker). The host
+serves no drop code to HubClient, only data over `/exec-ws`: `upload.append`,
+`app.install` and `upload.remove`. The `/api` config advertises `appInstall: true`,
+and HubClient offers `appInstall` only when the flag is present, so an older host
+shows no drop UI [observed: `previewConfigForState` in `middleware.ts`;
+`useIosDevice.ts`].
 
 Folder handles are enumerated on the page; tar generation, executable detection
 and gzip run in a Worker, one compressed chunk per pull. HubClient starts the
@@ -636,6 +637,11 @@ times again. Clients set no deadline for `app.install` [observed: `host-actions.
 `DEFAULT_TIMEOUT_MS`; `exec-ws.ts`; `client-control.ts`]. A failed
 launch keeps any install warning, such as a cleanup failure, after the cause
 [observed: `host-actions.ts`, `app-install.ts`, `app-install-launch.test.ts`].
+With `launch: true`, the event-log entry and the `[startup]` `app.install` phase
+cover the install and the launch together: the event log names the action "Install
+and open app", an error status can mean that only the launch failed, and
+`details.opened` is `true` after a launch [observed: `eventLogEventForAction` in
+`event-log.ts`; `timeStartup` in `host-actions.ts`; `event-log.test.ts`].
 
 The preview classifies `.tar.gz` and `.tgz` files as app drops, streams them through
 `upload.append`, calls `app.install` with `launch: true`, and removes the staged source
