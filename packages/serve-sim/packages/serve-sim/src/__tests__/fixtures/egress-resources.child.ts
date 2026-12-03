@@ -1,6 +1,6 @@
 import * as fileSystem from "node:fs";
 
-import { execFile as execFileCallback } from "node:child_process";
+import { execFile as execFileCallback, execFileSync } from "node:child_process";
 
 import { promisify } from "node:util";
 
@@ -19,6 +19,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 
@@ -40,6 +41,7 @@ const source = join(work, "capability-loader"),
   native = join(work, "egress-guard");
 
 const bootFile = join(work, "boot.json");
+const processIdentityFile = join(work, "process-identity.json");
 
 const failingSet = join(work, "failing-set");
 
@@ -101,6 +103,7 @@ mock.module("../../capability-config", () => ({
 
 const {
   prepareResidentEgress,
+  reclaimResidentEgress,
   startResidentEgress,
   bootPreparedResidentEgress,
   checkResidentEgress,
@@ -113,6 +116,7 @@ let state: ReturnType<typeof useTempStateDir>;
 beforeEach(() => {
   state = useTempStateDir();
   writeFileSync(bootFile, "null");
+  rmSync(processIdentityFile, { force: true });
   rmSync(failingSet, { force: true });
   rmSync(pauseBoot, { force: true });
   rmSync(enteredBoot, { force: true });
@@ -172,7 +176,7 @@ test.each([false, true])(
   },
 );
 
-test("transaction cancellation after boot retains pending assets and releases the lock", async () => {
+test("transaction cancellation after boot retains exact boot identity and releases the lock", async () => {
   let calls = 0;
   const log = join(state.dir, "cancelled-transaction");
   await withShimsAsync({ xcrun: bootShim(log) }, async () => {
@@ -183,7 +187,7 @@ test("transaction cancellation after boot retains pending assets and releases th
     ).rejects.toThrow("transaction cancelled");
   });
   const guard = readLaunchState(udid)!.capabilities.egressGuard!;
-  expect(guard.resident!.boot).toBeNull();
+  expect(guard.resident!.boot).toEqual({ pid: 5678, startedAt: "1720000000:42" });
   expect(existsSync(guard.dylib)).toBe(true);
   expect(existsSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!)).toBe(true);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
@@ -193,6 +197,44 @@ test("transaction cancellation after boot retains pending assets and releases th
     acquired = true;
   });
   expect(acquired).toBe(true);
+});
+
+test("a confirmed xcrun spawn failure restores preboot metadata and permits retry", async () => {
+  const previous = { launchArgs: ["--keep"], capabilities: {} };
+  writeLaunchState(udid, previous);
+  const configPath = config.capabilityConfigPath(udid);
+  writeFileSync(configPath, "previous config\n");
+  const path = process.env.PATH;
+  const tools = join(state.dir, "without-xcrun");
+  mkdirSync(tools);
+  const node = execFileSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).trim();
+  symlinkSync(node, join(tools, "node"));
+  try {
+    process.env.PATH = tools;
+    await expect(startResidentEgress(udid, "block", () => {})).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    process.env.PATH = path;
+  }
+  expect(readLaunchState(udid)).toEqual(previous);
+  expect(readFileSync(configPath, "utf8")).toBe("previous config\n");
+  expect(readdirSync(state.dir).some((name) => name.startsWith("egress-"))).toBe(false);
+  await withShimsAsync({ xcrun: bootShim(join(state.dir, "retry-boot")) }, async () => {
+    await startResidentEgress(udid, "block", () => {});
+  });
+  await verifyResidentEgressPolicy(udid, "block");
+});
+
+test("a started xcrun that fails without a boot identity retains enrollment", async () => {
+  const log = join(state.dir, "started-xcrun");
+  await withShimsAsync({ xcrun: bootShim(log, "already-booted") }, async () => {
+    await expect(startResidentEgress(udid, "block", () => {})).rejects.toThrow("Booted");
+  });
+  expect(existsSync(log)).toBe(true);
+  const guard = readLaunchState(udid)!.capabilities.egressGuard!;
+  expect(guard.resident!.boot).toBeNull();
+  expect(existsSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!)).toBe(true);
 });
 
 test.each([false, true])(
@@ -244,6 +286,31 @@ test("a failed artifact copy removes its partial destination and permits retry",
   expect(readLaunchState(udid)).toBeNull();
   expect(existsSync(config.capabilityConfigPath(udid))).toBe(false);
   expect(await prepareResidentEgress(udid, "block")).toBe(true);
+});
+
+test("if launch-state rollback fails, the startup record and its assets still agree", async () => {
+  const target = join(state.dir, `launch-${udid}.json`);
+  const rename = fileSystem.renameSync;
+  let calls = 0;
+  const restore = spyOn(fileSystem, "renameSync").mockImplementation((from, to) => {
+    if (to === target && calls === 2) throw new Error("metadata restore rejected");
+    rename(from, to);
+  });
+  try {
+    const error = await startResidentEgress(udid, "block", () => {
+      if (++calls === 2) throw new Error("startup cancelled");
+    }).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors.map((cause: unknown) => String(cause))).toEqual([
+      "Error: startup cancelled",
+      "Error: metadata restore rejected",
+    ]);
+    const guard = readLaunchState(udid)!.capabilities.egressGuard!;
+    expect(readFileSync(config.capabilityConfigPath(udid), "utf8")).toContain(guard.dylib);
+    expect(existsSync(guard.dylib)).toBe(true);
+  } finally {
+    restore.mockRestore();
+  }
 });
 
 for (const shutdown of ["direct", "grid", "owned", "release", "retirement"] as const) {
@@ -416,6 +483,31 @@ test("another live session cannot change resident policy", async () => {
   expect(readFileSync(page)).toEqual(before);
 });
 
+test("another live preview without a session PID prevents enrollment and policy changes", async () => {
+  const { stateFileForDevice } = await import("../../state");
+  const preview = stateFileForDevice(udid);
+  const other = JSON.stringify({ pid: process.ppid });
+  writeFileSync(preview, other);
+  await expect(prepareResidentEgress(udid, "block")).rejects.toThrow("another session");
+  expect(readLaunchState(udid)).toBeNull();
+  rmSync(preview);
+  await prepareResidentEgress(udid, "passthrough");
+  await withShimsAsync({ xcrun: bootShim(join(state.dir, "preview-owner-boot")) }, () =>
+    bootPreparedResidentEgress(udid),
+  );
+  writeFileSync(preview, other);
+  await expect(publishResidentEgressPolicy(udid, "block")).rejects.toThrow("another session");
+  await verifyResidentEgressPolicy(udid, "passthrough");
+});
+
+test("corrupt ownership metadata prevents enrollment even without an existing guard", async () => {
+  const file = join(state.dir, `launch-${udid}.json`);
+  writeFileSync(file, "{");
+  await expect(prepareResidentEgress(udid, "block")).rejects.toThrow("ownership");
+  expect(readFileSync(file, "utf8")).toBe("{");
+  expect(existsSync(config.capabilityConfigPath(udid))).toBe(false);
+});
+
 test("a foreign exclusive reservation without session PIDs prevents enrollment", async () => {
   writeLaunchState(udid, { launchArgs: [], capabilities: {}, exclusivePid: process.ppid });
   const file = join(state.dir, `launch-${udid}.json`);
@@ -458,7 +550,7 @@ test("unknown reservation visibility fails closed before enrollment", async () =
     return original.call(process, pid, signal);
   });
   try {
-    await expect(prepareResidentEgress(udid, "passthrough")).rejects.toThrow("reservation");
+    await expect(prepareResidentEgress(udid, "passthrough")).rejects.toThrow("ownership");
   } finally {
     visibility.mockRestore();
   }
@@ -474,7 +566,7 @@ test("malformed reservation metadata fails closed before enrollment", async () =
       exclusivePid: "unknown",
     }),
   );
-  await expect(prepareResidentEgress(udid, "passthrough")).rejects.toThrow("reservation");
+  await expect(prepareResidentEgress(udid, "passthrough")).rejects.toThrow("ownership");
   expect(readdirSync(state.dir).filter((name) => name.startsWith("egress-"))).toEqual([]);
 });
 
@@ -519,7 +611,7 @@ for (const mode of ["own", "already-booted", "replace"] as const) {
     if (mode === "already-booted") expect(calls).toHaveLength(1);
     else expect(calls[1].args).toEqual(["simctl", "bootstatus", udid]);
     expect(readLaunchState(udid)!.capabilities.egressGuard!.resident!.boot).toEqual(
-      mode === "own" ? { pid: 5678, startedAt: "1720000000:42" } : null,
+      mode !== "already-booted" ? { pid: 5678, startedAt: "1720000000:42" } : null,
     );
     expect(lstatSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!).ino).toBe(inode);
   });
@@ -536,7 +628,7 @@ test("a foreign boot after preparation is refused before native boot or binding"
   expect(readLaunchState(udid)!.capabilities.egressGuard!.resident!.boot).toBeNull();
 });
 
-test("cancellation after starting a resident boot retains unbound assets and stops readiness", async () => {
+test("cancellation after starting a resident boot retains its identity and stops readiness", async () => {
   await prepareResidentEgress(udid, "block");
   const log = join(state.dir, "boot-calls");
   let calls = 0;
@@ -549,7 +641,7 @@ test("cancellation after starting a resident boot retains unbound assets and sto
   });
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
   const guard = readLaunchState(udid)!.capabilities.egressGuard!;
-  expect(guard.resident!.boot).toBeNull();
+  expect(guard.resident!.boot).toEqual({ pid: 5678, startedAt: "1720000000:42" });
   expect(existsSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!)).toBe(true);
 });
 
@@ -619,8 +711,33 @@ test("a confirmed dead boot can be enrolled again without deleting unrelated fil
   });
 });
 
+test("ordinary startup can clear a confirmed dead enrollment without preparing another one", async () => {
+  await retirementFixture(async (old) => {
+    const guard = old.capabilities.egressGuard!;
+    expect(await reclaimResidentEgress(udid)).toBe(true);
+    expect(existsSync(dirname(guard.dylib))).toBe(false);
+    expect(readLaunchState(udid)?.capabilities.egressGuard).toBeUndefined();
+    expect(readFileSync(config.capabilityConfigPath(udid), "utf8")).not.toContain(guard.dylib);
+  });
+});
+
+test("an unrelated process that reused the recorded PID does not prevent reclaiming a dead boot", async () => {
+  await retirementFixture(async (old) => {
+    const guard = old.capabilities.egressGuard!;
+    guard.resident!.boot!.pid = process.pid;
+    writeLaunchState(udid, old);
+    writeFileSync(
+      processIdentityFile,
+      JSON.stringify({ pid: process.pid, startedAt: "1720000001:42" }),
+    );
+    expect(await reclaimResidentEgress(udid)).toBe(true);
+    expect(existsSync(dirname(guard.dylib))).toBe(false);
+  });
+});
+
 for (const uncertainty of [
   "live-pid",
+  "unreadable-pid",
   "pending",
   "booted-state",
   "replacement",
@@ -630,7 +747,10 @@ for (const uncertainty of [
   test(`uncertain boot retirement retains enrollment and assets: ${uncertainty}`, async () => {
     await retirementFixture(async (old) => {
       const guard = old.capabilities.egressGuard!;
-      if (uncertainty === "live-pid") guard.resident!.boot!.pid = process.pid;
+      if (uncertainty === "live-pid" || uncertainty === "unreadable-pid")
+        guard.resident!.boot!.pid = process.pid;
+      if (uncertainty === "live-pid")
+        writeFileSync(processIdentityFile, JSON.stringify(guard.resident!.boot));
       if (uncertainty === "pending") guard.resident!.boot = null;
       if (uncertainty === "foreign-owner") old.sessionPids = [process.ppid];
       writeLaunchState(udid, old);
@@ -647,8 +767,10 @@ for (const uncertainty of [
       const configBefore = readFileSync(config.capabilityConfigPath(udid));
       const page = readFileSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!);
       const expected = {
-        "live-pid": "Simulator boot changed; the old resident egress enrollment cannot be reused",
-        pending: "Pending resident boot identity is uncertain; retain its enrollment",
+        "live-pid": "Resident Simulator boot process is still alive",
+        "unreadable-pid": "serve-sim-egress-boot-identity",
+        pending:
+          "Pending resident boot identity is uncertain; keep its assets and select a different Simulator",
         "booted-state": "Resident Simulator boot death is unconfirmed; retain its enrollment",
         replacement: "Resident Simulator boot death is unconfirmed; retain its enrollment",
         "unknown-state": "Resident Simulator boot death is unconfirmed; retain its enrollment",
@@ -716,6 +838,7 @@ test("matching live enrollment is reused without changing its immutable policy o
   writeFileSync(bootFile, JSON.stringify(boot));
   const page = old.capabilities.egressGuard!.env!.SERVE_SIM_EGRESS_POLICY_FILE!;
   const contents = readFileSync(page);
+  expect(await reclaimResidentEgress(udid)).toBe(false);
   expect(await prepareResidentEgress(udid, "block")).toBe(false);
   expect(readLaunchState(udid)).toEqual(old);
   expect(readFileSync(page)).toEqual(contents);

@@ -28,6 +28,7 @@ import {
 import {
   canonicalDeviceKey,
   isSimulatorUdid,
+  assertDeviceOwnership,
   readLaunchState,
   writeLaunchState,
   clearLaunchState,
@@ -105,7 +106,14 @@ async function simulatorEgressBoot(
   directory: string,
 ): Promise<SimulatorBootIdentity | null> {
   udid = canonicalDevice(udid);
-  const result = await helper(join(directory, "serve-sim-egress-boot-identity"), [udid]);
+  return readBootIdentity(directory, [udid]);
+}
+
+async function readBootIdentity(
+  directory: string,
+  args: string[],
+): Promise<SimulatorBootIdentity | null> {
+  const result = await helper(join(directory, "serve-sim-egress-boot-identity"), args);
   if (result === null) return null;
   const boot = simulatorBootIdentitySchema.safeParse(result);
   if (!boot.success) throw new Error("Invalid Simulator boot identity from egress helper");
@@ -148,32 +156,7 @@ export function assertNoResidentEgress(udid: string, operation: string): void {
 
 /** Uses existing session/capability owners; boot enrollment itself has no job owner. */
 export function assertEgressSessionOwner(udid: string, ownerPid = process.pid): void {
-  const state = readLaunchState(udid);
-  let exclusivePid = state?.exclusivePid;
-  if (exclusivePid !== undefined) {
-    if (!Number.isSafeInteger(exclusivePid) || exclusivePid <= 1)
-      throw new Error(`Cannot read the exclusive Simulator reservation on ${udid}.`);
-    try {
-      process.kill(exclusivePid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH")
-        throw new Error(`Cannot verify the exclusive Simulator reservation on ${udid}.`, {
-          cause: error,
-        });
-      exclusivePid = undefined;
-    }
-  }
-  const owners = [
-    ...(exclusivePid === undefined ? [] : [exclusivePid]),
-    ...(state?.sessionPids ?? []),
-    ...Object.values(state?.capabilities ?? {}).flatMap((capability) =>
-      capability.resident || capability.ownerPid === null ? [] : [capability.ownerPid],
-    ),
-  ];
-  if (owners.some((pid) => pid !== ownerPid))
-    throw new Error(
-      `Resident egress on ${udid} belongs to another session; stop it before changing policy.`,
-    );
+  assertDeviceOwnership(canonicalDeviceKey(udid), ownerPid, "egressPolicy");
 }
 export async function checkResidentEgress(udid: string): Promise<ResidentEgressRecord> {
   udid = canonicalDevice(udid);
@@ -252,17 +235,26 @@ function processIsAbsent(pid: number): boolean {
   return false;
 }
 
-function requireAbsentProcess(pid: number): void {
-  if (!processIsAbsent(pid))
+async function requireOldBootGone(boot: SimulatorBootIdentity, directory: string): Promise<void> {
+  if (processIsAbsent(boot.pid)) return;
+  const observed = await readBootIdentity(directory, ["--process", String(boot.pid)]);
+  if (observed && observed.pid !== boot.pid)
+    throw new Error("Invalid recorded process identity; retain resident enrollment");
+  if (sameBoot(observed, boot))
     throw new Error("Resident Simulator boot process is still alive; retain its enrollment");
 }
 
 // @ref LLP 0007.000#resident-boot-reclamation — only proven boot death permits withdrawing resident enrollment
-/** Only called under the device lock. No caller assertion substitutes for boot-death checks. */
-async function reclaimDeadResidentEgress(udid: string, guard: RecordedCapability): Promise<void> {
-  const boot = guard.resident?.boot;
-  if (!boot) throw new Error("Pending resident boot identity is uncertain; retain its enrollment");
-  requireAbsentProcess(boot.pid);
+/** The device lock covers proof and cleanup. Returns false for a matching live boot. */
+async function reclaimDeadResidentEgress(
+  udid: string,
+  guard: ResidentEgressRecord,
+): Promise<boolean> {
+  const boot = guard.resident.boot;
+  if (!boot)
+    throw new Error(
+      "Pending resident boot identity is uncertain; keep its assets and select a different Simulator.",
+    );
   const directory = dirname(guard.dylib);
   const file = lstatSync(directory);
   if (
@@ -271,17 +263,20 @@ async function reclaimDeadResidentEgress(udid: string, guard: RecordedCapability
     (file.mode & 0o777) !== 0o700 ||
     dirname(resolve(directory)) !== resolve(stateDir()) ||
     !new RegExp(`^egress-${udid}-[A-Za-z0-9]{6}$`).test(basename(directory)) ||
-    guard.env?.SERVE_SIM_EGRESS_POLICY_FILE !== join(directory, "policy")
+    guard.env.SERVE_SIM_EGRESS_POLICY_FILE !== join(directory, "policy")
   )
     throw new Error("Invalid resident asset directory; retain its enrollment");
   await checkAssets(udid, guard);
-  if (
-    (await simulatorEgressBoot(udid, directory)) ||
-    (await getDeviceState(udid)) !== "Shutdown" ||
-    (await simulatorEgressBoot(udid, directory))
-  )
+  const active = await simulatorEgressBoot(udid, directory);
+  if (sameBoot(active, boot)) return false;
+  if (active)
     throw new Error("Resident Simulator boot death is unconfirmed; retain its enrollment");
-  requireAbsentProcess(boot.pid);
+  await requireOldBootGone(boot, directory);
+  if ((await getDeviceState(udid)) !== "Shutdown")
+    throw new Error("Resident Simulator boot death is unconfirmed; retain its enrollment");
+  await requireOldBootGone(boot, directory);
+  if (await simulatorEgressBoot(udid, directory))
+    throw new Error("Resident Simulator boot death is unconfirmed; retain its enrollment");
 
   const previous = readLaunchState(udid)!;
   const configPath = capabilityConfigPath(udid);
@@ -337,6 +332,18 @@ async function reclaimDeadResidentEgress(udid: string, guard: RecordedCapability
   }
   if (failures.length)
     throw new AggregateError(failures, `Could not remove retired resident assets in ${directory}`);
+  return true;
+}
+
+/** Clear an expired enrollment before ordinary startup; preserve an active boot. */
+export async function reclaimResidentEgress(udid: string): Promise<boolean> {
+  udid = canonicalDevice(udid);
+  return withLaunchStateLock(udid, async () => {
+    const guard = residentEgress(udid);
+    if (!guard) return true;
+    assertEgressSessionOwner(udid);
+    return reclaimDeadResidentEgress(udid, guard);
+  });
 }
 
 /** Returns whether a new enrollment needs booting; a matching live enrollment is retained. */
@@ -354,11 +361,7 @@ async function prepareResidentEgressUnlocked(
 ): Promise<false | (() => void)> {
   assertEgressSessionOwner(udid);
   const enrolled = residentEgress(udid);
-  if (enrolled?.resident?.boot && !processIsAbsent(enrolled.resident.boot.pid)) {
-    await checkResidentEgress(udid);
-    return false;
-  }
-  if (enrolled) await reclaimDeadResidentEgress(udid, enrolled);
+  if (enrolled && !(await reclaimDeadResidentEgress(udid, enrolled))) return false;
   const packaged = join(capabilityLoaderDir(), "..", "egress-guard");
   if (await simulatorEgressBoot(udid, packaged))
     throw new Error("Cannot retrofit resident egress into an already-booted Simulator");
@@ -380,16 +383,26 @@ async function prepareResidentEgressUnlocked(
   }
   // This closure owns only the fresh, unmapped assets. Never use it after a boot attempt.
   const rollback = (restoreConfig: boolean) => {
-    if (restoreConfig) {
-      if (previousConfig === undefined) unlinkSync(configPath);
-      else {
-        const temporary = `${configPath}.${process.pid}.tmp`;
-        writeFileSync(temporary, previousConfig);
-        renameSync(temporary, configPath);
-      }
-    }
     if (recorded) {
+      const enrolled = readLaunchState(udid)!;
       writeLaunchState(udid, previous ?? { launchArgs: [], capabilities: {} });
+      try {
+        if (restoreConfig) {
+          if (previousConfig === undefined) unlinkSync(configPath);
+          else {
+            const temporary = `${configPath}.${process.pid}.tmp`;
+            writeFileSync(temporary, previousConfig);
+            renameSync(temporary, configPath);
+          }
+        }
+      } catch (error) {
+        try {
+          writeLaunchState(udid, enrolled);
+        } catch (cleanup) {
+          throw new AggregateError([error, cleanup], "Could not restore resident boot metadata");
+        }
+        throw error;
+      }
       if (!previous) clearLaunchState(udid);
     }
     const failures: unknown[] = [];
@@ -488,7 +501,7 @@ export async function bootPreparedResidentEgress(
 async function bootPreparedResidentEgressUnlocked(
   udid: string,
   assertActive: () => void,
-  beforeBoot: () => void = () => {},
+  onBootSpawn: () => void = () => {},
 ): Promise<void> {
   assertEgressSessionOwner(udid);
   const guard = residentEgress(udid);
@@ -498,13 +511,15 @@ async function bootPreparedResidentEgressUnlocked(
   if (await simulatorEgressBoot(udid, dirname(guard.dylib)))
     throw new Error("Cannot retrofit resident egress into an already-booted Simulator");
   assertActive();
-  await simctl(["boot", udid], { timeout: BOOT_TIMEOUT_MS, beforeSpawn: beforeBoot });
+  await simctl(["boot", udid], { timeout: BOOT_TIMEOUT_MS, onSpawn: onBootSpawn });
   const started = await simulatorEgressBoot(udid, dirname(guard.dylib));
   if (!started) throw new Error("Cannot identify the newly started Simulator boot");
+  // Record the successful command's boot before cancellation or readiness can interrupt startup.
+  await bindResidentEgressBoot(udid, started);
   assertActive();
   await simctl(["bootstatus", udid], BOOT_TIMEOUT_MS);
   assertActive();
-  await bindResidentEgressBoot(udid, started);
+  await checkResidentEgress(udid);
   assertActive();
 }
 

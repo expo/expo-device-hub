@@ -48,20 +48,21 @@ export interface SimctlOptions {
   timeout?: number;
   env?: NodeJS.ProcessEnv;
   maxBuffer?: number;
-  /** Called after synchronous environment validation, immediately before attempting spawn. */
-  beforeSpawn?: () => void;
+}
+
+interface AsyncSimctlOptions extends SimctlOptions {
+  /** Observe whether the OS actually started xcrun. The listener must not throw. */
+  onSpawn?: () => void;
 }
 
 function optionsFor(
   value: number | SimctlOptions,
-): Required<Pick<SimctlOptions, "timeout" | "maxBuffer">> &
-  Pick<SimctlOptions, "env" | "beforeSpawn"> {
+): Required<Pick<SimctlOptions, "timeout" | "maxBuffer">> & Pick<SimctlOptions, "env"> {
   const options = typeof value === "number" ? { timeout: value } : value;
   return {
     timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,
     maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
     ...(options.env ? { env: options.env } : {}),
-    ...(options.beforeSpawn ? { beforeSpawn: options.beforeSpawn } : {}),
   };
 }
 
@@ -75,7 +76,7 @@ function commandCanBoot(args: string[]): boolean {
 
 export async function simctlRaw(
   args: string[],
-  timeoutOrOptions: number | SimctlOptions = {},
+  timeoutOrOptions: number | AsyncSimctlOptions = {},
 ): Promise<string> {
   const options = optionsFor(timeoutOrOptions);
   const env = {
@@ -84,13 +85,15 @@ export async function simctlRaw(
       : process.env),
     ...options.env,
   };
-  options.beforeSpawn?.();
-  const { stdout } = await execFileAsync("xcrun", ["simctl", ...args], {
+  const result = execFileAsync("xcrun", ["simctl", ...args], {
     encoding: "utf-8",
     timeout: options.timeout,
     maxBuffer: options.maxBuffer,
     env,
-  }).catch((error: unknown) => {
+  });
+  if (typeof timeoutOrOptions !== "number" && timeoutOrOptions.onSpawn)
+    result.child.once("spawn", timeoutOrOptions.onSpawn);
+  const { stdout } = await result.catch((error: unknown) => {
     // stdout can hold clipboard text, which must not reach logs.
     if (error instanceof Error && "stdout" in error) delete (error as { stdout?: unknown }).stdout;
     if (
@@ -109,7 +112,7 @@ export async function simctlRaw(
 
 export async function simctl(
   args: string[],
-  timeoutOrOptions: number | SimctlOptions = {},
+  timeoutOrOptions: number | AsyncSimctlOptions = {},
 ): Promise<string> {
   return commandOutput(args, await simctlRaw(args, timeoutOrOptions));
 }
@@ -123,7 +126,6 @@ export function simctlSync(args: string[], timeoutOrOptions: number | SimctlOpti
         : process.env),
       ...options.env,
     };
-    options.beforeSpawn?.();
     const stdout = execFileSync("xcrun", ["simctl", ...args], {
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],

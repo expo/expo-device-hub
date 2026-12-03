@@ -73,7 +73,37 @@ static int scan_failure(int *pids, int pid, const char *operation, int error) {
   return 1;
 }
 
+static void print_identity(const struct proc_bsdinfo *info) {
+  if (!info->pbi_pid) { puts("null"); return; }
+  printf("{\"pid\":%u,\"startedAt\":\"%" PRIu64 ":%" PRIu64 "\"}\n",
+         info->pbi_pid, info->pbi_start_tvsec, info->pbi_start_tvusec);
+}
+
+// Reclamation can distinguish a reused PID without assuming an unreadable PID is gone.
+static int process_identity(const char *text) {
+  char *end;
+  errno = 0;
+  long value = strtol(text, &end, 10);
+  if (errno || text[0] < '0' || text[0] > '9' || *end || value <= 1 || value > INT_MAX) {
+    fprintf(stderr, "expected an exact process PID\n");
+    return 2;
+  }
+  int pid = (int)value;
+  struct proc_bsdinfo info = {0};
+  errno = 0;
+  if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != (int)sizeof info) {
+    if (errno != ESRCH) return scan_failure(NULL, pid, "read recorded process identity", errno);
+    puts("null");
+    return 0;
+  }
+  if (info.pbi_pid != (unsigned)pid)
+    return scan_failure(NULL, pid, "unexpected recorded process identity", 0);
+  print_identity(&info);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--process") == 0) return process_identity(argv[2]);
   if (argc != 2 || !device_id(argv[1])) { fprintf(stderr, "usage: serve-sim-egress-boot-identity UDID\n"); return 2; }
   char suffix[128];
   snprintf(suffix, sizeof suffix, "/Devices/%s/data/var/run/launchd_bootstrap.plist", argv[1]);
@@ -122,8 +152,6 @@ int main(int argc, char **argv) {
     selected = after;
   }
   free(pids);
-  if (!selected.pbi_pid) { puts("null"); return 0; }
-  printf("{\"pid\":%u,\"startedAt\":\"%" PRIu64 ":%" PRIu64 "\"}\n",
-         selected.pbi_pid, selected.pbi_start_tvsec, selected.pbi_start_tvusec);
+  print_identity(&selected);
   return 0;
 }
