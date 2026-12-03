@@ -393,6 +393,54 @@ describe("session cleanup", () => {
     expect(readLaunchState(UDID)?.capabilities.probe?.ownerPid).toBe(process.ppid);
   });
 
+  test("keeps a live owner's loader from another serve-sim installation", async () => {
+    const ownerDir = join(tempState.dir, "owner-install");
+    mkdirSync(ownerDir, { recursive: true });
+    const loader = join(ownerDir, "libServeSimCapabilityLoader.dylib");
+    writeFileSync(loader, "fixture");
+    const state = {
+      launchArgs: [],
+      capabilities: {
+        probe: {
+          name: "probe",
+          scope: "userApps" as const,
+          bundleId: null,
+          dylib: "/probe.dylib",
+          ownerPid: process.ppid,
+        },
+      },
+    };
+    writeRawState(JSON.stringify(state));
+    const config = capabilityConfigPath(UDID);
+    writeFileSync(config, renderCapabilityConfig(state));
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+case "$5:$6" in
+  getenv:SERVE_SIM_CAPABILITIES_CONFIG) printf '%s\n' '${config}' ;;
+  getenv:DYLD_INSERT_LIBRARIES) printf '%s\n' '${loader}' ;;
+  *) echo "expected only loader and config reads" >&2; exit 1 ;;
+esac
+`,
+      },
+      async () => {
+        await configureCapability(
+          UDID,
+          {
+            name: "probe",
+            scope: "userApps",
+            defaultEnabled: true,
+            setEnabled: async () => {
+              throw new Error("foreign helper must remain with its owner");
+            },
+          },
+          { enabled: true, relaunch: false, preserveForeignOwner: true },
+        );
+      },
+    );
+    expect(readLaunchState(UDID)?.capabilities.probe?.ownerPid).toBe(process.ppid);
+  });
+
   test("keeps another armed session even with no capabilities", () => {
     writeRawState(
       JSON.stringify({
