@@ -37,6 +37,7 @@ test("rejects query, helper-path, lifecycle, and WebKit escapes before device wo
     `/api?device=${OTHER}`,
     `/api?device=${DEVICE}&device=${OTHER}`,
     `/helper/${OTHER}/config`,
+    `/helper/${OTHER}/mic/status`,
     `/helper/config?device=${OTHER}`,
     `/helper/stream.mjpeg?device=${DEVICE}&device=${OTHER}`,
     "/devtools",

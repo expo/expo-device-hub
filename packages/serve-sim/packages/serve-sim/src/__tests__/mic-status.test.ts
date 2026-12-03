@@ -9,10 +9,13 @@ import {
   isMicHelperAlive,
   micHelperPidFile,
   micHelperSocketFile,
+  micHookHealthError,
   readMicStatus,
   sendMicHelperCommand,
   stopMicHelper,
+  type MicHookHealth,
 } from "../mic-helper";
+import { simMiddleware } from "../middleware";
 import { useTempStateDir } from "./helpers";
 
 const udid = randomUUID().toUpperCase();
@@ -32,6 +35,75 @@ afterAll(() => {
   } catch {}
   state.restore();
 });
+
+const HEALTHY_HOOKS: MicHookHealth = {
+  flags: 0x4f,
+  initialized: true,
+  hooksBound: true,
+  fakePropRead: true,
+  ioProcWrapped: true,
+  inputStarted: false,
+  missingSymbol: false,
+  strategy: "fake",
+  appCount: 1,
+  fakePropReadCount: 12,
+  ioProcWrapCount: 2,
+  lastHookPid: 4321,
+};
+// No app has loaded the injector yet.
+const IDLE_HOOKS: MicHookHealth = {
+  ...HEALTHY_HOOKS,
+  flags: 0,
+  initialized: false,
+  hooksBound: false,
+  fakePropRead: false,
+  ioProcWrapped: false,
+  strategy: "unknown",
+  appCount: 0,
+  fakePropReadCount: 0,
+  ioProcWrapCount: 0,
+  lastHookPid: 0,
+};
+const MISSING_SYMBOL_HOOKS: MicHookHealth = { ...HEALTHY_HOOKS, flags: 0x21, missingSymbol: true };
+const UNBOUND_HOOKS: MicHookHealth = { ...HEALTHY_HOOKS, flags: 0x01, hooksBound: false };
+const MISSING_SYMBOL_ERROR =
+  "Microphone HAL hooks could not bind all CoreAudio symbols on this simulator runtime.";
+const UNBOUND_ERROR =
+  "Microphone HAL hooks initialized without binding CoreAudio symbols on this simulator runtime.";
+
+/** Runs `fn` while a fake helper answers every command on the control socket with `reply`. */
+async function withHelperReply<T>(reply: object, fn: () => Promise<T>): Promise<T> {
+  const socketPath = micHelperSocketFile(udid);
+  try {
+    unlinkSync(socketPath);
+  } catch {}
+  const server = createNetServer((socket) => {
+    socket.once("data", () => socket.end(JSON.stringify(reply) + "\n"));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  writeFileSync(micHelperPidFile(udid), String(dummyHelper.pid));
+  try {
+    return await fn();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      unlinkSync(socketPath);
+    } catch {}
+    try {
+      unlinkSync(micHelperPidFile(udid));
+    } catch {}
+  }
+}
+
+async function requestStatus(path: string, init?: RequestInit): Promise<Response> {
+  const middleware = simMiddleware({ basePath: "/", proxyHelpers: true });
+  const response = await middleware(new Request(`http://localhost${path}`, init));
+  if (!response) throw new Error(`Unhandled request: ${path}`);
+  return response;
+}
 
 describe("mic status", () => {
   test("micHelperSocketFile stays well under macOS 104-char sun_path limit", () => {
@@ -116,6 +188,9 @@ describe("mic status", () => {
       try {
         unlinkSync(socketPath);
       } catch {}
+      try {
+        unlinkSync(micHelperPidFile(udid));
+      } catch {}
     }
   });
 
@@ -143,6 +218,9 @@ describe("mic status", () => {
     } finally {
       try {
         unlinkSync(socketPath);
+      } catch {}
+      try {
+        unlinkSync(micHelperPidFile(udid));
       } catch {}
     }
   });
@@ -204,5 +282,105 @@ describe("mic status", () => {
         unlinkSync(socketPath);
       } catch {}
     }
+  });
+
+  test("micHookHealthError names a hook failure and stays quiet when hooks are healthy", () => {
+    expect(micHookHealthError(MISSING_SYMBOL_HOOKS)).toBe(MISSING_SYMBOL_ERROR);
+    expect(micHookHealthError(UNBOUND_HOOKS)).toBe(UNBOUND_ERROR);
+    // A missing symbol is the more specific cause, so it wins when both are set.
+    expect(micHookHealthError({ ...UNBOUND_HOOKS, missingSymbol: true })).toBe(
+      MISSING_SYMBOL_ERROR,
+    );
+    expect(micHookHealthError(HEALTHY_HOOKS)).toBeUndefined();
+    expect(micHookHealthError(IDLE_HOOKS)).toBeUndefined();
+    expect(micHookHealthError(undefined)).toBeUndefined();
+    // Malformed payloads from a misbehaving socket must not throw or falsely report a failure.
+    for (const malformed of [null, "bad", 42, [], {}]) {
+      expect(micHookHealthError(malformed as unknown as MicHookHealth)).toBeUndefined();
+    }
+  });
+
+  test("readMicStatus adds hookHealthError when the hooks failed", async () => {
+    for (const [hookHealth, hookHealthError] of [
+      [MISSING_SYMBOL_HOOKS, MISSING_SYMBOL_ERROR],
+      [UNBOUND_HOOKS, UNBOUND_ERROR],
+    ] as const) {
+      const status = await withHelperReply({ ok: true, source: "silence", hookHealth }, () =>
+        readMicStatus(udid),
+      );
+      expect(status).toEqual({
+        ok: true,
+        source: "silence",
+        hookHealth,
+        hookHealthError,
+        udid,
+        alive: true,
+        helperPid: dummyHelper.pid,
+      });
+      // A hook failure is not a helper transport error.
+      expect(status.error).toBeUndefined();
+    }
+  });
+
+  test("readMicStatus omits hookHealthError when the hooks are healthy or idle", async () => {
+    for (const hookHealth of [HEALTHY_HOOKS, IDLE_HOOKS, undefined]) {
+      // The helper cannot set the field: it derives from hookHealth only.
+      const reply = { ok: true, source: "stream", hookHealthError: "spoofed", hookHealth };
+      const status = await withHelperReply(reply, () => readMicStatus(udid));
+      expect(status).not.toHaveProperty("hookHealthError");
+      expect(status).toMatchObject({ udid, alive: true, source: "stream" });
+    }
+  });
+});
+
+describe("GET /helper/<udid>/mic/status", () => {
+  test("serves a stopped helper without opening a simulator session", async () => {
+    const response = await requestStatus(`/helper/${udid}/mic/status`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ udid, alive: false });
+  });
+
+  test("serves a running helper with its hook-health failure", async () => {
+    const reply = { ok: true, connected: true, source: "file", hookHealth: MISSING_SYMBOL_HOOKS };
+    await withHelperReply(reply, async () => {
+      const response = await requestStatus(`/helper/${udid}/mic/status`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        ...reply,
+        hookHealthError: MISSING_SYMBOL_ERROR,
+        udid,
+        alive: true,
+        helperPid: dummyHelper.pid,
+      });
+    });
+  });
+
+  test("serves a running helper with healthy hooks and no hookHealthError", async () => {
+    const reply = { ok: true, source: "silence", hookHealth: HEALTHY_HOOKS };
+    await withHelperReply(reply, async () => {
+      const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
+      expect(body).toEqual({ ...reply, udid, alive: true, helperPid: dummyHelper.pid });
+      // Lowercase UDIDs normalize to uppercase so they resolve the same helper socket.
+      const lowerBody = await (
+        await requestStatus(`/helper/${udid.toLowerCase()}/mic/status`)
+      ).json();
+      expect(lowerBody).toEqual({ ...reply, udid, alive: true, helperPid: dummyHelper.pid });
+    });
+  });
+
+  test("rejects writes and malformed device IDs", async () => {
+    const writeResponse = await requestStatus(`/helper/${udid}/mic/status`, { method: "POST" });
+    expect(writeResponse.status).toBe(405);
+    expect(writeResponse.headers.get("allow")).toBe("GET");
+    expect(writeResponse.headers.get("cache-control")).toBe("no-store");
+    expect(await writeResponse.json()).toEqual({ error: "method_not_allowed" });
+
+    const invalidResponse = await requestStatus("/helper/not-a-udid/mic/status");
+    expect(invalidResponse.status).toBe(400);
+    expect(invalidResponse.headers.get("cache-control")).toBe("no-store");
+    expect(await invalidResponse.json()).toEqual({ error: "invalid_device" });
   });
 });
