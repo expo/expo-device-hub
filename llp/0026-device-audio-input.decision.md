@@ -6,7 +6,7 @@
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-11-24
 **Revised:** 2026-12-03
-**Related:** LLP 0007, LLP 0011, LLP 0014
+**Related:** LLP 0002, LLP 0007, LLP 0011, LLP 0014
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
 
@@ -104,11 +104,13 @@ These Android rules come from a small number of local runs and one Linux run. Th
 
 - **CI gate (required before release).** A mic e2e test runs on every supported Simulator runtime (today iOS 26.5 and iOS 27.0, LLP 0014). It records a known tone and checks the frequency and level. A failure blocks the release. Adding a runtime to LLP 0014 adds it to this test.
 - **Before Option A ships:** spike validation on EAS (device-wide insert on iOS 26.5 and 27.0) and local lifecycle testing (background/foreground, route changes, concurrent recording on iOS 27.2) completed on 2026-11-24. Before shipping, verify the production dylib loaded device-wide through serve-sim's capability manager on both EAS images with the multi-reader ring and cross-device `fake` fixes in place (and confirm a compatible device type if LLP 0014 adds iOS 27.1).
+- **iOS 18 support (follow-up for user-selectable iOS versions):** not a blocker for initial iOS 26.5/27.0 mic rollout, but planned as users gain the ability to choose their iOS version. Build `SimMicInjector` (and the mic fixture) with an iOS 18 minimum simulator deployment target when feasible, verify that iOS 18 Simulator uses the same in-process CoreAudio HAL path and 11 interposed functions (see Open questions), and cover iOS 18 in the mic e2e CI gate once LLP 0014 adds an iOS 18 runtime.
 - **Each new Xcode or Simulator runtime** can need a fix to the dylib. This is the recurring cost that we accept.
-- **Browser microphone transport:** On iOS, browser microphone audio extends `exec-ws` with binary opcodes (matching the camera browser-streaming pattern), relaying 16-bit mono PCM chunks to `SimMicHelper` through a bounded jitter buffer that plays silence on underrun. Android browser microphone transport remains open. On both platforms, the preview iframe needs `microphone` in its `allow` list.
-- **Out of scope:** device audio output to the browser ("hear the app"). Neither serve-sim nor serve-emu sends device audio today: serve-sim's WebRTC sends video only, and serve-emu runs scrcpy with `audio=false`.
+- **Browser microphone transport:** On iOS, browser microphone audio extends `exec-ws` with binary opcodes (matching the camera browser-streaming pattern), relaying 16-bit mono PCM chunks to `SimMicHelper` through a bounded jitter buffer that plays silence on underrun. Keeping uplink mic audio on `exec-ws` works across all preview transports (MJPEG, AVCC, and WebRTC) without coupling mic input to WebRTC availability; capture keeps `echoCancellation: true` on `getUserMedia` to stay compatible with future WebRTC playback. Android browser microphone transport remains open. On both platforms, the preview iframe needs `microphone` in its `allow` list.
+- **Separate follow-up (out of scope for this decision): device audio output to the browser ("hear the app").** Neither serve-sim nor serve-emu sends device audio today: serve-sim's WebRTC carries video only (LLP 0002), and serve-emu runs scrcpy with `audio=false`. Streaming device playback back to the browser over the existing WebRTC connection is a planned follow-up with its own decision doc — it involves separate capture mechanisms per platform (iOS CoreAudio process tap vs. in-app output tap vs. virtual sink; Android `scrcpy` `audio=true` vs. gRPC `streamAudio`), revising LLP 0002 Decision 1 to add a WebRTC audio track, browser autoplay/unmute UX, and non-WebRTC viewer behavior.
 
 ## Open questions
 
+- Does iOS 18 Simulator use the same in-process CoreAudio HAL path and 11 interposed functions as iOS 26.5, 27.0, and 27.2? Not yet tested; verify before enabling mic injection on user-selectable iOS 18 sessions.
 - What happens when serve-emu restarts while its stream is open? This needs a test and a recovery plan.
 - Does `AVCaptureSession` audio work with Option A? Not known. The spike's test app gets no audio from `AVCaptureSession` even with a real microphone and no dylib, so its result tells us nothing. Fix the test app first, then test again.
