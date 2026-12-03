@@ -55,8 +55,13 @@ enum CoreDeviceDisplayInfo {
     private static func takeOwnedValue<Bits: BitwiseCopyable, Value>(_ bits: Bits, as: Value.Type) -> Value {
         precondition(MemoryLayout<Bits>.size == MemoryLayout<Value>.size)
         return withUnsafeTemporaryAllocation(of: Value.self, capacity: 1) { storage in
-            withUnsafeBytes(of: bits) { UnsafeMutableRawBufferPointer(storage).copyMemory(from: $0) }
-            return storage.baseAddress!.move()
+            let destination = storage.baseAddress!
+            let metadata = unsafeBitCast(Value.self, to: UnsafeMutableRawPointer.self)
+            var source = bits
+            withUnsafeMutablePointer(to: &source) {
+                SSCoreDeviceInitializeWithTake(destination, $0, metadata)
+            }
+            return destination.move()
         }
     }
 }
