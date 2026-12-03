@@ -68,6 +68,12 @@ archive for apps with symlinks or special permissions: Chrome omits symlinks
 from folder drops. Device `.ipa` builds, `.zip` archives and Android app drops
 are not supported.
 
+All drops wait in one queue for the whole dashboard, so a drop on one device
+starts after the drops on other devices finish. You can switch devices during
+an upload: each drop still installs on the device that received it, and its
+result shows when you select that device again. An install that the Simulator
+has started finishes even if the page closes.
+
 ## CLI
 
 The Hub also runs outside of `expo start` as a standalone server — useful when you want
