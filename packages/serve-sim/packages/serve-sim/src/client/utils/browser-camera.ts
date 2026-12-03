@@ -27,6 +27,8 @@ export interface BrowserCameraSession {
   start(): void;
   // Stops sending frames but keeps the helper's stream, so a switch away replaces it without a disconnect.
   pause(): void;
+  // Sends frames again after a pause, for a switch that left the helper's stream in place.
+  resume(): void;
   stop(): void;
 }
 
@@ -159,6 +161,7 @@ export async function startBrowserCamera({
   let stopped = false;
   let started = false;
   let paused = false;
+  let ticking = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let video: HTMLVideoElement | undefined;
   let unsubscribe: (() => void) | undefined;
@@ -203,6 +206,7 @@ export async function startBrowserCamera({
 
     const tick = async () => {
       if (stopped || paused || !video) return;
+      ticking = true;
       const startTime = Date.now();
       try {
         if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
@@ -236,6 +240,7 @@ export async function startBrowserCamera({
         fail(browserCameraErrorMessage(error));
         return;
       }
+      ticking = false;
       if (!stopped && !paused)
         timer = setTimeout(
           () => void tick(),
@@ -264,6 +269,12 @@ export async function startBrowserCamera({
       pause() {
         paused = true;
         clearTimeout(timer);
+      },
+      resume() {
+        if (stopped || !paused) return;
+        paused = false;
+        // A frame still encoding schedules the next one itself.
+        if (started && !ticking) void tick();
       },
       stop,
     };
