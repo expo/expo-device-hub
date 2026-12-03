@@ -24,6 +24,9 @@ export function describeKeychainStatus(status: number, error?: string): string {
   if (status === INVALID_ATTRIBUTES && error === "select an accessGroup for this item") {
     return "multiple access groups match this item. Specify --access-group in the CLI or accessGroup in Controls";
   }
+  if (status === INVALID_ATTRIBUTES && error === "keychain list exceeds the answer size limit") {
+    return "too many matching items to list. Choose a narrower service or access group";
+  }
   if (status === INVALID_ATTRIBUTES && error === "unknown op") {
     return "the app's Keychain helper is out of date. Update and restart serve-sim, then reopen the app";
   }
@@ -84,7 +87,9 @@ const expoSecureStore: KeychainFormat = {
     );
   },
   keyOf: (item, options) =>
-    expoServices(options).includes(item.service) ? fromB64(item.account) : null,
+    item.accountAsData !== false && expoServices(options).includes(item.service)
+      ? fromB64(item.account)
+      : null,
   defaultAccessible: "whenUnlocked",
   checkKey(key) {
     // expo-secure-store refuses other keys before it reaches the keychain.
@@ -97,7 +102,16 @@ const expoSecureStore: KeychainFormat = {
 const genericPassword: KeychainFormat = {
   service: "required",
   places: (key, options) => [withGroup({ service: options.service!, account: b64(key) }, options)],
-  keyOf: (item, options) => (item.service === options.service ? fromB64(item.account) : null),
+  // @ref LLP 0020#formats-and-the-cli — listing must match the string-account query.
+  keyOf(item, options) {
+    if (item.service !== options.service || item.accountAsData) return null;
+    if (item.accountAsData === undefined) {
+      throw new Error(
+        "Reopen the app in an up-to-date serve-sim session to list generic-password keys.",
+      );
+    }
+    return fromB64(item.account);
+  },
   defaultAccessible: "afterFirstUnlock",
   checkKey: nonEmpty,
 };
@@ -187,7 +201,7 @@ export interface KeychainKeyResult {
   message: string;
 }
 
-/** Not applied: the app did not answer, and applies the request when it next starts. */
+/** An unanswered request is queued for up to one hour. */
 export type KeychainWriteSummary =
   | { applied: true; keys: KeychainKeyResult[] }
   | { applied: false };
@@ -248,14 +262,17 @@ export async function deleteKeychainValues(
 /** Null when the app did not answer: it is closed, or it started before the session. */
 export async function listKeychainKeys(target: KeychainTarget): Promise<string[] | null> {
   assertKeychainRequest(target.format, [], target.options);
-  const { accessGroup } = target.options;
-  const outcome = await runKeychainOperations(target.udid, target.bundleId, [
-    accessGroup ? { op: "list", accessGroup } : { op: "list" },
-  ]);
+  const { accessGroup, service } = target.options;
+  const services =
+    target.format === "expo-secure-store" ? expoServices(target.options) : [service!];
+  const operations = services.map((service) => ({ op: "list" as const, service, accessGroup }));
+  const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
   if (!outcome.applied) return null;
-  const result = outcome.results[0]!;
-  if (result.status !== SUCCESS) {
-    throw new Error(`Could not list keychain items: ${describeKeychainStatus(result.status)}.`);
-  }
-  return keychainKeys(target.format, result.items ?? [], target.options);
+  const items = outcome.results.flatMap(({ status, error, items }) => {
+    if (status !== SUCCESS) {
+      throw new Error(`Could not list keychain items: ${describeKeychainStatus(status, error)}.`);
+    }
+    return items ?? [];
+  });
+  return keychainKeys(target.format, items, target.options);
 }

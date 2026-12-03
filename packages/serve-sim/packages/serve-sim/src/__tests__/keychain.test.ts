@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   describeKeychainStatus,
   keychainDeleteOperations,
@@ -7,6 +7,7 @@ import {
   listKeychainKeys,
 } from "../keychain";
 import { parseKeychainEntries } from "../keychain-cli";
+import * as simKeychain from "../sim-keychain";
 
 const b64 = (text: string) => Buffer.from(text).toString("base64");
 
@@ -113,7 +114,8 @@ describe("generic-password format", () => {
 
   test("lists keys from its service only", () => {
     const items = [
-      { service: "com.example", account: b64("user") },
+      { service: "com.example", account: b64("user"), accountAsData: false },
+      { service: "com.example", account: b64("data-key"), accountAsData: true },
       { service: "other", account: b64("else") },
     ];
     expect(keychainKeys("generic-password", items, { service: "com.example" })).toEqual(["user"]);
@@ -167,4 +169,48 @@ test("rejects an explicitly empty access group for set, delete, and list", async
   await expect(
     listKeychainKeys({ format, options, udid: "device", bundleId: "com.example.app" }),
   ).rejects.toThrow("An access group cannot be empty");
+});
+
+test.each([
+  { format: "generic-password", services: ["auth"] },
+  { format: "expo-secure-store", services: ["auth:no-auth", "auth:auth", "auth"] },
+] as const)("scopes native listing to $format services", async ({ format, services }) => {
+  const accessGroup = "TEAM.group";
+  const run = spyOn(simKeychain, "runKeychainOperations").mockImplementation(
+    async (_udid, _bundleId, operations) => ({
+      applied: true,
+      results: operations.map((operation) => {
+        if (operation.op !== "list" || !operation.service) {
+          return { status: -50, error: "keychain list exceeds the answer size limit" };
+        }
+        return {
+          status: 0,
+          items: [
+            {
+              service: operation.service,
+              account: b64("token"),
+              accountAsData: format === "expo-secure-store",
+            },
+          ],
+        };
+      }),
+    }),
+  );
+  try {
+    expect(
+      await listKeychainKeys({
+        udid: "device",
+        bundleId: "com.example.app",
+        format,
+        options: { service: "auth", accessGroup },
+      }),
+    ).toEqual(["token"]);
+    expect(run).toHaveBeenCalledWith(
+      "device",
+      "com.example.app",
+      services.map((service) => ({ op: "list", service, accessGroup })),
+    );
+  } finally {
+    run.mockRestore();
+  }
 });

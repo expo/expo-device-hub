@@ -391,6 +391,7 @@ test("holds the device lock through publication and restart, then releases it be
       const [name] = readdirSync(mailbox(root).requests).filter((name) => name.endsWith(".json"));
       expect(name).toBeDefined();
       if (launches.length === 0) {
+        stopDelay += 25_000;
         const body = JSON.parse(await fs.readFile(join(mailbox(root).requests, name!), "utf8"));
         expect(body.expiresAt).toBeGreaterThan(Date.now());
       }

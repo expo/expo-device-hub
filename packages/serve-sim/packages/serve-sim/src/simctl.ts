@@ -22,7 +22,7 @@ export function isContainerPath(container: string): boolean {
   return container.startsWith("/");
 }
 
-const DEFAULT_TIMEOUT_MS = 30_000;
+export const SIMCTL_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024;
 
 // Errors nameTimeout labeled, tracked by identity so arguments with newlines still match.
@@ -62,7 +62,7 @@ function optionsFor(
 ): Required<Pick<SimctlOptions, "timeout" | "maxBuffer">> & Pick<SimctlOptions, "env"> {
   const options = typeof value === "number" ? { timeout: value } : value;
   return {
-    timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,
+    timeout: options.timeout ?? SIMCTL_TIMEOUT_MS,
     maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
     ...(options.env ? { env: options.env } : {}),
   };
