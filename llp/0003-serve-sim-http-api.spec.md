@@ -769,12 +769,49 @@ Command+C to the current selection and waits for new text. `clipboard.write`
 takes `{udid, text}` without pasting. `clipboard.paste` takes `{udid, text?}`:
 omitting text pastes the existing simulator clipboard, while `""` writes and
 pastes an empty string. Write and Paste return `{ok: true, cleanupWarning?}`.
-These in-process actions require the regular `/exec-ws` token and a same-origin
-loopback request on a loopback-only listener. Token-gated or shared previews and
-listeners that allow insecure hosts refuse them before setup. Single-device mode
-uses its pinned Simulator. The preview config advertises `keychain: true` when
-the serving policy permits the actions and the helper is available. A key that failed sets a nonzero `exitCode` and keeps the per-key results in
-`stdout`; other errors return a nonzero `exitCode` and `stderr` [observed:
+These are in-process actions under the usual `/exec-ws` token and Origin policy.
+
+The UDID must identify one simulator and is normalized to uppercase. Text is
+limited to 4 MiB of UTF-8; the 4 MiB `/exec-ws` message limit also includes the
+JSON envelope and escaping. Copy and Paste start the device input session if
+needed, wait for capture readiness, and share the viewer input queue and
+pasteboard lock. A session created before its viewer uses the owning middleware's
+configured transport and encoder settings; action parameters cannot supply those
+settings [observed: `src/middleware.ts`, `src/socket/server-control.ts`,
+`src/host-actions.ts`]. Errors return a nonzero `exitCode` and explanatory `stderr`,
+including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.explainer.md).
+
+### Keychain actions
+
+`keychain.set`, `keychain.delete`, and `keychain.list` take
+`{udid, bundleId, format?, service?, accessGroup?}`. Single-device mode supplies
+the pinned Simulator. The default format is `expo-secure-store`. Pass the app's
+`keychainService` if it uses a custom service. The `generic-password` format
+requires an explicit service.
+
+- `keychain.set` accepts `values` (1 to 200 string keys and values), `accessible?`,
+  and `relaunch?`. When the helper answers, it returns
+  `{applied: true, keys: [{key, status, ok, message}]}` in `stdout`.
+- `keychain.delete` accepts `keys` and `relaunch?` and returns the same shape.
+  A missing key counts as deleted with `ok: true` and a "not found" message.
+- `keychain.list` returns `{keys}`. Values stay in the app's Keychain.
+
+Controls require the usual `/exec-ws` token and a same-origin loopback request
+on a loopback-only listener. Token-gated or shared previews and listeners that
+allow insecure hosts refuse these actions before setup. The preview config
+advertises `keychain: true` when the listener permits the actions and the helper
+is available. Values stay in-process and out of the event log.
+
+Managed middleware waits for Keychain setup on the target. Setup failures refuse
+the action, including during backoff. `keychain: false` refuses all three even
+when another process enabled the helper. `keychain: "unmanaged"` leaves setup to
+its owner. Open the app or pass `relaunch: true` for a write. If the helper does
+not answer, Controls withdraw the unclaimed request and return an error. The
+local CLI can queue writes separately.
+
+A failed key sets a nonzero `exitCode` and keeps per-key results in `stdout`.
+Other action failures return an explanatory `stderr` [observed: `prepare` in
+`src/capability-session.ts`, `prepareKeychain` in `src/middleware.ts`, and
 `runKeychainAction` in `src/host-actions.ts`]. See
 [LLP 0020](0020-serve-sim-keychain.explainer.md).
 
