@@ -20,7 +20,8 @@ import {
 type UploadCallbacks = {
   onUploadStart: (name: string, kind: DropKind, queued?: boolean) => string;
   onUploadProgress: (id: string, progress: number | null) => void;
-  onUploadEnd: (id: string, ok: boolean, message?: string) => void;
+  /** `opened` is true when the host reports that it opened an installed app. */
+  onUploadEnd: (id: string, ok: boolean, message?: string, opened?: boolean) => void;
 };
 
 export function startHostPathDrop({
@@ -57,7 +58,7 @@ export function useMediaDrop({
   enabled: boolean;
   onUploadStart: (name: string, kind: DropKind, queued?: boolean) => string;
   onUploadProgress: (id: string, progress: number | null) => void;
-  onUploadEnd: (id: string, ok: boolean, message?: string) => void;
+  onUploadEnd: UploadCallbacks["onUploadEnd"];
   onUnsupported: (file: File) => void;
   onHostPathDrop?: (path: string) => void;
 }) {
@@ -132,8 +133,10 @@ export function useMediaDrop({
           const upload = async () => {
             try {
               onUploadProgress(id, 0);
-              await uploadDroppedAppFolder(entry, udid, (p) => onUploadProgress(id, p));
-              onUploadEnd(id, true);
+              const { opened } = await uploadDroppedAppFolder(entry, udid, (p) =>
+                onUploadProgress(id, p),
+              );
+              onUploadEnd(id, true, undefined, opened);
             } catch (error) {
               const message = error instanceof Error ? error.message : "Folder upload failed";
               onUploadEnd(id, false, message);
@@ -154,7 +157,7 @@ export function useMediaDrop({
         }
         const id = onUploadStart(file.name, kind);
         uploadDroppedFile(file, kind, udid, (p) => onUploadProgress(id, p))
-          .then(() => onUploadEnd(id, true))
+          .then(({ opened }) => onUploadEnd(id, true, undefined, opened))
           .catch((err) =>
             onUploadEnd(id, false, err instanceof Error ? err.message : "Upload failed"),
           );

@@ -91,7 +91,7 @@ export function UploadToastContent({
             (toast.kind === "app" ? `Installing ${toast.name}…` : `Adding ${toast.name}…`)}
           {toast.status === "success" &&
             (toast.kind === "app"
-              ? `Installed and opened ${toast.name}`
+              ? `Installed ${toast.opened ? "and opened " : ""}${toast.name}`
               : `Added ${toast.name} to Photos`)}
         </span>
       </div>

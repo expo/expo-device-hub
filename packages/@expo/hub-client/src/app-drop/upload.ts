@@ -22,6 +22,15 @@ export type AppDropTransport = (
   params?: Record<string, string | number | boolean | string[] | undefined>,
 ) => Promise<AppDropReply>;
 
+// @ref LLP 0003#installing-a-simulator-app — exit 0 alone does not say the app opened
+/**
+ * True only when the host says that it opened the app. A host without the
+ * `launch` option strips it, installs, and replies exit 0 with no metadata.
+ */
+export function appOpened(reply: AppDropReply): boolean {
+  return reply.metadata?.opened === true;
+}
+
 export type AppDropInstallOptions = {
   /** Open the app after it installs. Defaults to true. Media drops ignore it. */
   launch?: boolean;

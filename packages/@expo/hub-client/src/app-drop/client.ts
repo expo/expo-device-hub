@@ -6,22 +6,13 @@ import { APP_FOLDER_GUIDANCE } from "./folder";
 import { isAppArchiveName, isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./format";
 import { packAppInWorker, type AppDropWorkerFactory } from "./pack";
 import {
+  appOpened,
   uploadAndInstallAppFolder,
   uploadAndInstallFile,
-  type AppDropReply,
   type AppDropTransport,
 } from "./upload";
 
 type Backend = NonNullable<DeviceClient["appInstall"]>;
-
-// @ref LLP 0003#installing-a-simulator-app — exit 0 alone does not say the app opened
-/**
- * True only when the host says that it opened the app. A host without the
- * `launch` option strips it, installs, and replies exit 0 with no metadata.
- */
-function openedApp(reply: AppDropReply): boolean {
-  return reply.metadata?.opened === true;
-}
 
 /** How long an install connection stays open after the last install ends. */
 export const INSTALL_SOCKET_IDLE_MS = 5_000;
@@ -88,7 +79,7 @@ export function createAppInstallBackend(
       const reply = await run((transport) =>
         uploadAndInstallFile(file, "app", udid, progress, transport, options),
       );
-      return { opened: openedApp(reply) };
+      return { opened: appOpened(reply) };
     },
     async installFolder(entry, progress, options) {
       const reply = await run((transport) =>
@@ -101,7 +92,7 @@ export function createAppInstallBackend(
           options,
         ),
       );
-      return { opened: openedApp(reply) };
+      return { opened: appOpened(reply) };
     },
   };
 }
