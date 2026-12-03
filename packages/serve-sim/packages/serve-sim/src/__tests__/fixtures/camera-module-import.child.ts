@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
 import { mock } from "bun:test";
-import { stateDir } from "../../state";
+import { stateDir } from "../../state-paths";
 
 mock.module("../../runtime", () => {
   throw new Error("Camera must not import the HTTP/WebSocket runtime");
+});
+mock.module("../../state", () => {
+  throw new Error("Camera must not import preview state");
 });
 
 const events = ["exit", "SIGINT", "SIGTERM", "SIGHUP"] as const;

@@ -1,5 +1,5 @@
 import { join } from "path";
-import { stateDir } from "../../state";
+import { stateDir } from "../../state-paths";
 import { STATE_LOCK_POLL_MS, withStateLock, withStateLockSync } from "../../state-lock";
 
 // Allow time for the holder to build, terminate, and relaunch an app.
