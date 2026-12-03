@@ -20,6 +20,7 @@
 import { type CSSProperties } from "react";
 
 import { type FoldControlCommand, type FoldPose } from "./fold";
+import type { HingePhysicalOrientation } from "./hinge-control";
 
 export type DevicePlatform = "ios" | "android";
 
@@ -70,6 +71,10 @@ export interface ScreenSize {
   height: number;
   /** Last known orientation, when the backend reports it (serve-sim, serve-emu). */
   orientation?: DeviceOrientation;
+  /** Independently observed interface orientation; null means unknown. */
+  screenOrientation?: DeviceOrientation | null;
+  /** Independently observed physical pose; absent on older helpers, null when unknown. */
+  deviceOrientation?: HingePhysicalOrientation | null;
   /**
    * True when frames already show the display as it faces (serve-emu), so the client never
    * turns the video. serve-sim can send raw portrait frames for a turned device instead.
@@ -159,7 +164,7 @@ export type FoldCommandEvent =
    */
   | { type: "reset" }
   /**
-   * The viewer rotated the device, which clears its named pose, by
+   * A local control or native observation rotated the device, which clears its named pose, by
    * `quarterTurns` (clockwise positive): one for Rotate, or the turns to the
    * orientation that the viewer chose.
    */
@@ -215,6 +220,12 @@ export interface DeviceFold {
   pending: boolean;
   /** The last failed fold command, cleared when the next one starts. */
   error: string | null;
+  /**
+   * Why fold commands are unavailable now; absent while they are available. An Android
+   * recording sets it until it reports that it follows folds, and `setControl` then only sets
+   * `error`.
+   */
+  unavailable?: DeviceRecordingLockReason;
   /** Present exactly when `capabilities.fold.tableMode` is true. */
   tableMode?: DeviceFoldTableMode;
   /** Present when the backend reports how the device is held. */
@@ -226,8 +237,8 @@ export interface DeviceFold {
    */
   setControl: (command: FoldControlCommand) => void;
   /**
-   * Follow every fold command and rotation of this client, whichever control
-   * started it, as {@link FoldCommandEvent}s. Returns a function that stops
+   * Follow this client's fold commands and local or observed physical rotations
+   * as {@link FoldCommandEvent}s. Returns a function that stops
    * the listener. Absent when the backend reports no command lifecycle.
    */
   observe?: (listener: (event: FoldCommandEvent) => void) => () => void;
@@ -637,7 +648,7 @@ export type AppPermissionAction = "grant" | "revoke";
 export interface ForegroundApp {
   /** Bundle identifier (iOS) / package name (Android). */
   id: string;
-  /** Human-readable app label (Android `dumpsys`, iOS `CFBundleDisplayName`). */
+  /** Human-readable app label (Android `aapt2 dump badging` of the APK, iOS `CFBundleDisplayName`). */
   label?: string;
   /** Foreground process id, when known. */
   pid?: number;
@@ -831,14 +842,39 @@ export type ScreenshotArtifact =
       error?: string;
     };
 
+/** Capture-source metadata. Zero numeric values and null rotation mean unknown. */
+export type ScreenshotMetadata = {
+  width: number;
+  height: number;
+  displayRotation:
+    | "portrait"
+    | "portrait-upside-down"
+    | "landscape-left"
+    | "landscape-right"
+    | null;
+  /** Two-panel device identity; omitted on single-display devices or when unknown. */
+  screen?: "inner" | "outer";
+};
+
+/** Optional image controls. Requires backend support; omission keeps native-resolution PNG. */
+export type ScreenshotOptions = {
+  /** Maximum width after rotation, 1–8192 pixels. Never upscales. */
+  maxWidth?: number;
+  format?: "png" | "jpeg";
+  /** JPEG quality from 1–100; defaults to 80. */
+  quality?: number;
+};
+
 /**
- * A still PNG of the device and its session artifact outcome. `artifact` is
+ * A still image of the device and its session artifact outcome. `artifact` is
  * `null` when the backend sent no header, as older serve-sim and serve-emu
  * builds do, or a value this client does not know.
  */
 export type ScreenshotCapture = {
   blob: Blob;
   artifact: ScreenshotArtifact | null;
+  /** Absent on older servers or when metadata is not recognized. */
+  metadata?: ScreenshotMetadata;
 };
 
 /**
@@ -1006,15 +1042,20 @@ export interface DeviceClient {
 
   /** Permissions of the foreground app, or null while unknown or without a foreground app. */
   permissions: readonly AppPermission[] | null;
-  /** Permission ids with a write in flight. A reset holds every id. */
+  /** Permission ids awaiting confirmed readback, including lost replies. A reset holds every id. */
   permissionsPending: ReadonlySet<string>;
-  /** Last failed permission request, cleared when the next write starts or a read succeeds. */
+  /** Permission error; failed writes remain visible until the next write starts. */
   permissionsError: string | null;
+  /** True when reading permissions again can recover a permission error. */
+  permissionsCanRetry?: boolean;
   /** Grant or revoke one permission of the foreground app. */
   setPermission: (id: string, action: AppPermissionAction) => void;
   /** Return every permission of the foreground app to its default. */
   resetPermissions: () => void;
-  /** Read the list again, for example when the section opens. */
+  /**
+   * Read on open and while controls are visible so unresolved writes can recover. Calls coalesce
+   * with an existing read and skip active writes, whose backend supplies its own readback.
+   */
   refreshPermissions: () => void;
 
   /**
@@ -1178,13 +1219,12 @@ export interface DeviceClient {
    */
   setOrientation: (orientation: DeviceOrientation) => void;
   /**
-   * Capture a still PNG of the device via the backend's `POST /api/screenshot`
-   * (serve-emu `adb screencap` / serve-sim `simctl io screenshot`), resolving
-   * to the PNG and its session artifact outcome, or `null` if capture fails or
-   * nothing is connected. The caller decides what to do with it (e.g. trigger
-   * a file download).
+   * Capture a still image through the backend screenshot endpoint. Omitted options
+   * preserve native-resolution PNG. Resize/JPEG options require backend support;
+   * older servers may ignore them. Inspect `blob.type` for the returned format.
+   * Returns null if capture fails or nothing is connected.
    */
-  screenshot: () => Promise<ScreenshotCapture | null>;
+  screenshot: (options?: ScreenshotOptions) => Promise<ScreenshotCapture | null>;
 
   /**
    * Current device system appearance (dark/light), or `null` while unknown or on

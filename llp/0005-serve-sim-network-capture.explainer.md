@@ -30,12 +30,14 @@ device setup, native build or process handlers. Exit cleanup is installed lazily
 when disk capture begins [observed: `src/capabilities/network-capture/runtime.ts`,
 `src/__tests__/capture-module.test.ts`].
 
-CLI, HTTP/WebSocket, security and UI adapters remain in the host. Host consumers use
-`capabilities/network-capture`; browser value imports use the existing pure
-`fields.ts` and `store.ts` leaves so the Node proxy engine stays out of the client
-bundle. Type-only imports use the public entry point where sufficient. Those
-leaves share the canonical field values and request limit, without duplicate state
-[observed: `src/index.ts`, `src/middleware.ts`, `src/session-configuration.ts`,
+CLI, HTTP/WebSocket, security and UI adapters remain in the host. Host Capture
+operations use `capabilities/network-capture`. The session schema and host action
+dispatcher import field values and the upstream parser from their leaves so loading
+validation alone does not construct the Capture runtime. Browser values use
+`fields.ts` and `store.ts` so the Node proxy engine stays out of the client bundle.
+Type-only imports use the public entry point where sufficient. Those leaves share
+the canonical field values and request limit, without duplicate state
+[observed: `src/index.ts`, `src/middleware.ts`, `src/session-configuration.ts`, `src/host-actions.ts`,
 `src/client/components/network-capture-tool.tsx`, `src/client/hooks/use-capture-stream.ts`].
 
 `assets.ts` uses the runtime's shared source/bundle/executable anchor. The Python
