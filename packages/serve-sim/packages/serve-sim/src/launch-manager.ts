@@ -369,7 +369,15 @@ async function publishLaunchState(
   assertResidentConfigRetained(udid, config);
   const desiredStartupDylibs = startupDylibs(state.capabilities);
   validateStartupDylibs(desiredStartupDylibs);
+  const resident = state.capabilities.egressGuard?.resident;
+  if (resident && !verifyBoot) {
+    if (!resident.boot)
+      throw new Error(`Resident Simulator boot identity is unavailable on ${udid}`);
+    const boot = resident.boot;
+    verifyBoot = () => checkResidentEgressBootUnlocked(udid, boot);
+  }
   const previous = snapshot ?? (await snapshotCapabilityLaunch(udid));
+  if (verifyBoot) await verifyBoot();
   // Running apps' loaders watch the config. Removals go out before arming, so an app launched
   // next cannot load a withdrawn capability. Additions wait until launchd accepts the insert, so
   // a failed update never lets a running app load something rollback cannot take back.
@@ -606,7 +614,7 @@ export async function launchApp(
     if (hasCapabilities) validateStartupDylibs(startupDylibs(state.capabilities));
     const previousEnvironment = hasCapabilities ? await snapshotCapabilityLaunch(udid) : undefined;
     const wasArmed = armedHere.has(udid);
-    if (verifyBoot) await verifyBoot();
+    if (!hasCapabilities && verifyBoot) await verifyBoot();
     try {
       if (hasCapabilities)
         await timeStartup(

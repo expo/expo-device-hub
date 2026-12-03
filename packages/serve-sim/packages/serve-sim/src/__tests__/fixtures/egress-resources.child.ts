@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import * as config from "../../capability-config";
 import { readLaunchState, writeLaunchState } from "../../launch-state";
 import { launchApp, releaseLaunchState } from "../../launch-manager";
@@ -454,6 +455,11 @@ test("right-panel policy actions require current ownership and never enroll a de
   await expect(
     runHostActionAsync({ action: "egress.set", params: { udid, enabled: "true" } }, "unused"),
   ).rejects.toThrow();
+  rmSync(join(dirname(page), "serve-sim-egress-control"));
+  const missingArtifact = await action("egress.status");
+  expect(missingArtifact.exitCode).toBe(1);
+  expect(missingArtifact.stderr).toContain("<state>/");
+  expect(missingArtifact.stderr).not.toContain(state.dir);
 });
 afterEach(() => state.restore());
 afterAll(() => {
@@ -605,6 +611,34 @@ test("corrupt ownership metadata prevents enrollment even without an existing gu
   expect(existsSync(config.capabilityConfigPath(udid))).toBe(false);
 });
 
+test("loader arming refuses to publish if reading launchctl crosses a boot replacement", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+  await bootFixture();
+  const { rearmCapabilityLoader } = await import("../../launch-manager");
+  const log = join(state.dir, "loader-native-calls");
+  const configPath = config.capabilityConfigPath(udid);
+  const before = readFileSync(configPath);
+  await withShimsAsync(
+    {
+      xcrun: `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+fs.writeFileSync(${JSON.stringify(bootFile)}, JSON.stringify({pid:1234,startedAt:"1720000001:42"}));
+`,
+    },
+    () => expect(rearmCapabilityLoader(udid)).rejects.toThrow("boot changed"),
+  );
+  expect(readFileSync(configPath)).toEqual(before);
+  const calls = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(calls).toHaveLength(2);
+  expect(calls.every((args) => args[4] === "getenv")).toBe(true);
+});
+
 test("a replacement boot during the wait cannot run callbacks or publish ready", async () => {
   await prepareResidentEgress(udid, "passthrough");
   writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
@@ -707,7 +741,6 @@ async function ownerFixture(
   configure?: (verifyBoot?: () => Promise<void>) => Promise<void | (() => void)>,
 ) {
   const { resolve } = await import("node:path");
-  const { tmpdir } = await import("node:os");
   const { adoptSession, bootSession, sessionEnvironment, sessionOwnerFile, startSessionOwner } =
     await import("../../session-owner");
   const { inProcessServeSimState, stateDir, writeServeSimState } = await import("../../state");

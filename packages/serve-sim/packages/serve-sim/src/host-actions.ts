@@ -2,7 +2,7 @@ import { ScreenshotImageOptions } from "./screenshot-options";
 import { screenshotMetadata } from "./screenshot-metadata";
 import { timeStartup } from "./startup-timing";
 import { rm, stat } from "fs/promises";
-import { join } from "path";
+import { join, parse, resolve } from "path";
 import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
@@ -28,6 +28,7 @@ import {
 } from "./screenshot-store";
 import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-manager";
 import { isSimctlTimeout } from "./simctl";
+import { stateDir } from "./state";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
 import { UI_OPTIONS } from "./ui-settings";
@@ -802,9 +803,15 @@ async function runProcedureAsync(
         return ok(JSON.stringify(status));
       } catch (error) {
         console.error(`[serve-sim] ${action} failed`, error);
+        const directory = resolve(stateDir());
+        const message = error instanceof Error ? error.message : String(error);
         return {
           stdout: "",
-          stderr: redactHostPaths(error instanceof Error ? error.message : String(error)),
+          stderr: redactHostPaths(
+            directory === parse(directory).root
+              ? message
+              : message.replaceAll(directory, "<state>"),
+          ),
           exitCode: 1,
         };
       }

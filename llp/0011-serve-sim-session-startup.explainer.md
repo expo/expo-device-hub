@@ -360,7 +360,10 @@ no drain is required. Local native evidence and remaining acceptance gates are i
 Host stream helpers cannot request an egress policy, including through the helper
 environment marker. They may only observe a matching existing boot. Device and
 shared device-lifecycle boot paths verify resident identity before skipping a redundant boot;
-all actual new-boot paths reject reuse of a bound page. Capture/clipboard health
+only the locked startup may boot a pending enrollment. Ordinary boot commands
+reject a pending enrollment or a bound page. Loader publication rechecks the
+bound boot after reading launchctl and before changing the configuration or
+insert list. Capture/clipboard health
 checks use the same pinned loader path as publication. Policy updates also reject
 another live owner using the existing session/capability records
 [observed: startup, device, device-lifecycle and launch-manager source].
