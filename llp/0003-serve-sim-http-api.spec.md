@@ -627,7 +627,11 @@ launch the reply also carries `metadata: { opened: true }`. An install without
 only, and replies exit 0 without metadata, so exit 0 alone does not mean that
 the app opened [observed: `host-actions.ts`, `app-install-launch.test.ts`].
 When the install used the whole action budget, the bundle identifier read still
-gets 5 s. A failed
+gets 5 s. The launch starts after the install and the action deadline does not
+bound it, so `app.install` with `launch: true` can reply after `actionTimeoutMs`
+by the launch's `simctl` time limits, twice when a timed-out launch is tried
+again. Clients set no deadline for `app.install` [observed: `host-actions.ts`,
+`launchWithOneRetry`; `exec-ws.ts`; `client-control.ts`]. A failed
 launch keeps any install warning, such as a cleanup failure, after the cause
 [observed: `host-actions.ts`, `app-install.ts`, `app-install-launch.test.ts`].
 
