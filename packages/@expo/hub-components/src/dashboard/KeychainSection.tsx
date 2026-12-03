@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   type DeviceClient,
@@ -29,8 +29,11 @@ const HOME_SCREEN = "com.apple.springboard";
 // serve-sim reaches the keychain of user apps only, not of system apps such as Safari.
 const SYSTEM_APP_PREFIX = "com.apple.";
 
-// @ref LLP 0020#hub-ui — single-line inputs can silently drop line breaks from a paste.
-function rejectMultilinePaste(text: string, setRejected: (rejected: boolean) => void): boolean {
+// @ref LLP 0020#hub-ui — single-line inputs can silently remove line breaks from pasted or dropped text.
+function rejectMultilineIdentifier(
+  text: string,
+  setRejected: (rejected: boolean) => void,
+): boolean {
   const rejected = /[\r\n]/.test(text);
   setRejected(rejected);
   return rejected;
@@ -54,8 +57,8 @@ export function KeychainSection({
   const [format, setFormat] = useState<KeychainFormat>("expo-secure-store");
   // The format's field, such as the service the app passes.
   const [fieldValue, setFieldValue] = useState("");
-  const [servicePasteRejected, setServicePasteRejected] = useState(false);
-  const [keyPasteRejected, setKeyPasteRejected] = useState(false);
+  const [serviceTextRejected, setServiceTextRejected] = useState(false);
+  const [keyTextRejected, setKeyTextRejected] = useState(false);
   // The options the keys are listed with, so a Delete goes where they were read. Typing in the
   // field does not change it; a new format, Enter in the field, or a Set does. A new object lists
   // the keys again.
@@ -82,21 +85,22 @@ export function KeychainSection({
       client.status === "idle" ||
       client.status === "connecting" ||
       client.status === "reconnecting");
-  const [formApp, setFormApp] = useState(appId);
-  const activeFormApp = useRef(formApp);
-  useEffect(() => {
-    activeFormApp.current = formApp;
-  }, [formApp]);
+  // @ref LLP 0020#hub-ui — keep the form through a relaunch. Returning after another app
+  // creates a new form, even when an earlier write is still waiting for its result.
+  const [form, setForm] = useState({ appId });
+  const activeForm = useRef(form);
+  useLayoutEffect(() => {
+    activeForm.current = form;
+  }, [form]);
 
-  // @ref LLP 0020#hub-ui — keep a draft through a relaunch and clear it for another app.
-  if (appId !== null && appId !== formApp) {
-    setFormApp(appId);
+  if (appId !== null && appId !== form.appId) {
+    setForm({ appId });
     setKey("");
     setValue("");
     setFormat("expo-secure-store");
     setFieldValue("");
-    setServicePasteRejected(false);
-    setKeyPasteRejected(false);
+    setServiceTextRejected(false);
+    setKeyTextRejected(false);
     setQuery({ format: "expo-secure-store" });
     setKeys(null);
     setListError(null);
@@ -107,8 +111,8 @@ export function KeychainSection({
   const missing = missingKeychainField(query);
   const shown = KEYCHAIN_FORMAT_UI[format];
   const serviceChanged = fieldValue !== (query[shown.field.option] ?? "");
-  const setDisabled = pending !== null || servicePasteRejected || keyPasteRejected;
-  const deleteDisabled = pending !== null || serviceChanged || servicePasteRejected;
+  const setDisabled = pending !== null || serviceTextRejected || keyTextRejected;
+  const deleteDisabled = pending !== null || serviceChanged || serviceTextRejected;
   const requiredFieldError = `Enter the ${shown.field.label.toLowerCase()}.`;
 
   useEffect(() => {
@@ -136,7 +140,7 @@ export function KeychainSection({
   }
 
   function listFromInput() {
-    if (!servicePasteRejected) listWith(typedOptions());
+    if (!serviceTextRejected) listWith(typedOptions());
   }
 
   // The app ID is fixed when the write starts: a relaunch moves the foreground away and back.
@@ -157,7 +161,7 @@ export function KeychainSection({
       const outcome = describeKeychainWrite(kind, result, relaunch, target);
       setNote(outcome.note);
       setError(outcome.error ? `${target}: ${outcome.error}` : null);
-      if (result.applied && activeFormApp.current === target) {
+      if (result.applied && activeForm.current === form) {
         if (kind === "set" && !outcome.error) {
           setKey("");
           setValue("");
@@ -224,7 +228,7 @@ export function KeychainSection({
                 // note about a write in the old format goes.
                 setFormat(next);
                 setFieldValue("");
-                setServicePasteRejected(false);
+                setServiceTextRejected(false);
                 listWith({ format: next });
                 setNote(null);
                 setError(null);
@@ -238,17 +242,18 @@ export function KeychainSection({
               placeholder={shown.field.placeholder}
               value={fieldValue}
               disabled={pending !== null}
-              invalid={servicePasteRejected}
+              invalid={serviceTextRejected}
               onChange={(next) => {
                 setFieldValue(next);
-                setServicePasteRejected(false);
+                setServiceTextRejected(false);
                 if (next && error === requiredFieldError) setError(null);
               }}
-              onPasteText={(text) => rejectMultilinePaste(text, setServicePasteRejected)}
+              onPasteText={(text) => rejectMultilineIdentifier(text, setServiceTextRejected)}
+              onDropText={(text) => rejectMultilineIdentifier(text, setServiceTextRejected)}
               onSubmit={listFromInput}
             />
           </SidebarRow>
-          {servicePasteRejected && (
+          {serviceTextRejected && (
             <SectionNote role="alert">Enter a service on one line.</SectionNote>
           )}
           {!missing && (
@@ -295,19 +300,20 @@ export function KeychainSection({
             <SidebarTextInput
               ariaLabel="Keychain key"
               inputMode="text"
-              placeholder={shown.keyPlaceholder ?? "accessToken"}
+              placeholder="accessToken"
               value={key}
               disabled={pending !== null}
-              invalid={keyPasteRejected}
+              invalid={keyTextRejected}
               onChange={(next) => {
                 setKey(next);
-                setKeyPasteRejected(false);
+                setKeyTextRejected(false);
               }}
-              onPasteText={(text) => rejectMultilinePaste(text, setKeyPasteRejected)}
+              onPasteText={(text) => rejectMultilineIdentifier(text, setKeyTextRejected)}
+              onDropText={(text) => rejectMultilineIdentifier(text, setKeyTextRejected)}
               onSubmit={() => set(false)}
             />
           </SidebarRow>
-          {keyPasteRejected && <SectionNote role="alert">Enter a key on one line.</SectionNote>}
+          {keyTextRejected && <SectionNote role="alert">Enter a key on one line.</SectionNote>}
           <div style={GROUP_STYLE}>
             <SidebarTextArea
               ariaLabel="Keychain value"
@@ -323,7 +329,7 @@ export function KeychainSection({
               <Button
                 theme="tertiary"
                 size="xs"
-                disabled={pending !== null || servicePasteRejected}
+                disabled={pending !== null || serviceTextRejected}
                 onClick={listFromInput}
               >
                 List keys

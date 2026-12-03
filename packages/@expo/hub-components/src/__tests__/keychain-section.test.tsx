@@ -8,6 +8,7 @@ import { Select } from "../components/Select";
 import { KEYCHAIN_FORMATS } from "../../../../serve-sim/packages/serve-sim/src/keychain";
 import {
   describeKeychainWrite,
+  displayKeychainIdentifier,
   KEYCHAIN_FORMAT_UI,
   parseKeychainDraft,
 } from "../dashboard/keychainInput";
@@ -250,6 +251,26 @@ test("distinguishes keys and services whose whitespace changes the target", asyn
   expect(calls.at(-1)?.options).toEqual({ format: "generic-password", service: " auth " });
 });
 
+test("a dropped multiline service is canceled before changing the target", async () => {
+  const { client } = keychainClient();
+  const s = await setup(client);
+  let canceled = false;
+  await act(async () =>
+    s.field("Keychain service").props.onDrop?.({
+      dataTransfer: { getData: () => "auth\nother" },
+      preventDefault() {
+        canceled = true;
+      },
+    }),
+  );
+  expect(canceled).toBe(true);
+  expect(s.button("Set")?.props.disabled).toBe(true);
+});
+
+test("displays invisible characters in keychain identifiers", () => {
+  expect(displayKeychainIdentifier("token\u200b")).toBe('"token\\u200b"');
+});
+
 test("a multiline paste blocks writes until both identifiers are corrected", async () => {
   const { client, calls } = keychainClient({}, ["token"]);
   const s = await setup(client);
@@ -346,6 +367,28 @@ test("clears a draft when another app comes to the foreground", async () => {
   expect(s.field("Keychain service").props.value).toBe("");
   await s.click("Set");
   expect(calls.filter(({ fn }) => fn === "set")).toEqual([]);
+});
+
+test("a finished write does not replace a new form for the same app", async () => {
+  const { promise, resolve } = Promise.withResolvers<KeychainWriteResult>();
+  const { client, calls } = keychainClient({ setKeychainValues: () => promise });
+  const s = await setup(client);
+  await s.choose("generic-password");
+  await s.type("Keychain service", "auth");
+  await s.type("Keychain key", "token");
+  await s.click("Set");
+
+  await s.rerender({ ...client, foregroundApp: { id: "com.example.second" } });
+  await s.rerender(client);
+  await act(async () =>
+    resolve({ applied: true, keys: [{ key: "token", status: 0, ok: true, message: "ok" }] }),
+  );
+
+  expect(s.field("Keychain service").props.value).toBe("");
+  expect(calls.filter(({ fn, appId }) => fn === "list" && appId === APP).at(-1)?.options).toEqual({
+    format: "expo-secure-store",
+  });
+  expect(s.text()).toContain("Set token in com.example.app.");
 });
 
 test("keeps the result of a relaunch while the foreground app changes", async () => {
@@ -453,6 +496,7 @@ describe("parseKeychainDraft", () => {
   test("takes a key and its value, or a JSON object of strings", () => {
     expect(parseKeychainDraft(" token ", "")).toEqual({ ok: true, values: { " token ": "" } });
     expect(parseKeychainDraft("", '{"a":"1"}')).toEqual({ ok: true, values: { a: "1" } });
+    expect(parseKeychainDraft(" ", '{"a":"1"}')).toEqual({ ok: true, values: { a: "1" } });
   });
 
   test("refuses anything else without a key", () => {
