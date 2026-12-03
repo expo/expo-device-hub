@@ -298,7 +298,22 @@ const devMiddlewareWithSockets = Object.assign(devMiddleware, {
   },
 });
 
-await servePreview({ port: PORT, middleware: devMiddlewareWithSockets, host: HOST });
+const server = await servePreview({ port: PORT, middleware: devMiddlewareWithSockets, host: HOST });
+let stopping = false;
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  server.stop();
+  try {
+    await middleware.dispose();
+  } catch (error) {
+    console.error("Could not release preview capabilities:", error);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 console.log(`\n  \x1b[36mserve-sim dev\x1b[0m  http://localhost:${PORT}\n`);
 if (!isLoopbackHost(HOST)) {

@@ -14,7 +14,7 @@ import {
 import { writeLaunchState } from "../launch-state";
 import { simMiddleware } from "../middleware";
 import { clipboardCapability } from "../sim-pasteboard-reader";
-import { installShims, recordState, useTempStateDir } from "./helpers";
+import { freePortAsync, installShims, recordState, useTempStateDir } from "./helpers";
 
 const UDID = `CLIPBOARD-SESSION-${process.pid}`;
 const READER = "/test/libSimPasteboardReader.dylib";
@@ -457,6 +457,63 @@ describe("clipboard in the preview middleware", () => {
     }
   });
 });
+
+test.each(["SIGINT", "SIGTERM"] as const)(
+  "the dev preview releases its Keychain loader on %s",
+  async (signal) => {
+    const port = await freePortAsync();
+    const dylib = "/test/libSimKeychain.dylib";
+    const script = `
+      import { spyOn } from "bun:test";
+      import * as keychain from "./src/sim-keychain.ts";
+      spyOn(keychain, "locateKeychainDylib").mockReturnValue(${JSON.stringify(dylib)});
+      spyOn(keychain.keychainCapability, "setEnabled").mockImplementation(async ({ enabled }) =>
+        enabled ? { dylib: ${JSON.stringify(dylib)} } : null,
+      );
+      await import("./dev.ts");
+    `;
+    const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port) };
+    delete env.SERVE_SIM_HOST;
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      cwd: join(import.meta.dir, "../.."),
+      env,
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    const forgetState = recordState(UDID, child.pid, port);
+    const config = capabilityConfigPath(UDID);
+    const launchEnv = () => JSON.parse(readFileSync(join(state.dir, `${UDID}.env`), "utf8"));
+    try {
+      const api = `http://127.0.0.1:${port}/api`;
+      for (let attempt = 0; attempt < 100 && !isCapabilityEnabled(UDID, "keychain"); attempt++) {
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        await fetch(api, { signal: AbortSignal.timeout(200) })
+          .then((response) => response.body?.cancel())
+          .catch(() => {});
+        await Bun.sleep(50);
+      }
+      expect(readLaunchState(UDID)?.capabilities.keychain?.ownerPid).toBe(child.pid);
+      expect(readFileSync(config, "utf8")).toContain(dylib);
+      expect(launchEnv().SERVE_SIM_CAPABILITIES_CONFIG).toBe(config);
+      expect(launchEnv().DYLD_INSERT_LIBRARIES).toContain("libServeSimCapabilityLoader.dylib");
+
+      child.kill(signal);
+      await child.exited;
+      expect(launchEnv().SERVE_SIM_CAPABILITIES_CONFIG).toBeUndefined();
+      expect(launchEnv().DYLD_INSERT_LIBRARIES).toBeUndefined();
+      expect(existsSync(config)).toBe(false);
+      expect(existsSync(join(state.dir, `launch-${UDID}.json`))).toBe(false);
+      expect(child.exitCode).toBe(0);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+      clearTimeout(deadline);
+      forgetState();
+    }
+  },
+  15_000,
+);
 
 describe("clipboard release at process exit", () => {
   const env = () =>
