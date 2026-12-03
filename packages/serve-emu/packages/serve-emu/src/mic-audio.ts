@@ -226,6 +226,10 @@ export async function decodeMicAudio(
 }
 
 async function decodeWavOr(bytes: Buffer, convert: () => Promise<MicPcm>): Promise<MicPcm> {
+  return assertHasSamples(await decodeWavOrConvert(bytes, convert));
+}
+
+async function decodeWavOrConvert(bytes: Buffer, convert: () => Promise<MicPcm>): Promise<MicPcm> {
   if (isWav(bytes)) {
     try {
       return decodeWav(bytes);
@@ -237,6 +241,12 @@ async function decodeWavOr(bytes: Buffer, convert: () => Promise<MicPcm>): Promi
   return convert();
 }
 
+/** A file with no whole sample is the caller's fault, so reject it here and not at play. */
+function assertHasSamples(pcm: MicPcm): MicPcm {
+  if (pcm.length < MIC_BYTES_PER_FRAME) throw new MicAudioError("audio has no samples");
+  return pcm;
+}
+
 async function convertWithTool(
   path: string,
   signal: AbortSignal | undefined,
@@ -246,7 +256,10 @@ async function convertWithTool(
   const runBuffer = dependencies.runBuffer ?? execBuffer;
   const failures: string[] = [];
   const ffmpeg = (dependencies.resolveFfmpeg ?? resolveFfmpeg)();
-  const maxBuffer = MAX_MIC_AUDIO_SECONDS * MIC_BYTES_PER_SECOND + 1024 * 1024;
+  const maxPcmBytes = MAX_MIC_AUDIO_SECONDS * MIC_BYTES_PER_SECOND;
+  // Decode one second more than the limit, so audio that is too long fails and is not cut.
+  const decodeSeconds = MAX_MIC_AUDIO_SECONDS + 1;
+  const maxBuffer = decodeSeconds * MIC_BYTES_PER_SECOND + 1024 * 1024;
   const converted = await runBuffer(
     ffmpeg,
     [
@@ -257,7 +270,7 @@ async function convertWithTool(
       "-i",
       path,
       "-t",
-      String(MAX_MIC_AUDIO_SECONDS),
+      String(decodeSeconds),
       "-ac",
       "1",
       "-ar",
@@ -269,6 +282,9 @@ async function convertWithTool(
     { timeout: CONVERT_TIMEOUT_MS, maxBuffer, signal, lane: "background" },
   );
   if (converted.status === 0 && !converted.error && converted.stdout.length > 0) {
+    if (converted.stdout.length > maxPcmBytes) {
+      throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
+    }
     // ffmpeg writes whole 16-bit samples; drop a torn last byte if the pipe was cut.
     return converted.stdout.subarray(0, converted.stdout.length - (converted.stdout.length % 2));
   }

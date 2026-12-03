@@ -22,6 +22,7 @@ import {
   type RouterDependencies,
 } from "../src/middleware.ts";
 import type { RunningAvd } from "../src/emulator.ts";
+import { MicInjector, MicInjectors } from "../src/mic-injector.ts";
 import type { ScrcpySession } from "../src/scrcpy.ts";
 import type { InputSource, StreamMode } from "../src/shared/api-contracts.ts";
 import type { EmuSession } from "../src/stream-session.ts";
@@ -650,6 +651,33 @@ describe("createRouter DevicePanel compatibility", () => {
 
     const fallback = await router.handleRequest(new Request("http://router.test/api/foreground"));
     expect((await responseJson(fallback)).serial).toBe("usb-1");
+  });
+
+  test("forgets the microphone audio of an AVD that stops", async () => {
+    const state = {
+      devices: [] as Device[],
+      avds: ["Pixel_9"],
+      running: [] as RunningAvd[],
+      created: [] as string[],
+      stopped: [] as string[],
+    };
+    // An injector that never sees a recording, so it never opens a call.
+    const micInjectors = new MicInjectors(
+      (serial) => new MicInjector(serial, { isRecording: async () => false }),
+    );
+    const router = createRouter({}, { ...routerDependencies(state), micInjectors });
+    const start = await router.handleRequest(post("/api/avds/start", { avd: "Pixel_9" }));
+    const { serial } = await responseJson(start);
+    micInjectors.get(serial as string).play(Buffer.alloc(4), { label: "old.wav", loop: true });
+    expect(micInjectors.status(serial as string).source.kind).toBe("audio");
+
+    const stop = await router.handleRequest(post("/api/avds/stop", { avd: "Pixel_9" }));
+    expect(stop.status).toBe(200);
+    // A new boot with the same serial starts with silence, not the old clip.
+    expect(micInjectors.status(serial as string)).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
   });
 
   test("rejects an unavailable selection without replacing the current device", async () => {
