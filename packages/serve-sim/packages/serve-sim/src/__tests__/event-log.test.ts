@@ -64,6 +64,22 @@ describe("eventLogEventForAction", () => {
     ).toMatchObject({ device: "DEVICE-A", kind: "app", action: "install", summary: "Install app" });
   });
 
+  test("names an install that also opens the app, and records that it opened", () => {
+    const params = { udid: "DEVICE-A", launch: true };
+    expect(
+      eventLogEventForAction("app.install", params, { exitCode: 0, metadata: { opened: true } }),
+    ).toMatchObject({
+      action: "install",
+      status: "ok",
+      summary: "Install and open app",
+      details: { exitCode: 0, opened: true },
+    });
+    // An installed app that did not open: the error belongs to the combined action.
+    const notOpened = eventLogEventForAction("app.install", params, { exitCode: 1 });
+    expect(notOpened).toMatchObject({ status: "error", summary: "Install and open app" });
+    expect(notOpened?.details).toEqual({ exitCode: 1 });
+  });
+
   test("records the actions the preview drives", () => {
     const cases: [string, string][] = [
       ["media.add", "media"],
