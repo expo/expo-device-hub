@@ -1,4 +1,4 @@
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execSync, spawnSync } from "child_process";
 import { join } from "path";
@@ -63,10 +63,8 @@ describeWithSim(
     }, 60_000);
 
     afterAll(() => {
-      try {
-        execSync(`bun run ${CLI_PATH} --kill ${bootedUdid}`, { stdio: "pipe" });
-      } catch {}
-    });
+      execSync(`bun run ${CLI_PATH} --kill ${bootedUdid}`, { stdio: "pipe" });
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     test(
       "returns a bounded accessibility tree without crashing the helper",

@@ -21,7 +21,7 @@ import {
   withSkipPbpaste,
   writeTestPasteboard,
 } from "./pasteboard-sim";
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { useTempStateDir } from "./helpers";
 
 const stateDir = useTempStateDir();
@@ -91,7 +91,7 @@ describeWildcard(`clipboard armed for every app (${udid ?? "<skipped>"})`, () =>
     terminatePasteboardApps(udid!);
     clearLaunchState(udid!);
     removeCapabilityLoaderSync(udid!);
-  }, 60_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test("an app launched after arming answers without being relaunched", async () => {
     ensureFixtureInstalled(udid!);
@@ -115,7 +115,7 @@ describeWildcard(`clipboard from an untracked app (${udid ?? "<skipped>"})`, () 
     terminatePasteboardApps(udid!);
     clearLaunchState(udid!);
     removeCapabilityLoaderSync(udid!);
-  }, 60_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test("an app started before arming requires an explicit restart", async () => {
     ensureFixtureInstalled(udid!);
@@ -147,7 +147,7 @@ describeIfInject(
     afterAll(() => {
       clearLaunchState(udid!);
       removeCapabilityLoaderSync(udid!);
-    });
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     test("tells you to open an app without restarting SpringBoard", async () => {
       await armClipboardForAllApps(udid!);

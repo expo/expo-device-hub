@@ -1,4 +1,4 @@
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { execSync, spawnSync } from "child_process";
 import { readdirSync, readFileSync } from "fs";
@@ -147,9 +147,10 @@ describeWithSim(`serve-sim idle frame floor (booted sim ${bootedUdid ?? "<skippe
   afterAll(() => {
     try {
       execSync(`bun run ${CLI_PATH} --kill ${bootedUdid}`, { stdio: "pipe" });
-    } catch {}
-    killHelpersForDevice(bootedUdid!);
-  }, 30_000);
+    } finally {
+      killHelpersForDevice(bootedUdid!);
+    }
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test(
     "first frame arrives quickly even on an idle simulator",
