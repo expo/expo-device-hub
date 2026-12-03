@@ -152,5 +152,18 @@ test("app drop notices stay out of the device toaster's bottom-right corner", ()
     expect(style).toContain("left:16px");
     expect(style).not.toContain("right:");
   }
-  expect(dropNotices(render(1280))).toContain("bottom:16px");
+});
+
+test("desktop keeps app drop notices above the toolbar, also in a narrow window", () => {
+  // At 1000px the docked 320px sidebar leaves a 680px panel. Its centered toolbar then
+  // reaches left of the notices' right edge (16 + 320px), so the two must not share a row.
+  for (const width of [1000, 1280]) {
+    const html = render(width);
+    const bottom = Number(dropNotices(html)?.match(/bottom:(\d+)px/)?.[1]);
+    const panelPadding = Number(html.match(/<section[^>]*style="[^"]*padding:(\d+)px/)?.[1]);
+
+    // The toolbar sits on the panel's bottom padding, 32px under the frame.
+    expect(panelPadding).toBe(40);
+    expect(bottom).toBeGreaterThanOrEqual(panelPadding + STREAM_CONTROLS_HEIGHT);
+  }
 });
