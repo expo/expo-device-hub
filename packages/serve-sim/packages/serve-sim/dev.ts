@@ -29,9 +29,11 @@ import {
   readServeSimStates,
   type ServeSimState,
 } from "./src/middleware";
+import { isLoopbackHost } from "./src/middleware-utils";
 import { servePreview } from "./src/runtime";
 
 const PORT = Number(process.env.PORT) || 3200;
+const HOST = process.env.SERVE_SIM_HOST ?? "127.0.0.1";
 const CLIENT_DIR = resolve(import.meta.dir, "src/client");
 const CLIENT_ENTRY = resolve(CLIENT_DIR, "client.tsx");
 
@@ -58,6 +60,7 @@ const middleware = simMiddleware({
   basePath: "/",
   execToken: EXEC_TOKEN,
   proxyHelpers: true,
+  loopbackOnly: isLoopbackHost(HOST),
   ...(devStreamSettings ? { streamSettings: devStreamSettings } : {}),
 });
 
@@ -295,10 +298,9 @@ const devMiddlewareWithSockets = Object.assign(devMiddleware, {
   },
 });
 
-const HOST = process.env.SERVE_SIM_HOST;
 await servePreview({ port: PORT, middleware: devMiddlewareWithSockets, host: HOST });
 
 console.log(`\n  \x1b[36mserve-sim dev\x1b[0m  http://localhost:${PORT}\n`);
-if (HOST && HOST !== "127.0.0.1" && HOST !== "localhost") {
+if (!isLoopbackHost(HOST)) {
   console.log(`  \x1b[33mbound to ${HOST}\x1b[0m\n`);
 }
