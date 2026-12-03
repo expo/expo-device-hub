@@ -18,12 +18,8 @@ import {
  * app's own access group. Values travel as action parameters and never come back.
  */
 
-// @ref LLP 0020#hub-client — client deadlines cover the server's Keychain waits.
-// serve-sim bounds these in-process actions only by its own waits: up to 30 s to find the app's
-// container, 15 s to see whether it runs, 60 s for another request to the same app
-// (`requestKeychain` in its sim-keychain.ts), 3 s for the answer, and 5 s of grace. A relaunch
-// adds up to 90 s for the device lock, 15 s to stop the app, 30 s to start it, and 20 s for its
-// answer (its launch-manager.ts). The waits cover those, so a slow write reports its real result.
+// @ref LLP 0020#hub-client — these bound the client wait. Device setup, lock contention,
+// and a relaunch can take longer on the server. A missed reply leaves the write unconfirmed.
 const ACTION_TIMEOUT_MS = 120_000;
 const RELAUNCH_TIMEOUT_MS = 300_000;
 const LOST = "Lost the connection to serve-sim before it answered.";
