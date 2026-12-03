@@ -834,6 +834,39 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
     }, 60_000);
   }
+  test("a movie finishes when the app releases its session without stopping the recording", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const before = { movie: lines(APP, "movie").length, raw: lines(APP, "movie-raw").length };
+    try {
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        "release",
+      ]);
+      await waitFor(() =>
+        lines(APP, "movie")
+          .slice(before.movie)
+          .some((line) => line.includes("\tfinished ")),
+      );
+      expect(lines(APP, "movie").slice(before.movie)).toEqual([
+        expect.stringMatching(/\trecording=1$/),
+        expect.stringMatching(/\tstarted$/),
+        expect.stringMatching(/\treleased$/),
+        expect.stringMatching(/\tfinished ok=1 error=-11818$/),
+      ]);
+      await waitFor(() => lines(APP, "movie-raw").length > before.raw);
+      expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
   test("a landscape source fills the preview and the photo the same way in each pose", async () => {
     const { NativeHid, Orientation } = await import("../native");
     const hid = new NativeHid(udid!);

@@ -1057,6 +1057,24 @@ static void RecordCameraDiscovery(void) {
     if ([mode isEqualToString:@"pause-stop"]) {
       self.movieRecorder.onPause = ^{ [weakSelf.session stopRunning]; };
     }
+  } else if ([mode isEqualToString:@"release"]) {
+    // Closes the camera screen half a second in: stops the session and drops every reference to it
+    // and its outputs in one main-queue turn, without stopping the recording. The writer setup on
+    // the first frame makes the next frame come at once, so a release at didStart could race it.
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        FixtureSceneDelegate *strongSelf = weakSelf;
+        @autoreleasepool {
+          [strongSelf.session stopRunning];
+          [strongSelf.preview removeFromSuperlayer];
+          strongSelf.preview = nil;
+          strongSelf.currentInput = nil;
+          strongSelf.session = nil;
+        }
+        Record(@"movie", @"released");
+      });
+    };
   }
 }
 
