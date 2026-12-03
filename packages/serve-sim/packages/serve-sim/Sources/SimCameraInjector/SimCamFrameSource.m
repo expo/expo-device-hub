@@ -272,7 +272,9 @@ static CGImageRef SimCamAcquireCachedCGImage(void) CF_RETURNS_RETAINED {
         CVPixelBufferRelease(pb);
         return NULL;
     }
-    gLastSeenSeq = seqA;
+    // A forced read only peeks. If it took the sequence, the pump would see "no new frame"
+    // and replay its older cached frame, forever for a still image.
+    if (!force) gLastSeenSeq = seqA;
     return pb;
 }
 
