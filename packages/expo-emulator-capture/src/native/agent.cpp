@@ -294,7 +294,7 @@ struct RoleState {
   bool settingsChanged = false;
   bool keyRequested = false;
   uint64_t generation = 0;  // The connection that this role serves; 0 when none.
-  uint64_t postedPts = 0, deliveredPostPts = 0; // Pending pixels outrank on-demand reads.
+  uint64_t postedPts = 0, deliveredPostPts = 0, discardThroughPts = 0; // Pending pixels outrank on-demand reads.
   int announcedWidth = 0, announcedHeight = 0;  // Native size the consumer knows.
   // Read by the render thread without encodeMutex_.
   std::atomic<bool> active{false};
@@ -516,11 +516,14 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (!needLockAndBind) {
     // @ref LLP 0031#hook-point — the caller already holds the non-recursive FrameBuffer lock
     skippedLocked_++;
-    if (effectiveReadMode() == ReadMode::Post) {
+    {
       std::lock_guard<std::mutex> guard(encodeMutex_);
+      { std::lock_guard<std::mutex> tailGuard(asyncMutex_); tail_.reset(); asyncHandle_ = 0; }
+      const uint64_t invalidated = nextPts();
       for (auto& state : roles_) if (state.active) {
         state.pending.clear();
         state.postedPts = state.deliveredPostPts = 0;
+        state.discardThroughPts = invalidated;
         state.keyRequested = true;
         state.wake.notify_one();
       }
@@ -660,7 +663,7 @@ std::array<bool, kRoleCount> Agent::deliver(PendingFrame& pending, const bool (&
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
-      if (!take[role] || !state.active || state.generation != pending.generations[role]) continue;
+      if (!take[role] || !state.active || state.generation != pending.generations[role] || pending.ptsUs <= state.discardThroughPts) continue;
       if (state.pending.size() >= kMaxPendingFrames) {
         droppedBusy_++;
         state.queueFull++;
@@ -696,7 +699,7 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
-      if (!take[role] || !state.active || state.generation != pending.generations[role]) continue;
+      if (!take[role] || !state.active || state.generation != pending.generations[role] || pending.ptsUs <= state.discardThroughPts) continue;
       if (state.pending.size() >= kMaxPendingFrames) {
         state.pending.pop_front();
         state.queueFull++;
@@ -868,7 +871,8 @@ bool Agent::captureNow(PendingFrame& out, int role) {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     const RoleState& requested = roles_[role];
     if (!requested.active || requested.generation != out.generations[role] ||
-        requested.postedPts > requested.deliveredPostPts || requested.postedPts > out.ptsUs)
+        requested.postedPts > requested.deliveredPostPts || requested.postedPts > out.ptsUs ||
+        out.ptsUs <= requested.discardThroughPts)
       return false;
     for (const auto& state : roles_) if (!state.pending.empty()) return false;
   }
