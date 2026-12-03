@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { DeviceClient } from "@expo/hub-client";
 import { StreamPanel } from "../dashboard/StreamPanel";
+import { STREAM_CONTROLS_HEIGHT } from "../dashboard/StreamControls";
 
 function render(width: number, visualHeight = 667) {
   const original = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -134,4 +135,22 @@ test("mobile keeps the corner button box clear of the device's top edge", () => 
 
   // The button is 40px tall.
   expect(buttonTop + 40).toBeLessThanOrEqual(deviceTop);
+});
+
+const dropNotices = (html: string) => html.match(/<div aria-live="polite" style="([^"]*)"/)?.[1];
+
+test("mobile keeps app drop notices above the controls bar", () => {
+  const bottom = Number(dropNotices(render(375))?.match(/bottom:(\d+)px/)?.[1]);
+
+  // The bar sits on the panel's 8px bottom padding.
+  expect(bottom).toBeGreaterThanOrEqual(8 + STREAM_CONTROLS_HEIGHT);
+});
+
+test("app drop notices stay out of the device toaster's bottom-right corner", () => {
+  for (const width of [375, 1280]) {
+    const style = dropNotices(render(width));
+    expect(style).toContain("left:16px");
+    expect(style).not.toContain("right:");
+  }
+  expect(dropNotices(render(1280))).toContain("bottom:16px");
 });

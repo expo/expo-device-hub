@@ -22,10 +22,15 @@ type Notice = { deviceId: string; title: string; body?: string; details?: string
 // contexts, and the Hub also runs on LAN http origins.
 let nextNoticeId = 0;
 
+/**
+ * `bottom` is the notice stack's distance from the panel's bottom edge, in pixels. Set it
+ * above any bar at the bottom of the panel, so the notices do not cover its buttons.
+ */
 export function useAppDrop(
   backend: DeviceClient["appInstall"],
   enabled: boolean,
   deviceId: string,
+  { bottom = 16 }: { bottom?: number } = {},
 ) {
   const queue = useRef(Promise.resolve());
   const [over, setOver] = useState<string | null>(null);
@@ -133,8 +138,9 @@ export function useAppDrop(
           aria-live="polite"
           style={{
             position: "absolute",
-            bottom: 16,
-            right: 16,
+            bottom,
+            // Left, not right: the device toaster uses the bottom-right corner.
+            left: 16,
             zIndex: 11,
             width: "min(320px,90%)",
             display: "grid",
