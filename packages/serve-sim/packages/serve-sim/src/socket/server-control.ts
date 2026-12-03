@@ -1,5 +1,6 @@
+import { isLoopbackHostHeader } from "../host-allowlist";
 import { messageToString, requestHost, type SseRequestHandler } from "./control-utils";
-import { isLoopbackHost, isWebOrigin, originMatches } from "../middleware-utils";
+import { isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
 import type { StreamSettings } from "../stream-settings";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
@@ -331,7 +332,7 @@ function wireExecSocket(
     if (
       action.startsWith("keychain.") &&
       (!opts.allowKeychainControls?.() ||
-        !isLoopbackHost(new URL(request.url).hostname) ||
+        !isLoopbackHostHeader(request.headers.get("host")) ||
         !isSameOriginRequest(upgradeAuthHeaders(request)))
     ) {
       send({ id, error: "Keychain Controls are available only in a local preview." });

@@ -95,7 +95,7 @@ import {
 } from "./devicekit-chrome";
 import { serveDeviceKitModelAsset } from "./devicekit-model";
 import { validatePanelRoute } from "./panel-route";
-import { isAllowedHost, refusedHostMessage } from "./host-allowlist";
+import { isAllowedHost, isLoopbackHostHeader, refusedHostMessage } from "./host-allowlist";
 import { createExecWebSocketHandler, type UiRequestHandler } from "./socket/server-control";
 import { crashRuntime } from "./crash/runtime";
 import { handleCrashesRequestAfter, handleCrashReportRequest } from "./crash/routes";
@@ -124,6 +124,7 @@ import {
   PasteboardUnavailableError,
   readSimPasteboardResult,
 } from "./sim-pasteboard-reader";
+import { isCapabilityEnabled } from "./launch-manager";
 import { createCapabilitySession } from "./capability-session";
 import { keychainCapability, locateKeychainDylib } from "./sim-keychain";
 import { PasteboardCopyTimeoutError, cleanupWarningOf } from "./sim-pasteboard-copy";
@@ -2017,11 +2018,13 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   // An embedder that cannot attest its mount leaves any existing helper with its owner.
   const keychainOption = options?.keychain ?? (allowKeychainControls() ? true : undefined);
   const keychainAvailable = locateKeychainDylib() !== null;
-  const keychainAdvertised = () =>
+  const keychainAdvertised = (udid: string, host: SimReq["headers"]["host"]) =>
     allowKeychainControls() &&
+    isLoopbackHostHeader(host) &&
     keychainOption !== undefined &&
     keychainOption !== false &&
-    keychainAvailable;
+    keychainAvailable &&
+    (keychainOption !== "unmanaged" || isCapabilityEnabled(udid, keychainCapability.name));
   const keychain =
     keychainOption === undefined ||
     keychainOption === "unmanaged" ||
@@ -2307,7 +2310,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
             shareUrl,
             disableShare,
             policy?.device,
-            keychainAdvertised(),
+            keychainAdvertised(remoteState.device, req.headers.host),
           ),
         );
         const configScript = `<script>window.__SIM_PREVIEW__=${config}</script>`;
@@ -2788,7 +2791,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
-                keychainAdvertised(),
+                keychainAdvertised(remoteState.device, req.headers.host),
               )
             : null,
         ),
@@ -3144,7 +3147,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
-                keychainAdvertised(),
+                keychainAdvertised(remoteState.device, req.headers.host),
               )
             : null,
         );

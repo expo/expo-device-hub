@@ -215,6 +215,37 @@ test("unmanaged keychain actions leave setup to the owning process", async () =>
   }
 });
 
+test("an unmanaged preview advertises its device owner's enabled helper", async () => {
+  const state = useTempStateDir();
+  const forget = recordState(UDID, process.pid, 3200);
+  const shims = installShims({
+    xcrun: `#!/bin/sh
+printf '%s\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Booted" }] } })}'
+`,
+  });
+  const enabled = spyOn(launchManager, "isCapabilityEnabled").mockReturnValue(false);
+  const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+  const middleware = simMiddleware({ ...OPTIONS, device: UDID, keychain: "unmanaged" });
+  const api = async (host: string) => {
+    const reply = await middleware(new Request(`http://${host}/api`, { headers: { Host: host } }));
+    expect(reply?.status).toBe(200);
+    return (await reply!.json()).keychain;
+  };
+  try {
+    expect(await api("127.0.0.1:3200")).toBeUndefined();
+    enabled.mockReturnValue(true);
+    expect(await api("127.0.0.1:3200")).toBe(true);
+    expect(await api("192.0.2.15:3200")).toBeUndefined();
+  } finally {
+    await middleware.dispose();
+    enabled.mockRestore();
+    dylib.mockRestore();
+    shims.restore();
+    forget();
+    state.restore();
+  }
+});
+
 test("a failed preview setup refuses actions during backoff and recovers after a retry", async () => {
   const state = useTempStateDir();
   const forget = recordState(UDID, process.pid, 3200);

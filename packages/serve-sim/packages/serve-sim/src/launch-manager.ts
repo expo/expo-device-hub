@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
-import { basename } from "path";
+import { basename, isAbsolute } from "path";
 import {
   capabilitiesToApply,
   capabilityDefinition,
@@ -667,7 +667,12 @@ export async function configureCapability(
       const owner = state?.capabilities[definition.name]?.ownerPid;
       if (state && owner != null && owner !== ownerPid) {
         // The original owner keeps its record, including when a reboot cleared launchd.
-        if (enabled && !(await isCapabilityArmed(udid, definition.name))) {
+        if (
+          enabled &&
+          !(await isCapabilityArmed(udid, definition.name, {}, simctl, {
+            preserveForeignLoader: true,
+          }))
+        ) {
           await publishLaunchState(udid, state);
         }
         onPreservedOwner?.(owner);
@@ -1024,6 +1029,7 @@ export async function isCapabilityArmed(
   name: string,
   expectedEnv: Record<string, string> = {},
   read: (args: string[]) => Promise<string> = simctl,
+  { preserveForeignLoader = false }: { preserveForeignLoader?: boolean } = {},
 ): Promise<boolean> {
   const capability = readLaunchState(udid)?.capabilities[name];
   if (
@@ -1056,8 +1062,11 @@ export async function isCapabilityArmed(
   const inserts = insertEnv.split(":");
   const needsStartupInsert =
     capability.loadPhase === "startup" || capability.loadPhase === "startupAndDeferred";
-  return (
-    inserts.includes(capabilityLoaderPath()) &&
-    (!needsStartupInsert || inserts.includes(capability.dylib))
-  );
+  const hasLoader =
+    inserts.includes(capabilityLoaderPath()) ||
+    (preserveForeignLoader &&
+      inserts.some(
+        (entry) => isAbsolute(entry) && isCapabilityLoaderPath(entry) && existsSync(entry),
+      ));
+  return hasLoader && (!needsStartupInsert || inserts.includes(capability.dylib));
 }
