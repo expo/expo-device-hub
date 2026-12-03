@@ -2,4 +2,4 @@
 "@expo/serve-sim": minor
 ---
 
-Add `capabilities.list` and `capabilities.set` controls to turn clipboard and keychain capabilities off or on while a preview runs.
+Add `capabilities.list` and `capabilities.set` to switch Clipboard and local Keychain on a running preview.

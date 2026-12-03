@@ -2,4 +2,4 @@
 "expo-device-hub": minor
 ---
 
-Add `capabilities.list` and `capabilities.set` controls to turn clipboard and keychain capabilities off or on while a preview runs.
+Let Hub Controls clients switch Clipboard and local Keychain for a running Simulator preview.

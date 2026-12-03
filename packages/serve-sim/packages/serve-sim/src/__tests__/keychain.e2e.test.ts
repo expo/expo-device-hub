@@ -850,10 +850,20 @@ describeOrSkip("keychain round trip", () => {
 
       const requests = join(dataContainer(), "tmp", "serve-sim-keychain", "requests");
       terminate();
-      const result = await call(7, "keychain.set", { bundleId: APP, values: { [KEY]: "must-not-queue" } }, 1);
+      const result = await call(
+        9,
+        "keychain.set",
+        { bundleId: APP, values: { [KEY]: "must-not-queue" } },
+        1,
+      );
       expect(result.stderr).toContain("did not answer");
       expect(readdirSync(requests)).toEqual([]);
-      await call(8, "keychain.delete", { bundleId: APP, keys: [KEY], format: "generic-password", service: "fixture" }, 1);
+      await call(
+        10,
+        "keychain.delete",
+        { bundleId: APP, keys: [KEY], format: "generic-password", service: "fixture" },
+        1,
+      );
       expect(readdirSync(requests)).toEqual([]);
     } finally {
       await messages.return?.();

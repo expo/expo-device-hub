@@ -167,11 +167,15 @@ export function createCapabilitySession(
     const previous = devices.get(udid);
     // A background recheck must share setup while a requested change is applying.
     if (changes.has(udid) && previous) return previous.work;
-    return applySetup(udid, force, wanted(udid));
+    return applySetup(udid, wanted(udid), { force });
   }
 
   // A reboot or an explicit change skips backoff and runs after any pending setup.
-  function applySetup(udid: string, force: boolean, want: boolean): Promise<void> {
+  function applySetup(
+    udid: string,
+    want: boolean,
+    { force = false, cacheFailure = true }: { force?: boolean; cacheFailure?: boolean } = {},
+  ): Promise<void> {
     if (!force && now() < (failures.get(udid)?.retryAt ?? 0)) return Promise.resolve();
     const previous = devices.get(udid);
     // Disable removes setup after admitted operations drain. Polling and preparation may still
@@ -211,11 +215,13 @@ export function createCapabilitySession(
       },
       (error) => {
         if (devices.get(udid) === entry) devices.delete(udid);
-        const previousDelayMs = failures.get(udid)?.delayMs;
-        const delayMs = previousDelayMs
-          ? Math.min(RETRY_MAX_MS, 2 * previousDelayMs)
-          : RETRY_MIN_MS;
-        failures.set(udid, { retryAt: now() + delayMs, delayMs, error });
+        if (cacheFailure) {
+          const previousDelayMs = failures.get(udid)?.delayMs;
+          const delayMs = previousDelayMs
+            ? Math.min(RETRY_MAX_MS, 2 * previousDelayMs)
+            : RETRY_MIN_MS;
+          failures.set(udid, { retryAt: now() + delayMs, delayMs, error });
+        }
         throw error;
       },
     );
@@ -257,7 +263,8 @@ export function createCapabilitySession(
         // Action failures remain with their callers and do not prevent disabling.
         if (!value) await Promise.allSettled(operations.get(udid) ?? []);
         if (disposed) throw new Error(`The ${definition.name} session has ended.`);
-        await applySetup(udid, true, value);
+        // A failed toggle keeps the old choice. Its next setup check can retry immediately.
+        await applySetup(udid, value, { force: true, cacheFailure: false });
         choices.set(udid, value);
       } finally {
         changes.delete(udid);

@@ -849,9 +849,9 @@ normal expiry ([LLP 0020](0020-serve-sim-keychain.explainer.md)).
 
 `capabilities.list` takes `{udid}`. Both actions return `{capabilities: [{name, enabled}]}`.
 `enabled` requires both permission from this server and setup in the device launch state.
-A capability disabled at startup stays off. An unmanaged capability is omitted. Attempts to
-enable a startup-disabled capability or change an unmanaged one return a nonzero `exitCode`
-and `stderr` [observed: `createCapabilityController` in `src/capability-session.ts`,
+Clipboard follows the usual Controls policy. Keychain is listed and can be switched only in a local
+preview that permits Keychain actions. A capability disabled at startup stays off. An unmanaged capability is omitted. A refused
+switch returns a nonzero `exitCode` and `stderr` [observed: `createCapabilityController` in `src/capability-session.ts`,
 `capabilityReply` in `src/host-actions.ts`].
 
 ### Action catalog

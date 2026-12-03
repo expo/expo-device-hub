@@ -225,6 +225,7 @@ describe("capability session, through the clipboard capability", () => {
       expect(readLaunchState(UDID)).toEqual(originalState);
       expect(readFileSync(config, "utf8")).toBe(originalConfig);
       expect(JSON.parse(readFileSync(launchEnv, "utf8"))).toEqual(JSON.parse(originalEnv));
+      await clipboard.prepare(UDID);
 
       // The disable hook runs after withdrawal. A second launch update would fail here.
       prepare.mockImplementationOnce(async () => {
