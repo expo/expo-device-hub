@@ -1,4 +1,5 @@
 import { type ControlSocket } from "./control-socket";
+import { TRANSPORT_ERRORS } from "./transport-errors";
 /**
  * One-shot requests over the serve-sim middleware's **exec-ws** control socket,
  * mirroring the serve-sim client's `utils/exec.ts` (serve-sim #136).
@@ -166,7 +167,7 @@ export async function runHostAction(
 // Transport failures use these exact messages (see execWsRequest); anything
 // else came back from the server as an `{id, error}` reply.
 function isActionRejection(message: string): boolean {
-  return !["exec-ws timeout", "exec-ws error", "exec-ws closed"].includes(message);
+  return !TRANSPORT_ERRORS.includes(message);
 }
 
 /**

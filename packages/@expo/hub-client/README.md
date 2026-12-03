@@ -559,7 +559,10 @@ Each install uses its own connection to the server, so it keeps running when the
 switches to another device.
 
 `describeUploadError(name, "app", error.message)` turns a rejected install into a title, a
-short body and optional full details, the same text the serve-sim preview shows. The format
+short body and optional full details, the same text the serve-sim preview shows. When the
+connection to the server closes, the host can still finish the install, so the text says to
+check the device before a retry. Pass `false` as a fourth argument when the error came before
+`progress(null)`, that is, before the install request was sent. The format
 checks (`isAppArchiveName`, `isUnsupportedAppArchive`) and their messages
 (`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`) are exported too, so a drop target can
 refuse a file before it uploads.
