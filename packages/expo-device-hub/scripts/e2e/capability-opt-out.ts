@@ -67,7 +67,6 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
       "ios",
       "--single-device",
       udid,
-      "--require-token",
       ...flags,
     ],
     {
@@ -79,15 +78,15 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
         // Exercise the fallback decision without relying on pbpaste to fail on a given runtime.
         SERVE_SIM_SKIP_PBPASTE: "1",
       },
-      stdout: "ignore", // The CLI prints its session token.
+      stdout: "ignore",
       stderr: "inherit",
     },
   );
   try {
-    const { url, token } = await waitForHub(hub, hubStateDir);
-    assert(token, "The Hub did not publish an authentication token");
+    const { url } = await waitForHub(hub, hubStateDir);
     const preview = new URL("/vendor/serve-sim/", url);
-    const headers = { Authorization: `Bearer ${token}`, Origin: preview.origin };
+    // Keychain setup defaults on only in a local preview without a Hub session token.
+    const headers = { Origin: preview.origin };
     // The device-start route waits for capability setup before it publishes the preview.
     const start = await fetch(new URL("grid/api/start", preview), {
       method: "POST",
@@ -96,7 +95,11 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
       signal: AbortSignal.timeout(120_000),
     });
     assert.deepEqual(await start.json(), { ok: true });
-    const { device: previewDevice, keychain } = await fetch(new URL("api", preview), {
+    const {
+      device: previewDevice,
+      execToken,
+      keychain,
+    } = await fetch(new URL("api", preview), {
       headers,
       // The first config read also looks up the Simulator and its DeviceKit profile.
       signal: AbortSignal.timeout(30_000),
@@ -129,7 +132,8 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
       assert.notEqual(loaderConfig(), configPath, "Disabled preview published a loader config");
       assert.deepEqual(hubInserts(), [], "Disabled preview inserted bundled libraries");
       console.log("Hub opt-outs: opening the preview did not register either helper");
-      await verifyDisabledRequests(preview, token);
+      assert(typeof execToken === "string" && execToken.length > 0, "Missing Controls token");
+      await verifyDisabledRequests(preview, execToken);
     } else {
       assert.equal(loaderConfig(), configPath, "Default preview did not publish its loader config");
       const loader = "vendor/serve-sim/dist/capability-loader/libServeSimCapabilityLoader.dylib";
@@ -152,8 +156,8 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
   assert.deepEqual(hubInserts(), [], "Hub left bundled libraries inserted after shutdown");
 }
 
-async function verifyDisabledRequests(preview: URL, token: string): Promise<void> {
-  const headers = { Authorization: `Bearer ${token}`, Origin: preview.origin };
+async function verifyDisabledRequests(preview: URL, execToken: string): Promise<void> {
+  const headers = { Authorization: `Bearer ${execToken}`, Origin: preview.origin };
   const clipboardError = "Clipboard reader is off on this server, by --disable clipboard.";
   const keychainError = "The keychain capability is off on this server.";
   type Reply = { id: number; exitCode: number; stderr: string };
@@ -170,7 +174,9 @@ async function verifyDisabledRequests(preview: URL, token: string): Promise<void
 
     const controls = new URL("exec-ws", preview);
     controls.protocol = "ws:";
-    const connection = new WebSocket(controls, `serve-sim.token.${token}`);
+    const connection = new WebSocket(controls, `serve-sim.token.${execToken}`, {
+      origin: preview.origin,
+    });
     socket = connection;
     const responses = new Promise<Map<number, Reply>>((resolve, reject) => {
       const replies = new Map<number, Reply>();
