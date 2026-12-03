@@ -2,6 +2,7 @@ import { raiseH264OfferLevel } from "./webrtc-sdp-level";
 import { startPlaybackStallWatchdog, type PlaybackStallWatchdog } from "./playback-stall-watchdog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readStatsBeforeDeadline } from "./bounded-webrtc-stats";
+import { randomId } from "./random-id";
 
 import {
   type WebRtcCodec,
@@ -135,15 +136,6 @@ export async function videoRtpArriving(pc: RTCPeerConnection | null): Promise<bo
   } catch {
     return false;
   }
-}
-
-function createSessionId(): string {
-  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /** Negotiate and maintain a recv-only serve-sim / serve-emu WebRTC stream. */
@@ -302,7 +294,7 @@ export function useWebRtcStream({
       setStream(null);
       setStatsConnection(null);
       setError("WebRTC is not supported by this browser.");
-      setFailure({ sessionId: createSessionId(), kind: "permanent" });
+      setFailure({ sessionId: randomId(), kind: "permanent" });
       return;
     }
 
@@ -321,7 +313,7 @@ export function useWebRtcStream({
     let firstFrameGraceUsed = false;
     let firstFrameGeneration = 0;
     const lifecycleController = new AbortController();
-    const sessionId = createSessionId();
+    const sessionId = randomId();
     const servers = iceServers?.length ? iceServers : DEFAULT_ICE_SERVERS;
     setStream(null);
     setFailure(null);
