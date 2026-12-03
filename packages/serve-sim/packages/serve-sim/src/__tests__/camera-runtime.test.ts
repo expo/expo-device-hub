@@ -201,3 +201,14 @@ test("a running helper with the current protocol is reused", async () => {
   expect(calls.stopped).toEqual([]);
   expect(calls.spawned).toEqual([]);
 });
+
+test("--build rebuilds and replaces a running helper", async () => {
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, protocol: 3, source: "webcam", mirror: "auto" },
+  });
+  await capability.setEnabled({ ...enableImage, options: { forceBuild: "1" } });
+  expect(calls.builds).toBe(1);
+  expect(calls.stopped).toEqual([4000]);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "webcam", arg: undefined }]);
+});
