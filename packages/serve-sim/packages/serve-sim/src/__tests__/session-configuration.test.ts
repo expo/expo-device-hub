@@ -160,6 +160,32 @@ describe("prepared process session configuration", () => {
     expect(calls).toBe(0);
   });
 
+  test("keeps the preview gated until the resident owner finishes configuration", async () => {
+    const { middleware } = await host(async () => {}, {
+      device: DEVICE,
+      prepareForAdoption: true,
+    });
+    const eventLog = () =>
+      middleware(
+        new Request(`http://127.0.0.1:3200/api/event-log?device=${DEVICE}`, {
+          headers: { Authorization: "Bearer owner-token" },
+        }),
+      );
+    try {
+      const finish = await middleware.configureSession(configuration, undefined, async () => {});
+      expect(finish).toBeFunction();
+      const gated = await eventLog();
+      expect(gated?.status).toBe(503);
+      await gated?.text();
+      finish?.();
+      const opened = await eventLog();
+      expect(opened?.status).toBe(200);
+      await opened?.text();
+    } finally {
+      await middleware.dispose();
+    }
+  });
+
   test("adoption without a restriction retains normal multi-device behavior", async () => {
     const { configure, middleware } = await host(async () => {}, {
       device: DEVICE,

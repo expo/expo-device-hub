@@ -8,6 +8,7 @@ import {
   checkResidentEgress,
   startResidentEgress,
   publishResidentEgressPolicyUnlocked,
+  reclaimResidentEgress,
   residentEgress,
   readResidentEgressPolicy,
   type EgressPolicy,
@@ -71,9 +72,8 @@ export async function requiredEgressStartup(
   assertActive: () => void,
 ): Promise<SimulatorBootIdentity | null> {
   assertActive();
-  const existing = residentEgress(udid);
   if (policy === undefined) {
-    if (existing)
+    if (residentEgress(udid) && !(await reclaimResidentEgress(udid)))
       throw new Error(
         "Resident egress startup requires an explicit --enable egressGuard or --disable egressGuard choice.",
       );
@@ -92,13 +92,19 @@ export async function checkResidentEgressBoot(
     return null;
   }
   udid = udid.toUpperCase();
-  return withLaunchStateLock(udid, async () => {
-    const guard = await checkResidentEgress(udid);
-    const boot = guard.resident!.boot!;
-    if (expected && (boot.pid !== expected.pid || boot.startedAt !== expected.startedAt))
-      throw new Error(`Simulator boot changed on ${udid}`);
-    return { ...boot };
-  });
+  return withLaunchStateLock(udid, () => checkResidentEgressBootUnlocked(udid, expected));
+}
+
+/** Requires the device lock. */
+export async function checkResidentEgressBootUnlocked(
+  udid: string,
+  expected?: SimulatorBootIdentity,
+): Promise<SimulatorBootIdentity> {
+  const guard = await checkResidentEgress(udid);
+  const boot = guard.resident.boot!;
+  if (expected && (boot.pid !== expected.pid || boot.startedAt !== expected.startedAt))
+    throw new Error(`Simulator boot changed on ${udid}`);
+  return { ...boot };
 }
 
 async function compatibleEgressAdoption(
@@ -137,23 +143,28 @@ export async function preflightEgressAdoption(
         );
     });
   }
-  await withLaunchStateLock(udid, () => compatibleEgressAdoption(udid, requested, ownerPid));
+  await withLaunchStateLock(udid, () => {
+    if (preparedDevice !== udid && (requested !== undefined || residentEgress(udid)))
+      throw new Error("Resident adoption requires the prepared Simulator; use a cold start");
+    return compatibleEgressAdoption(udid, requested, ownerPid);
+  });
 }
 
 export async function requiredEgressAdoption(
   udid: string,
   policy: EgressPolicy | undefined,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<SimulatorBootIdentity | undefined> {
   udid = udid.toUpperCase();
   try {
-    await withLaunchStateLock(udid, async () => {
+    return await withLaunchStateLock(udid, async () => {
       signal.throwIfAborted();
       const requested = await compatibleEgressAdoption(udid, policy, process.pid);
       signal.throwIfAborted();
       if (requested === undefined) return;
       await publishResidentEgressPolicyUnlocked(udid, requested.policy, requested.guard);
       signal.throwIfAborted();
+      return { ...requested.guard.resident.boot! };
     });
   } catch (error) {
     // The private owner keeps its generic response; retain policy and cleanup causes for the operator.

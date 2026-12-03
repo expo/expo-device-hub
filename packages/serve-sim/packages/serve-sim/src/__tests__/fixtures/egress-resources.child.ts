@@ -3,11 +3,8 @@ import * as fileSystem from "node:fs";
 import { execFile as execFileCallback, execFileSync } from "node:child_process";
 
 import { promisify } from "node:util";
-
 import * as simctlModule from "../../simctl";
-
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-
 import {
   existsSync,
   copyFileSync,
@@ -22,49 +19,32 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-
 import { fileURLToPath } from "node:url";
-
 import { dirname, join } from "node:path";
-
 import * as config from "../../capability-config";
-
 import { readLaunchState, writeLaunchState } from "../../launch-state";
-
-import { releaseLaunchState } from "../../launch-manager";
-
+import { launchApp, releaseLaunchState } from "../../launch-manager";
 import { useTempStateDir, withShimsAsync } from "../helpers";
 
-const work = mkdtempSync("/tmp/serve-sim-egress-resources-");
-
+const work = mkdtempSync(join(tmpdir(), "serve-sim-egress-resources-"));
 const source = join(work, "capability-loader"),
   native = join(work, "egress-guard");
-
 const bootFile = join(work, "boot.json");
 const processIdentityFile = join(work, "process-identity.json");
 
 const failingSet = join(work, "failing-set");
-
 const pauseBoot = join(work, "pause-boot"),
   enteredBoot = join(work, "entered-boot");
-
 const udid = "11111111-1111-4111-8111-111111111111";
-
 mkdirSync(source);
-
 mkdirSync(native);
-
 writeFileSync(
   join(source, "libServeSimCapabilityLoader.dylib"),
   "loader fixture, not a native image",
 );
-
 writeFileSync(join(native, "libServeSimEgressGuard.dylib"), "guard fixture, not a native image");
-
 const originalFixtureDirectory = process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY;
-
 process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY = work;
-
 for (const [target, fixture] of [
   ["serve-sim-egress-boot-identity", new URL("./egress-boot-fixture.cjs", import.meta.url)],
   ["serve-sim-egress-control", new URL("./egress-control-fixture.cjs", import.meta.url)],
@@ -73,22 +53,18 @@ for (const [target, fixture] of [
   copyFileSync(fixture, join(native, target));
   chmodSync(join(native, target), 0o500);
 }
-
 const executeCheck = promisify(execFileCallback);
-
 const originalSimctl = simctlModule.simctl;
-
 mock.module("../../simctl", () => ({
   ...simctlModule,
   simctl: async (args: string[], options?: number) => {
-    if (args[0] === "spawn") {
+    if (args[0] === "spawn" && args[2] !== "launchctl") {
       const result = await executeCheck(args[2]!, args.slice(3), { encoding: "utf8" });
       return result.stdout;
     }
     return originalSimctl(args, options);
   },
 }));
-
 mock.module("../../capability-config", () => ({
   ...config,
   capabilityLoaderDir: () => source,
@@ -100,7 +76,6 @@ mock.module("../../capability-config", () => ({
     );
   },
 }));
-
 const {
   prepareResidentEgress,
   reclaimResidentEgress,
@@ -110,9 +85,7 @@ const {
   publishResidentEgressPolicy,
   verifyResidentEgressPolicy,
 } = await import("../../egress-resources");
-
 let state: ReturnType<typeof useTempStateDir>;
-
 beforeEach(() => {
   state = useTempStateDir();
   writeFileSync(bootFile, "null");
@@ -148,6 +121,47 @@ test("required startup prepares, boots and verifies policy as one transaction", 
     expect(boot).toEqual(readLaunchState(udid)!.capabilities.egressGuard!.resident!.boot!);
   });
   await verifyResidentEgressPolicy(udid, "block");
+});
+
+test("startup reserves the proved policy before a second process can change it", async () => {
+  const log = join(state.dir, "competing-startup");
+  const resources = fileURLToPath(new URL("../../egress-resources.ts", import.meta.url));
+  const competitor = () =>
+    executeCheck(
+      process.execPath,
+      [
+        "-e",
+        `await (await import(${JSON.stringify(resources)})).startResidentEgress(${JSON.stringify(udid)}, "passthrough", () => {});`,
+      ],
+      { timeout: 5000 },
+    );
+
+  await withShimsAsync(
+    {
+      xcrun: bootShim(log, "own", { pid: process.pid, startedAt: "1720000000:42" }),
+    },
+    async () => {
+      await startResidentEgress(udid, "block", () => {});
+      await expect(competitor()).rejects.toThrow("belongs to another session");
+      await verifyResidentEgressPolicy(udid, "block");
+      expect(readLaunchState(udid)?.sessionPids).toEqual([process.pid]);
+      const stateModule = fileURLToPath(new URL("../../state.ts", import.meta.url));
+      await executeCheck(
+        process.execPath,
+        [
+          "-e",
+          `const { inProcessServeSimState, writeServeSimState } = await import(${JSON.stringify(stateModule)}); writeServeSimState(inProcessServeSimState(${JSON.stringify(udid)}, 3200, "/", "127.0.0.1"));`,
+        ],
+        { timeout: 5000 },
+      );
+
+      expect(releaseLaunchState(udid, process.pid)).toBe(true);
+      await competitor();
+      await verifyResidentEgressPolicy(udid, "passthrough");
+    },
+  );
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  expect(calls.filter((line) => JSON.parse(line).args[1] === "boot")).toHaveLength(1);
 });
 
 test.each([false, true])(
@@ -387,8 +401,61 @@ test("transaction reuses a live boot and publishes the requested policy without 
   await verifyResidentEgressPolicy(udid, "block");
 });
 
+test("right-panel policy actions require current ownership and never enroll a device", async () => {
+  const { runHostActionAsync } = await import("../../host-actions");
+  const action = (name: string, enabled?: boolean) =>
+    runHostActionAsync(
+      {
+        action: name,
+        params: { udid, ...(enabled === undefined ? {} : { enabled }) },
+      },
+      "unused",
+    );
+  expect(JSON.parse((await action("egress.status")).stdout)).toEqual({ available: false });
+  expect((await action("egress.set", true)).exitCode).toBe(1);
+  expect(readLaunchState(udid)).toBeNull();
+  await prepareResidentEgress(udid, "passthrough");
+  await withShimsAsync({ xcrun: bootShim(join(state.dir, "panel-boot")) }, async () => {
+    await bootPreparedResidentEgress(udid);
+  });
+  const enrolled = readLaunchState(udid)!;
+  const page = enrolled.capabilities.egressGuard!.env!.SERVE_SIM_EGRESS_POLICY_FILE!;
+  const before = readFileSync(page);
+  expect((await action("egress.set", true)).stderr).toContain("does not own");
+  expect(readFileSync(page)).toEqual(before);
+  writeLaunchState(udid, { ...enrolled, sessionPids: [process.pid] });
+  expect(JSON.parse((await action("egress.status")).stdout)).toEqual({
+    available: true,
+    enabled: false,
+  });
+  expect(JSON.parse((await action("egress.set", true)).stdout)).toEqual({
+    available: true,
+    enabled: true,
+  });
+  expect(JSON.parse((await action("egress.set", false)).stdout)).toEqual({
+    available: true,
+    enabled: false,
+  });
+  const shared = readLaunchState(udid)!;
+  const unchanged = readFileSync(page);
+  writeLaunchState(udid, { ...shared, sessionPids: [process.pid, process.ppid] });
+  expect((await action("egress.set", true)).stderr).toContain("another session");
+  expect((await action("egress.status")).exitCode).toBe(1);
+  expect(readFileSync(page)).toEqual(unchanged);
+  writeLaunchState(udid, shared);
+  writeFileSync(join(work, "failing-check"), "fail");
+  expect((await action("egress.set", true)).exitCode).toBe(1);
+  expect(readLaunchState(udid)!.capabilities.egressGuard!.resident).toEqual(
+    enrolled.capabilities.egressGuard!.resident,
+  );
+  await expect(
+    runHostActionAsync({ action: "egress.set", params: { udid: "all", enabled: true } }, "unused"),
+  ).rejects.toThrow("simulator udid");
+  await expect(
+    runHostActionAsync({ action: "egress.set", params: { udid, enabled: "true" } }, "unused"),
+  ).rejects.toThrow();
+});
 afterEach(() => state.restore());
-
 afterAll(() => {
   mock.restore();
   if (originalFixtureDirectory === undefined) delete process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY;
@@ -471,6 +538,36 @@ test("valid page and native identity cannot hide a missing startup record", asyn
   expect(existsSync(config.capabilityConfigPath(udid))).toBe(false);
 });
 
+test("middleware observes a matching resident boot without issuing another boot", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+  await bootFixture();
+  const nativeLog = join(state.dir, "middleware-calls");
+  const { withShimsAsync } = await import("../helpers");
+  const { startDeviceInProcess } = await import("../../middleware");
+  await withShimsAsync(
+    {
+      xcrun: `#!/usr/bin/env node
+const fs=require('fs'),args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(nativeLog)},JSON.stringify(args)+'\\n');
+if(args[1]==='bootstatus') process.exit(42);
+console.log(JSON.stringify({devices:{}}));
+`,
+    },
+    async () => {
+      await expect(startDeviceInProcess(udid, 12345, "/")).rejects.toThrow();
+    },
+  );
+  const calls = readFileSync(nativeLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as string[]);
+  expect(calls.some((args) => args[1] === "boot")).toBe(false);
+  expect(calls.some((args) => args[1] === "bootstatus")).toBe(true);
+  expect(
+    calls.filter((args) => args[1] === "bootstatus").every((args) => !args.includes("-b")),
+  ).toBe(true);
+});
+
 test("another live session cannot change resident policy", async () => {
   await prepareResidentEgress(udid, "passthrough");
   writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
@@ -506,6 +603,320 @@ test("corrupt ownership metadata prevents enrollment even without an existing gu
   await expect(prepareResidentEgress(udid, "block")).rejects.toThrow("ownership");
   expect(readFileSync(file, "utf8")).toBe("{");
   expect(existsSync(config.capabilityConfigPath(udid))).toBe(false);
+});
+
+test("a replacement boot during the wait cannot run callbacks or publish ready", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+  await bootFixture();
+  const { withShimsAsync } = await import("../helpers");
+  const { startDeviceInProcess } = await import("../../middleware");
+  const { stateFileForDevice } = await import("../../state");
+  let applied = false;
+  await withShimsAsync(
+    {
+      xcrun: `#!/usr/bin/env node
+if(process.argv[3]==='bootstatus') require('fs').writeFileSync(${JSON.stringify(bootFile)},JSON.stringify({pid:1234,startedAt:'1720000001:42'}));
+`,
+    },
+    async () => {
+      await expect(
+        startDeviceInProcess(udid, 12345, "/", undefined, undefined, async () => {
+          applied = true;
+        }),
+      ).rejects.toThrow("boot changed");
+    },
+  );
+  expect(applied).toBe(false);
+  expect(existsSync(stateFileForDevice(udid))).toBe(false);
+});
+
+for (const replacement of ["before-callback", "during-callback", "none"] as const) {
+  test(`resident startup brackets callback execution with boot identity checks: ${replacement}`, async () => {
+    await prepareResidentEgress(udid, "passthrough");
+    writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+    await bootFixture();
+    const device = await import("../../device");
+    const { startDeviceInProcess } = await import("../../device-lifecycle");
+    const { stateFileForDevice } = await import("../../state");
+    const originalBoot = device.bootDevice;
+    const changeBoot = () => {
+      writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000001:42" }));
+    };
+    const boot = spyOn(device, "bootDevice").mockImplementation(async (target, options) => {
+      await originalBoot(target, options);
+      if (replacement === "before-callback") changeBoot();
+    });
+    let applied = false;
+    try {
+      await withShimsAsync({ xcrun: bootShim(join(state.dir, "callback-boot")) }, async () => {
+        const started = startDeviceInProcess(udid, 12345, "/", undefined, undefined, async () => {
+          applied = true;
+          if (replacement === "during-callback") changeBoot();
+        });
+        if (replacement === "none") await started;
+        else await expect(started).rejects.toThrow("boot changed");
+      });
+      expect(applied).toBe(replacement !== "before-callback");
+      expect(existsSync(stateFileForDevice(udid))).toBe(replacement === "none");
+    } finally {
+      boot.mockRestore();
+    }
+  });
+}
+
+test("app startup skips launch and native rollback when a replacement follows termination", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  const boot = { pid: 1234, startedAt: "1720000000:42" };
+  writeFileSync(bootFile, JSON.stringify(boot));
+  await bootFixture();
+  const before = readLaunchState(udid);
+  const configBefore = readFileSync(config.capabilityConfigPath(udid));
+  const log = join(state.dir, "app-boot-commands");
+  const error = await withShimsAsync(
+    {
+      xcrun: `#!/usr/bin/env node
+const fs=require('fs'), args=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)},args.join(' ')+'\\n');
+if (args[1]==='terminate') fs.writeFileSync(${JSON.stringify(bootFile)},${JSON.stringify(JSON.stringify({ ...boot, startedAt: "1720000001:42" }))});
+`,
+    },
+    () => launchApp(udid, { bundleId: "com.example.fixture", restart: true, residentBoot: boot }),
+  ).catch((error: unknown) => error);
+  expect(error).toBeInstanceOf(AggregateError);
+  expect((error as AggregateError).errors.map(String)).toEqual([
+    expect.stringContaining("Simulator boot changed"),
+    expect.stringContaining("Skipped launch environment rollback"),
+  ]);
+  expect(readFileSync(log, "utf8").trim().split("\n").at(-1)).toBe(
+    `simctl terminate ${udid} com.example.fixture`,
+  );
+  expect(readLaunchState(udid)).toEqual(before);
+  expect(readFileSync(config.capabilityConfigPath(udid))).toEqual(configBefore);
+});
+
+// Exercise the existing private owner channel, with only the boot/controller executables modeled.
+async function ownerFixture(
+  run: (value: {
+    adopt(policy?: "block" | "passthrough"): Promise<unknown>;
+    configured(): number;
+    ownerFile: string;
+    raw(policy?: "block" | "passthrough"): Promise<Record<string, unknown>>;
+    disconnectDuringPreflight(): Promise<void>;
+  }) => Promise<void>,
+  configure?: (verifyBoot?: () => Promise<void>) => Promise<void | (() => void)>,
+) {
+  const { resolve } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { adoptSession, bootSession, sessionEnvironment, sessionOwnerFile, startSessionOwner } =
+    await import("../../session-owner");
+  const { inProcessServeSimState, stateDir, writeServeSimState } = await import("../../state");
+  const { DEFAULT_STREAM_ENCODER_SETTINGS } = await import("../../stream-settings");
+  let configured = 0;
+  const identity = {
+    version: "fixture",
+    pid: process.pid,
+    device: udid,
+    bootSession: bootSession(),
+    host: "127.0.0.1",
+    port: 3200,
+    stateDirectory: resolve(stateDir()),
+    temporaryDirectory: resolve(tmpdir()),
+    environment: sessionEnvironment(),
+  };
+  const owner = await startSessionOwner(
+    udid,
+    () => identity,
+    async (_configuration, _signal, verifyBoot) => {
+      configured++;
+      return configure?.(verifyBoot);
+    },
+  );
+  writeServeSimState({ ...inProcessServeSimState(udid, 3200), token: "preview-token" });
+  const directory = JSON.parse(readFileSync(sessionOwnerFile(3200), "utf8")).directory;
+  const secret = readFileSync(join(directory, "authority"), "utf8");
+  const configuration = (egressPolicy?: "block" | "passthrough") => ({
+    stream: { transport: "webrtc", codec: "h264", ...DEFAULT_STREAM_ENCODER_SETTINGS },
+    corsOrigins: [],
+    frameAncestors: [],
+    disableShare: false,
+    networkCapture: false,
+    networkCaptureFields: [],
+    egressPolicy,
+  });
+  const { createConnection } = await import("node:net");
+  const connect = () => createConnection(join(directory, "control.sock"));
+  const body = (policy?: "block" | "passthrough") =>
+    JSON.stringify({
+      secret,
+      method: "configure",
+      identity,
+      configuration: configuration(policy),
+    }) + "\n";
+  try {
+    await run({
+      ownerFile: sessionOwnerFile(3200),
+      raw: (policy) =>
+        new Promise((resolve, reject) => {
+          const socket = connect();
+          let data = "";
+          socket.setTimeout(3000, () => socket.destroy(new Error("owner fixture timeout")));
+          socket.on("error", reject);
+          socket.once("connect", () => socket.write(body(policy)));
+          socket.on("data", (chunk) => {
+            data += chunk;
+            if (data.includes("\n")) {
+              const response = JSON.parse(data);
+              socket.once("close", () => resolve(response));
+              socket.destroy();
+            }
+          });
+        }),
+      disconnectDuringPreflight: async () => {
+        writeFileSync(pauseBoot, "pause");
+        const socket = connect();
+        try {
+          await new Promise<void>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("connect", () => {
+              socket.write(body("block"));
+              resolve();
+            });
+          });
+          const deadline = Date.now() + 3000;
+          while (!existsSync(enteredBoot)) {
+            if (Date.now() > deadline) throw new Error("preflight did not enter boot check");
+            await new Promise((r) => setTimeout(r, 5));
+          }
+          const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+          socket.destroy();
+          await closed;
+          // Deliver the peer close before allowing its blocked preflight to resume.
+          await new Promise((r) => setTimeout(r, 20));
+        } finally {
+          socket.destroy();
+          rmSync(pauseBoot, { force: true });
+        }
+        const { withLaunchStateLock } = await import("../../launch-state-lock");
+        await withLaunchStateLock(udid, async () => {});
+      },
+      configured: () => configured,
+      adopt: (egressPolicy) =>
+        adoptSession(udid, "fixture", "127.0.0.1", 3200, {
+          stream: { transport: "webrtc", codec: "h264", ...DEFAULT_STREAM_ENCODER_SETTINGS },
+          corsOrigins: [],
+          frameAncestors: [],
+          disableShare: false,
+          networkCapture: false,
+          networkCaptureFields: [],
+          egressPolicy,
+        }),
+    });
+  } finally {
+    owner.close();
+  }
+}
+
+for (const policy of ["block", "passthrough"] as const) {
+  test(`private ${policy} adoption publishes and self-checks before configuration`, async () => {
+    await prepareResidentEgress(udid, "passthrough");
+    writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+    await bootFixture();
+    const cap = readLaunchState(udid)!.capabilities.egressGuard!;
+    const page = cap.env!.SERVE_SIM_EGRESS_POLICY_FILE!;
+    const configBefore = readFileSync(config.capabilityConfigPath(udid));
+    await ownerFixture(async ({ adopt, configured, ownerFile, raw }) => {
+      await expect(adopt()).rejects.toThrow("explicit");
+      expect(await raw()).toEqual({ ok: false, error: "session_configuration_failed" });
+      expect(existsSync(ownerFile)).toBe(true);
+      await adopt(policy);
+      expect(configured()).toBe(1);
+      expect(existsSync(ownerFile)).toBe(false);
+      await expect(adopt(policy)).rejects.toThrow();
+    });
+    expect(Number(readFileSync(page).readBigUInt64LE(8) & 3n)).toBe(policy === "block" ? 2 : 1);
+    expect(readFileSync(config.capabilityConfigPath(udid))).toEqual(configBefore);
+  });
+}
+
+test("a changed native boot rejects private adoption before consuming authority", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  const boot = { pid: 1234, startedAt: "1720000000:42" };
+  writeFileSync(bootFile, JSON.stringify(boot));
+  await bootFixture();
+  await ownerFixture(async ({ adopt, configured, ownerFile }) => {
+    writeFileSync(bootFile, JSON.stringify({ ...boot, startedAt: "1720000001:42" }));
+    await expect(adopt("block")).rejects.toThrow("boot changed");
+    expect(existsSync(ownerFile)).toBe(true);
+    expect(configured()).toBe(0);
+    writeFileSync(bootFile, JSON.stringify(boot));
+    await adopt("block");
+    expect(configured()).toBe(1);
+    expect(existsSync(ownerFile)).toBe(false);
+  });
+});
+
+test("a replacement during configuration consumes the claim without opening the session", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  const boot = { pid: 1234, startedAt: "1720000000:42" };
+  writeFileSync(bootFile, JSON.stringify(boot));
+  await bootFixture();
+  let finished = false;
+  await ownerFixture(
+    async ({ raw, adopt, configured, ownerFile }) => {
+      expect(await raw("block")).toEqual({ ok: false, error: "session_configuration_failed" });
+      expect(configured()).toBe(1);
+      expect(finished).toBe(false);
+      expect(existsSync(ownerFile)).toBe(false);
+      await expect(adopt("block")).rejects.toThrow();
+    },
+    async (verifyBoot) => {
+      expect(verifyBoot).toBeDefined();
+      await verifyBoot?.();
+      const replacement = { ...boot, startedAt: "1720000001:42" };
+      const state = readLaunchState(udid)!;
+      const guard = state.capabilities.egressGuard!;
+      writeLaunchState(udid, {
+        ...state,
+        capabilities: {
+          ...state.capabilities,
+          egressGuard: { ...guard, resident: { ...guard.resident!, boot: replacement } },
+        },
+      });
+      writeFileSync(bootFile, JSON.stringify(replacement));
+      expect((await checkResidentEgress(udid)).resident.boot).toEqual(replacement);
+      return () => {
+        finished = true;
+      };
+    },
+  );
+});
+
+test("an ordinary uninstrumented owner rejects egress without consuming its normal claim", async () => {
+  await ownerFixture(async ({ adopt, configured, ownerFile }) => {
+    await expect(adopt("block")).rejects.toThrow("No compatible resident");
+    expect(existsSync(ownerFile)).toBe(true);
+    await adopt();
+    expect(configured()).toBe(1);
+    expect(existsSync(ownerFile)).toBe(false);
+  });
+});
+
+test("disconnect during resident compatibility does not consume a claim or publish policy", async () => {
+  await prepareResidentEgress(udid, "passthrough");
+  writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+  await bootFixture();
+  const page = readLaunchState(udid)!.capabilities.egressGuard!.env!.SERVE_SIM_EGRESS_POLICY_FILE!;
+  const before = readFileSync(page);
+  await ownerFixture(async ({ disconnectDuringPreflight, ownerFile, configured, adopt }) => {
+    await disconnectDuringPreflight();
+    expect(existsSync(ownerFile)).toBe(true);
+    expect(configured()).toBe(0);
+    expect(readFileSync(page)).toEqual(before);
+    await adopt("block");
+    expect(configured()).toBe(1);
+    expect(existsSync(ownerFile)).toBe(false);
+  });
 });
 
 test("a foreign exclusive reservation without session PIDs prevents enrollment", async () => {
@@ -584,6 +995,9 @@ if(args[1]==='boot') {
 } else if(args[1]==='bootstatus') {
  if(args.length!==3) process.exit(99);
  if(${JSON.stringify(mode)}==='replace') fs.writeFileSync(${JSON.stringify(bootFile)},JSON.stringify({pid:5678,startedAt:'1720000001:42'}));
+} else if(args[1]==='spawn' && require('path').basename(args[3])==='serve-sim-egress-check') {
+ const child=require('child_process').spawnSync(args[3],args.slice(4),{stdio:'inherit'});
+ process.exit(child.status ?? 99);
 } else process.exit(99);
 `;
 }
@@ -664,7 +1078,6 @@ async function recordedDeadBoot() {
   await child.exited;
   return { pid: child.pid, startedAt: "1720000000:42" };
 }
-
 async function retirementFixture(
   run: (old: NonNullable<ReturnType<typeof readLaunchState>>) => Promise<void>,
 ) {
@@ -717,9 +1130,10 @@ test("a confirmed dead boot can be enrolled again without deleting unrelated fil
 });
 
 test("ordinary startup can clear a confirmed dead enrollment without preparing another one", async () => {
+  const { requiredEgressStartup } = await import("../../egress");
   await retirementFixture(async (old) => {
     const guard = old.capabilities.egressGuard!;
-    expect(await reclaimResidentEgress(udid)).toBe(true);
+    expect(await requiredEgressStartup(udid, undefined, () => {})).toBeNull();
     expect(existsSync(dirname(guard.dylib))).toBe(false);
     expect(readLaunchState(udid)?.capabilities.egressGuard).toBeUndefined();
     expect(readFileSync(config.capabilityConfigPath(udid), "utf8")).not.toContain(guard.dylib);
@@ -843,7 +1257,10 @@ test("matching live enrollment is reused without changing its immutable policy o
   writeFileSync(bootFile, JSON.stringify(boot));
   const page = old.capabilities.egressGuard!.env!.SERVE_SIM_EGRESS_POLICY_FILE!;
   const contents = readFileSync(page);
-  expect(await reclaimResidentEgress(udid)).toBe(false);
+  const { requiredEgressStartup } = await import("../../egress");
+  await expect(requiredEgressStartup(udid, undefined, () => {})).rejects.toThrow(
+    "requires an explicit",
+  );
   expect(await prepareResidentEgress(udid, "block")).toBe(false);
   expect(readLaunchState(udid)).toEqual(old);
   expect(readFileSync(page)).toEqual(contents);
