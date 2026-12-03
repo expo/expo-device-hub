@@ -379,7 +379,6 @@ export function CameraTool({ udid }: { udid: string }) {
         holdBrowser();
       } catch (error) {
         if (!current()) return;
-        stopBrowserCamera();
         setError(
           cameraSourceErrorMessage({
             rawMessage: browserCameraErrorMessage(error),
@@ -387,8 +386,21 @@ export function CameraTool({ udid }: { udid: string }) {
             source,
           }),
         );
+        const helper = leavingBrowser ? await fetchCameraStatus() : null;
+        if (!current()) return;
+        // The host can reject a file before it reaches the helper, so the stream and its claim stay.
+        if (leaving && helper?.source === "stream" && browserSessionRef.current === leaving) {
+          leaving.resume();
+          browserOwnsHelperRef.current = true;
+          holdBrowser();
+          appliedSourceRef.current = browserKey;
+          sourceRef.current = "browser";
+          setSource("browser");
+          return;
+        }
+        stopBrowserCamera();
         // A failed switch away from the stream leaves the helper with no source, so reconnect this tab.
-        if (leavingBrowser && (await fetchCameraStatus())?.source === "none") {
+        if (leavingBrowser && helper?.source === "none") {
           try {
             if (!current() || !(await connectBrowser())) return;
             browserOwnsHelperRef.current = true;
