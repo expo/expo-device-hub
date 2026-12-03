@@ -654,7 +654,7 @@ export interface KeychainKeyResult {
   message: string;
 }
 
-/** Per-key results, or a request queued for the helper and expiring after one hour. */
+/** Per-key results from the helper. Earlier preview builds may return an unconfirmed result. */
 export type KeychainWriteResult = { applied: true; keys: KeychainKeyResult[] } | { applied: false };
 
 /** How the device answers one permission of the foreground app. */
