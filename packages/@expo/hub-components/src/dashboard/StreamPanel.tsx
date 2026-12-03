@@ -96,7 +96,7 @@ export function StreamPanel({
   // The desktop toolbar can wrap to more rows, and the frame keeps clear of its real height.
   const controlsRef = useRef<HTMLDivElement>(null);
   const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
-  const appDrop = useAppDrop(client.appInstall, client.status === "streaming", device.id, {
+  const appDrop = useAppDrop(client.appInstall, device.id, {
     // Keep the notices above the controls. On mobile the bar is the panel's last row.
     // On desktop the centered toolbar reaches the notices' column in a narrow window.
     bottom: viewport.mobile ? STREAM_CONTROLS_HEIGHT + 16 : DESKTOP_PADDING + controlsHeight + 16,

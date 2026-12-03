@@ -23,12 +23,15 @@ type Notice = { deviceId: string; title: string; body?: string; details?: string
 let nextNoticeId = 0;
 
 /**
+ * Drops do not wait for the video stream: an install opens its own connection. A file
+ * drop that the panel does not cancel makes the browser open the file, which can unload
+ * the page and lose the queued drops.
+ *
  * `bottom` is the notice stack's distance from the panel's bottom edge, in pixels. Set it
  * above any bar at the bottom of the panel, so the notices do not cover its buttons.
  */
 export function useAppDrop(
   backend: DeviceClient["appInstall"],
-  enabled: boolean,
   deviceId: string,
   { bottom = 16 }: { bottom?: number } = {},
 ) {
@@ -46,7 +49,7 @@ export function useAppDrop(
     }));
   };
   const onDrop = (event: DragEvent) => {
-    if (!enabled || !backend || event.dataTransfer.files.length === 0) return;
+    if (!backend || event.dataTransfer.files.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
     setOver(null);
@@ -103,7 +106,7 @@ export function useAppDrop(
     props: {
       onDrop,
       onDragOver: (event: DragEvent) => {
-        if (enabled && backend && event.dataTransfer.types.includes("Files")) {
+        if (backend && event.dataTransfer.types.includes("Files")) {
           event.preventDefault();
           event.dataTransfer.dropEffect = "copy";
           setOver(deviceId);
@@ -115,7 +118,7 @@ export function useAppDrop(
     },
     notice: (
       <>
-        {enabled && backend && over === deviceId && (
+        {backend && over === deviceId && (
           <div
             data-testid="app-drop-overlay"
             style={{

@@ -32,7 +32,7 @@ test("queues valid apps and rejects invalid folders before the active install fi
   const backend = { installFolder: mock(async () => pending), installFile: mock(async () => {}) };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -87,7 +87,7 @@ test("keeps queued installs and their notices with the device that received the 
   };
   let renderer!: ReactTestRenderer;
   function Harness({ deviceId, backend }: { deviceId: string; backend: typeof firstBackend }) {
-    const drop = useAppDrop(backend, true, deviceId);
+    const drop = useAppDrop(backend, deviceId);
     return createElement("section", drop.props, drop.notice);
   }
   const dropFiles = (names: string[]) =>
@@ -144,7 +144,7 @@ test("accepts archives and gives folder guidance without the directory entry API
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -187,7 +187,7 @@ test("queues an install on an insecure origin, where crypto.randomUUID is undefi
   const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -217,7 +217,7 @@ test("dismisses a notice through the shared button with an accessible name", asy
   const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -248,7 +248,7 @@ test("names device builds and .zip archives before any upload", async () => {
   const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -292,7 +292,7 @@ test("shows the shared install error text for host failures", async () => {
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -345,7 +345,7 @@ test("says an install may still finish when the connection closes after the inst
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -386,7 +386,7 @@ test("names each rejected input with the serve-sim preview's text", async () => 
   const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -434,7 +434,7 @@ test("maps every lost-connection message to one sentence for the install phase",
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   const names = messages.flatMap((_, index) => [`upload-${index}.tgz`, `install-${index}.tgz`]);
