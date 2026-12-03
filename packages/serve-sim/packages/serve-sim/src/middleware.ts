@@ -235,7 +235,8 @@ function eventLogSinceId(rawUrl: string): number | undefined {
 function recordActionEvent(
   action: string,
   params: Record<string, unknown> | undefined,
-  result: { exitCode?: number },
+  // The full reply at runtime: app.install sets `metadata.opened` after a launch.
+  result: { exitCode?: number; metadata?: { opened?: boolean } },
 ): void {
   try {
     const event = eventLogEventForAction(action, params, result);
