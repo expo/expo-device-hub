@@ -617,7 +617,8 @@ silence. `GET /api/microphone` reports the state of the injection and the
 audio that plays. WAV files (PCM or float) always work. Other formats need
 `ffmpeg` (or `SERVE_EMU_FFMPEG`), or `afconvert` on macOS. serve-emu converts
 all audio to 44.1 kHz mono. An upload can be at most 50 MB; pass a longer file
-to `--mic-audio`.
+to `--mic-audio`. Audio can be at most 10 minutes long; longer audio returns
+`400`.
 
 serve-emu uses the emulator's `injectAudio` gRPC call, which is fragile. The
 rules are in LLP 0026, and serve-emu follows them for you:
@@ -634,6 +635,9 @@ rules are in LLP 0026, and serve-emu follows them for you:
   nothing records makes later calls record silence until the emulator
   restarts. If serve-emu stops while the emulator keeps running, restart the
   emulator before you inject audio again.
+- **Stopping an emulator through serve-emu clears its audio.** serve-emu
+  ends the call and forgets the audio after `POST /api/avds/stop`, so a new
+  emulator with the same serial records silence until you post audio again.
 - **Emulators only.** A physical device returns `409`.
 
 ### Sessions

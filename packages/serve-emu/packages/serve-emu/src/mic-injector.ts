@@ -395,6 +395,17 @@ export class MicInjectors {
     );
   }
 
+  /**
+   * Removes and disposes a serial's injector. Call it after its emulator stops, so a new
+   * emulator that gets the same serial does not record the old audio.
+   */
+  async delete(serial: string): Promise<void> {
+    const injector = this.#injectors.get(serial);
+    if (!injector) return;
+    this.#injectors.delete(serial);
+    await injector.dispose();
+  }
+
   async disposeAll(): Promise<void> {
     const injectors = [...this.#injectors.values()];
     this.#injectors.clear();
