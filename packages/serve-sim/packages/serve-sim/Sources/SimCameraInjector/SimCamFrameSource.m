@@ -512,7 +512,7 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
         return;
     }
     SimCamShmHeader *hdr = (SimCamShmHeader *)map;
-    if (hdr->magic != SIMCAM_SHM_MAGIC || hdr->version != 3 ||
+    if (hdr->magic != SIMCAM_SHM_MAGIC || hdr->version != SIMCAM_SHM_VERSION ||
         !atomic_load_explicit(&hdr->active, memory_order_acquire) ||
         !SimCamOwnerIsAlive((pid_t)hdr->ownerPid)) {
         munmap(map, size);
