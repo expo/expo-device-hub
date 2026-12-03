@@ -196,8 +196,9 @@ test("folder installs pack with the given Worker factory", async () => {
       this.terminated = true;
     }
   }
-  const worker = new PackingWorker();
-  const createWorker = mock(() => worker as unknown as Worker);
+  const workers = [new PackingWorker(), new PackingWorker()];
+  const worker = workers[0]!;
+  const createWorker = mock(() => workers.shift() as unknown as Worker);
   const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", {
     createWorker,
     idleMs: 10,
@@ -237,4 +238,12 @@ test("folder installs pack with the given Worker factory", async () => {
     .flatMap((socket) => socket.frames)
     .find((frame) => frame.action === "upload.append")!;
   expect(Buffer.from(String(append.params!.data), "base64")).toEqual(Buffer.from([1, 2, 3]));
+  const installs = () =>
+    sockets.flatMap((socket) => socket.frames).filter((frame) => frame.action === "app.install");
+  expect(installs().at(-1)!.params).toMatchObject({ udid: "U", launch: true });
+
+  // installFolder forwards an install-only request too.
+  await backend.installFolder(empty as unknown as FileSystemEntry, () => {}, { launch: false });
+  expect(createWorker).toHaveBeenCalledTimes(2);
+  expect(installs().at(-1)!.params).toMatchObject({ udid: "U", launch: false });
 });
