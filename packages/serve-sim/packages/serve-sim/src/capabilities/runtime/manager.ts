@@ -9,6 +9,7 @@ import {
   type CapabilityPreparation,
 } from "./resources";
 import {
+  assertCapabilityLoaderBuilt,
   capabilityConfigPath,
   capabilityLoaderPath,
   managedStartupDylibs,
@@ -885,13 +886,7 @@ async function enableCapabilitiesUnlocked(
       "Resident all-process capabilities require preboot preparation; they cannot be enabled through a running Simulator's launchctl.",
     );
   }
-  const dylib = capabilityLoaderPath(udid);
-  if (!existsSync(dylib)) {
-    throw new Error(
-      `Capability loader not built: ${dylib} is missing. Run \`bun run packages/serve-sim/build.ts\` ` +
-        `to build the native artifacts, then retry.`,
-    );
-  }
+  assertCapabilityLoaderBuilt(udid);
 
   for (const capability of capabilities) {
     if (previous?.capabilities[capability.name]?.resident) {
