@@ -160,6 +160,23 @@ describe("runHostAction", () => {
     expect(ws.closed).toBe(true);
   });
 
+  test("passes the reply's metadata through", async () => {
+    installFakeWebSocket();
+    const pending = runHostAction("ws://hub/exec-ws", "secret", "app.install", {
+      udid: "UDID",
+      uploadId: "app.tgz",
+      launch: true,
+    });
+    const { ws } = await handshake("secret");
+    ws.reply({ id: 1, stdout: "", stderr: "", exitCode: 0, metadata: { opened: true } });
+    expect(await pending).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+      metadata: { opened: true },
+    });
+  });
+
   test("bounds a standalone install handshake before the host action starts", async () => {
     installFakeWebSocket();
     const realSet = globalThis.setTimeout;

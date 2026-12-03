@@ -5,9 +5,23 @@ import { startBundledAppDropWorker } from "./bundled-worker";
 import { APP_FOLDER_GUIDANCE } from "./folder";
 import { isAppArchiveName, isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./format";
 import { packAppInWorker, type AppDropWorkerFactory } from "./pack";
-import { uploadAndInstallAppFolder, uploadAndInstallFile, type AppDropTransport } from "./upload";
+import {
+  uploadAndInstallAppFolder,
+  uploadAndInstallFile,
+  type AppDropReply,
+  type AppDropTransport,
+} from "./upload";
 
 type Backend = NonNullable<DeviceClient["appInstall"]>;
+
+// @ref LLP 0003#installing-a-simulator-app — exit 0 alone does not say the app opened
+/**
+ * True only when the host says that it opened the app. A host without the
+ * `launch` option strips it, installs, and replies exit 0 with no metadata.
+ */
+function openedApp(reply: AppDropReply): boolean {
+  return reply.metadata?.opened === true;
+}
 
 /** How long an install connection stays open after the last install ends. */
 export const INSTALL_SOCKET_IDLE_MS = 5_000;
@@ -43,7 +57,7 @@ export function createAppInstallBackend(
   let active = 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const run = async (install: (transport: AppDropTransport) => Promise<void>) => {
+  const run = async <T>(install: (transport: AppDropTransport) => Promise<T>): Promise<T> => {
     active++;
     clearTimeout(idleTimer);
     idleTimer = undefined;
@@ -53,7 +67,7 @@ export function createAppInstallBackend(
     const transport: AppDropTransport = (action, params) =>
       runHostAction(execWsUrl, execToken, action, params, protocols, owned);
     try {
-      await install(transport);
+      return await install(transport);
     } finally {
       if (--active === 0) {
         idleTimer = setTimeout(() => {
@@ -67,20 +81,27 @@ export function createAppInstallBackend(
   };
 
   return {
-    async installFile(file, progress) {
+    async installFile(file, progress, options) {
       // Device builds and zips get the specific Simulator-build message, as preview drops do.
       if (isUnsupportedAppArchive(file.name)) throw new Error(UNSUPPORTED_INSTALL_FORMAT);
       if (!isAppArchiveName(file.name)) throw new Error(APP_FOLDER_GUIDANCE);
-      await run((transport) => uploadAndInstallFile(file, "app", udid, progress, transport));
-      return { opened: true };
+      const reply = await run((transport) =>
+        uploadAndInstallFile(file, "app", udid, progress, transport, options),
+      );
+      return { opened: openedApp(reply) };
     },
-    async installFolder(entry, progress) {
-      await run((transport) =>
-        uploadAndInstallAppFolder(entry, udid, progress, transport, (folder, onProgress) =>
-          packAppInWorker(folder, onProgress, createWorker),
+    async installFolder(entry, progress, options) {
+      const reply = await run((transport) =>
+        uploadAndInstallAppFolder(
+          entry,
+          udid,
+          progress,
+          transport,
+          (folder, onProgress) => packAppInWorker(folder, onProgress, createWorker),
+          options,
         ),
       );
-      return { opened: true };
+      return { opened: openedApp(reply) };
     },
   };
 }
