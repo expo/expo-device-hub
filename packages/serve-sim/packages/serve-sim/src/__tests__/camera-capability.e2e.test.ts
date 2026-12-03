@@ -930,6 +930,62 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("webcam frames of each size keep their quadrants in a landscape frame", async () => {
+    const { NativeHid, Orientation } = await import("../native");
+    const hid = new NativeHid(udid!);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+    expect(enabled).not.toBeNull();
+    const first = Number(enabled![1] ?? enabled![2]);
+    process.kill(first, "SIGTERM");
+    await waitFor(() => {
+      try {
+        process.kill(first, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    // Each size is letterboxed off the canvas origin. With the device on its side, a landscape
+    // crop keeps the whole 16:9 source and the middle of the 3:4 one, so a misplaced image shows
+    // the wrong quadrants. A portrait crop can hide the error.
+    expect(await hid.orientation(Orientation.landscapeRight)).toBe(true);
+    const synthetic = spawn(
+      HELPER,
+      [
+        "--shm",
+        shmNameForUdid(udid!),
+        "--socket",
+        join(scratch, "synthetic-landscape.sock"),
+        "--source",
+        "synthetic",
+        "--arg",
+        "1280x720,480x640",
+      ],
+      { stdio: "ignore" },
+    );
+    try {
+      const before = lines(APP, "quad").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureQuad", "-ServeSimFixtureAngle", "0"]);
+      // A no-signal frame before the first source frame is black.
+      const lit = () =>
+        lines(APP, "quad")
+          .slice(before)
+          .map((line) => line.split("\t")[2]!)
+          .filter((quad) => !quad.endsWith("K,K,K,K"));
+      await waitFor(() => lit().length > 0);
+      // Each size shows for half a second, so two seconds of frames include both.
+      await Bun.sleep(2_000);
+      expect(lit()).toEqual(["1280x720 R,G,B,W"]);
+    } finally {
+      synthetic.kill("SIGKILL");
+      await hid.orientation(Orientation.portrait);
+      cli(["disable"]);
+    }
+  }, 90_000);
+
   test("queued cached frames do not arrive after the feed stops", async () => {
     try {
       simctl(["terminate", udid!, APP]);
