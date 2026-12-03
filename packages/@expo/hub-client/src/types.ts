@@ -654,7 +654,10 @@ export interface KeychainKeyResult {
   message: string;
 }
 
-/** Per-key results from the helper. Earlier preview builds may return an unconfirmed result. */
+/**
+ * Acknowledged writes return per-key results even when some keys failed. Check each key's `ok`.
+ * Earlier preview builds may return an unconfirmed result.
+ */
 export type KeychainWriteResult = { applied: true; keys: KeychainKeyResult[] } | { applied: false };
 
 /** How the device answers one permission of the foreground app. */
