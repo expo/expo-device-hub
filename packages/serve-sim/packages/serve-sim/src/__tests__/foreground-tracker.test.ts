@@ -544,10 +544,10 @@ describe("createForegroundTrackerCache", () => {
   });
 });
 
-test("recovers from a log stream exit in a separate process", async () => {
+test("recovers after a log stream exit or a fresh subscription in a separate process", async () => {
   const { exitCode, output } = await runChildSuite("foreground-recovery.child.ts", {
     timeoutMs: 10_000,
   });
   expect(exitCode, output).toBe(0);
-  expect(output).toContain("2 pass");
+  expect(output).toContain("3 pass");
 }, 15_000);

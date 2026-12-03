@@ -44,7 +44,9 @@ Each `/appstate` message reports `{bundleId, pid, isReactNative, label}`. The na
 tracker loses the current app, or another bundle comes into view before its details
 are ready. The server skips older
 lookups after this event. A restarted log stream uses a bounded SpringBoard history
-lookup to recover an app that stayed open or is still launching. A live foreground
+lookup to recover an app that stayed open or is still launching. A new stream uses
+the same lookup when accessibility cannot identify an app, including when all
+viewers disconnected and later returned. A live foreground
 event supersedes that lookup. The tracker applies background and bootstrap events
 from the replacement stream to the recovered state before it publishes the current
 app. The server reads
