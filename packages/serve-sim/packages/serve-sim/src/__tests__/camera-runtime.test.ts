@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { spawn } from "child_process";
+import { execFileSync, spawn } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
@@ -64,3 +64,36 @@ test("a pid file that names another process removes the files and sends no signa
     state.restore();
   }
 }, 10_000);
+
+/** Reads process names with `ps`, and fails from lookup number `failFrom` on. */
+function failProcessNameLookups(failFrom: number) {
+  let lookups = 0;
+  return (pid: number) => {
+    if (++lookups >= failFrom) throw new Error("ps failed");
+    return execFileSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], {
+      encoding: "utf-8",
+    }).trim();
+  };
+}
+
+for (const [when, failFrom] of [
+  ["before SIGTERM", 1],
+  ["before SIGKILL", 2],
+] as const) {
+  test(`a failed process-name lookup ${when} keeps the helper's files and throws`, async () => {
+    const state = useTempStateDir();
+    const helper = await startStubbornProcess("serve-sim-camera-helper");
+    try {
+      writeHelperFiles(helper.pid);
+      expect(() => stopExistingHelper(udid, failProcessNameLookups(failFrom))).toThrow(
+        /Could not check whether pid/,
+      );
+      expect(hasProcessExited(helper.pid)).toBe(false);
+      expect(existsSync(cameraHelperPidFile(udid))).toBe(true);
+      expect(existsSync(cameraHelperSocketFile(udid))).toBe(true);
+    } finally {
+      helper.stop();
+      state.restore();
+    }
+  }, 10_000);
+}
