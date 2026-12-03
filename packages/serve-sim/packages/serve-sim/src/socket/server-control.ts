@@ -65,7 +65,29 @@ export interface BinaryCameraFrame {
 function binaryCameraDevice(data: Buffer): string | null {
   if (data.length < 2 + BINARY_DEVICE_BYTES || data[1] !== BINARY_DEVICE_BYTES) return null;
   const udid = data.toString("utf8", 2, 2 + BINARY_DEVICE_BYTES);
-  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(udid) ? udid : null;
+  // Claims use the uppercase UDID that camera actions resolve to.
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(udid) ? udid.toUpperCase() : null;
+}
+
+const QUEUED_CAMERA_ACTIONS = new Set(["camera.inject", "camera.switch", "camera.stopWebcam"]);
+
+/**
+ * Resolves a camera action's device name or UDID to the canonical UDID. The feed claim, the frame
+ * header, the helper socket path, and the action queue all key on that one spelling.
+ */
+async function resolveCameraTarget(
+  action: string,
+  params: Record<string, unknown> | undefined,
+): Promise<Record<string, unknown> | undefined> {
+  if (!QUEUED_CAMERA_ACTIONS.has(action) || typeof params?.udid !== "string") return params;
+  const device = await import("../device");
+  try {
+    return { ...params, udid: await device.resolveBootedDeviceAsync(params.udid) };
+  } catch (error) {
+    if (error instanceof device.DeviceResolutionError)
+      throw new InvalidHostActionError(error.message);
+    throw error;
+  }
 }
 
 export function parseBinaryCameraFrame(data: Buffer): BinaryCameraFrame | null {
@@ -397,12 +419,16 @@ function wireExecSocket(
       send({ id, error: error instanceof Error ? error.message : "Invalid device" });
       return;
     }
-    const task = runAction(
-      { ...msg, params },
-      opts.serveSimBinPath ?? "serve-sim",
-      opts.streamSettings,
-      opts.deviceName,
-    )
+    const task = resolveCameraTarget(action, params)
+      .then((target) => {
+        params = target;
+        return runAction(
+          { ...msg, params },
+          opts.serveSimBinPath ?? "serve-sim",
+          opts.streamSettings,
+          opts.deviceName,
+        );
+      })
       .then((result) => {
         try {
           opts.onActionResult?.(action, params, result, closed ? null : cameraOwner);
