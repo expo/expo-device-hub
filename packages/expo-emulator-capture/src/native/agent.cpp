@@ -215,7 +215,7 @@ class Agent {
   FramePacer pacer_;
   // Retain a paced/busy final post until its next frame slot. Guarded by encodeMutex_.
   uint32_t finalHandle_ = 0;
-  uint64_t finalPts_ = 0;
+  uint64_t finalPts_ = 0, discardThroughPts_ = 0;
   std::atomic<bool> finalPostPending_{false};
   std::atomic<uint64_t> postUs_{0};  // The render thread's time inside captured posts.
 
@@ -338,12 +338,14 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (!needLockAndBind) {
     // @ref LLP 0020#hook-point — the caller already holds the non-recursive FrameBuffer lock
     skippedLocked_++;
-    if (effectiveReadMode() == ReadMode::Post) {
+    {
       std::lock_guard<std::mutex> guard(encodeMutex_);
       // Do not satisfy a later K with an obsolete retained post. Read the new
       // static display after the renderer releases its non-recursive lock.
       finalHandle_ = 0;
       finalPostPending_ = false;
+      discardThroughPts_ = nextPts();
+      { std::lock_guard<std::mutex> tailGuard(asyncMutex_); tail_.reset(); asyncHandle_ = 0; }
       pending_.clear();
       keyRequested_ = true;
       encodeWake_.notify_one();
@@ -431,7 +433,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   captured_++;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    if (!active_ || generation_ != pending.generation) return;
+    if (!active_ || generation_ != pending.generation || pending.ptsUs <= discardThroughPts_) return;
     if (finalPts_ == pending.ptsUs) finalPostPending_ = false;
     pending_.push_back(std::move(pending));
   }
@@ -535,7 +537,7 @@ void Agent::captureLoop() {
       captured_++;
       {
         std::lock_guard<std::mutex> guard(encodeMutex_);
-        if (!active_ || generation_ != pending.generation) continue;
+        if (!active_ || generation_ != pending.generation || pending.ptsUs <= discardThroughPts_) continue;
         if (finalPts_ == pending.ptsUs) finalPostPending_ = false;
         if (pending_.size() >= kMaxPendingFrames) {
           droppedBusy_++;
@@ -577,7 +579,7 @@ bool Agent::captureNow(PendingFrame& out) {
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     if (!active_ || generation_ != out.generation || !pending_.empty() ||
-        finalPostPending_ || finalPts_ > out.ptsUs) return false;
+        finalPostPending_ || finalPts_ > out.ptsUs || out.ptsUs <= discardThroughPts_) return false;
   }
   if (!handle) return false;
   std::string error;
@@ -651,7 +653,7 @@ void Agent::encoderLoop() {
       }
       {
         std::lock_guard<std::mutex> guard(encodeMutex_);
-        if (!active_ || generation_ != pending.generation) continue;
+        if (!active_ || generation_ != pending.generation || pending.ptsUs <= discardThroughPts_) continue;
       }
       // PTS is reserved before reading pixels: a slow older read cannot displace a newer post.
       if (pending.ptsUs <= lastEncodedPts) {
