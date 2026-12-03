@@ -12,6 +12,7 @@ import { CrashTool } from "./crash-tool";
 import { EventLogTool } from "./event-log-tool";
 import type { HingeControlsProps } from "./hinge-controls";
 import { MetricsTool } from "./metrics-tool";
+import { MicTool } from "./mic-tool";
 import { NetworkCaptureTool } from "./network-capture-tool";
 import { EgressGuardTool } from "./egress-guard-tool";
 import { PANEL_BACKGROUND } from "./panel-colors";
@@ -104,6 +105,7 @@ export function ToolsPanel({
           />
           <AxTreeTool overlayEnabled={axOverlayEnabled} onToggleOverlay={onToggleAxOverlay} />
           <CameraTool key={udid} udid={udid} />
+          <MicTool key={udid} udid={udid} />
           <LocationEmulationTool udid={udid} />
           <AppPermissionsTool udid={udid} bundleId={currentApp?.bundleId ?? null} />
           {hasChrome && onChromeEnabledChange && (
