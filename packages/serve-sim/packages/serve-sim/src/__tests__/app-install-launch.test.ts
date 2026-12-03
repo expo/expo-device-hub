@@ -111,10 +111,13 @@ test("reads the bundle identifier from an extracted archive before cleanup", asy
   expect(existsSync(extracted)).toBe(false);
 });
 
-test("only installs when launch is not set", async () => {
-  const bundle = await app("Stays.app", "com.example.stays");
+test.each([
+  ["is not set", {}],
+  ["is false", { launch: false }],
+])("only installs when launch %s", async (label, launch) => {
+  const bundle = await app(`Stays-${label.replaceAll(" ", "-")}.app`, "com.example.stays");
   const result = await runHostActionAsync(
-    { action: "app.install", params: { udid: UDID, path: bundle } },
+    { action: "app.install", params: { udid: UDID, path: bundle, ...launch } },
     BIN,
   );
   expect(result.exitCode).toBe(0);
@@ -149,6 +152,7 @@ test("reports a launch failure after a successful install", async () => {
       BIN,
     );
     expect(result.exitCode).toBe(1);
+    expect(result.metadata).toBeUndefined();
     expect(result.stderr).toStartWith(`${APP_NOT_OPENED}\n`);
     expect(result.stderr).toContain("simctl launch failed");
     expect(verbs()).toContain("install");
@@ -176,6 +180,7 @@ test("does not launch when the install fails", async () => {
     BIN,
   );
   expect(result.exitCode).not.toBe(0);
+  expect(result.metadata).toBeUndefined();
   expect(result.stderr).not.toContain(APP_NOT_OPENED);
   expect(verbs()).toEqual(["install"]);
 });
