@@ -322,11 +322,15 @@ export class MicInjector {
         // mode, so restart the clock and accept the delay.
         startedAt = this.#now() - sentMs;
       }
+      // Count the next packet before it is written, so the lead never passes MAX_AHEAD_MS.
+      const aheadMs = sentMs + PACKET_MS - (this.#now() - startedAt);
+      if (aheadMs > MAX_AHEAD_MS) {
+        await this.#wait(aheadMs - MAX_AHEAD_MS, signal);
+        // The call or the recording can change during the wait. Check them again.
+        continue;
+      }
       await stream.write(this.#nextPacket());
       sentMs += PACKET_MS;
-      // Sleep only as long as needed to stay at most MAX_AHEAD_MS ahead of real time.
-      const aheadMs = sentMs - (this.#now() - startedAt);
-      if (aheadMs > MAX_AHEAD_MS) await this.#wait(aheadMs - MAX_AHEAD_MS, signal);
     }
   }
 

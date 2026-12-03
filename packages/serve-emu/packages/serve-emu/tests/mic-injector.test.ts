@@ -175,6 +175,40 @@ describe("MicInjector", () => {
     await injector.dispose();
   });
 
+  test("never runs more than 100 ms ahead, also after a start or a resume", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(60_000, 100), { label: "tone" });
+    await clock.advance(0);
+    const stream = streams[0]!;
+    // The first burst at time zero fills the lead and stops there.
+    expect(stream.packets.length * PACKET_MS).toBe(MAX_AHEAD_MS);
+    let clockStart = 0;
+    let countStart = 0;
+    const expectLeadInLimit = () => {
+      const sentMs = (stream.packets.length - countStart) * PACKET_MS;
+      expect(sentMs - (clock.now - clockStart)).toBeLessThanOrEqual(MAX_AHEAD_MS);
+    };
+    for (let step = 0; step < 50; step++) {
+      await clock.advance(PACKET_MS / 2);
+      expectLeadInLimit();
+    }
+
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS * 2);
+    countStart = stream.packets.length;
+    setRecording(true);
+    // The next poll sees the recording and resumes, with a new pacing clock.
+    await clock.advance(RECORDING_POLL_MS);
+    clockStart = clock.now;
+    expect((stream.packets.length - countStart) * PACKET_MS).toBe(MAX_AHEAD_MS);
+    for (let step = 0; step < 50; step++) {
+      await clock.advance(PACKET_MS / 2);
+      expectLeadInLimit();
+    }
+    await injector.dispose();
+  });
+
   test("writes nothing while no app records, and resumes on the same call", async () => {
     const { clock, injector, streams, setRecording } = setup();
     setRecording(true);
