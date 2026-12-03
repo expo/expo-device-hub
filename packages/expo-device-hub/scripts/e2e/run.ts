@@ -195,10 +195,10 @@ try {
       );
     }
     await browser.dropFiles([join(artifacts, "dashboard")]);
-    // The drag overlay shows the same guidance; only a handled drop removes it.
+    // Only a handled drop removes the drag overlay.
     await browser.waitForHtml(
       (html) =>
-        html.includes("Drop a Simulator .app folder or .tar.gz/.tgz archive") &&
+        html.includes("dashboard is not a Simulator app") &&
         !html.includes('data-testid="app-drop-overlay"'),
       "the invalid folder guidance notice",
     );
