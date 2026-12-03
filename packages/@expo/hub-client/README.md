@@ -565,8 +565,8 @@ text the serve-sim preview shows. When the HubClient connection to the server cl
 device before a retry. The serve-sim preview does not show this text. Pass `false` as a fourth argument when the error came before
 `progress(null)`, that is, before the install request was sent. The format
 checks (`isAppArchiveName`, `isUnsupportedAppArchive`) and their messages
-(`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`, `UNSUPPORTED_DROP`) are exported too,
-so a drop target can refuse a file before it uploads.
+(`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`, `APP_FOLDER_UNREADABLE`,
+`UNSUPPORTED_DROP`) are exported too, so a drop target can refuse a file before it uploads.
 
 ## Remote connections
 
