@@ -558,6 +558,12 @@ const createAppDropWorker = () =>
 Each install uses its own connection to the server, so it keeps running when the provider
 switches to another device.
 
+`describeUploadError(name, "app", error.message)` turns a rejected install into a title, a
+short body and optional full details, the same text the serve-sim preview shows. The format
+checks (`isAppArchiveName`, `isUnsupportedAppArchive`) and their messages
+(`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`) are exported too, so a drop target can
+refuse a file before it uploads.
+
 ## Remote connections
 
 Set `options.baseUrl` on `DeviceClientProvider` to the remote streaming server:

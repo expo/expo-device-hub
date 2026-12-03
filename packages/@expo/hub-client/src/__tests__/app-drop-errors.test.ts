@@ -74,3 +74,13 @@ describe("describeUploadError", () => {
     });
   });
 });
+
+test("the package entry exports the drop error text and format checks", async () => {
+  const entry = await import("../index");
+  expect(entry.describeUploadError).toBe(describeUploadError);
+  expect(entry.UNSUPPORTED_DROP).toBe(UNSUPPORTED_DROP);
+  expect(entry.UNSUPPORTED_INSTALL_FORMAT).toBe(UNSUPPORTED_INSTALL_FORMAT);
+  expect(entry.APP_FOLDER_GUIDANCE).toBe(APP_FOLDER_GUIDANCE);
+  expect(entry.isAppArchiveName("App.tar.gz")).toBe(true);
+  expect(entry.isUnsupportedAppArchive("Device.ipa")).toBe(true);
+});
