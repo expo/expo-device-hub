@@ -2,10 +2,10 @@
 
 **Type:** Explainer
 **Status:** Draft
-**Systems:** HubClient, HubComponents, Hub
+**Systems:** HubClient, HubComponents, Hub, ServeSim, ServeEmu
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-10-21 (input addressed to a display; the input notice shares the screen status layer; Claude Code, directed by Krystof Woldrich), 2026-10-29 (orientation; recording lock), 2026-11-02 (hub-client principle recorded, confirmed by Krystof Woldrich; Claude Code, directed by Krystof Woldrich), 2026-11-03 (dashboard orientation; hub-client is platform and UI agnostic, wording confirmed by Krystof Woldrich; the iPhone Duo's clockwise Rotate and its 3D view, from #248; Claude Code, directed by Krystof Woldrich), 2026-11-09 (single-device sessions keep the left sidebar and show no device lifecycle controls; Claude Code, directed by Krystof Woldrich), 2026-11-09 (observed ordinary-device pose, Codex directed by Gabe Debes), 2026-11-10 (an unknown observed pose keeps the legacy orientation controls; Claude Code, directed by Gabe Debes), 2026-11-11 (a recording that follows folds leaves fold commands free; Claude Code, directed by Krystof Woldrich), 2026-11-17 (the dashboard keeps the Orientation row and locks it; Claude Code, directed by Krystof Woldrich), 2026-11-18 (optional screenshot image controls; Codex directed by Gabe Debes)
+**Revised:** 2026-10-21 (input addressed to a display; the input notice shares the screen status layer; Claude Code, directed by Krystof Woldrich), 2026-10-29 (orientation; recording lock), 2026-11-02 (hub-client principle recorded, confirmed by Krystof Woldrich; Claude Code, directed by Krystof Woldrich), 2026-11-03 (dashboard orientation; hub-client is platform and UI agnostic, wording confirmed by Krystof Woldrich; the iPhone Duo's clockwise Rotate and its 3D view, from #248; Claude Code, directed by Krystof Woldrich), 2026-11-09 (single-device sessions keep the left sidebar and show no device lifecycle controls; Claude Code, directed by Krystof Woldrich), 2026-11-09 (observed ordinary-device pose, Codex directed by Gabe Debes), 2026-11-10 (an unknown observed pose keeps the legacy orientation controls; Claude Code, directed by Gabe Debes), 2026-11-11 (a recording that follows folds leaves fold commands free; Claude Code, directed by Krystof Woldrich), 2026-11-17 (the dashboard keeps the Orientation row and locks it; Claude Code, directed by Krystof Woldrich), 2026-11-18 (optional screenshot image controls; Codex directed by Gabe Debes), 2026-11-27 (iOS permission controls, readback, recovery and ordered Android requests)
 **Related:** LLP 0000, LLP 0003, LLP 0004
 
 ## Summary
@@ -226,6 +226,107 @@ The lock is temporary. The team plans to record the screen in a way that survive
 - On `SIGINT` and `SIGTERM`, the `expo-device-hub` CLI stops Android recording and calls serve-sim's `dispose()` at the same time. It exits after both, within its 60 s shutdown deadline [observed: `shutdownServeSim` in `packages/expo-device-hub/src/server/serve-sim.ts`, `packages/expo-device-hub/src/server/cli.ts`].
 - `dispose()` first waits for a clipboard setup that is still running, then releases what the preview set up. So a device does not keep the capability loader after the CLI stops. A failed release is logged and does not change the exit code: serve-sim's own `exit` listener tries again (LLP 0010), and a deleted simulator also fails here with nothing left to release. Only a failed Android stop exits 1.
 - Under `expo start`, the host owns the signals and exits at once, so nothing calls `dispose()`. Only serve-sim's `exit` listener runs, and a setup that is still running at that moment is not released.
+
+## App permissions
+
+Both iOS UIs read `permissions.list` when their permission section opens, after a
+write, on focus, and every five seconds while the section is open. The Hub also reads when its shared control
+channel reconnects; the standalone preview retries through its existing control
+socket. Writes never set an optimistic granted/denied state. A page reload or
+helper replacement reads the services again. Request generations reject reads
+for an old target and reads that overlap newer writes. Pending writes stay owned by
+the device/app across target changes and control-channel reconnection until their
+readback finishes. Backend replacement invalidates cached rows and reads while
+retaining pending writes. iOS ownership includes the middleware URL as well as
+the Simulator and app, so equal UDIDs on different hosts remain independent. [observed:
+`ios-permissions.ts`, `useIosDevice.ts`, `useAppPermissions.ts`; serve-sim
+`client/components/app-permissions-tool.tsx`]
+
+The standalone preview reads `permissions.list` when its permission section opens,
+after a write, on focus and every five seconds while open. It reads services again
+after reload instead of treating the command acknowledgement as state. A poll or
+focus event skips a read already in progress for the current view. Reopening the
+section discards replies from the previous view and requests a fresh read when
+no write is active. Mutation failures stay visible across collapse and reopen.
+A target change or a new write clears them. A successful refresh clears read
+errors. A failed read keeps the last confirmed rows for that target and shows
+its error alongside any mutation error. A pending write clears only after a
+successful readback.
+The preview waits up to 135 seconds per request so a silent socket cannot prevent
+later recovery reads.
+Location Always has a separate selection, including Reset for undetermined state.
+[observed: serve-sim `client/components/app-permissions-tool.tsx`;
+serve-sim `__tests__/fixtures/permissions-ui.child.ts`]
+
+Closing the whole Tools panel unmounts the section and discards its local state.
+Expanding the permission section after reopening reads behind any earlier server-queued write. [observed: serve-sim
+`client/components/tools-panel.tsx`, `host-actions.ts`]
+
+The backend services, persistence boundaries and notification startup limitation
+are described in [LLP 0003.000](0003.000-simulator-permissions.explainer.md). The Hub exposes iOS
+permission controls only when an active client has the typed host-action channel.
+An older serve-sim without normalized permission readback reports an update error.
+[observed: `useIosDevice.ts`, `ios-permissions.ts`]
+
+The iOS inspector keeps the Permissions section and its expanded state while
+the connection starts. The Hub and standalone preview clear the app target on a
+serve-sim `foreground-clear` event ([LLP 0003](0003-serve-sim-http-api.spec.md#routes)). The Hub
+refreshes after reconnect when the foreground app has loaded rows or pending
+writes, even with the inspector closed. [observed: `useIosDevice.ts`;
+`packages/@expo/hub-components/src/dashboard/InspectorSections.tsx`; serve-sim
+`src/client/client.tsx`]
+
+The Hub allows 125 seconds for permission replies, covering serve-sim's default
+120-second execution budget. Queue waits or a raised `SERVE_SIM_ACTION_TIMEOUT_MS`
+can exceed it.
+Lost replies retain pending ownership until a successful ordered readback.
+[observed: `exec-ws.ts`; serve-sim `host-actions-utils.ts`; `useAppPermissions.ts`]
+
+A poll keeps the pending-write IDs it saw when it began, even after those writes
+finish, so a stale snapshot cannot revert their confirmed state. One poll runs per
+target and backend generation. A new target or backend can start reading while
+an earlier poll settles. Refresh skips targets with an active write because the
+backend reads back state after an acknowledged mutation. A failed mutation or
+readback keeps ownership until an ordered recovery read succeeds. If the
+mutation was acknowledged and only its readback failed, a successful read clears
+that alert. An error from the mutation itself survives background refreshes until
+a new mutation. If both steps fail, the section shows both errors. Changing
+targets hides the old target's error; returning to a target with an unresolved
+write restores its retained error.
+The shared Permissions section offers Retry for a failed read or an unresolved
+write. After successful recovery, Retry disappears and any mutation error remains
+visible. The section refreshes on interval and focus while open. Android
+permission requests have a 60-second browser deadline so a lost response cannot
+prevent further reads. The server still orders recovery behind earlier writes.
+[observed: `useAppPermissions.ts`, `android-permissions.ts`; serve-sim `app-permissions-tool.tsx`; regression
+coverage in `__tests__/use-app-permissions.test.tsx`, `__tests__/ios-permissions-recovery.test.tsx`, and serve-sim's
+`__tests__/fixtures/permissions-ui.child.ts`;
+`packages/@expo/hub-components/src/dashboard/PermissionsSection.tsx`;
+`packages/@expo/hub-client/src/__tests__/android-permission-ordering.test.tsx`]
+
+Android's server serializes permission grants, revokes, resets and reads per
+serial/package. Reset holds its slot across both its initial read and its final
+mutation. A lost HTTP response does not cancel the operation, so a later recovery
+read waits for earlier work instead of unlocking controls with pre-write state.
+Different targets can run concurrently. The queue holds up to 64 operations
+overall and 32 per emulator so one emulator cannot take every slot. A mutation
+waiting for its turn fails after ten seconds
+and never executes. Timer expiry is final even if the timer fires before the
+monotonic deadline; the deadline also rejects overdue work when the timer callback
+is delayed. Status reads share the same ordering and capacity limit but have no
+queue-wait deadline: a readback must wait behind another active mutation instead
+of turning an acknowledged write into a persistent timeout error. Its ADB call
+still has the existing ten-second timeout, including executor queue time.
+Both HTTP paths return `504` with `deadline-exceeded` for mutation queue expiry
+and `429` with `queue-full` for overload. The standalone API disables Bun's HTTP idle
+timeout for permission operations so the queue and ADB can return their result.
+POST bodies still use the default timeout during parsing. An expired mutation keeps
+its slot until earlier work finishes, so callers cannot bypass a running mutation
+or grow an unbounded chain. Each ADB call retains its existing timeout. This order
+is local to the server process and does not survive a server restart. [observed:
+serve-emu `src/permission-requests.ts`, `src/server.ts`, `src/app-management.ts`,
+`src/app-permissions.ts`, `src/middleware.ts`; production call classification
+coverage in serve-emu `tests/permission-requests.test.ts`]
 
 ## Open questions
 

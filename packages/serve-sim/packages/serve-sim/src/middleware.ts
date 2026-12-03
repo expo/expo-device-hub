@@ -10,7 +10,6 @@ import { ScreenshotParams } from "./host-actions";
 import { ScreenshotDisplay, SCREENSHOT_DISPLAY_CHANGED } from "./screenshot-store";
 import { createReadinessReporter } from "./startup-timing";
 import { isRunningOnEAS } from "./environment";
-import { fileURLToPath } from "node:url";
 import { openSseStream } from "./sse-stream";
 import { parseCaptureProxy } from "./capture/upstream";
 import { execFile, execSync } from "child_process";
@@ -25,6 +24,7 @@ import {
   type FSWatcher,
 } from "fs";
 import { join } from "path";
+import { serveSimCliPath } from "./cli-path";
 import { createServer as createNetServer } from "net";
 import { createHash, randomBytes } from "crypto";
 import type { IncomingMessage, ServerResponse } from "http";
@@ -1191,25 +1191,6 @@ function devtoolsFrontendUrl(
 }
 
 let _html: string | null = null;
-/**
- * Best-effort absolute path to the running serve-sim entry script. Used so
- * the in-page Camera tool can `node <path> camera ...` regardless of PATH.
- * Falls back to the literal `serve-sim` if we can't determine a usable path.
- */
-function serveSimBinPath(): string {
-  // Bun's embedded source paths exist virtually but cannot be exec'd by the OS.
-  if (import.meta.url.startsWith("file:///$bunfs/")) return process.execPath;
-  try {
-    // A mounted middleware's argv[1] belongs to its host app, not this CLI.
-    for (const relative of ["./serve-sim.js", "../dist/serve-sim.js"]) {
-      const cli = fileURLToPath(new URL(relative, import.meta.url));
-      if (existsSync(cli)) return cli;
-    }
-    const argv = process.argv;
-    if (argv[1] && existsSync(argv[1])) return argv[1];
-  } catch {}
-  return "serve-sim";
-}
 
 function loadHtml(): string {
   if (!_html) {
@@ -3362,28 +3343,33 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       });
       res.write(":\n\n");
 
-      // SpringBoard's foreground feed is edge-triggered, so a fresh subscriber sees nothing until
-      // the next app switch. The shared tracker seeds itself from the AX bridge on start, so replay
-      // its current app (once known) before streaming changes.
-      let lastApp: ForegroundApp | null = null;
+      // @ref LLP 0003#routes — replay a foreground snapshot and invalidate older app metadata on clear
+      let lastApp: ForegroundApp | null | undefined;
       let generation = 0;
-      const emit = async (app: ForegroundApp) => {
+      const emit = async (app: ForegroundApp | null) => {
         // Dedup on bundleId and pid: the tracker emits same-bundle relaunches with a fresh pid, and
         // clients need the live pid.
-        if (res.writableEnded || (app.bundleId === lastApp?.bundleId && app.pid === lastApp.pid))
+        if (
+          res.writableEnded ||
+          app === lastApp ||
+          (app && lastApp && app.bundleId === lastApp.bundleId && app.pid === lastApp.pid)
+        )
           return;
         lastApp = app;
         // The bundle lookup is awaited, so a later switch can resolve first; only write while no
         // newer emit has started, otherwise a slow lookup could overwrite the client with a stale app.
         const generationAtStart = ++generation;
+        if (!app) {
+          res.write("event: foreground-clear\ndata: null\n\n");
+          return;
+        }
         for await (const event of foregroundAppEvents(udid, app)) {
           if (res.writableEnded || generationAtStart !== generation) return;
           res.write("data: " + JSON.stringify(event) + "\n\n");
         }
       };
       const subscription = foregroundTracker.subscribe(udid, (app) => void emit(app));
-      const current = foregroundTracker.peek(udid);
-      if (current) void emit(current);
+      void emit(foregroundTracker.peek(udid));
       req.on("close", () => subscription.unsubscribe());
       return;
     }
@@ -3492,7 +3478,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return configuringSession || awaitingAdoption;
     },
     pendingActions,
-    serveSimBinPath: serveSimBinPath(),
+    serveSimBinPath: serveSimCliPath(),
     get singleDevicePolicy() {
       return policy ?? undefined;
     },
