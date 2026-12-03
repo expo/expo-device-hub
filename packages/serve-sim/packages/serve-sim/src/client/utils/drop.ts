@@ -2,6 +2,7 @@ import { runHostAction } from "../../socket/client-control";
 import type { AppFolderEntry } from "../../../../../../@expo/hub-client/src/app-drop/folder";
 import { isAppArchiveName } from "../../../../../../@expo/hub-client/src/app-drop/format";
 import {
+  appOpened,
   DROP_MAX_FILE_SIZE,
   FILE_TOO_LARGE,
   streamFileToHost,
@@ -79,14 +80,18 @@ export async function uploadFileToTmp(file: File, prefix: string, ext: string): 
   );
 }
 
+/** The outcome of a drop. `opened` is true only when the host reports that it opened the app. */
+export type DropResult = { opened: boolean };
+
 export async function uploadDroppedFile(
   file: File,
   kind: DropKind,
   udid: string,
   onProgress: (progress: number | null) => void,
   transport: AppDropTransport = runHostAction,
-) {
-  await uploadAndInstallFile(file, kind, udid, onProgress, transport);
+): Promise<DropResult> {
+  const reply = await uploadAndInstallFile(file, kind, udid, onProgress, transport);
+  return { opened: kind === "app" && appOpened(reply) };
 }
 
 export async function uploadDroppedAppFolder(
@@ -94,6 +99,13 @@ export async function uploadDroppedAppFolder(
   udid: string,
   onProgress: (progress: number | null) => void,
   transport: AppDropTransport = runHostAction,
-) {
-  await uploadAndInstallAppFolder(entry, udid, onProgress, transport, packAppInWorker);
+): Promise<DropResult> {
+  const reply = await uploadAndInstallAppFolder(
+    entry,
+    udid,
+    onProgress,
+    transport,
+    packAppInWorker,
+  );
+  return { opened: appOpened(reply) };
 }

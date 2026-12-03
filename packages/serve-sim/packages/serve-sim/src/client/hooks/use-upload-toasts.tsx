@@ -12,6 +12,8 @@ export type UploadToast = {
   // (install/addmedia phase has no progress signal — the bar goes indeterminate).
   progress: number | null;
   message?: string;
+  // True when the host reported that it opened the installed app; an older host installs only.
+  opened?: boolean;
   detailsOpen?: boolean;
 };
 
