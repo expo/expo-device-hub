@@ -22,12 +22,13 @@ uint32_t lastPostedHandle(const Gfxstream&) {
 bool colorBufferSize(const Gfxstream&, uint32_t, int&, int&) { return false; }
 std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullptr; }
 std::atomic<int> encodedWidth{0}, forcedFrames{0};
+std::atomic<bool> encodedInvalidated{false};
 bool dropFirstForced=false;
 H264Encoder::ErrorSink encoderError;
 class FakeEncoder final : public H264Encoder {
  public:
   bool configure(const EncoderConfig&,std::string&) override { return true; }
-  bool encode(const CapturedFrame& f,uint64_t,bool force,std::string&) override { encodedWidth=f.width; if(force && ++forcedFrames==1 && dropFirstForced)encoderError("forced output lost"); return true; }
+  bool encode(const CapturedFrame& f,uint64_t,bool force,std::string&) override { encodedWidth=f.width; if(f.width==77)encodedInvalidated=true; if(force && ++forcedFrames==1 && dropFirstForced)encoderError("forced output lost"); return true; }
   void invalidate() override {}
   bool hardware() const override { return false; }
   const std::string& encoderId() const override { static const std::string id="fixture"; return id; }
@@ -126,6 +127,17 @@ int main() {
   for(int n=0;n<200 && !handleReadEntered;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
   if(!handleReadEntered)_exit(2);
   lockAgent.onPost(2,false);rendererLock.unlock();reader.join();_exit(0);
+ }
+ waitpid(child,&status,0);assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
+ // A repaint during an on-demand read invalidates that worker-local frame too.
+ child=fork();assert(child>=0);
+ if(child==0){
+  auto* local=new Agent;local->readMode_=ReadMode::Post;local->roles_[0].active=true;local->roles_[0].generation=1;local->roles_[0].keyRequested=true;
+  auto reader=std::make_unique<Source>();reader->during=[&](uint32_t h){if(h==77){latest=78;local->onPost(78,false);}};
+  local->frames_=std::move(reader);latest=77;encodedWidth=0;encodedInvalidated=false;
+  std::thread([local]{local->encoderLoop(0);}).detach();
+  for(int n=0;n<200 && encodedWidth!=78;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  _exit(encodedWidth==78 && !encodedInvalidated?0:1);
  }
  waitpid(child,&status,0);assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
