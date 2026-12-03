@@ -465,6 +465,40 @@ describeIf("SimCameraHelper shm probe", () => {
     expect(after.source).toBe("placeholder");
   });
 
+  test("a failed switch keeps the published image frame without reading its file again", async () => {
+    const png = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-kept.png`);
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      writeFileSync(png, Buffer.from(ONE_PIXEL_PNG_BASE64, "base64"));
+      const image = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "image",
+        arg: png,
+      });
+      expect(image.ok).toBe(true);
+      expect(image.source).toBe("image");
+      rmSync(png, { force: true });
+      const seqBefore = readHeader(handle.buffer).frameSeq;
+
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "image",
+        arg: join(dirname(SOCKET_PATH), "serve-sim-no-such-image.png"),
+      });
+      expect(failed.ok).toBe(false);
+
+      const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(after.source).toBe("image");
+      expect(after.connected).toBe(true);
+      expect(readHeader(handle.buffer).frameSeq).toBe(seqBefore);
+    } finally {
+      rmSync(png, { force: true });
+      await closeShm(handle);
+    }
+  });
+
   test("switching to no source reports the camera as disconnected", async () => {
     await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
     const none = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "none" });
