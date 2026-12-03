@@ -867,6 +867,49 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("a still image switched during a recording reaches both the preview and the movie", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const before = {
+      movie: lines(APP, "movie").length,
+      end: lines(APP, "movie-end").length,
+      preview: lines(APP, "preview-pixels").length,
+    };
+    try {
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        "hold",
+      ]);
+      await waitFor(() =>
+        lines(APP, "movie")
+          .slice(before.movie)
+          .some((line) => line.endsWith("\tstarted")),
+      );
+      await Bun.sleep(500);
+      // The helper publishes a still image once, so the recording must not take that frame from
+      // the preview.
+      cli(["switch", "file", blue]);
+      await Bun.sleep(1500);
+      simctl(["spawn", udid!, "notifyutil", "-p", "dev.expo.serve-sim.fixture.stop-movie"]);
+      await waitFor(() => lines(APP, "movie-end").length > before.end);
+    } finally {
+      cli(["disable"]);
+    }
+    expect(lines(APP, "movie").slice(before.movie).at(-1)).toMatch(/\tfinished ok=1 error=0$/);
+    expect(lines(APP, "preview-pixels").slice(before.preview).at(-1)).toMatch(
+      /\tcenter=0,0,255,255 /,
+    );
+    expect(lines(APP, "frame").at(-1)).toEndWith("\t0,0,255");
+    expect(lines(APP, "movie-quad").at(-1)).toEndWith(" R,R,R,R");
+    expect(lines(APP, "movie-end").at(-1)).toEndWith("\tB,B,B,B");
+  }, 60_000);
   test("a landscape source fills the preview and the photo the same way in each pose", async () => {
     const { NativeHid, Orientation } = await import("../native");
     const hid = new NativeHid(udid!);

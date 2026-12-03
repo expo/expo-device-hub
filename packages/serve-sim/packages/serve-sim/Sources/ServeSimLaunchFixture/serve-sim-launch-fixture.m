@@ -7,6 +7,7 @@
 #import <CoreMotion/CoreMotion.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
+#include <notify.h>
 
 static void Record(NSString *kind, NSString *detail) {
   NSArray<NSString *> *dirs =
@@ -480,6 +481,13 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
   Record(@"movie-quad", [NSString stringWithFormat:@"%zux%zu %@", CGImageGetWidth(frame),
       CGImageGetHeight(frame), ImageQuadrants(frame)]);
   CGImageRelease(frame);
+  // The last frame, so a test can see a source change that happened during the recording.
+  CGImageRef last = [generator copyCGImageAtTime:CMTimeSubtract(asset.duration, CMTimeMake(1, 10))
+                                      actualTime:NULL
+                                           error:NULL];
+  if (!last) return;
+  Record(@"movie-end", ImageQuadrants(last));
+  CGImageRelease(last);
 }
 @end
 
@@ -1045,6 +1053,14 @@ static void RecordCameraDiscovery(void) {
   NSString *mode = FixtureArgument(@"-ServeSimFixtureMovieMode");
   if (!mode) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      [movie stopRecording];
+    });
+  } else if ([mode isEqualToString:@"hold"]) {
+    // Records until the test posts the notification, then samples the preview and stops.
+    int token = 0;
+    notify_register_dispatch("dev.expo.serve-sim.fixture.stop-movie", &token, dispatch_get_main_queue(), ^(int t) {
+      notify_cancel(t);
+      [self recordPreviewPixels];
       [movie stopRecording];
     });
   } else if ([mode isEqualToString:@"pause"] || [mode isEqualToString:@"pause-stop"]) {
