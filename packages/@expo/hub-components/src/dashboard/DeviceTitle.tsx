@@ -1,5 +1,5 @@
-import { Content, Description, Root, Title, Trigger } from "@radix-ui/react-dialog";
-import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
+import { Content, Portal, Root, Trigger } from "@radix-ui/react-popover";
+import { type CSSProperties, type ReactNode, useEffect, useId, useState } from "react";
 
 import { type ConnectionStatus, type DeviceScreenRecordingStatus } from "@expo/hub-client";
 import {
@@ -11,6 +11,7 @@ import {
   font,
   heading,
   LOADING_LABEL,
+  layer,
   motion,
   radius,
   shadow,
@@ -179,6 +180,8 @@ function TitlePill({
   cpuWarning: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const titleId = useId();
+  const descriptionId = useId();
   const reducedMotion = usePrefersReducedMotion();
   const appearance = STATUS_APPEARANCE[status];
   useEffect(() => {
@@ -266,37 +269,45 @@ function TitlePill({
         )}
         {/* Mounted only while open: there is no exit animation to wait for. */}
         {cpuWarning && open && (
-          <Content
-            style={{
-              position: "absolute",
-              top: "calc(100% + 8px)",
-              right: 0,
-              zIndex: 1,
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-              width: "max-content",
-              maxWidth: "min(280px, calc(100vw - 32px))",
-              boxSizing: "border-box",
-              padding: "12px 16px",
-              border: `1px solid ${border.default}`,
-              borderRadius: radius.lg,
-              boxShadow: shadow.md,
-              backgroundColor: bg.default,
-              textAlign: "left",
-              whiteSpace: "normal",
-              outline: "none",
-            }}
-          >
-            <Title style={{ ...heading.sm, margin: 0, color: text.default }}>
-              {CPU_RENDERING_TITLE}
-            </Title>
-            <Description
-              style={{ ...textSize.xs, fontWeight: 400, margin: 0, color: text.secondary }}
+          <Portal>
+            <Content
+              align="end"
+              sideOffset={8}
+              collisionPadding={16}
+              hideWhenDetached
+              aria-labelledby={titleId}
+              aria-describedby={descriptionId}
+              style={{
+                zIndex: layer.popover,
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+                width: 280,
+                maxWidth: "min(calc(100vw - 32px), var(--radix-popover-content-available-width))",
+                maxHeight: "var(--radix-popover-content-available-height)",
+                overflowY: "auto",
+                boxSizing: "border-box",
+                padding: "12px 16px",
+                border: `1px solid ${border.default}`,
+                borderRadius: radius.lg,
+                boxShadow: shadow.md,
+                backgroundColor: bg.default,
+                textAlign: "left",
+                whiteSpace: "normal",
+                outline: "none",
+              }}
             >
-              {CPU_RENDERING_TEXT}
-            </Description>
-          </Content>
+              <h2 id={titleId} style={{ ...heading.sm, margin: 0, color: text.default }}>
+                {CPU_RENDERING_TITLE}
+              </h2>
+              <p
+                id={descriptionId}
+                style={{ ...textSize.xs, fontWeight: 400, margin: 0, color: text.secondary }}
+              >
+                {CPU_RENDERING_TEXT}
+              </p>
+            </Content>
+          </Portal>
         )}
       </div>
     </Root>

@@ -122,6 +122,9 @@ async function renderPill({ reducedMotion = false, renderingOnCpu = true } = {})
     "PointerEvent",
     "FocusEvent",
     "MutationObserver",
+    "ResizeObserver",
+    "SVGElement",
+    "HTMLButtonElement",
     "NodeFilter",
     "MouseEvent",
     "getComputedStyle",
@@ -131,6 +134,7 @@ async function renderPill({ reducedMotion = false, renderingOnCpu = true } = {})
     stubGlobal(name, (dom as unknown as Record<string, unknown>)[name]);
   }
   const container = dom.document.createElement("div");
+  container.style.overflow = "hidden";
   const outside = dom.document.createElement("p");
   dom.document.body.append(container, outside);
   root = createRoot(container as unknown as HTMLDivElement);
@@ -144,10 +148,30 @@ async function renderPill({ reducedMotion = false, renderingOnCpu = true } = {})
   const dialog = () =>
     dom!.document.querySelector('[role="dialog"]') as unknown as HTMLElement | null;
   const chevron = () => status.querySelector("svg") as unknown as SVGElement;
+  // Happy DOM does not lay out the clipping panel or Popper's anchor. The real
+  // narrow-panel browser check covers placement; this fixture covers escape,
+  // labels, dismissal and focus independently of layout.
+  Object.defineProperties(dom.document.documentElement, {
+    clientWidth: { value: 680, configurable: true },
+    clientHeight: { value: 720, configurable: true },
+  });
+  if (status) {
+    const rect = new dom.DOMRect(332, 112, 74, 31);
+    status.getBoundingClientRect = () => rect as unknown as DOMRect;
+    Object.defineProperty(status, "getClientRects", { value: () => [rect] });
+  }
   return { dom, container, outside, status, name, dialog, chevron };
 }
 
 describe("the CPU rendering popover", () => {
+  test("escapes the stream panel's clipping container", async () => {
+    const { container, status, dialog } = await renderPill();
+    await act(async () => status.click());
+    const opened = dialog()!;
+    expect(opened).not.toBeNull();
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(opened.textContent).toBe(CPU_RENDERING_TITLE + CPU_RENDERING_TEXT);
+  });
   test("keeps the name button and keyboard focus when the CPU warning arrives or clears", async () => {
     const { dom, container, name, dialog } = await renderPill({ renderingOnCpu: false });
     name.focus();

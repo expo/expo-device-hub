@@ -105,6 +105,8 @@ Two helpers tell whether an emulator could render on the host's GPU:
   is not a virtual machine (`sysctl` `hw.optional.arm64` or
   `sysctl.proc_translated` is `1`, and `kern.hv_vmm_present` is `0`), read once
   per process. Anything else, and any failure, is `false`.
-- `readAndroidRenderer(serial)` reads the `GLES:` renderer from
-  `adb shell dumpsys SurfaceFlinger`, bounded to 3 s, and reports whether it is
-  a software renderer (SwiftShader, lavapipe, llvmpipe). A failure gives `null`.
+- `readAndroidRenderer(serial)` reads the active GLES or Vulkan compositor from
+  `adb shell dumpsys SurfaceFlinger`. For initialized Vulkan it also reads
+  `cmd gpu vkjson`: one device's type/name/driver distinguishes CPU from GPU.
+  Multiple devices, unknown device types and failures give `null`. Both commands
+  share a 3 s deadline. SwiftShader, lavapipe and llvmpipe are software renderers.
