@@ -5,8 +5,8 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
-**Related:** LLP 0001, LLP 0002
+**Revised:** 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Related:** LLP 0001, LLP 0002, LLP 0003.000
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -39,7 +39,7 @@ server's selected device.
 `/metrics`, `/logs`, `/ax`, `/appstate`, `/api/events` and `/grid/api/status/events`
 are server-sent event streams; the rest return JSON.
 
-Each `/appstate` event is `{bundleId, pid, isReactNative, label}`. The server reads
+Each `/appstate` foreground message is `{bundleId, pid, isReactNative, label}`. The server reads
 `label` (`CFBundleDisplayName`, else `CFBundleName`, or `null`) from the bundle path that
 simctl reports (`src/foreground-app-details.ts`). A known React Native shell (Expo Go)
 is reported at once without `label`, so the reload control does not wait for simctl; its
@@ -47,6 +47,11 @@ is reported at once without `label`, so the reload control does not wait for sim
 `app.infoPlist` everywhere: on an EAS iOS 27.1 worker, simctl reports Apple's apps under
 `/private/var/run/com.apple.security.cryptexd/mnt/…`, outside `ALLOWED_ROOTS`, and
 `app.infoPlist` refuses that path [observed: 2026-11-12, staging session].
+
+The stream sends a named `foreground-clear` event with JSON `null` when the
+tracked app leaves the foreground or an initial snapshot has no app. A clear
+retires pending metadata so a slow lookup cannot restore the old app.
+[observed: `src/foreground-tracker.ts`, `src/middleware.ts`]
 
 ## Recording video
 
@@ -1043,3 +1048,54 @@ artifacts remain PNG at the requested size. Binary responses declare
 total durations; total includes response construction but excludes delivery [observed:
 `packages/serve-emu/packages/serve-emu/src/screenshot-response.ts`, its server,
 middleware, and inspection route callers].
+
+## CLI entry selection
+
+The build selects the CLI entry used by mounted middleware: Node bundles use
+sibling `serve-sim.js`, compiled executables use `process.execPath`, and source
+execution uses `index.ts`. Middleware consumes that path without inspecting its
+host's entry script or Bun virtual paths. The Node middleware and CLI must ship
+as siblings. [observed: `build.ts`, `src/cli-path.ts`, `src/middleware.ts`]
+
+Hub's vendored Node CLI retains a type-only `vendor/serve-sim/package.json`
+with `type: module`, included in Hub's published files. This preserves its ESM
+scope after other package metadata is removed, avoiding module-type warnings in
+action stderr. [observed: `packages/expo-device-hub/scripts/vendor.ts`,
+`packages/expo-device-hub/package.json`]
+
+## App permissions
+
+`permissions.set` keeps `{udid, action, service, bundleId}`, where action is
+`grant`, `revoke` (denial), or `reset` (not determined). `permissions.resetAll`
+resets each permission family. Failure may leave earlier families changed.
+Within a host control server, permission requests for the same device/app run
+in order, including reads. Losing the requesting socket does not cancel native
+work; a reconnect read waits for the outstanding request before reporting state.
+`permissions.list` retains `tcc`, `location`, and `notifications` and, for an
+app-scoped read, adds `permissions: [{id, label, state}]` for the two browser UIs.
+[observed: `src/host-actions.ts`, `src/permissions.ts`]
+
+Notification writes and reads use BulletinBoard's running service; TCC writes use
+its daemon with no-kill, with read-only SQLite status; location uses `simctl
+privacy` and persisted locationd confirmation. These mechanisms have distinct
+runtime availability and app-framework caching limits. The helper confirms its
+service result; browser consumers must list authoritative state after writes.
+[observed: `src/permissions.ts`; `Sources/SimPermissions/sim-permissions.m`]
+
+[LLP 0003.000](0003.000-simulator-permissions.explainer.md) explains the native
+services, denial/reset semantics, request ordering, browser readback, separate
+persistence boundaries, production helper versus test fixture, packaging and
+validation limits.
+
+### Fresh notification initialization boundary
+
+A service grant confirms authorization, not delivery readiness. A fresh app on iOS
+27.1 could report authorized but fail local scheduling until it made its normal
+notification request. Waiting, app relaunch and `pushSettings=63` did not fix that
+case. No service-only initialization fix or remote APNs delivery is claimed.
+The fresh pre-grant test makes the normal app request before checking delivery.
+[observed: [local permission validation](https://github.com/expo/expo-device-hub/pull/447#issuecomment-6377205261);
+`src/__tests__/permissions.e2e.test.ts`]
+
+See [LLP 0003.000's initialization boundary](0003.000-simulator-permissions.explainer.md#fresh-notification-initialization-boundary)
+for the observations, negative result and exact scope of the passing test.
