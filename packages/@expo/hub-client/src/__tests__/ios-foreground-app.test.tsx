@@ -68,7 +68,7 @@ async function mount() {
         sources.push(this);
       }
       addEventListener(event: string, listener: () => void) {
-        if (event === "foreground-cleared") this.clear = listener;
+        if (event === "foreground-clear") this.clear = listener;
       }
       close() {}
     },

@@ -36,11 +36,9 @@ export function describeKeychainWrite(
   appId: string,
 ): { note: string | null; error: string | null } {
   if (!result.applied) {
-    // serve-sim cannot tell a closed app from one opened before the session started.
-    const queued = `Change queued for ${appId}. The request expires in one hour.`;
     return {
-      note: kind === "set" ? `${queued} If the app is open, use Set and relaunch.` : queued,
-      error: null,
+      note: null,
+      error: "The app did not confirm the change. Verify it in the app before retrying.",
     };
   }
   const done = result.keys.filter(({ ok }) => ok);
