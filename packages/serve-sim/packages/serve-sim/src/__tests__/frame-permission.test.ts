@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   framePolicyBlocks,
   requestFramePermission,
+  shouldAskFrameForCamera,
   shouldAskFrameForClipboardRead,
   takeFramePermissionGrant,
 } from "../client/utils/frame-permission";
@@ -93,7 +94,7 @@ describe("framePolicyBlocks", () => {
     });
   });
 
-  test("does not guess when the browser has no policy API", () => {
+  test("does not block before a try when the browser has no policy API", () => {
     withFrame(null, [], () => {
       expect(framePolicyBlocks("camera")).toBe(false);
     });
@@ -141,6 +142,34 @@ describe("shouldAskFrameForClipboardRead", () => {
       withGlobals({ navigator: {} }, () => {
         expect(shouldAskFrameForClipboardRead()).toBe(false);
       });
+    });
+  });
+});
+
+describe("shouldAskFrameForCamera", () => {
+  test("asks after a refusal when the embedding page did not grant the camera", () => {
+    withFrame("permissionsPolicy", ["clipboard-read"], () => {
+      expect(shouldAskFrameForCamera()).toBe(true);
+    });
+  });
+
+  test("asks after a refusal when a frame has no policy API", () => {
+    withFrame(null, [], () => {
+      expect(shouldAskFrameForCamera()).toBe(true);
+    });
+  });
+
+  test("does not ask when the frame policy allows the camera", () => {
+    withFrame("featurePolicy", ["camera"], () => {
+      expect(shouldAskFrameForCamera()).toBe(false);
+    });
+  });
+
+  test("does not ask when the page is not framed", () => {
+    const self: { parent?: unknown } = {};
+    self.parent = self;
+    withGlobals({ window: self, document: {} }, () => {
+      expect(shouldAskFrameForCamera()).toBe(false);
     });
   });
 });
