@@ -68,8 +68,8 @@ test("middleware cannot boot using a previous resident enrollment", async () => 
 test("a lowercase UDID cannot bypass old-boot enrollment protection", async () => {
   const device = "ABCDEF12-1234-4ABC-8123-ABCDEF123456";
   writeLaunchState(device, { launchArgs: [], capabilities: { egressGuard: enrollment() } });
-  const { simulatorBootEnv } = await import("../additional-dylibs");
-  expect(() => simulatorBootEnv(device.toLowerCase(), true)).toThrow(
+  const { simctl } = await import("../simctl");
+  await expect(simctl(["boot", device.toLowerCase()])).rejects.toThrow(
     "previous page cannot be reused",
   );
 });

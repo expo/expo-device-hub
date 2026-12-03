@@ -628,7 +628,9 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 fs.writeFileSync(${JSON.stringify(bootFile)}, JSON.stringify({pid:1234,startedAt:"1720000001:42"}));
 `,
     },
-    () => expect(rearmCapabilityLoader(udid)).rejects.toThrow("boot changed"),
+    async () => {
+      await expect(rearmCapabilityLoader(udid)).rejects.toThrow("boot changed");
+    },
   );
   expect(readFileSync(configPath)).toEqual(before);
   const calls = readFileSync(log, "utf8")
