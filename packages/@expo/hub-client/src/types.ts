@@ -898,7 +898,7 @@ export type AppInstallResult = {
    * false for an install only, and for an older server that installs without
    * opening the app.
    */
-  opened?: boolean;
+  opened: boolean;
 };
 
 /**
@@ -917,12 +917,12 @@ export interface DeviceClient {
       file: File,
       progress: (value: number | null) => void,
       options?: AppInstallOptions,
-    ) => Promise<AppInstallResult | void>;
+    ) => Promise<AppInstallResult>;
     installFolder: (
       entry: FileSystemEntry,
       progress: (value: number | null) => void,
       options?: AppInstallOptions,
-    ) => Promise<AppInstallResult | void>;
+    ) => Promise<AppInstallResult>;
   } | null;
   platform: DevicePlatform;
   status: ConnectionStatus;
