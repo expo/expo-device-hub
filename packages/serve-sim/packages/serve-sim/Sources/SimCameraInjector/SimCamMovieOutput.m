@@ -165,11 +165,13 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
 }
 
 - (void)tick {
-    if (self.finished || _stopping || self.paused) return;
+    if (self.finished || _stopping) return;
+    // A paused recording still ends when the session stops or the feed goes away.
     if (!SimCamOutputSessionIsRunning(_output) || !SimCamFeedIsAttached()) {
         [self stopWithCode:AVErrorSessionWasInterrupted];
         return;
     }
+    if (self.paused) return;
     // Sensor pixels: the connection's angle goes into the track transform.
     CVPixelBufferRef pb = [[SimCamRegistry shared] newPixelBufferAtAngle:0];
     if (!pb) return;

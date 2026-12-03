@@ -789,6 +789,51 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 90_000);
+  // A paused recording still ends when the session stops or the feed goes away, as on a phone.
+  for (const [mode, interrupt] of [
+    ["pause", "the feed is disabled"],
+    ["pause-stop", "the session stops"],
+  ] as const) {
+    test(`a paused movie finishes with an interruption when ${interrupt}`, async () => {
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+      cli(["enable", "--file", red]);
+      const before = { movie: lines(APP, "movie").length, raw: lines(APP, "movie-raw").length };
+      try {
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureMovie",
+          "-ServeSimFixtureMovieMode",
+          mode,
+        ]);
+        await waitFor(() =>
+          lines(APP, "movie")
+            .slice(before.movie)
+            .some((line) => line.endsWith("\tpaused")),
+        );
+        if (mode === "pause") cli(["disable"]);
+        await waitFor(() =>
+          lines(APP, "movie")
+            .slice(before.movie)
+            .some((line) => line.includes("\tfinished ")),
+        );
+      } finally {
+        cli(["disable"]);
+      }
+      expect(lines(APP, "movie").slice(before.movie)).toEqual([
+        expect.stringMatching(/\trecording=1$/),
+        expect.stringMatching(/\tstarted$/),
+        expect.stringMatching(/\tpaused$/),
+        expect.stringMatching(/\tfinished ok=1 error=-11818$/),
+      ]);
+      await waitFor(() => lines(APP, "movie-raw").length > before.raw);
+      expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
+    }, 60_000);
+  }
   test("a landscape source fills the preview and the photo the same way in each pose", async () => {
     const { NativeHid, Orientation } = await import("../native");
     const hid = new NativeHid(udid!);

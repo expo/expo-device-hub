@@ -437,6 +437,9 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 // Reads a finished movie back the way a player shows it: the track's stored size, and a frame with
 // the track transform applied.
 @interface MovieRecorder : NSObject <AVCaptureFileOutputRecordingDelegate>
+// Called on the main queue, so a test mode can act on the recording once it starts or pauses.
+@property(nonatomic, copy) void (^onStart)(void);
+@property(nonatomic, copy) void (^onPause)(void);
 @end
 
 @implementation MovieRecorder
@@ -444,6 +447,14 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
     didStartRecordingToOutputFileAtURL:(NSURL *)fileURL
                        fromConnections:(NSArray<AVCaptureConnection *> *)connections {
   Record(@"movie", @"started");
+  if (self.onStart) dispatch_async(dispatch_get_main_queue(), self.onStart);
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didPauseRecordingToOutputFileAtURL:(NSURL *)fileURL
+                       fromConnections:(NSArray<AVCaptureConnection *> *)connections {
+  Record(@"movie", @"paused");
+  if (self.onPause) dispatch_async(dispatch_get_main_queue(), self.onPause);
 }
 
 - (void)captureOutput:(AVCaptureFileOutput *)output
@@ -933,11 +944,9 @@ static void RecordCameraDiscovery(void) {
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
         stringByAppendingPathComponent:[NSString stringWithFormat:@"fixture-%d.mov", getpid()]]];
     [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+    [self configureMovieMode:movie];
     [movie startRecordingToOutputFileURL:url recordingDelegate:self.movieRecorder];
     Record(@"movie", [NSString stringWithFormat:@"recording=%d", movie.recording]);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      [movie stopRecording];
-    });
   }
   if (!self.queuedOutput && [arguments containsObject:@"-ServeSimFixtureQueuedFrames"]) {
     self.queuedOutput = [AVCaptureVideoDataOutput new];
@@ -1028,6 +1037,27 @@ static void RecordCameraDiscovery(void) {
     }
   }
   CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+}
+
+// -ServeSimFixtureMovieMode picks how a movie recording ends. Without it, the fixture stops after
+// one second.
+- (void)configureMovieMode:(AVCaptureMovieFileOutput *)movie {
+  NSString *mode = FixtureArgument(@"-ServeSimFixtureMovieMode");
+  if (!mode) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      [movie stopRecording];
+    });
+  } else if ([mode isEqualToString:@"pause"] || [mode isEqualToString:@"pause-stop"]) {
+    // Pauses after the first frame and never resumes or stops the recording.
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      if (@available(iOS 18.0, *)) [weakMovie pauseRecording];
+    };
+    if ([mode isEqualToString:@"pause-stop"]) {
+      self.movieRecorder.onPause = ^{ [weakSelf.session stopRunning]; };
+    }
+  }
 }
 
 // Renders the preview layer as drawn, so a test can check the fit and not only the gravity property.
