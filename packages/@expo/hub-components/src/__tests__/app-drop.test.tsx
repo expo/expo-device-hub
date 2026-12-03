@@ -238,7 +238,7 @@ test.each([
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
@@ -396,7 +396,7 @@ test("names an installed app that did not open without the raw host output", asy
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
-    const drop = useAppDrop(backend, true, "device-a");
+    const drop = useAppDrop(backend, "device-a");
     return createElement("section", drop.props, drop.notice);
   }
   try {
