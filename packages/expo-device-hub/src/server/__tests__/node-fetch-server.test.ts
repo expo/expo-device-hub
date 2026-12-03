@@ -19,13 +19,41 @@ test("the Node HTTP bridge handles cancelled and streaming request bodies", asyn
     });
     expect(build.success).toBe(true);
     // Exercise the real Node stream implementation, not Bun's compatibility layer.
-    const result = spawnSync("node", ["--test", outfile], { encoding: "utf8", timeout: 15_000 });
+    const result = spawnSync("node", ["--test", outfile], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
     expect(result.error).toBeUndefined();
     expect(result.status, result.stdout + result.stderr).toBe(0);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("a client that leaves aborts the request and cancels its stream under Node and Bun", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hub-client-disconnect-"));
+  try {
+    const outfile = join(directory, "client-disconnect.mjs");
+    const build = await Bun.build({
+      entrypoints: [join(import.meta.dir, "fixtures/client-disconnect.ts")],
+      outdir: directory,
+      naming: "client-disconnect.mjs",
+      target: "node",
+    });
+    expect(build.success).toBe(true);
+    // The standalone CLI runs under both, and Bun's node:http reports a disconnect differently.
+    for (const runtime of ["node", process.execPath]) {
+      const result = spawnSync(runtime, [outfile], {
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status, `${runtime}: ${result.stdout}${result.stderr}`).toBe(0);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 40_000);
 
 function incomingRequest({
   encrypted = false,

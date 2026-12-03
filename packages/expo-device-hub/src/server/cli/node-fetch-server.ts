@@ -81,17 +81,46 @@ function requestBody(request: IncomingMessage): ReadableStream<Uint8Array> {
         request.resume();
       },
     },
-    new ByteLengthQueuingStrategy({ highWaterMark: request.readableHighWaterMark }),
+    new ByteLengthQueuingStrategy({
+      highWaterMark: request.readableHighWaterMark,
+    }),
   );
 }
 
-export function toFetchRequest(request: IncomingMessage): Request {
+/**
+ * Aborts when the client leaves before its response has finished. Routes read this as
+ * `request.signal` to stop the work they started for that client, such as a log stream.
+ *
+ * Node closes `res` when the client leaves. Bun's `node:http` does not: it never emits "close" on
+ * `res` and leaves `res.destroyed` unset, but it closes the socket. `req` is no sign: it closes
+ * once a finished upload is read, while the response can still be streaming.
+ */
+export function clientDisconnectSignal(req: IncomingMessage, res: ServerResponse): AbortSignal {
+  const controller = new AbortController();
+  const socket = req.socket;
+  const onClose = () => {
+    // Both runtimes close `res` after a finished response too, so a keep-alive socket does not
+    // collect one listener per request.
+    socket.off("close", onClose);
+    res.off("close", onClose);
+    if (!res.writableFinished) controller.abort();
+  };
+  if (socket.destroyed) controller.abort();
+  else {
+    socket.once("close", onClose);
+    res.once("close", onClose);
+  }
+  return controller.signal;
+}
+
+export function toFetchRequest(request: IncomingMessage, signal?: AbortSignal): Request {
   const method = request.method ?? "GET";
   const body = method === "GET" || method === "HEAD" ? undefined : requestBody(request);
   return new Request(new URL(request.url ?? "/", requestOrigin(request)).href, {
     method,
     headers: convertHeaders(request),
     body,
+    signal,
     // Stream bodies require explicit half-duplex (absent from lib.dom's RequestInit).
     ...(body ? { duplex: "half" } : null),
   } as RequestInit);
@@ -119,7 +148,19 @@ export function toUpgradeRequest(request: IncomingMessage, route: string): Reque
   });
 }
 
-export function writeFetchResponse(response: Response, res: ServerResponse): void {
+/**
+ * Writes `response` to `res`. With the `signal` from `clientDisconnectSignal`, a stream body is
+ * cancelled when the client has left, before or during the write, so its producer stops.
+ */
+export function writeFetchResponse(
+  response: Response,
+  res: ServerResponse,
+  signal?: AbortSignal,
+): void {
+  if (signal?.aborted) {
+    void response.body?.cancel().catch(() => {});
+    return;
+  }
   res.statusCode = response.status;
   response.headers.forEach((value, name) => res.setHeader(name, value));
   if (!response.body) {
@@ -130,5 +171,9 @@ export function writeFetchResponse(response: Response, res: ServerResponse): voi
   const body = Readable.fromWeb(response.body as unknown as NodeReadableStream);
   body.pipe(res);
   body.once("error", () => res.destroy());
-  res.once("close", () => body.destroy());
+  const stop = () => body.destroy();
+  res.once("close", stop);
+  // Bun never closes `res` when the client leaves; only the signal says so.
+  signal?.addEventListener("abort", stop, { once: true });
+  body.once("close", () => signal?.removeEventListener("abort", stop));
 }

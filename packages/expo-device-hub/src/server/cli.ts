@@ -6,6 +6,7 @@ import { WebSocketServer } from "ws";
 import { URL } from "node:url";
 
 import {
+  clientDisconnectSignal,
   discardUnreadBody,
   requestOrigin,
   toFetchRequest,
@@ -117,11 +118,12 @@ async function main(): Promise<void> {
 
   const server = createServer(async (req, res) => {
     let request: Request | undefined;
+    const signal = clientDisconnectSignal(req, res);
     try {
-      request = toFetchRequest(req);
+      request = toFetchRequest(req, signal);
       const response = await handler(request);
       if (response) {
-        writeFetchResponse(response, res);
+        writeFetchResponse(response, res, signal);
         return;
       }
       if (req.method === "GET") {
