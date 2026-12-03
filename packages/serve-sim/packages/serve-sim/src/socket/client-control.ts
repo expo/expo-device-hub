@@ -1,4 +1,5 @@
 import { simEndpoint } from "../client/utils/sim-endpoint";
+import { MAX_CAMERA_WS_FRAME_BYTES } from "./control-utils";
 
 export interface ExecResult {
   stdout: string;
@@ -235,7 +236,7 @@ export function sendCameraFrame(udid: string, frame: Uint8Array): CameraFrameSen
   const ws = openSocket;
   if (!ws || ws.readyState !== WebSocket.OPEN) return "disconnected";
   if (ws.bufferedAmount > 512 * 1024) return "dropped";
-  if (!frame.length || frame.length > 8 * 1024 * 1024) return "dropped";
+  if (!frame.length || frame.length > MAX_CAMERA_WS_FRAME_BYTES) return "dropped";
   const device = encodedCameraDevice(udid);
   if (!device) return "dropped";
   const message = new Uint8Array(2 + device.length + frame.length);

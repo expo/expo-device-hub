@@ -1,5 +1,9 @@
-import { MAX_CAMERA_FRAME_BYTES } from "../camera-frames";
-import { messageToString, requestHost, type SseRequestHandler } from "./control-utils";
+import {
+  MAX_CAMERA_WS_FRAME_BYTES,
+  messageToString,
+  requestHost,
+  type SseRequestHandler,
+} from "./control-utils";
 import { isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
 import type { StreamSettings } from "../stream-settings";
@@ -93,7 +97,8 @@ async function resolveCameraTarget(
 export function parseBinaryCameraFrame(data: Buffer): BinaryCameraFrame | null {
   if (data[0] !== BINARY_CAMERA_FRAME) return null;
   const frameStart = 2 + BINARY_DEVICE_BYTES;
-  if (data.length <= frameStart || data.length - frameStart > MAX_CAMERA_FRAME_BYTES) return null;
+  if (data.length <= frameStart || data.length - frameStart > MAX_CAMERA_WS_FRAME_BYTES)
+    return null;
   const udid = binaryCameraDevice(data);
   return udid ? { udid, frame: data.subarray(frameStart) } : null;
 }

@@ -5,9 +5,11 @@ import { EventEmitter } from "events";
 import {
   applyCameraActionResult,
   closeCameraFrameStreams,
-  MAX_CAMERA_FRAME_BYTES,
   ownsCameraFrameStream,
 } from "../camera-frames";
+import { simMiddleware } from "../middleware";
+import { servePreview } from "../runtime";
+import { EXEC_WS_MAX_MESSAGE_BYTES, MAX_CAMERA_WS_FRAME_BYTES } from "../socket/control-utils";
 import { createExecWebSocketHandler, parseBinaryCameraFrame } from "../socket/server-control";
 
 const UDID = "11111111-2222-3333-4444-555555555555";
@@ -52,11 +54,51 @@ describe("parseBinaryCameraFrame", () => {
   });
 });
 
-test("rejects oversized camera payloads", () => {
+test("rejects camera payloads that would not fit in one control socket message", () => {
+  const atLimit = message(UDID, Buffer.alloc(MAX_CAMERA_WS_FRAME_BYTES));
+  expect(atLimit.length).toBe(EXEC_WS_MAX_MESSAGE_BYTES);
+  expect(parseBinaryCameraFrame(atLimit)?.frame.length).toBe(MAX_CAMERA_WS_FRAME_BYTES);
   expect(
-    parseBinaryCameraFrame(message(UDID, Buffer.alloc(MAX_CAMERA_FRAME_BYTES + 1))),
+    parseBinaryCameraFrame(message(UDID, Buffer.alloc(MAX_CAMERA_WS_FRAME_BYTES + 1))),
   ).toBeNull();
   expect(parseBinaryCameraFrame(message("DEVICE-A", Buffer.from([1])))).toBeNull();
+});
+
+test("the standalone runtime accepts a camera frame at the limit and keeps the socket open", async () => {
+  const server = await servePreview({
+    port: 0,
+    host: "127.0.0.1",
+    middleware: simMiddleware({ basePath: "/", execToken: "camera-test", loopbackOnly: true }),
+  });
+  const ws = new WebSocket(`ws://127.0.0.1:${server.port}/exec-ws`, [
+    "serve-sim.token.camera-test",
+  ]);
+  try {
+    const replies: Array<Record<string, unknown>> = [];
+    let closed = false;
+    ws.onmessage = (event) => replies.push(JSON.parse(String(event.data)));
+    ws.onclose = () => {
+      closed = true;
+    };
+    const reply = async (match: (reply: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 400 && !closed; i++) {
+        const found = replies.find(match);
+        if (found) return found;
+        await Bun.sleep(5);
+      }
+      throw new Error(closed ? "control socket closed" : "no reply");
+    };
+    await reply((r) => r.ready === true);
+    // No inject claimed this device, so the server answers a parsed frame with cameraStopped.
+    ws.send(new Uint8Array(message(UDID, Buffer.alloc(MAX_CAMERA_WS_FRAME_BYTES, 1))));
+    expect(await reply((r) => r.cameraStopped === UDID)).toEqual({ cameraStopped: UDID });
+    ws.send(JSON.stringify({ id: 1, action: "no.such.action" }));
+    expect(await reply((r) => r.id === 1)).toHaveProperty("error");
+    expect(closed).toBe(false);
+  } finally {
+    ws.close();
+    server.stop(true);
+  }
 });
 
 class TestSocket extends EventEmitter {
