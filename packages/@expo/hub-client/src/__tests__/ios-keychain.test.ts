@@ -100,12 +100,12 @@ describe("setIosKeychainValues", () => {
 });
 
 for (const lost of ["exec-ws timeout", "exec-ws closed", "exec-ws error"]) {
-  test(`a lost reply (${lost}) says the change may still apply`, async () => {
+  test(`an unconfirmed write (${lost}) asks for verification before retry`, async () => {
     const run = async (): Promise<HostActionResult> => {
       throw new Error(lost);
     };
     await expect(setIosKeychainValues(run, UDID, APP, { a: "1" })).rejects.toThrow(
-      "Lost the connection to serve-sim before it answered. The change may still apply",
+      "serve-sim did not confirm the change. Verify it in the app before retrying.",
     );
   });
 }
