@@ -692,7 +692,10 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
             return;
         }
         NSString *restoreErr = nil;
-        if (StartSource(previousKind, previousArg, &restoreErr)) {
+        // An image's frame is still in shm (StopImageSource does nothing, and a
+        // failed start publishes nothing), so keep it rather than reread the file.
+        if (previousKind == SimCamSourceImage ||
+            StartSource(previousKind, previousArg, &restoreErr)) {
             SetActiveSource(previousKind, previousArg, wasConnected);
             return;
         }
