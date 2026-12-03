@@ -131,7 +131,7 @@ export function useAppDrop(
             ? await backend.installFolder(entry!, progress)
             : await backend.installFile(file, progress);
           // An older Simulator server installs without opening the app.
-          update(id, `Installed ${result?.opened ? "and opened " : ""}${file.name}`, true);
+          update(id, `Installed ${result.opened ? "and opened " : ""}${file.name}`, true);
         } catch (error) {
           fail(id, file.name, error instanceof Error ? error.message : "", installStarted);
         }

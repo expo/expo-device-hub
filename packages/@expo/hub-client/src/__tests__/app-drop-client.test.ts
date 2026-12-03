@@ -2,6 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { createAppInstallBackend } from "../app-drop/client";
 import { APP_FOLDER_GUIDANCE, type AppFolderEntry } from "../app-drop/folder";
 import { UNSUPPORTED_INSTALL_FORMAT } from "../app-drop/format";
+import type { DeviceClient } from "../types";
 import { createGlobalStubs } from "./test-globals";
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
@@ -149,10 +150,15 @@ test("reports an app as not opened when the host does not say it opened", async 
 
 test("installs without opening the app when launch is false", async () => {
   const { sockets } = fakeHost({ stdout: "", stderr: "", exitCode: 0 });
-  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
-  expect(
-    await backend.installFile(new File(["archive"], "App.tgz"), () => {}, { launch: false }),
-  ).toEqual({ opened: false });
+  const client: Pick<DeviceClient, "appInstall"> = {
+    appInstall: createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 }),
+  };
+  const file = new File(["archive"], "App.tgz");
+  const onProgress = () => {};
+  // The README example: the result type gives `opened` without a narrowing step.
+  const { opened } = await client.appInstall!.installFile(file, onProgress, { launch: false });
+  const openedFlag: boolean = opened;
+  expect(openedFlag).toBe(false);
   const install = sockets[0]!.frames.find((frame) => frame.action === "app.install")!;
   expect(install.params).toMatchObject({ udid: "U", launch: false });
   await wait(30);
