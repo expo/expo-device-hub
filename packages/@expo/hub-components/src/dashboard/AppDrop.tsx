@@ -18,6 +18,10 @@ const GUIDANCE =
 // A progress or success notice has a title only. An error has serve-sim's title, body and details.
 type Notice = { deviceId: string; title: string; body?: string; details?: string; done: boolean };
 
+// A counter, not crypto.randomUUID: browsers expose randomUUID only in secure
+// contexts, and the Hub also runs on LAN http origins.
+let nextNoticeId = 0;
+
 export function useAppDrop(
   backend: DeviceClient["appInstall"],
   enabled: boolean,
@@ -49,7 +53,7 @@ export function useAppDrop(
       );
     for (const [index, file] of Array.from(event.dataTransfer.files).entries()) {
       const entry = entries[index];
-      const id = crypto.randomUUID();
+      const id = `app-drop-${++nextNoticeId}`;
       const folder = !!entry?.isDirectory;
       // The same checks and texts as the serve-sim preview, without its media drops.
       if (folder || /\.app$/i.test(file.name)) {
