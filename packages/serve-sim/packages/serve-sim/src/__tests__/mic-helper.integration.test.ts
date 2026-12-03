@@ -105,6 +105,17 @@ async function loadFfi(): Promise<NonNullable<typeof lib>> {
   return lib;
 }
 
+function isMapFailed(ptr: unknown): boolean {
+  if (!ptr) return true;
+  if (typeof ptr === "bigint") {
+    return ptr === -1n || BigInt.asUintN(64, ptr) === 0xffffffffffffffffn;
+  }
+  if (typeof ptr === "number") {
+    return ptr === -1 || ptr === 0 || !Number.isFinite(ptr) || ptr >= 0xfffffffffffff000;
+  }
+  return false;
+}
+
 async function openExistingShm(name: string, writable = false): Promise<ShmHandle | null> {
   const sys = await loadFfi();
   const fd = sys.shm_open(Buffer.from(`${name}\0`), writable ? O_RDWR : O_RDONLY, 0);
@@ -114,7 +125,7 @@ async function openExistingShm(name: string, writable = false): Promise<ShmHandl
   const mode = fstatRes === 0 ? new DataView(statBuf.buffer).getUint16(STAT_MODE_OFFSET, true) : 0;
   const prot = writable ? PROT_READ | PROT_WRITE : PROT_READ;
   const ptr = sys.mmap(null, BigInt(SIMMIC_SHM_SIZE), prot, MAP_SHARED, fd, 0n);
-  if (!ptr) {
+  if (isMapFailed(ptr)) {
     sys.close(fd);
     return null;
   }
@@ -269,11 +280,7 @@ interface HelperReply {
   };
 }
 
-function sendHelperCommand(
-  socketPath: string,
-  cmd: object,
-  timeoutMs = 3000,
-): Promise<HelperReply> {
+function sendRawLine(socketPath: string, line: string, timeoutMs = 3000): Promise<HelperReply> {
   return new Promise((resolve, reject) => {
     const c = net.createConnection(socketPath);
     let buf = "";
@@ -315,8 +322,16 @@ function sendHelperCommand(
         reject(new Error("socket closed before reply"));
       }
     });
-    c.write(JSON.stringify(cmd) + "\n");
+    c.write(line);
   });
+}
+
+function sendHelperCommand(
+  socketPath: string,
+  cmd: object,
+  timeoutMs = 3000,
+): Promise<HelperReply> {
+  return sendRawLine(socketPath, JSON.stringify(cmd) + "\n", timeoutMs);
 }
 
 function openAudioStream(
@@ -415,6 +430,7 @@ describeIf("SimMicHelper integration", () => {
     shortTone1000Path = join(tempDir, "tone-1000-48k-stereo.wav");
     corruptWavPath = join(tempDir, "corrupt.wav");
 
+    // 0.5 s @ 44.1 kHz with 440 Hz = 220.0 exact cycles so loop wrap is click-free.
     writeSineWav(tone440Path, {
       sampleRate: 44100,
       channels: 1,
@@ -448,10 +464,23 @@ describeIf("SimMicHelper integration", () => {
   }, 10_000);
 
   afterAll(async () => {
-    if (helper && helper.exitCode === null && !helper.killed) {
+    if (helper && helper.exitCode === null && helper.signalCode === null) {
+      const proc = helper;
+      const exited = new Promise<void>((resolve) => {
+        proc.once("exit", () => resolve());
+      });
       try {
-        helper.kill("SIGTERM");
+        proc.kill("SIGTERM");
       } catch {}
+      const exitedCleanly = await Promise.race([
+        exited.then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
+      ]);
+      if (!exitedCleanly && proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }
     }
     try {
       const sys = await loadFfi();
@@ -465,12 +494,15 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("rejects unknown or host-mic CLI sources without creating shm", () => {
+  test("rejects unknown or host-mic CLI sources without creating shm", async () => {
     for (const badSource of ["microphone", "webcam", "mic", "default"]) {
-      const res = spawnSync(HELPER_PATH, ["--shm", `/ssmic-bad-${TAG}`, "--source", badSource], {
+      const badShm = `/ssmic-bad-${TAG}`;
+      const res = spawnSync(HELPER_PATH, ["--shm", badShm, "--source", badSource], {
         encoding: "utf8",
+        timeout: 2000,
       });
       expect(res.status).not.toBe(0);
+      expect(await openExistingShm(badShm)).toBeNull();
     }
   });
 
@@ -581,7 +613,7 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("switch to looping file paces writeFrame at ~48 kHz and writes resampled 440 Hz stereo PCM", async () => {
+  test("switch to looping file paces at 48 kHz (±5%) with click-free loop seam", async () => {
     const handle = await openExistingShm(SHM_NAME);
     expect(handle).not.toBeNull();
     if (!handle) return;
@@ -599,33 +631,33 @@ describeIf("SimMicHelper integration", () => {
       expect(switched.loop).toBe(true);
       expect(switched.connected).toBe(true);
 
-      const started = await waitFor(() => readHeader(handle.buffer).writeFrame >= 960n, 1500);
-      expect(started).toBe(true);
-
       const h0 = readHeader(handle.buffer);
       expect(h0.active).toBe(1);
       expect(h0.sourceKind).toBe(SIMMIC_SOURCE_FILE);
       expect(h0.streamGen).toBeGreaterThan(genBefore);
+      expect(h0.writeFrame).toBeGreaterThan(0n);
 
+      // Measure pacing over >= 1.0 s so 44.1 kHz (44100 fps) would fail ±5% of 48 kHz.
       const t0 = performance.now();
-      const w0 = h0.writeFrame;
-      await new Promise((r) => setTimeout(r, 250));
+      const w0 = readHeader(handle.buffer).writeFrame;
+      await new Promise((r) => setTimeout(r, 1050));
       const w1 = readHeader(handle.buffer).writeFrame;
       const elapsedSec = (performance.now() - t0) / 1000;
 
       const rate = Number(w1 - w0) / elapsedSec;
-      // Wall-clock paced around 48 kHz (never blocked on a reader, never free-spinning).
-      expect(rate).toBeGreaterThan(35_000);
-      expect(rate).toBeLessThan(62_000);
+      expect(rate).toBeGreaterThanOrEqual(45_600);
+      expect(rate).toBeLessThanOrEqual(50_400);
 
-      // Inspect the latest 4800 frames (100 ms) in the ring.
-      const inspectFrames = 4800;
+      // Capture 30,000 contiguous frames (0.625 s > 0.5 s WAV duration) to span a full loop wrap.
+      const inspectFrames = 30_000;
       const latestWrite = readHeader(handle.buffer).writeFrame;
       expect(latestWrite).toBeGreaterThanOrEqual(BigInt(inspectFrames));
       const pcm = readRingFrames(handle.buffer, latestWrite - BigInt(inspectFrames), inspectFrames);
 
+      const maxTheoreticalStep = ((2 * Math.PI * 440) / SIMMIC_SAMPLE_RATE) * 0.5 * 32767;
       let sumSq = 0;
       let zeroCrossings = 0;
+      let maxStep = 0;
       let prevSample = pcm[0] ?? 0;
       for (let i = 0; i < inspectFrames; i++) {
         const left = pcm[i * 2] ?? 0;
@@ -633,21 +665,27 @@ describeIf("SimMicHelper integration", () => {
         // Mono WAV must be duplicated identically to both channels.
         expect(left).toBe(right);
         sumSq += (left / 32767) ** 2;
+        if (i > 0) {
+          const step = Math.abs(left - prevSample);
+          if (step > maxStep) maxStep = step;
+        }
         if ((prevSample < 0 && left >= 0) || (prevSample >= 0 && left < 0)) {
           zeroCrossings++;
         }
         prevSample = left;
       }
 
+      // No click or phase jump across the loop seam.
+      expect(maxStep).toBeLessThanOrEqual(maxTheoreticalStep + 150);
+
       const rms = Math.sqrt(sumSq / inspectFrames);
       // 0.5 amplitude sine wave has RMS = 0.5 / sqrt(2) ~= 0.354.
       expect(rms).toBeGreaterThan(0.25);
       expect(rms).toBeLessThan(0.45);
 
-      // 440 Hz over 0.1 s has ~88 zero crossings (2 per cycle).
       const estHz = zeroCrossings / 2 / (inspectFrames / SIMMIC_SAMPLE_RATE);
-      expect(estHz).toBeGreaterThan(410);
-      expect(estHz).toBeLessThan(470);
+      expect(estHz).toBeGreaterThan(420);
+      expect(estHz).toBeLessThan(460);
     } finally {
       await closeShm(handle);
     }
@@ -725,7 +763,7 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("invalid switches and forbidden sources fail without disrupting the active source", async () => {
+  test("invalid JSON, invalid switches, relative paths, and forbidden sources fail without disrupting active source", async () => {
     const handle = await openExistingShm(SHM_NAME);
     expect(handle).not.toBeNull();
     if (!handle) return;
@@ -738,6 +776,21 @@ describeIf("SimMicHelper integration", () => {
       });
       expect(started.ok).toBe(true);
       expect(started.connected).toBe(true);
+
+      const invalidJson = await sendRawLine(SOCKET_PATH, "{not valid json\n");
+      expect(invalidJson.ok).toBe(false);
+      expect(invalidJson.error).toBe("invalid json");
+      expect(invalidJson.source).toBe("file");
+      expect(invalidJson.connected).toBe(true);
+
+      const relativePath = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: "relative/tone.wav",
+      });
+      expect(relativePath.ok).toBe(false);
+      expect(relativePath.source).toBe("file");
+      expect(relativePath.connected).toBe(true);
 
       const missing = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
@@ -799,7 +852,7 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("stream mode pushes PCM, fills underruns with silence, evicts old owner, and clears active on close", async () => {
+  test("stream mode enforces prefill, resamples odd-chunk 44.1 kHz sine, fills underruns, handles overrun & eviction", async () => {
     const handle = await openExistingShm(SHM_NAME);
     expect(handle).not.toBeNull();
     if (!handle) return;
@@ -843,20 +896,28 @@ describeIf("SimMicHelper integration", () => {
       });
       expect(boolRate.ok).toBe(false);
 
-      // Client 1 claims stream (48 kHz mono) and pushes a known sample value.
+      // Client 1 claims stream (48 kHz mono): send 10 ms (< 30 ms prefill) and confirm not yet active,
+      // then top up to 40 ms (1920 frames) and confirm real samples + underrun silence.
       const client1 = await openAudioStream(SOCKET_PATH, { sampleRate: 48000, channels: 1 });
       expect(client1.reply.ok).toBe(true);
       expect(client1.reply.audio).toBe(true);
       expect(client1.reply.connected).toBe(false);
 
       const wStart = readHeader(handle.buffer).writeFrame;
-      const pushFrames = 960; // 20 ms = 2 ticks
-      const monoPcm = Buffer.alloc(pushFrames * 2);
       const markerSample = 12345;
-      for (let i = 0; i < pushFrames; i++) {
-        monoPcm.writeInt16LE(markerSample, i * 2);
-      }
-      client1.socket.write(framePcmChunk(monoPcm));
+      const firstPartFrames = 480; // 10 ms (< 30 ms prefill)
+      const secondPartFrames = 1440; // +30 ms -> 40 ms total (1920 frames)
+      const pushFrames = firstPartFrames + secondPartFrames;
+
+      const part1 = Buffer.alloc(firstPartFrames * 2);
+      for (let i = 0; i < firstPartFrames; i++) part1.writeInt16LE(markerSample, i * 2);
+      client1.socket.write(framePcmChunk(part1));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(readHeader(handle.buffer).active).toBe(0);
+
+      const part2 = Buffer.alloc(secondPartFrames * 2);
+      for (let i = 0; i < secondPartFrames; i++) part2.writeInt16LE(markerSample, i * 2);
+      client1.socket.write(framePcmChunk(part2));
 
       // Wait for real samples + at least 960 additional underrun silence frames.
       const advanced = await waitFor(
@@ -880,6 +941,7 @@ describeIf("SimMicHelper integration", () => {
       }
 
       // Client 2 claims stream (44.1 kHz stereo) -> must evict Client 1.
+      // Send a 440 Hz cosine wave (non-zero at both start and end) split into odd chunk sizes.
       const client2 = await openAudioStream(SOCKET_PATH, { sampleRate: 44100, channels: 2 });
       expect(client2.reply.ok).toBe(true);
       expect(client2.reply.audio).toBe(true);
@@ -891,27 +953,73 @@ describeIf("SimMicHelper integration", () => {
       expect(client1Evicted).toBe(true);
 
       const w2Start = readHeader(handle.buffer).writeFrame;
-      const stereoInFrames = 882; // 20 ms at 44.1 kHz -> ~960 frames at 48 kHz
-      const stereoPcm = Buffer.alloc(stereoInFrames * 4);
-      for (let i = 0; i < stereoInFrames; i++) {
-        stereoPcm.writeInt16LE(10000, i * 4);
-        stereoPcm.writeInt16LE(-10000, i * 4 + 2);
+      const inRate = 44100;
+      const inputFrames = 4410; // 100 ms -> 4800 expected output frames at 48 kHz
+      const amp = 0.6;
+      const freqHz = 440;
+      const chunkPattern = [441, 137, 1, 251, 73, 1];
+      const packets: Buffer[] = [];
+      let cursor = 0;
+      let patIdx = 0;
+      while (cursor < inputFrames) {
+        const chunkLen = Math.min(
+          chunkPattern[patIdx % chunkPattern.length] ?? 1,
+          inputFrames - cursor,
+        );
+        patIdx++;
+        const chunkBuf = Buffer.alloc(chunkLen * 4);
+        for (let i = 0; i < chunkLen; i++) {
+          const sample = Math.round(
+            Math.cos((2 * Math.PI * freqHz * (cursor + i)) / inRate) * amp * 32767,
+          );
+          chunkBuf.writeInt16LE(sample, i * 4);
+          chunkBuf.writeInt16LE(-sample, i * 4 + 2);
+        }
+        packets.push(framePcmChunk(chunkBuf));
+        cursor += chunkLen;
       }
-      client2.socket.write(framePcmChunk(stereoPcm));
+      client2.socket.write(Buffer.concat(packets));
 
+      const expectedOutFrames = Math.round((inputFrames * SIMMIC_SAMPLE_RATE) / inRate);
+      const tailSilenceFrames = 960;
       const client2Written = await waitFor(
         () =>
           readHeader(handle.buffer).active === 1 &&
-          readHeader(handle.buffer).writeFrame >= w2Start + 480n,
-        1500,
+          readHeader(handle.buffer).writeFrame >=
+            w2Start + BigInt(expectedOutFrames + tailSilenceFrames),
+        2000,
       );
       expect(client2Written).toBe(true);
 
-      const resampled = readRingFrames(handle.buffer, w2Start, 480);
-      for (let i = 0; i < 480; i++) {
-        expect(resampled[i * 2]).toBe(10000);
-        expect(resampled[i * 2 + 1]).toBe(-10000);
+      const capturedLen = expectedOutFrames + tailSilenceFrames;
+      const captured = readRingFrames(handle.buffer, w2Start, capturedLen);
+      // Scan backwards to find the last non-zero resampled frame before underrun silence.
+      let lastNonZero = -1;
+      for (let i = capturedLen - 1; i >= 0; i--) {
+        if ((captured[i * 2] ?? 0) !== 0 || (captured[i * 2 + 1] ?? 0) !== 0) {
+          lastNonZero = i;
+          break;
+        }
       }
+      const actualOutFrames = lastNonZero + 1;
+      expect(Math.abs(actualOutFrames - expectedOutFrames)).toBeLessThanOrEqual(2);
+
+      const maxResampledSlope = ((2 * Math.PI * freqHz) / SIMMIC_SAMPLE_RATE) * amp * 32767;
+      let maxStepL = 0;
+      let maxStepR = 0;
+      for (let i = 0; i < actualOutFrames; i++) {
+        const l = captured[i * 2] ?? 0;
+        const r = captured[i * 2 + 1] ?? 0;
+        expect(l + r).toBe(0);
+        if (i > 0) {
+          const stepL = Math.abs(l - (captured[(i - 1) * 2] ?? 0));
+          const stepR = Math.abs(r - (captured[(i - 1) * 2 + 1] ?? 0));
+          if (stepL > maxStepL) maxStepL = stepL;
+          if (stepR > maxStepR) maxStepR = stepR;
+        }
+      }
+      expect(maxStepL).toBeLessThanOrEqual(maxResampledSlope + 35);
+      expect(maxStepR).toBeLessThanOrEqual(maxResampledSlope + 35);
 
       // Closing Client 2 must stop the stream pacer and set active = 0.
       client2.socket.end();
@@ -924,31 +1032,44 @@ describeIf("SimMicHelper integration", () => {
       await new Promise((r) => setTimeout(r, 100));
       expect(readHeader(handle.buffer).writeFrame).toBe(wStopped);
 
-      // Jitter buffer overrun (> 250 ms burst): oldest frames dropped, newest preserved, no deadlock.
+      // Jitter buffer overrun (> 250 ms burst): scan captured window for < 12000 frames of 1111
+      // followed by 12000 contiguous frames of 2222 (resilient to read coalescing/splitting).
       const client3 = await openAudioStream(SOCKET_PATH, { sampleRate: 48000, channels: 1 });
       expect(client3.reply.ok).toBe(true);
       const w3Start = readHeader(handle.buffer).writeFrame;
-      // Push 250 ms of 1111 followed immediately by 250 ms of 2222 (buffer holds 250 ms = 12000 frames).
-      const oldBurst = Buffer.alloc(12000 * 2);
-      const newBurst = Buffer.alloc(12000 * 2);
-      for (let i = 0; i < 12000; i++) {
+      const burstFrames = 12_000; // 250 ms = full jitter buffer capacity
+      const oldBurst = Buffer.alloc(burstFrames * 2);
+      const newBurst = Buffer.alloc(burstFrames * 2);
+      for (let i = 0; i < burstFrames; i++) {
         oldBurst.writeInt16LE(1111, i * 2);
         newBurst.writeInt16LE(2222, i * 2);
       }
       client3.socket.write(Buffer.concat([framePcmChunk(oldBurst), framePcmChunk(newBurst)]));
 
+      // Wait until at least 16,800 frames (350 ms) have drained so all surviving 1111 + 12000 of 2222 landed.
+      const overrunWindowFrames = 16_800;
       const overrunAdvanced = await waitFor(
         () =>
           readHeader(handle.buffer).active === 1 &&
-          readHeader(handle.buffer).writeFrame >= w3Start + 960n,
-        1500,
+          readHeader(handle.buffer).writeFrame >= w3Start + BigInt(overrunWindowFrames),
+        2000,
       );
       expect(overrunAdvanced).toBe(true);
-      // Even if tick 0 drained 480 frames before newBurst was pushed, tick 1 (at +480 frames = 10 ms,
-      // well before oldBurst's 250 ms) must already contain newBurst (2222), proving oldBurst was dropped.
-      const overrunFrames = readRingFrames(handle.buffer, w3Start + 480n, 480);
-      expect(overrunFrames[0]).toBe(2222);
-      expect(overrunFrames[1]).toBe(2222);
+
+      const overrunPcm = readRingFrames(handle.buffer, w3Start, overrunWindowFrames);
+      let count1111 = 0;
+      let idx = 0;
+      while (idx < overrunWindowFrames && overrunPcm[idx * 2] === 1111) {
+        count1111++;
+        idx++;
+      }
+      let run2222 = 0;
+      while (idx < overrunWindowFrames && overrunPcm[idx * 2] === 2222) {
+        run2222++;
+        idx++;
+      }
+      expect(count1111).toBeLessThan(burstFrames);
+      expect(run2222).toBe(burstFrames);
 
       // Malformed chunk length (odd byte length for 16-bit mono) closes client cleanly.
       const badChunk = Buffer.alloc(4 + 3);
@@ -961,14 +1082,46 @@ describeIf("SimMicHelper integration", () => {
       expect(client3Closed).toBe(true);
       expect(await waitFor(() => readHeader(handle.buffer).active === 0, 1500)).toBe(true);
       expect((await sendHelperCommand(SOCKET_PATH, { action: "status" })).ok).toBe(true);
+
+      // Switching source away from "stream" evicts an active stream owner cleanly.
+      const client4 = await openAudioStream(SOCKET_PATH, { sampleRate: 48000, channels: 1 });
+      expect(client4.reply.ok).toBe(true);
+      const swSilence = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "silence",
+      });
+      expect(swSilence.ok).toBe(true);
+      const client4Evicted = await Promise.race([
+        client4.closed.then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
+      ]);
+      expect(client4Evicted).toBe(true);
     } finally {
       await closeShm(handle);
     }
   });
 
-  test("SIGTERM cleanly unlinks shm and control socket", async () => {
+  test("SIGTERM while a looping file source is actively writing cleanly exits and unlinks shm and socket", async () => {
     expect(helper).not.toBeNull();
     if (!helper) return;
+
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const play = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: tone440Path,
+        loop: true,
+      });
+      expect(play.ok).toBe(true);
+      expect(play.connected).toBe(true);
+      const wBefore = readHeader(handle.buffer).writeFrame;
+      expect(await waitFor(() => readHeader(handle.buffer).writeFrame > wBefore, 1000)).toBe(true);
+    } finally {
+      await closeShm(handle);
+    }
 
     const proc = helper;
     const exited = new Promise<number | null>((resolve) => {

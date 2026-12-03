@@ -36,6 +36,7 @@
 #define SIMMIC_MAX_PACE_LAG_NS         200000000ULL // re-anchor after >200 ms stall
 #define SIMMIC_STREAM_IDLE_NS          (2ULL * NSEC_PER_SEC)
 #define SIMMIC_JITTER_CAPACITY_FRAMES  12000u  // 250 ms at 48 kHz
+#define SIMMIC_JITTER_PREFILL_FRAMES   1440u   // 30 ms prefill at 48 kHz
 #define SIMMIC_MAX_PCM_CHUNK_BYTES     (256u * 1024u)
 #define SIMMIC_MAX_CONTROL_LINE_BYTES  (64u * 1024u)
 #define SIMMIC_MIN_STREAM_SAMPLE_RATE  8000u
@@ -100,8 +101,11 @@ static BOOL WriteAll(int fd, const void *buf, size_t len) {
 
 #pragma mark - Globals (SHM + Lifecycle)
 
+// Accessed only on gSourceQueue after OpenShm(); worker threads receive a direct
+// SimMicRingHeader * on their context object.
 static SimMicRingHeader *gHeader = NULL;
 static const char *gShmName = NULL;
+static BOOL gShmCreated = NO;
 static atomic_bool gShouldExit = false;
 static dispatch_semaphore_t gExitSem = nil;
 
@@ -111,10 +115,12 @@ static void RequestShutdown(void) {
     }
 }
 
-static void WriteRingFrames(const int16_t *interleavedStereo, uint32_t frameCount) {
-    if (!gHeader || frameCount == 0) return;
-    int16_t *samples = SimMicRingSamples(gHeader);
-    uint64_t w = atomic_load_explicit(&gHeader->writeFrame, memory_order_relaxed);
+static void WriteRingFrames(SimMicRingHeader *header,
+                            const int16_t *interleavedStereo,
+                            uint32_t frameCount) {
+    if (!header || frameCount == 0) return;
+    int16_t *samples = SimMicRingSamples(header);
+    uint64_t w = atomic_load_explicit(&header->writeFrame, memory_order_relaxed);
     uint32_t cap = SIMMIC_CAPACITY_FRAMES;
     uint32_t pos = (uint32_t)(w % cap);
     uint32_t first = cap - pos;
@@ -128,8 +134,8 @@ static void WriteRingFrames(const int16_t *interleavedStereo, uint32_t frameCoun
                interleavedStereo + (size_t)first * SIMMIC_CHANNELS,
                (size_t)second * SIMMIC_CHANNELS * sizeof(int16_t));
     }
-    atomic_store_explicit(&gHeader->lastWriteNs, NowNs(), memory_order_relaxed);
-    atomic_store_explicit(&gHeader->writeFrame, w + frameCount, memory_order_release);
+    atomic_store_explicit(&header->lastWriteNs, NowNs(), memory_order_relaxed);
+    atomic_store_explicit(&header->writeFrame, w + frameCount, memory_order_release);
 }
 
 #pragma mark - Bounded Jitter Ring Buffer (Stream Source)
@@ -139,72 +145,88 @@ typedef struct {
     int16_t data[SIMMIC_JITTER_CAPACITY_FRAMES * SIMMIC_CHANNELS];
     uint32_t readPos;
     uint32_t count;
+    BOOL repriming;
 } SimMicJitterBuffer;
 
 static SimMicJitterBuffer gJitter = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .readPos = 0,
     .count = 0,
+    .repriming = NO,
 };
 
 static void JitterReset(void) {
     pthread_mutex_lock(&gJitter.lock);
     gJitter.readPos = 0;
     gJitter.count = 0;
+    gJitter.repriming = NO;
     pthread_mutex_unlock(&gJitter.lock);
 }
 
-static void JitterPush(const int16_t *stereoFrames, uint32_t frameCount) {
-    if (!stereoFrames || frameCount == 0) return;
+static uint32_t JitterPush(const int16_t *stereoFrames, uint32_t frameCount) {
     pthread_mutex_lock(&gJitter.lock);
-    const uint32_t cap = SIMMIC_JITTER_CAPACITY_FRAMES;
-    if (frameCount >= cap) {
-        // Keep only the newest cap frames.
-        const int16_t *tail = stereoFrames + (size_t)(frameCount - cap) * SIMMIC_CHANNELS;
-        memcpy(gJitter.data, tail, (size_t)cap * SIMMIC_CHANNELS * sizeof(int16_t));
-        gJitter.readPos = 0;
-        gJitter.count = cap;
-    } else {
-        if (gJitter.count + frameCount > cap) {
-            uint32_t drop = (gJitter.count + frameCount) - cap;
-            gJitter.readPos = (gJitter.readPos + drop) % cap;
-            gJitter.count -= drop;
+    if (stereoFrames && frameCount > 0) {
+        const uint32_t cap = SIMMIC_JITTER_CAPACITY_FRAMES;
+        if (frameCount >= cap) {
+            // Keep only the newest cap frames.
+            const int16_t *tail = stereoFrames + (size_t)(frameCount - cap) * SIMMIC_CHANNELS;
+            memcpy(gJitter.data, tail, (size_t)cap * SIMMIC_CHANNELS * sizeof(int16_t));
+            gJitter.readPos = 0;
+            gJitter.count = cap;
+        } else {
+            if (gJitter.count + frameCount > cap) {
+                uint32_t drop = (gJitter.count + frameCount) - cap;
+                gJitter.readPos = (gJitter.readPos + drop) % cap;
+                gJitter.count -= drop;
+            }
+            uint32_t writePos = (gJitter.readPos + gJitter.count) % cap;
+            uint32_t first = cap - writePos;
+            if (first > frameCount) first = frameCount;
+            memcpy(gJitter.data + (size_t)writePos * SIMMIC_CHANNELS,
+                   stereoFrames,
+                   (size_t)first * SIMMIC_CHANNELS * sizeof(int16_t));
+            if (frameCount > first) {
+                uint32_t second = frameCount - first;
+                memcpy(gJitter.data,
+                       stereoFrames + (size_t)first * SIMMIC_CHANNELS,
+                       (size_t)second * SIMMIC_CHANNELS * sizeof(int16_t));
+            }
+            gJitter.count += frameCount;
         }
-        uint32_t writePos = (gJitter.readPos + gJitter.count) % cap;
-        uint32_t first = cap - writePos;
-        if (first > frameCount) first = frameCount;
-        memcpy(gJitter.data + (size_t)writePos * SIMMIC_CHANNELS,
-               stereoFrames,
-               (size_t)first * SIMMIC_CHANNELS * sizeof(int16_t));
-        if (frameCount > first) {
-            uint32_t second = frameCount - first;
-            memcpy(gJitter.data,
-                   stereoFrames + (size_t)first * SIMMIC_CHANNELS,
-                   (size_t)second * SIMMIC_CHANNELS * sizeof(int16_t));
+        if (gJitter.repriming && gJitter.count >= SIMMIC_JITTER_PREFILL_FRAMES) {
+            gJitter.repriming = NO;
         }
-        gJitter.count += frameCount;
     }
+    uint32_t buffered = gJitter.count;
     pthread_mutex_unlock(&gJitter.lock);
+    return buffered;
 }
 
 static uint32_t JitterPop(int16_t *outStereo, uint32_t wantFrames) {
     pthread_mutex_lock(&gJitter.lock);
-    const uint32_t cap = SIMMIC_JITTER_CAPACITY_FRAMES;
-    uint32_t avail = gJitter.count < wantFrames ? gJitter.count : wantFrames;
-    if (avail > 0) {
-        uint32_t first = cap - gJitter.readPos;
-        if (first > avail) first = avail;
-        memcpy(outStereo,
-               gJitter.data + (size_t)gJitter.readPos * SIMMIC_CHANNELS,
-               (size_t)first * SIMMIC_CHANNELS * sizeof(int16_t));
-        if (avail > first) {
-            uint32_t second = avail - first;
-            memcpy(outStereo + (size_t)first * SIMMIC_CHANNELS,
-                   gJitter.data,
-                   (size_t)second * SIMMIC_CHANNELS * sizeof(int16_t));
+    uint32_t avail = 0;
+    if (!gJitter.repriming) {
+        const uint32_t cap = SIMMIC_JITTER_CAPACITY_FRAMES;
+        avail = gJitter.count < wantFrames ? gJitter.count : wantFrames;
+        if (avail > 0) {
+            uint32_t first = cap - gJitter.readPos;
+            if (first > avail) first = avail;
+            memcpy(outStereo,
+                   gJitter.data + (size_t)gJitter.readPos * SIMMIC_CHANNELS,
+                   (size_t)first * SIMMIC_CHANNELS * sizeof(int16_t));
+            if (avail > first) {
+                uint32_t second = avail - first;
+                memcpy(outStereo + (size_t)first * SIMMIC_CHANNELS,
+                       gJitter.data,
+                       (size_t)second * SIMMIC_CHANNELS * sizeof(int16_t));
+            }
+            gJitter.readPos = (gJitter.readPos + avail) % cap;
+            gJitter.count -= avail;
         }
-        gJitter.readPos = (gJitter.readPos + avail) % cap;
-        gJitter.count -= avail;
+        if (avail < wantFrames) {
+            // Buffer ran dry; require a prefill cushion before unmuting resumed audio.
+            gJitter.repriming = YES;
+        }
     }
     pthread_mutex_unlock(&gJitter.lock);
 
@@ -256,6 +278,7 @@ static uint32_t HeaderSourceKind(SimMicSourceKind k) {
 @public
     atomic_bool cancelled;
 }
+@property (nonatomic, assign) SimMicRingHeader *header;
 @property (nonatomic, strong) AVAudioFile *file;
 @property (nonatomic, strong) AVAudioConverter *converter;
 @property (nonatomic, strong) AVAudioPCMBuffer *inBuf;
@@ -263,6 +286,7 @@ static uint32_t HeaderSourceKind(SimMicSourceKind k) {
 @property (nonatomic, assign) AVAudioChannelCount outChannels;
 @property (nonatomic, assign) BOOL loop;
 @property (nonatomic, assign) uint64_t generation;
+@property (nonatomic, strong) dispatch_semaphore_t firstWriteReady;
 @property (nonatomic, strong) dispatch_semaphore_t stopped;
 @end
 
@@ -271,6 +295,7 @@ static uint32_t HeaderSourceKind(SimMicSourceKind k) {
     self = [super init];
     if (self) {
         atomic_init(&self->cancelled, false);
+        _firstWriteReady = dispatch_semaphore_create(0);
         _stopped = dispatch_semaphore_create(0);
     }
     return self;
@@ -281,6 +306,7 @@ static uint32_t HeaderSourceKind(SimMicSourceKind k) {
 @public
     atomic_bool cancelled;
 }
+@property (nonatomic, assign) SimMicRingHeader *header;
 @property (nonatomic, assign) uint64_t owner;
 @property (nonatomic, strong) dispatch_semaphore_t stopped;
 @end
@@ -322,9 +348,17 @@ static SimMicFileContext *PrepareFileSource(NSString *path, BOOL loop, NSString 
         if (errOut) *errOut = @"file source needs a path";
         return nil;
     }
-    BOOL isDir = NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+    if (![path hasPrefix:@"/"]) {
+        if (errOut) *errOut = @"audio file path must be absolute";
+        return nil;
+    }
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0) {
         if (errOut) *errOut = [NSString stringWithFormat:@"audio file not found: %@", path];
+        return nil;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"audio path is not a regular file: %@", path];
         return nil;
     }
 
@@ -364,6 +398,7 @@ static SimMicFileContext *PrepareFileSource(NSString *path, BOOL loop, NSString 
         if (errOut) *errOut = @"could not create audio converter for file";
         return nil;
     }
+    converter.downmix = YES;
 
     SimMicFileContext *ctx = [SimMicFileContext new];
     ctx.file = file;
@@ -376,6 +411,7 @@ static SimMicFileContext *PrepareFileSource(NSString *path, BOOL loop, NSString 
 }
 
 static void RunFileLoop(SimMicFileContext *ctx) {
+    SimMicRingHeader *header = ctx.header;
     AVAudioFile *file = ctx.file;
     AVAudioConverter *converter = ctx.converter;
     AVAudioPCMBuffer *inBuf = ctx.inBuf;
@@ -416,6 +452,8 @@ static void RunFileLoop(SimMicFileContext *ctx) {
     int16_t pcm[SIMMIC_CHUNK_FRAMES * SIMMIC_CHANNELS];
     uint64_t startNs = NowNs();
     uint64_t framesWritten = 0;
+    BOOL publishedActive = NO;
+    BOOL signaledReady = NO;
 
     while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
         @autoreleasepool {
@@ -439,7 +477,16 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                     pcm[(size_t)i * 2] = FloatToS16(left[i]);
                     pcm[(size_t)i * 2 + 1] = FloatToS16(right[i]);
                 }
-                WriteRingFrames(pcm, (uint32_t)n);
+                WriteRingFrames(header, pcm, (uint32_t)n);
+                if (!publishedActive &&
+                    !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                    atomic_store_explicit(&header->active, 1u, memory_order_release);
+                    publishedActive = YES;
+                }
+                if (!signaledReady) {
+                    signaledReady = YES;
+                    dispatch_semaphore_signal(ctx.firstWriteReady);
+                }
                 framesWritten += n;
 
                 uint64_t targetNs =
@@ -460,6 +507,10 @@ static void RunFileLoop(SimMicFileContext *ctx) {
         }
     }
 
+    if (!signaledReady) {
+        dispatch_semaphore_signal(ctx.firstWriteReady);
+    }
+
     BOOL wasCancelled = atomic_load_explicit(&ctx->cancelled, memory_order_acquire);
     if (!wasCancelled) {
         // Non-looping file reached EOF: mark inactive asynchronously to avoid
@@ -477,11 +528,16 @@ static void StartFileSourceLocked(SimMicFileContext *ctx, NSString *path) {
     if (!gFileQueue) {
         gFileQueue = dispatch_queue_create("serve-sim.mic.file", DISPATCH_QUEUE_SERIAL);
     }
+    ctx.header = gHeader;
     ctx.generation = ++gFileGeneration;
     gFileCtx = ctx;
     dispatch_async(gFileQueue, ^{
         RunFileLoop(ctx);
     });
+    // Wait briefly for the first chunk to land in the ring and publish active = 1
+    // before replying to the switch command.
+    dispatch_semaphore_wait(ctx.firstWriteReady,
+                            dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
     fprintf(stderr, "[serve-sim-mic] file -> %s (loop=%s)\n",
             path.UTF8String, ctx.loop ? "true" : "false");
 }
@@ -498,14 +554,21 @@ static void StopFileSourceLocked(void) {
 #pragma mark - Stream Source & Pacer
 
 static void RunStreamPacer(SimMicStreamPacer *pacer) {
+    SimMicRingHeader *header = pacer.header;
     int16_t pcm[SIMMIC_CHUNK_FRAMES * SIMMIC_CHANNELS];
     uint64_t startNs = NowNs();
     uint64_t framesWritten = 0;
+    BOOL publishedActive = NO;
 
     while (!atomic_load_explicit(&pacer->cancelled, memory_order_acquire)) {
         // On underrun, JitterPop fills missing frames with exact 0 silence.
         (void)JitterPop(pcm, SIMMIC_CHUNK_FRAMES);
-        WriteRingFrames(pcm, SIMMIC_CHUNK_FRAMES);
+        WriteRingFrames(header, pcm, SIMMIC_CHUNK_FRAMES);
+        if (!publishedActive &&
+            !atomic_load_explicit(&pacer->cancelled, memory_order_acquire)) {
+            atomic_store_explicit(&header->active, 1u, memory_order_release);
+            publishedActive = YES;
+        }
         framesWritten += SIMMIC_CHUNK_FRAMES;
 
         uint64_t targetNs =
@@ -523,16 +586,14 @@ static void RunStreamPacer(SimMicStreamPacer *pacer) {
 }
 
 static void StartStreamPacerLocked(uint64_t owner) {
-    if (gStreamPacer) return;
+    if (gStreamPacer || !gHeader) return;
     if (!gStreamPacerQueue) {
         gStreamPacerQueue = dispatch_queue_create("serve-sim.mic.stream", DISPATCH_QUEUE_SERIAL);
     }
     SimMicStreamPacer *pacer = [SimMicStreamPacer new];
+    pacer.header = gHeader;
     pacer.owner = owner;
     gStreamPacer = pacer;
-    if (gHeader) {
-        atomic_store_explicit(&gHeader->active, 1u, memory_order_release);
-    }
     dispatch_async(gStreamPacerQueue, ^{
         RunStreamPacer(pacer);
     });
@@ -607,7 +668,7 @@ static BOOL SwitchSource(SimMicSourceKind kind, NSString *arg, BOOL loop, NSStri
     __block BOOL ok = NO;
     __block NSString *err = nil;
     dispatch_sync(gSourceQueue, ^{
-        if (!gHeader) {
+        if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
             err = @"helper is shutting down";
             ok = NO;
             return;
@@ -636,7 +697,8 @@ static BOOL SwitchSource(SimMicSourceKind kind, NSString *arg, BOOL loop, NSStri
             atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
             ok = YES;
         } else if (kind == SimMicSourceFile) {
-            atomic_store_explicit(&gHeader->active, 1u, memory_order_release);
+            // Keep active = 0 until RunFileLoop writes its first fresh chunk.
+            atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
             StartFileSourceLocked(preparedFile, arg);
             ok = YES;
         } else if (kind == SimMicSourceStream) {
@@ -778,8 +840,19 @@ static uint32_t ResamplerProcess(SimMicResampler *r, const uint8_t *bytes, uint3
 #pragma mark - Control Socket
 
 static int gControlListenFd = -1;
+static ino_t gControlSocketIno = 0;
+static BOOL gHasControlSocketIno = NO;
 static dispatch_source_t gAcceptSource = nil;
 static dispatch_semaphore_t gAcceptStopped = nil;
+
+static void UnlinkOwnedSocket(const char *path) {
+    if (!path || !gHasControlSocketIno) return;
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_ino == gControlSocketIno) {
+        unlink(path);
+    }
+    gHasControlSocketIno = NO;
+}
 
 static NSDictionary *BuildHookHealthLocked(void) {
     uint32_t flags = 0;
@@ -959,8 +1032,13 @@ static BOOL HandleControlLine(int fd, NSData *data, uint64_t *ownerOut,
         }
 
         __block BOOL ok = NO;
+        __block NSString *claimErr = @"Select the stream source before sending audio.";
         dispatch_sync(gSourceQueue, ^{
-            if (!gHeader || gActiveSource != SimMicSourceStream) return;
+            if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
+                claimErr = @"helper is shutting down";
+                return;
+            }
+            if (gActiveSource != SimMicSourceStream) return;
             // Evict any existing stream owner before claiming the stream.
             EvictStreamOwnerFdLocked();
             StopStreamPacerLocked();
@@ -976,7 +1054,7 @@ static BOOL HandleControlLine(int fd, NSData *data, uint64_t *ownerOut,
 
         NSData *r = EncodeReply(ok
             ? @{ @"ok": @YES, @"audio": @YES }
-            : @{ @"ok": @NO, @"error": @"Select the stream source before sending audio." });
+            : @{ @"ok": @NO, @"error": claimErr });
         if (!WriteAll(fd, r.bytes, r.length)) {
             if (ok) {
                 uint64_t claimedOwner = *ownerOut;
@@ -1081,11 +1159,9 @@ static void HandleClient(int fd) {
                         stale = YES;
                         return;
                     }
-                    if (stereo && stereoFrames > 0) {
-                        JitterPush(stereo, stereoFrames);
-                    }
+                    uint32_t buffered = JitterPush(stereo, stereoFrames);
                     gLastStreamChunkNs = NowNs();
-                    if (!gStreamPacer) {
+                    if (!gStreamPacer && buffered >= SIMMIC_JITTER_PREFILL_FRAMES) {
                         StartStreamPacerLocked(owner);
                     }
                 });
@@ -1141,21 +1217,34 @@ static int OpenControlSocket(const char *path) {
         return -1;
     }
     strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+
+    // Close the bind -> chmod permission window using umask(077).
+    mode_t prevMask = umask(077);
+    int bindRes = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int bindErrno = errno;
+    umask(prevMask);
+    if (bindRes < 0) {
+        errno = bindErrno;
         perror("bind");
         close(fd);
         return -1;
     }
+
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        gControlSocketIno = st.st_ino;
+        gHasControlSocketIno = YES;
+    }
     if (chmod(path, 0600) < 0) {
         perror("chmod");
         close(fd);
-        unlink(path);
+        UnlinkOwnedSocket(path);
         return -1;
     }
     if (listen(fd, 8) < 0) {
         perror("listen");
         close(fd);
-        unlink(path);
+        UnlinkOwnedSocket(path);
         return -1;
     }
 
@@ -1181,13 +1270,39 @@ static int OpenControlSocket(const char *path) {
 
 #pragma mark - SHM Setup & Main
 
+static void UnlinkOwnedShm(const char *name) {
+    if (!name || !gShmCreated) return;
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(SimMicRingHeader)) {
+        close(fd);
+        return;
+    }
+    void *map = mmap(NULL, sizeof(SimMicRingHeader), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    const SimMicRingHeader *h = (const SimMicRingHeader *)map;
+    BOOL isOwner = SimMicRingHeaderValid(h) && h->ownerPid == (uint32_t)getpid();
+    munmap(map, sizeof(SimMicRingHeader));
+    if (isOwner) {
+        shm_unlink(name);
+    }
+}
+
 static int OpenShm(const char *name) {
     shm_unlink(name);
-    int fd = shm_open(name, O_CREAT | O_RDWR, SIMMIC_SHM_MODE);
+    mode_t prevMask = umask(077);
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, SIMMIC_SHM_MODE);
+    int openErrno = errno;
+    umask(prevMask);
     if (fd < 0) {
+        errno = openErrno;
         perror("shm_open");
         return -1;
     }
+    // Best-effort fchmod to guarantee 0600 even under unusual umask/flags.
+    (void)fchmod(fd, SIMMIC_SHM_MODE);
     if (ftruncate(fd, (off_t)SIMMIC_SHM_SIZE) < 0) {
         perror("ftruncate");
         close(fd);
@@ -1204,7 +1319,6 @@ static int OpenShm(const char *name) {
 
     memset(map, 0, SIMMIC_SHM_SIZE);
     SimMicRingHeader *h = (SimMicRingHeader *)map;
-    h->magic = SIMMIC_RING_MAGIC;
     h->version = SIMMIC_RING_VERSION;
     h->sampleRate = SIMMIC_SAMPLE_RATE;
     h->channels = SIMMIC_CHANNELS;
@@ -1214,9 +1328,16 @@ static int OpenShm(const char *name) {
     atomic_store_explicit(&h->sourceKind, SIMMIC_SOURCE_SILENCE, memory_order_relaxed);
     atomic_store_explicit(&h->streamGen, 1u, memory_order_relaxed);
     atomic_store_explicit(&h->writeFrame, 0u, memory_order_relaxed);
-    atomic_store_explicit(&h->lastWriteNs, NowNs(), memory_order_release);
+    atomic_store_explicit(&h->lastWriteNs, NowNs(), memory_order_relaxed);
+
+    // Publish magic LAST after a release barrier so readers never observe a
+    // partially initialized header with valid magic.
+    atomic_thread_fence(memory_order_release);
+    *(volatile uint32_t *)&h->magic = SIMMIC_RING_MAGIC;
+    atomic_thread_fence(memory_order_release);
 
     gHeader = h;
+    gShmCreated = YES;
     return 0;
 }
 
@@ -1289,14 +1410,10 @@ int main(int argc, const char *argv[]) {
             return 64;
         }
 
-        if (OpenShm(gShmName) < 0) {
-            return 1;
-        }
-
         gSourceQueue = dispatch_queue_create("serve-sim.mic.source", DISPATCH_QUEUE_SERIAL);
         gExitSem = dispatch_semaphore_create(0);
 
-        // Install signal dispatch sources before opening socket or starting sources.
+        // Register SIGINT/SIGTERM BEFORE OpenShm so a signal during startup cleans up cleanly.
         signal(SIGINT, SIG_IGN);
         signal(SIGTERM, SIG_IGN);
         dispatch_source_t sigIntSrc =
@@ -1312,6 +1429,14 @@ int main(int argc, const char *argv[]) {
         dispatch_resume(sigTermSrc);
 
         int exitCode = 0;
+
+        if (OpenShm(gShmName) < 0) {
+            exitCode = 1;
+            goto cleanup;
+        }
+        if (atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
+            goto cleanup;
+        }
 
         if (initialKind != SimMicSourceSilence) {
             NSString *err = nil;
@@ -1338,9 +1463,8 @@ int main(int argc, const char *argv[]) {
         dispatch_semaphore_wait(gExitSem, DISPATCH_TIME_FOREVER);
 
     cleanup:
-        if (gHeader) {
-            atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
-        }
+        // Ensure new switch/audio claims are rejected during teardown even on startup error.
+        atomic_store_explicit(&gShouldExit, true, memory_order_release);
 
         if (gAcceptSource) {
             dispatch_source_cancel(gAcceptSource);
@@ -1353,7 +1477,7 @@ int main(int argc, const char *argv[]) {
         if (gControlListenFd >= 0) {
             close(gControlListenFd);
             gControlListenFd = -1;
-            if (socketPath) unlink(socketPath);
+            UnlinkOwnedSocket(socketPath);
         }
 
         __block dispatch_source_t idleTimer = nil;
@@ -1372,19 +1496,21 @@ int main(int argc, const char *argv[]) {
             }
         }
 
-        (void)SwitchSource(SimMicSourceSilence, nil, NO, NULL);
-
-        __block void *mapToFree = NULL;
+        // Stop the active source and clear gHeader atomically inside one gSourceQueue block.
+        // Intentionally do not munmap() before exit: the OS reclaims the mapping on process
+        // exit, avoiding any use-after-unmap hazard if a worker stop ever hits its timeout.
         dispatch_sync(gSourceQueue, ^{
-            mapToFree = gHeader;
-            gHeader = NULL;
+            StopActiveSourceLocked();
+            gActiveSource = SimMicSourceSilence;
+            gActiveArg = nil;
+            gActiveLoop = NO;
+            if (gHeader) {
+                atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+                gHeader = NULL;
+            }
         });
-        if (mapToFree) {
-            munmap(mapToFree, SIMMIC_SHM_SIZE);
-        }
-        if (gShmName) {
-            shm_unlink(gShmName);
-        }
+
+        UnlinkOwnedShm(gShmName);
 
         dispatch_source_cancel(sigIntSrc);
         dispatch_source_cancel(sigTermSrc);
