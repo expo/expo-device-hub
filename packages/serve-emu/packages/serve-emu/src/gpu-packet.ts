@@ -165,7 +165,7 @@ export function gpuRotationCommand(rotation: number): Buffer {
 /** The first hello `protocol` value whose agent serves a stream and a recording consumer. */
 export const GPU_ROLE_PROTOCOL = 3;
 
-/** Agent consumer roles; the agent keeps one consumer of each. */
+/** Agent consumer roles. Protocol 3 keeps one consumer of each; protocol 4 keeps several. */
 export const GPU_ROLE = { stream: 0, recording: 1 } as const;
 
 // @ref LLP 0023#agent-protocol-3 — a role before the first `S`; no role means the stream

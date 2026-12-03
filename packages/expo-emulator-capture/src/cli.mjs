@@ -189,7 +189,7 @@ function record(argv) {
       }
       socket.write(command);
     } else if (entry.flags === FLAGS.replaced) {
-      fail("capture is already in use by another consumer");
+      fail("capture is unavailable: every consumer slot is in use");
     } else if (entry.flags === FLAGS.resized) {
       stats.resizes++;
       console.log(`resized: native ${entry.width}x${entry.height}`);

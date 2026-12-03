@@ -42,7 +42,8 @@ enum RecordFlags : uint32_t {
   kHello = 2,       // Native display size; payload is a JSON object.
   kConfigured = 3,  // Settings acknowledgement, or JSON encoderError; dimensions are the attempted size.
   kResized = 4,     // Native display size changed; a kConfigured record follows.
-  kReplaced = 5,    // Ownership unavailable; legacy agents used this for consumer replacement.
+  kReplaced = 5,    // Capture unavailable: every consumer slot is in use (protocol 4), or the
+                    // role is owned (protocol 3); legacy agents used it for replacement.
 };
 
 // Commands from the consumer: 'K' requests a keyframe. 'S' is followed by three
@@ -54,6 +55,8 @@ enum RecordFlags : uint32_t {
 // stream and 1 for the recording. 'C' is followed by two big-endian u32 values: the recording's
 // canvas width and height, even, from 2 to 4096. Both come before the consumer's first 'S',
 // which assigns the role; a consumer without 'U' is a stream consumer.
+// Protocol 4 serves several consumers of each role, each with its own encoder, up to
+// kMaxConsumers in all. Hello reports "maxConsumers".
 constexpr uint8_t kCommandKeyFrame = 'K';
 constexpr uint8_t kCommandSettings = 'S';
 constexpr uint8_t kCommandRotation = 'R';
@@ -63,12 +66,14 @@ constexpr size_t kSettingsCommandBytes = 13;
 constexpr size_t kRotationCommandBytes = 5;
 constexpr size_t kRoleCommandBytes = 5;
 constexpr size_t kCanvasCommandBytes = 9;
-constexpr int kProtocolVersion = 3;
+constexpr int kProtocolVersion = 4;
 
-// @ref LLP 0023#agent-protocol-3 — one consumer per role, one frame copy
-// The live stream and the recording each have their own consumer, encoder and settings.
+// @ref LLP 0028#agent-slots — consumer slots, one frame copy for every slot
+// Each consumer is a live stream or a recording, with its own encoder and settings.
 enum Role : int { kRoleStream = 0, kRoleRecording = 1 };
 constexpr int kRoleCount = 2;
+// Consumers that encode at the same time, of any role: two Hubs that each stream and record.
+constexpr int kMaxConsumers = 4;
 inline const char* roleName(int role) { return role == kRoleRecording ? "recording" : "stream"; }
 constexpr uint32_t kMinBitRate = 100'000;
 constexpr uint32_t kMaxBitRate = 50'000'000;

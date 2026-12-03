@@ -57,10 +57,10 @@ export class GpuCaptureUnavailableError extends Error {}
 /** No bytes answered this connection; a stale socket can use the missing-agent hint. */
 export class GpuCaptureMissingAgentError extends GpuCaptureUnavailableError {}
 
-/** The agent is already owned; a rejected second Hub must use another source. */
+/** The agent has no free consumer slot; a refused Hub must use another source. */
 export class GpuCaptureBusyError extends GpuCaptureUnavailableError {
   constructor() {
-    super("Emulator capture is already in use by another program");
+    super("Emulator capture has no free consumer slot; other Hubs or programs use all of them");
   }
 }
 /** The agent's hello says that it cannot encode on this host, and what to install. */

@@ -7,15 +7,16 @@
 #include <mutex>
 #include <vector>
 #include "frame-source.h"
+#include "protocol.h"
 
 namespace expo_capture {
 namespace {
 
 constexpr uint32_t kGlRgba = 0x1908;
 constexpr uint32_t kGlUnsignedByte = 0x1401;
-// Frames in flight: two pending and one encoding for each of the stream and the recording, and
-// one capturing. The two often share a frame.
-constexpr size_t kMaxPooledImages = 8;
+// Frames in flight: two pending and one encoding for each consumer slot, and one capturing.
+// Slots often share a frame. More frames are allocated when needed; only these are reused.
+constexpr size_t kMaxPooledImages = size_t(kMaxConsumers) * 3 + 2;
 
 using Clock = std::chrono::steady_clock;
 
