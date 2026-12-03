@@ -11,9 +11,14 @@ GumInvocationListener* gum_make_call_listener(GumInvocationCallback, GumInvocati
 int gum_interceptor_attach(GumInterceptor*, void*, GumInvocationListener*, gpointer) { return -1; }
 namespace expo_capture {
 uint32_t latest = 1;
+std::mutex rendererLock;
+std::atomic<bool> modelRendererLock{false}, handleReadEntered{false};
 std::string h264EncoderProblem() {return "";}
 std::string resolveGfxstream(GumModule*, Gfxstream&) { return "fixture"; }
-uint32_t lastPostedHandle(const Gfxstream&) { return latest; }
+uint32_t lastPostedHandle(const Gfxstream&) {
+ if(modelRendererLock){handleReadEntered=true;std::lock_guard<std::mutex> guard(rendererLock);return latest;}
+ return latest;
+}
 bool colorBufferSize(const Gfxstream&, uint32_t, int&, int&) { return false; }
 std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullptr; }
 std::atomic<int> encodedWidth{0}, forcedFrames{0};
@@ -97,7 +102,7 @@ int main() {
  child=fork(); assert(child>=0);
  if(child==0) {
   auto* retry=new Agent; retry->frames_=std::make_unique<Source>();
-  retry->active_=true; retry->captureFps_=60; latest=40;
+  retry->active_=true; retry->captureFps_=60; retry->readMode_=ReadMode::Post; latest=40;
   forcedFrames=0; dropFirstForced=true;
   std::thread([retry]{retry->encoderLoop();}).detach();
   retry->onPost(40,true);
@@ -127,6 +132,18 @@ int main() {
   _exit(done && worker->pending_.size()==1 && worker->pending_.front().frame.width==2 ? 0 : 1);
  }
  waitpid(child,&status,0); assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
+ // Model the renderer's real lock: a lock-held hook must finish while K waits for it.
+ child=fork(); assert(child>=0);
+ if(child==0) {
+  alarm(2); Agent lockAgent; lockAgent.readMode_=ReadMode::Post;
+  lockAgent.active_=true; lockAgent.frames_=std::make_unique<Source>();
+  modelRendererLock=true; handleReadEntered=false; rendererLock.lock();
+  std::thread reader([&]{PendingFrame f;lockAgent.captureNow(f);});
+  for(int n=0;n<200 && !handleReadEntered;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  if(!handleReadEntered)_exit(2);
+  lockAgent.onPost(2,false);rendererLock.unlock();reader.join();_exit(0);
+ }
+ waitpid(child,&status,0); assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
  // Exercise the real accept path with two sockets: the second cannot evict the owner.
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
  std::string path=std::string(dir)+"/agent.sock", error;

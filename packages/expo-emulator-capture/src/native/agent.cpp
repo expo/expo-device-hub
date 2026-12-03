@@ -568,9 +568,16 @@ bool Agent::captureNow(PendingFrame& out) {
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     if (!pending_.empty() || finalPostPending_) return false;
-    handle = lastPostedHandle(g_);
     out.ptsUs = nextPts();
     out.generation = generation_;
+  }
+  // lastPostedHandle takes the renderer lock. Never wait for it under encodeMutex_:
+  // a lock-held renderer post may need that mutex before it can return.
+  handle = lastPostedHandle(g_);
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    if (!active_ || generation_ != out.generation || !pending_.empty() ||
+        finalPostPending_ || finalPts_ > out.ptsUs) return false;
   }
   if (!handle) return false;
   std::string error;
