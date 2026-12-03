@@ -134,7 +134,7 @@ function spawnForegroundLogStream(udid: string): ChildProcess {
 
 /**
  * The current frontmost app via the AX bridge; null when it can't be read (the common
- * browser-driven case). Used only to seed a fresh tail, since its feed is edge-triggered.
+ * browser-driven case). A fresh tail uses history when the bridge cannot read the app.
  */
 export async function frontmostAppViaAx(udid: string): Promise<ForegroundApp | null> {
   try {
@@ -157,8 +157,8 @@ export interface ForegroundTrackerDeps {
 }
 
 // Tails one SpringBoard visibility feed for a udid, holding the latest user-facing app and
-// notifying listeners when it changes. Seeds from the AX bridge on start (a no-op
-// unless the sim window is focused) because the log feed only emits on transitions.
+// notifying listeners when it changes. A fresh tail seeds from AX or history because
+// the live feed only emits on transitions.
 class ForegroundTracker {
   private child: ChildProcess | null = null;
   private buf = "";
@@ -195,11 +195,15 @@ class ForegroundTracker {
     this.listeners.delete(listener);
   }
 
-  /** Begin tailing and seed the current app from the AX bridge. */
+  /** Begin tailing and seed from AX or bounded log history. */
   start(): void {
     if (this.child) return;
     this.stopped = false;
-    this.spawn(async (udid) => ({ visible: await this.deps.frontmostApp(udid), pending: null }));
+    this.spawn(async (udid, signal) => {
+      const visible = await this.deps.frontmostApp(udid);
+      if (signal.aborted) return null;
+      return visible ? { visible, pending: null } : this.deps.recoverVisibility(udid, signal);
+    });
   }
 
   /** Attach the live log before seeding from an asynchronous snapshot. */
