@@ -9,6 +9,7 @@ import {
   decodeWav,
   floatToPcm16,
   MIC_BYTES_PER_SECOND,
+  MIC_FFMPEG_DEMUXERS,
   MicAudioError,
   resampleLinear,
 } from "../src/mic-audio.ts";
@@ -170,6 +171,13 @@ describe("decodeMicAudioFile", () => {
     expect(call!.binary).toBe("/opt/ffmpeg");
     expect(call!.args).toContain(path);
     expect(call!.args.join(" ")).toContain("-ac 1 -ar 44100 -f s16le pipe:1");
+    // The input may be any upload, so ffmpeg reads only the local file and only audio formats.
+    const input = call!.args.indexOf("-i");
+    const before = call!.args.slice(0, input).join(" ");
+    expect(before).toContain("-protocol_whitelist file");
+    expect(before).toContain(`-format_whitelist ${MIC_FFMPEG_DEMUXERS.join(",")}`);
+    expect(MIC_FFMPEG_DEMUXERS).not.toContain("hls" as never);
+    expect(MIC_FFMPEG_DEMUXERS).not.toContain("concat" as never);
     // A torn last byte is dropped.
     expect(samples(pcm)).toEqual([1, 2]);
   });

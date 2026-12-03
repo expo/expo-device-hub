@@ -25,6 +25,26 @@ const MAX_MIC_AUDIO_FILE_BYTES = 200 * 1024 * 1024;
 
 const CONVERT_TIMEOUT_MS = 60_000;
 
+/**
+ * The ffmpeg demuxers that may read an audio file. An upload can be any bytes, and ffmpeg
+ * picks the demuxer from the content. Without this list, an "audio" file that is an HLS
+ * playlist or a concat list makes ffmpeg read the host files or URLs that it names.
+ * `mov` also reads MP4 and M4A; it follows no external references unless asked to.
+ */
+export const MIC_FFMPEG_DEMUXERS = [
+  "wav",
+  "w64",
+  "mp3",
+  "aac",
+  "mov",
+  "flac",
+  "ogg",
+  "matroska",
+  "caf",
+  "aiff",
+  "amr",
+] as const;
+
 /** The audio cannot be used: the caller's file is at fault, or no converter can read it. */
 export class MicAudioError extends Error {
   readonly status = 400;
@@ -267,6 +287,11 @@ async function convertWithTool(
       "-hide_banner",
       "-loglevel",
       "error",
+      // Read only the local file, and only as audio (see MIC_FFMPEG_DEMUXERS).
+      "-protocol_whitelist",
+      "file",
+      "-format_whitelist",
+      MIC_FFMPEG_DEMUXERS.join(","),
       "-i",
       path,
       "-t",
