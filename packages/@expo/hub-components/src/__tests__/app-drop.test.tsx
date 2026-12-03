@@ -195,7 +195,10 @@ test("queues an install on an insecure origin, where crypto.randomUUID is undefi
     configurable: true,
     value: { getRandomValues: real.getRandomValues.bind(real), subtle: real.subtle },
   });
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
