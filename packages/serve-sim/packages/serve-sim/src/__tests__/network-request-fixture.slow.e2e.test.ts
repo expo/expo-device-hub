@@ -23,8 +23,8 @@ const TRIGGER_PROFILE_PATH = "/api/profile?source=trigger";
 const UPLOAD_PATH = "/api/upload";
 const UPLOAD_BYTES = 3 * 1024 * 1024;
 const CAPTURED_BODY_BYTES = 512 * 1024;
-// The CLI drains capability updates before disarming. Loader removal alone can take three
-// launchctl calls with 15 s timeouts.
+// The CLI drains capability updates before disarming. Loader removal can spend 30 seconds
+// reading the insert and 15 seconds on each unset or set.
 const SERVER_SHUTDOWN_GRACE_MS = 90_000;
 
 const udid = e2eDevice();
