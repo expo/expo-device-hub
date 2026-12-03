@@ -18,11 +18,18 @@ let status: unknown = null;
 let poll: (() => void) | undefined;
 let pagehide: (() => void) | undefined;
 type OpenOptions = { udid: string; signal: AbortSignal; onError: (message: string) => void };
-type TestSession = { label: string; start(): void; pause(): void; stop(): void };
+type TestSession = {
+  label: string;
+  start(): void;
+  pause(): void;
+  resume?(): void;
+  stop(): void;
+};
 const defaultOpenCamera = async (_options?: OpenOptions): Promise<TestSession> => ({
   label: "Test camera",
   start() {},
   pause() {},
+  resume() {},
   stop() {
     stops++;
   },
@@ -597,6 +604,42 @@ test("a failed switch away from the browser camera reconnects it", async () => {
   expect(switches).toEqual(["stream", "webcam", "stream"]);
   expect(heldCamera).not.toBeNull();
   expect(findProps(tree, "webcamName", "Test camera")).toBeDefined();
+});
+
+test("a switch the host rejects before the helper resumes the browser stream", async () => {
+  const events: string[] = [];
+  openCamera = async () => ({
+    label: "Test camera",
+    start() {},
+    pause() {
+      events.push("pause");
+    },
+    resume() {
+      events.push("resume");
+    },
+    stop() {
+      events.push("stop");
+    },
+  });
+  failureStderr = "Unsupported media type: logo.svg";
+  const switches = await failSwitchAwayFromBrowser({
+    alive: true,
+    connected: true,
+    source: "stream",
+    mirror: "off",
+  });
+  expect(switches).toEqual(["stream", "webcam"]);
+  expect(events).toEqual(["pause", "resume"]);
+  expect(frameStops).toEqual([]);
+  expect(heldCamera).not.toBeNull();
+  expect(findProps(tree, "webcamName", "Test camera")).toBeDefined();
+  expect(JSON.stringify(tree)).toContain("Unsupported media type: logo.svg");
+
+  // The panel keeps the browser camera, so a later poll does not switch again.
+  poll?.();
+  await flush();
+  render();
+  expect(hostActions.filter((action) => action === "camera.switch")).toHaveLength(2);
 });
 
 test("a failed switch leaves a source restored by the helper alone", async () => {

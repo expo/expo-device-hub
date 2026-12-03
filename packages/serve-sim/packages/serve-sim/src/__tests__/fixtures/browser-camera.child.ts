@@ -260,11 +260,44 @@ test("pause between frames sends no further frames", async () => {
   session.stop();
 });
 
+test("resume after a pause sends frames again", async () => {
+  const session = await begin();
+  session.start();
+  await flush();
+  session.pause();
+  const paused = sent;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(sent).toBe(paused);
+  session.resume();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(sent).toBeGreaterThan(paused);
+  expect(frameStops).toBe(0);
+  session.stop();
+});
+
+test("resume while the paused frame still encodes starts no second loop", async () => {
+  holdEncoding = true;
+  const session = await begin();
+  session.start();
+  await flush();
+  session.pause();
+  holdEncoding = false;
+  session.resume();
+  await flush();
+  // The encoding frame schedules the next one itself.
+  expect(sent).toBe(0);
+  encoded?.();
+  await flush();
+  expect(sent).toBe(1);
+  session.stop();
+});
+
 function fakeSession(counter: { stops: number }) {
   return {
     label: "Held camera",
     start() {},
     pause() {},
+    resume() {},
     stop() {
       counter.stops++;
     },
