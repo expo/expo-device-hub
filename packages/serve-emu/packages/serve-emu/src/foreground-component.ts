@@ -48,43 +48,19 @@ function parseComponent(value: string): ForegroundComponent | null {
   return { packageName, activity };
 }
 
-function detect(dump: string, detectors: Detector[]) {
+function detect(dump: string, detectors: Detector[]): ForegroundComponent | null {
   for (const { pattern } of detectors) {
-    const match = pattern.exec(dump);
-    if (!match?.[1]) continue;
-    const component = parseComponent(match[1]);
-    if (component) return { component, record: match[0] };
+    const captured = pattern.exec(dump)?.[1];
+    const parsed = captured ? parseComponent(captured) : null;
+    if (parsed) return parsed;
   }
   return null;
 }
 
 export function parseForegroundWindowDump(dump: string): ForegroundComponent | null {
-  return detect(dump, WINDOW_DETECTORS)?.component ?? null;
+  return detect(dump, WINDOW_DETECTORS);
 }
 
 export function parseForegroundActivityDump(dump: string): ForegroundComponent | null {
-  return detect(dump, ACTIVITY_DETECTORS)?.component ?? null;
-}
-
-export function isPermissionPrompt({ packageName, activity }: ForegroundComponent): boolean {
-  return (
-    /^com\.(?:google\.)?android\.permissioncontroller$/.test(packageName) &&
-    (activity?.endsWith(".permission.ui.GrantPermissionsActivity") ?? false)
-  );
-}
-
-export function parseForegroundAppActivityDump(dump: string): ForegroundComponent | null {
-  const focused = detect(dump, ACTIVITY_DETECTORS);
-  if (!focused || !isPermissionPrompt(focused.component)) return focused?.component ?? null;
-
-  // @ref LLP 0013#app-permissions — use the focused permission dialog's recorded caller
-  const recordId = /ActivityRecord\{([0-9a-f]+) /.exec(focused.record)?.[1];
-  if (!recordId) return null;
-  const history = dump
-    .split(/^[ \t]*\* Hist\s+#\d+: ActivityRecord\{/m)
-    .find((entry) => entry.startsWith(`${recordId} `));
-  const caller = history?.match(
-    /^[ \t]*resultTo=ActivityRecord\{[^}]*\s([A-Za-z0-9_.]+\/[A-Za-z0-9_.$]+)\s[^}]*\} resultWho=@android:requestPermissions:/m,
-  )?.[1];
-  return caller ? parseComponent(caller) : null;
+  return detect(dump, ACTIVITY_DETECTORS);
 }

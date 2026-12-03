@@ -5,7 +5,7 @@
 **Systems:** HubClient, HubComponents, Hub, ServeSim, ServeEmu
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-10-21 (input addressed to a display; the input notice shares the screen status layer; Claude Code, directed by Krystof Woldrich), 2026-10-29 (orientation; recording lock), 2026-11-02 (hub-client principle recorded, confirmed by Krystof Woldrich; Claude Code, directed by Krystof Woldrich), 2026-11-03 (dashboard orientation; hub-client is platform and UI agnostic, wording confirmed by Krystof Woldrich; the iPhone Duo's clockwise Rotate and its 3D view, from #248; Claude Code, directed by Krystof Woldrich), 2026-11-09 (single-device sessions keep the left sidebar and show no device lifecycle controls; Claude Code, directed by Krystof Woldrich), 2026-11-09 (observed ordinary-device pose, Codex directed by Gabe Debes), 2026-11-10 (an unknown observed pose keeps the legacy orientation controls; Claude Code, directed by Gabe Debes), 2026-11-11 (a recording that follows folds leaves fold commands free; Claude Code, directed by Krystof Woldrich), 2026-11-17 (the dashboard keeps the Orientation row and locks it; Claude Code, directed by Krystof Woldrich), 2026-11-18 (optional screenshot image controls; Codex directed by Gabe Debes), 2026-11-27 (iOS permission controls, readback, recovery and ordered Android requests), 2026-12-02 (iOS location grant scope in the Hub and Android permission prompt ownership)
+**Revised:** 2026-10-21 (input addressed to a display; the input notice shares the screen status layer; Claude Code, directed by Krystof Woldrich), 2026-10-29 (orientation; recording lock), 2026-11-02 (hub-client principle recorded, confirmed by Krystof Woldrich; Claude Code, directed by Krystof Woldrich), 2026-11-03 (dashboard orientation; hub-client is platform and UI agnostic, wording confirmed by Krystof Woldrich; the iPhone Duo's clockwise Rotate and its 3D view, from #248; Claude Code, directed by Krystof Woldrich), 2026-11-09 (single-device sessions keep the left sidebar and show no device lifecycle controls; Claude Code, directed by Krystof Woldrich), 2026-11-09 (observed ordinary-device pose, Codex directed by Gabe Debes), 2026-11-10 (an unknown observed pose keeps the legacy orientation controls; Claude Code, directed by Gabe Debes), 2026-11-11 (a recording that follows folds leaves fold commands free; Claude Code, directed by Krystof Woldrich), 2026-11-17 (the dashboard keeps the Orientation row and locks it; Claude Code, directed by Krystof Woldrich), 2026-11-18 (optional screenshot image controls; Codex directed by Gabe Debes), 2026-11-27 (iOS permission controls, readback, recovery and ordered Android requests), 2026-12-02 (iOS location grant scope in the Hub)
 **Related:** LLP 0000, LLP 0003, LLP 0004
 
 ## Summary
@@ -310,12 +310,6 @@ rows. The choices share one pending write because they change the same
 permission. The old grant and revoke buttons remain available if the host does
 not report a recognized location code. [observed: `ios-permissions.ts` and
 `packages/@expo/hub-components/src/dashboard/PermissionsSection.tsx`]
-
-Android gives its Permission Controller window focus while an app's native prompt is open.
-The foreground endpoint uses the dialog's recorded result recipient so the inspector keeps
-showing the requesting app and its permissions. If the activity dump does not identify a
-recipient, the endpoint returns no app for that poll. [observed: serve-emu `src/app-info.ts`,
-`src/foreground-component.ts`; Android 15 emulator window and activity dumps]
 
 Android's server serializes permission grants, revokes, resets and reads per
 serial/package. Reset holds its slot across both its initial read and its final

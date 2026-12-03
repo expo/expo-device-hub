@@ -3,7 +3,6 @@ import {
   FOREGROUND_ACTIVITY_GREP,
   FOREGROUND_WINDOW_GREP,
   parseForegroundActivityDump,
-  parseForegroundAppActivityDump,
   parseForegroundWindowDump,
 } from "../src/foreground-component.ts";
 
@@ -60,18 +59,5 @@ describe("foreground component detectors", () => {
     expect(
       parseForegroundActivityDump("ResumedActivity: ActivityRecord{3 u0 com.example.bare}"),
     ).toBeNull();
-  });
-
-  test("does not use a different permission prompt's result recipient", () => {
-    const prompt =
-      "com.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity";
-    const dump = [
-      `    topResumedActivity=ActivityRecord{1 u0 ${prompt} t1}`,
-      `    * Hist  #1: ActivityRecord{1 u0 ${prompt} t1}`,
-      `    * Hist  #1: ActivityRecord{2 u0 ${prompt} t2}`,
-      "      resultTo=ActivityRecord{3 u0 com.example.other/.MainActivity t2} resultWho=@android:requestPermissions: resultCode=1",
-    ].join("\n");
-
-    expect(parseForegroundAppActivityDump(dump)).toBeNull();
   });
 });
