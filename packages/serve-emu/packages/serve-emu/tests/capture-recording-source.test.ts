@@ -456,7 +456,7 @@ describe("capture recording source", () => {
     // The bounding box of both displays.
     expect([...commands[1]!]).toEqual([0x43, 0, 0, 0x08, 0x1c, 0, 0, 0x09, 0x78]);
     expect(source.canvas).toEqual({ width: 2076, height: 2424 });
-    expect(recorder.followsFold).toBe(true);
+    expect(recorder.followsFold).toBe(false); // Hello has not committed capture capabilities.
     const canvas = source.canvas;
     recorder.observePose({ hingeAngle: 180, orientation: "portrait" });
     agent.peers[0]!.write(
@@ -466,6 +466,7 @@ describe("capture recording source", () => {
       ]),
     );
     await until(() => recorder.snapshot().status === "recording");
+    expect(recorder.followsFold).toBe(true);
     advance(1_000_000n);
     recorder.observePose({ hingeAngle: 0 });
     agent.peers[0]!.write(
@@ -999,6 +1000,30 @@ describe("capture recording source", () => {
     });
     await expect(recorder.finish()).rejects.toThrow("no decodable frame");
     await agent.close();
+  });
+
+  test("a refused foldable recording leaves canvas and fold support to fallback", async () => {
+    const { agent, start, recorder } = await setup();
+    agent.onConnect((socket) =>
+      socket.write(hello({ protocol: 4, clockUs: 1_000_000 }, 2076, 2152)),
+    );
+    const source = await start({ displays: PIXEL_9_PRO_FOLD });
+    try {
+      await agent.commandsOf(0, 3);
+      agent.peers[0]!.end(record(GPU_RECORD.replaced, Buffer.alloc(0), 0n, 0, 0));
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureBusyError);
+      expect(recorder.followsFold).toBe(false);
+      const fallback = {
+        canvas: { width: 1234, height: 1280 },
+        displays: PIXEL_9_PRO_FOLD,
+        maxSize: 1280,
+      };
+      expect(recorder.foldCanvas(fallback)).toBe(fallback);
+    } finally {
+      source.close();
+      await agent.close();
+      await recorder.finish().catch(() => {});
+    }
   });
 
   test("an agent with every consumer slot in use refuses the recording without failing it", async () => {
