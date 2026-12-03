@@ -1,5 +1,12 @@
 # @expo/hub-client
 
+## 1.14.2
+
+### Patch Changes
+
+- 3032808: Add iOS permission controls with status refresh after changes and reconnects.
+- 31bf20c: Keep permission updates pending until readback confirms their state.
+
 ## 1.14.1
 
 ### Patch Changes
