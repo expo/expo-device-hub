@@ -157,6 +157,7 @@ function wireExecSocket(
   request: Request,
   opts: ExecChannelOptions,
   runAction: typeof runHostActionAsync,
+  resolveTarget: typeof resolveCameraTarget,
 ): void {
   let closed = false;
   const cameraOwner = Symbol("camera socket");
@@ -424,7 +425,7 @@ function wireExecSocket(
       send({ id, error: error instanceof Error ? error.message : "Invalid device" });
       return;
     }
-    const task = resolveCameraTarget(action, params)
+    const task = resolveTarget(action, params)
       .then((target) => {
         params = target;
         return runAction(
@@ -524,6 +525,18 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
     });
     return result;
   };
+  // A name lookup runs simctl, so a later action by UDID could otherwise join a device's queue first.
+  // Lookups run one at a time, in arrival order; each action joins its queue before the next lookup starts.
+  let cameraAdmission: Promise<unknown> = Promise.resolve();
+  const resolveTarget: typeof resolveCameraTarget = (action, params) => {
+    if (!QUEUED_CAMERA_ACTIONS.has(action) || typeof params?.udid !== "string") {
+      return Promise.resolve(params);
+    }
+    const target = cameraAdmission.then(() => resolveCameraTarget(action, params));
+    // The caller queues the action as `target` settles; the next lookup starts a microtask later.
+    cameraAdmission = target.catch(() => {});
+    return target;
+  };
   return function handleWebSocket(request: Request, websocket: UpgradeHandlerWebSocket): boolean {
     const url = new URL(request.url);
     if (url.pathname !== opts.path && url.pathname !== `${opts.path}/`) return false;
@@ -535,7 +548,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
       return true;
     }
 
-    wireExecSocket(websocket, request, opts, runAction);
+    wireExecSocket(websocket, request, opts, runAction, resolveTarget);
     return true;
   };
 }

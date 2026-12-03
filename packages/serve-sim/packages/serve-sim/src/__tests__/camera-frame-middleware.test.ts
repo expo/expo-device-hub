@@ -275,3 +275,30 @@ test("a camera action for an unknown device name fails without running", async (
     resolve.mockRestore();
   }
 });
+
+test("a camera action by UDID waits for an earlier action's name lookup", async () => {
+  const udid = randomUUID().toUpperCase();
+  let finishLookup!: () => void;
+  const lookup = new Promise<void>((resolve) => (finishLookup = resolve));
+  const resolve = spyOn(device, "resolveBootedDeviceAsync").mockImplementation(async (name) => {
+    if (name !== "My Test Phone") return name.toUpperCase();
+    await lookup;
+    return udid;
+  });
+  try {
+    const socket = await connect(middleware());
+    const send = (id: number, action: string, params: Record<string, unknown>) =>
+      socket.emit("message", Buffer.from(JSON.stringify({ id, action, params })), false);
+    send(1, "camera.inject", { udid: "My Test Phone", source: "placeholder" });
+    send(2, "camera.stopWebcam", { udid });
+    await Bun.sleep(20);
+    expect(action).not.toHaveBeenCalled();
+    finishLookup();
+    await socket.reply((reply) => reply.id === 2);
+    expect(
+      action.mock.calls.map((call: unknown[]) => (call[0] as { action: string }).action),
+    ).toEqual(["camera.inject", "camera.stopWebcam"]);
+  } finally {
+    resolve.mockRestore();
+  }
+});
