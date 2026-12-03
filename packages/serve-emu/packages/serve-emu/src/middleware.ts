@@ -25,6 +25,7 @@ import {
   setSoftwareKeyboard,
   getDisplayOrientation,
   getShownOrientation,
+  createShownOrientationReader,
   getDeviceSize,
   getDisplayRotation,
   setUserRotation,
@@ -2546,8 +2547,6 @@ export function createRouter(
   let recordingStartTask: Promise<void> | null = null;
   const startCaptureRecording = dependencies.startCaptureRecording ?? startCaptureRecordingSource;
   const readConfig = dependencies.readHardwareConfig ?? readHardwareConfig;
-  const readRecordingOrientation =
-    dependencies.readShownOrientation ?? ((serial: string) => getShownOrientation(serial));
   const watchRecordingEvents = dependencies.watchOrientationEvents ?? watchOrientationEvents;
   const readRecordingFold = dependencies.readFoldState ?? readFoldState;
   const openRecordingHinge = dependencies.openHingeSensor ?? openHingeSensor;
@@ -3012,12 +3011,17 @@ export function createRouter(
     if (!socketPath) return null;
     const config = await readConfig(serial).catch(() => null);
     const displays = config ? parseFoldableDisplays(config) : null;
+    const orientationReader = dependencies.readShownOrientation
+      ? { read: () => dependencies.readShownOrientation!(serial), invalidate() {} }
+      : createShownOrientationReader(serial);
+    let orientationFeed: RecordingOrientationFeed | null = null;
     // The timeline names the UI's orientation, and a foldable's hinge, for every part. Read them
     // before the agent sends frames, so the first frame has them; a frame takes the last reading
     // from before it.
     const [fold, orientation] = await Promise.all([
       displays ? readRecordingFold(serial).catch(() => null) : null,
-      readRecordingOrientation(serial)
+      orientationReader
+        .read()
         .then((shown) => shown.orientation)
         .catch(() => null),
     ]);
@@ -3037,7 +3041,11 @@ export function createRouter(
         deviceOnline: async () =>
           (await readOnlineDevices()).some((device) => device.serial === serial),
         // A new display means a fold, so read the hinge now instead of at the next poll.
-        onScreenChange: () => feed?.readNow(),
+        onScreenChange: () => {
+          orientationReader.invalidate();
+          orientationFeed?.readNow();
+          feed?.readNow();
+        },
       });
     } catch (error) {
       console.warn(
@@ -3048,9 +3056,17 @@ export function createRouter(
     recorder.markIndependent();
     // The display's own orientation, never a rotation request: a Hub rotation that the top app
     // refuses, such as on the launcher, leaves the picture as it is.
-    const orientationFeed = startRecordingOrientationFeed({
-      read: () => readRecordingOrientation(serial),
-      watchChanges: (onChange, signal) => watchRecordingEvents(serial, onChange, signal),
+    orientationFeed = startRecordingOrientationFeed({
+      read: () => orientationReader.read(),
+      watchChanges: (onChange, signal) =>
+        watchRecordingEvents(
+          serial,
+          () => {
+            orientationReader.invalidate();
+            onChange();
+          },
+          signal,
+        ),
       observe: (next) => recorder.observePose({ orientation: next }),
       active: () => recorder.active,
     });
@@ -3062,7 +3078,20 @@ export function createRouter(
           active: () => recorder.active,
         })
       : null;
-    return { source, feed, orientation: orientationFeed };
+    const runningOrientation = orientationFeed;
+    return {
+      source,
+      feed,
+      orientation: {
+        readNow() {
+          orientationReader.invalidate();
+          runningOrientation.readNow();
+        },
+        stop() {
+          runningOrientation.stop();
+        },
+      },
+    };
   };
 
   /** Stops what the router owns for a recording that ended. */

@@ -16,16 +16,18 @@ std::string resolveGfxstream(GumModule*, Gfxstream&) { return "fixture"; }
 uint32_t lastPostedHandle(const Gfxstream&) { return latest; }
 bool colorBufferSize(const Gfxstream&, uint32_t, int&, int&) { return false; }
 std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullptr; }
-std::atomic<int> encodedWidth{0};
+std::atomic<int> encodedWidth{0}, forcedFrames{0};
+bool dropFirstForced=false;
+H264Encoder::ErrorSink encoderError;
 class FakeEncoder final : public H264Encoder {
  public:
   bool configure(const EncoderConfig&,std::string&) override { return true; }
-  bool encode(const CapturedFrame& f,uint64_t,bool,std::string&) override { encodedWidth=f.width; return true; }
+  bool encode(const CapturedFrame& f,uint64_t,bool force,std::string&) override { encodedWidth=f.width; if(force && ++forcedFrames==1 && dropFirstForced)encoderError("forced output lost"); return true; }
   void invalidate() override {}
   bool hardware() const override { return false; }
   const std::string& encoderId() const override { static const std::string id="fixture"; return id; }
 };
-std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink) { return std::make_unique<FakeEncoder>(); }
+std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink onError) {encoderError=std::move(onError); return std::make_unique<FakeEncoder>(); }
 }
 struct Source : expo_capture::FrameSource {
  std::function<void(uint32_t)> during;
@@ -89,10 +91,33 @@ int main() {
   assert(joined.roles_[1].pending.size()==1);
   assert(joined.roles_[1].pending.back().frame.width==41 && joined.roles_[1].pending.back().ptsUs>1);
  }
+ // The pending final pixels outrank an on-demand K for each role, including in-flight reads.
+ for (auto mode : {ReadMode::Post,ReadMode::Lag,ReadMode::LagAsync}) {
+  Agent lag; lag.readMode_=mode; lag.frames_=std::make_unique<Source>(); latest=20;
+  for(auto& state:lag.roles_){state.active=true;state.generation=1;state.pacer.nextUs=1e12;}
+  lag.onPost(22,true);
+  PendingFrame stale;
+  for(int role=0;role<kRoleCount;role++) assert(!lag.captureNow(stale,role));
+  {std::lock_guard<std::mutex> guard(lag.asyncMutex_);lag.tail_.takeIfDue(2'000'000);}
+  for(int role=0;role<kRoleCount;role++) assert(!lag.captureNow(stale,role));
+ }
+ pid_t child=fork();assert(child>=0);
+ if(child==0){
+  auto* retry=new Agent;retry->frames_=std::make_unique<Source>();retry->readMode_=ReadMode::Post;
+  retry->roles_[0].active=true;retry->roles_[0].generation=1; latest=40;
+  dropFirstForced=true;forcedFrames=0;
+  std::thread([retry]{retry->encoderLoop(0);}).detach();retry->onPost(40,true);
+  for(int n=0;n<200 && forcedFrames<2;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  _exit(forcedFrames>=2?0:1);
+ }
+ int status=0;waitpid(child,&status,0);assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
  std::string path=std::string(dir)+"/agent.sock", error;
  Agent socketAgent; socketAgent.frames_=std::make_unique<Source>(); socketAgent.g_.getFB=[]()->void*{return nullptr;};
  bool listening=socketAgent.listen(path,error); assert(listening);
+ struct stat primary{}, recording{};
+ assert(stat(path.c_str(),&primary)==0 && stat((path+".recording").c_str(),&recording)==0);
+ assert(primary.st_ino==recording.st_ino && primary.st_dev==recording.st_dev);
  sockaddr_un address{}; address.sun_family=AF_UNIX; strcpy(address.sun_path,path.c_str());
  int first=socket(AF_UNIX,SOCK_STREAM,0);
  int connected=connect(first,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
@@ -109,6 +134,6 @@ int main() {
  socketAgent.assignRole(*socketAgent.connections_.back(),StreamSettings{});
  assert(socketAgent.roles_[0].generation==newOwner && socketAgent.connections_.size()==1);
  close(retry); socketAgent.disconnect(newOwner,"test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
- unlink(path.c_str()); unlink((path+".lock").c_str()); rmdir(dir);
+ unlink((path+".recording").c_str()); unlink(path.c_str()); unlink((path+".lock").c_str()); rmdir(dir);
  puts("real two-role agent frame freshness, generation, decoder recovery and first-owner checks passed");
 }
