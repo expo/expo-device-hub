@@ -338,6 +338,16 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (!needLockAndBind) {
     // @ref LLP 0020#hook-point — the caller already holds the non-recursive FrameBuffer lock
     skippedLocked_++;
+    if (effectiveReadMode() == ReadMode::Post) {
+      std::lock_guard<std::mutex> guard(encodeMutex_);
+      // Do not satisfy a later K with an obsolete retained post. Read the new
+      // static display after the renderer releases its non-recursive lock.
+      finalHandle_ = 0;
+      finalPostPending_ = false;
+      pending_.clear();
+      keyRequested_ = true;
+      encodeWake_.notify_one();
+    }
     return;
   }
   PendingFrame pending;
@@ -347,12 +357,18 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     pending.ptsUs = nextPts(); // Serialize selection with on-demand reads.
     pending.generation = generation_;
     finalHandle_ = handle;
-    if (effectiveReadMode() == ReadMode::Post) {
-      finalPts_ = pending.ptsUs;
-      finalPostPending_ = true;
+    finalPts_ = pending.ptsUs;
+    finalPostPending_ = true;
+    // Reserve the pixels before gfxstream publishes them, through the worker's read.
+    if (effectiveReadMode() != ReadMode::Post) {
+      std::lock_guard<std::mutex> tailGuard(asyncMutex_);
+      tail_.post(handle, int64_t(pending.ptsUs));
+      tailGeneration_ = pending.generation;
+      tailPts_ = pending.ptsUs;
     }
   }
   encodeWake_.notify_one();
+  asyncWake_.notify_one();
   auto entered = Clock::now();
   struct PostTimer {
     std::atomic<uint64_t>& total;
@@ -394,12 +410,8 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   }
   if (lag) {
     {
-      // Publish the deadline and its previous-frame request together. The worker
-      // cannot claim this tail and then receive older work from the same post.
+      // The final post's deadline was published at entry, even if this post was busy.
       std::lock_guard<std::mutex> guard(asyncMutex_);
-      tail_.post(handle, elapsedUs);
-      tailGeneration_ = pending.generation;
-      tailPts_ = previousPts_;
       if (mode == ReadMode::LagAsync && take) {
         if (asyncHandle_) asyncReplaced_++;
         asyncHandle_ = readHandle;
@@ -524,6 +536,7 @@ void Agent::captureLoop() {
       {
         std::lock_guard<std::mutex> guard(encodeMutex_);
         if (!active_ || generation_ != pending.generation) continue;
+        if (finalPts_ == pending.ptsUs) finalPostPending_ = false;
         if (pending_.size() >= kMaxPendingFrames) {
           droppedBusy_++;
           if (!tail) continue;

@@ -56,6 +56,15 @@ int main() {
  s->during=[&](uint32_t h){ if(h==1) a.onPost(2,true); };
  PendingFrame old; bool copied=a.captureNow(old);
  assert(copied && old.frame.width==1 && a.pending_.back().frame.width==2 && old.ptsUs<a.pending_.back().ptsUs);
+ // The hook can run before the renderer publishes the new last-posted handle.
+ // A keyframe read must defer to the pending post, including an in-flight tail.
+ for (auto mode : {ReadMode::Lag, ReadMode::LagAsync}) {
+  Agent lag; lag.readMode_=mode; lag.frames_=std::make_unique<Source>(); lag.active_=true;
+  latest=20; lag.onPost(22,true);
+  PendingFrame stale; assert(!lag.captureNow(stale));
+  { std::lock_guard<std::mutex> guard(lag.asyncMutex_); lag.tail_.takeIfDue(1'000'000); }
+  assert(!lag.captureNow(stale));
+ }
  // The old generation cannot enqueue into a reconnect, even if it finishes later.
  a.pending_.clear(); a.pacer_.nextUs=0;
  s->during=[&](uint32_t){ a.generation_++; };
