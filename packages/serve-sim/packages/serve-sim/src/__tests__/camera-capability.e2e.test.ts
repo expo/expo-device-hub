@@ -385,7 +385,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 90_000);
-  test("an output added before the camera connects gets frames once the camera joins", async () => {
+  test("an output added before the camera connects gets frames and interruptions once the camera joins", async () => {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
@@ -399,6 +399,14 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       await waitFor(
         () =>
           lines(APP, "frame").length > frames && lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      // The session never called startRunning after the camera joined, but it still hears the feed stop.
+      const interrupted = lines(APP, "native-first-interrupted").length;
+      cli(["disable"]);
+      await waitFor(() => lines(APP, "native-first-interrupted").length > interrupted);
+      // Reason 3 is AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient.
+      expect(lines(APP, "native-first-interrupted").at(-1)).toEndWith(
+        "reason=3 running=1 interrupted=1",
       );
     } finally {
       cli(["disable"]);

@@ -447,6 +447,16 @@ static void SimCamTrackRunningFakeSession(AVCaptureSession *session, BOOL runnin
     }
 }
 
+static BOOL SimCamSessionIsTracked(AVCaptureSession *session) {
+    NSHashTable *table = SimCamRunningFakeSessions();
+    @synchronized(table) { return [table containsObject:session]; }
+}
+
+// A session already running when its fake input arrives never passes through our startRunning.
+static void SimCamTrackSessionIfRunning(AVCaptureSession *session) {
+    if (session.isRunning && !SimCamSessionIsTracked(session)) SimCamTrackRunningFakeSession(session, YES);
+}
+
 // The injector loads into every app. A fake input makes a session ours, a real input with
 // no fake one makes it AVFoundation's, and with neither it is still undecided.
 static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
@@ -468,6 +478,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
         if (![tracked containsObject:input]) [tracked addObject:input];
         SimCamRefreshAttachedOutputInputsForSession(self);
         SimCamRegisterParkedPreviewLayers(self);
+        SimCamTrackSessionIfRunning(self);
         simcam_log(@"addInput: fake input (%@) — tracked (count=%lu), skipping native add",
             p == AVCaptureDevicePositionBack ? @"back" : @"front",
             (unsigned long)tracked.count);
@@ -494,6 +505,7 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
         if (![tracked containsObject:input]) [tracked addObject:input];
         SimCamRefreshAttachedOutputInputsForSession(self);
         SimCamRegisterParkedPreviewLayers(self);
+        SimCamTrackSessionIfRunning(self);
         simcam_log(@"addInputWithNoConnections: fake input (%@) — tracked (count=%lu), skipping native add",
             p == AVCaptureDevicePositionBack ? @"back" : @"front",
             (unsigned long)tracked.count);
@@ -509,7 +521,10 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
         NSMutableArray *tracked = SimCamSessionTrackedInputs(self);
         [tracked removeObject:input];
         SimCamRefreshAttachedOutputInputsForSession(self);
-        if (tracked.count == 0) SimCamMarkSessionUsingFakeCamera(self, NO);
+        if (tracked.count == 0) {
+            SimCamMarkSessionUsingFakeCamera(self, NO);
+            SimCamTrackRunningFakeSession(self, NO);
+        }
         simcam_log(@"removeInput: fake input — untracked (count=%lu)",
             (unsigned long)tracked.count);
         return;
@@ -686,9 +701,9 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     SimCamTrackRunningFakeSession(self, YES);
 }
 - (void)simcam_stopRunning {
+    SimCamTrackRunningFakeSession(self, NO);
     if (!SimCamWeStartedSession(self)) { [self simcam_stopRunning]; return; }
     objc_setAssociatedObject(self, &kSimCamSessionRunningKey, @NO, OBJC_ASSOCIATION_RETAIN);
-    SimCamTrackRunningFakeSession(self, NO);
     simcam_log(@"stopRunning intercepted");
     // It may also have been started natively before the fake input arrived. Then
     // AVFoundation announces the stop itself.
@@ -708,7 +723,8 @@ static BOOL SimCamSessionIsNative(AVCaptureSession *session) {
     return v.boolValue;
 }
 - (BOOL)simcam_isInterrupted {
-    if (!SimCamWeStartedSession(self)) return [self simcam_isInterrupted];
+    // The registry, not the start path, decides: a session that ran natively first is tracked too.
+    if (!SimCamSessionIsTracked(self)) return [self simcam_isInterrupted];
     return SimCamSessionIsInterrupted(self);
 }
 @end

@@ -76,7 +76,9 @@ posts `AVCaptureSessionWasInterruptedNotification` with reason
 Preview layers clear their contents. When the feed returns, the session posts
 `AVCaptureSessionInterruptionEndedNotification` and frames resume in the same session. A session that
 starts with no feed is interrupted right after `AVCaptureSessionDidStartRunningNotification`. A stopped
-session ends its interruption without a notification.
+session ends its interruption without a notification. A session that was already running when its fake
+input arrived counts as running from that point, so it gets the same interruptions. It stops counting when
+it stops or when its last fake input is removed.
 
 A photo taken with no feed fails with `AVErrorSessionWasInterrupted` (-11818).
 

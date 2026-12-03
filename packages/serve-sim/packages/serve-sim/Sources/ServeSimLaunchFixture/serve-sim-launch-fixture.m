@@ -558,6 +558,14 @@ static void RecordCameraDiscovery(void) {
                       object:session
                        queue:NSOperationQueue.mainQueue
                   usingBlock:^(__unused NSNotification *note) { stops++; }];
+  [center addObserverForName:AVCaptureSessionWasInterruptedNotification
+                      object:session
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(NSNotification *note) {
+    Record(@"native-first-interrupted", [NSString stringWithFormat:@"reason=%ld running=%d interrupted=%d",
+        (long)[note.userInfo[AVCaptureSessionInterruptionReasonKey] integerValue], session.running,
+        session.interrupted]);
+  }];
   self.runningChanges = [RunningChangeCounter new];
   [session addObserver:self.runningChanges forKeyPath:@"running" options:0 context:NULL];
   self.session = session;
