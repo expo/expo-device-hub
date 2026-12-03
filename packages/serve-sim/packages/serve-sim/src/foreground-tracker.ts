@@ -202,7 +202,8 @@ class ForegroundTracker {
     this.spawn(async (udid, signal) => {
       const visible = await this.deps.frontmostApp(udid);
       if (signal.aborted) return null;
-      return visible ? { visible, pending: null } : this.deps.recoverVisibility(udid, signal);
+      if (visible && isUserFacingBundle(visible.bundleId)) return { visible, pending: null };
+      return this.deps.recoverVisibility(udid, signal);
     });
   }
 

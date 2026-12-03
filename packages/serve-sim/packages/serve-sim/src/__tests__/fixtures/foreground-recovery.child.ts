@@ -59,7 +59,11 @@ case "$5" in
 esac
 `;
   await withShimsAsync({ xcrun }, async () => {
-    const cache = createForegroundTrackerCache({ frontmostApp: async () => null });
+    let reconnecting = false;
+    const cache = createForegroundTrackerCache({
+      frontmostApp: async () =>
+        reconnecting ? { bundleId: "dev.expo.current.extension", pid: 43 } : null,
+    });
     for (let viewer = 0; viewer < 2; viewer++) {
       const seen = Promise.withResolvers<ForegroundApp | null>();
       const sub = cache.subscribe("FAKE-DEVICE", seen.resolve);
@@ -69,6 +73,7 @@ esac
         sub.unsubscribe();
       }
       expect(cache.peek("FAKE-DEVICE")).toBeNull();
+      reconnecting = true;
     }
   });
 });
