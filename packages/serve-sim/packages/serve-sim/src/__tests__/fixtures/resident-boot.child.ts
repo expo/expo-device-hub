@@ -71,22 +71,18 @@ for (const sync of [false, true]) {
     expect(readFileSync(join(state.dir, `launch-${udid}.json`))).toEqual(metadata);
   });
 
-  test(`${label} pending enrollment passes pinned images and config into initial boot`, async () => {
+  test(`${label} ordinary commands cannot boot a pending resident enrollment`, async () => {
     guard.resident.boot = null;
     enroll();
-    for (const args of bootCommands) expect((await invoke(args)).trim()).toBe("shim-output");
-    const calls = readFileSync(log, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    expect(calls).toHaveLength(bootCommands.length);
-    expect(calls.map((call) => call.args)).toEqual(bootCommands.map((args) => ["simctl", ...args]));
-    for (const call of calls) {
-      expect(call.insert.split(":")).toEqual(
-        expect.arrayContaining([join(state.dir, "libServeSimCapabilityLoader.dylib"), guard.dylib]),
-      );
-      expect(call.config).toBe(capabilityConfigPath(udid));
+    const config = readFileSync(capabilityConfigPath(udid));
+    const metadataFile = join(state.dir, `launch-${udid}.json`);
+    const metadata = readFileSync(metadataFile);
+    for (const args of bootCommands) {
+      await expect(invoke(args)).rejects.toThrow("Only resident egress startup can boot");
+      expect(existsSync(log)).toBe(false);
     }
+    expect(readFileSync(capabilityConfigPath(udid))).toEqual(config);
+    expect(readFileSync(metadataFile)).toEqual(metadata);
   });
 
   test(`${label} bound enrollment allows non-booting readiness`, async () => {

@@ -33,12 +33,20 @@ function residentBootState(udid: string) {
 }
 
 // @ref LLP 0011#additional-boot-dylibs — simctl passes child variables into the simulator at boot.
-export function simulatorBootEnv(udid: string, booting = false): NodeJS.ProcessEnv {
+export function simulatorBootEnv(
+  udid: string,
+  mode: "observe" | "boot" | "residentBoot" = "observe",
+): NodeJS.ProcessEnv {
   const additional = validatedAdditionalDylibs();
   const { canonical, resident } = residentBootState(udid);
-  if (booting && resident?.resident?.boot) {
+  const enrollment = resident?.resident;
+  if (mode === "residentBoot" && (!enrollment || enrollment.boot))
+    throw new Error("No pending resident egress boot enrollment");
+  if (mode === "boot" && enrollment) {
     throw new Error(
-      "A new Simulator boot requires fresh resident egress enrollment; the previous page cannot be reused.",
+      enrollment.boot
+        ? "A new Simulator boot requires fresh resident egress enrollment; the previous page cannot be reused."
+        : "Only resident egress startup can boot a pending enrollment.",
     );
   }
   if (!additional.length && !resident?.resident) return { ...process.env };

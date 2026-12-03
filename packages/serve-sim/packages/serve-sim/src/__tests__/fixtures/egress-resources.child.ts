@@ -606,7 +606,12 @@ for (const mode of ["own", "already-booted", "replace"] as const) {
       .split("\n")
       .map((line) => JSON.parse(line));
     expect(calls[0].args).toEqual(["simctl", "boot", udid]);
-    expect(calls[0].insert.split(":")).toContain(guard.dylib);
+    expect(calls[0].insert.split(":")).toEqual(
+      expect.arrayContaining([
+        join(dirname(guard.dylib), "libServeSimCapabilityLoader.dylib"),
+        guard.dylib,
+      ]),
+    );
     expect(calls[0].config).toBe(config.capabilityConfigPath(udid));
     if (mode === "already-booted") expect(calls).toHaveLength(1);
     else expect(calls[1].args).toEqual(["simctl", "bootstatus", udid]);

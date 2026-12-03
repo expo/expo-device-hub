@@ -38,7 +38,7 @@ import {
 import { withLaunchStateLock } from "./launch-state-lock";
 import { stateDir } from "./state";
 import { getDeviceState } from "./device";
-import { BOOT_TIMEOUT_MS, simctl } from "./simctl";
+import { BOOT_TIMEOUT_MS, simctl, simctlBootResident } from "./simctl";
 import { simulatorBootIdentitySchema, type ResidentEgressRecord } from "./resident-egress-state";
 
 export type EgressPolicy = "passthrough" | "block";
@@ -511,7 +511,7 @@ async function bootPreparedResidentEgressUnlocked(
   if (await simulatorEgressBoot(udid, dirname(guard.dylib)))
     throw new Error("Cannot retrofit resident egress into an already-booted Simulator");
   assertActive();
-  await simctl(["boot", udid], { timeout: BOOT_TIMEOUT_MS, onSpawn: onBootSpawn });
+  await simctlBootResident(udid, onBootSpawn);
   const started = await simulatorEgressBoot(udid, dirname(guard.dylib));
   if (!started) throw new Error("Cannot identify the newly started Simulator boot");
   // Record the successful command's boot before cancellation or readiness can interrupt startup.
