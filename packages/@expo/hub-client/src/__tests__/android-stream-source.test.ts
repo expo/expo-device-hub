@@ -62,6 +62,22 @@ describe("parseAndroidStreamSource", () => {
     expect(parseAndroidStreamSource({ ...response, inputSource: "adb" })).toBeNull();
     expect(parseAndroidStreamSource({ ...response, availableInputSources: ["grpc"] })).toBeNull();
   });
+
+  test("accepts the split input source", () => {
+    const response = {
+      ok: true,
+      mode: "grpc-screenshot",
+      grpcImageMode: "png",
+      encoder: "software",
+      encoderName: "libx264",
+      availableEncoders: ["software", "hardware"],
+      inputSource: "split",
+      availableInputSources: ["scrcpy", "grpc", "split"],
+      availableModes: ["scrcpy", "grpc-screenshot"],
+      sessionGeneration: 1,
+    };
+    expect(parseAndroidStreamSource(response)?.inputSource).toBe("split");
+  });
 });
 
 describe("Android gRPC encoder status", () => {

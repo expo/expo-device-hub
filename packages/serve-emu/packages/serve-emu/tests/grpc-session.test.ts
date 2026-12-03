@@ -20,6 +20,7 @@ import {
   parseDisplaySizeSignal,
   readMmapImageNotification,
   resolveGrpcDisplayGeometry,
+  splitInputChannel,
   startGrpcSession,
   type GrpcMmapNotificationSchedulerClock,
   type GrpcSessionClient,
@@ -2211,5 +2212,230 @@ describe("startGrpcSession integration", () => {
 
     await expect(starting).rejects.toThrow("source switch cancelled");
     expect(client.closed).toBe(true);
+  });
+});
+
+describe("split input source", () => {
+  type Event = { channel: "grpc" | "scrcpy"; at: "start" | "end"; detail: string };
+
+  // A 4x6 panel; every gRPC touch and scrcpy write lands in one shared log.
+  const startSplitSession = async (
+    options: {
+      frame?: EmuImage;
+      splitSwitchDelayMs?: number;
+      touchGate?: () => Promise<void>;
+    } = {},
+  ) => {
+    const client = new FakeGrpcClient(options.frame ?? integrationImage());
+    const log: Event[] = [];
+    const packets: Buffer[] = [];
+    const sleeps: number[] = [];
+    let controlCloseCalls = 0;
+    client.sendTouch = async (points: unknown[]) => {
+      const detail = JSON.stringify(points);
+      log.push({ channel: "grpc", at: "start", detail });
+      await options.touchGate?.();
+      client.touches.push(points);
+      log.push({ channel: "grpc", at: "end", detail });
+    };
+    const controlSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writable: true,
+      write(packet: Buffer, callback: (error?: Error | null) => void) {
+        packets.push(Buffer.from(packet));
+        log.push({ channel: "scrcpy", at: "start", detail: packet.toString("hex") });
+        log.push({ channel: "scrcpy", at: "end", detail: packet.toString("hex") });
+        callback();
+        return true;
+      },
+    });
+    const controlSession = {
+      transport: "scrcpy-control",
+      serial: "emulator-5554",
+      scid: "00000001",
+      localPort: 27_183,
+      controlSocket,
+      proc: new EventEmitter(),
+      async close() {
+        controlCloseCalls++;
+      },
+    } as unknown as ScrcpyControlSession;
+    const session = await startGrpcSession(
+      {
+        serial: "emulator-5554",
+        mode: "grpc-screenshot",
+        grpcImageMode: "png",
+        inputSource: "split",
+      },
+      {
+        readDisplaySizeSignal: async () => "physical:4x6",
+        splitSwitchDelayMs: options.splitSwitchDelayMs ?? 0,
+        runtime: {
+          ...integrationRuntime(client, []),
+          async sleep(ms) {
+            sleeps.push(ms);
+          },
+        },
+        startScrcpyControl: async () => controlSession,
+      },
+    );
+    return {
+      client,
+      session,
+      log,
+      packets,
+      sleeps,
+      controlCloseCalls: () => controlCloseCalls,
+    };
+  };
+  const screen = { width: 1, height: 1 };
+
+  test("sends touches through gRPC and keys, text and buttons through scrcpy", async () => {
+    const { client, session, packets } = await startSplitSession();
+    try {
+      expect(session.inputSource).toBe("split");
+      const touchGestures = [
+        { type: "tap", x: 0.25, y: 0.5 },
+        { type: "swipe", x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9, durationMs: 80 },
+        { type: "touch", action: "down", x: 0.5, y: 0.5 },
+        { type: "touch", action: "up", x: 0.5, y: 0.5 },
+      ] as const;
+      for (const gesture of touchGestures) {
+        expect(splitInputChannel(gesture)).toBe("grpc");
+        await session.controls.enqueue(gesture, screen).completion;
+      }
+      expect(packets).toEqual([]);
+      const touchCount = client.touches.length;
+      expect(touchCount).toBeGreaterThan(4);
+
+      const keyGestures = [
+        { type: "key", keycode: 29 },
+        { type: "text", text: "Příliš 😀" },
+        { type: "back" },
+        { type: "home" },
+        { type: "recents" },
+        { type: "power" },
+      ] as const;
+      for (const gesture of keyGestures) {
+        expect(splitInputChannel(gesture)).toBe("scrcpy");
+        await session.controls.enqueue(gesture, screen).completion;
+      }
+      expect(packets).toEqual(
+        keyGestures.flatMap((gesture) =>
+          compileGesture(gesture, { width: 4, height: 6 }).steps.map((step) => step.packet),
+        ),
+      );
+      expect(client.touches).toHaveLength(touchCount);
+      expect(client.keys).toEqual([]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("maps a touch on a turned frame to the panel like the grpc source", async () => {
+    const { client, session } = await startSplitSession({
+      frame: integrationImage(1, 6, 4),
+    });
+    try {
+      await session.controls.enqueue({ type: "tap", x: 0.25, y: 0.5 }, screen).completion;
+      // The same panel point as the grpc source: (0.5, 0.25) of the 4x6 panel.
+      expect(client.touches).toEqual([
+        [{ x: 2, y: 2, identifier: 0, pressure: expect.any(Number) }],
+        [{ x: 2, y: 2, identifier: 0, pressure: 0 }],
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("keeps the order across channel switches and never overlaps the two channels", async () => {
+    let releaseTouch!: () => void;
+    let touchGate: Promise<void> | null = null;
+    const { session, log } = await startSplitSession({
+      touchGate: () => touchGate ?? Promise.resolve(),
+    });
+    try {
+      touchGate = new Promise((resolve) => {
+        releaseTouch = resolve;
+      });
+      const done = [
+        session.controls.enqueue({ type: "touch", action: "down", x: 0.5, y: 0.5 }, screen),
+        session.controls.enqueue({ type: "text", text: "a" }, screen),
+        session.controls.enqueue({ type: "touch", action: "up", x: 0.5, y: 0.5 }, screen),
+        session.controls.enqueue({ type: "back" }, screen),
+      ].map((handle) => handle.completion);
+      await waitFor(() => log.length === 1);
+      // The text waits while the gRPC touch is still in flight.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(log.map((event) => `${event.channel}:${event.at}`)).toEqual(["grpc:start"]);
+      touchGate = null;
+      releaseTouch();
+      await Promise.all(done);
+      expect(log.map((event) => `${event.channel}:${event.at}`)).toEqual([
+        "grpc:start",
+        "grpc:end",
+        "scrcpy:start",
+        "scrcpy:end",
+        "grpc:start",
+        "grpc:end",
+        // Back is a key down and a key up.
+        "scrcpy:start",
+        "scrcpy:end",
+        "scrcpy:start",
+        "scrcpy:end",
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("waits only when the channel changes", async () => {
+    const { session, sleeps } = await startSplitSession({ splitSwitchDelayMs: 15 });
+    try {
+      const send = (gesture: Parameters<typeof session.controls.enqueue>[0]) =>
+        session.controls.enqueue(gesture, screen).completion;
+      await send({ type: "touch", action: "down", x: 0.5, y: 0.5 });
+      await send({ type: "touch", action: "up", x: 0.5, y: 0.5 });
+      expect(sleeps).toEqual([]);
+      await send({ type: "text", text: "a" });
+      await send({ type: "back" });
+      expect(sleeps).toEqual([15]);
+      await send({ type: "touch", action: "down", x: 0.5, y: 0.5 });
+      await send({ type: "touch", action: "up", x: 0.5, y: 0.5 });
+      expect(sleeps).toEqual([15, 15]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("close rejects queued input, releases a held gRPC pointer and closes scrcpy", async () => {
+    let releaseTouch!: () => void;
+    let gate: Promise<void> | null = null;
+    const { client, session, packets, controlCloseCalls } = await startSplitSession({
+      touchGate: () => gate ?? Promise.resolve(),
+    });
+    await session.controls.enqueue({ type: "touch", action: "down", x: 0.5, y: 0.5 }, screen)
+      .completion;
+    gate = new Promise((resolve) => {
+      releaseTouch = resolve;
+    });
+    const move = session.controls.enqueue(
+      { type: "touch", action: "move", x: 0.6, y: 0.6 },
+      screen,
+    ).completion;
+    const text = session.controls.enqueue({ type: "text", text: "late" }, screen).completion;
+    await waitFor(() => session.controls.snapshot().active);
+    const closing = session.close();
+    gate = null;
+    releaseTouch();
+    await closing;
+    await expect(move).rejects.toThrow();
+    await expect(text).rejects.toThrow();
+    expect(packets).toEqual([]);
+    // The held pointer goes up once the queue is closed.
+    expect(client.touches.at(-1)).toEqual([
+      expect.objectContaining({ identifier: 0, pressure: 0 }),
+    ]);
+    expect(controlCloseCalls()).toBe(1);
   });
 });

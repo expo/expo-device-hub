@@ -103,7 +103,7 @@ The download comes from the scrcpy GitHub release. To use a mirror, set `SERVE_E
 ## CLI
 
 ```text
-serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode scrcpy|grpc-screenshot] [--grpc-image-mode png|mmap|rgb888] [--input-source scrcpy|grpc] [--encoder software|hardware] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms] [--max-apk-upload-bytes N] [--max-media-upload-bytes N]
+serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode scrcpy|grpc-screenshot] [--grpc-image-mode png|mmap|rgb888] [--input-source scrcpy|grpc|split] [--encoder software|hardware] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms] [--max-apk-upload-bytes N] [--max-media-upload-bytes N]
 serve-emu --transport webrtc [--stun-url url[,url...]] [--turn-url url[,url...] --turn-username user --turn-credential pass]
 serve-emu --avd <name> [--gpu <mode>] [--restart-avd] [--camera] [--camera-image <path.png>]
 serve-emu --avd-list
@@ -120,7 +120,7 @@ serve-emu --running-avds
 | `--stream-mode`             | `scrcpy`             | Screen capture source: `scrcpy`, or emulator-only host capture through `grpc-screenshot`                                                                                                                                          |
 | `--encoder`                 | `software`           | Host H.264 encoder for gRPC streaming: `software` uses libx264; `hardware` requires VideoToolbox, NVENC, or VAAPI. No software fallback                                                                                           |
 | `--grpc-image-mode`         | `png`                | gRPC screenshot image delivery: compressed in-band `png`, raw pixels through shared-memory `mmap`, or raw pixels in each gRPC message with `rgb888`. The selected mode is strict; capture errors do not fall back to another mode |
-| `--input-source`            | `scrcpy`             | Input transport for gRPC streaming: a control-only `scrcpy` server, or the emulator's `grpc` endpoint                                                                                                                             |
+| `--input-source`            | `scrcpy`             | Input transport for gRPC streaming: a control-only `scrcpy` server, the emulator's `grpc` endpoint, or `split` (touches through gRPC, keys, text and buttons through scrcpy)                                                      |
 | `--max-fps`                 | `60`                 | Frame-rate target for capture and encoding; RGB888 forwards received frames whenever ffmpeg is ready without a local FPS cap                                                                                                      |
 | `--bit-rate`                | `8000000`            | H.264 bit rate in bps                                                                                                                                                                                                             |
 | `--max-size`                | `1280`               | Downscale the longest edge to N pixels; `0` keeps native size. The default balances detail and throughput, especially for the host-side software encoder used by `grpc-screenshot`                                                |
@@ -778,7 +778,11 @@ See the [protocol reference](https://github.com/expo/expo-device-hub/blob/main/l
 
 With `--stream-mode grpc-screenshot`, the emulator's gRPC endpoint provides
 images while input defaults to a control-only scrcpy session and can be switched
-to emulator gRPC. Set the initial choice with `--input-source scrcpy|grpc`.
+to emulator gRPC. Set the initial choice with `--input-source scrcpy|grpc|split`.
+`split` sends taps, swipes and touches through emulator gRPC, which needs no
+display-rotation read, and keys, text and buttons through scrcpy, which types
+any character. One ordered queue feeds both channels; see
+[LLP 0008](https://github.com/expo/expo-device-hub/blob/main/llp/0008-serve-emu-protocol.spec.md#split-input-in-grpc-mode).
 `--grpc-image-mode png`
 requests compressed images in the gRPC stream, while `--grpc-image-mode mmap`
 requests raw RGB pixels through the emulator's shared-memory side channel.

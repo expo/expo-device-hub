@@ -404,8 +404,11 @@ export type DeviceGrpcImageMode = "png" | "mmap" | "rgb888";
 /** Host H.264 encoder used for emulator gRPC screenshots. */
 export type DeviceGrpcEncoder = "software" | "hardware";
 
-/** Input transport used while gRPC provides emulator video. */
-export type DeviceInputSource = "scrcpy" | "grpc";
+/**
+ * Input transport used while gRPC provides emulator video. `split` sends touches through
+ * emulator gRPC and keys, text and buttons through scrcpy.
+ */
+export type DeviceInputSource = "scrcpy" | "grpc" | "split";
 
 /** Authoritative source state for the selected Android device session. */
 export interface DeviceStreamSourceStatus {

@@ -48,7 +48,7 @@ function isGrpcEncoder(value: unknown): value is DeviceGrpcEncoder {
 }
 
 function isInputSource(value: unknown): value is DeviceInputSource {
-  return value === "scrcpy" || value === "grpc";
+  return value === "scrcpy" || value === "grpc" || value === "split";
 }
 
 /** Parse serve-emu's authoritative device-scoped `/api/stream-mode` response. */
