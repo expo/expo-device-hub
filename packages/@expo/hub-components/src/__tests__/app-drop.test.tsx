@@ -1,11 +1,28 @@
 import { expect, test, mock } from "bun:test";
 import { createElement, type DragEvent } from "react";
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { UNSUPPORTED_INSTALL_FORMAT } from "@expo/hub-client";
 import { useAppDrop } from "../dashboard/AppDrop";
 import { Button } from "../primitives";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+const DROP_AN_APP = "Drop a Simulator .app folder or a .tar.gz archive.";
+
+/** The title, body and details of each notice, in order. */
+function notices(renderer: ReactTestRenderer) {
+  const part = (notice: ReactTestInstance, testId: string) =>
+    notice.findAll(
+      (node) => node.props["data-testid"] === testId && typeof node.type === "string",
+    )[0]?.props.children;
+  return renderer.root
+    .findAll((node) => node.props["data-testid"] === "app-drop-notice" && node.type === "div")
+    .map((notice) => ({
+      title: part(notice, "app-drop-notice-title"),
+      body: part(notice, "app-drop-notice-body"),
+      details: part(notice, "app-drop-notice-details"),
+    }));
+}
 
 test("queues valid apps and rejects invalid folders before the active install finishes", async () => {
   let finish!: () => void;
@@ -147,7 +164,13 @@ test("accepts archives and gives folder guidance without the directory entry API
     expect(backend.installFile).toHaveBeenCalledTimes(1);
     expect(backend.installFile.mock.calls[0][0].name).toBe("Archive.tgz");
     expect(backend.installFolder).toHaveBeenCalledTimes(0);
-    expect(JSON.stringify(renderer.toJSON())).toContain("Folder.app is not a Simulator app");
+    // Like the serve-sim preview: without a folder entry the browser cannot read the .app.
+    expect(JSON.stringify(renderer.toJSON())).toContain("Cannot read Folder.app");
+    expect(notices(renderer)[1]).toEqual({
+      title: "Cannot read Folder.app",
+      body: "Drop a .tar.gz archive instead. Folder drops can lose symlinks and file permissions.",
+      details: undefined,
+    });
   } finally {
     await act(async () => renderer?.unmount());
   }
@@ -255,9 +278,17 @@ test("shows the shared install error text for host failures", async () => {
     expect(content).not.toContain("Device .ipa builds");
     expect(content).toContain("Could not install Broken.tgz");
     // The body shows the first line; the full host output stays in the details.
-    const details = renderer.root.findAllByType("pre").map((node) => node.props.children);
-    expect(details).toEqual([
-      "simctl install failed\nAn error was encountered processing the command",
+    expect(notices(renderer)).toEqual([
+      {
+        title: "Cannot install Damaged.tgz",
+        body: `This file is not a valid .tar.gz archive. ${DROP_AN_APP}`,
+        details: undefined,
+      },
+      {
+        title: "Could not install Broken.tgz",
+        body: "simctl install failed",
+        details: "simctl install failed\nAn error was encountered processing the command",
+      },
     ]);
   } finally {
     await act(async () => renderer?.unmount());
@@ -294,19 +325,104 @@ test("says an install may still finish when the connection closes after the inst
         },
       } as unknown as DragEvent);
     });
-    const notices = renderer.root
-      .findAllByType("strong")
-      .map((title) => [title.props.children, title.parent!.props.children[1]]);
-    expect(notices).toEqual([
-      ["Could not install Upload.tgz", "Lost the connection to the Simulator. Drop the app again."],
-      [
-        "Could not confirm that App.tgz installed",
-        "Lost the connection to the Simulator. The install may still finish; check the device before you retry.",
-      ],
-    ]);
+    const content = JSON.stringify(renderer.toJSON());
+    expect(content).toContain("Lost the connection to the Simulator. Drop the app again.");
     // The transport name stays in the details only.
-    const details = renderer.root.findAllByType("pre").map((node) => node.props.children);
-    expect(details).toEqual(["exec-ws timeout", "exec-ws closed"]);
+    expect(notices(renderer)).toEqual([
+      {
+        title: "Could not install Upload.tgz",
+        body: "Lost the connection to the Simulator. Drop the app again.",
+        details: "exec-ws timeout",
+      },
+      {
+        title: "Could not confirm that App.tgz installed",
+        body: "Lost the connection to the Simulator. The install may still finish; check the device before you retry.",
+        details: "exec-ws closed",
+      },
+    ]);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test("names each rejected input with the serve-sim preview's text", async () => {
+  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, true, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: {
+          files: [new File([], "Plain"), new File([], "Notes.txt")],
+          items: [
+            { kind: "file", webkitGetAsEntry: () => ({ isDirectory: true, name: "Plain" }) },
+            { kind: "file", webkitGetAsEntry: () => ({ isDirectory: false, name: "Notes.txt" }) },
+          ],
+        },
+      } as unknown as DragEvent);
+    });
+    const content = JSON.stringify(renderer.toJSON());
+    expect(content).toContain("Plain is not a Simulator app");
+    expect(content).toContain("Cannot add Notes.txt");
+    // The Hub takes apps only, so the guidance does not offer images or videos.
+    expect(content).not.toContain("image");
+    expect(notices(renderer)).toEqual([
+      { title: "Plain is not a Simulator app", body: DROP_AN_APP, details: undefined },
+      { title: "Cannot add Notes.txt", body: DROP_AN_APP, details: undefined },
+    ]);
+    expect(backend.installFile).toHaveBeenCalledTimes(0);
+    expect(backend.installFolder).toHaveBeenCalledTimes(0);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test("maps every lost-connection message to one sentence for the install phase", async () => {
+  const messages = ["exec-ws closed", "exec-ws timeout", "exec-ws error"];
+  const backend = {
+    installFolder: mock(async () => {}),
+    installFile: mock(async (file: File, progress: (value: number | null) => void) => {
+      const [phase, index] = file.name.split("-");
+      if (phase === "install") progress(null);
+      throw new Error(messages[Number.parseInt(index!, 10)]);
+    }),
+  };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, true, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  const names = messages.flatMap((_, index) => [`upload-${index}.tgz`, `install-${index}.tgz`]);
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: {
+          files: names.map((name) => new File([], name)),
+          items: names.map(() => ({ kind: "file" })),
+        },
+      } as unknown as DragEvent);
+    });
+    const bodies = notices(renderer).map(({ body }) => body);
+    expect(bodies).toEqual(
+      messages.flatMap(() => [
+        "Lost the connection to the Simulator. Drop the app again.",
+        "Lost the connection to the Simulator. The install may still finish; check the device before you retry.",
+      ]),
+    );
+    for (const message of messages) expect(bodies.join("\n")).not.toContain(message);
   } finally {
     await act(async () => renderer?.unmount());
   }
