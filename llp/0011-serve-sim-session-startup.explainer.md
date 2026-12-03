@@ -296,6 +296,10 @@ Other flag-validation and capability diagnostics may still use stderr
 The foreground session attempts capture teardown on signals or startup failure,
 and signal/exit handlers release its capability ownership. It releases only the
 devices it armed; another live session's insert remains owned by that session.
+During preview shutdown, capture gets a bounded wait before capability teardown
+starts. The CLI waits for teardown before exiting so synchronous exit cleanup
+never has to take a launch-state lock held by that teardown
+[observed: `src/shutdown-budget.ts`, `src/index.ts`].
 Stopping the host does not uninstall the app or shut down the simulator
 [observed: `src/index.ts` startup
 signal handlers and `disarmDevicesArmedHere`; `src/launch-manager.ts` `releaseSession`].
