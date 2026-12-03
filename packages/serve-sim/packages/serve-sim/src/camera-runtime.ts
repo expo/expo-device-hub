@@ -11,7 +11,7 @@ import {
 import { createHash } from "crypto";
 import { basename, join, resolve } from "path";
 import { dirnameOf, sleepSync } from "./runtime";
-import { hasProcessExited } from "./process-utils";
+import { hasProcessExited, isProcessAlive } from "./process-utils";
 import { ensureStateDir } from "./state-paths";
 import type { CamSourceKind, ResolvedSource } from "./camera-media";
 import {
@@ -98,40 +98,57 @@ function waitForExit(pid: number, budgetMs: number): boolean {
 
 const CAMERA_HELPER_BINARY = "serve-sim-camera-helper";
 
+/** Returns the command `pid` runs. Throws when the lookup fails. */
+type ProcessNameReader = (pid: number) => string;
+
+function readProcessName(pid: number): string {
+  return execFileSync("ps", ["-o", "comm=", "-p", String(pid)], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  }).trim();
+}
+
 /**
  * True when `pid` runs the camera helper binary. After a crash or a reboot, the
  * pid file can name a process that reused the PID, and it must not get a signal.
+ * Throws when `ps` fails while the process lives: the PID may still be the helper,
+ * and dropping its files would hide a helper that still holds the shm.
  */
-function isCameraHelperProcess(pid: number): boolean {
+function isCameraHelperProcess(pid: number, udid: string, readName: ProcessNameReader): boolean {
   try {
-    const comm = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], {
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
-    }).trim();
-    return basename(comm) === CAMERA_HELPER_BINARY;
+    return basename(readName(pid)) === CAMERA_HELPER_BINARY;
   } catch {
-    return false;
+    if (!isProcessAlive(pid)) return false;
+    throw new Error(
+      `Could not check whether pid ${pid} on ${udid} is the camera helper, so it was not ` +
+        `stopped. Check it with \`ps -p ${pid}\`, stop it if it is the helper, then retry.`,
+    );
   }
 }
 
 /** Sends `signal` only while `pid` still runs the helper binary. */
-function signalHelper(pid: number, signal: NodeJS.Signals): boolean {
-  if (!isCameraHelperProcess(pid)) return false;
+function signalHelper(
+  pid: number,
+  udid: string,
+  signal: NodeJS.Signals,
+  readName: ProcessNameReader,
+): boolean {
+  if (!isCameraHelperProcess(pid, udid, readName)) return false;
   try {
     process.kill(pid, signal);
   } catch {}
   return true;
 }
 
-export function stopExistingHelper(udid: string) {
+export function stopExistingHelper(udid: string, readName: ProcessNameReader = readProcessName) {
   const pf = helperPidFile(udid);
   if (!existsSync(pf)) return;
   const pid = readCameraHelperPid(udid);
   // A PID that another process reused is stale state: remove the files, send no signal.
-  if (pid !== null && !hasProcessExited(pid) && signalHelper(pid, "SIGTERM")) {
+  if (pid !== null && !hasProcessExited(pid) && signalHelper(pid, udid, "SIGTERM", readName)) {
     // Give it a moment to clean up the shm region.
-    if (!waitForExit(pid, 1500) && signalHelper(pid, "SIGKILL")) {
+    if (!waitForExit(pid, 1500) && signalHelper(pid, udid, "SIGKILL", readName)) {
       // Keep the pid file: dropping it would hide a helper that still holds the shm.
       if (!waitForExit(pid, 1500)) {
         throw new Error(
