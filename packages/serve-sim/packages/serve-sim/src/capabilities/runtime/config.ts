@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { isAbsolute, join } from "path";
 import type { CapabilityScope } from "./capability";
 import type { LaunchState, RecordedCapability } from "./state";
-import { stateDir } from "../../state";
+import { stateDir } from "../../state-paths";
 
 export { capabilityLoaderDir, capabilityLoaderPath } from "./assets";
 

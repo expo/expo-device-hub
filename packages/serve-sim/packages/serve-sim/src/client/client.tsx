@@ -409,11 +409,12 @@ function App() {
         } else if (window.__SIM_PREVIEW__) {
           // Keep the minimal injection: the empty state still routes through
           // simEndpoint (basePath) and authenticates /exec (execToken).
-          const { basePath, execToken, singleDevice } = window.__SIM_PREVIEW__;
+          const { basePath, execToken, singleDevice, isRunningOnEAS } = window.__SIM_PREVIEW__;
           window.__SIM_PREVIEW__ = {
             basePath,
             execToken,
             singleDevice,
+            isRunningOnEAS,
           } as Window["__SIM_PREVIEW__"];
         }
         return next;
@@ -1305,13 +1306,14 @@ function AppWithConfig({
     let timer: ReturnType<typeof setTimeout> | null = null;
     es.onmessage = (e) => {
       try {
-        const next = JSON.parse(e.data) as {
-          bundleId: string;
-          pid?: number;
-          isReactNative: boolean;
-        };
+        const next = JSON.parse(e.data) as typeof currentApp;
         if (timer) clearTimeout(timer);
-        const delay = next?.isReactNative ? 0 : 600;
+        if (next === null) {
+          timer = null;
+          setCurrentApp(null);
+          return;
+        }
+        const delay = next.isReactNative ? 0 : 600;
         timer = setTimeout(() => setCurrentApp(next), delay);
       } catch {}
     };
@@ -2273,6 +2275,7 @@ function AppWithConfig({
               udid={config.device}
               deviceRuntime={deviceRuntime}
               currentApp={currentApp}
+              isRunningOnEAS={config.isRunningOnEAS}
               eventLogEventsEndpoint={config.eventLogEventsEndpoint}
               metricsEndpoint={config.metricsEndpoint}
               crashesEndpoint={config.crashesEndpoint}

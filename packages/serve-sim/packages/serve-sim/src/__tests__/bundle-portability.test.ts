@@ -1,7 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "child_process";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { execFileSync, spawnSync } from "child_process";
+import { installShims, useTempStateDir } from "./helpers";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
+import { tmpdir } from "os";
+import { dirname, join, resolve } from "path";
 
 // The published bundles must locate sibling artifacts (dist/simax,
 // dist/simcam) relative to wherever npm installed them. Bun's bundler
@@ -24,6 +35,7 @@ const ARM64_MACH_O_ARTIFACTS = [
   "dist/simcam/libSimCameraInjector.dylib",
   "dist/simcam/serve-sim-camera-helper",
   "dist/simax/serve-sim-ax-settings",
+  "dist/simperm/serve-sim-permissions",
   "dist/simpb/libSimPasteboardReader.dylib",
   "dist/simpb/serve-sim-pasteboard",
   "dist/capability-loader/libServeSimCapabilityLoader.dylib",
@@ -54,6 +66,241 @@ describeIfBuilt("bundle portability", () => {
     const js = readFileSync(join(PKG_DIR, bundle), "utf-8");
     expect(js).not.toContain(SRC_DIR);
   });
+
+  test("both published packages include the permissions helper", () => {
+    const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));
+    const hub = JSON.parse(
+      readFileSync(join(PKG_DIR, "../../../expo-device-hub/package.json"), "utf8"),
+    );
+    expect(pkg.files).toContain("dist/simperm/serve-sim-permissions");
+    expect(hub.files).toContain("vendor/serve-sim/dist/simperm");
+    expect(hub.files).toContain("vendor/serve-sim/package.json");
+    execFileSync("codesign", [
+      "--verify",
+      "--strict",
+      join(PKG_DIR, "dist/simperm/serve-sim-permissions"),
+    ]);
+  });
+
+  test.each(["package", "vendor"])(
+    "the shipped Node middleware dispatches without warnings in %s layout",
+    (layout) => {
+      const state = useTempStateDir();
+      let fixture: string | undefined;
+      try {
+        let cwd = PKG_DIR;
+        let middleware = "./dist/middleware.js";
+        if (layout === "vendor") {
+          const hub = JSON.parse(
+            readFileSync(join(PKG_DIR, "../../../expo-device-hub/package.json"), "utf8"),
+          );
+          fixture = mkdtempSync(join(tmpdir(), "serve-sim-vendor-"));
+          const scripts = join(fixture, "scripts");
+          const source = join(fixture, "node_modules/@expo/serve-sim");
+          mkdirSync(scripts, { recursive: true });
+          mkdirSync(join(source, "dist"), { recursive: true });
+          cpSync(
+            join(PKG_DIR, "../../../expo-device-hub/scripts/vendor.ts"),
+            join(scripts, "vendor.ts"),
+          );
+          for (const file of ["middleware.js", "serve-sim.js"])
+            cpSync(join(PKG_DIR, "dist", file), join(source, "dist", file));
+          writeFileSync(
+            join(source, "package.json"),
+            JSON.stringify({
+              name: "@expo/serve-sim",
+              version: "0.0.0",
+              type: "module",
+              files: ["dist"],
+            }),
+          );
+          writeFileSync(
+            join(fixture, "package.json"),
+            JSON.stringify({
+              ...hub,
+              vendorDependencies: { "@expo/serve-sim": "workspace:*" },
+            }),
+          );
+          symlinkSync(join(PKG_DIR, "node_modules/ws"), join(fixture, "node_modules/ws"), "dir");
+          const vendor = spawnSync(process.execPath, [join(scripts, "vendor.ts")], {
+            cwd: fixture,
+            env: { ...process.env },
+            encoding: "utf8",
+            timeout: 20_000,
+          });
+          expect(vendor.status, vendor.stderr).toBe(0);
+          const [pack] = JSON.parse(
+            execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
+              cwd: fixture,
+              encoding: "utf8",
+              timeout: 20_000,
+            }),
+          );
+          expect(pack.files.map((file: { path: string }) => file.path)).toEqual(
+            expect.arrayContaining([
+              "vendor/serve-sim/package.json",
+              "vendor/serve-sim/dist/middleware.js",
+              "vendor/serve-sim/dist/serve-sim.js",
+            ]),
+          );
+          cwd = fixture;
+          middleware = "./vendor/serve-sim/dist/middleware.js";
+        }
+        const result = spawnSync(
+          "node",
+          [
+            join(import.meta.dir, "fixtures/packaged-middleware-dispatch.child.mjs"),
+            resolve(cwd, middleware),
+          ],
+          { cwd, env: { ...process.env }, encoding: "utf8", timeout: 15_000 },
+        );
+        expect(result.error).toBeUndefined();
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toBe("");
+      } finally {
+        if (fixture) rmSync(fixture, { recursive: true, force: true });
+        state.restore();
+      }
+    },
+  );
+
+  test("permission read failures report the service error without bundle source or host paths", () => {
+    const shim = installShims({
+      xcrun: readFileSync(join(import.meta.dir, "fixtures/native-api-unavailable.sh"), "utf8"),
+    });
+    try {
+      const result = spawnSync(
+        "node",
+        [
+          join(PKG_DIR, "dist/serve-sim.js"),
+          "permissions",
+          "list",
+          "dev.expo.test",
+          "-d",
+          "00000000-0000-0000-0000-000000000001",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30_000,
+          env: { ...process.env, PATH: `${shim.dir}:${process.env.PATH ?? ""}` },
+        },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe("native API unavailable");
+    } finally {
+      shim.restore();
+    }
+  });
+
+  test.each([false, true])("notification writes handle the legacy lock (failure=%j)", (failure) => {
+    const home = mkdtempSync(join(tmpdir(), "serve-sim-legacy-notifications-"));
+    const udid = "00000000-0000-0000-0000-000000000001";
+    const plist = join(
+      home,
+      "Library/Developer/CoreSimulator/Devices",
+      udid,
+      "data/Library/BulletinBoard/VersionedSectionInfo.plist",
+    );
+    mkdirSync(dirname(plist), { recursive: true });
+    const contents = "legacy notification settings";
+    writeFileSync(plist, contents);
+    try {
+      execFileSync("/usr/bin/chflags", ["uchg,nodump", plist]);
+      const result = spawnSync(
+        "node",
+        [
+          "--require",
+          join(import.meta.dir, "fixtures/legacy-notification-lock-preload.child.cjs"),
+          join(PKG_DIR, "dist/serve-sim.js"),
+          "permissions",
+          "revoke",
+          "notifications",
+          "dev.expo.test",
+          "-d",
+          udid,
+        ],
+        {
+          encoding: "utf8",
+          timeout: 5_000,
+          env: {
+            ...process.env,
+            PERMISSION_TEST_HOME: home,
+            PERMISSION_TEST_LOCK_FAILURE: failure ? "1" : "0",
+          },
+        },
+      );
+      expect(result.status, result.stderr).toBe(failure ? 1 : 0);
+      expect(result.stderr.trim()).toBe(
+        failure ? "Could not clear the legacy Simulator notification settings lock." : "",
+      );
+      if (failure) expect(result.stdout).toBe("");
+      expect(readFileSync(plist, "utf8")).toBe(contents);
+      const flags = execFileSync("/usr/bin/stat", ["-f", "%Sf", plist], { encoding: "utf8" });
+      expect(flags.trim().split(",").sort()).toEqual(failure ? ["nodump", "uchg"] : ["nodump"]);
+    } finally {
+      execFileSync("/usr/bin/chflags", ["nouchg", plist]);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    ["camera", "Simulator permissions helper timed out"],
+    ["location", "simctl privacy grant location failed: timed out"],
+  ])("reports a %s permission timeout with empty stderr", (service, expected) => {
+    const state = useTempStateDir();
+    const preload = join(import.meta.dir, "fixtures/permission-timeout-preload.child.cjs");
+    try {
+      const result = spawnSync(
+        "node",
+        [
+          "--require",
+          preload,
+          join(PKG_DIR, "dist/serve-sim.js"),
+          "permissions",
+          "grant",
+          service,
+          "dev.expo.test",
+          "-d",
+          "00000000-0000-0000-0000-000000000001",
+        ],
+        { encoding: "utf8", env: { ...process.env }, timeout: 5000 },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr.trim()).toBe(expected);
+    } finally {
+      state.restore();
+    }
+  });
+
+  test.each([false, true])(
+    "location confirmation retries a slow first read (stale=%j)",
+    (stale) => {
+      const result = spawnSync(
+        "node",
+        [
+          "--require",
+          join(import.meta.dir, "fixtures/location-confirmation-preload.child.cjs"),
+          join(PKG_DIR, "dist/serve-sim.js"),
+          "permissions",
+          "grant",
+          "location",
+          "dev.expo.test",
+          "-d",
+          "00000000-0000-0000-0000-000000000001",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 5000,
+          env: { ...process.env, LOCATION_CONFIRMATION_STALE: stale ? "1" : "0" },
+        },
+      );
+      expect(result.status, result.stderr).toBe(stale ? 1 : 0);
+      expect(result.stderr.trim()).toBe(
+        stale ? "locationd did not confirm the requested state." : "",
+      );
+    },
+  );
 
   test("the public state export uses runnable JavaScript", () => {
     const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));

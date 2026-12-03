@@ -118,7 +118,12 @@ test.each([
       expect(ready.status).toBe(200);
       expect(await ready.json()).toMatchObject({ status: "ready", device: selected });
       const retired = [first, extra].filter((udid) => udid !== selected);
-      await waitFor(() => retired.every((udid) => !existsSync(file("launch", udid))));
+      await waitFor(() =>
+        retired.every(
+          (udid) =>
+            !existsSync(file("launch", udid)) && !existsSync(file("capabilities", udid, "conf")),
+        ),
+      );
       for (const udid of retired) {
         expect(existsSync(file("server", udid))).toBe(false);
         expect(existsSync(file("capabilities", udid, "conf"))).toBe(false);
