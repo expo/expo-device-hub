@@ -3,7 +3,7 @@ import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "./folder";
 import type { DropKind } from "./upload";
 import { TRANSPORT_ERRORS } from "../transport-errors";
 
-/** The message for a dropped file that is not media, an app folder, or an app archive. */
+/** The message for a dropped file that the drop target does not take. */
 export const UNSUPPORTED_DROP = "Unsupported file type";
 
 export type UploadErrorText = {
@@ -67,8 +67,12 @@ export function describeUploadError(
   if (text === UNSUPPORTED_DROP) {
     return {
       title: `Cannot add ${name}`,
-      // Name the formats: a .webm video or a .tiff image is still a video or an image.
-      body: "Drop a JPEG, PNG, GIF, HEIC or WebP image, an MP4 or MOV video, a Simulator .app folder, or a .tar.gz archive.",
+      // An "app" drop target (the Hub dashboard) does not take media. Name the media formats:
+      // a .webm video or a .tiff image is still a video or an image.
+      body:
+        kind === "app"
+          ? DROP_AN_APP
+          : "Drop a JPEG, PNG, GIF, HEIC or WebP image, an MP4 or MOV video, a Simulator .app folder, or a .tar.gz archive.",
     };
   }
   if (text === APP_FOLDER_GUIDANCE) {

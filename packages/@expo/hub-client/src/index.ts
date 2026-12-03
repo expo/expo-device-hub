@@ -69,6 +69,6 @@ export {
   isUnsupportedAppArchive,
   UNSUPPORTED_INSTALL_FORMAT,
 } from "./app-drop/format";
-export { APP_FOLDER_GUIDANCE } from "./app-drop/folder";
+export { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "./app-drop/folder";
 
 export { useMobileViewport } from "./useMobileViewport";

@@ -2,19 +2,21 @@ import { useRef, useState, type DragEvent } from "react";
 import { VisuallyHidden } from "@radix-ui/react-visually-hidden";
 import {
   APP_FOLDER_GUIDANCE,
+  APP_FOLDER_UNREADABLE,
   describeUploadError,
   isAppArchiveName,
   isUnsupportedAppArchive,
+  UNSUPPORTED_DROP,
   UNSUPPORTED_INSTALL_FORMAT,
   type DeviceClient,
-  type UploadErrorText,
 } from "@expo/hub-client";
-import { bg, border, Button, radius, text, textSize, CloseIcon } from "../primitives";
+import { bg, border, Button, font, radius, text, textSize, CloseIcon } from "../primitives";
 
 const GUIDANCE =
   "Drop a Simulator .app folder or .tar.gz/.tgz archive. Use an archive for apps with symlinks: browsers may leave them out.";
 
-type Notice = { deviceId: string; message: string; done: boolean } & Partial<UploadErrorText>;
+// A progress or success notice has a title only. An error has serve-sim's title, body and details.
+type Notice = { deviceId: string; title: string; body?: string; details?: string; done: boolean };
 
 export function useAppDrop(
   backend: DeviceClient["appInstall"],
@@ -24,14 +26,14 @@ export function useAppDrop(
   const queue = useRef(Promise.resolve());
   const [over, setOver] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, Notice>>({});
-  const update = (id: string, message: string, done = false) =>
-    setMessages((current) => ({ ...current, [id]: { deviceId, message, done } }));
+  const update = (id: string, title: string, done = false) =>
+    setMessages((current) => ({ ...current, [id]: { deviceId, title, done } }));
   // The same title, body and details as the serve-sim preview's drop errors.
   const fail = (id: string, name: string, error: string, installStarted?: boolean) => {
     const text = describeUploadError(name, "app", error, installStarted);
     setMessages((current) => ({
       ...current,
-      [id]: { deviceId, message: text.body, done: true, ...text },
+      [id]: { deviceId, done: true, ...text },
     }));
   };
   const onDrop = (event: DragEvent) => {
@@ -49,12 +51,18 @@ export function useAppDrop(
       const entry = entries[index];
       const id = crypto.randomUUID();
       const folder = !!entry?.isDirectory;
-      if (!folder && isUnsupportedAppArchive(file.name)) {
+      // The same checks and texts as the serve-sim preview, without its media drops.
+      if (folder || /\.app$/i.test(file.name)) {
+        if (!folder || !/\.app$/i.test(entry.name)) {
+          // A folder without .app is not an app; a .app without a folder entry cannot be read.
+          fail(id, file.name, folder ? APP_FOLDER_GUIDANCE : APP_FOLDER_UNREADABLE);
+          continue;
+        }
+      } else if (isUnsupportedAppArchive(file.name)) {
         fail(id, file.name, UNSUPPORTED_INSTALL_FORMAT);
         continue;
-      }
-      if (folder ? !/\.app$/i.test(entry.name) : !isAppArchiveName(file.name)) {
-        fail(id, file.name, APP_FOLDER_GUIDANCE);
+      } else if (!isAppArchiveName(file.name)) {
+        fail(id, file.name, UNSUPPORTED_DROP);
         continue;
       }
       update(id, `Waiting to upload ${file.name}…`);
@@ -133,9 +141,10 @@ export function useAppDrop(
         >
           {Object.entries(messages)
             .filter(([, notice]) => notice.deviceId === deviceId)
-            .map(([id, { message, done, title, details }]) => (
+            .map(([id, { title, body, details, done }]) => (
               <div
                 key={id}
+                data-testid="app-drop-notice"
                 style={{
                   background: bg.default,
                   color: text.default,
@@ -143,19 +152,58 @@ export function useAppDrop(
                   borderRadius: radius.md,
                   padding: 12,
                   display: "flex",
+                  alignItems: "flex-start",
                   gap: 8,
-                  ...textSize.xs,
                 }}
               >
+                {/* The title, body and details lines of the screenshot toast and boot error. */}
                 <span
-                  style={{ overflowWrap: "anywhere", maxHeight: 160, overflowY: "auto", flex: 1 }}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    flex: 1,
+                    minWidth: 0,
+                    maxHeight: 160,
+                    overflowY: "auto",
+                    overflowWrap: "anywhere",
+                  }}
                 >
-                  {title && <strong style={{ display: "block" }}>{title}</strong>}
-                  {message}
+                  <span
+                    data-testid="app-drop-notice-title"
+                    style={{ ...textSize.sm, lineHeight: 1.3, fontWeight: 600 }}
+                  >
+                    {title}
+                  </span>
+                  {body && (
+                    <span
+                      data-testid="app-drop-notice-body"
+                      style={{ ...textSize.xs, lineHeight: 1.3, color: text.secondary }}
+                    >
+                      {body}
+                    </span>
+                  )}
                   {details && (
-                    <details>
-                      <summary>Details</summary>
-                      <pre style={{ whiteSpace: "pre-wrap", margin: 0 }}>{details}</pre>
+                    <details style={{ marginTop: 4 }}>
+                      <summary style={{ ...textSize.xs, color: text.tertiary, cursor: "pointer" }}>
+                        Details
+                      </summary>
+                      <pre
+                        data-testid="app-drop-notice-details"
+                        style={{
+                          ...textSize.xs,
+                          margin: "4px 0 0",
+                          padding: "6px 8px",
+                          whiteSpace: "pre-wrap",
+                          overflowWrap: "anywhere",
+                          backgroundColor: bg.subtle,
+                          border: `1px solid ${border.default}`,
+                          borderRadius: radius.md,
+                          fontFamily: font.mono,
+                        }}
+                      >
+                        {details}
+                      </pre>
                     </details>
                   )}
                 </span>
