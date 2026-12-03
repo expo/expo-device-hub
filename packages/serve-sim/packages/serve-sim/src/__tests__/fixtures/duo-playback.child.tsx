@@ -30,6 +30,7 @@ let dom: Window;
 let root: Root;
 let container: HTMLDivElement;
 let allowed: Set<HTMLVideoElement>;
+let waitingForFrame: Set<HTMLVideoElement>;
 let calls: HTMLVideoElement[];
 beforeEach(() => {
   unavailable = false;
@@ -43,6 +44,7 @@ beforeEach(() => {
   dom.document.body.append(container as never);
   root = createRoot(container);
   allowed = new Set();
+  waitingForFrame = new Set();
   calls = [];
   input.mockClear();
   Object.defineProperty(dom.HTMLVideoElement.prototype, "srcObject", {
@@ -58,6 +60,7 @@ beforeEach(() => {
         return Promise.reject(Object.assign(new Error(), { name: "NotAllowedError" }));
       }
       Object.defineProperty(this, "paused", { value: false, configurable: true });
+      if (waitingForFrame.has(this)) return new Promise<void>(() => {});
       this.dispatchEvent(new dom.Event("playing") as never);
       return Promise.resolve();
     },
@@ -113,29 +116,37 @@ function recovery() {
   return button;
 }
 
-test("only the active panel exposes recovery, outside the hidden source, with no device input", async () => {
+test("one recovery click starts both panels before the inner panel has a frame", async () => {
   await render(1);
   const videos = [...container.querySelectorAll("video")];
   expect(videos).toHaveLength(2);
   const button = recovery();
-  allowed.add(videos[0]!);
+  for (const video of videos) allowed.add(video);
+  waitingForFrame.add(videos[1]!);
   calls.length = 0;
   input.mockClear();
+  let startedPanels: number[] = [];
   await act(async () => {
     button.click();
-    expect(calls).toEqual([videos[0]!]);
+    startedPanels = calls.map((video) => videos.indexOf(video));
   });
+  expect(startedPanels).toEqual([0, 1]);
   expect(input).not.toHaveBeenCalled();
   expect(container.textContent).not.toContain("Start live view");
   await render(3);
-  const secondButton = recovery();
   expect([...container.querySelectorAll("video")]).toEqual(videos);
-  allowed.add(videos[1]!);
-  calls.length = 0;
-  await act(async () => {
-    secondButton.click();
-    expect(calls).toEqual([videos[1]!]);
-  });
+  expect(container.textContent).not.toContain("Start live view");
+});
+
+test("an inner panel that still rejects playback can recover after unfolding", async () => {
+  await render(1);
+  const [cover, inner] = container.querySelectorAll("video");
+  allowed.add(cover!);
+  await act(async () => recovery().click());
+  expect(container.textContent).not.toContain("Start live view");
+  await render(3);
+  allowed.add(inner!);
+  await act(async () => recovery().click());
   expect(container.textContent).not.toContain("Start live view");
 });
 
