@@ -15,16 +15,22 @@ std::string resolveGfxstream(GumModule*, Gfxstream&) { return "fixture"; }
 uint32_t lastPostedHandle(const Gfxstream&) { return latest; }
 bool colorBufferSize(const Gfxstream&, uint32_t, int&, int&) { return false; }
 std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullptr; }
-std::atomic<int> encodedWidth{0};
+std::atomic<int> encodedWidth{0}, forcedFrames{0};
+bool dropFirstForced = false;
+H264Encoder::ErrorSink encoderError;
 class FakeEncoder final : public H264Encoder {
  public:
   bool configure(int,int,int,int,int,std::string&) override { return true; }
-  bool encode(const CapturedFrame& f,uint64_t,bool,std::string&) override { encodedWidth=f.width; return true; }
+  bool encode(const CapturedFrame& f,uint64_t,bool forced,std::string&) override {
+   encodedWidth=f.width;
+   if (forced && ++forcedFrames == 1 && dropFirstForced) encoderError("forced frame lost");
+   return true;
+  }
   void invalidate() override {}
   bool hardware() const override { return false; }
   const std::string& encoderId() const override { static const std::string id="fixture"; return id; }
 };
-std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink) { return std::make_unique<FakeEncoder>(); }
+std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink onError) { encoderError=std::move(onError); return std::make_unique<FakeEncoder>(); }
 }
 struct Source : expo_capture::FrameSource {
  std::function<void(uint32_t)> during;
@@ -77,6 +83,18 @@ int main() {
   _exit(encodedWidth==20 ? 0 : 1);
  }
  int status=0; waitpid(child,&status,0); assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
+ // An asynchronous output loss must retain the forced keyframe request on a still screen.
+ child=fork(); assert(child>=0);
+ if(child==0) {
+  auto* retry=new Agent; retry->frames_=std::make_unique<Source>();
+  retry->active_=true; retry->captureFps_=60; latest=40;
+  forcedFrames=0; dropFirstForced=true;
+  std::thread([retry]{retry->encoderLoop();}).detach();
+  retry->onPost(40,true);
+  for(int n=0;n<200 && forcedFrames<2;n++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  _exit(forcedFrames>=2 ? 0 : 1);
+ }
+ waitpid(child,&status,0); assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
  // Exercise the real accept path with two sockets: the second cannot evict the owner.
  char dir[]="/tmp/capture-test-XXXXXX"; char* made=mkdtemp(dir); assert(made);
  std::string path=std::string(dir)+"/agent.sock", error;
