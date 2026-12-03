@@ -176,6 +176,43 @@ test("accepts archives and gives folder guidance without the directory entry API
   }
 });
 
+test("queues an install on an insecure origin, where crypto.randomUUID is undefined", async () => {
+  // Browsers expose randomUUID only in secure contexts, e.g. not on http://192.168.x.x.
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
+  const real = globalThis.crypto;
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    value: { getRandomValues: real.getRandomValues.bind(real), subtle: real.subtle },
+  });
+  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, true, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    expect(typeof (globalThis.crypto as Partial<Crypto>).randomUUID).toBe("undefined");
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: {
+          files: [new File([], "App.tgz")],
+          items: [{ kind: "file", webkitGetAsEntry: () => null }],
+        },
+      } as unknown as DragEvent);
+    });
+    expect(backend.installFile).toHaveBeenCalledTimes(1);
+    expect(notices(renderer).map(({ title }) => title)).toEqual(["Installed App.tgz"]);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", saved);
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test("dismisses a notice through the shared button with an accessible name", async () => {
   const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
   let renderer!: ReactTestRenderer;
