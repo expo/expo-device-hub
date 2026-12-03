@@ -30,6 +30,16 @@ export function shouldAskFrameForClipboardRead(): boolean {
   return !policy || !policy.allowsFeature("clipboard-read");
 }
 
+/**
+ * After a refused camera request in a frame, true when the frame policy lacks camera, or the browser
+ * has no policy API to check it. Then the refusal can come from the embedding page, not site settings.
+ */
+export function shouldAskFrameForCamera(): boolean {
+  if (window.parent === window) return false;
+  const policy = framePolicy();
+  return !policy || !policy.allowsFeature("camera");
+}
+
 const REQUESTED_KEY = "serve-sim:frame-permission-requested:";
 
 /**

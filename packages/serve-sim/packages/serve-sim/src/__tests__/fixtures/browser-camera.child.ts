@@ -28,6 +28,7 @@ mock.module("../../socket/client-control", () => ({
 }));
 const {
   BROWSER_CAMERA_FRAME_BLOCKED,
+  BROWSER_CAMERA_REFUSED_IN_FRAME,
   heldBrowserCamera,
   holdBrowserCamera,
   onBrowserCameraFailure,
@@ -383,4 +384,59 @@ test("a frame that allows the camera opens it without asking the embedding page"
   session.stop();
   expect(posted).toEqual([]);
   expect(opened).toBe(1);
+});
+
+function refusal(name: string) {
+  const error = new Error("Permission denied");
+  error.name = name;
+  return error;
+}
+
+test("a refusal in a frame with no policy API asks the embedding page and names both causes", async () => {
+  const posted: unknown[] = [];
+  media = async () => {
+    throw refusal("NotAllowedError");
+  };
+  Object.assign(globals.window as object, {
+    parent: { postMessage: (message: unknown) => posted.push(message) },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  await expect(begin()).rejects.toThrow(BROWSER_CAMERA_REFUSED_IN_FRAME);
+  expect(posted).toEqual([{ type: "serve-sim:permission-request", permission: "camera" }]);
+});
+
+test("a refusal in a frame whose policy allows the camera does not ask the embedding page", async () => {
+  const posted: unknown[] = [];
+  media = async () => {
+    throw refusal("NotAllowedError");
+  };
+  Object.assign(globals.window as object, {
+    parent: { postMessage: (message: unknown) => posted.push(message) },
+  });
+  Object.assign(globals.document as object, {
+    permissionsPolicy: { allowsFeature: (feature: string) => feature === "camera" },
+  });
+  await expect(begin()).rejects.toThrow("Permission denied");
+  expect(posted).toEqual([]);
+});
+
+test("another capture error in a frame with no policy API does not ask the embedding page", async () => {
+  const posted: unknown[] = [];
+  media = async () => {
+    throw refusal("NotFoundError");
+  };
+  Object.assign(globals.window as object, {
+    parent: { postMessage: (message: unknown) => posted.push(message) },
+  });
+  await expect(begin()).rejects.toThrow("Permission denied");
+  expect(posted).toEqual([]);
+});
+
+test("a refusal on a page that is not framed keeps the browser's error", async () => {
+  media = async () => {
+    throw refusal("SecurityError");
+  };
+  const win = globals.window as { parent?: unknown };
+  win.parent = win;
+  await expect(begin()).rejects.toThrow("Permission denied");
 });
