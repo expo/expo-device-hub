@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
-import type { ExecResult } from "../src/exec.ts";
+import { ExecError, type ExecResult } from "../src/exec.ts";
 import {
   decodeMicAudio,
   decodeMicAudioFile,
@@ -212,11 +212,39 @@ describe("decodeMicAudioFile", () => {
       });
 
     expect((await decode(limit)).length).toBe(limit);
-    // ffmpeg decodes one second more than the limit, so a longer file is seen and not cut.
-    expect(args.join(" ")).toContain("-t 601");
+    // No -t: it counts the container's timeline, and cut audio tracks that start late.
+    expect(args).not.toContain("-t");
     const error = await decode(limit + 2).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(MicAudioError);
     expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+  });
+
+  test("reports audio as too long when ffmpeg passes the output limit", async () => {
+    const path = join(directory, "endless.mp3");
+    writeFileSync(path, "fake mp3");
+    let maxBuffer = 0;
+    let afconvert = false;
+    const error = await decodeMicAudioFile(path, undefined, {
+      platform: "darwin",
+      runBuffer: (async (_binary: string, _args: string[], options: { maxBuffer: number }) => {
+        maxBuffer = options.maxBuffer;
+        return result({
+          stdout: Buffer.alloc(0),
+          status: null,
+          error: new ExecError("output-limit", "combined stdout and stderr exceed the limit"),
+        });
+      }) as never,
+      runExec: (async () => {
+        afconvert = true;
+        return result({ stdout: "" });
+      }) as never,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+    // The limit holds the longest audio and one more sample, and the other converter is not tried.
+    expect(maxBuffer).toBeGreaterThan(600 * MIC_BYTES_PER_SECOND);
+    expect(maxBuffer).toBeLessThan(601 * MIC_BYTES_PER_SECOND);
+    expect(afconvert).toBe(false);
   });
 
   test("names both converters when neither can decode the file", async () => {
