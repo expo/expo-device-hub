@@ -3,7 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
 import type { ExecResult } from "../src/exec.ts";
-import { decodeMicAudioFile, decodeWav, floatToPcm16, resampleLinear } from "../src/mic-audio.ts";
+import {
+  decodeMicAudio,
+  decodeMicAudioFile,
+  decodeWav,
+  floatToPcm16,
+  MIC_BYTES_PER_SECOND,
+  MicAudioError,
+  resampleLinear,
+} from "../src/mic-audio.ts";
 
 type WavOptions = {
   tag?: number;
@@ -164,6 +172,43 @@ describe("decodeMicAudioFile", () => {
     expect(call!.args.join(" ")).toContain("-ac 1 -ar 44100 -f s16le pipe:1");
     // A torn last byte is dropped.
     expect(samples(pcm)).toEqual([1, 2]);
+  });
+
+  test("rejects a WAV with no samples as the caller's fault", async () => {
+    const empty = wav({
+      channels: 1,
+      sampleRate: 44_100,
+      bitsPerSample: 16,
+      data: Buffer.alloc(0),
+    });
+    const error = await decodeMicAudio(empty).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio has no samples");
+
+    const path = join(directory, "empty.wav");
+    writeFileSync(path, empty);
+    await expect(decodeMicAudioFile(path)).rejects.toThrow("audio has no samples");
+  });
+
+  test("rejects converted audio longer than 10 minutes, and keeps audio at the limit", async () => {
+    const path = join(directory, "long.mp3");
+    writeFileSync(path, "fake mp3");
+    const limit = 600 * MIC_BYTES_PER_SECOND;
+    let args: string[] = [];
+    const decode = (bytes: number) =>
+      decodeMicAudioFile(path, undefined, {
+        runBuffer: (async (_binary: string, callArgs: string[]) => {
+          args = callArgs;
+          return result({ stdout: Buffer.alloc(bytes) });
+        }) as never,
+      });
+
+    expect((await decode(limit)).length).toBe(limit);
+    // ffmpeg decodes one second more than the limit, so a longer file is seen and not cut.
+    expect(args.join(" ")).toContain("-t 601");
+    const error = await decode(limit + 2).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
   });
 
   test("names both converters when neither can decode the file", async () => {

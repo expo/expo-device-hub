@@ -16,7 +16,11 @@ import {
 } from "./screenshot-response.ts";
 import { MicAudioError } from "./mic-audio.ts";
 import { MicInjectors } from "./mic-injector.ts";
-import { handleMicrophoneRequest, MicrophoneInputError } from "./microphone.ts";
+import {
+  handleMicrophoneRequest,
+  MAX_MIC_AUDIO_UPLOAD_BYTES,
+  MicrophoneInputError,
+} from "./microphone.ts";
 import { getExecSnapshot } from "./exec.ts";
 import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { applyFoldRequest, getFoldStatus } from "./fold.ts";
@@ -463,9 +467,12 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   if (maxUploadFileBytes > Number.MAX_SAFE_INTEGER - MULTIPART_BODY_OVERHEAD_BYTES * 2) {
     throw new Error("upload byte limit is too large");
   }
+  // Bun applies this limit before any route reads the body, so it must also fit the raw
+  // microphone upload, whatever the file upload caps are.
   const maxRequestBodySize = Math.max(
     maxUploadFileBytes + MULTIPART_BODY_OVERHEAD_BYTES * 2,
     MAX_ROUTE_BODY_BYTES,
+    MAX_MIC_AUDIO_UPLOAD_BYTES,
   );
   const uploads = (
     dependencies.createUploadManager ??
@@ -2166,6 +2173,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
             await stopCurrentSession(requestContext, "current emulator stopped");
           }
           await killEmulator(serial);
+          // A new boot can get the same serial. It must not record this emulator's audio.
+          await micInjectors.delete(serial);
           sessions.assertPublished(requestContext);
           return Response.json({ ok: true, serial });
         } catch (err) {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { access, readFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { AppManagementError } from "../src/app-management.ts";
+import { MAX_MIC_AUDIO_UPLOAD_BYTES } from "../src/microphone.ts";
 import type { StagedMultipartFile } from "../src/multipart-upload.ts";
 import type { ScrcpySession } from "../src/scrcpy.ts";
 import {
@@ -678,8 +679,18 @@ describe("server request and upload limits", () => {
       maxMediaUploadBytes: 456,
     });
 
-    expect(harness.options.maxRequestBodySize).toBe(456 + 2 * 1024 * 1024);
+    // The raw microphone upload limit is larger than these small file caps.
+    expect(harness.options.maxRequestBodySize).toBe(MAX_MIC_AUDIO_UPLOAD_BYTES);
     expect(harness.options.websocket?.maxPayloadLength).toBe(16 * 1024);
+  });
+
+  test("keeps Bun's body ceiling above the file caps when they are larger", async () => {
+    const harness = await createHarness({
+      maxApkUploadBytes: 123,
+      maxMediaUploadBytes: 64 * 1024 * 1024,
+    });
+
+    expect(harness.options.maxRequestBodySize).toBe(64 * 1024 * 1024 + 2 * 1024 * 1024);
   });
 
   test("rejects upload limits that would overflow Bun's body ceiling", async () => {

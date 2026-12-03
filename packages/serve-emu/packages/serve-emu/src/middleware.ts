@@ -3553,6 +3553,8 @@ export function createRouter(
           stoppingSerials.delete(serial);
           throw err;
         }
+        // A new boot can get the same serial. It must not record this emulator's audio.
+        await micInjectors.delete(serial);
         if (selectedSerial === serial) {
           selectionRevision++;
           selectedSerial = null;
