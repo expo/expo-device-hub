@@ -319,8 +319,8 @@ if (helperBuild.status !== 0) {
 console.log("dist/simcam/serve-sim-camera-helper");
 
 // ─── 6b. SimMicInjector dylib + SimMicHelper host CLI ────────────────────
-// Both go to dist/simmic/. The SimMicHelper integration tests run against
-// this build, and skip when it is absent.
+// Both ship in dist/simmic/ so they tarball alongside the JS bin. The CLI's
+// `mic` capability resolves them via locateMicDylib / locateMicHelper.
 
 const micBuild = spawnSync(
   "bash",
