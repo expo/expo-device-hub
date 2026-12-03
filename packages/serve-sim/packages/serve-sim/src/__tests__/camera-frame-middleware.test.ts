@@ -6,6 +6,7 @@ import net from "net";
 import { dirname } from "path";
 
 import { cameraHelperSocketFile } from "../camera-helper";
+import * as device from "../device";
 import { clearEventLogForTests, readEventLog } from "../event-log";
 import * as hostActions from "../host-actions";
 import { simMiddleware } from "../middleware";
@@ -208,4 +209,69 @@ test("a frame addressed to a device name that is not a UDID never reaches a help
   await Bun.sleep(50);
   expect(camera.connections).toBe(0);
   expect(socket.replies.filter((reply) => "cameraStopped" in reply)).toEqual([]);
+});
+
+async function expectFramesReachHelper(socket: Socket, camera: Helper, address: string) {
+  const packet = frameMessage(address, JPEG);
+  const start = camera.received().length;
+  await until(() => {
+    socket.emit("message", packet, true);
+    return camera.received().length >= start + 4 + JPEG.length;
+  });
+  expect(camera.received().subarray(start + 4, start + 4 + JPEG.length)).toEqual(JPEG);
+  expect(socket.replies.filter((reply) => "cameraStopped" in reply)).toEqual([]);
+}
+
+test("a stream inject by device name claims the feed under the resolved UDID", async () => {
+  const udid = randomUUID().toUpperCase();
+  const resolve = spyOn(device, "resolveBootedDeviceAsync").mockImplementation(async (name) =>
+    name === "My Test Phone" ? udid : name.toUpperCase(),
+  );
+  try {
+    const camera = await helper(udid);
+    const socket = await connect(middleware());
+    await injectStream(socket, "My Test Phone", 1);
+    expect(action.mock.calls[0]![0]).toMatchObject({ params: { udid, source: "stream" } });
+    expect(readEventLog({ device: udid })).toHaveLength(1);
+    await expectFramesReachHelper(socket, camera, udid);
+  } finally {
+    resolve.mockRestore();
+  }
+});
+
+test("a stream inject by lowercase UDID accepts frames addressed in either case", async () => {
+  const udid = randomUUID().toUpperCase();
+  const camera = await helper(udid);
+  const socket = await connect(middleware());
+  await injectStream(socket, udid.toLowerCase(), 1);
+  expect(action.mock.calls[0]![0]).toMatchObject({ params: { udid } });
+  await expectFramesReachHelper(socket, camera, udid.toLowerCase());
+  await expectFramesReachHelper(socket, camera, udid);
+});
+
+test("a camera action for an unknown device name fails without running", async () => {
+  const resolve = spyOn(device, "resolveBootedDeviceAsync").mockRejectedValue(
+    new device.DeviceResolutionError("No booted simulator matches that device name."),
+  );
+  try {
+    const socket = await connect(middleware());
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          id: 1,
+          action: "camera.inject",
+          params: { udid: "Missing Phone", source: "stream" },
+        }),
+      ),
+      false,
+    );
+    expect(await socket.reply((reply) => reply.id === 1)).toEqual({
+      id: 1,
+      error: "No booted simulator matches that device name.",
+    });
+    expect(action).not.toHaveBeenCalled();
+  } finally {
+    resolve.mockRestore();
+  }
 });
