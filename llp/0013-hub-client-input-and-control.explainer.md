@@ -61,6 +61,7 @@ serve-sim's client uses the same 5 s connect timeout and 2 s stream retry [obser
 Settings, host actions, logs, events, activity metrics and config updates share one control channel [observed: `useIosDevice.ts`].
 
 - The channel is keyed on the middleware's exec-ws URL and token, not on the device config. A helper can report a `null` config while it restarts, and the config subscription must stay open for its replacement.
+- App installs are the one exception: each install backend opens its own control connection for the same exec-ws URL and token when an install starts, and closes it 5 s after its last install ends. A device switch disposes the shared channel, but a queued or running install keeps its device's connection until it finishes [observed: `createAppInstallBackend` in `app-drop/client.ts`].
 - The channel retries after 1.5 s. When the config subscription ends, HTTP discovery also runs 1.5 s later, to recover rotated credentials [observed: config subscription effect in `useIosDevice.ts`].
 - Settings polls pause while the channel is down and read again once it authenticates [observed: `onConnectionChange` in `control-socket.ts`]. A read in flight when the channel drops is rejected, never replayed. An ended stream or a subscription change does not interrupt settings.
 - The metrics subscription drives `activityStatus`: `loading` on subscribe, `ready` on stream metadata or a sample, and `error` when the stream ends or the channel drops.
