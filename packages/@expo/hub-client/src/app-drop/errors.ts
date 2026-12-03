@@ -1,6 +1,7 @@
 import { UNSUPPORTED_INSTALL_FORMAT } from "./format";
 import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "./folder";
 import type { DropKind } from "./upload";
+import { TRANSPORT_ERRORS } from "../transport-errors";
 
 /** The message for a dropped file that is not media, an app folder, or an app archive. */
 export const UNSUPPORTED_DROP = "Unsupported file type";
@@ -18,9 +19,42 @@ const DROP_AN_APP = "Drop a Simulator .app folder or a .tar.gz archive.";
 // About two lines of body text in the 320px toast.
 const BODY_MAX_CHARS = 90;
 
-export function describeUploadError(name: string, kind: DropKind, message = ""): UploadErrorText {
+/**
+ * Turn a rejected drop into a title, a body and optional details.
+ *
+ * `installStarted: false` says that the connection closed before the install
+ * or Photos request was sent. Without it, a lost connection may have left the
+ * host still working on the request.
+ */
+export function describeUploadError(
+  name: string,
+  kind: DropKind,
+  message = "",
+  installStarted?: boolean,
+): UploadErrorText {
   // Host output ends with a newline.
   const text = message.trim();
+  if (TRANSPORT_ERRORS.includes(text)) {
+    // The host does not stop an install when the connection closes.
+    if (installStarted === false) {
+      return {
+        title: kind === "app" ? `Could not install ${name}` : `Could not add ${name} to Photos`,
+        body: `Lost the connection to the Simulator. Drop the ${kind === "app" ? "app" : "file"} again.`,
+        details: text,
+      };
+    }
+    return kind === "app"
+      ? {
+          title: `Could not confirm that ${name} installed`,
+          body: "Lost the connection to the Simulator. The install may still finish; check the device before you retry.",
+          details: text,
+        }
+      : {
+          title: `Could not confirm that ${name} was added to Photos`,
+          body: "Lost the connection to the Simulator. The file may still be added; check Photos before you retry.",
+          details: text,
+        };
+  }
   if (text === UNSUPPORTED_INSTALL_FORMAT) {
     const body = /\.ipa$/i.test(name)
       ? `This is a device build. ${DROP_AN_APP}`

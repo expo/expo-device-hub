@@ -62,6 +62,35 @@ describe("describeUploadError", () => {
     });
   });
 
+  test.each(["exec-ws closed", "exec-ws timeout", "exec-ws error"])(
+    "says an install may still finish after %s",
+    (message) => {
+      expect(describeUploadError("App.tgz", "app", message)).toEqual({
+        title: "Could not confirm that App.tgz installed",
+        body: "Lost the connection to the Simulator. The install may still finish; check the device before you retry.",
+        details: message,
+      });
+      expect(describeUploadError("clip.mov", "media", message, true)).toEqual({
+        title: "Could not confirm that clip.mov was added to Photos",
+        body: "Lost the connection to the Simulator. The file may still be added; check Photos before you retry.",
+        details: message,
+      });
+    },
+  );
+
+  test("asks for the drop again when the connection closed before the install", () => {
+    expect(describeUploadError("App.tgz", "app", "exec-ws closed", false)).toEqual({
+      title: "Could not install App.tgz",
+      body: "Lost the connection to the Simulator. Drop the app again.",
+      details: "exec-ws closed",
+    });
+    expect(describeUploadError("clip.mov", "media", "exec-ws timeout", false)).toEqual({
+      title: "Could not add clip.mov to Photos",
+      body: "Lost the connection to the Simulator. Drop the file again.",
+      details: "exec-ws timeout",
+    });
+  });
+
   test("moves a long one-line error into details and falls back to a generic message", () => {
     const long = "x".repeat(91);
     expect(describeUploadError("App.tgz", "app", long)).toMatchObject({
