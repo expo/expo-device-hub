@@ -38,6 +38,8 @@ import { useInertSiblings } from "./useInertSiblings";
 const TITLE_GAP = 32;
 /** Space between the bottom of the device frame and the toolbar. */
 const CONTROLS_GAP = 32;
+/** Desktop panel padding. The toolbar sits on it when the frame fills the panel height. */
+const DESKTOP_PADDING = 40;
 
 /**
  * Center panel: the selected device's stream and its controls. Rendered as the
@@ -91,9 +93,13 @@ export function StreamPanel({
   onClipboardFallback?: (request: ClipboardRequest) => void;
 }) {
   const viewport = useMobileViewport();
+  // The desktop toolbar can wrap to more rows, and the frame keeps clear of its real height.
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
   const appDrop = useAppDrop(client.appInstall, client.status === "streaming", device.id, {
-    // On mobile, the controls bar is the last item at the bottom of the panel.
-    bottom: viewport.mobile ? STREAM_CONTROLS_HEIGHT + 16 : 16,
+    // Keep the notices above the controls. On mobile the bar is the panel's last row.
+    // On desktop the centered toolbar reaches the notices' column in a narrow window.
+    bottom: viewport.mobile ? STREAM_CONTROLS_HEIGHT + 16 : DESKTOP_PADDING + controlsHeight + 16,
   });
   const [presentation, setPresentation] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
@@ -145,9 +151,6 @@ export function StreamPanel({
       setKeyboardOpen(true);
     }
   };
-  // The desktop toolbar can wrap to more rows, and the frame keeps clear of its real height.
-  const controlsRef = useRef<HTMLDivElement>(null);
-  const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
   // PhoneFrame also knows whether the 3D model is loaded; until then the pill says Loading too.
   const [screenLoading, setScreenLoading] = useState(() => deviceScreenLoading(client));
   const captureScreenshot = useScreenshotToast(client, device.name);
@@ -246,7 +249,7 @@ export function StreamPanel({
         flexDirection: "column",
         padding: viewport.mobile
           ? `calc(${presenting || typing ? 8 : 56}px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))`
-          : 40,
+          : DESKTOP_PADDING,
         ...(presenting
           ? ({
               position: "fixed",
