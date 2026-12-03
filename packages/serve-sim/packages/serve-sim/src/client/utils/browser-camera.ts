@@ -4,7 +4,11 @@ import {
   sendCameraFrame,
   stopCameraFrames,
 } from "../../socket/client-control";
-import { framePolicyBlocks, requestFramePermission } from "./frame-permission";
+import {
+  framePolicyBlocks,
+  requestFramePermission,
+  shouldAskFrameForCamera,
+} from "./frame-permission";
 
 const CAMERA_WIDTH = 960;
 const CAMERA_HEIGHT = 540;
@@ -15,6 +19,8 @@ export const BROWSER_CAMERA_UNSUPPORTED =
   "This browser has no camera API. Open the preview over HTTPS or localhost, then pick Browser camera again.";
 export const BROWSER_CAMERA_FRAME_BLOCKED =
   "The page showing this preview blocks the camera. Allow the camera when that page asks, then pick Browser camera again.";
+export const BROWSER_CAMERA_REFUSED_IN_FRAME =
+  "Camera access was refused. Allow the camera when the page showing this preview asks, or in this page's site settings, then pick Browser camera again.";
 
 export interface BrowserCameraSession {
   label: string;
@@ -131,14 +137,25 @@ export async function startBrowserCamera({
     requestFramePermission("camera");
     throw new Error(BROWSER_CAMERA_FRAME_BLOCKED);
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: {
-      width: { ideal: CAMERA_WIDTH },
-      height: { ideal: CAMERA_HEIGHT },
-      frameRate: { ideal: CAMERA_FPS },
-    },
-    audio: false,
-  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: CAMERA_WIDTH },
+        height: { ideal: CAMERA_HEIGHT },
+        frameRate: { ideal: CAMERA_FPS },
+      },
+      audio: false,
+    });
+  } catch (error) {
+    // Without a policy API, a frame policy refusal looks like a site settings refusal.
+    const name = error instanceof Error ? error.name : "";
+    if ((name === "NotAllowedError" || name === "SecurityError") && shouldAskFrameForCamera()) {
+      requestFramePermission("camera");
+      throw new Error(BROWSER_CAMERA_REFUSED_IN_FRAME, { cause: error });
+    }
+    throw error;
+  }
   let stopped = false;
   let started = false;
   let paused = false;
