@@ -328,6 +328,12 @@ serve-emu `src/permission-requests.ts`, `src/server.ts`, `src/app-management.ts`
 `src/app-permissions.ts`, `src/middleware.ts`; production call classification
 coverage in serve-emu `tests/permission-requests.test.ts`]
 
+Android gives its Permission Controller window focus while an app's native prompt is open.
+The foreground endpoint uses the dialog's recorded result recipient so the inspector keeps
+showing the requesting app and its permissions. If the activity dump does not identify a
+recipient, the endpoint returns no app for that poll. [observed: serve-emu `src/app-info.ts`,
+`src/foreground-component.ts`; Android 15 emulator window and activity dumps]
+
 ## Open questions
 
 None at this time.
