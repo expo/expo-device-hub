@@ -91,7 +91,9 @@ export async function resolveDeviceAsync(
     devices: Record<string, Array<{ udid: string; name: string; state: string }>>;
   };
   const all = Object.entries(devices)
-    .filter(([runtime]) => !iosOnly || runtime.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-"))
+    .filter(
+      ([runtime]) => !iosOnly || runtime.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-"),
+    )
     .flatMap(([, devices]) => devices);
   const named =
     bootedAlias && !checkBootedName

@@ -7,6 +7,7 @@ import { execFile, execFileSync } from "child_process";
 import { promisify } from "util";
 import * as launchManager from "../launch-manager";
 import { writeLaunchState } from "../launch-state";
+import * as native from "../native";
 import * as simctlModule from "../simctl";
 import {
   MAX_KEYCHAIN_REQUEST_BYTES,
@@ -380,20 +381,32 @@ test("holds the device lock through publication and restart, then releases it be
   writeLaunchState(udid, { bundleId, launchArgs: ["--original"], capabilities: {} });
   const publishing = Promise.withResolvers<void>();
   const allowPublication = Promise.withResolvers<void>();
-  const renameFile = fs.rename.bind(fs);
-  const rename = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-    if (String(from).startsWith(`${mailbox(root).requests}/.`)) {
+  const createMailbox = native.createKeychainMailbox;
+  const create = spyOn(native, "createKeychainMailbox").mockImplementation((container) => {
+    const mailbox = createMailbox(container);
+    const publish = mailbox.publish.bind(mailbox);
+    mailbox.publish = async (...args) => {
       publishing.resolve();
       await allowPublication.promise;
-    }
-    return renameFile(from, to);
+      return publish(...args);
+    };
+    return mailbox;
   });
   const launches: string[][] = [];
+  const wallClock = Date.now.bind(Date);
+  let stopDelay = 0;
+  const time = spyOn(Date, "now").mockImplementation(() => wallClock() + stopDelay);
   const enabled = spyOn(launchManager, "isCapabilityEnabled").mockReturnValue(true);
   const simctl = spyOn(simctlModule, "simctl").mockImplementation(async (args) => {
     if (args[0] === "get_app_container") return root;
+    if (args[0] === "terminate" && launches.length === 0) stopDelay = 30_000;
     if (args[0] === "launch") {
-      expect(readdirSync(mailbox(root).requests).some((name) => name.endsWith(".json"))).toBe(true);
+      const [name] = readdirSync(mailbox(root).requests).filter((name) => name.endsWith(".json"));
+      expect(name).toBeDefined();
+      if (launches.length === 0) {
+        const body = JSON.parse(await fs.readFile(join(mailbox(root).requests, name!), "utf8"));
+        expect(body.expiresAt).toBeGreaterThan(Date.now());
+      }
       launches.push(args.slice(3));
     }
     return "";
@@ -424,7 +437,8 @@ test("holds the device lock through publication and restart, then releases it be
   } finally {
     allowPublication.resolve();
     await request;
-    rename.mockRestore();
+    time.mockRestore();
+    create.mockRestore();
     enabled.mockRestore();
     simctl.mockRestore();
     state.restore();
@@ -445,7 +459,10 @@ test.each([
   const simctl = spyOn(simctlModule, "simctl").mockImplementation(async (args) => {
     if (args[0] === "get_app_container") return root;
     // Simulate the mailbox becoming unwritable only after the app has stopped.
-    if (args[0] === "terminate") await fs.rm(mailbox(root).requests, { recursive: true });
+    if (args[0] === "terminate") {
+      await fs.mkdir(join(root, "tmp", "serve-sim-keychain"), { recursive: true });
+      await fs.writeFile(mailbox(root).requests, "fixture");
+    }
     if (args[0] === "launch" && restartFailure) throw restartFailure;
     return "";
   });
@@ -461,10 +478,10 @@ test.each([
     if (restartFailure) {
       expect(error).toBeInstanceOf(AggregateError);
       const errors = (error as AggregateError).errors;
-      expect(errors[0]).toMatchObject({ code: "ENOENT" });
+      expect(errors[0].message).toContain("Keychain mailbox must use real directories");
       expect(errors[1]).toBe(restartFailure);
     } else {
-      expect(error).toMatchObject({ code: "ENOENT" });
+      expect((error as Error).message).toContain("Keychain mailbox must use real directories");
     }
   } finally {
     enabled.mockRestore();
