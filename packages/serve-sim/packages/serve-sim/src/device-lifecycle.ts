@@ -3,6 +3,7 @@ import { retireDeviceSession } from "./device-session";
 import { captureRuntime } from "./capture";
 import { releaseSession } from "./launch-manager";
 import { stopCameraHelperDuringShutdown } from "./camera-runtime";
+import { stopMicHelper } from "./mic-helper";
 import {
   clearServeSimState,
   gridDeviceState,
@@ -41,6 +42,13 @@ export async function stopDeviceInProcess(udid: string, ownerPid?: number): Prom
       ownerPid,
       (capability) => {
         if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
+        if (capability.name === "mic") {
+          try {
+            stopMicHelper(udid);
+          } catch (error) {
+            console.error(error instanceof Error ? error.message : String(error));
+          }
+        }
       },
       { shutdown: true },
     );
