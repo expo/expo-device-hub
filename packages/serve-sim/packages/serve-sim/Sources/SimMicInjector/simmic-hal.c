@@ -9,15 +9,15 @@
 // input stream, that aggregate has none either, and every API fails.
 //
 // Two strategies, chosen from the Simulator's selected input device:
-//   replace  The selected input device has real input. Nothing is faked; the
-//            IOProc wrapper overwrites the real input data.
+//   replace  The selected input device has real input. Nothing is faked.
 //   fake     The selected input device has no input (EAS has no input device
 //            at all). The selected device gets one fake mono Float32 input
 //            stream, and every aggregate that contains it gets one fake
 //            stream per faked sub-device. The IOProc wrapper gives the app an
 //            input buffer list for those streams.
-// In both strategies the wrapper overwrites any real input data, so the host
-// microphone never reaches the app.
+// Every IOProc is wrapped. When the HAL delivers real input buffers, the
+// wrapper overwrites them with ring audio or exact silence, so the host
+// microphone never reaches the app, whatever the strategy or the cache says.
 //
 // The aggregate builder (AggregateDevice::buildOrRebuild) rebuilds in a loop
 // when the aggregate's input does not match the sum of its sub-devices'
@@ -30,16 +30,24 @@
 // recording failed, iOS 27.2]. Faking only the selected device, and counting
 // the aggregate's fake streams from its active sub-devices, keeps the two
 // equal [observed: one aggregate, the recording works, iOS 27.2].
+//
+// Locks: g_lock and g_wrap_lock guard memory only. Every HAL, CoreFoundation,
+// dlsym, and file call runs without them, so a HAL thread that waits for one
+// of our locks can never hold a lock that our call waits for. dyld also
+// interposes calls inside the HAL, so a HAL call we make can enter our hooks
+// again on the same thread; the probe guard sends those straight through.
 
 #include "simmic.h"
 
 #include <CoreAudio/CoreAudioTypes.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +71,32 @@ typedef void (^AudioDeviceIOBlock)(const AudioTimeStamp *, const AudioBufferList
                                    const AudioTimeStamp *);
 typedef OSStatus (*AudioObjectPropertyListenerProc)(AudioObjectID, UInt32,
                                                     const AudioObjectPropertyAddress *, void *);
+
+// The real functions: weak flat-namespace imports (-U in build.sh), so the
+// image links only libSystem and a missing function is NULL, never a load
+// failure. dyld does not interpose references from the image that declares
+// the __interpose tuples, so calls from this file reach the originals. They
+// need no constructor, so a hook never sees an unbound function.
+#define REAL_IMPORT __attribute__((weak_import, visibility("default")))
+extern OSStatus AudioObjectGetPropertyData(AudioObjectID, const AudioObjectPropertyAddress *,
+                                           UInt32, const void *, UInt32 *, void *) REAL_IMPORT;
+extern OSStatus AudioObjectGetPropertyDataSize(AudioObjectID, const AudioObjectPropertyAddress *,
+                                               UInt32, const void *, UInt32 *) REAL_IMPORT;
+extern Boolean AudioObjectHasProperty(AudioObjectID, const AudioObjectPropertyAddress *) REAL_IMPORT;
+extern OSStatus AudioObjectIsPropertySettable(AudioObjectID, const AudioObjectPropertyAddress *,
+                                              Boolean *) REAL_IMPORT;
+extern OSStatus AudioObjectSetPropertyData(AudioObjectID, const AudioObjectPropertyAddress *,
+                                           UInt32, const void *, UInt32, const void *) REAL_IMPORT;
+extern OSStatus AudioObjectAddPropertyListener(AudioObjectID, const AudioObjectPropertyAddress *,
+                                               AudioObjectPropertyListenerProc, void *) REAL_IMPORT;
+extern OSStatus AudioObjectRemovePropertyListener(AudioObjectID, const AudioObjectPropertyAddress *,
+                                                  AudioObjectPropertyListenerProc, void *) REAL_IMPORT;
+extern OSStatus AudioDeviceCreateIOProcID(AudioObjectID, AudioDeviceIOProc, void *,
+                                          AudioDeviceIOProcID *) REAL_IMPORT;
+extern OSStatus AudioDeviceCreateIOProcIDWithBlock(AudioDeviceIOProcID *, AudioObjectID,
+                                                   dispatch_queue_t, AudioDeviceIOBlock) REAL_IMPORT;
+extern OSStatus AudioDeviceStart(AudioObjectID, AudioDeviceIOProcID) REAL_IMPORT;
+extern OSStatus AudioDeviceStop(AudioObjectID, AudioDeviceIOProcID) REAL_IMPORT;
 
 #define FOURCC(a, b, c, d) (((UInt32)(a) << 24) | ((UInt32)(b) << 16) | ((UInt32)(c) << 8) | (UInt32)(d))
 #define SEL_STREAM_CONFIG FOURCC('s', 'l', 'a', 'y')
@@ -94,38 +128,11 @@ typedef OSStatus (*AudioObjectPropertyListenerProc)(AudioObjectID, UInt32,
 #define CLASS_STREAM FOURCC('a', 's', 't', 'r')
 #define CLASS_OBJECT FOURCC('a', 'o', 'b', 'j')
 #define CLASS_AGGREGATE FOURCC('a', 'a', 'g', 'g')
-#define ERR_UNKNOWN_PROPERTY FOURCC('w', 'h', 'o', '?')
-#define ERR_BAD_SIZE FOURCC('!', 's', 'i', 'z')
-#define ERR_UNSPECIFIED FOURCC('w', 'h', 'a', 't')
+#define ERR_UNKNOWN_PROPERTY ((OSStatus)FOURCC('w', 'h', 'o', '?'))
+#define ERR_BAD_SIZE ((OSStatus)FOURCC('!', 's', 'i', 'z'))
+#define ERR_UNSPECIFIED ((OSStatus)FOURCC('w', 'h', 'a', 't'))
 #define SYSTEM_OBJECT 1u
 #define NO_BUFFERS UINT32_MAX  // config_buffers() could not read the property
-
-typedef OSStatus (*GetData_t)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32,
-                              const void *, UInt32 *, void *);
-typedef OSStatus (*GetSize_t)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32,
-                              const void *, UInt32 *);
-typedef Boolean (*Has_t)(AudioObjectID, const AudioObjectPropertyAddress *);
-typedef OSStatus (*Settable_t)(AudioObjectID, const AudioObjectPropertyAddress *, Boolean *);
-typedef OSStatus (*SetData_t)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32,
-                              const void *, UInt32, const void *);
-typedef OSStatus (*CreateIOProc_t)(AudioObjectID, AudioDeviceIOProc, void *, AudioDeviceIOProcID *);
-typedef OSStatus (*CreateIOProcBlock_t)(AudioDeviceIOProcID *, AudioObjectID, dispatch_queue_t,
-                                        AudioDeviceIOBlock);
-typedef OSStatus (*DevStart_t)(AudioObjectID, AudioDeviceIOProcID);
-typedef OSStatus (*Listener_t)(AudioObjectID, const AudioObjectPropertyAddress *,
-                               AudioObjectPropertyListenerProc, void *);
-
-static GetData_t real_GetData;
-static GetSize_t real_GetSize;
-static Has_t real_Has;
-static Settable_t real_Settable;
-static SetData_t real_SetData;
-static Listener_t real_AddListener;
-static Listener_t real_RemoveListener;
-static CreateIOProc_t real_CreateIOProc;
-static CreateIOProcBlock_t real_CreateIOProcBlock;
-static DevStart_t real_DevStart;
-static DevStart_t real_DevStop;
 
 // 0 until simmic_hal_start(): every hook then calls the real function and
 // logs nothing. Set once, never cleared.
@@ -135,33 +142,38 @@ static int g_trace;
 static inline int faking(void) { return atomic_load_explicit(&g_fake, memory_order_acquire); }
 
 static void note_stream_usage(AudioObjectID dev, const void *data, UInt32 size);
+static void refresh_wrap_format(AudioObjectID dev);
+static void note_format(AudioObjectID dev, UInt32 sel, const void *data, UInt32 size);
 
-#pragma mark - Selected input device and strategy
+#pragma mark - Probe guard
 
-enum { STRATEGY_FAKE = 1, STRATEGY_REPLACE = 2 };
+// Counts this thread's own probes. pthread TSD, not _Thread_local: the first
+// access to a dyld TLV allocates, and a hook can run on the audio thread.
+static pthread_key_t g_probe_key;
 
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // everything below until the hooks
-static int g_forced;          // SIMMIC_INPUT=fake|replace, 0 for auto
-static int g_strategy;        // current strategy
-static AudioObjectID g_selected;  // Simulator's selected input device, 0 = none
-// The one device that gets a fake input, or 0 for every output-only device
-// (no input device selected, or the forced fake strategy with a selected
-// device that has real input).
-static AudioObjectID g_fake_target;
-static unsigned g_gen;        // bumped when the selection changes: devices are probed again
-static char g_plist[1024];    // the Simulator's audiosettings.plist
-static struct stat g_plist_stat;
-static int g_plist_seen;      // 0 = never read, 1 = read, 2 = missing
-static uint64_t g_next_check; // mach time of the next plist stat
-static uint64_t g_check_ticks;
+static int in_probe(void) { return pthread_getspecific(g_probe_key) != NULL; }
+
+static void probe_enter(void) {
+  uintptr_t n = (uintptr_t)pthread_getspecific(g_probe_key);
+  pthread_setspecific(g_probe_key, (void *)(n + 1));
+}
+
+static void probe_exit(void) {
+  uintptr_t n = (uintptr_t)pthread_getspecific(g_probe_key);
+  pthread_setspecific(g_probe_key, (void *)(n ? n - 1 : 0));
+}
+
+#pragma mark - HAL reads (no locks held)
 
 static UInt32 config_buffers(AudioObjectID dev, UInt32 scope) {
   AudioObjectPropertyAddress a = {SEL_STREAM_CONFIG, scope, 0};
   UInt32 size = 0;
-  if (real_GetSize(dev, &a, 0, NULL, &size) != 0 || size < sizeof(UInt32)) return NO_BUFFERS;
+  if (AudioObjectGetPropertyDataSize(dev, &a, 0, NULL, &size) != 0 || size < sizeof(UInt32)) {
+    return NO_BUFFERS;
+  }
   AudioBufferList *abl = calloc(1, size);
   if (abl == NULL) return NO_BUFFERS;
-  OSStatus e = real_GetData(dev, &a, 0, NULL, &size, abl);
+  OSStatus e = AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, abl);
   UInt32 n = e == 0 ? abl->mNumberBuffers : NO_BUFFERS;
   free(abl);
   return n;
@@ -170,159 +182,275 @@ static UInt32 config_buffers(AudioObjectID dev, UInt32 scope) {
 static UInt32 get_u32(AudioObjectID obj, UInt32 sel, UInt32 fallback) {
   AudioObjectPropertyAddress a = {sel, SCOPE_GLOBAL, 0};
   UInt32 v = 0, size = sizeof(v);
-  if (real_GetData(obj, &a, 0, NULL, &size, &v) != 0 || size != sizeof(v)) return fallback;
+  if (AudioObjectGetPropertyData(obj, &a, 0, NULL, &size, &v) != 0 || size != sizeof(v)) return fallback;
   return v;
 }
 
-// Reads sim_input_device_uid from the Simulator's audiosettings.plist. The
-// Simulator writes it as XML [observed, iOS 27.2], so a string search is
-// enough and no CoreFoundation is needed. Returns 0 when the key is missing.
-static int read_input_uid(char *uid, size_t cap) {
-  static const char key[] = "<key>sim_input_device_uid</key>";
-  char buf[16384];
-  int fd = open(g_plist, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return 0;
-  ssize_t n = read(fd, buf, sizeof(buf) - 1);
-  close(fd);
-  if (n <= 0) return 0;
-  buf[n] = 0;
-  char *p = strstr(buf, key);
-  if (p == NULL) return 0;
-  p += sizeof(key) - 1;
-  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-  if (strncmp(p, "<string>", 8) != 0) return 0;
-  p += 8;
-  char *end = strstr(p, "</string>");
-  if (end == NULL) return 0;
-  size_t o = 0;
-  static const struct { const char *from; char to; } ent[] = {
-      {"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}};
-  while (p < end && o + 1 < cap) {
-    char c = *p++;
-    if (c == '&') {
-      for (size_t i = 0; i < sizeof(ent) / sizeof(ent[0]); i++) {
-        size_t len = strlen(ent[i].from);
-        if (strncmp(p - 1, ent[i].from, len) == 0) {
-          c = ent[i].to;
-          p += len - 1;
-          break;
-        }
-      }
-    }
-    uid[o++] = c;
-  }
-  uid[o] = 0;
-  return o > 0;
+static double nominal_rate(AudioObjectID dev) {
+  AudioObjectPropertyAddress a = {SEL_NOMINAL_RATE, SCOPE_GLOBAL, 0};
+  Float64 rate = 0;
+  UInt32 size = sizeof(rate);
+  if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &rate) != 0 || !(rate > 0)) rate = 48000;
+  return rate;
 }
 
-// CoreFoundation is resolved at run time (LLP 0007: link libSystem only). It
-// is loaded in every process that uses the HAL, because CoreAudio links it.
+static UInt32 buffer_frames(AudioObjectID dev) {
+  UInt32 n = get_u32(dev, SEL_BUFFER_FRAMES, 512);
+  return n ? n : 512;
+}
+
+#pragma mark - CoreFoundation
+
+// Resolved at run time (LLP 0007: link libSystem only). CoreAudio links
+// CoreFoundation, so it is loaded in every process that calls the HAL.
 typedef const void *CFRef;
 #define CF_UTF8 0x08000100u
-static CFRef (*cf_create)(CFRef alloc, const char *s, UInt32 enc);
-static Boolean (*cf_cstring)(CFRef s, char *buf, long size, UInt32 enc);
-static void (*cf_release)(CFRef);
+typedef struct {
+  CFRef (*str_create)(CFRef, const char *, UInt32);
+  Boolean (*str_cstring)(CFRef, char *, long, UInt32);
+  void (*release)(CFRef);
+  CFRef (*data_create)(CFRef, const UInt8 *, long);
+  CFRef (*plist_create)(CFRef, CFRef, unsigned long, long *, CFRef *);
+  CFRef (*dict_get)(CFRef, const void *);
+  unsigned long (*type_of)(CFRef);
+  unsigned long (*dict_type)(void);
+  unsigned long (*str_type)(void);
+} CFFuncs;
+static CFFuncs cf;
+static _Atomic int g_cf_state;  // 0 not loaded, 1 one thread stores `cf`, 2 ready
+static int resolve_cf(CFFuncs *c);
 
+// No lock around dlsym: a thread that holds the dyld lock can call a hook.
+// Each thread resolves into its own copy; the first one publishes it.
 static int load_cf(void) {
-  if (cf_create && cf_cstring && cf_release) return 1;
-  cf_create = (CFRef(*)(CFRef, const char *, UInt32))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
-  cf_cstring = (Boolean(*)(CFRef, char *, long, UInt32))dlsym(RTLD_DEFAULT, "CFStringGetCString");
-  cf_release = (void (*)(CFRef))dlsym(RTLD_DEFAULT, "CFRelease");
-  return cf_create && cf_cstring && cf_release;
+  if (atomic_load_explicit(&g_cf_state, memory_order_acquire) == 2) return 1;
+  CFFuncs mine;
+  if (!resolve_cf(&mine)) return 0;
+  int expected = 0;
+  if (atomic_compare_exchange_strong(&g_cf_state, &expected, 1)) {
+    cf = mine;
+    atomic_store_explicit(&g_cf_state, 2, memory_order_release);
+  }
+  // The publishing thread only copies a struct: wait for it.
+  while (atomic_load_explicit(&g_cf_state, memory_order_acquire) != 2) {
+  }
+  return 1;
+}
+
+static int resolve_cf(CFFuncs *c) {
+  c->str_create = (CFRef(*)(CFRef, const char *, UInt32))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+  c->str_cstring = (Boolean(*)(CFRef, char *, long, UInt32))dlsym(RTLD_DEFAULT, "CFStringGetCString");
+  c->release = (void (*)(CFRef))dlsym(RTLD_DEFAULT, "CFRelease");
+  c->data_create = (CFRef(*)(CFRef, const UInt8 *, long))dlsym(RTLD_DEFAULT, "CFDataCreate");
+  c->plist_create = (CFRef(*)(CFRef, CFRef, unsigned long, long *, CFRef *))dlsym(
+      RTLD_DEFAULT, "CFPropertyListCreateWithData");
+  c->dict_get = (CFRef(*)(CFRef, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
+  c->type_of = (unsigned long (*)(CFRef))dlsym(RTLD_DEFAULT, "CFGetTypeID");
+  c->dict_type = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFDictionaryGetTypeID");
+  c->str_type = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFStringGetTypeID");
+  return c->str_create && c->str_cstring && c->release && c->data_create && c->plist_create &&
+         c->dict_get && c->type_of && c->dict_type && c->str_type;
+}
+
+#pragma mark - Selected input device and strategy
+
+enum { STRATEGY_FAKE = 1, STRATEGY_REPLACE = 2 };
+
+typedef struct {
+  unsigned gen;            // bumped on every change; 0 = not resolved yet
+  int strategy;
+  AudioObjectID selected;  // the Simulator's selected input device, 0 = none
+  // The one device that gets a fake input, or 0 for every output-only device
+  // (no input device selected, or the selected device has no output either).
+  AudioObjectID target;
+} Selection;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // memory only: the state below
+static Selection g_sel;
+static struct stat g_plist_stat;
+static int g_plist_have;
+static int g_sel_default;   // the last resolution used the host default input
+static uint64_t g_next_check;
+
+// Set once by simmic_hal_start(), read only after.
+static int g_forced;        // SIMMIC_INPUT=fake|replace, 0 for auto
+static char g_plist[1024];  // the Simulator's audiosettings.plist
+static uint64_t g_check_ticks, g_ttl_ticks;
+
+// Reads sim_input_device_uid from audiosettings.plist (XML or binary).
+static int read_input_uid(char *uid, size_t cap) {
+  uid[0] = 0;
+  int fd;
+  do {
+    fd = open(g_plist, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return 0;
+  const size_t max = 64 * 1024;
+  UInt8 *buf = malloc(max);
+  size_t n = 0;
+  while (buf && n < max) {
+    ssize_t r = read(fd, buf + n, max - n);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    n += (size_t)r;
+  }
+  close(fd);
+  int found = 0;
+  if (buf && n > 0 && n < max && load_cf()) {
+    CFRef data = cf.data_create(NULL, buf, (long)n);
+    CFRef plist = data ? cf.plist_create(NULL, data, 0, NULL, NULL) : NULL;
+    CFRef key = cf.str_create(NULL, "sim_input_device_uid", CF_UTF8);
+    if (plist && key && cf.type_of(plist) == cf.dict_type()) {
+      CFRef v = cf.dict_get(plist, key);
+      found = v && cf.type_of(v) == cf.str_type() && cf.str_cstring(v, uid, (long)cap, CF_UTF8) &&
+              uid[0] != 0;
+    }
+    if (key) cf.release(key);
+    if (plist) cf.release(plist);
+    if (data) cf.release(data);
+  }
+  free(buf);
+  if (!found) uid[0] = 0;
+  return found;
 }
 
 static AudioObjectID device_for_uid(const char *uid) {
   if (!load_cf()) return 0;
-  CFRef s = cf_create(NULL, uid, CF_UTF8);
+  CFRef s = cf.str_create(NULL, uid, CF_UTF8);
   if (s == NULL) return 0;
   AudioObjectPropertyAddress a = {SEL_TRANSLATE_UID, SCOPE_GLOBAL, 0};
   AudioObjectID dev = 0;
   UInt32 size = sizeof(dev);
-  if (real_GetData(SYSTEM_OBJECT, &a, sizeof(s), &s, &size, &dev) != 0) dev = 0;
-  cf_release(s);
+  if (AudioObjectGetPropertyData(SYSTEM_OBJECT, &a, sizeof(s), &s, &size, &dev) != 0) dev = 0;
+  cf.release(s);
   if (dev != 0) return dev;
 
   // 'uidd' is missing on older HALs: compare every device's UID.
   AudioObjectPropertyAddress da = {SEL_DEVICES, SCOPE_GLOBAL, 0};
   AudioObjectID ids[64];
   size = sizeof(ids);
-  if (real_GetData(SYSTEM_OBJECT, &da, 0, NULL, &size, ids) != 0) return 0;
-  for (UInt32 i = 0; i < size / sizeof(AudioObjectID) && dev == 0; i++) {
+  if (AudioObjectGetPropertyData(SYSTEM_OBJECT, &da, 0, NULL, &size, ids) != 0) return 0;
+  if (size > sizeof(ids)) size = sizeof(ids);
+  UInt32 count = size / (UInt32)sizeof(AudioObjectID);
+  for (UInt32 i = 0; i < count && dev == 0; i++) {
     AudioObjectPropertyAddress ua = {SEL_DEVICE_UID, SCOPE_GLOBAL, 0};
     CFRef u = NULL;
     UInt32 us = sizeof(u);
-    if (real_GetData(ids[i], &ua, 0, NULL, &us, &u) != 0 || u == NULL) continue;
+    if (AudioObjectGetPropertyData(ids[i], &ua, 0, NULL, &us, &u) != 0 || u == NULL) continue;
     char got[512];
-    if (cf_cstring(u, got, sizeof(got), CF_UTF8) && strcmp(got, uid) == 0) dev = ids[i];
-    cf_release(u);
+    if (cf.str_cstring(u, got, (long)sizeof(got), CF_UTF8) && strcmp(got, uid) == 0) dev = ids[i];
+    cf.release(u);
   }
   return dev;
 }
 
 // The Simulator's selected input device. audiosettings.plist names it by UID;
-// "__sim__hostUseSystemDefaultDeviceUID" (EAS) or a UID that does not exist
-// means the host's default input, which is 0 when there is none [observed].
-static AudioObjectID resolve_selected_input(char *uid, size_t cap) {
+// "__sim__hostUseSystemDefaultDeviceUID" (EAS), no plist, or a UID that does
+// not exist means the host's default input, which is 0 when there is none
+// [observed]. *used_default tells the caller to check that default again.
+static AudioObjectID resolve_selected_input(int have_plist, char *uid, size_t cap,
+                                            int *used_default) {
   AudioObjectID dev = 0;
-  if (read_input_uid(uid, cap) && strcmp(uid, "__sim__hostUseSystemDefaultDeviceUID") != 0) {
+  uid[0] = 0;
+  if (have_plist && read_input_uid(uid, cap) &&
+      strcmp(uid, "__sim__hostUseSystemDefaultDeviceUID") != 0) {
     dev = device_for_uid(uid);
-  } else if (cap > 0) {
-    uid[0] = 0;
   }
+  *used_default = dev == 0;
   if (dev == 0) dev = get_u32(SYSTEM_OBJECT, SEL_DEFAULT_INPUT, 0);
   return dev;
 }
 
-static void refresh_selection_locked(void) {
+static int same_stat(const struct stat *a, const struct stat *b) {
+  return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec &&
+         a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_size == b->st_size &&
+         a->st_ino == b->st_ino;
+}
+
+// At most every 100 ms: read the plist again when it changed, and the host
+// default input again when the selection uses it (a mic plugged in or out).
+static void refresh_selection(void) {
   uint64_t now = mach_absolute_time();
-  if (g_plist_seen != 0 && now < g_next_check) return;
-  g_next_check = now + g_check_ticks;
+  pthread_mutex_lock(&g_lock);
+  int resolved = g_sel.gen != 0;
+  int due = !resolved || now >= g_next_check;
+  if (due) g_next_check = now + g_check_ticks;
+  struct stat prev = g_plist_stat;
+  int prev_have = g_plist_have, prev_default = g_sel_default;
+  AudioObjectID prev_sel = g_sel.selected;
+  pthread_mutex_unlock(&g_lock);
+  if (!due) return;
+
   struct stat st;
   int have = stat(g_plist, &st) == 0;
-  if (g_plist_seen == 1 && have && st.st_mtimespec.tv_sec == g_plist_stat.st_mtimespec.tv_sec &&
-      st.st_mtimespec.tv_nsec == g_plist_stat.st_mtimespec.tv_nsec &&
-      st.st_size == g_plist_stat.st_size && st.st_ino == g_plist_stat.st_ino) {
-    return;
+  int same_file = have == prev_have && (!have || same_stat(&st, &prev));
+  if (resolved && same_file) {
+    if (!prev_default) return;
+    // The selection follows the host default input: read only that again.
+    probe_enter();
+    AudioObjectID now_default = get_u32(SYSTEM_OBJECT, SEL_DEFAULT_INPUT, 0);
+    probe_exit();
+    if (now_default == prev_sel) return;
   }
-  if (g_plist_seen == 2 && !have) return;
-  g_plist_seen = have ? 1 : 2;
-  if (have) g_plist_stat = st;
 
   char uid[512];
-  AudioObjectID sel = resolve_selected_input(uid, sizeof(uid));
+  int used_default = 0;
+  probe_enter();
+  AudioObjectID sel = resolve_selected_input(have, uid, sizeof(uid), &used_default);
   UInt32 in = sel ? config_buffers(sel, SCOPE_INPUT) : NO_BUFFERS;
   UInt32 out = sel ? config_buffers(sel, SCOPE_OUTPUT) : NO_BUFFERS;
+  probe_exit();
+
   int has_input = in != NO_BUFFERS && in > 0;
   int output_only = in == 0 && out != NO_BUFFERS && out > 0;
-  int strategy = g_forced ? g_forced : has_input ? STRATEGY_REPLACE : STRATEGY_FAKE;
+  int strategy = has_input ? STRATEGY_REPLACE : STRATEGY_FAKE;
+  int refused = 0;
+  if (g_forced == STRATEGY_REPLACE) strategy = STRATEGY_REPLACE;
+  // A fake next to a real mic makes the aggregate rebuild in a loop [observed
+  // in the spike], so a forced fake gives way to replace there.
+  if (g_forced == STRATEGY_FAKE) refused = has_input;
   AudioObjectID target = output_only ? sel : 0;
-  if (strategy == g_strategy && sel == g_selected && target == g_fake_target) return;
-  g_strategy = strategy;
-  g_selected = sel;
-  g_fake_target = target;
-  g_gen++;
+
+  pthread_mutex_lock(&g_lock);
+  g_plist_have = have;
+  if (have) g_plist_stat = st;
+  g_sel_default = used_default;
+  int changed = g_sel.gen == 0 || strategy != g_sel.strategy || sel != g_sel.selected ||
+                target != g_sel.target;
+  if (changed) {
+    g_sel.gen++;
+    g_sel.strategy = strategy;
+    g_sel.selected = sel;
+    g_sel.target = target;
+  }
+  pthread_mutex_unlock(&g_lock);
+  if (!changed) return;
   simmic_health_set(strategy == STRATEGY_FAKE ? SIMMIC_HEALTH_STRATEGY_FAKE
                                               : SIMMIC_HEALTH_STRATEGY_REPLACE);
   simmic_log("selected input %u uid=\"%s\" input buffers=%d output buffers=%d -> %s%s", sel, uid,
              in == NO_BUFFERS ? -1 : (int)in, out == NO_BUFFERS ? -1 : (int)out,
-             strategy == STRATEGY_FAKE ? "fake" : "replace", g_forced ? " (forced)" : "");
+             strategy == STRATEGY_FAKE ? "fake" : "replace",
+             refused ? " (SIMMIC_INPUT=fake refused: the selected input is a real mic)"
+             : g_forced ? " (forced)" : "");
 }
 
 #pragma mark - Device table
 
 #define MAX_DEVICES 128
 #define MAX_FAKE_STREAMS 4
-// Fake stream IDs: 0x5EE0_0000 | index << 16 | device. HAL object IDs stay
-// below 0x10000 [observed].
-#define FAKE_STREAM_BASE 0x5EE00000u
-#define FAKE_STREAM_MASK 0xFFF00000u
+// Fake stream IDs: 0x5EC0_0000 | index << 20 | device. The device keeps 20
+// bits; HAL object IDs stay far below that [observed: below 0x10000].
+#define FAKE_STREAM_BASE 0x5EC00000u
+#define FAKE_STREAM_MASK 0xFFC00000u
+#define FAKE_DEVICE_MASK 0x000FFFFFu
 
 typedef struct {
   AudioObjectID dev;
-  unsigned gen;        // g_gen of the probe; 0 = not probed
+  unsigned gen;         // g_sel.gen of the probe; 0 = empty or invalidated
+  uint64_t at;          // mach time of the probe: entries expire after 250 ms
   int aggregate;
-  UInt32 real_in;      // real input buffers (NO_BUFFERS: not a device)
-  UInt32 fake_streams; // fake mono input streams we add
+  UInt32 real_in;       // real input buffers (NO_BUFFERS: not a device)
+  UInt32 fake_streams;  // fake mono input streams we add
 } Device;
 
 static Device g_devices[MAX_DEVICES];
@@ -331,32 +459,10 @@ static int g_device_evict;  // the table is a cache: evict round-robin when full
 
 static int is_fake_stream(AudioObjectID obj) { return (obj & FAKE_STREAM_MASK) == FAKE_STREAM_BASE; }
 static AudioObjectID fake_stream_id(AudioObjectID dev, UInt32 i) {
-  return FAKE_STREAM_BASE | (i << 16) | (dev & 0xFFFF);
+  return FAKE_STREAM_BASE | (i << 20) | (dev & FAKE_DEVICE_MASK);
 }
-static AudioObjectID device_of_stream(AudioObjectID s) { return s & 0xFFFF; }
-static UInt32 index_of_stream(AudioObjectID s) { return (s >> 16) & 0xF; }
-
-static Device *device_locked(AudioObjectID dev, int depth);
-
-static UInt32 fake_streams_locked(AudioObjectID dev, int aggregate, UInt32 in, UInt32 out,
-                                  int depth) {
-  if (g_strategy != STRATEGY_FAKE || in != 0) return 0;  // never mix fake and real input
-  if (!aggregate) {
-    if (out == NO_BUFFERS || out == 0) return 0;
-    return g_fake_target == 0 || dev == g_fake_target ? 1 : 0;
-  }
-  if (depth > 0) return 0;
-  AudioObjectPropertyAddress a = {SEL_ACTIVE_SUBDEVICES, SCOPE_GLOBAL, 0};
-  AudioObjectID subs[16];
-  UInt32 size = sizeof(subs);
-  if (real_GetData(dev, &a, 0, NULL, &size, subs) != 0) return 1;  // the spike's rule
-  UInt32 n = 0;
-  for (UInt32 i = 0; i < size / sizeof(AudioObjectID); i++) {
-    Device *s = device_locked(subs[i], depth + 1);
-    if (s) n += s->fake_streams;
-  }
-  return n > MAX_FAKE_STREAMS ? MAX_FAKE_STREAMS : n;
-}
+static AudioObjectID device_of_stream(AudioObjectID s) { return s & FAKE_DEVICE_MASK; }
+static UInt32 index_of_stream(AudioObjectID s) { return (s >> 20) & 3u; }
 
 static Device *find_locked(AudioObjectID dev) {
   for (int i = 0; i < g_device_count; i++) {
@@ -365,50 +471,95 @@ static Device *find_locked(AudioObjectID dev) {
   return NULL;
 }
 
-static Device *device_locked(AudioObjectID dev, int depth) {
+// Returns 1 when the entry is new or its answer changed.
+static int store_device(const Device *p) {
+  int changed = 1;
+  pthread_mutex_lock(&g_lock);
+  if (p->gen == g_sel.gen) {  // a probe for an old selection is dropped
+    Device *d = find_locked(p->dev);
+    if (d == NULL) {
+      if (g_device_count < MAX_DEVICES) {
+        d = &g_devices[g_device_count++];
+      } else {
+        d = &g_devices[g_device_evict];
+        g_device_evict = (g_device_evict + 1) % MAX_DEVICES;
+      }
+    } else {
+      changed = d->aggregate != p->aggregate || d->real_in != p->real_in ||
+                d->fake_streams != p->fake_streams;
+    }
+    *d = *p;
+  }
+  pthread_mutex_unlock(&g_lock);
+  return changed;
+}
+
+static void invalidate_device(AudioObjectID dev) {
+  pthread_mutex_lock(&g_lock);
   Device *d = find_locked(dev);
-  if (d && d->gen == g_gen) return d;
-  Device p = {.dev = dev, .gen = g_gen};
+  if (d) d->gen = 0;
+  pthread_mutex_unlock(&g_lock);
+}
+
+static void lookup_device(AudioObjectID dev, const Selection *sel, int depth, Device *out);
+
+// No locks held. The caller is inside probe_enter().
+static UInt32 fake_streams_of(const Device *p, UInt32 out, const Selection *sel, int depth) {
+  if (sel->strategy != STRATEGY_FAKE || p->real_in != 0) return 0;  // never mix fake and real input
+  if (!p->aggregate) {
+    if (out == NO_BUFFERS || out == 0) return 0;
+    return sel->target == 0 || p->dev == sel->target ? 1 : 0;
+  }
+  if (depth > 0) return 0;
+  AudioObjectPropertyAddress a = {SEL_ACTIVE_SUBDEVICES, SCOPE_GLOBAL, 0};
+  AudioObjectID subs[16];
+  UInt32 size = sizeof(subs);
+  if (AudioObjectGetPropertyData(p->dev, &a, 0, NULL, &size, subs) != 0) return 1;  // the spike's rule
+  if (size > sizeof(subs)) size = sizeof(subs);
+  UInt32 count = size / (UInt32)sizeof(AudioObjectID), n = 0;
+  for (UInt32 i = 0; i < count; i++) {
+    Device s;
+    lookup_device(subs[i], sel, depth + 1, &s);
+    n += s.fake_streams;
+  }
+  return n > MAX_FAKE_STREAMS ? MAX_FAKE_STREAMS : n;
+}
+
+static void lookup_device(AudioObjectID dev, const Selection *sel, int depth, Device *out) {
+  uint64_t now = mach_absolute_time();
+  pthread_mutex_lock(&g_lock);
+  Device *d = find_locked(dev);
+  int hit = d && d->gen != 0 && d->gen == sel->gen && now - d->at < g_ttl_ticks;
+  if (hit) *out = *d;
+  pthread_mutex_unlock(&g_lock);
+  if (hit) return;
+
+  Device p = {.dev = dev, .gen = sel->gen, .at = now};
   p.aggregate = get_u32(dev, SEL_CLASS, 0) == CLASS_AGGREGATE;
   p.real_in = config_buffers(dev, SCOPE_INPUT);
-  UInt32 out = config_buffers(dev, SCOPE_OUTPUT);
-  p.fake_streams = fake_streams_locked(dev, p.aggregate, p.real_in, out, depth);
-  // Probing an aggregate probes its sub-devices, which can evict entries.
-  d = find_locked(dev);
-  if (d == NULL) {
-    if (g_device_count < MAX_DEVICES) {
-      d = &g_devices[g_device_count++];
-    } else {
-      d = &g_devices[g_device_evict];
-      g_device_evict = (g_device_evict + 1) % MAX_DEVICES;
-    }
-  }
-  *d = p;
-  if (p.fake_streams || (p.real_in != NO_BUFFERS && p.real_in > 0)) {
+  UInt32 o = config_buffers(dev, SCOPE_OUTPUT);
+  p.fake_streams = fake_streams_of(&p, o, sel, depth);
+  *out = p;
+  if (store_device(&p) && (p.fake_streams || (p.real_in != NO_BUFFERS && p.real_in > 0))) {
     simmic_log("device %u%s: input buffers=%u output buffers=%d -> %s %u", dev,
-               p.aggregate ? " (aggregate)" : "", p.real_in, out == NO_BUFFERS ? -1 : (int)out,
+               p.aggregate ? " (aggregate)" : "", p.real_in, o == NO_BUFFERS ? -1 : (int)o,
                p.fake_streams ? "fake streams" : "replace buffers",
                p.fake_streams ? p.fake_streams : p.real_in);
   }
-  return d;
 }
 
-// Copies the table entry for `dev`, probing it once per selection.
+// The table entry for `dev`, probed at most every 250 ms and again after a
+// selection change or a property set on it.
 static int device_info(AudioObjectID dev, Device *out) {
   if (dev == 0 || dev == SYSTEM_OBJECT || is_fake_stream(dev)) return 0;
+  refresh_selection();
   pthread_mutex_lock(&g_lock);
-  refresh_selection_locked();
-  *out = *device_locked(dev, 0);
+  Selection sel = g_sel;
   pthread_mutex_unlock(&g_lock);
+  probe_enter();
+  lookup_device(dev, &sel, 0, out);
+  probe_exit();
   return 1;
-}
-
-static double nominal_rate(AudioObjectID dev) {
-  AudioObjectPropertyAddress a = {SEL_NOMINAL_RATE, SCOPE_GLOBAL, 0};
-  Float64 rate = 0;
-  UInt32 size = sizeof(rate);
-  if (real_GetData(dev, &a, 0, NULL, &size, &rate) != 0 || rate <= 0) rate = 48000;
-  return rate;
 }
 
 static AudioStreamBasicDescription mono_float(double rate) {
@@ -441,7 +592,9 @@ static int fake_get(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt
     switch (a->mSelector) {
       case SEL_VIRTUAL_FORMAT:
       case SEL_PHYSICAL_FORMAT:
+        probe_enter();
         f = mono_float(nominal_rate(dev));
+        probe_exit();
         src = &f;
         need = sizeof(f);
         break;
@@ -459,32 +612,38 @@ static int fake_get(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt
     }
     simmic_health_count_fake_prop_read();
     if (size_only) { *ioSize = need; return 1; }
-    if (*ioSize < need) { *err = ERR_BAD_SIZE; return 1; }
+    if (out == NULL || *ioSize < need) { *err = ERR_BAD_SIZE; return 1; }
     memcpy(out, src, need);
     *ioSize = need;
     return 1;
   }
 
   if (a->mScope != SCOPE_INPUT) return 0;
+  UInt32 sel = a->mSelector;
+  if (sel != SEL_STREAM_CONFIG && sel != SEL_STREAMS && sel != SEL_STEREO && sel != SEL_LAYOUT &&
+      sel != SEL_LATENCY && sel != SEL_SAFETY) {
+    return 0;  // device-wide properties asked in input scope: let the HAL answer
+  }
   Device d;
   if (!device_info(obj, &d) || d.fake_streams == 0) return 0;
   UInt32 k = d.fake_streams, need;
-  switch (a->mSelector) {
-    case SEL_STREAM_CONFIG: need = (UInt32)(offsetof(AudioBufferList, mBuffers) + k * sizeof(AudioBuffer)); break;
+  switch (sel) {
+    case SEL_STREAM_CONFIG:
+      need = (UInt32)(offsetof(AudioBufferList, mBuffers) + k * sizeof(AudioBuffer));
+      break;
     case SEL_STREAMS: need = 4 * k; break;
     case SEL_STEREO: need = 8; break;
     case SEL_LAYOUT:
-      need = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + k * sizeof(AudioChannelDescription));
+      need = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) +
+                      k * sizeof(AudioChannelDescription));
       break;
-    case SEL_LATENCY:
-    case SEL_SAFETY: need = 4; break;
-    default: return 0;  // device-wide properties asked in input scope: let the HAL answer
+    default: need = 4; break;  // latency and safety offset
   }
   simmic_health_count_fake_prop_read();
   if (size_only) { *ioSize = need; return 1; }
-  if (*ioSize < need) { *err = ERR_BAD_SIZE; return 1; }
+  if (out == NULL || *ioSize < need) { *err = ERR_BAD_SIZE; return 1; }
   memset(out, 0, need);
-  switch (a->mSelector) {
+  switch (sel) {
     case SEL_STREAM_CONFIG: {
       AudioBufferList *abl = out;
       abl->mNumberBuffers = k;
@@ -505,7 +664,9 @@ static int fake_get(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt
       AudioChannelLayout *l = out;
       l->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
       l->mNumberChannelDescriptions = k;
-      for (UInt32 i = 0; i < k; i++) l->mChannelDescriptions[i].mChannelLabel = kAudioChannelLabel_Unknown;
+      for (UInt32 i = 0; i < k; i++) {
+        l->mChannelDescriptions[i].mChannelLabel = kAudioChannelLabel_Unknown;
+      }
       break;
     }
     default:
@@ -530,8 +691,9 @@ static int fake_set(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
 static const char *fourcc(UInt32 v, char out[12]) {
   char c[4] = {(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v};
   int ok = 1;
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < 4; i++) {
     if (c[i] < 32 || c[i] > 126) ok = 0;
+  }
   if (ok) {
     memcpy(out, c, 4);
     out[4] = 0;
@@ -547,9 +709,11 @@ static void trace(const char *what, AudioObjectID obj, const AudioObjectProperty
   char s1[12], s2[12], vals[200] = "";
   if (err == 0 && data && size) {
     const UInt32 *u = data;
-    int n = 0;
-    for (UInt32 i = 0; i < size / 4 && i < 8 && n >= 0 && n < (int)sizeof(vals); i++) {
-      n += snprintf(vals + n, sizeof(vals) - (size_t)n, " %u", u[i]);
+    size_t n = 0;
+    for (UInt32 i = 0; i < size / 4 && i < 8 && n < sizeof(vals); i++) {
+      int m = snprintf(vals + n, sizeof(vals) - n, " %u", u[i]);
+      if (m < 0) break;
+      n += (size_t)m;
     }
   }
   simmic_log("%s%s obj=%u sel=%s scope=%s elem=%u err=%d size=%u vals=[%s]", faked ? "FAKE " : "",
@@ -559,64 +723,64 @@ static void trace(const char *what, AudioObjectID obj, const AudioObjectProperty
 
 #pragma mark - Property hooks
 
-// Each hook first checks faking(): before simmic_hal_start(), and in every
-// process where initialize() never ran, it only calls the real function.
+// Each hook calls the real function, and logs nothing, before
+// simmic_hal_start(), in every process where initialize() never ran, and
+// when a HAL call of our own enters it again.
+static inline int active(void) { return faking() && !in_probe(); }
 
 static OSStatus hook_GetData(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qs,
                              const void *q, UInt32 *ioSize, void *out) {
-  if (!faking() || a == NULL) {
-    return real_GetData ? real_GetData(obj, a, qs, q, ioSize, out) : ERR_UNSPECIFIED;
-  }
+  if (!AudioObjectGetPropertyData) return ERR_UNSPECIFIED;
+  if (!active() || a == NULL) return AudioObjectGetPropertyData(obj, a, qs, q, ioSize, out);
   OSStatus e;
   if (fake_get(obj, a, ioSize, out, 0, &e)) {
     trace("get", obj, a, e, *ioSize, out, 1);
     return e;
   }
-  e = real_GetData(obj, a, qs, q, ioSize, out);
+  e = AudioObjectGetPropertyData(obj, a, qs, q, ioSize, out);
   trace("get", obj, a, e, ioSize ? *ioSize : 0, out, 0);
+  if (e == 0 && out && ioSize && a->mScope == SCOPE_GLOBAL) note_format(obj, a->mSelector, out, *ioSize);
   return e;
 }
 
 static OSStatus hook_GetSize(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qs,
                              const void *q, UInt32 *outSize) {
-  if (!faking() || a == NULL) {
-    return real_GetSize ? real_GetSize(obj, a, qs, q, outSize) : ERR_UNSPECIFIED;
-  }
+  if (!AudioObjectGetPropertyDataSize) return ERR_UNSPECIFIED;
+  if (!active() || a == NULL) return AudioObjectGetPropertyDataSize(obj, a, qs, q, outSize);
   OSStatus e;
   if (fake_get(obj, a, outSize, NULL, 1, &e)) {
     trace("size", obj, a, e, *outSize, NULL, 1);
     return e;
   }
-  e = real_GetSize(obj, a, qs, q, outSize);
+  e = AudioObjectGetPropertyDataSize(obj, a, qs, q, outSize);
   trace("size", obj, a, e, outSize ? *outSize : 0, NULL, 0);
   return e;
 }
 
 static Boolean hook_Has(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
-  if (!faking() || a == NULL) return real_Has ? real_Has(obj, a) : 0;
+  if (!AudioObjectHasProperty) return 0;
+  if (!active() || a == NULL) return AudioObjectHasProperty(obj, a);
   UInt32 size = 0;
   OSStatus e;
   if (fake_get(obj, a, &size, NULL, 1, &e)) return e == 0;
-  return real_Has(obj, a);
+  return AudioObjectHasProperty(obj, a);
 }
 
 static OSStatus hook_Settable(AudioObjectID obj, const AudioObjectPropertyAddress *a,
                               Boolean *out) {
-  if (!faking() || a == NULL || out == NULL) {
-    return real_Settable ? real_Settable(obj, a, out) : ERR_UNSPECIFIED;
-  }
+  if (!AudioObjectIsPropertySettable) return ERR_UNSPECIFIED;
+  if (!active() || a == NULL || out == NULL) return AudioObjectIsPropertySettable(obj, a, out);
   if (fake_set(obj, a)) {
     *out = 1;
     return 0;
   }
-  return real_Settable(obj, a, out);
+  return AudioObjectIsPropertySettable(obj, a, out);
 }
 
 static OSStatus hook_SetData(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qs,
                              const void *q, UInt32 size, const void *data) {
-  if (!faking() || a == NULL) {
-    return real_SetData ? real_SetData(obj, a, qs, q, size, data) : ERR_UNSPECIFIED;
-  }
+  if (!AudioObjectSetPropertyData) return ERR_UNSPECIFIED;
+  if (!active() || a == NULL) return AudioObjectSetPropertyData(obj, a, qs, q, size, data);
   if (a->mSelector == SEL_STREAM_USAGE && a->mScope == SCOPE_INPUT) {
     note_stream_usage(obj, data, size);
   }
@@ -624,42 +788,55 @@ static OSStatus hook_SetData(AudioObjectID obj, const AudioObjectPropertyAddress
     trace("set", obj, a, 0, size, data, 1);
     return 0;
   }
-  OSStatus e = real_SetData(obj, a, qs, q, size, data);
+  OSStatus e = AudioObjectSetPropertyData(obj, a, qs, q, size, data);
   trace("set", obj, a, e, size, data, 0);
+  if (e == 0 && a->mSelector != SEL_STREAM_USAGE) {
+    invalidate_device(obj);  // the set can change its streams (an aggregate's composition)
+    if (a->mSelector == SEL_NOMINAL_RATE || a->mSelector == SEL_BUFFER_FRAMES) refresh_wrap_format(obj);
+  }
   return e;
 }
 
 static OSStatus hook_AddListener(AudioObjectID obj, const AudioObjectPropertyAddress *a,
                                  AudioObjectPropertyListenerProc proc, void *client) {
-  if (faking() && is_fake_stream(obj)) return 0;
-  return real_AddListener ? real_AddListener(obj, a, proc, client) : ERR_UNSPECIFIED;
+  if (!AudioObjectAddPropertyListener) return ERR_UNSPECIFIED;
+  if (active() && is_fake_stream(obj)) return 0;
+  return AudioObjectAddPropertyListener(obj, a, proc, client);
 }
 
 static OSStatus hook_RemoveListener(AudioObjectID obj, const AudioObjectPropertyAddress *a,
                                     AudioObjectPropertyListenerProc proc, void *client) {
-  if (faking() && is_fake_stream(obj)) return 0;
-  return real_RemoveListener ? real_RemoveListener(obj, a, proc, client) : ERR_UNSPECIFIED;
+  if (!AudioObjectRemovePropertyListener) return ERR_UNSPECIFIED;
+  if (active() && is_fake_stream(obj)) return 0;
+  return AudioObjectRemovePropertyListener(obj, a, proc, client);
 }
 
 #pragma mark - IOProc wrapper
 
 #define MAX_FRAMES 8192
-enum { MODE_FAKE = 1, MODE_REPLACE = 2 };
+
+// AudioBufferList with room for the fake streams.
+typedef struct {
+  UInt32 mNumberBuffers;
+  AudioBuffer mBuffers[MAX_FAKE_STREAMS];
+} FakeBufferList;
+_Static_assert(offsetof(FakeBufferList, mBuffers) == offsetof(AudioBufferList, mBuffers),
+               "FakeBufferList must match AudioBufferList");
+_Static_assert(__atomic_always_lock_free(sizeof(double), 0), "the rate must be lock-free");
 
 typedef struct {
-  AudioDeviceIOProc proc;  // NULL for a block IOProc: the wrapping block calls it
+  AudioDeviceIOProc proc;   // NULL for a block IOProc: the wrapping block calls it
   void *client;
-  double rate;
-  int mode;
-  UInt32 fake_streams;
-  UInt32 buffer_frames;    // device buffer size, for an IOProc with no output
+  AudioObjectID dev;
   AudioDeviceIOProcID id;
-  _Atomic int input_on;    // from kAudioDevicePropertyIOProcStreamUsage ('suse')
-  int started;             // audio thread only
-  struct {                 // AudioBufferList with room for the fake streams
-    UInt32 mNumberBuffers;
-    AudioBuffer mBuffers[MAX_FAKE_STREAMS];
-  } abl;
+  UInt32 fake_streams;      // 0: the device has no fake input
+  _Atomic double rate;      // device rate; refreshed on a rate set and on start
+  _Atomic UInt32 buffer_frames;  // for an IOProc with no output
+  _Atomic int input_on;     // from kAudioDevicePropertyIOProcStreamUsage ('suse')
+  _Atomic UInt32 max_frames;     // largest callback, for the log
+  int started;              // audio thread only
+  SimMicReader reader;
+  FakeBufferList abl;
   float data[MAX_FRAMES];
 } Wrap;
 
@@ -669,39 +846,41 @@ static UInt32 io_frames(const AudioBufferList *l, UInt32 fallback) {
   return l->mBuffers[0].mDataByteSize / (ch * 4);
 }
 
-static void mark_started(Wrap *w) {
-  if (w->started) return;
-  w->started = 1;
-  simmic_health_set(SIMMIC_HEALTH_INPUT_STARTED);
+// Audio thread: no allocation, locks, or logging.
+static void read_source(Wrap *w, UInt32 frames) {
+  if (frames > atomic_load_explicit(&w->max_frames, memory_order_relaxed)) {
+    atomic_store_explicit(&w->max_frames, frames, memory_order_relaxed);
+  }
+  simmic_source_read(&w->reader, w->data, frames,
+                     atomic_load_explicit(&w->rate, memory_order_relaxed));
+  if (!w->started) {
+    w->started = 1;
+    simmic_health_set(SIMMIC_HEALTH_INPUT_STARTED);
+  }
 }
 
-// Audio thread: no allocation, locks, or logging.
 static const AudioBufferList *fake_input(Wrap *w, const AudioBufferList *out) {
-  UInt32 frames = io_frames(out, w->buffer_frames);
+  UInt32 frames = io_frames(out, atomic_load_explicit(&w->buffer_frames, memory_order_relaxed));
   if (frames > MAX_FRAMES) frames = MAX_FRAMES;
-  simmic_source_read(w->data, frames, w->rate);
+  read_source(w, frames);
   w->abl.mNumberBuffers = w->fake_streams;
   for (UInt32 i = 0; i < w->fake_streams; i++) {
     w->abl.mBuffers[i].mNumberChannels = 1;
     w->abl.mBuffers[i].mDataByteSize = frames * 4;
     w->abl.mBuffers[i].mData = w->data;
   }
-  mark_started(w);
   return (const AudioBufferList *)&w->abl;
 }
 
-// Audio thread. Writes our mono signal into every channel of the real input
-// buffers (Float32), or exact silence when the input stream is off. The host
-// microphone never passes through.
+// Writes our mono signal into every channel of the real input buffers
+// (Float32), or exact silence when the input stream is off.
 static void replace_input(Wrap *w, const AudioBufferList *in) {
-  if (in == NULL) return;
-  int on = atomic_load_explicit(&w->input_on, memory_order_relaxed);
+  if (in == NULL || in->mNumberBuffers == 0) return;
   UInt32 frames = 0;
-  if (on) {
-    frames = io_frames(in, w->buffer_frames);
+  if (atomic_load_explicit(&w->input_on, memory_order_relaxed)) {
+    frames = io_frames(in, atomic_load_explicit(&w->buffer_frames, memory_order_relaxed));
     if (frames > MAX_FRAMES) frames = MAX_FRAMES;
-    simmic_source_read(w->data, frames, w->rate);
-    mark_started(w);
+    read_source(w, frames);
   }
   for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
     float *dst = in->mBuffers[b].mData;
@@ -715,13 +894,17 @@ static void replace_input(Wrap *w, const AudioBufferList *in) {
   }
 }
 
+// Real input buffers are always overwritten. Without them, a device with a
+// fake input gets our buffer list while the input stream is on.
 static const AudioBufferList *wrap_input(Wrap *w, const AudioBufferList *in,
                                          const AudioBufferList *out) {
-  if (w->mode == MODE_REPLACE) {
+  if (in && in->mNumberBuffers > 0) {
     replace_input(w, in);
     return in;
   }
-  if (atomic_load_explicit(&w->input_on, memory_order_relaxed)) return fake_input(w, out);
+  if (w->fake_streams > 0 && atomic_load_explicit(&w->input_on, memory_order_relaxed)) {
+    return fake_input(w, out);
+  }
   return in;
 }
 
@@ -732,136 +915,231 @@ static OSStatus wrap_proc(AudioObjectID dev, const AudioTimeStamp *now, const Au
   return w->proc(dev, now, wrap_input(w, in, out), inTime, out, outTime, w->client);
 }
 
-// Wraps are never freed: the HAL can call an IOProc until it is destroyed,
-// and AudioDeviceDestroyIOProcID is not hooked. This list only maps 'suse'
-// sets to wraps, so it keeps the newest ones.
+// Wraps are never freed once the HAL has them: it can call an IOProc until
+// it is destroyed, and AudioDeviceDestroyIOProcID is not hooked. This list
+// maps 'suse' sets and format changes to wraps, so it keeps the newest ones.
 #define MAX_WRAPS 32
+static pthread_mutex_t g_wrap_lock = PTHREAD_MUTEX_INITIALIZER;  // memory only
 static Wrap *g_wraps[MAX_WRAPS];
 static int g_wrap_next;
 
 static void register_wrap(Wrap *w) {
-  pthread_mutex_lock(&g_lock);
+  pthread_mutex_lock(&g_wrap_lock);
   g_wraps[g_wrap_next] = w;
   g_wrap_next = (g_wrap_next + 1) % MAX_WRAPS;
-  pthread_mutex_unlock(&g_lock);
+  pthread_mutex_unlock(&g_wrap_lock);
   simmic_health_set(SIMMIC_HEALTH_IOPROC_WRAPPED);
   simmic_health_count_ioproc_wrap();
 }
 
-// AudioHardwareIOProcStreamUsage: { void *mIOProc; UInt32 mNumberStreams; UInt32 mStreamIsOn[]; }
+static void refresh_wrap_format(AudioObjectID dev) {
+  probe_enter();
+  double rate = nominal_rate(dev);
+  UInt32 frames = buffer_frames(dev);
+  probe_exit();
+  pthread_mutex_lock(&g_wrap_lock);
+  for (int i = 0; i < MAX_WRAPS; i++) {
+    Wrap *w = g_wraps[i];
+    if (w == NULL || w->dev != dev) continue;
+    atomic_store(&w->rate, rate);
+    atomic_store(&w->buffer_frames, frames);
+  }
+  pthread_mutex_unlock(&g_wrap_lock);
+}
+
+// The rate or buffer size the client read: keeps a wrap current when the
+// HAL applied a change after our own read (rate sets are asynchronous).
+static void note_format(AudioObjectID dev, UInt32 sel, const void *data, UInt32 size) {
+  double rate = 0;
+  UInt32 frames = 0;
+  if (sel == SEL_NOMINAL_RATE && size == sizeof(Float64)) {
+    Float64 v;
+    memcpy(&v, data, sizeof(v));
+    if (!(v > 0)) return;
+    rate = v;
+  } else if (sel == SEL_BUFFER_FRAMES && size == sizeof(UInt32)) {
+    memcpy(&frames, data, sizeof(frames));
+    if (frames == 0) return;
+  } else {
+    return;
+  }
+  pthread_mutex_lock(&g_wrap_lock);
+  for (int i = 0; i < MAX_WRAPS; i++) {
+    Wrap *w = g_wraps[i];
+    if (w == NULL || w->dev != dev) continue;
+    if (rate > 0) atomic_store(&w->rate, rate);
+    if (frames > 0) atomic_store(&w->buffer_frames, frames);
+  }
+  pthread_mutex_unlock(&g_wrap_lock);
+}
+
+// AudioHardwareIOProcStreamUsage (macOS AudioHardware.h).
+typedef struct {
+  void *mIOProc;
+  UInt32 mNumberStreams;
+  UInt32 mStreamIsOn[1];
+} StreamUsage;
+#define USAGE_HEADER ((UInt32)offsetof(StreamUsage, mStreamIsOn))
+
 static void note_stream_usage(AudioObjectID dev, const void *data, UInt32 size) {
-  if (data == NULL || size < 16) return;
-  void *id = *(void *const *)data;
-  UInt32 n = *(const UInt32 *)((const char *)data + 8);
-  const UInt32 *on = (const UInt32 *)((const char *)data + 12);
+  if (data == NULL || size < USAGE_HEADER) return;
+  const char *p = data;
+  void *id;
+  UInt32 n;
+  memcpy(&id, p + offsetof(StreamUsage, mIOProc), sizeof(id));
+  memcpy(&n, p + offsetof(StreamUsage, mNumberStreams), sizeof(n));
+  UInt32 max_n = (size - USAGE_HEADER) / 4;
+  if (n > max_n) n = max_n;
   int any = 0;
-  for (UInt32 i = 0; i < n && 12 + 4 * (i + 1) <= size; i++) any |= on[i] != 0;
-  pthread_mutex_lock(&g_lock);
+  for (UInt32 i = 0; i < n; i++) {
+    UInt32 on;
+    memcpy(&on, p + USAGE_HEADER + 4 * i, sizeof(on));
+    any |= on != 0;
+  }
+  int matched = 0;
+  UInt32 frames = 0;
+  double rate = 0;
+  pthread_mutex_lock(&g_wrap_lock);
   for (int i = 0; i < MAX_WRAPS; i++) {
     Wrap *w = g_wraps[i];
     if (w == NULL || (void *)w->id != id) continue;
     // A live mic does not replay old sound: drop ring data when input starts.
-    if (any && !atomic_load(&w->input_on)) simmic_source_input_started();
+    if (any && !atomic_load(&w->input_on)) simmic_reader_resync(&w->reader);
     atomic_store(&w->input_on, any);
-    simmic_log("input stream %s on device %u", any ? "on" : "off", dev);
+    frames = atomic_load(&w->max_frames);
+    rate = atomic_load(&w->rate);
+    matched++;
   }
-  pthread_mutex_unlock(&g_lock);
+  pthread_mutex_unlock(&g_wrap_lock);
+  if (matched) {
+    simmic_log("input stream %s on device %u (largest callback so far: %u frames at %.0f Hz)",
+               any ? "on" : "off", dev, frames, rate);
+  }
 }
 
-// NULL when the device needs no wrapper. *refuse is set when it has real
-// input but no wrapper could be made: the IOProc is then refused rather than
+// Every IOProc gets a wrapper while faking, so real input is always
+// overwritten. *refuse is set when no wrapper could be made for a device
+// that has (or may have) real input: the IOProc is then refused rather than
 // let the host microphone through.
 static Wrap *new_wrap(AudioObjectID dev, int *refuse) {
   *refuse = 0;
+  invalidate_device(dev);  // decide on a live probe, never a cached one
   Device d;
   if (!device_info(dev, &d)) return NULL;
-  int mode = 0;
-  if (d.fake_streams > 0) mode = MODE_FAKE;
-  else if (d.real_in != NO_BUFFERS && d.real_in > 0) mode = MODE_REPLACE;
-  if (mode == 0) return NULL;
   Wrap *w = calloc(1, sizeof(Wrap));
   if (w == NULL) {
-    *refuse = mode == MODE_REPLACE;
+    *refuse = d.real_in != 0;
     return NULL;
   }
-  w->rate = nominal_rate(dev);
-  w->mode = mode;
+  probe_enter();
+  double rate = nominal_rate(dev);
+  UInt32 frames = buffer_frames(dev);
+  probe_exit();
+  w->dev = dev;
   w->fake_streams = d.fake_streams;
-  w->buffer_frames = get_u32(dev, SEL_BUFFER_FRAMES, 512);
+  atomic_init(&w->rate, rate);
+  atomic_init(&w->buffer_frames, frames);
   atomic_init(&w->input_on, 1);  // until the client says otherwise
-  simmic_log("IOProc on device %u: %s, %u streams, %.0f Hz", dev,
-             mode == MODE_FAKE ? "fake input" : "replace input",
-             mode == MODE_FAKE ? d.fake_streams : d.real_in, w->rate);
+  simmic_log("IOProc on device %u: %u fake streams, %d real input buffers, %.0f Hz, %u frames", dev,
+             d.fake_streams, d.real_in == NO_BUFFERS ? -1 : (int)d.real_in, rate, frames);
   return w;
 }
 
 static OSStatus hook_CreateIOProc(AudioObjectID dev, AudioDeviceIOProc proc, void *client,
                                   AudioDeviceIOProcID *outID) {
-  if (!faking() || proc == NULL || outID == NULL) {
-    return real_CreateIOProc ? real_CreateIOProc(dev, proc, client, outID) : ERR_UNSPECIFIED;
+  if (!AudioDeviceCreateIOProcID) return ERR_UNSPECIFIED;
+  if (!active() || proc == NULL || outID == NULL) {
+    return AudioDeviceCreateIOProcID(dev, proc, client, outID);
   }
   int refuse;
   Wrap *w = new_wrap(dev, &refuse);
   if (refuse) return ERR_UNSPECIFIED;
-  if (w == NULL) return real_CreateIOProc(dev, proc, client, outID);
+  if (w == NULL) return AudioDeviceCreateIOProcID(dev, proc, client, outID);
   w->proc = proc;
   w->client = client;
-  OSStatus e = real_CreateIOProc(dev, wrap_proc, w, outID);
+  OSStatus e = AudioDeviceCreateIOProcID(dev, wrap_proc, w, outID);
   if (e == 0) {
     w->id = *outID;
     register_wrap(w);
+  } else {
+    free(w);
   }
-  simmic_log("createIOProc dev=%u err=%d wrapped=1", dev, (int)e);
+  simmic_log("createIOProc dev=%u err=%d", dev, (int)e);
   return e;
 }
 
 static OSStatus hook_CreateIOProcBlock(AudioDeviceIOProcID *outID, AudioObjectID dev,
                                        dispatch_queue_t q, AudioDeviceIOBlock block) {
-  if (!faking() || block == NULL || outID == NULL) {
-    return real_CreateIOProcBlock ? real_CreateIOProcBlock(outID, dev, q, block) : ERR_UNSPECIFIED;
+  if (!AudioDeviceCreateIOProcIDWithBlock) return ERR_UNSPECIFIED;
+  if (!active() || block == NULL || outID == NULL) {
+    return AudioDeviceCreateIOProcIDWithBlock(outID, dev, q, block);
   }
   int refuse;
   Wrap *w = new_wrap(dev, &refuse);
   if (refuse) return ERR_UNSPECIFIED;
-  if (w == NULL) return real_CreateIOProcBlock(outID, dev, q, block);
+  if (w == NULL) return AudioDeviceCreateIOProcIDWithBlock(outID, dev, q, block);
   // The HAL copies `wrapped`, and that copy retains `block`.
   AudioDeviceIOBlock wrapped = ^(const AudioTimeStamp *now, const AudioBufferList *in,
                                  const AudioTimeStamp *inTime, AudioBufferList *out,
                                  const AudioTimeStamp *outTime) {
     block(now, wrap_input(w, in, out), inTime, out, outTime);
   };
-  OSStatus e = real_CreateIOProcBlock(outID, dev, q, wrapped);
+  OSStatus e = AudioDeviceCreateIOProcIDWithBlock(outID, dev, q, wrapped);
   if (e == 0) {
     w->id = *outID;
     register_wrap(w);
+  } else {
+    free(w);
   }
-  simmic_log("createIOProcBlock dev=%u err=%d wrapped=1", dev, (int)e);
+  simmic_log("createIOProcBlock dev=%u err=%d", dev, (int)e);
   return e;
 }
 
 static OSStatus hook_DevStart(AudioObjectID dev, AudioDeviceIOProcID id) {
-  if (!real_DevStart) return ERR_UNSPECIFIED;
-  OSStatus e = real_DevStart(dev, id);
-  if (faking()) simmic_log("deviceStart dev=%u err=%d", dev, (int)e);
+  if (!AudioDeviceStart) return ERR_UNSPECIFIED;
+  if (!active()) return AudioDeviceStart(dev, id);
+  refresh_wrap_format(dev);
+  OSStatus e = AudioDeviceStart(dev, id);
+  simmic_log("deviceStart dev=%u err=%d", dev, (int)e);
   return e;
 }
 
 static OSStatus hook_DevStop(AudioObjectID dev, AudioDeviceIOProcID id) {
-  if (!real_DevStop) return ERR_UNSPECIFIED;
-  OSStatus e = real_DevStop(dev, id);
-  if (faking()) simmic_log("deviceStop dev=%u err=%d", dev, (int)e);
+  if (!AudioDeviceStop) return ERR_UNSPECIFIED;
+  if (!active()) return AudioDeviceStop(dev, id);
+  OSStatus e = AudioDeviceStop(dev, id);
+  UInt32 frames = 0;
+  double rate = 0;
+  pthread_mutex_lock(&g_wrap_lock);
+  for (int i = 0; i < MAX_WRAPS; i++) {
+    Wrap *w = g_wraps[i];
+    if (w == NULL || w->dev != dev || w->id != id) continue;
+    frames = atomic_load(&w->max_frames);
+    rate = atomic_load(&w->rate);
+  }
+  pthread_mutex_unlock(&g_wrap_lock);
+  simmic_log("deviceStop dev=%u err=%d largest callback=%u frames at %.0f Hz", dev, (int)e, frames,
+             rate);
   return e;
 }
 
 #pragma mark - Start
 
-static int bind_reals(void);
-
 void simmic_hal_start(void) {
-  if (!bind_reals()) {
+  if (!AudioObjectGetPropertyData || !AudioObjectGetPropertyDataSize || !AudioObjectHasProperty ||
+      !AudioObjectIsPropertySettable || !AudioObjectSetPropertyData ||
+      !AudioObjectAddPropertyListener || !AudioObjectRemovePropertyListener ||
+      !AudioDeviceCreateIOProcID || !AudioDeviceCreateIOProcIDWithBlock || !AudioDeviceStart ||
+      !AudioDeviceStop) {
+    simmic_health_set(SIMMIC_HEALTH_MISSING_SYMBOL);
     simmic_log("CoreAudio HAL functions missing: hooks stay off");
     return;
   }
+  if (pthread_key_create(&g_probe_key, NULL) != 0) {
+    simmic_log("no thread-specific key: hooks stay off");
+    return;
+  }
+  simmic_health_set(SIMMIC_HEALTH_HOOKS_BOUND);
   const char *t = getenv("SIMMIC_TRACE");
   g_trace = t && strcmp(t, "1") == 0;
   const char *in = getenv("SIMMIC_INPUT");
@@ -873,6 +1151,7 @@ void simmic_hal_start(void) {
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   g_check_ticks = 100000000ull * tb.denom / tb.numer;  // 100 ms
+  g_ttl_ticks = 250000000ull * tb.denom / tb.numer;    // 250 ms
   simmic_log("hooks on, input=%s", g_forced == STRATEGY_FAKE      ? "fake"
                                    : g_forced == STRATEGY_REPLACE ? "replace"
                                                                   : "auto");
@@ -885,23 +1164,8 @@ void simmic_hal_start(void) {
 
 // dyld applies these tuples when the image is loaded at launch, also to calls
 // between system libraries in the shared cache, so no GOT or stub patching is
-// needed. The real functions are weak flat-namespace imports (-U in
-// build.sh), so the image still links only libSystem. dyld does not
-// interpose references from the image that declares the tuples, so
-// &AudioObjectGetPropertyData below is the original function.
-#define REAL_IMPORT __attribute__((weak_import, visibility("default")))
-extern void AudioObjectGetPropertyData(void) REAL_IMPORT;
-extern void AudioObjectGetPropertyDataSize(void) REAL_IMPORT;
-extern void AudioObjectHasProperty(void) REAL_IMPORT;
-extern void AudioObjectIsPropertySettable(void) REAL_IMPORT;
-extern void AudioObjectSetPropertyData(void) REAL_IMPORT;
-extern void AudioObjectAddPropertyListener(void) REAL_IMPORT;
-extern void AudioObjectRemovePropertyListener(void) REAL_IMPORT;
-extern void AudioDeviceCreateIOProcID(void) REAL_IMPORT;
-extern void AudioDeviceCreateIOProcIDWithBlock(void) REAL_IMPORT;
-extern void AudioDeviceStart(void) REAL_IMPORT;
-extern void AudioDeviceStop(void) REAL_IMPORT;
-
+// needed. It applies them in every process that loads the image, also when
+// initialize() never runs (daemons, apps out of scope).
 typedef struct {
   const void *replacement;
   const void *replacee;
@@ -921,31 +1185,3 @@ __attribute__((used, section("__DATA,__interpose"))) static const Interpose g_in
     INTERPOSE(hook_DevStart, AudioDeviceStart),
     INTERPOSE(hook_DevStop, AudioDeviceStop),
 };
-
-// dyld applies __interpose in every process that loads this image, also when
-// the loader never calls initialize(). So the real pointers are set in a
-// constructor, unconditionally, and a hook can never call through NULL
-// [observed: SpringBoard crashed in hook_GetData when they were set only in
-// initialize()]. initialize() also runs from a constructor, and the order of
-// constructors in different source files follows the link order, not the
-// priority [observed], so simmic_hal_start() binds them too.
-static int bind_reals(void) {
-  real_GetData = (GetData_t)AudioObjectGetPropertyData;
-  real_GetSize = (GetSize_t)AudioObjectGetPropertyDataSize;
-  real_Has = (Has_t)AudioObjectHasProperty;
-  real_Settable = (Settable_t)AudioObjectIsPropertySettable;
-  real_SetData = (SetData_t)AudioObjectSetPropertyData;
-  real_AddListener = (Listener_t)AudioObjectAddPropertyListener;
-  real_RemoveListener = (Listener_t)AudioObjectRemovePropertyListener;
-  real_CreateIOProc = (CreateIOProc_t)AudioDeviceCreateIOProcID;
-  real_CreateIOProcBlock = (CreateIOProcBlock_t)AudioDeviceCreateIOProcIDWithBlock;
-  real_DevStart = (DevStart_t)AudioDeviceStart;
-  real_DevStop = (DevStart_t)AudioDeviceStop;
-  int all = real_GetData && real_GetSize && real_Has && real_Settable && real_SetData &&
-            real_AddListener && real_RemoveListener && real_CreateIOProc &&
-            real_CreateIOProcBlock && real_DevStart && real_DevStop;
-  simmic_health_set(all ? SIMMIC_HEALTH_HOOKS_BOUND : SIMMIC_HEALTH_MISSING_SYMBOL);
-  return all;
-}
-
-__attribute__((constructor)) static void simmic_interpose_bind_reals(void) { (void)bind_reals(); }
