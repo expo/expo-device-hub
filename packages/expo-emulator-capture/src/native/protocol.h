@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // GPC1 capture socket protocol shared by the agent and its unit tests.
 #pragma once
+#include <cstdio>
+#include <string>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +10,20 @@
 #include <utility>
 
 namespace expo_capture {
+
+// A recording-capable socket name no longer than the primary Unix address.
+inline std::string recordingSocketPath(const std::string& path) {
+  size_t start = path.rfind('/') + 1;
+  std::string base = path.substr(start);
+  if (base.empty()) return path;
+  uint32_t hash = 2166136261u;
+  for (unsigned char byte : path) { hash ^= byte; hash *= 16777619u; }
+  char name[11]; snprintf(name, sizeof(name), "r-%08x", hash);
+  std::string alias = std::string(name).substr(0, base.size());
+  if (alias == base) alias[0] = 'R';
+  return path.substr(0, start) + alias;
+}
+
 
 // Every record is a 32-byte big-endian header followed by `length` payload bytes:
 // magic "GPC1", length u32, pts u64 (microseconds), flags u32, width u32,

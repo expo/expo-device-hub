@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import type { DisplaySize, FoldableDisplays } from "./fold.ts";
 import {
@@ -8,6 +9,7 @@ import {
   gpuRoleCommand,
   gpuSettingsCommand,
   parseGpuDetails,
+  recordingSocketPath,
   splitGpuAccessUnit,
   type GpuRecord,
 } from "./gpu-packet.ts";
@@ -290,9 +292,29 @@ export async function startCaptureRecordingSource(
   };
 
   /** Connects as the recording consumer; resolves once the agent has the role's settings. */
-  const open = () =>
-    new Promise<void>((resolve, reject) => {
-      const socket = connect(options.socketPath + ".recording");
+  const open = async () => {
+    const path = recordingSocketPath(options.socketPath);
+    try {
+      const [primary, alias] = await Promise.all([
+        lstat(options.socketPath, { bigint: true }),
+        lstat(path, { bigint: true }),
+      ]);
+      if (
+        !primary.isSocket() ||
+        !alias.isSocket() ||
+        primary.dev !== alias.dev ||
+        primary.ino !== alias.ino
+      )
+        throw new Error("recording endpoint is not an alias of this agent");
+    } catch (cause) {
+      throw new CaptureAgentGoneError("The emulator capture recording endpoint is unavailable", {
+        cause,
+      });
+    }
+    if (closed || !recorder.active)
+      throw new CaptureAgentGoneError("The capture recording is closed");
+    return new Promise<void>((resolve, reject) => {
+      const socket = connect(path);
       current = socket; // close() owns the handshake as well as an established consumer.
       let started = false;
       let received = 0;
@@ -374,6 +396,7 @@ export async function startCaptureRecordingSource(
       socket.on("error", fail);
       socket.on("close", () => fail(new Error("The emulator capture agent closed the recording")));
     });
+  };
 
   /** The agent closed the connection: the device ended, or the agent dropped this consumer. */
   const lost = async (reason: string) => {

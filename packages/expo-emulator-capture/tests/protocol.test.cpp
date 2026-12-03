@@ -169,6 +169,8 @@ static void placement() {
 }
 
 int main() {
+  assert(expo_capture::recordingSocketPath("/tmp/capture-test/emulator-5554.sock")=="/tmp/capture-test/r-e60a1377");
+
   streamSizes();
   pacing();
   header();

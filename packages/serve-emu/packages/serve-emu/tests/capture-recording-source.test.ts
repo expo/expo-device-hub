@@ -11,7 +11,7 @@ import {
   type CaptureRecordingSourceOptions,
 } from "../src/capture-recording-source.ts";
 import type { FoldableDisplays } from "../src/fold.ts";
-import { GPU_RECORD } from "../src/gpu-packet.ts";
+import { GPU_RECORD, recordingSocketPath } from "../src/gpu-packet.ts";
 import { GpuCaptureEncoderError, GpuCaptureUnavailableError } from "../src/gpu-session.ts";
 import { ScreenRecording } from "../src/screen-recording.ts";
 
@@ -98,7 +98,7 @@ async function fakeAgent(root: string) {
     server.once("error", reject);
     server.listen(socketPath, resolve);
   });
-  await link(socketPath, socketPath + ".recording");
+  await link(socketPath, recordingSocketPath(socketPath));
   return {
     socketPath,
     peers,
@@ -207,7 +207,7 @@ describe("capture recording source", () => {
 
   test("recording fallback leaves a legacy agent's current consumer attached", async () => {
     const { agent, start, recorder } = await setup();
-    await unlink(agent.socketPath + ".recording");
+    await unlink(recordingSocketPath(agent.socketPath));
     // Legacy agents have only the primary socket and replace an owner at accept.
     const { createConnection } = await import("node:net");
     agent.onConnect((socket) => socket.write(hello({ protocol: 2 })));
@@ -219,6 +219,26 @@ describe("capture recording source", () => {
       expect(owner.destroyed).toBe(false);
     } finally {
       owner.destroy();
+      await agent.close();
+      await recorder.finish().catch(() => {});
+    }
+  });
+
+  test("a colliding recording socket is not mistaken for this agent", async () => {
+    const { agent, start, recorder } = await setup();
+    const path = recordingSocketPath(agent.socketPath);
+    await unlink(path);
+    let connections = 0;
+    const unrelated = createServer((socket) => {
+      connections++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => unrelated.listen(path, resolve));
+    try {
+      await expect(start()).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+      expect(connections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => unrelated.close(() => resolve()));
       await agent.close();
       await recorder.finish().catch(() => {});
     }
