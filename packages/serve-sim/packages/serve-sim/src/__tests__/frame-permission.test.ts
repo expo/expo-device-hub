@@ -99,6 +99,15 @@ describe("framePolicyBlocks", () => {
       expect(framePolicyBlocks("camera")).toBe(false);
     });
   });
+
+  test("checks the microphone separately from the camera", () => {
+    withFrame("permissionsPolicy", ["camera"], (frame) => {
+      expect(framePolicyBlocks("microphone")).toBe(true);
+      expect(framePolicyBlocks("camera")).toBe(false);
+      frame.allow(["camera", "microphone"]);
+      expect(framePolicyBlocks("microphone")).toBe(false);
+    });
+  });
 });
 
 describe("shouldAskFrameForClipboardRead", () => {
@@ -198,6 +207,25 @@ describe("frame permission requests", () => {
       expect(takeFramePermissionGrant("camera")).toBeNull();
       expect(takeFramePermissionGrant("clipboard-read")).toBe("allowed");
       expect(takeFramePermissionGrant("clipboard-read")).toBeNull();
+    });
+  });
+
+  test("asks for the microphone by its policy name and reports its grant once", () => {
+    withFrame("permissionsPolicy", ["camera"], (frame) => {
+      requestFramePermission("microphone");
+      expect(frame.posted).toEqual([
+        {
+          message: { type: "serve-sim:permission-request", permission: "microphone" },
+          targetOrigin: "*",
+        },
+      ]);
+      // A camera grant is not a microphone grant.
+      expect(takeFramePermissionGrant("microphone")).toBeNull();
+      expect(takeFramePermissionGrant("camera")).toBeNull();
+
+      frame.allow(["camera", "microphone"]);
+      expect(takeFramePermissionGrant("microphone")).toBe("allowed");
+      expect(takeFramePermissionGrant("microphone")).toBeNull();
     });
   });
 

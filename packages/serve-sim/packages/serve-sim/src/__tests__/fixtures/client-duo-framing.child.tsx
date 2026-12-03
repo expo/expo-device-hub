@@ -40,6 +40,7 @@ const components: Record<string, Record<string, unknown>> = {
     dismissInputSocketError: noop,
     showCameraFrameGrant: noop,
     showInputSocketError: noop,
+    showMicrophoneFrameGrant: noop,
   },
   "keyboard-capture": { KeyboardCapture: Silent, KeyboardToggleButton: Silent },
 };
