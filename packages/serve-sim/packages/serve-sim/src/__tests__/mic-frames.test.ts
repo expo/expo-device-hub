@@ -1,0 +1,568 @@
+import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "crypto";
+import { spawn } from "child_process";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import net from "net";
+import { dirname } from "path";
+import { micHelperSocketFile } from "../mic-helper";
+import {
+  applyMicActionResult,
+  claimMicAudioStream,
+  closeMicAudioStream,
+  closeMicAudioStreams,
+  MAX_MIC_PCM_BYTES,
+  MAX_MIC_SAMPLE_RATE,
+  micAudioStreamLost,
+  MIN_MIC_SAMPLE_RATE,
+  ownsMicAudioStream,
+  writeMicAudio,
+} from "../mic-frames";
+
+const owners: symbol[] = [];
+const servers: net.Server[] = [];
+const peers: net.Socket[] = [];
+const socketPaths: string[] = [];
+
+function owner(): symbol {
+  const value = Symbol("mic-test-owner");
+  owners.push(value);
+  return value;
+}
+
+function pcmChunk(samples: number, fillValue = 0x1234): Buffer {
+  const buf = Buffer.allocUnsafe(samples * 2);
+  for (let i = 0; i < samples; i++) {
+    buf.writeInt16LE(fillValue, i * 2);
+  }
+  return buf;
+}
+
+async function until(check: () => boolean, timeout = 1500): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("mic transport condition timed out");
+    await Bun.sleep(5);
+  }
+}
+
+async function helper(connected: (socket: net.Socket) => void): Promise<string> {
+  const udid = randomUUID().toUpperCase();
+  const path = micHelperSocketFile(udid);
+  mkdirSync(dirname(path), { recursive: true });
+  rmSync(path, { force: true });
+  socketPaths.push(path);
+  const server = net.createServer((socket) => {
+    peers.push(socket);
+    connected(socket);
+  });
+  servers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+  return udid;
+}
+
+function parseFramedChunks(bytes: Buffer): Buffer[] {
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  while (offset + 4 <= bytes.length) {
+    const len = bytes.readUInt32BE(offset);
+    if (offset + 4 + len > bytes.length) break;
+    chunks.push(bytes.subarray(offset + 4, offset + 4 + len));
+    offset += 4 + len;
+  }
+  return chunks;
+}
+
+afterEach(async () => {
+  for (const value of owners.splice(0)) closeMicAudioStreams(value);
+  for (const socket of peers.splice(0)) socket.destroy();
+  await Promise.all(
+    servers
+      .splice(0)
+      .map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+  );
+  for (const path of socketPaths.splice(0)) rmSync(path, { force: true });
+});
+
+test("accepts a split handshake, queues PCM during handshake, and flushes length-prefixed chunks", async () => {
+  let peer: net.Socket | undefined;
+  let handshake = "";
+  const received: Buffer[] = [];
+  const udid = await helper((socket) => {
+    peer = socket;
+    socket.once("data", (chunk) => {
+      handshake = chunk.toString();
+      socket.write('{"ok":');
+      socket.on("data", (data: Buffer) => received.push(data));
+    });
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+  const first = pcmChunk(8, 100);
+  const second = pcmChunk(8, 200);
+  expect(writeMicAudio(udid, 48_000, first, sender)).toBe(true);
+  await until(() => handshake.length > 0);
+  expect(JSON.parse(handshake)).toEqual({ action: "audio", sampleRate: 48_000, channels: 1 });
+  expect(writeMicAudio(udid, 48_000, second, sender)).toBe(true);
+  expect(received).toHaveLength(0);
+
+  peer!.write('true,"audio":true}\n');
+  await until(() => Buffer.concat(received).length >= 2 * (4 + first.length));
+  const chunks = parseFramedChunks(Buffer.concat(received));
+  expect(chunks).toHaveLength(2);
+  expect(chunks[0]!.equals(first)).toBe(true);
+  expect(chunks[1]!.equals(second)).toBe(true);
+});
+
+test("changing sampleRate closes the old socket and reopens with a fresh handshake", async () => {
+  const handshakes: Array<Record<string, unknown>> = [];
+  const sockets: net.Socket[] = [];
+  const receivedByConn: Buffer[][] = [];
+
+  const udid = await helper((socket) => {
+    sockets.push(socket);
+    const bucket: Buffer[] = [];
+    receivedByConn.push(bucket);
+    socket.once("data", (chunk) => {
+      handshakes.push(JSON.parse(chunk.toString()) as Record<string, unknown>);
+      socket.write('{"ok":true,"audio":true}\n');
+      socket.on("data", (data: Buffer) => bucket.push(data));
+    });
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+
+  const chunk44k = pcmChunk(16, 441);
+  expect(writeMicAudio(udid, 44_100, chunk44k, sender)).toBe(true);
+  await until(() => Buffer.concat(receivedByConn[0] ?? []).length >= 4 + chunk44k.length);
+  expect(handshakes[0]).toEqual({ action: "audio", sampleRate: 44_100, channels: 1 });
+
+  const chunk48k = pcmChunk(16, 480);
+  expect(writeMicAudio(udid, 48_000, chunk48k, sender)).toBe(true);
+  await until(() => sockets.length === 2);
+  await until(() => sockets[0]!.destroyed);
+  await until(() => Buffer.concat(receivedByConn[1] ?? []).length >= 4 + chunk48k.length);
+
+  // A subsequent write after the old socket's close must reuse the replacement stream.
+  const second48k = pcmChunk(16, 481);
+  expect(writeMicAudio(udid, 48_000, second48k, sender)).toBe(true);
+  await until(
+    () =>
+      Buffer.concat(receivedByConn[1] ?? []).length >= 4 + chunk48k.length + 4 + second48k.length,
+  );
+
+  expect(sockets).toHaveLength(2);
+  expect(handshakes[1]).toEqual({ action: "audio", sampleRate: 48_000, channels: 1 });
+  const received48k = parseFramedChunks(Buffer.concat(receivedByConn[1]!));
+  expect(received48k).toHaveLength(2);
+  expect(received48k[0]!.equals(chunk48k)).toBe(true);
+  expect(received48k[1]!.equals(second48k)).toBe(true);
+});
+
+test("rejects empty, odd-byte, oversized, and invalid-sampleRate chunks without opening the helper socket", async () => {
+  let connections = 0;
+  const udid = await helper((socket) => {
+    connections++;
+    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+
+  expect(writeMicAudio(udid, 48_000, Buffer.alloc(0), sender)).toBe(false);
+  expect(writeMicAudio(udid, 48_000, Buffer.alloc(3), sender)).toBe(false);
+  expect(writeMicAudio(udid, 48_000, Buffer.alloc(MAX_MIC_PCM_BYTES + 2), sender)).toBe(false);
+  expect(writeMicAudio(udid, MIN_MIC_SAMPLE_RATE - 1, pcmChunk(8), sender)).toBe(false);
+  expect(writeMicAudio(udid, MAX_MIC_SAMPLE_RATE + 1, pcmChunk(8), sender)).toBe(false);
+  expect(writeMicAudio(udid, 48_000.5, pcmChunk(8), sender)).toBe(false);
+  expect(writeMicAudio(udid, Number.NaN, pcmChunk(8), sender)).toBe(false);
+  await Bun.sleep(50);
+  expect(connections).toBe(0);
+
+  expect(writeMicAudio(udid, 48_000, Buffer.alloc(MAX_MIC_PCM_BYTES, 1), sender)).toBe(true);
+  await until(() => connections === 1);
+  expect(connections).toBe(1);
+});
+
+test("queues normal chunks during backpressure and flushes in FIFO order on drain", async () => {
+  let peer: net.Socket | undefined;
+  const received: Buffer[] = [];
+  let handshakeDone = false;
+
+  const udid = await helper((socket) => {
+    peer = socket;
+    socket.once("data", () => {
+      socket.write('{"ok":true,"audio":true}\n');
+      handshakeDone = true;
+      socket.on("data", (data: Buffer) => received.push(data));
+      socket.pause();
+    });
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+
+  // Fill kernel + stream write buffer so socket enters draining mode.
+  const filler = pcmChunk(128 * 1024, 1); // 256 KiB (MAX_MIC_PCM_BYTES)
+  expect(writeMicAudio(udid, 48_000, filler, sender)).toBe(true);
+  await until(() => handshakeDone);
+  await Bun.sleep(20);
+  for (let i = 0; i < 8; i++) {
+    expect(writeMicAudio(udid, 48_000, filler, sender)).toBe(true);
+  }
+
+  // Push small marked chunks while draining; they should queue in FIFO order without dropping.
+  const markers = [11, 22, 33, 44].map((v) => pcmChunk(1024, v)); // 4 * 2 KiB = 8 KiB
+  for (const marker of markers) {
+    expect(writeMicAudio(udid, 48_000, marker, sender)).toBe(true);
+  }
+
+  peer!.resume();
+  const expectedTail = markers.length * (4 + markers[0]!.length);
+  await until(() => {
+    const chunks = parseFramedChunks(Buffer.concat(received));
+    return chunks.length >= markers.length && chunks.at(-1)!.readInt16LE(0) === 44;
+  }, 5000);
+
+  const chunks = parseFramedChunks(Buffer.concat(received));
+  const tailValues = chunks.slice(-markers.length).map((c) => c.readInt16LE(0));
+  expect(tailValues).toEqual([11, 22, 33, 44]);
+  expect(Buffer.concat(received).length).toBeGreaterThanOrEqual(expectedTail);
+  expect(peer!.destroyed).toBe(false);
+});
+
+test("drops oldest queued chunks when pending buffer overflows during handshake", async () => {
+  let peer: net.Socket | undefined;
+  let handshakeSeen = false;
+  const received: Buffer[] = [];
+
+  const udid = await helper((socket) => {
+    peer = socket;
+    socket.once("data", () => {
+      handshakeSeen = true;
+      socket.on("data", (data: Buffer) => received.push(data));
+    });
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+
+  // Each chunk is 16 KiB (8192 samples). Queueing 6 chunks = 96 KiB > 64 KiB cap,
+  // so the oldest 2 chunks (values 1 and 2) must be dropped and 3, 4, 5, 6 preserved.
+  for (let i = 1; i <= 6; i++) {
+    expect(writeMicAudio(udid, 48_000, pcmChunk(8192, i), sender)).toBe(true);
+  }
+  await until(() => handshakeSeen);
+  peer!.write('{"ok":true,"audio":true}\n');
+
+  await until(() => parseFramedChunks(Buffer.concat(received)).length >= 4, 3000);
+  await Bun.sleep(30);
+  const values = parseFramedChunks(Buffer.concat(received)).map((c) => c.readInt16LE(0));
+  expect(values).toEqual([3, 4, 5, 6]);
+});
+
+test("keeps a single chunk larger than MAX_PENDING_BYTES by dropping older queued chunks", async () => {
+  let peer: net.Socket | undefined;
+  let handshakeSeen = false;
+  const received: Buffer[] = [];
+
+  const udid = await helper((socket) => {
+    peer = socket;
+    socket.once("data", () => {
+      handshakeSeen = true;
+      socket.on("data", (data: Buffer) => received.push(data));
+    });
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+
+  const older = pcmChunk(1024, 1);
+  const oversizedPending = pcmChunk(40 * 1024, 9); // 80 KiB > 64 KiB pending cap, <= 256 KiB max chunk
+  expect(writeMicAudio(udid, 48_000, older, sender)).toBe(true);
+  expect(writeMicAudio(udid, 48_000, oversizedPending, sender)).toBe(true);
+
+  await until(() => handshakeSeen);
+  peer!.write('{"ok":true,"audio":true}\n');
+
+  await until(() => Buffer.concat(received).length >= 4 + oversizedPending.length, 3000);
+  await Bun.sleep(30);
+  const chunks = parseFramedChunks(Buffer.concat(received));
+  expect(chunks).toHaveLength(1);
+  expect(chunks[0]!.length).toBe(oversizedPending.length);
+  expect(chunks[0]!.readInt16LE(0)).toBe(9);
+});
+
+test("a helper that stops reading is dropped at the idle deadline while audio chunks keep coming", async () => {
+  let connections = 0;
+  const udid = await helper((socket) => {
+    connections++;
+    socket.once("data", () => {
+      socket.write('{"ok":true,"audio":true}\n');
+      socket.pause();
+    });
+  });
+
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+  const large = Buffer.alloc(MAX_MIC_PCM_BYTES, 1);
+  // Queue a full 256 KiB chunk that flushes once the paused peer answers the handshake, putting
+  // the socket into draining=true so subsequent chunks queue instead of refreshing idle.
+  writeMicAudio(udid, 48_000, large, sender);
+
+  const small = pcmChunk(480, 7);
+  const sending = setInterval(() => writeMicAudio(udid, 48_000, small, sender), 100);
+  try {
+    // Must reconnect once the idle timeout drops the hung socket (~10s), even though writes keep arriving.
+    await until(() => connections > 1, 13_000);
+  } finally {
+    clearInterval(sending);
+  }
+}, 16_000);
+
+test("old owner teardown cannot disconnect a replacement stream", async () => {
+  let connections = 0;
+  let latest: net.Socket | undefined;
+  const udid = await helper((socket) => {
+    connections++;
+    latest = socket;
+    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+  });
+
+  const first = owner();
+  const second = owner();
+  const chunk = pcmChunk(32, 5);
+
+  claimMicAudioStream(udid, first);
+  expect(writeMicAudio(udid, 48_000, chunk, first)).toBe(true);
+  await until(() => connections === 1);
+
+  claimMicAudioStream(udid, second);
+  expect(writeMicAudio(udid, 48_000, chunk, second)).toBe(true);
+  await until(() => connections === 2);
+
+  for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, first)).toBe(false);
+  closeMicAudioStreams(first);
+  closeMicAudioStream(udid, first);
+  await Bun.sleep(20);
+  expect(ownsMicAudioStream(udid, second)).toBe(true);
+  expect(writeMicAudio(udid, 48_000, chunk, second)).toBe(true);
+  expect(connections).toBe(2);
+  expect(latest!.destroyed).toBe(false);
+
+  closeMicAudioStream(udid, second);
+  await until(() => latest!.destroyed);
+  expect(writeMicAudio(udid, 48_000, chunk, second)).toBe(false);
+});
+
+test("normalizes mixed-case UDIDs across claim, ownership, write, lost, and close", async () => {
+  let connections = 0;
+  const received: Buffer[] = [];
+  const upper = await helper((socket) => {
+    connections++;
+    socket.once("data", () => {
+      socket.write('{"ok":true,"audio":true}\n');
+      socket.on("data", (data: Buffer) => received.push(data));
+    });
+  });
+  const lower = upper.toLowerCase();
+  const sender = owner();
+  const chunk = pcmChunk(16, 99);
+
+  claimMicAudioStream(lower, sender);
+  expect(ownsMicAudioStream(upper, sender)).toBe(true);
+  expect(ownsMicAudioStream(lower, sender)).toBe(true);
+  expect(micAudioStreamLost(lower)).toBe(false);
+  expect(micAudioStreamLost(upper)).toBe(false);
+
+  expect(writeMicAudio(upper, 48_000, chunk, sender)).toBe(true);
+  expect(writeMicAudio(lower, 48_000, chunk, sender)).toBe(true);
+  await until(() => parseFramedChunks(Buffer.concat(received)).length === 2);
+  expect(connections).toBe(1);
+
+  closeMicAudioStream(upper, sender);
+  expect(ownsMicAudioStream(lower, sender)).toBe(false);
+});
+
+test("rejects a handshake that exceeds its bound", async () => {
+  let peer: net.Socket | undefined;
+  const udid = await helper((socket) => {
+    peer = socket;
+    socket.once("data", () => socket.write(Buffer.alloc(4097, 32)));
+  });
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8), sender)).toBe(true);
+  await until(() => !!peer?.destroyed);
+});
+
+test("closes an incomplete handshake at its deadline", async () => {
+  let peer: net.Socket | undefined;
+  const udid = await helper((socket) => {
+    peer = socket;
+    socket.once("data", () => socket.write('{"ok":'));
+  });
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8), sender)).toBe(true);
+  await until(() => !!peer?.destroyed, 4000);
+}, 5000);
+
+test("unclaimed senders cannot open a stream, and a mid-stream socket close preserves the claim", async () => {
+  let connections = 0;
+  let latest: net.Socket | undefined;
+  const udid = await helper((socket) => {
+    connections++;
+    latest = socket;
+    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+  });
+  const sender = owner();
+  const stranger = owner();
+  const chunk = pcmChunk(8, 12);
+
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
+  await Bun.sleep(20);
+  expect(connections).toBe(0);
+
+  claimMicAudioStream(udid, sender);
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(true);
+  await until(() => connections === 1);
+
+  latest!.destroy();
+  await Bun.sleep(20);
+  expect(writeMicAudio(udid, 48_000, chunk, stranger)).toBe(false);
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(true);
+  await until(() => connections === 2);
+});
+
+test("a helper that refuses the stream marks it lost instead of retrying every chunk", async () => {
+  let handshakes = 0;
+  const udid = await helper((socket) => {
+    socket.once("data", () => {
+      handshakes++;
+      socket.write('{"ok":false,"error":"Select the stream source before sending audio."}\n');
+    });
+  });
+  const sender = owner();
+  const chunk = pcmChunk(8, 3);
+  claimMicAudioStream(udid, sender);
+  expect(micAudioStreamLost(udid)).toBe(false);
+
+  writeMicAudio(udid, 48_000, chunk, sender);
+  await until(() => micAudioStreamLost(udid));
+  for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
+  await Bun.sleep(50);
+  expect(handshakes).toBe(1);
+
+  claimMicAudioStream(udid, owner());
+  expect(micAudioStreamLost(udid)).toBe(false);
+});
+
+test("a non-JSON handshake reply marks the stream lost instead of retrying every chunk", async () => {
+  let handshakes = 0;
+  const udid = await helper((socket) => {
+    socket.once("data", () => {
+      handshakes++;
+      socket.write("not json\n");
+    });
+  });
+  const sender = owner();
+  const chunk = pcmChunk(8, 4);
+  claimMicAudioStream(udid, sender);
+  expect(micAudioStreamLost(udid)).toBe(false);
+
+  writeMicAudio(udid, 48_000, chunk, sender);
+  await until(() => micAudioStreamLost(udid));
+  for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
+  await Bun.sleep(50);
+  expect(handshakes).toBe(1);
+
+  claimMicAudioStream(udid, owner());
+  expect(micAudioStreamLost(udid)).toBe(false);
+});
+
+test("a socket file left by a crashed helper marks the stream lost", async () => {
+  const udid = randomUUID().toUpperCase();
+  const path = micHelperSocketFile(udid);
+  mkdirSync(dirname(path), { recursive: true });
+  rmSync(path, { force: true });
+  const crashed = spawn(
+    process.execPath,
+    [
+      "-e",
+      'require("net").createServer().listen(process.argv[1], () => console.log("ready"))',
+      path,
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  await new Promise((resolve) => crashed.stdout!.once("data", resolve));
+  crashed.kill("SIGKILL");
+  await new Promise((resolve) => crashed.once("exit", resolve));
+  expect(existsSync(path)).toBe(true);
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+  expect(micAudioStreamLost(udid)).toBe(false);
+  try {
+    writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender);
+    await until(() => micAudioStreamLost(udid));
+  } finally {
+    rmSync(path, { force: true });
+  }
+});
+
+test("a non-socket file at the helper socket path marks the stream lost", async () => {
+  const udid = randomUUID().toUpperCase();
+  const path = micHelperSocketFile(udid);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "");
+  const sender = owner();
+  claimMicAudioStream(udid, sender);
+  expect(micAudioStreamLost(udid)).toBe(false);
+  try {
+    writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender);
+    await until(() => micAudioStreamLost(udid));
+  } finally {
+    rmSync(path, { force: true });
+  }
+});
+
+test("a device with no helper socket has lost its stream", () => {
+  expect(micAudioStreamLost(randomUUID())).toBe(true);
+});
+
+test("applyMicActionResult claims on stream enable/switch and closes on disable or non-stream source", () => {
+  const udid = randomUUID();
+  const first = owner();
+  const second = owner();
+
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 1 }, first);
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, null);
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
+  expect(ownsMicAudioStream(udid, first)).toBe(true);
+
+  applyMicActionResult(
+    "mic.switch",
+    { udid: udid.toUpperCase(), source: "stream" },
+    { exitCode: 0 },
+    second,
+  );
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+  expect(ownsMicAudioStream(udid, second)).toBe(true);
+
+  applyMicActionResult("mic.switch", { udid, source: "silence" }, { exitCode: 0 }, first);
+  expect(ownsMicAudioStream(udid, second)).toBe(false);
+
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
+  expect(ownsMicAudioStream(udid, first)).toBe(true);
+
+  applyMicActionResult("mic.disable", { udid }, { exitCode: 0 }, null);
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+});

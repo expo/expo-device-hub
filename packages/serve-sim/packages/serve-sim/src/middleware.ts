@@ -54,6 +54,14 @@ import {
 } from "./capabilities/camera/frames";
 import { readCameraStatus } from "./capabilities/camera/helper";
 import {
+  applyMicActionResult,
+  closeMicAudioStream,
+  closeMicAudioStreams,
+  micAudioStreamLost,
+  ownsMicAudioStream,
+  writeMicAudio,
+} from "./mic-frames";
+import {
   captureRuntime,
   rebootedWithCaptureSince,
   startCaptureForDevice,
@@ -3564,6 +3572,18 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     },
     onCameraClose: closeCameraFrameStreams,
     onCameraStop: closeCameraFrameStream,
+    onMicAudio: (udid, sampleRate, pcm, owner) => {
+      if (!isSimulatorUdid(udid) || (policy && udid.toUpperCase() !== policy.device)) return false;
+      if (!ownsMicAudioStream(udid, owner)) return false;
+      writeMicAudio(udid, sampleRate, pcm, owner);
+      // false tells the viewer to stop; the claim ends on stop, close, or a non-stream source.
+      return !micAudioStreamLost(udid);
+    },
+    onMicClose: closeMicAudioStreams,
+    onMicStop: (udid, owner) => {
+      if (policy && udid.toUpperCase() !== policy.device) return;
+      closeMicAudioStream(udid, owner);
+    },
     serveSimBinPath: serveSimCliPath(),
     get singleDevicePolicy() {
       return policy ?? undefined;
@@ -3571,6 +3591,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     deviceName: bootedDeviceName,
     onActionResult: (action, params, result, owner) => {
       applyCameraActionResult(action, params, result, owner);
+      applyMicActionResult(action, params, result, owner);
       recordActionEvent(action, params, result);
     },
     onSseRequest(path, websocketRequest) {
