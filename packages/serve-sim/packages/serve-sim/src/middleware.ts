@@ -154,7 +154,6 @@ export type SimMiddleware = WebMiddleware & {
 // Injected at build time as a base64-encoded string via `define`
 declare const __PREVIEW_HTML_B64__: string;
 declare const __APP_DROP_WORKER_B64__: string;
-declare const __APP_DROP_CLIENT_B64__: string;
 // Last logged result of a GET /api selection, used to suppress the
 // once-every-poll duplicate debugMw lines (the UI polls /api every ~2s).
 let lastApiLogKey: string | undefined;
@@ -1006,6 +1005,8 @@ export function previewConfigForState(
   gridMemoryEndpoint: string;
   previewEndpoint: string;
   execToken: string;
+  /** This middleware stages uploads and runs `app.install` for browser app drops. */
+  appInstall: true;
   /** Inlined so the first paint has the bezel instead of reflowing into it. */
   chrome: DeviceKitChromeDescriptor | null;
   /** @deprecated Use streamSettings. */
@@ -1052,6 +1053,7 @@ export function previewConfigForState(
     gridMemoryEndpoint: gridApiBase + "/memory",
     previewEndpoint: base === "" ? "/" : base,
     execToken,
+    appInstall: true,
     chrome: bootedDeviceChrome(state.device),
     ...(legacyCodec ? { codec: legacyCodec } : {}),
     ...(streamSettings ? { streamSettings } : {}),
@@ -2177,7 +2179,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return;
     }
 
-    if (url === base + "/app-drop-worker.js" || url === base + "/app-drop-client.js") {
+    if (url === base + "/app-drop-worker.js") {
       if (req.method !== "GET") {
         res.writeHead(405);
         res.end();
@@ -2187,12 +2189,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         "Content-Type": "text/javascript; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      res.end(
-        Buffer.from(
-          url.endsWith("app-drop-client.js") ? __APP_DROP_CLIENT_B64__ : __APP_DROP_WORKER_B64__,
-          "base64",
-        ),
-      );
+      res.end(Buffer.from(__APP_DROP_WORKER_B64__, "base64"));
       return;
     }
 

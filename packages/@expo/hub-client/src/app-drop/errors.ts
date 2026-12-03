@@ -1,6 +1,6 @@
-import { UNSUPPORTED_INSTALL_FORMAT } from "../../app-install-format";
-import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "./app-drop-folder";
-import type { DropKind } from "./drop";
+import { UNSUPPORTED_INSTALL_FORMAT } from "./format";
+import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "./folder";
+import type { DropKind } from "./upload";
 
 /** The message for a dropped file that is not media, an app folder, or an app archive. */
 export const UNSUPPORTED_DROP = "Unsupported file type";

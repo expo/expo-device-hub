@@ -10,7 +10,9 @@ test("the worker client propagates failures and cleans up cancelled uploads", as
 }, 15000);
 
 test("the real packing worker preserves files and only emits chunks when pulled", async () => {
-  const worker = new Worker(new URL("../client/utils/app-drop-worker.ts", import.meta.url).href);
+  const worker = new Worker(
+    new URL("../../../../../@expo/hub-client/src/app-drop/worker.ts", import.meta.url).href,
+  );
   const inbox: MessageEvent[] = [];
   let wake: (() => void) | undefined;
   worker.onmessage = (event) => {

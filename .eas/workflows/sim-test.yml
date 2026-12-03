@@ -8,6 +8,8 @@ on:
     if: ${{ !github.event.pull_request.draft || contains(toJSON(github.event.pull_request.labels), 'ci-ready') }}
     paths:
       - packages/serve-sim/**
+      # serve-sim bundles HubClient's shared app drop code into its preview and host.
+      - packages/@expo/hub-client/src/app-drop/**
       # @ref LLP 0014#when-ci-runs — vendor-layout regression exercises these Hub files
       - packages/expo-device-hub/scripts/vendor.ts
       - packages/expo-device-hub/package.json

@@ -7,7 +7,7 @@ import type { UploadToast } from "../hooks/use-upload-toasts";
 import { browserMayAllow, takeFramePermissionGrant } from "../utils/frame-permission";
 import { copyTextToClipboard } from "../utils/share-link";
 import { installToastHoverGuard } from "../utils/toast-hover";
-import { describeUploadError } from "../utils/upload-error";
+import { describeUploadError } from "../../../../../../@expo/hub-client/src/app-drop/errors";
 
 const INPUT_SOCKET_ERROR_TOAST_ID = "simulator-input-error";
 

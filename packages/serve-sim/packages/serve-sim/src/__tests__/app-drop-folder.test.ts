@@ -2,9 +2,9 @@ import { beforeEach, expect, mock, test } from "bun:test";
 import { untar, TarTypeFlag } from "multitars";
 import {
   APP_FOLDER_UNREADABLE,
-  packAppFolder,
   type AppFolderEntry,
-} from "../client/utils/app-drop-folder";
+} from "../../../../../@expo/hub-client/src/app-drop/folder";
+import { packAppFolder } from "../../../../../@expo/hub-client/src/app-drop/archive";
 
 const calls: Array<{ action: string; params: Record<string, unknown> }> = [];
 let failure: string | undefined;

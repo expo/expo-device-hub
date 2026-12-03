@@ -105,7 +105,8 @@ import {
   mergeIosEventLogPayload,
 } from "./ios-events";
 import { hostUiRequest, runHostAction } from "./exec-ws";
-import { createAppInstallBackend } from "./app-drop-client";
+import { createAppInstallBackend } from "./app-drop/client";
+import { startBundledAppDropWorker } from "./app-drop/bundled-worker";
 import {
   applyIosAppState,
   fetchIosAppIcon,
@@ -387,6 +388,8 @@ interface ResolvedConfig {
   inputPaste: boolean;
   /** The helper answers `WS_MSG_INPUT_BARRIER` by request ID; an older one only without one. */
   inputCopy: boolean;
+  /** The middleware stages uploads and runs `app.install`; an older one has no app drops. */
+  appInstall: boolean;
   device: string | null;
   pid: number | null;
   /** Middleware exec-ws URL used for logs, events, metrics, and UI requests. */
@@ -426,6 +429,7 @@ interface PreviewApi {
   inputAdmission?: boolean;
   inputPaste?: boolean;
   inputCopy?: boolean;
+  appInstall?: boolean;
   device?: string;
   pid?: number;
   basePath?: string;
@@ -1536,6 +1540,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         inputAdmission: c.inputAdmission === true,
         inputPaste: c.inputPaste === true,
         inputCopy: c.inputCopy === true,
+        appInstall: c.appInstall === true,
         device: c.device ?? null,
         pid: c.pid ?? null,
         configEventsPath: `${basePath}/api/events${targetDevice ? `?device=${encodeURIComponent(targetDevice)}` : ""}`,
@@ -2619,12 +2624,19 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     [execWsUrl, execToken, socketProtocols, controlSocket],
   );
 
+  // Installs open their own connection, so switching devices cannot end one.
+  const appInstallSupported = config?.appInstall === true;
+  const createAppDropWorkerRef = useRef(options.createAppDropWorker);
+  createAppDropWorkerRef.current = options.createAppDropWorker;
   const appInstall = useMemo(
     () =>
-      runAction && execWsUrl && execToken && deviceUdid
-        ? createAppInstallBackend(execWsUrl, execToken, deviceUdid, runAction)
+      appInstallSupported && execWsUrl && execToken && deviceUdid
+        ? createAppInstallBackend(execWsUrl, execToken, deviceUdid, {
+            protocols: socketProtocols,
+            createWorker: () => (createAppDropWorkerRef.current ?? startBundledAppDropWorker)(),
+          })
         : null,
-    [runAction, execWsUrl, execToken, deviceUdid],
+    [appInstallSupported, execWsUrl, execToken, deviceUdid, socketProtocols],
   );
 
   const locationBackend = useMemo<DeviceLocationBackend | null>(() => {
