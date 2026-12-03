@@ -477,6 +477,18 @@ export function eventLogEventForAction(
         summary: `Camera ${action.slice("camera.".length)}`,
         details,
       };
+    case "mic.enable":
+    case "mic.switch":
+    case "mic.disable":
+      return {
+        device,
+        source: "exec",
+        kind: "mic",
+        action: "toggle",
+        status,
+        summary: `Mic ${action.slice("mic.".length)}`,
+        details,
+      };
     case "home.watch":
     case "home.springboard":
       return {
