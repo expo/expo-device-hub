@@ -14,8 +14,10 @@
 //
 // Env (applied by the loader from the capability record):
 //   SIMMIC_SHM_NAME=<name>      ring name (default /dev.expo.serve-sim.mic).
-//   SIMMIC_INPUT=fake|replace   force the strategy (default: from the
-//                               Simulator's selected input device).
+//   SIMMIC_INPUT=replace|fake   force the strategy (default: from the
+//                               Simulator's selected input device). fake
+//                               gives way to replace, with a log line, when
+//                               the selected input device is a real mic.
 //   SIMMIC_SOURCE=tone          built-in sine instead of the ring (diagnostics);
 //   SIMMIC_TONE_HZ=<hz>         its frequency (default 440).
 //   SIMMIC_LOG=<path>|1         log to a file, or to stderr with 1.
@@ -41,8 +43,6 @@
 #define OWNER_ENV "_SIMMIC_INJECTOR_PID"
 
 static int g_log_fd = -1;
-
-int simmic_log_enabled(void) { return g_log_fd >= 0; }
 
 void simmic_log(const char *fmt, ...) {
   if (g_log_fd < 0) return;

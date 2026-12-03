@@ -37,7 +37,7 @@ xcrun --sdk iphonesimulator clang \
     -isysroot "$SDK" \
     -dynamiclib \
     -O2 \
-    -Wall -Wextra -Werror \
+    -Wall -Wextra -Werror -Wconversion -Wshadow \
     "${UNDEFINED[@]}" \
     -Wl,-exported_symbol,_simmic_get_hook_health \
     -install_name "@rpath/libSimMicInjector.dylib" \

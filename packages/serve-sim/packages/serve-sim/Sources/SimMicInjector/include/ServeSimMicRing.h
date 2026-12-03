@@ -17,6 +17,12 @@
 // after the helper was killed). They drop old samples when `streamGen` or
 // `ownerPid` changes.
 //
+// A reader that copies samples checks them afterwards, like a seqlock read:
+// an acquire fence, then `writeFrame` and `streamGen` again. If the writer
+// passed the copied frames (writeFrame - SIMMIC_CAPACITY_FRAMES > first
+// frame read) or the stream changed, the copy may be torn and the reader
+// discards it.
+//
 // Cache line 2 is the only part that readers write: hook-health telemetry,
 // updated with atomic OR and add operations only.
 
@@ -85,6 +91,9 @@ typedef struct {
 _Static_assert(offsetof(SimMicRingHeader, writeFrame) == 64, "writeFrame must be at offset 64");
 _Static_assert(offsetof(SimMicRingHeader, hookFlags) == 128, "hookFlags must be at offset 128");
 _Static_assert(sizeof(SimMicRingHeader) <= SIMMIC_SAMPLES_OFFSET, "SimMicRingHeader overflows samples offset");
+// Readers in other processes use the 64-bit atomics in shared memory, so
+// they must not fall back to a process-local lock.
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "64-bit atomics must be lock-free");
 
 static inline int16_t *SimMicRingSamples(SimMicRingHeader *h) {
   return (int16_t *)((char *)h + SIMMIC_SAMPLES_OFFSET);
