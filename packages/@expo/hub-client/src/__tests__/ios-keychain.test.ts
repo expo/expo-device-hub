@@ -79,9 +79,16 @@ describe("setIosKeychainValues", () => {
     expect(await setIosKeychainValues(run, UDID, APP, { a: "1" })).toEqual(failed);
   });
 
-  test("returns a write the app applies at its next launch", async () => {
+  test("preserves an unconfirmed result from an earlier preview", async () => {
     const { run } = fakeRun(reply({ applied: false }));
     expect(await setIosKeychainValues(run, UDID, APP, { a: "1" })).toEqual({ applied: false });
+  });
+
+  test("surfaces the current preview's refusal when the app is closed", async () => {
+    const { run } = fakeRun(reply("", 1, `App ${APP} did not answer. Open it and retry.`));
+    await expect(setIosKeychainValues(run, UDID, APP, { a: "1" })).rejects.toThrow(
+      "Open it and retry.",
+    );
   });
 
   test("rejects with serve-sim's last error line", async () => {
