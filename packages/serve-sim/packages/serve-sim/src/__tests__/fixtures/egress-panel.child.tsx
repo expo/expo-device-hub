@@ -134,11 +134,15 @@ test("reopening and focusing refresh the selected policy without overlapping a c
     await reply(1, { available: true, enabled: true });
     expect(toggle().props["aria-checked"]).toBe(true);
 
-    await act(async () => browser.dispatchEvent(new Event("focus")));
+    await act(async () => {
+      browser.dispatchEvent(new Event("focus"));
+    });
     expect(calls[2]).toMatchObject({ action: "egress.status", params: { udid } });
     await reply(2, { available: true, enabled: false });
     await act(async () => toggle().props.onClick());
-    await act(async () => browser.dispatchEvent(new Event("focus")));
+    await act(async () => {
+      browser.dispatchEvent(new Event("focus"));
+    });
     expect(calls).toHaveLength(4);
     await reply(3, { available: true, enabled: true });
     await reply(4, { available: true, enabled: true });
