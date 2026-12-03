@@ -25,7 +25,7 @@ const SOFTWARE_RENDERERS: ReadonlyArray<readonly [RegExp, string]> = [
 
 function initializedVulkan(dump: string): boolean {
   return (
-    /^[\t ]*-+RE Vulkan-+[\t ]*\r?$/m.test(dump) &&
+    /^[\t ]*-+RE Vulkan(?: \((?:Ganesh|Graphite)\))?-+[\t ]*\r?$/m.test(dump) &&
     /^[\t ]*Vulkan device initialized:[\t ]*1[\t ]*\r?$/m.test(dump)
   );
 }

@@ -93,6 +93,14 @@ describe("parseAndroidRenderer", () => {
       "Vulkan device initialized: 1",
       "vulkan_renderengine: true",
       VULKAN_DUMP.replace("initialized: 1", "initialized: 0"),
+      VULKAN_DUMP.replace("RE Vulkan", "RE Vulkan (Ganesh)").replace(
+        "initialized: 1",
+        "initialized: 0",
+      ),
+      VULKAN_DUMP.replace("RE Vulkan", "RE Vulkan (Graphite)").replace(
+        "initialized: 1",
+        "initialized: 0",
+      ),
       " ------------RE Vulkan----------\n Vulkan protected device initialized: 1\n",
     ]) {
       expect(parseAndroidRenderer(output, vkjson())).toBeNull();
@@ -158,19 +166,23 @@ describe("readAndroidRenderer", () => {
     expect(read.error).not.toBeNull();
   });
 
-  test("reads Vulkan properties only for the selected device's initialized compositor", async () => {
-    const adbPath = fakeAdb(`
+  test.each(["RE Vulkan", "RE Vulkan (Ganesh)", "RE Vulkan (Graphite)"])(
+    "reads Vulkan properties for the selected device's initialized %s compositor",
+    async (header) => {
+      const surfaceFlinger = VULKAN_DUMP.replace("RE Vulkan", header);
+      const adbPath = fakeAdb(`
       if (process.argv[2] !== "-s" || process.argv[3] !== "emulator-5556") process.exit(1);
       const command = process.argv.slice(4).join(" ");
-      if (command === "shell dumpsys SurfaceFlinger") console.log(${JSON.stringify(VULKAN_DUMP)});
+      if (command === "shell dumpsys SurfaceFlinger") console.log(${JSON.stringify(surfaceFlinger)});
       else if (command === "shell cmd gpu vkjson") console.log(${JSON.stringify(vkjson())});
       else process.exit(1);
     `);
-    expect(await readAndroidRenderer("emulator-5556", { adbPath })).toEqual({
-      value: { renderer: "Apple M2", name: "Apple M2", software: false },
-      error: null,
-    });
-  });
+      expect(await readAndroidRenderer("emulator-5556", { adbPath })).toEqual({
+        value: { renderer: "Apple M2", name: "Apple M2", software: false },
+        error: null,
+      });
+    },
+  );
 
   test("does not substitute GLES when the active Vulkan properties command fails", async () => {
     const adbPath = fakeAdb(`
