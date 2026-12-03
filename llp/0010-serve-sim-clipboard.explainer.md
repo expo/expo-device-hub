@@ -16,6 +16,10 @@ The Clipboard implementation lives in `src/capabilities/clipboard/`, exposed thr
 its `index.ts`. The entry point exports the definition/session factory, read/write,
 Copy/Paste and shortcut APIs, with their existing errors and types. Implementation
 files import sibling leaves directly; there are no old root forwarding files.
+The host action dispatcher imports only the pasteboard and copy leaves for
+input validation, writes and error handling. Its read action loads the reader
+on demand so loading unrelated actions does not pull in foreground-app lookup
+[observed: `src/host-actions.ts`].
 The generic `src/capabilities/runtime/session.ts` owns setup, retry and disposal
 policy. `clipboard/session.ts` supplies host operations and registers exit cleanup
 only after setup ownership is acquired. Importing the module or constructing an

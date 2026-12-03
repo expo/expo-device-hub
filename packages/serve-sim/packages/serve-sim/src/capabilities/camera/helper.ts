@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
 import { existsSync, readFileSync, unlinkSync } from "fs";
 import { join } from "path";
-import { stateDir } from "../../state";
+import { stateDir } from "../../state-paths";
 
 export function cameraStateDir(): string {
   return join(stateDir(), "simcam");

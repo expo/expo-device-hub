@@ -51,6 +51,10 @@ concrete Simulator boot-inheritance policy. Callers import these modules directl
 the registry, armed-device set, pending-update
 set, state filenames and lock namespace each have one implementation
 [confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/runtime/`].
+The runtime and host state reader use `src/state-paths.ts` for the same state
+directory and preview filename. The runtime can resolve those paths without
+loading the host's preview discovery and cleanup code [observed: `src/state.ts`,
+`src/capabilities/runtime/{state,lock,config}.ts`].
 
 App launching stays in the host. `src/launch-app.ts` owns its launch, stop and
 URL entry points; `src/app-launch-host.ts` supplies the existing native app operations.
@@ -85,6 +89,8 @@ next layer until the current head has been reviewed and its relevant CI is clear
    `sim-pasteboard*` and `sim-command-shortcut.ts` root files are removed. Actual
    HID dispatch, input turns and HTTP/UI adaptation remain with the host
    [observed: `src/capabilities/clipboard/`, `src/device-session.ts`].
+   The host action dispatcher uses narrow Clipboard imports to keep
+   foreground-app lookup lazy [observed: `src/host-actions.ts`].
 3. **Network Capture:** the full existing implementation lives in
    `capabilities/network-capture/`. Its `index.ts` explicitly exports the existing
    runtime/factory, errors, types and host-facing helpers. Keep implementation in
@@ -96,8 +102,10 @@ next layer until the current head has been reviewed and its relevant CI is clear
    There is one canonical `captureRuntime` instance. Native/Python lookup uses the
    source/bundle/executable anchor; the Python copy source moves, while native
    `Sources/` trees and all build/output paths stay in place. Browser values use
-   the pure `fields.ts`/`store.ts` leaves; other host-facing imports use `index.ts`
-   [confirmed: Gabe Debes, 2026-11-10].
+   the pure `fields.ts`/`store.ts` leaves [confirmed: Gabe Debes, 2026-11-10].
+   Host validation uses the field and upstream parser leaves so it can load
+   without the proxy runtime. Capture operations use `index.ts`
+   [observed: `src/session-configuration.ts`, `src/host-actions.ts`].
 
 Here `capabilities/network-capture` means network capture. Native screen/video capture,
 streaming and recording are separate subsystems and stay outside this module
@@ -108,7 +116,8 @@ streaming and recording are separate subsystems and stay outside this module
    The old root `camera-helper.ts` is removed. The `simcam` state directory, PID
    and bundle records, socket name and protocol, native `Sources/` trees and
    `dist/simcam/` paths stay unchanged. The helper uses the same blocking wait
-   primitive without importing the host HTTP/WebSocket runtime. `source.ts` owns
+   primitive and uses the shared state directory path without loading preview
+   state or the host HTTP/WebSocket runtime. `source.ts` owns
    the existing media detection and source resolution, including extension priority,
    magic-byte fallback, relative file resolution, webcam/default choices and errors.
    `service.ts` owns helper startup/reuse and injected-bundle bookkeeping. CLI parsing,
