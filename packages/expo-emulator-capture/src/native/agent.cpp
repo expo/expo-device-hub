@@ -980,7 +980,8 @@ void Agent::encoderLoop(int role) {
       // one on demand is older than the last encoded frame; consumers need increasing timestamps.
       {
         std::lock_guard<std::mutex> guard(encodeMutex_);
-        if (!state.active || state.generation != generation || pending.generations[role] != generation) continue;
+        if (!state.active || state.generation != generation || pending.generations[role] != generation ||
+            pending.ptsUs <= state.discardThroughPts) continue;
       }
       if (pending.ptsUs <= lastEncodedPts) {
         stats.stale++;
