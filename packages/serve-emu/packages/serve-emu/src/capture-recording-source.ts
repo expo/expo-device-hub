@@ -285,6 +285,11 @@ export async function startCaptureRecordingSource(
       const fromPts = details.fromPts;
       if (details.role !== "recording" || !contentRect || !Number.isSafeInteger(fromPts))
         throw new Error("The capture agent did not configure a recording");
+      if (!isAccepted && displays) {
+        // A refused start must leave the fallback free to choose its own canvas/capabilities.
+        recorder.foldCanvas({ canvas, displays, maxSize: options.encoding.maxSize });
+        recorder.followFold();
+      }
       settleAccepted();
       geometries.push({
         fromPts: BigInt(fromPts as number),
@@ -418,12 +423,6 @@ export async function startCaptureRecordingSource(
         if (!canvas) {
           canvas = captureRecordingCanvas(native, displays, options.encoding.maxSize);
           offsetUs = recorder.monotonicUs() - clockUs;
-          if (displays) {
-            // The fold canvas gives the timeline the closed posture's angles, and an older
-            // client that knows only `followsFold` keeps fold commands free.
-            recorder.foldCanvas({ canvas, displays, maxSize: options.encoding.maxSize });
-            recorder.followFold();
-          }
         }
         socket.write(gpuRoleCommand("recording"));
         socket.write(gpuCanvasCommand(canvas.width, canvas.height));
