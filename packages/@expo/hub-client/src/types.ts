@@ -640,9 +640,12 @@ export interface AppPermission {
   id: string;
   label: string;
   state: AppPermissionState;
+  /** iOS Location grant scope; null means no grant, omitted when scope is unavailable. */
+  locationScope?: "while-using" | "always" | null;
 }
 
-export type AppPermissionAction = "grant" | "revoke";
+/** `grant-always` applies to iOS Location when its scope is available. */
+export type AppPermissionAction = "grant" | "revoke" | "grant-always";
 
 /** The app currently in the foreground on the device. */
 export interface ForegroundApp {
