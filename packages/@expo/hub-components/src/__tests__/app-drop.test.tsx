@@ -1,6 +1,7 @@
 import { expect, test, mock } from "bun:test";
 import { createElement, type DragEvent } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { UNSUPPORTED_INSTALL_FORMAT } from "@expo/hub-client";
 import { useAppDrop } from "../dashboard/AppDrop";
 import { Button } from "../primitives";
 
@@ -39,7 +40,8 @@ test("queues valid apps and rejects invalid folders before the active install fi
     expect(backend.installFile).toHaveBeenCalledTimes(0);
     const content = JSON.stringify(renderer.toJSON());
     expect(content).toContain("Waiting to upload Two.tgz");
-    expect(content).toContain("Drop a Simulator .app folder or .tar.gz/.tgz archive");
+    expect(content).toContain("Photos is not a Simulator app");
+    expect(content).toContain("Drop a Simulator .app folder or a .tar.gz archive.");
     await act(async () => {
       finish();
       await pending;
@@ -145,9 +147,7 @@ test("accepts archives and gives folder guidance without the directory entry API
     expect(backend.installFile).toHaveBeenCalledTimes(1);
     expect(backend.installFile.mock.calls[0][0].name).toBe("Archive.tgz");
     expect(backend.installFolder).toHaveBeenCalledTimes(0);
-    expect(JSON.stringify(renderer.toJSON())).toContain(
-      "Drop a Simulator .app folder or .tar.gz/.tgz archive",
-    );
+    expect(JSON.stringify(renderer.toJSON())).toContain("Folder.app is not a Simulator app");
   } finally {
     await act(async () => renderer?.unmount());
   }
@@ -209,12 +209,56 @@ test("names device builds and .zip archives before any upload", async () => {
       } as unknown as DragEvent);
     });
     const content = JSON.stringify(renderer.toJSON());
-    expect(content).toContain("MyApp.ipa: Simulator installs require");
-    expect(content).toContain("Build.ZIP: Simulator installs require");
-    expect(content).toContain("Device .ipa builds and .zip archives are not supported.");
+    expect(content).toContain("Cannot install MyApp.ipa");
+    expect(content).toContain("This is a device build.");
+    expect(content).toContain("Cannot install Build.ZIP");
+    expect(content).toContain("Zip archives are not supported.");
     expect(content).not.toContain("Use an archive for apps with symlinks");
     expect(backend.installFile).toHaveBeenCalledTimes(0);
     expect(backend.installFolder).toHaveBeenCalledTimes(0);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test("shows the shared install error text for host failures", async () => {
+  const backend = {
+    installFolder: mock(async () => {}),
+    installFile: mock(async (file: File) => {
+      // The host rejects an archive without a gzip header with the format text.
+      if (file.name === "Damaged.tgz") throw new Error(`${UNSUPPORTED_INSTALL_FORMAT}\n`);
+      throw new Error("simctl install failed\nAn error was encountered processing the command");
+    }),
+  };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, true, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: {
+          files: [new File([], "Damaged.tgz"), new File([], "Broken.tgz")],
+          items: [{ kind: "file" }, { kind: "file" }],
+        },
+      } as unknown as DragEvent);
+    });
+    const content = JSON.stringify(renderer.toJSON());
+    expect(content).toContain("Cannot install Damaged.tgz");
+    expect(content).toContain("This file is not a valid .tar.gz archive.");
+    expect(content).not.toContain("Device .ipa builds");
+    expect(content).toContain("Could not install Broken.tgz");
+    // The body shows the first line; the full host output stays in the details.
+    const details = renderer.root.findAllByType("pre").map((node) => node.props.children);
+    expect(details).toEqual([
+      "simctl install failed\nAn error was encountered processing the command",
+    ]);
   } finally {
     await act(async () => renderer?.unmount());
   }

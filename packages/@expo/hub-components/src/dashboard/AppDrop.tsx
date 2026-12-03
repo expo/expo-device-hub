@@ -1,13 +1,20 @@
 import { useRef, useState, type DragEvent } from "react";
 import { VisuallyHidden } from "@radix-ui/react-visually-hidden";
-import type { DeviceClient } from "@expo/hub-client";
+import {
+  APP_FOLDER_GUIDANCE,
+  describeUploadError,
+  isAppArchiveName,
+  isUnsupportedAppArchive,
+  UNSUPPORTED_INSTALL_FORMAT,
+  type DeviceClient,
+  type UploadErrorText,
+} from "@expo/hub-client";
 import { bg, border, Button, radius, text, textSize, CloseIcon } from "../primitives";
 
 const GUIDANCE =
   "Drop a Simulator .app folder or .tar.gz/.tgz archive. Use an archive for apps with symlinks: browsers may leave them out.";
-// Same text as serve-sim's UNSUPPORTED_INSTALL_FORMAT, so the Hub and the preview agree.
-const DEVICE_BUILD =
-  "Simulator installs require a Simulator .app bundle or .tar.gz/.tgz archive. Device .ipa builds and .zip archives are not supported.";
+
+type Notice = { deviceId: string; message: string; done: boolean } & Partial<UploadErrorText>;
 
 export function useAppDrop(
   backend: DeviceClient["appInstall"],
@@ -16,11 +23,17 @@ export function useAppDrop(
 ) {
   const queue = useRef(Promise.resolve());
   const [over, setOver] = useState<string | null>(null);
-  const [messages, setMessages] = useState<
-    Record<string, { deviceId: string; message: string; done: boolean }>
-  >({});
+  const [messages, setMessages] = useState<Record<string, Notice>>({});
   const update = (id: string, message: string, done = false) =>
     setMessages((current) => ({ ...current, [id]: { deviceId, message, done } }));
+  // The same title, body and details as the serve-sim preview's drop errors.
+  const fail = (id: string, name: string, error: string) => {
+    const text = describeUploadError(name, "app", error);
+    setMessages((current) => ({
+      ...current,
+      [id]: { deviceId, message: text.body, done: true, ...text },
+    }));
+  };
   const onDrop = (event: DragEvent) => {
     if (!enabled || !backend || event.dataTransfer.files.length === 0) return;
     event.preventDefault();
@@ -36,12 +49,12 @@ export function useAppDrop(
       const entry = entries[index];
       const id = crypto.randomUUID();
       const folder = !!entry?.isDirectory;
-      if (!folder && /\.(ipa|zip)$/i.test(file.name)) {
-        update(id, `${file.name}: ${DEVICE_BUILD}`, true);
+      if (!folder && isUnsupportedAppArchive(file.name)) {
+        fail(id, file.name, UNSUPPORTED_INSTALL_FORMAT);
         continue;
       }
-      if (folder ? !/\.app$/i.test(entry.name) : !/\.(tar\.gz|tgz)$/i.test(file.name)) {
-        update(id, GUIDANCE, true);
+      if (folder ? !/\.app$/i.test(entry.name) : !isAppArchiveName(file.name)) {
+        fail(id, file.name, APP_FOLDER_GUIDANCE);
         continue;
       }
       update(id, `Waiting to upload ${file.name}…`);
@@ -59,11 +72,7 @@ export function useAppDrop(
           else await backend.installFile(file, progress);
           update(id, `Installed ${file.name}`, true);
         } catch (error) {
-          update(
-            id,
-            `${file.name}: ${error instanceof Error ? error.message : "Installation failed"}`,
-            true,
-          );
+          fail(id, file.name, error instanceof Error ? error.message : "");
         }
       };
       queue.current = queue.current.then(install, install);
@@ -120,7 +129,7 @@ export function useAppDrop(
         >
           {Object.entries(messages)
             .filter(([, notice]) => notice.deviceId === deviceId)
-            .map(([id, { message, done }]) => (
+            .map(([id, { message, done, title, details }]) => (
               <div
                 key={id}
                 style={{
@@ -137,7 +146,14 @@ export function useAppDrop(
                 <span
                   style={{ overflowWrap: "anywhere", maxHeight: 160, overflowY: "auto", flex: 1 }}
                 >
+                  {title && <strong style={{ display: "block" }}>{title}</strong>}
                   {message}
+                  {details && (
+                    <details>
+                      <summary>Details</summary>
+                      <pre style={{ whiteSpace: "pre-wrap", margin: 0 }}>{details}</pre>
+                    </details>
+                  )}
                 </span>
                 {done && (
                   <Button
