@@ -133,7 +133,7 @@ function stubCamera(opts: {
     sendHelperCommand: async (_udid, command) => {
       calls.commands.push(command);
       return (command as { action: string }).action === "status"
-        ? (opts.status ?? { ok: true, source: "placeholder", mirror: "unset" })
+        ? (opts.status ?? { ok: true, protocol: 3, source: "placeholder", mirror: "unset" })
         : { ok: true };
     },
     spawnHelper: (args) => {
@@ -177,4 +177,27 @@ test("rollback leaves a helper that was already running", async () => {
   expect(calls.spawned).toEqual([]);
   await prepared!.rollback?.(new Error("publication failed"));
   expect(calls.stopped).toEqual([]);
+});
+
+test("a running helper without the current protocol is replaced with its feed", async () => {
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, source: "image", arg: "/stub/blue.png", mirror: "on" },
+  });
+  const prepared = await capability.setEnabled({ ...enableImage, options: {} });
+  expect(calls.stopped).toEqual([4000]);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "image", arg: "/stub/blue.png" }]);
+  expect(calls.commands).toContainEqual({ action: "setMirror", mode: "on" });
+  expect(calls.commands.some((c) => (c as { action: string }).action === "switch")).toBe(false);
+  // The replacement belongs to this enable, so a failed publication stops it.
+  calls.stopped.length = 0;
+  await prepared!.rollback!(new Error("publication failed"));
+  expect(calls.stopped).toEqual([5000]);
+});
+
+test("a running helper with the current protocol is reused", async () => {
+  const { capability, calls } = stubCamera({ alivePid: 4000 });
+  await capability.setEnabled({ ...enableImage, options: {} });
+  expect(calls.stopped).toEqual([]);
+  expect(calls.spawned).toEqual([]);
 });

@@ -240,6 +240,27 @@ const defaultDeps: CameraRuntimeDeps = {
   stopHelper: stopExistingHelper,
 };
 
+/** The shm header version, SIMCAM_SHM_VERSION in SimCamShared.h. The helper reports it as `protocol`. */
+const CAMERA_HELPER_PROTOCOL = 3;
+const MIRROR_MODES = new Set(["auto", "on", "off"]);
+
+/** The feed a running helper reports, so a replacement helper can carry it over. */
+interface CurrentFeed {
+  source: ResolvedSource | null;
+  mirror?: string;
+}
+
+function currentFeed(status: CameraHelperReply): CurrentFeed {
+  const kind = status.source;
+  return {
+    source:
+      kind && kind !== "none"
+        ? { kind: kind as CamSourceKind, ...(status.arg ? { arg: status.arg } : {}) }
+        : null,
+    ...(status.mirror && MIRROR_MODES.has(status.mirror) ? { mirror: status.mirror } : {}),
+  };
+}
+
 /** `spawnedPid` is the helper this call started, or null when it reused a running one. */
 async function ensureHelperWithSource(
   deps: CameraRuntimeDeps,
@@ -250,36 +271,59 @@ async function ensureHelperWithSource(
   },
 ): Promise<{ shmName: string; spawnedPid: number | null }> {
   const shmName = shmNameForUdid(opts.udid);
-  const sockPath = helperSocketFile(opts.udid);
+  let source = opts.source;
+  let mirror: string | undefined;
   if (deps.isHelperAlive(opts.udid)) {
-    let source = opts.source;
-    // Enabling without a source joins the feed another session picked, unless a failed switch left none.
-    if (!source) {
-      const status = await deps.sendHelperCommand(opts.udid, { action: "status" });
-      if (status.source !== "none") return { shmName, spawnedPid: null };
-      source = { kind: "placeholder" };
+    const status = await deps.sendHelperCommand(opts.udid, { action: "status" });
+    const current = currentFeed(status);
+    if (status.protocol === CAMERA_HELPER_PROTOCOL) {
+      // Enabling without a source joins the feed another session picked, unless a failed switch left none.
+      if (!source) {
+        if (current.source) return { shmName, spawnedPid: null };
+        source = { kind: "placeholder" };
+      }
+      // Hot-swap source via control socket — no relaunch needed.
+      const reply = await deps.sendHelperCommand(opts.udid, {
+        action: "switch",
+        source: source.kind,
+        arg: source.arg,
+      });
+      if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
+      return { shmName, spawnedPid: null };
     }
-    // Hot-swap source via control socket — no relaunch needed.
-    const reply = await deps.sendHelperCommand(opts.udid, {
-      action: "switch",
-      source: source.kind,
-      arg: source.arg,
-    });
-    if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
-    return { shmName, spawnedPid: null };
+    // A helper from an earlier release writes a header the injector rejects. Replace it, keeping its feed.
+    source ??= current.source;
+    mirror = current.mirror;
   }
-  // Need to start a fresh helper. Pre-emptively reap any stale state.
-  deps.stopHelper(opts.udid);
-  const helper = (!opts.forceBuild && deps.locateHelper()) || deps.buildHelper();
-  const source = opts.source ?? { kind: "placeholder" };
-  const spawnedPid = deps.spawnHelper({
-    udid: opts.udid,
-    helperBin: helper,
-    shmName,
-    socketPath: sockPath,
-    source: source.kind,
-    arg: source.arg,
+  return replaceHelper(deps, opts.udid, shmName, {
+    source: source ?? { kind: "placeholder" },
+    mirror,
+    helperBin: (!opts.forceBuild && deps.locateHelper()) || deps.buildHelper(),
   });
+}
+
+/** Stops any helper on `udid` and starts `helperBin` with the given feed. */
+async function replaceHelper(
+  deps: CameraRuntimeDeps,
+  udid: string,
+  shmName: string,
+  feed: { source: ResolvedSource; mirror?: string; helperBin: string },
+): Promise<{ shmName: string; spawnedPid: number }> {
+  // Checks the PID still runs the helper binary before any signal, and reaps stale files.
+  deps.stopHelper(udid);
+  const spawnedPid = deps.spawnHelper({
+    udid,
+    helperBin: feed.helperBin,
+    shmName,
+    socketPath: helperSocketFile(udid),
+    source: feed.source.kind,
+    arg: feed.source.arg,
+  });
+  if (feed.mirror) {
+    try {
+      await deps.sendHelperCommand(udid, { action: "setMirror", mode: feed.mirror });
+    } catch {} // non-fatal; the injector falls back to its env or default
+  }
   return { shmName, spawnedPid };
 }
 

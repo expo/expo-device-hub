@@ -274,7 +274,7 @@ describeIf("SimCameraHelper shm probe", () => {
     try {
       const header = readHeader(handle.buffer);
       expect(header.magic).toBe(SIMCAM_MAGIC);
-      expect(header.version).toBeGreaterThanOrEqual(1);
+      expect(header.version).toBe(3);
       expect(header.width).toBe(DEFAULT_WIDTH);
       expect(header.height).toBe(DEFAULT_HEIGHT);
       expect(header.pixelFormat).toBe(SIMCAM_PIXEL_BGRA);
@@ -350,6 +350,8 @@ describeIf("SimCameraHelper shm probe", () => {
     const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
     expect(status.ok).toBe(true);
     expect(typeof status.source).toBe("string");
+    // serve-sim replaces a running helper that reports another protocol.
+    expect(status.protocol).toBe(3);
 
     const swapped = await sendHelperCommand(SOCKET_PATH, {
       action: "switch",

@@ -674,6 +674,8 @@ static dispatch_source_t gAcceptSource;
 
 static NSData *EncodeReply(NSDictionary *dict) {
     NSMutableDictionary *m = dict.mutableCopy;
+    // serve-sim replaces a running helper whose header the injector would reject.
+    m[@"protocol"] = @(SIMCAM_SHM_VERSION);
     if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
     if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
     if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
@@ -849,7 +851,7 @@ static int OpenShm(const char *name) {
     memset(map, 0, size);
     if (!CreateSurfaces()) { close(fd); return -1; }
     gHeader->magic = SIMCAM_SHM_MAGIC;
-    gHeader->version = 3;
+    gHeader->version = SIMCAM_SHM_VERSION;
     gHeader->ownerPid = (uint32_t)getpid();
     gHeader->width = gWidth;
     gHeader->height = gHeight;
