@@ -617,6 +617,53 @@ describe("disabling the last capability", () => {
     expect(readLaunchState(UDID)).toBeNull();
   });
 
+  test("a disable that changes nothing keeps the launched app's record", async () => {
+    const log = join(stateDir(), "simctl-noop-disable-calls");
+    const quotedLog = "'" + log.replaceAll("'", "'\\''") + "'";
+    writeRawState(
+      JSON.stringify({ bundleId: "com.example.app", launchArgs: ["-Flag", "1"], capabilities: {} }),
+    );
+    writeFileSync(log, "");
+    await withShimsAsync(
+      { xcrun: `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quotedLog}\nexit 0\n` },
+      () => disableCapability(UDID, null, "clipboard", { relaunch: false }),
+    );
+    expect(readFileSync(log, "utf-8")).toBe("");
+    const state = readLaunchState(UDID);
+    expect(state?.bundleId).toBe("com.example.app");
+    expect(state?.launchArgs).toEqual(["-Flag", "1"]);
+  });
+
+  test("a dead owner's armed config is still taken out", async () => {
+    const log = join(stateDir(), "simctl-dead-owner-disable-calls");
+    const quotedLog = "'" + log.replaceAll("'", "'\\''") + "'";
+    writeRawState(
+      JSON.stringify({
+        launchArgs: [],
+        capabilities: {
+          camera: {
+            name: "camera",
+            bundleId: null,
+            scope: "allApps",
+            dylib: "/camera.dylib",
+            ownerPids: [999_999],
+          },
+        },
+      }),
+    );
+    writeFileSync(capabilityConfigPath(UDID), "stale\n");
+    writeFileSync(log, "");
+    await withShimsAsync(
+      { xcrun: `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quotedLog}\nexit 0\n` },
+      () => disableCapability(UDID, null, "camera", { relaunch: false }),
+    );
+    expect(readFileSync(log, "utf-8").split("\n")).toContain(
+      `simctl spawn ${UDID} launchctl unsetenv DYLD_INSERT_LIBRARIES`,
+    );
+    expect(existsSync(capabilityConfigPath(UDID))).toBe(false);
+    expect(readLaunchState(UDID)).toBeNull();
+  });
+
   test("leaves the loader to a live session", async () => {
     const calls = await disableAfterOneShotEnable(true);
     expect(calls).not.toContain(`simctl spawn ${UDID} launchctl unsetenv DYLD_INSERT_LIBRARIES`);

@@ -942,9 +942,13 @@ async function disableCapabilityUnlocked(
     Object.entries(previous?.capabilities ?? {}).filter(([key]) => key !== name),
   );
   const state: LaunchState = { ...(previous ?? { launchArgs: [] }), capabilities: rest };
+  // A launch-only record (no capability, nothing armed) is not ours to clear: a no-op disable keeps it.
+  const armed =
+    removed || existsSync(capabilityConfigPath(udid)) || managedStartupDylibs(udid).length > 0;
   let booted: boolean;
   if (
     previous &&
+    armed &&
     Object.keys(rest).length === 0 &&
     !state.sessionPids?.length &&
     state.exclusivePid === undefined
