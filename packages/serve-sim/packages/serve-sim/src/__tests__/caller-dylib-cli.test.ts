@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "fs";
@@ -163,6 +164,157 @@ esac
     state.restore();
   }
 }, 25_000);
+
+test("Keychain CLI flushes the full JSON result when a write in the batch fails", async () => {
+  const state = useTempStateDir();
+  const bundleId = "dev.example.fixture";
+  const container = join(state.dir, "app");
+  const requests = join(container, "tmp", "serve-sim-keychain", "requests");
+  const responses = join(container, "tmp", "serve-sim-keychain", "responses");
+  const keys = Array.from({ length: 200 }, (_, index) => `fixture-${index}-${"x".repeat(190)}`);
+  try {
+    mkdirSync(container);
+    writeLaunchState(UDID, {
+      launchArgs: [],
+      capabilities: { keychain: keychainCapability },
+    });
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+case "$2" in
+  get_app_container) printf '%s\n' "$SERVE_SIM_TEST_APP_CONTAINER" ;;
+  spawn) printf '%s\n' '123 0 UIKitApplication:${bundleId}' ;;
+  *) exit 1 ;;
+esac
+`,
+      },
+      async () => {
+        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
+        const child = Bun.spawn(
+          [
+            "node",
+            cli,
+            "keychain",
+            "set",
+            bundleId,
+            "-d",
+            UDID,
+            "--format",
+            "generic-password",
+            "--service",
+            "auth",
+            "--from-file",
+            "-",
+            "--json",
+          ],
+          {
+            env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
+            stdin: new Blob([
+              JSON.stringify(Object.fromEntries(keys.map((key) => [key, "fixture"]))),
+            ]),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        try {
+          let name: string | undefined;
+          const deadline = performance.now() + 5000;
+          while (name === undefined && child.exitCode === null && performance.now() < deadline) {
+            if (existsSync(requests))
+              name = readdirSync(requests).find((file) => file.endsWith(".json"));
+            if (name === undefined) await Bun.sleep(10);
+          }
+          if (!name) throw new Error("The CLI did not publish a request");
+          const path = join(requests, name);
+          const { nonce } = JSON.parse(readFileSync(path, "utf8"));
+          rmSync(path);
+          const reply = join(responses, `${nonce}.json`);
+          writeFileSync(
+            `${reply}.pending`,
+            JSON.stringify({
+              nonce,
+              results: keys.map((_, index) => ({ status: index === 0 ? -50 : 0 })),
+            }),
+          );
+          renameSync(`${reply}.pending`, reply);
+          // Hold off reading from the pipe while the CLI reports the result.
+          await Bun.sleep(100);
+          const [code, output] = await Promise.all([
+            child.exited,
+            new Response(child.stdout).text(),
+          ]);
+          expect(code).toBe(1);
+          const result = JSON.parse(output);
+          expect(result.keys.map(({ key }: { key: string }) => key)).toEqual(keys);
+          expect(result.keys[0].ok).toBe(false);
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          await child.exited;
+        }
+      },
+    );
+  } finally {
+    state.restore();
+  }
+}, 15_000);
+
+test.each([
+  { mode: "publish", detail: "Keychain mailbox must use real directories" },
+  {
+    mode: "claimed",
+    detail: "could not be withdrawn. Check the result in the app before retrying.",
+  },
+])("Keychain CLI reports both relaunch failures ($mode)", async ({ mode, detail }) => {
+  const state = useTempStateDir();
+  const bundleId = "dev.example.fixture";
+  const container = join(state.dir, "app");
+  try {
+    mkdirSync(container);
+    writeLaunchState(UDID, { launchArgs: [], capabilities: { keychain: keychainCapability } });
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+root="$SERVE_SIM_TEST_APP_CONTAINER"
+mailbox="$root/tmp/serve-sim-keychain"
+case "$2" in
+  get_app_container) printf '%s\n' "$root" ;;
+  terminate)
+    if [ '${mode}' = publish ]; then
+      mkdir -p "$mailbox"
+      : > "$mailbox/requests"
+    fi
+    ;;
+  launch)
+    if [ '${mode}' = claimed ]; then
+      for request in "$mailbox/requests/"*.json; do
+        mv "$request" "$request.$$.claimed"
+      done
+    fi
+    printf '%s\n' 'fixture launch refused' >&2
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+`,
+      },
+      async () => {
+        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
+        const result = Bun.spawnSync(
+          ["node", cli, "keychain", "set", bundleId, "token=fixture", "-d", UDID, "--relaunch"],
+          {
+            env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
+            timeout: 10_000,
+          },
+        );
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr.toString()).toContain("fixture launch refused");
+        expect(result.stderr.toString()).toContain(detail);
+      },
+    );
+  } finally {
+    state.restore();
+  }
+});
 
 test.each([
   "none",

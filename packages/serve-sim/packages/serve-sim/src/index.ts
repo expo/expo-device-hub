@@ -49,7 +49,7 @@ import { textToKeyEvents, UnsupportedCharacterError, sendKeyEventsToWs } from ".
 import { logBufferCache } from "./log-buffer";
 import { foregroundTracker } from "./foreground-tracker";
 import { crashRuntime } from "./crash/runtime";
-import { dirnameOf, sleepSync, isPortFree, servePreview } from "./runtime";
+import { dirnameOf, errorWithCauses, sleepSync, isPortFree, servePreview } from "./runtime";
 import { isLoopbackHost } from "./middleware-utils";
 import { runRecordingShutdown, runShutdownSteps } from "./shutdown-budget";
 import { launchAppAsync } from "./launch-app";
@@ -1711,7 +1711,7 @@ Examples:
   try {
     callerDylibs = validatedAdditionalDylibs();
   } catch (error) {
-    printStartupError(startupErrorMessage(error), quiet);
+    printStartupError(errorWithCauses(error), quiet);
     process.exit(1);
   }
 
@@ -1896,17 +1896,6 @@ async function startNetworkCapture(
     },
     onFailed: (reason) => console.error(`Network capture could not start for ${udid}. ${reason}`),
   }));
-}
-
-// An aggregate such as CapabilityRollbackError names only the outcome; its causes say which
-// simctl calls failed, so print them too.
-function startupErrorMessage(error: unknown): string {
-  if (!(error instanceof Error)) return String(error);
-  if (!(error instanceof AggregateError)) return error.message;
-  const causes = [
-    ...new Set(error.errors.map((cause) => startupErrorMessage(cause).trim())),
-  ].filter((cause) => cause && !error.message.includes(cause));
-  return causes.length > 0 ? `${error.message} Causes: ${causes.join("; ")}` : error.message;
 }
 
 function printStartupError(message: string, quiet: boolean): void {
@@ -2278,7 +2267,7 @@ async function serve(
       } catch (error) {
         if (error instanceof AggregateError) {
           backgroundFailure ??= error;
-          console.error(`Warm Simulator cleanup failed: ${startupErrorMessage(error)}`);
+          console.error(`Warm Simulator cleanup failed: ${errorWithCauses(error)}`);
           // After a claim the job may already use its device. serve-sim then exits non-zero at
           // stop; the launcher's stop confirms the shutdown of every device itself.
           if (!claimed) {
@@ -2286,7 +2275,7 @@ async function serve(
             process.kill(process.pid, "SIGTERM");
           }
         } else if (!warmupCancellation.signal.aborted && !sessionStopping) {
-          console.error(`Could not warm Simulator ${udid}: ${startupErrorMessage(error)}`);
+          console.error(`Could not warm Simulator ${udid}: ${errorWithCauses(error)}`);
         }
       }
     }
@@ -2702,7 +2691,7 @@ Examples:
     try {
       validatedAdditionalDylibs();
     } catch (error) {
-      printStartupError(startupErrorMessage(error), !!opts.quiet);
+      printStartupError(errorWithCauses(error), !!opts.quiet);
       process.exit(1);
     }
     try {
@@ -2715,7 +2704,7 @@ Examples:
       }
       if (!opts.adopt) captureRuntime.setUpstream(upstream);
     } catch (error) {
-      printStartupError(startupErrorMessage(error), !!opts.quiet);
+      printStartupError(errorWithCauses(error), !!opts.quiet);
       process.exit(1);
     }
     if (opts.transport !== "http" && opts.transport !== "webrtc") {
@@ -3112,7 +3101,7 @@ Examples:
         }
       } catch (error) {
         if (sessionStopping) return;
-        printStartupError(startupErrorMessage(error), !!opts.quiet);
+        printStartupError(errorWithCauses(error), !!opts.quiet);
         sessionStopping = true;
         try {
           await stopNetworkCapture();

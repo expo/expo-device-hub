@@ -9,7 +9,7 @@ import { debugKeychain } from "./debug";
 import { isCapabilityEnabled, isRunning, relaunchAppWithPreparation } from "./launch-manager";
 import { createKeychainMailbox } from "./native";
 import { dirnameOf } from "./runtime";
-import { APP_NOT_INSTALLED, isContainerPath, simctl } from "./simctl";
+import { APP_NOT_INSTALLED, isContainerPath, simctl, SIMCTL_TIMEOUT_MS } from "./simctl";
 import { STATE_LOCK_POLL_MS } from "./state-lock";
 
 const __dirname = dirnameOf(import.meta.url);
@@ -88,6 +88,7 @@ export type KeychainOperation =
 const KeychainListedItem = z.object({
   service: z.string(),
   account: z.string(),
+  accountAsData: z.boolean().optional(),
   accessGroup: z.string().optional(),
 });
 export type KeychainListedItem = z.infer<typeof KeychainListedItem>;
@@ -173,7 +174,9 @@ async function requestKeychainUnlocked(
   const nonce = randomUUID();
   // A host crash must not turn an immediate request into a write on a much later launch.
   // @ref LLP 0020#running-and-closed-apps — only an explicit queue request lasts an hour.
-  const ttl = keepQueued ? QUEUED_REQUEST_TTL_MS : timeoutMs + CLAIMED_ANSWER_GRACE_MS;
+  const ttl = keepQueued
+    ? QUEUED_REQUEST_TTL_MS
+    : timeoutMs + CLAIMED_ANSWER_GRACE_MS + (relaunch ? SIMCTL_TIMEOUT_MS : 0);
   const requestAt = (now: number) => JSON.stringify({ nonce, expiresAt: now + ttl, operations });
   if (Buffer.byteLength(requestAt(Date.now())) > MAX_KEYCHAIN_REQUEST_BYTES) {
     throw new Error(
@@ -190,7 +193,11 @@ async function requestKeychainUnlocked(
   // Release it before polling; the mailbox lock already serializes this request.
   const name = relaunch
     ? await relaunchAppWithPreparation(relaunch.udid, relaunch.bundleId, publish, async (name) => {
-        await mailbox.finish(name, false);
+        if (!(await mailbox.finish(name, false))) {
+          throw new Error(
+            "The Keychain request could not be withdrawn. Check the result in the app before retrying.",
+          );
+        }
       })
     : await publish();
   let results: KeychainResult[] | null;
