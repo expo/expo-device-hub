@@ -410,9 +410,15 @@ test("names an installed app that did not open without the raw host output", asy
     const content = JSON.stringify(renderer.toJSON());
     expect(content).toContain("Installed Closed.tgz");
     expect(content).toContain("The app did not open. Open it from the Home Screen.");
-    expect(renderer.root.findAllByType("pre").map((node) => node.props.children)).toEqual([
-      "An error was encountered processing the command (code=4)",
+    // The title names the app, the body says what to do, and the cause stays in the details.
+    expect(notices(renderer)).toEqual([
+      {
+        title: "Installed Closed.tgz",
+        body: "The app did not open. Open it from the Home Screen.",
+        details: "An error was encountered processing the command (code=4)",
+      },
     ]);
+    expect(content).not.toContain("The app was installed but did not open.");
   } finally {
     await act(async () => renderer?.unmount());
   }
