@@ -263,3 +263,51 @@ test("shows the shared install error text for host failures", async () => {
     await act(async () => renderer?.unmount());
   }
 });
+
+test("says an install may still finish when the connection closes after the install starts", async () => {
+  const backend = {
+    installFolder: mock(async () => {}),
+    installFile: mock(async (file: File, progress: (value: number | null) => void) => {
+      // The connection closes during the upload, before the install request.
+      if (file.name === "Upload.tgz") throw new Error("exec-ws timeout");
+      // The connection closes after the install request was sent.
+      progress(null);
+      throw new Error("exec-ws closed");
+    }),
+  };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, true, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: {
+          files: [new File([], "Upload.tgz"), new File([], "App.tgz")],
+          items: [{ kind: "file" }, { kind: "file" }],
+        },
+      } as unknown as DragEvent);
+    });
+    const notices = renderer.root
+      .findAllByType("strong")
+      .map((title) => [title.props.children, title.parent!.props.children[1]]);
+    expect(notices).toEqual([
+      ["Could not install Upload.tgz", "Lost the connection to the Simulator. Drop the app again."],
+      [
+        "Could not confirm that App.tgz installed",
+        "Lost the connection to the Simulator. The install may still finish; check the device before you retry.",
+      ],
+    ]);
+    // The transport name stays in the details only.
+    const details = renderer.root.findAllByType("pre").map((node) => node.props.children);
+    expect(details).toEqual(["exec-ws timeout", "exec-ws closed"]);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
