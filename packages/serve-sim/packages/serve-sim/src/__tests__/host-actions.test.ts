@@ -125,6 +125,42 @@ describe("runHostActionAsync validation", () => {
     ).rejects.toBeInstanceOf(InvalidHostActionError);
   });
 
+  it("refuses generic reads from Simulator credential storage", async () => {
+    const deviceData = join(homedir(), "Library/Developer/CoreSimulator/Devices", UDID, "data");
+    for (const path of [
+      join(
+        deviceData,
+        "Containers/Data/Application/example/tmp/Serve-Sim-Keychain/requests/pending.json",
+      ),
+      join(deviceData, "Library/Keychains/keychain-2.db"),
+    ]) {
+      await expect(
+        runHostActionAsync({ action: "file.readBase64", params: { path } }, BIN),
+      ).rejects.toBeInstanceOf(InvalidHostActionError);
+    }
+  });
+
+  it("refuses a generic read through an alias into a Keychain mailbox", async () => {
+    mkdirSync(UPLOAD_DIR, { recursive: true });
+    const fixture = mkdtempSync(join(UPLOAD_DIR, "keychain-path-"));
+    try {
+      const target = join(
+        fixture,
+        "data/Containers/Data/Application/example/tmp/serve-sim-keychain",
+      );
+      mkdirSync(target, { recursive: true });
+      const reply = join(target, "fixture.json");
+      writeFileSync(reply, "{}");
+      const alias = join(fixture, "alias.json");
+      symlinkSync(reply, alias);
+      await expect(
+        runHostActionAsync({ action: "file.readBase64", params: { path: alias } }, BIN),
+      ).rejects.toBeInstanceOf(InvalidHostActionError);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
   it("rejects an argument that would be read as a flag", async () => {
     await expect(
       runHostActionAsync({ action: "server.detach", params: { udid: "--host=0.0.0.0" } }, BIN),

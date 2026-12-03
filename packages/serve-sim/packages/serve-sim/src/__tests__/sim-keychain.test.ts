@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { randomUUID } from "crypto";
 import { mkdtempSync, promises as fs, readdirSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -186,18 +187,97 @@ describe("requestKeychain", () => {
     );
   }, 10_000);
 
-  test("removes expired requests and answers nobody read after an hour", async () => {
+  test("removes only expired regular files named by the mailbox protocol", async () => {
     const root = container();
-    await requestKeychain(root, [SET], { timeoutMs: 10 });
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    for (const dir of [mailbox(root).requests, mailbox(root).responses]) {
-      await fs.writeFile(join(dir, "old.json"), "{}");
-      await fs.writeFile(join(dir, "recent.json"), "{}");
-      await fs.utimes(join(dir, "old.json"), twoHoursAgo, twoHoursAgo);
+    try {
+      await requestKeychain(root, [SET], { timeoutMs: 10 });
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const { requests, responses } = mailbox(root);
+      const nonce = randomUUID();
+      const name = `000000000000001-${nonce}.json`;
+      const stale = [
+        join(requests, name),
+        join(requests, `.${name}.pending`),
+        join(requests, `${name}.42.claimed`),
+        join(responses, `${nonce}.json`),
+        join(responses, `.${nonce}.42.pending`),
+      ];
+      const keep = join(requests, "notes.json");
+      for (const file of [...stale, keep]) {
+        await fs.writeFile(file, "{}");
+        await fs.utimes(file, twoHoursAgo, twoHoursAgo);
+      }
+      await requestKeychain(root, [SET], { timeoutMs: 10 });
+      expect(readdirSync(requests)).toEqual(["notes.json"]);
+      expect(readdirSync(responses)).toEqual([]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
     }
-    await requestKeychain(root, [SET], { timeoutMs: 10 });
-    expect(readdirSync(mailbox(root).requests)).toEqual(["recent.json"]);
-    expect(readdirSync(mailbox(root).responses)).toEqual(["recent.json"]);
+  });
+
+  test.each(["tmp", "requests", "responses"] as const)(
+    "refuses a linked %s directory",
+    async (part) => {
+      const root = container();
+      const outside = container();
+      try {
+        const sentinel = join(outside, `000000000000001-${randomUUID()}.json`);
+        await fs.writeFile(sentinel, "outside the mailbox");
+        const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        await fs.utimes(sentinel, twoHoursAgo, twoHoursAgo);
+        if (part !== "tmp") {
+          await fs.mkdir(join(root, "tmp", "serve-sim-keychain"), { recursive: true });
+        }
+        await fs.symlink(outside, part === "tmp" ? join(root, part) : mailbox(root)[part]);
+        await expect(requestKeychain(root, [SET], { timeoutMs: 50 })).rejects.toThrow(
+          "Keychain mailbox",
+        );
+        expect(await fs.readFile(sentinel, "utf-8")).toBe("outside the mailbox");
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+        await fs.rm(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.each(["directory", "oversized"] as const)(
+    "refuses a %s answer and releases the app lock",
+    async (kind) => {
+      const root = container();
+      try {
+        const first = requestKeychain(root, [SET]);
+        const rejected = expect(first).rejects.toThrow("unreadable keychain answer");
+        const [name] = await waitForRequests(root);
+        const request = join(mailbox(root).requests, name!);
+        const { nonce } = JSON.parse(await fs.readFile(request, "utf-8"));
+        const reply = join(mailbox(root).responses, `${nonce}.json`);
+        if (kind === "directory") await fs.mkdir(reply);
+        else await fs.writeFile(reply, Buffer.alloc(MAX_KEYCHAIN_REQUEST_BYTES + 1));
+        await rejected;
+        expect(readdirSync(mailbox(root).requests)).toEqual([]);
+        const answered = answerOnce(root, ({ nonce }) => ({ nonce, results: [{ status: 0 }] }));
+        expect(await requestKeychain(root, [SET])).toEqual([{ status: 0 }]);
+        await answered;
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("uses a short expiry for a request that must not queue", async () => {
+    const root = container();
+    try {
+      const start = Date.now();
+      const answered = answerOnce(root, ({ nonce }) => ({ nonce, results: [], expired: true }));
+      await expect(requestKeychain(root, [SET])).rejects.toThrow(
+        "expired before the app could apply",
+      );
+      const request = (await answered) as unknown as { expiresAt: number };
+      expect(request.expiresAt - start).toBeLessThan(10_000);
+      expect(request.expiresAt).toBeGreaterThan(start);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   test("rejects an answer whose nonce does not match its file", async () => {

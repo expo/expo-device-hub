@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "crypto";
 import { existsSync, promises as fs } from "fs";
+import { homedir } from "os";
 import { join, resolve } from "path";
 import { setTimeout as sleep } from "timers/promises";
 import { z } from "zod";
 import type { CapabilityDefinition } from "./capabilities";
 import { debugKeychain } from "./debug";
 import { isCapabilityEnabled } from "./launch-manager";
+import { createKeychainMailbox } from "./native";
 import { dirnameOf } from "./runtime";
 import { APP_NOT_INSTALLED, isContainerPath, simctl } from "./simctl";
 import { withStateLock } from "./state-lock";
@@ -21,10 +23,9 @@ const CLAIMED_ANSWER_GRACE_MS = 5000;
 // A queued request expires, so a value seeded for a closed app cannot overwrite what the app
 // stored itself long after; the app drops it unread.
 export const QUEUED_REQUEST_TTL_MS = 60 * 60 * 1000;
-// Answers to queued requests arrive when no one waits; they hold attribute names, not values.
-const STALE_ANSWER_MS = 60 * 60 * 1000;
 // Same value as kMaxRequestBytes in Sources/SimKeychain/sim-keychain.m.
 export const MAX_KEYCHAIN_REQUEST_BYTES = 1024 * 1024;
+const MAX_KEYCHAIN_OPERATIONS = 256;
 
 export function locateKeychainDylib(): string | null {
   const candidate = [
@@ -95,16 +96,16 @@ const KeychainResult = z.object({
 });
 export type KeychainResult = z.infer<typeof KeychainResult>;
 
-const KeychainAnswer = z.object({ nonce: z.string(), results: z.array(KeychainResult) });
-
-function mailboxOf(container: string): string {
-  return join(container, "tmp", "serve-sim-keychain");
-}
+const KeychainAnswer = z.object({
+  nonce: z.string(),
+  results: z.array(KeychainResult),
+  expired: z.literal(true).optional(),
+});
 
 async function keychainLockPath(container: string): Promise<string> {
   // All local writers share the lock even when their state directories differ.
   const uid = process.getuid!();
-  const root = join("/tmp", `serve-sim-keychain-locks-${uid}`);
+  const root = join(homedir(), "Library", "Caches", "serve-sim", "keychain-locks");
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   const directory = await fs.lstat(root);
   if (!directory.isDirectory() || directory.uid !== uid || (directory.mode & 0o777) !== 0o700) {
@@ -129,99 +130,88 @@ export async function requestKeychain(
 ): Promise<KeychainResult[] | null> {
   if (!isContainerPath(container)) throw new Error(`Not an app data container: ${container}`);
   const canonicalContainer = await fs.realpath(container);
-  const mailbox = mailboxOf(canonicalContainer);
   const lock = await keychainLockPath(canonicalContainer);
   // Keep the host lock outside the app's temporary directory, which the app can clear.
   return withStateLock(
     lock,
     60_000,
     () => new Error(`Timed out waiting for another keychain request in ${container}.`),
-    async () => {
-      await fs.mkdir(join(mailbox, "requests"), { recursive: true, mode: 0o700 });
-      await fs.mkdir(join(mailbox, "responses"), { recursive: true, mode: 0o700 });
-      return requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued);
-    },
+    () =>
+      requestKeychainUnlocked(
+        createKeychainMailbox(canonicalContainer),
+        operations,
+        timeoutMs,
+        keepQueued,
+      ),
   );
 }
 
 async function requestKeychainUnlocked(
-  mailbox: string,
+  mailbox: ReturnType<typeof createKeychainMailbox>,
   operations: KeychainOperation[],
   timeoutMs: number,
   keepQueued: boolean,
 ): Promise<KeychainResult[] | null> {
+  if (operations.length > MAX_KEYCHAIN_OPERATIONS) {
+    throw new Error(
+      `A keychain request can contain at most ${MAX_KEYCHAIN_OPERATIONS} operations.`,
+    );
+  }
   const nonce = randomUUID();
-  const body = JSON.stringify({ nonce, expiresAt: Date.now() + QUEUED_REQUEST_TTL_MS, operations });
+  const now = Date.now();
+  // A host crash must not turn an immediate request into a write on a much later launch.
+  // @ref LLP 0020#running-and-closed-apps — only an explicit queue request lasts an hour.
+  const expiresAt =
+    now + (keepQueued ? QUEUED_REQUEST_TTL_MS : timeoutMs + CLAIMED_ANSWER_GRACE_MS);
+  const body = JSON.stringify({ nonce, expiresAt, operations });
   if (Buffer.byteLength(body) > MAX_KEYCHAIN_REQUEST_BYTES) {
     throw new Error(
       `Keychain request is over ${MAX_KEYCHAIN_REQUEST_BYTES} bytes. Send fewer or smaller items.`,
     );
   }
-  // Expired requests still hold values; the app would drop them unread at its next start.
-  await removeOlderThan(join(mailbox, "requests"), QUEUED_REQUEST_TTL_MS);
-  await removeOlderThan(join(mailbox, "responses"), STALE_ANSWER_MS);
-  // @ref LLP 0020#the-mailbox — the app handles requests in name order
-  // The shared queue keeps that order across processes, even when their clocks tie or go back.
-  const order = (await fs.readdir(join(mailbox, "requests"))).reduce((next, name) => {
-    const match = /^(\d{15})-.*\.json$/.exec(name);
-    return match ? Math.max(next, Number(match[1]) + 1) : next;
-  }, Date.now());
-  const name = `${order.toString().padStart(15, "0")}-${nonce}.json`;
-  const request = join(mailbox, "requests", name);
-  const pending = join(mailbox, "requests", `.${name}.pending`);
-  const answer = join(mailbox, "responses", `${nonce}.json`);
-  // The request can carry secrets: private to this user, and the app deletes it once claimed.
+  // @ref LLP 0020#the-mailbox — native I/O stays within opened mailbox directories.
+  const name = await mailbox.publish(nonce, body, now);
+  let results: KeychainResult[] | null;
   try {
-    await fs.writeFile(pending, body, { mode: 0o600 });
-    await fs.rename(pending, request);
+    results = await waitForAnswer(mailbox, nonce, operations.length, timeoutMs);
   } catch (error) {
-    await fs.rm(pending, { force: true });
+    await mailbox.finish(name, false).catch(() => {});
     throw error;
   }
-
-  const results = await waitForAnswer(answer, nonce, operations.length, timeoutMs);
   if (results) return results;
-  // The app claims a request by renaming it, so a missing file means it is running now.
-  const stillWaiting = keepQueued
-    ? await fs.access(request).then(
-        () => true,
-        () => false,
-      )
-    : await fs.unlink(request).then(
-        () => true,
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return false;
-          throw error;
-        },
-      );
+  // The app claims a request by renaming it, so a missing file can mean it is running now.
+  const stillWaiting = await mailbox.finish(name, keepQueued);
   if (stillWaiting) {
     debugKeychain("no answer for %s within %dms (keepQueued=%s)", name, timeoutMs, keepQueued);
     return null;
   }
-  const late = await waitForAnswer(answer, nonce, operations.length, CLAIMED_ANSWER_GRACE_MS);
+  const late = await waitForAnswer(mailbox, nonce, operations.length, CLAIMED_ANSWER_GRACE_MS);
   if (late) return late;
   throw new Error(
-    "The app took the keychain request but did not answer. It may have quit; check the result with " +
-      "`serve-sim keychain list` and retry.",
+    "The app took the keychain request but did not answer. Check the result in the app before retrying.",
   );
 }
 
 async function waitForAnswer(
-  answer: string,
+  mailbox: ReturnType<typeof createKeychainMailbox>,
   nonce: string,
   operationCount: number,
   timeoutMs: number,
 ): Promise<KeychainResult[] | null> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const text = await fs.readFile(answer, "utf-8").catch(() => null);
-    if (text !== null) {
-      await fs.rm(answer, { force: true });
+    const text = await mailbox.readAnswer(nonce);
+    if (text != null) {
       let payload: unknown = null;
       try {
         payload = JSON.parse(text);
       } catch {}
       const parsed = KeychainAnswer.safeParse(payload);
+      if (parsed.success && parsed.data.nonce === nonce && parsed.data.expired) {
+        throw new Error(
+          "The keychain request expired before the app could apply it. Retry with the app open.",
+        );
+      }
       // One result per operation; none means the app could not read the request.
       if (
         !parsed.success ||
@@ -237,15 +227,6 @@ async function waitForAnswer(
     await sleep(ANSWER_POLL_MS);
   }
   return null;
-}
-
-async function removeOlderThan(dir: string, ageMs: number): Promise<void> {
-  const cutoff = Date.now() - ageMs;
-  for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
-    const path = join(dir, name);
-    const stat = await fs.stat(path).catch(() => null);
-    if (stat && stat.mtimeMs < cutoff) await fs.rm(path, { force: true });
-  }
 }
 
 export type KeychainOutcome = { applied: true; results: KeychainResult[] } | { applied: false };

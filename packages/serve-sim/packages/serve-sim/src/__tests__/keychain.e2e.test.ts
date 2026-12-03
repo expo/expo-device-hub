@@ -3,6 +3,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "child_process";
+import { randomUUID } from "crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 
@@ -48,7 +49,13 @@ const GROUP_FIXTURES = [
   { accessGroup: "SERVESIMFIX.dev.expo.serve-sim.launch-fixture", value: "before-default-group" },
   { accessGroup: "SERVESIMFIX.dev.expo.serve-sim.shared-fixture", value: "before-shared-group" },
 ];
+const OTHER_GROUP_ALIAS = { ...ITEM, service: "group-replacement-alias" };
+const OTHER_GROUP_TARGET = { ...ITEM, service: "group-replacement-target" };
+const OTHER_GROUP_DELETES = [OTHER_GROUP_ALIAS, OTHER_GROUP_TARGET].flatMap((item) =>
+  GROUP_FIXTURES.map(({ accessGroup }) => ({ op: "delete" as const, ...item, accessGroup })),
+);
 const FIXTURE_DELETES: KeychainOperation[] = [
+  ...OTHER_GROUP_DELETES,
   ...GROUP_FIXTURES.map(({ accessGroup }) => ({
     op: "delete" as const,
     ...GROUP_ITEM,
@@ -267,36 +274,49 @@ describeOrSkip("keychain round trip", () => {
     }
   }, 60_000);
 
-  test("a set fails when an item it replaces cannot be deleted", async () => {
-    // The app has no entitlement for this access group, so the delete fails.
+  test("a set fails when the app cannot use the selected access group", async () => {
+    // The app has no entitlement for this access group.
     const unreachable = { ...ITEM, service: "app", accessGroup: "serve-sim.not-this-app" };
     const outcome = await runKeychainOperations(
       udid!,
       APP,
-      [{ ...set(`unreplaced-${Date.now()}`), replaces: [unreachable] }],
+      [
+        {
+          ...set(`unreplaced-${Date.now()}`),
+          accessGroup: unreachable.accessGroup,
+          replaces: [unreachable],
+        },
+      ],
       { timeoutMs: 10_000 },
     );
     expect(outcome).toEqual({ applied: true, results: [{ status: -34018 }] });
   }, 30_000);
 
-  test("the app drops an expired request unread", async () => {
-    const requests = join(dataContainer(), "tmp/serve-sim-keychain/requests");
-    const body = { nonce: "expired-e2e", expiresAt: Date.now() - 1, operations: [set("expired")] };
-    writeFileSync(join(requests, ".expired.pending"), JSON.stringify(body));
-    renameSync(join(requests, ".expired.pending"), join(requests, "000000000000000-expired.json"));
-    const deadline = Date.now() + 5_000;
-    while (existsSync(join(requests, "000000000000000-expired.json")) && Date.now() < deadline)
-      await Bun.sleep(100);
-    expect(existsSync(join(requests, "000000000000000-expired.json"))).toBe(false);
-    // The app runs requests in order, so once a later one is answered the expired one is done.
-    const later = await runKeychainOperations(udid!, APP, [{ op: "list", service: ITEM.service }], {
-      timeoutMs: 10_000,
-    });
-    expect(later.applied).toBe(true);
-    expect(
-      existsSync(join(dataContainer(), "tmp/serve-sim-keychain/responses/expired-e2e.json")),
-    ).toBe(false);
-    expect(seenValues().at(-1)).not.toBe("value=expired");
+  test("the app acknowledges expiry without applying the request", async () => {
+    const mailbox = join(dataContainer(), "tmp/serve-sim-keychain");
+    const nonce = randomUUID();
+    const name = `000000000000001-${nonce}.json`;
+    const request = join(mailbox, "requests", name);
+    const pending = join(mailbox, "requests", `.${name}.pending`);
+    const reply = join(mailbox, "responses", `${nonce}.json`);
+    writeFileSync(
+      pending,
+      JSON.stringify({ nonce, expiresAt: Date.now() - 1, operations: [set("expired")] }),
+    );
+    renameSync(pending, request);
+    try {
+      const deadline = Date.now() + 5_000;
+      while (!existsSync(reply) && Date.now() < deadline) await Bun.sleep(100);
+      expect(JSON.parse(readFileSync(reply, "utf-8"))).toEqual({
+        nonce,
+        results: [],
+        expired: true,
+      });
+      expect(existsSync(request)).toBe(false);
+      expect(seenValues().at(-1)).not.toBe("value=expired");
+    } finally {
+      rmSync(reply, { force: true });
+    }
   }, 30_000);
 
   test("lists keys without values", async () => {
@@ -343,6 +363,66 @@ describeOrSkip("keychain round trip", () => {
     expect(outcome).toEqual({ applied: true, results: [{ status: 0 }] });
     await waitForLastSeen("status=-25300");
   }, 30_000);
+
+  test("rejects cross-group replacements and keeps a new item in its alias group", async () => {
+    const firstGroup = GROUP_FIXTURES[0]!.accessGroup;
+    const sharedGroup = GROUP_FIXTURES[1]!.accessGroup;
+    const target = { ...OTHER_GROUP_TARGET, accessGroup: firstGroup };
+    const alias = { ...OTHER_GROUP_ALIAS, accessGroup: sharedGroup };
+    terminate();
+    launch(
+      "-ServeSimFixtureKeychainService",
+      target.service,
+      "-ServeSimFixtureKeychainAccessGroup",
+      firstGroup,
+    );
+    const before = seenValues().length;
+    const operations = (items: KeychainOperation[]) =>
+      runKeychainOperations(udid!, APP, items, { timeoutMs: 10_000 });
+    try {
+      expect(
+        await operations([
+          { ...set("before-cross-group"), ...target },
+          { ...set("alias-before-cross-group"), ...alias },
+        ]),
+      ).toEqual({ applied: true, results: [{ status: 0 }, { status: 0 }] });
+      await waitForLastSeen("value=before-cross-group", { after: before });
+      const change = {
+        ...set("after-cross-group"),
+        ...OTHER_GROUP_TARGET,
+        replaces: [OTHER_GROUP_ALIAS],
+      };
+      expect(await operations([change])).toEqual({
+        applied: true,
+        results: [{ status: -50, error: "select an accessGroup for this item" }],
+      });
+      const listed = await operations([{ op: "list", service: alias.service }]);
+      expect(listed.applied && listed.results[0]?.items?.map((item) => item.accessGroup)).toEqual([
+        sharedGroup,
+      ]);
+      expect(seenValues().at(-1)).toBe("value=before-cross-group");
+
+      expect(await operations([{ op: "delete", ...target }, change])).toEqual({
+        applied: true,
+        results: [{ status: 0 }, { status: 0 }],
+      });
+      const migrated = await operations([
+        { op: "list", service: alias.service },
+        { op: "list", service: target.service },
+      ]);
+      expect(migrated.applied && migrated.results[0]?.items).toEqual([]);
+      expect(
+        migrated.applied && migrated.results[1]?.items?.map((item) => item.accessGroup),
+      ).toEqual([sharedGroup]);
+    } finally {
+      try {
+        await operations(OTHER_GROUP_DELETES);
+      } finally {
+        terminate();
+        launch();
+      }
+    }
+  }, 60_000);
 
   test("rejects ambiguous writes, deletes, and replacements before changing any item", async () => {
     launch();
