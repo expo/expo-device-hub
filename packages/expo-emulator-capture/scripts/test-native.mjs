@@ -28,7 +28,7 @@ if (process.platform === "darwin") {
 }
 
 if (process.platform === "darwin" && process.arch === "arm64") {
-  await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra tests/videotoolbox.test.mm src/native/encoder-videotoolbox.mm -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -o build/videotoolbox-test`;
+  await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -fno-access-control tests/videotoolbox.test.mm -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -o build/videotoolbox-test`;
   await $`./build/videotoolbox-test`;
   await $`clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -fno-access-control tests/frame-source-darwin.test.mm -framework Foundation -framework CoreVideo -framework IOSurface -framework OpenGL -framework Accelerate -o build/frame-source-darwin-test`;
   await $`./build/frame-source-darwin-test`;

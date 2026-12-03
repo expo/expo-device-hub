@@ -42,6 +42,8 @@ void waitForGpuCopy(CVPixelBufferRef pixels) {
 
 // Frames of any size are turned upright by a VTPixelRotationSession when the display
 // is rotated, then scaled and converted to NV12 by a VTPixelTransferSession.
+static char kForcedKeyTag;  // A callback must retry a forced frame lost after submission.
+
 class VideoToolboxEncoder final : public H264Encoder {
  public:
   VideoToolboxEncoder(Sink sink, ErrorSink onError)
@@ -286,7 +288,7 @@ bool VideoToolboxEncoder::encode(const CapturedFrame& frame, uint64_t ptsUs, boo
     NSDictionary* options = forceKey ? @{(id)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
     status = VTCompressionSessionEncodeFrame(session_, input, CMTimeMake(int64_t(ptsUs), 1000000),
                                              kCMTimeInvalid, (__bridge CFDictionaryRef)options,
-                                             nullptr, nullptr);
+                                             forceKey ? &kForcedKeyTag : nullptr, nullptr);
   }
   CVPixelBufferRelease(input);
   if (status != noErr) {
@@ -323,7 +325,7 @@ void VideoToolboxEncoder::invalidate() {
   encoderId_.clear();
 }
 
-void VideoToolboxEncoder::didEncode(void* refcon, void*, OSStatus status, VTEncodeInfoFlags flags,
+void VideoToolboxEncoder::didEncode(void* refcon, void* frameRefcon, OSStatus status, VTEncodeInfoFlags flags,
                             CMSampleBufferRef sample) {
   auto* self = static_cast<VideoToolboxEncoder*>(refcon);
   guardCallback("VideoToolbox output failed", [&] {
@@ -335,9 +337,13 @@ void VideoToolboxEncoder::didEncode(void* refcon, void*, OSStatus status, VTEnco
       auto count = ++self->droppedCallbacks_;
       if (count == 1 || count % 300 == 0)
         logLine("VideoToolbox dropped callbacks: %llu", (unsigned long long)count);
+      if (frameRefcon == &kForcedKeyTag) self->onError_("VideoToolbox dropped a forced keyframe");
       return;
     }
-    if (!sample) return;
+    if (!sample) {
+      if (frameRefcon == &kForcedKeyTag) self->onError_("VideoToolbox returned no forced keyframe");
+      return;
+    }
     self->emit(sample);
   });
 }

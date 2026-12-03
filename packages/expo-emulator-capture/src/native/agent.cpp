@@ -172,7 +172,8 @@ class Agent {
   std::atomic<bool> finalPostPending_{false};
 
   // Encoder thread inputs, guarded by encodeMutex_. Only the encoder thread
-  // owns the H264Encoder; its callbacks never take encodeMutex_.
+  // owns the H264Encoder. Its callbacks may take encodeMutex_, so resetting or
+  // calling the encoder must happen outside that mutex.
   std::mutex encodeMutex_;
   std::condition_variable encodeWake_;
   std::deque<PendingFrame> pending_;
@@ -433,7 +434,15 @@ void Agent::encoderLoop() {
               sendRecord(generation, packet.key ? kKeyFrame : kFrame, width, height, fps,
                          packet.data.data(), packet.data.size(), packet.ptsUs, !packet.key);
             },
-            [](const std::string& message) { logLine("%s", message.c_str()); });
+            [this, generation](const std::string& message) {
+              logLine("%s", message.c_str());
+              {
+                std::lock_guard<std::mutex> guard(encodeMutex_);
+                if (!active_ || generation != generation_) return;
+                keyNeededByOutput_ = true;
+              }
+              encodeWake_.notify_one();
+            });
         std::string error;
         if (!next->configure(width, height, settings.fps, settings.bitRate, rotation, error)) {
           logLine("%s", error.c_str());

@@ -1,4 +1,4 @@
-#include "../src/native/encoder.h"
+#include "../src/native/encoder-videotoolbox.mm"
 #include "../src/native/log.h"
 #include <atomic>
 #include <cassert>
@@ -13,6 +13,15 @@ void logLine(const char*, ...) noexcept { errors++; }
 
 int main() {
   using namespace expo_capture;
+  int callbackErrors = 0;
+  VideoToolboxEncoder callbacks([](EncodedPacket&&) {}, [&](const std::string&) { callbackErrors++; });
+  VideoToolboxEncoder::didEncode(&callbacks, nullptr, noErr, kVTEncodeInfo_FrameDropped, nullptr);
+  assert(callbackErrors == 0);
+  VideoToolboxEncoder::didEncode(&callbacks, &kForcedKeyTag, noErr, kVTEncodeInfo_FrameDropped, nullptr);
+  VideoToolboxEncoder::didEncode(&callbacks, &kForcedKeyTag, -1, 0, nullptr);
+  VideoToolboxEncoder::didEncode(&callbacks, &kForcedKeyTag, noErr, 0, nullptr);
+  assert(callbackErrors == 3);
+  errors = 0;
   std::atomic<int> packets{0};
   auto encoder = createH264Encoder(
       [&](EncodedPacket&&) {
