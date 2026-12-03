@@ -318,6 +318,32 @@ if (helperBuild.status !== 0) {
 }
 console.log("dist/simcam/serve-sim-camera-helper");
 
+// ─── 6b. SimMicInjector dylib + SimMicHelper host CLI ────────────────────
+// Both ship in dist/simmic/ so they tarball alongside the JS bin. The CLI's
+// `mic` capability resolves them via locateMicDylib / locateMicHelper.
+
+const micBuild = spawnSync(
+  "bash",
+  [resolve(root, "Sources/SimMicInjector/build.sh"), resolve(distDir, "simmic")],
+  { stdio: "inherit" },
+);
+if (micBuild.status !== 0) {
+  console.error("SimMicInjector dylib build failed.");
+  process.exit(micBuild.status ?? 1);
+}
+console.log("dist/simmic/libSimMicInjector.dylib");
+
+const micHelperBuild = spawnSync(
+  "bash",
+  [resolve(root, "Sources/SimMicHelper/build.sh"), resolve(distDir, "simmic")],
+  { stdio: "inherit" },
+);
+if (micHelperBuild.status !== 0) {
+  console.error("SimMicHelper build failed.");
+  process.exit(micHelperBuild.status ?? 1);
+}
+console.log("dist/simmic/serve-sim-mic-helper");
+
 // ─── 7. sim-ax-settings in-sim CLI (simulator-wide UI settings) ──────────
 
 const axSettingsBuild = spawnSync(
