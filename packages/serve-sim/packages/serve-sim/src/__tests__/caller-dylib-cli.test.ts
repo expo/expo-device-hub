@@ -134,7 +134,8 @@ esac
 `,
       },
       async () => {
-        const command = ["node", entrypoint, "keychain", "delete", bundleId, "token"];
+        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
+        const command = ["node", cli, "keychain", "delete", bundleId, "token"];
         const target = ["-d", UDID, "--service", "auth", "--json"];
         const deleteKey = (format: string) =>
           Bun.spawnSync([...command, ...target, "--format", format], {

@@ -171,19 +171,21 @@ async function requestKeychainUnlocked(
     );
   }
   const nonce = randomUUID();
-  const now = Date.now();
   // A host crash must not turn an immediate request into a write on a much later launch.
   // @ref LLP 0020#running-and-closed-apps — only an explicit queue request lasts an hour.
-  const expiresAt =
-    now + (keepQueued ? QUEUED_REQUEST_TTL_MS : timeoutMs + CLAIMED_ANSWER_GRACE_MS);
-  const body = JSON.stringify({ nonce, expiresAt, operations });
-  if (Buffer.byteLength(body) > MAX_KEYCHAIN_REQUEST_BYTES) {
+  const ttl = keepQueued ? QUEUED_REQUEST_TTL_MS : timeoutMs + CLAIMED_ANSWER_GRACE_MS;
+  const requestAt = (now: number) => JSON.stringify({ nonce, expiresAt: now + ttl, operations });
+  if (Buffer.byteLength(requestAt(Date.now())) > MAX_KEYCHAIN_REQUEST_BYTES) {
     throw new Error(
       `Keychain request is over ${MAX_KEYCHAIN_REQUEST_BYTES} bytes. Send fewer or smaller items.`,
     );
   }
   // @ref LLP 0020#the-mailbox — native I/O stays within opened mailbox directories.
-  const publish = () => mailbox.publish(nonce, body, now);
+  const publish = () => {
+    // Time waiting for the device lock or for termination does not shorten the request's lifetime.
+    const now = Date.now();
+    return mailbox.publish(nonce, requestAt(now), now);
+  };
   // Hold the device lock through publication so the new process can take the request.
   // Release it before polling; the mailbox lock already serializes this request.
   const name = relaunch
