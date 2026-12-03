@@ -8,11 +8,24 @@ import { randomId } from "../random-id";
 // function here takes the transport as a required argument, so a caller
 // cannot fall back to another page's channel by mistake.
 
+/** The reply to one host action. An `app.install` that opened the app has `metadata.opened`. */
+export type AppDropReply = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  metadata?: Record<string, unknown>;
+};
+
 /** Runs one typed host action over a caller-owned exec-ws channel. */
 export type AppDropTransport = (
   action: string,
   params?: Record<string, string | number | boolean | string[] | undefined>,
-) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+) => Promise<AppDropReply>;
+
+export type AppDropInstallOptions = {
+  /** Open the app after it installs. Defaults to true. Media drops ignore it. */
+  launch?: boolean;
+};
 
 /** Packs a dropped `.app` folder into a gzip tar stream. */
 export type AppFolderPacker = (
@@ -134,38 +147,44 @@ async function streamToHost(
   }
 }
 
-/** Upload a dropped file, then install it (`app`) or add it to Photos (`media`). */
+/**
+ * Upload a dropped file, then install it (`app`) or add it to Photos (`media`).
+ * Resolves the host's reply to the install or `media.add`.
+ */
 export async function uploadAndInstallFile(
   file: File,
   kind: DropKind,
   udid: string,
   onProgress: (progress: number | null) => void,
   transport: AppDropTransport,
-) {
+  { launch = true }: AppDropInstallOptions = {},
+): Promise<AppDropReply> {
   if (isUnsupportedAppArchive(file.name)) throw new Error(UNSUPPORTED_INSTALL_FORMAT);
   if (file.size > DROP_MAX_FILE_SIZE) {
     throw new Error(FILE_TOO_LARGE);
   }
 
-  await installDroppedSource(
+  return installDroppedSource(
     kind,
     udid,
     kind === "app" ? "tgz" : fileExtension(file),
     onProgress,
     (uploadId) => streamFileToHost(file, uploadId, onProgress, transport),
     transport,
+    launch,
   );
 }
 
-/** Pack a dropped `.app` folder, upload the archive and install it. */
+/** Pack a dropped `.app` folder, upload the archive and install it. Resolves the install reply. */
 export async function uploadAndInstallAppFolder(
   entry: AppFolderEntry,
   udid: string,
   onProgress: (progress: number | null) => void,
   transport: AppDropTransport,
   pack: AppFolderPacker,
-) {
-  await installDroppedSource(
+  { launch = true }: AppDropInstallOptions = {},
+): Promise<AppDropReply> {
+  return installDroppedSource(
     "app",
     udid,
     "tgz",
@@ -175,6 +194,7 @@ export async function uploadAndInstallAppFolder(
       await streamToHost(archive, uploadId, undefined, transport, APP_ARCHIVE_TOO_LARGE);
     },
     transport,
+    launch,
   );
 }
 
@@ -185,7 +205,8 @@ async function installDroppedSource(
   onProgress: (progress: number | null) => void,
   upload: (uploadId: string) => Promise<unknown>,
   transport: AppDropTransport,
-) {
+  launch: boolean,
+): Promise<AppDropReply> {
   const prefix = kind === "app" ? "serve-sim-install" : "serve-sim-upload";
   const uploadId = `${prefix}-${randomId()}.${ext}`;
 
@@ -195,15 +216,16 @@ async function installDroppedSource(
 
     // install/addmedia gives no progress signal — flip to indeterminate.
     onProgress(null);
-    // A dropped app opens after it installs.
+    // A dropped app opens after it installs unless the caller asks for an install only.
     const result = await transport(
       kind === "app" ? "app.install" : "media.add",
-      kind === "app" ? { udid, uploadId, launch: true } : { udid, uploadId },
+      kind === "app" ? { udid, uploadId, launch } : { udid, uploadId },
     );
     if (result.exitCode !== 0) {
       const label = kind === "app" ? "install" : "addmedia";
       throw new Error(result.stderr || `${label} failed (exit ${result.exitCode})`);
     }
+    return result;
   } finally {
     void transport("upload.remove", { uploadId }).catch(() => {});
   }

@@ -80,7 +80,8 @@ test("opens the app after it installs when launch is set", async () => {
     { action: "app.install", params: { udid: UDID.toLowerCase(), path: bundle, launch: true } },
     BIN,
   );
-  expect(result).toMatchObject({ exitCode: 0 });
+  // The reply says that the app opened; an install-only reply has no metadata.
+  expect(result).toMatchObject({ exitCode: 0, metadata: { opened: true } });
   const calls = simctlCalls();
   expect(calls[0]).toEqual(["install", UDID.toLowerCase(), bundle]);
   // The launch uses the canonical UDID and does not stop the app that simctl just installed.
@@ -117,6 +118,7 @@ test("only installs when launch is not set", async () => {
     BIN,
   );
   expect(result.exitCode).toBe(0);
+  expect(result.metadata).toBeUndefined();
   expect(verbs()).toEqual(["install"]);
   expect(readLaunchState(UDID)).toBeNull();
 });
@@ -131,6 +133,7 @@ test.each([
     BIN,
   );
   expect(result.exitCode).toBe(1);
+  expect(result.metadata).toBeUndefined();
   expect(result.stderr).toStartWith(`${APP_NOT_OPENED}\n`);
   expect(result.stderr).toContain("CFBundleIdentifier");
   expect(verbs()).toEqual(["install"]);

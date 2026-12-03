@@ -366,6 +366,42 @@ test("shows the shared install error text for host failures", async () => {
   }
 });
 
+test("names an installed app that did not open without the raw host output", async () => {
+  const backend = {
+    installFolder: mock(async () => {}),
+    installFile: mock(async (_file: File) => {
+      throw new Error(
+        "The app was installed but did not open.\nAn error was encountered processing the command (code=4)",
+      );
+    }),
+  };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, true, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: { files: [new File([], "Closed.tgz")], items: [{ kind: "file" }] },
+      } as unknown as DragEvent);
+    });
+    const content = JSON.stringify(renderer.toJSON());
+    expect(content).toContain("Installed Closed.tgz");
+    expect(content).toContain("The app did not open. Open it from the Home Screen.");
+    expect(renderer.root.findAllByType("pre").map((node) => node.props.children)).toEqual([
+      "An error was encountered processing the command (code=4)",
+    ]);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test("says an install may still finish when the connection closes after the install starts", async () => {
   const backend = {
     installFolder: mock(async () => {}),

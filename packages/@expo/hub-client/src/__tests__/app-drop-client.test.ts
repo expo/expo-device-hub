@@ -10,7 +10,9 @@ afterEach(restoreGlobals);
 type Frame = { id?: number; token?: string; action?: string; params?: Record<string, unknown> };
 
 /** A serve-sim exec-ws that answers every frame on its own. */
-function fakeHost(installReply = { stdout: "", stderr: "", exitCode: 0 }) {
+function fakeHost(
+  installReply: object = { stdout: "", stderr: "", exitCode: 0, metadata: { opened: true } },
+) {
   const sockets: Array<{
     url: string;
     protocols?: string | string[];
@@ -135,6 +137,27 @@ test("asks the host to open an installed archive and reports that it opened", as
   await wait(30);
 });
 
+test("reports an app as not opened when the host does not say it opened", async () => {
+  // A host without the `launch` option strips it, installs only, and replies exit 0.
+  fakeHost({ stdout: "", stderr: "", exitCode: 0 });
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  expect(await backend.installFile(new File(["archive"], "App.tgz"), () => {})).toEqual({
+    opened: false,
+  });
+  await wait(30);
+});
+
+test("installs without opening the app when launch is false", async () => {
+  const { sockets } = fakeHost({ stdout: "", stderr: "", exitCode: 0 });
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  expect(
+    await backend.installFile(new File(["archive"], "App.tgz"), () => {}, { launch: false }),
+  ).toEqual({ opened: false });
+  const install = sockets[0]!.frames.find((frame) => frame.action === "app.install")!;
+  expect(install.params).toMatchObject({ udid: "U", launch: false });
+  await wait(30);
+});
+
 test("a failed install removes the staged upload and still closes its connection", async () => {
   const { sockets, actions } = fakeHost({ stdout: "", stderr: "install failed", exitCode: 1 });
   const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
@@ -197,7 +220,10 @@ test("folder installs pack with the given Worker factory", async () => {
     ...folder,
     createReader: () => ({ readEntries: (ok: (e: []) => void) => ok([]) }),
   };
-  await backend.installFolder(empty as unknown as FileSystemEntry, () => {});
+  // The folder path also takes `opened` from the host reply.
+  expect(await backend.installFolder(empty as unknown as FileSystemEntry, () => {})).toEqual({
+    opened: true,
+  });
   expect(createWorker).toHaveBeenCalledTimes(1);
   expect(started).toEqual(["Test.app"]);
   expect(worker.terminated).toBe(true);

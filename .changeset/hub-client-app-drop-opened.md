@@ -2,4 +2,4 @@
 "@expo/hub-client": minor
 ---
 
-Report whether an app dropped through `appInstall` opened after it installed.
+Report whether an app installed through `appInstall` opened, and accept `{ launch: false }` to install without opening it.

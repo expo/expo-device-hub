@@ -110,6 +110,14 @@ describe("client runHostAction", () => {
     expect(result).toEqual({ stdout: "dark\n", stderr: "", exitCode: 0 });
   });
 
+  it("passes result metadata through", async () => {
+    const result = await request(
+      () => runHostAction("app.install", { udid: "U", uploadId: "a.tgz", launch: true }),
+      { stdout: "", stderr: "", exitCode: 0, metadata: { opened: true } },
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0, metadata: { opened: true } });
+  });
+
   // Every migrated tool renders its error banner from this shape, so a refusal has to arrive as a
   // failed result rather than a thrown error or an empty success.
   it("turns a server refusal into a failed result", async () => {

@@ -10,9 +10,12 @@ export interface HostActionResult {
   exitCode: number;
   /** Set when the deadline killed the child; the remedy differs from an ordinary non-zero exit. */
   timedOut?: true;
-  /** Present on successful screenshot path results. */
-  metadata?: ScreenshotMetadata;
+  /** Present on successful screenshot path results, and on an `app.install` that opened the app. */
+  metadata?: ScreenshotMetadata | AppInstallMetadata;
 }
+
+/** Sent by `app.install` with `launch` when the app opened, so a client can tell it from an install only. */
+export type AppInstallMetadata = { opened: true };
 
 export interface Invocation {
   file: string;

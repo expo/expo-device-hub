@@ -621,7 +621,11 @@ iOS 26.5 reinstall over a running fixture app, 2026-11-14]. `launch` needs a
 Simulator UDID; a device name is refused before installation. A failed install
 launches nothing. When the install succeeds but the bundle identifier is missing or
 the launch fails, the action replies with exit code 1 and `stderr` that starts with
-`The app was installed but did not open.` followed by the cause.
+`The app was installed but did not open.` followed by the cause. After a successful
+launch the reply also carries `metadata: { opened: true }`. An install without
+`launch` has no metadata. A host that predates `launch` strips the key, installs
+only, and replies exit 0 without metadata, so exit 0 alone does not mean that
+the app opened [observed: `host-actions.ts`, `app-install-launch.test.ts`].
 When the install used the whole action budget, the bundle identifier read still
 gets 5 s. A failed
 launch keeps any install warning, such as a cleanup failure, after the cause
@@ -630,9 +634,10 @@ launch keeps any install warning, such as a cleanup failure, after the cause
 The preview classifies `.tar.gz` and `.tgz` files as app drops, streams them through
 `upload.append`, calls `app.install` with `launch: true`, and removes the staged source
 on success or failure. Device `.ipa`/`.zip` drops are rejected before upload.
-HubClient's `appInstall` sends the same `launch: true` and resolves `{ opened: true }`
-when the install succeeds [observed: HubClient `src/app-drop/upload.ts`,
-`src/app-drop/client.ts`].
+HubClient's `appInstall` sends `launch: true` unless the caller passes
+`{ launch: false }`. It resolves `{ opened }` from the reply's `metadata.opened`,
+so an install only, or an older host, gives `opened: false` [observed: HubClient
+`src/app-drop/upload.ts`, `src/app-drop/client.ts`, `src/exec-ws.ts`].
 
 The preview also accepts dropped `.app` directories when the browser exposes
 filesystem entries. It walks every directory batch before streaming a gzip tar

@@ -885,9 +885,19 @@ export type ScreenshotCapture = {
   metadata?: ScreenshotMetadata;
 };
 
-/** The outcome of an app drop. Older Simulator servers resolve without it. */
+/** Options for one {@link DeviceClient.appInstall} install. */
+export type AppInstallOptions = {
+  /** Open the app after it installs. Defaults to true; `false` installs only. */
+  launch?: boolean;
+};
+
+/** The outcome of an app install. */
 export type AppInstallResult = {
-  /** True when the app opened after it installed. */
+  /**
+   * True only when the Simulator server reports that the app opened. It is
+   * false for an install only, and for an older server that installs without
+   * opening the app.
+   */
   opened?: boolean;
 };
 
@@ -906,10 +916,12 @@ export interface DeviceClient {
     installFile: (
       file: File,
       progress: (value: number | null) => void,
+      options?: AppInstallOptions,
     ) => Promise<AppInstallResult | void>;
     installFolder: (
       entry: FileSystemEntry,
       progress: (value: number | null) => void,
+      options?: AppInstallOptions,
     ) => Promise<AppInstallResult | void>;
   } | null;
   platform: DevicePlatform;

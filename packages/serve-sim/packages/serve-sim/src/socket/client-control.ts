@@ -4,6 +4,8 @@ export interface ExecResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** Extra result fields, such as `{ opened: true }` from an `app.install` that opened the app. */
+  metadata?: Record<string, unknown>;
 }
 
 // Everything the preview page asks of the host — simulator actions, simulator
@@ -186,11 +188,13 @@ export async function runHostAction(
   if (reply.error) {
     return { stdout: "", stderr: reply.error, exitCode: 1 };
   }
-  return {
+  const result: ExecResult = {
     stdout: reply.stdout ?? "",
     stderr: reply.stderr ?? "",
     exitCode: reply.exitCode ?? 1,
   };
+  if (reply.metadata) result.metadata = reply.metadata;
+  return result;
 }
 
 export interface UiRequestPayload {

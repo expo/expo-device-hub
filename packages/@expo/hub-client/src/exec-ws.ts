@@ -22,6 +22,8 @@ export interface HostActionResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** Extra result fields, such as `{ opened: true }` from an `app.install` that opened the app. */
+  metadata?: Record<string, unknown>;
 }
 
 export type HostActionParams = Record<string, string | number | boolean | string[] | undefined>;
@@ -157,11 +159,13 @@ export async function runHostAction(
     }
     throw err;
   }
-  return {
+  const result: HostActionResult = {
     stdout: reply.stdout ?? "",
     stderr: reply.stderr ?? "",
     exitCode: reply.exitCode ?? 1,
   };
+  if (reply.metadata) result.metadata = reply.metadata;
+  return result;
 }
 
 // Transport failures use these exact messages (see execWsRequest); anything

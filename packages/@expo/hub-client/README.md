@@ -545,6 +545,14 @@ await client.appInstall?.installFile(file, (progress) => {
 await client.appInstall?.installFolder(item.webkitGetAsEntry()!, onProgress);
 ```
 
+The app opens after it installs. Pass `{ launch: false }` as the third argument to install
+only. Both methods resolve `{ opened }`, which is true only when the server reports that the
+app opened. A serve-sim without the launch option installs only, so `opened` is false.
+
+```ts
+const { opened } = await client.appInstall!.installFile(file, onProgress, { launch: false });
+```
+
 The upload code and the Worker that packs a folder ship in this package; the server sends
 no code. By default the Worker starts from a `blob:` URL, so a page with a Content Security
 Policy needs `worker-src blob:`. A page that cannot allow it can start the packaged Worker

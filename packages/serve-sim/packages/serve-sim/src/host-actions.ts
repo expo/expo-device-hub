@@ -879,7 +879,8 @@ async function runProcedureAsync(
             throw new Error("Could not read a valid CFBundleIdentifier from its Info.plist.");
           // simctl install has already stopped a running copy of the app.
           await launchWithOneRetry(launchUdid, { bundleId: app, launchArgs: [], restart: false });
-          return installed;
+          // A host without `launch` strips the key and replies exit 0 too; only this says it opened.
+          return { ...installed, metadata: { opened: true } };
         } catch (error) {
           const cause = error instanceof Error ? error.message : String(error);
           return {
@@ -1139,7 +1140,8 @@ async function runHostActionUnqueuedAsync(
 
 function publicActionResult(result: HostActionResult): HostActionResult {
   // exec-ws spreads this into its reply. Keep the explicit public result fields;
-  // `timedOut` stays internal, while screenshot metadata accompanies the path.
+  // `timedOut` stays internal, while screenshot metadata accompanies the path and
+  // `app.install` metadata says that the app opened.
   const { stdout, stderr, exitCode, metadata } = result;
   return metadata ? { stdout, stderr, exitCode, metadata } : { stdout, stderr, exitCode };
 }
