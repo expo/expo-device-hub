@@ -6,7 +6,12 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 
 import { cameraHelperPidFile, cameraHelperSocketFile } from "../camera-helper";
-import { stopExistingHelper } from "../camera-runtime";
+import type { CameraHelperReply } from "../camera-helper";
+import {
+  type CameraRuntimeDeps,
+  createCameraCapability,
+  stopExistingHelper,
+} from "../camera-runtime";
 import { hasProcessExited } from "../process-utils";
 import { useTempStateDir } from "./helpers";
 
@@ -97,3 +102,79 @@ for (const [when, failFrom] of [
     }
   }, 10_000);
 }
+
+/** Stub host: a helper is alive when `alivePid` is set, and spawning one sets it. */
+function stubCamera(opts: {
+  alivePid?: number | null;
+  status?: CameraHelperReply;
+  loader?: boolean;
+}) {
+  let alivePid = opts.alivePid ?? null;
+  let nextPid = 5000;
+  const calls = {
+    spawned: [] as { pid: number; source: string; arg?: string }[],
+    stopped: [] as (number | null)[],
+    builds: 0,
+    commands: [] as object[],
+  };
+  const deps: Partial<CameraRuntimeDeps> = {
+    locateDylib: () => "/stub/libSimCameraInjector.dylib",
+    buildDylib: () => "/stub/libSimCameraInjector.dylib",
+    locateHelper: () => "/stub/serve-sim-camera-helper",
+    buildHelper: () => {
+      calls.builds++;
+      return "/stub/serve-sim-camera-helper";
+    },
+    assertLoaderBuilt: () => {
+      if (opts.loader === false) throw new Error("Capability loader not built");
+    },
+    isHelperAlive: () => alivePid !== null,
+    readHelperPid: () => alivePid,
+    sendHelperCommand: async (_udid, command) => {
+      calls.commands.push(command);
+      return (command as { action: string }).action === "status"
+        ? (opts.status ?? { ok: true, source: "placeholder", mirror: "unset" })
+        : { ok: true };
+    },
+    spawnHelper: (args) => {
+      alivePid = nextPid++;
+      calls.spawned.push({ pid: alivePid, source: args.source, arg: args.arg });
+      return alivePid;
+    },
+    stopHelper: () => {
+      calls.stopped.push(alivePid);
+      alivePid = null;
+    },
+  };
+  return { capability: createCameraCapability(deps), calls };
+}
+
+const enableImage = {
+  udid,
+  bundleId: null,
+  enabled: true,
+  options: { kind: "image", arg: "/stub/red.png" },
+};
+
+test("a missing capability loader fails enable before a helper starts", async () => {
+  const { capability, calls } = stubCamera({ loader: false });
+  await expect(capability.setEnabled(enableImage)).rejects.toThrow("Capability loader not built");
+  expect(calls.spawned).toEqual([]);
+});
+
+test("rollback stops the helper that enable started", async () => {
+  const { capability, calls } = stubCamera({});
+  const prepared = await capability.setEnabled(enableImage);
+  expect(calls.spawned.map((s) => s.pid)).toEqual([5000]);
+  calls.stopped.length = 0;
+  await prepared!.rollback!(new Error("publication failed"));
+  expect(calls.stopped).toEqual([5000]);
+});
+
+test("rollback leaves a helper that was already running", async () => {
+  const { capability, calls } = stubCamera({ alivePid: 4000 });
+  const prepared = await capability.setEnabled(enableImage);
+  expect(calls.spawned).toEqual([]);
+  await prepared!.rollback?.(new Error("publication failed"));
+  expect(calls.stopped).toEqual([]);
+});

@@ -14,6 +14,7 @@ import {
   type CapabilityPreparation,
 } from "./capability-resources";
 import {
+  assertCapabilityLoaderBuilt,
   capabilityConfigPath,
   capabilityLoaderPath,
   managedStartupDylibs,
@@ -815,13 +816,7 @@ async function enableCapabilitiesUnlocked(
   armSession = false,
 ): Promise<void> {
   if (capabilities.length === 0 && !armSession) return;
-  const dylib = capabilityLoaderPath();
-  if (!existsSync(dylib)) {
-    throw new Error(
-      `Capability loader not built: ${dylib} is missing. Run \`bun run packages/serve-sim/build.ts\` ` +
-        `to build the native artifacts, then retry.`,
-    );
-  }
+  assertCapabilityLoaderBuilt();
 
   const previous = readLaunchState(udid);
   const added = Object.fromEntries(

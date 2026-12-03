@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { isAbsolute, join } from "path";
 import type { CapabilityScope } from "./capabilities";
 import type { LaunchState, RecordedCapability } from "./launch-state";
@@ -11,6 +11,15 @@ export function capabilityLoaderDir(): string {
 
 export function capabilityLoaderPath(): string {
   return join(capabilityLoaderDir(), "libServeSimCapabilityLoader.dylib");
+}
+
+/** Throws when the capability loader is not built, because no capability can be published without it. */
+export function assertCapabilityLoaderBuilt(dylib = capabilityLoaderPath()): void {
+  if (existsSync(dylib)) return;
+  throw new Error(
+    `Capability loader not built: ${dylib} is missing. Run \`bun run packages/serve-sim/build.ts\` ` +
+      `to build the native artifacts, then retry.`,
+  );
 }
 
 // Same value as MAX_CONFIG_BYTES in Sources/ServeSimCapabilityLoader/serve-sim-capability-loader.c.
