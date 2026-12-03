@@ -531,6 +531,33 @@ and app permissions are only available on some backends. Check `client.capabilit
 you show their controls. The full `DeviceClient` contract, with a comment on every field, is
 in [`src/types.ts`](./src/types.ts).
 
+### Install dropped apps
+
+On an iOS Simulator, `client.appInstall` uploads and installs a Simulator `.tar.gz` archive
+or a dropped `.app` folder. It is null until the device's config arrives, and stays null for
+a serve-sim that does not advertise app installs.
+
+```ts
+// From a drop event: a File for an archive, or a FileSystemEntry for a folder.
+await client.appInstall?.installFile(file, (progress) => {
+  // 0..1 while uploading, null while the Simulator installs.
+});
+await client.appInstall?.installFolder(item.webkitGetAsEntry()!, onProgress);
+```
+
+The upload code and the Worker that packs a folder ship in this package; the server sends
+no code. By default the Worker starts from a `blob:` URL, so a page with a Content Security
+Policy needs `worker-src blob:`. A page that cannot allow it can start the packaged Worker
+from its own origin with `options.createAppDropWorker`:
+
+```ts
+const createAppDropWorker = () =>
+  new Worker(new URL("@expo/hub-client/app-drop-worker", import.meta.url), { type: "module" });
+```
+
+Each install uses its own connection to the server, so it keeps running when the provider
+switches to another device.
+
 ## Remote connections
 
 Set `options.baseUrl` on `DeviceClientProvider` to the remote streaming server:

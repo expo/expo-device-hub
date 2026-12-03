@@ -585,14 +585,24 @@ Android parity remains outside this serve-sim rollout.
 
 ### Installing a simulator app
 
-The preview and Device Hub dashboard share serve-sim's browser drop module. The
-dashboard loads it from its authenticated middleware and supplies its own
-control connection. Folder handles are enumerated on the page; tar generation,
-executable detection and gzip run in a Worker, one compressed chunk per pull.
-Both file and folder uploads use the same bounded action-channel writer
-[observed: `client/utils/app-drop-client.ts`, `client/utils/pack-app-in-worker.ts`,
-`client/utils/app-drop-worker.ts`, `client/utils/drop.ts`; HubClient
-`src/app-drop-client.ts`].
+The preview and HubClient share one browser drop implementation. Its source is
+in HubClient's `src/app-drop`; serve-sim imports it by relative path and bundles
+it into the preview. The host serves no drop code to HubClient, only data over
+`/exec-ws`: `upload.append`, `app.install` and `upload.remove`. The `/api` config
+advertises `appInstall: true`, and HubClient offers `appInstall` only when the
+flag is present, so an older host shows no drop UI [observed: `previewConfigForState`
+in `middleware.ts`; `useIosDevice.ts`].
+
+Folder handles are enumerated on the page; tar generation, executable detection
+and gzip run in a Worker, one compressed chunk per pull. HubClient starts the
+Worker script built into its package from a `blob:` URL, which needs only
+`worker-src blob:`; a consumer can pass `createAppDropWorker` to start the
+`@expo/hub-client/app-drop-worker` entry instead. The preview starts the same
+Worker source from its middleware's `/app-drop-worker.js`. Both file and folder
+uploads use the same bounded action-channel writer [observed: HubClient
+`src/app-drop/upload.ts`, `src/app-drop/pack.ts`, `src/app-drop/worker.ts`,
+`src/app-drop/bundled-worker.ts`, `src/app-drop/client.ts`; serve-sim
+`client/utils/drop.ts`, `client/utils/pack-app-in-worker.ts`].
 
 `app.install` accepts a simulator `.app` bundle on the host or a gzip tar archive
 containing exactly one outer `.app` bundle. EAS `.tar.gz`/`.tgz` artifacts and
@@ -617,7 +627,8 @@ and directories owner-only. Browser folder entries are only files or directories
 so a folder drop never packs a link. Use a `.tar.gz`/`.tgz` archive for
 apps that contain links. Browser drops cannot preserve symlink metadata or
 arbitrary executable modes; use an archive when those matter or a folder cannot
-be read [observed: `app-drop-folder.ts`, `use-media-drop.ts`, `drop.ts`].
+be read [observed: HubClient `src/app-drop/folder.ts`, `src/app-drop/archive.ts`;
+serve-sim `use-media-drop.ts`, `drop.ts`].
 
 The preparation worker uses `multitars` after a bounded TAR-header gate. The gate
 rejects special entries that the parser would otherwise skip and caps individual
