@@ -1,6 +1,6 @@
 {
   "name": "expo-device-hub",
-  "version": "0.22.1",
+  "version": "0.26.1",
   "description": "Expo DevTools plugin for managing iOS simulators and Android emulators.",
   "keywords": [
     "android",
@@ -29,9 +29,11 @@
     "dist/client",
     "dist/server/index.mjs",
     "dist/server/cli.mjs",
+    "vendor/serve-sim/package.json",
     "vendor/serve-sim/dist/middleware.js",
     "vendor/serve-sim/dist/serve-sim.js",
     "vendor/serve-sim/dist/simax",
+    "vendor/serve-sim/dist/simperm",
     "vendor/serve-sim/dist/simcam",
     "vendor/serve-sim/dist/simpb",
     "vendor/serve-sim/dist/native",
@@ -60,6 +62,7 @@
     "@fastify/busboy": "^3.2.0",
     "mediabunny": "1.55.3",
     "node-datachannel": "^0.33.4",
+    "sharp": "^0.35.5",
     "ws": "^8.21.0",
     "zustand": "^5.0.15"
   },
@@ -99,7 +102,8 @@
     "serve-emu": {
       "@fastify/busboy": "^3.2.0",
       "mediabunny": "1.55.3",
-      "node-datachannel": "^0.33.4"
+      "node-datachannel": "^0.33.4",
+      "sharp": "^0.35.5"
     }
   }
 }

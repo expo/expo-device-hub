@@ -1,6 +1,6 @@
 {
   "name": "@expo/serve-sim",
-  "version": "0.14.0",
+  "version": "0.14.6",
   "homepage": "https://github.com/expo/expo-device-hub/tree/main/packages/serve-sim/packages/serve-sim",
   "bugs": {
     "url": "https://github.com/expo/expo-device-hub/issues"
@@ -46,6 +46,7 @@
     "src/single-device.ts",
     "src/native.ts",
     "src/state.ts",
+    "src/state-paths.ts",
     "src/stream-settings.ts",
     "Sources/SimCameraInjector/SimCameraInjector.m",
     "Sources/SimCameraInjector/SimCam*.h",
@@ -65,7 +66,8 @@
     "Sources/SimPasteboardReader/sim-pasteboard-reader.m",
     "Sources/SimPasteboardReader/build.sh",
     "dist/native/serve-sim-native.node",
-    "dist/bin/LiveKitWebRTC.framework"
+    "dist/bin/LiveKitWebRTC.framework",
+    "dist/simperm/serve-sim-permissions"
   ],
   "cpu": [
     "arm64"
@@ -92,7 +94,7 @@
     "lint": "cd ../.. && oxlint",
     "typecheck": "tsc --noEmit -p ../../tsconfig.json",
     "test:capability-loader": "Sources/ServeSimCapabilityLoader/tests/run.sh",
-    "test:middleware-startup": "bash scripts/test/middleware-startup.sh",
+    "test:middleware-startup": "bun test src/__tests__/middleware-startup.test.ts",
     "tart": "bun scripts/tart/cli.ts",
     "tart-test": "bun scripts/tart/cli.ts test",
     "tart-dev": "bun scripts/tart/cli.ts dev"
