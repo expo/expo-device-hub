@@ -156,7 +156,11 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
   assert.deepEqual(hubInserts(), [], "Hub left bundled libraries inserted after shutdown");
 }
 
-async function verifyDisabledRequests(preview: URL, execToken: string, udid: string): Promise<void> {
+async function verifyDisabledRequests(
+  preview: URL,
+  execToken: string,
+  udid: string,
+): Promise<void> {
   const headers = { Authorization: `Bearer ${execToken}`, Origin: preview.origin };
   const clipboardError =
     "Clipboard reader is off on this server, by --disable clipboard or capabilities.set.";

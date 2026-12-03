@@ -19,7 +19,7 @@ function connection(
   { host = "127.0.0.1:3200", origin }: { host?: string; origin?: string } = {},
 ) {
   let receive!: (data: string) => void;
-  type Reply = { exitCode: number; stderr: string; error?: string };
+  type Reply = { exitCode: number; stdout: string; stderr: string; error?: string };
   const waiting = new Map<number, (reply: Reply) => void>();
   const socket: UpgradeHandlerWebSocket = {
     OPEN: 1,
@@ -77,23 +77,31 @@ test.each([
   const set = spyOn(keychain, "setKeychainValues").mockResolvedValue({ applied: true, keys: [] });
   const list = spyOn(keychain, "listKeychainKeys").mockResolvedValue([]);
   const prepare = mock(async () => {});
-  const create = spyOn(capabilitySessions, "createCapabilitySession").mockReturnValue({
-    initialize: async () => {},
-    dispose: async () => {},
-    prepare,
-  });
+  const toggle = mock(async () => {});
+  const originalCreate = capabilitySessions.createCapabilitySession;
+  const create = spyOn(capabilitySessions, "createCapabilitySession").mockImplementation(
+    (...args) => ({ ...originalCreate(...args), prepare, setEnabled: toggle }),
+  );
+  const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
   const middleware = simMiddleware({ ...OPTIONS, ...options, keychain: true });
   try {
     const request = connection(middleware, { host, origin });
     const message = "Keychain Controls are available only in a local preview.";
     expect((await request("keychain.set", { values: { token: "fixture" } })).error).toBe(message);
     expect((await request("keychain.list")).error).toBe(message);
+    const refused = await request("capabilities.set", { name: "keychain", enabled: false });
+    expect(refused).toMatchObject({ exitCode: 1, stderr: message });
+    const capabilities = await request("capabilities.list");
+    expect(capabilities.exitCode).toBe(0);
+    expect(JSON.parse(capabilities.stdout)).toEqual({ capabilities: [] });
+    expect(toggle).not.toHaveBeenCalled();
     expect(prepare).not.toHaveBeenCalled();
     expect(set).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
   } finally {
     await middleware.dispose();
     create.mockRestore();
+    dylib.mockRestore();
     set.mockRestore();
     list.mockRestore();
     state.restore();
