@@ -292,7 +292,8 @@ export async function startCaptureRecordingSource(
   /** Connects as the recording consumer; resolves once the agent has the role's settings. */
   const open = () =>
     new Promise<void>((resolve, reject) => {
-      const socket = connect(options.socketPath);
+      const socket = connect(options.socketPath + ".recording");
+      current = socket; // close() owns the handshake as well as an established consumer.
       let started = false;
       let received = 0;
       const timer = setTimeout(
@@ -326,6 +327,8 @@ export async function startCaptureRecordingSource(
         }
         if (record.flags !== GPU_RECORD.hello)
           throw new Error("The capture agent did not start with a handshake");
+        if (closed || !recorder.active)
+          throw new CaptureAgentGoneError("The capture recording was closed during startup");
         const details = parseGpuDetails(record.data);
         if (typeof details.encoderError === "string" && details.encoderError)
           throw new GpuCaptureEncoderError(details.encoderError);

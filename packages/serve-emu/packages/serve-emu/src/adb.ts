@@ -403,6 +403,25 @@ export type ShownOrientation = {
   settling: boolean;
 };
 
+/** One recording's natural-size cache; resize/fold events invalidate it. */
+export function createShownOrientationReader(serial: string, runExec: typeof execText = execText) {
+  let natural: Promise<NaturalSize> | undefined;
+  return {
+    invalidate() {
+      natural = undefined;
+    },
+    async read(): Promise<ShownOrientation> {
+      const selected = (natural ??= readNaturalSize(serial, runExec, { lane: "background" }));
+      try {
+        return await getShownOrientation(serial, runExec, selected);
+      } catch (error) {
+        if (natural === selected) natural = undefined;
+        throw error;
+      }
+    },
+  };
+}
+
 // @ref LLP 0018#orientation-readings — an app turned before the display names the pose first
 /**
  * The pose that the screen shows now: the display's, or while Android turns an activity before
@@ -412,9 +431,10 @@ export type ShownOrientation = {
 export async function getShownOrientation(
   serial: string,
   runExec: typeof execText = execText,
+  naturalSize?: Promise<NaturalSize>,
 ): Promise<ShownOrientation> {
   const [natural, displays] = await Promise.all([
-    readNaturalSize(serial, runExec, { lane: "background" }),
+    naturalSize ?? readNaturalSize(serial, runExec, { lane: "background" }),
     runExec("adb", ["-s", serial, "shell", "dumpsys", "window", "displays"], {
       timeout: ADB_QUERY_TIMEOUT_MS,
       lane: "background",

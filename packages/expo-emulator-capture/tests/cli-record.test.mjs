@@ -98,3 +98,14 @@ test("record fails instead of reporting an empty capture as successful", async (
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("no video frames");
 });
+
+for (const rotation of [1, 2, 3])
+  test(`recording role rejects rotation ${rotation} before connecting`, async () => {
+    let connected = false;
+    const result = await runRecord(["--role", "recording", "--rotation", String(rotation)], () => {
+      connected = true;
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("recordings keep the panel orientation");
+    expect(connected).toBe(false);
+  });

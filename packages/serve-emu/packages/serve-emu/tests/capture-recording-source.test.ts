@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,6 +98,7 @@ async function fakeAgent(root: string) {
     server.once("error", reject);
     server.listen(socketPath, resolve);
   });
+  await link(socketPath, socketPath + ".recording");
   return {
     socketPath,
     peers,
@@ -185,6 +186,44 @@ const until = async (condition: () => boolean, timeoutMs = 2_000) => {
 };
 
 describe("capture recording source", () => {
+  test("closing during a reconnect destroys the pending socket before it claims a role", async () => {
+    const { agent, start, recorder } = await setup();
+    agent.onConnect((socket, index) => {
+      if (index === 0) socket.write(hello({ protocol: 3, clockUs: 1_000_000 }));
+    });
+    const source = await start();
+    try {
+      agent.peers[0]!.destroy();
+      await until(() => agent.peers.length === 2);
+      source.close();
+      await until(() => agent.peers[1]!.destroyed, 100);
+      expect(agent.commands[1]).toEqual([]);
+    } finally {
+      source.close();
+      await agent.close();
+      await recorder.finish().catch(() => {});
+    }
+  });
+
+  test("recording fallback leaves a legacy agent's current consumer attached", async () => {
+    const { agent, start, recorder } = await setup();
+    await unlink(agent.socketPath + ".recording");
+    // Legacy agents have only the primary socket and replace an owner at accept.
+    const { createConnection } = await import("node:net");
+    agent.onConnect((socket) => socket.write(hello({ protocol: 2 })));
+    const owner = createConnection(agent.socketPath);
+    await until(() => agent.peers.length === 1);
+    try {
+      await expect(start()).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+      expect(agent.peers.length).toBe(1);
+      expect(owner.destroyed).toBe(false);
+    } finally {
+      owner.destroy();
+      await agent.close();
+      await recorder.finish().catch(() => {});
+    }
+  });
+
   for (const event of ["replacement", "invalid packet", "failed reconnect"] as const) {
     test(`a late ${event} cannot fail a recording that is finalizing`, async () => {
       let finishingWriter!: () => void;

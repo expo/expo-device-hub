@@ -150,6 +150,8 @@ function record(argv) {
       fail(error.message);
     }
   }
+  if (role === "recording" && rotation !== 0)
+    fail("--role recording requires --rotation 0; recordings keep the panel orientation");
   const seconds = Number(values.seconds ?? 10);
   if (!Number.isFinite(seconds) || seconds <= 0 || seconds * 1000 > 2_147_483_647)
     fail("--seconds must be positive and within the timer range");

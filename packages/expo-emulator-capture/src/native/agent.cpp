@@ -294,6 +294,7 @@ struct RoleState {
   bool settingsChanged = false;
   bool keyRequested = false;
   uint64_t generation = 0;  // The connection that this role serves; 0 when none.
+  uint64_t postedPts = 0, deliveredPostPts = 0; // Pending pixels outrank on-demand reads.
   int announcedWidth = 0, announcedHeight = 0;  // Native size the consumer knows.
   // Read by the render thread without encodeMutex_.
   std::atomic<bool> active{false};
@@ -331,7 +332,7 @@ class Agent {
   ReadMode effectiveReadMode() const;
   void chooseCaptureModes();
   std::string sessionOption(const char* file, const char* variable) const;
-  bool captureNow(PendingFrame& out);
+  bool captureNow(PendingFrame& out, int role = 0);
   bool readFrame(uint32_t handle, CapturedFrame& out, std::string& error);
   void accept();
   void readCommands(Connection& connection);
@@ -385,7 +386,7 @@ class Agent {
   std::atomic<uint64_t> asyncReplaced_{0};  // Requests replaced before captureLoop() took them.
 
   // Encoder thread inputs. Only each role's encoder thread owns its H264Encoder; the
-  // encoders' callbacks never take encodeMutex_.
+  // callbacks can take encodeMutex_, so encoder calls and destruction stay outside it.
   std::mutex encodeMutex_;
   RoleState roles_[kRoleCount];
   uint64_t lastPts_ = 0;
@@ -409,7 +410,10 @@ Agent* agent = nullptr;
 // consumers and the next agent treat an unanswered socket as gone.
 char boundSocketPath[sizeof(sockaddr_un::sun_path)] = {};
 void unlinkBoundSocket() {
-  if (boundSocketPath[0]) unlink(boundSocketPath);
+  if (boundSocketPath[0]) {
+    unlink((std::string(boundSocketPath) + ".recording").c_str());
+    unlink(boundSocketPath);
+  }
 }
 
 int64_t steadyNs() {
@@ -506,6 +510,15 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   if (!needLockAndBind) {
     // @ref LLP 0020#hook-point — the caller already holds the non-recursive FrameBuffer lock
     skippedLocked_++;
+    if (effectiveReadMode() == ReadMode::Post) {
+      std::lock_guard<std::mutex> guard(encodeMutex_);
+      for (auto& state : roles_) if (state.active) {
+        state.pending.clear();
+        state.postedPts = state.deliveredPostPts = 0;
+        state.keyRequested = true;
+        state.wake.notify_one();
+      }
+    }
     return;
   }
   std::array<uint64_t, kRoleCount> selectedGenerations{};
@@ -516,6 +529,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) { selectedGenerations[role] = roles_[role].generation; selectedActive = true; }
     if (!selectedActive) return;
     selectedPts = nextPts();
+    for (auto& state : roles_) if (state.active) state.postedPts = selectedPts;
   }
   auto entered = Clock::now();
   struct PostTimer {
@@ -532,7 +546,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   std::unique_lock<std::mutex> postLock(postMutex_, std::try_to_lock);
   if (!postLock.owns_lock()) {
     droppedBusy_++;
-    if (immediateTail(mode)) {
+    if (immediateTail(mode) || mode == ReadMode::Lag || mode == ReadMode::LagAsync) {
       {
         std::lock_guard<std::mutex> guard(asyncMutex_);
         rememberTail(handle, elapsedUs, selectedGenerations, selectedPts);
@@ -647,6 +661,7 @@ std::array<bool, kRoleCount> Agent::deliver(PendingFrame& pending, const bool (&
         continue;
       }
       state.pending.push_back(pending);
+      state.deliveredPostPts = std::max(state.deliveredPostPts, pending.ptsUs);
       state.offered++;
       queued[role] = true;
     }
@@ -681,6 +696,7 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
         state.queueFull++;
       }
       state.pending.push_back(pending);
+      state.deliveredPostPts = std::max(state.deliveredPostPts, pending.ptsUs);
       state.offered++;
       queued[role] = true;
     }
@@ -831,10 +847,12 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, std::string& error) {
   return true;
 }
 
-bool Agent::captureNow(PendingFrame& out) {
+bool Agent::captureNow(PendingFrame& out, int role) {
   uint32_t handle;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
+    const RoleState& requested = roles_[role];
+    if (requested.postedPts > requested.deliveredPostPts) return false;
     for (const RoleState& state : roles_) if (!state.pending.empty()) return false;
     handle = lastPostedHandle(g_);
     out.ptsUs = nextPts();
@@ -931,7 +949,7 @@ void Agent::encoderLoop(int role) {
       if (!havePending && (forceKey || !encoder) &&
           Clock::now() - lastFrameAt >= kIdleKeyFrameDelay) {
         // A static screen posts nothing; capture the last posted frame instead.
-        havePending = captureNow(pending);
+        havePending = captureNow(pending, role);
       }
       if (!havePending) {
         if (forceKey || !encoder) {
@@ -996,7 +1014,15 @@ void Agent::encoderLoop(int role) {
               sendRecord(generation, packet.key ? kKeyFrame : kFrame, width, height, fps,
                          packet.data.data(), packet.data.size(), packet.ptsUs, !packet.key);
             },
-            [](const std::string& message) { logLine("%s", message.c_str()); });
+            [this, &state, generation](const std::string& message) {
+              logLine("%s", message.c_str());
+              {
+                std::lock_guard<std::mutex> guard(encodeMutex_);
+                if (!state.active || state.generation != generation) return;
+                state.keyNeededByOutput = true;
+              }
+              state.wake.notify_one();
+            });
         EncoderConfig config;
         config.width = width;
         config.height = height;
@@ -1217,6 +1243,7 @@ bool Agent::listen(const std::string& path, std::string& error) {
     return false;
   }
   socketLock_ = lock;  // Released when the process exits.
+  unlink((path + ".recording").c_str());
   unlink(path.c_str());
   listener_ = socket(AF_UNIX, SOCK_STREAM, 0);
   if (listener_ < 0 || bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
@@ -1227,6 +1254,11 @@ bool Agent::listen(const std::string& path, std::string& error) {
     return false;
   }
   fcntl(listener_, F_SETFD, FD_CLOEXEC);
+  // A hard link binds the advertisement to this socket inode. A stale alias cannot
+  // point at a later legacy agent that reuses the primary pathname.
+  if (path.size() + strlen(".recording") < sizeof(address.sun_path) &&
+      link(path.c_str(), (path + ".recording").c_str()) != 0)
+    logLine("recording socket unavailable: %s", strerror(errno));
   fcntl(listener_, F_SETFL, O_NONBLOCK);
   path_ = path;
   snprintf(boundSocketPath, sizeof(boundSocketPath), "%s", path.c_str());
@@ -1386,6 +1418,7 @@ void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
     state.announcedWidth = self->helloWidth;
     state.announcedHeight = self->helloHeight;
     state.pending.clear();
+    state.postedPts = state.deliveredPostPts = 0;
     state.settingsChanged = true;
     state.keyRequested = true;
     state.keyNeededByOutput = false;
@@ -1603,7 +1636,8 @@ void Agent::disconnect(uint64_t generation, const char* reason) {
         state.generation = 0;
         state.active = false;
         state.keyRequested = false;
-        state.pending.clear();  // Back to the frame source's pool.
+        state.pending.clear();
+    state.postedPts = state.deliveredPostPts = 0;  // Back to the frame source's pool.
       }
     }
     state.wake.notify_one();

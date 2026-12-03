@@ -4,6 +4,7 @@ import type { spawn } from "node:child_process";
 import { expect, test } from "bun:test";
 import {
   getShownOrientation,
+  createShownOrientationReader,
   ORIENTATION_EVENT_TAGS,
   parseActivityRotation,
   parseFixedRotationApp,
@@ -207,4 +208,25 @@ test("keeps the display's pose when the turned activity is not in the activity d
     orientation: "portrait",
     settling: true,
   });
+});
+
+test("shown-orientation polling caches natural size until a screen change", async () => {
+  let sizeReads = 0;
+  let size = "Physical size: 720x1600\n";
+  const runExec: typeof execText = async (_command, args) => {
+    if (args.slice(3).join(" ") === "wm size") {
+      sizeReads++;
+      return result(size);
+    }
+    return result("Display: mDisplayId=0\n mRotation=ROTATION_0\n");
+  };
+  const reader = createShownOrientationReader("emulator-5554", runExec);
+  await reader.read();
+  await reader.read();
+  await reader.read();
+  expect(sizeReads).toBe(1);
+  size = "Physical size: 1600x720\n";
+  reader.invalidate();
+  await reader.read();
+  expect(sizeReads).toBe(2);
 });
