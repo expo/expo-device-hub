@@ -17,7 +17,7 @@ interface KeychainField {
 /** How the section names each layout, its field, and an empty list. */
 export const KEYCHAIN_FORMAT_UI: Record<
   KeychainFormat,
-  { label: string; keyPlaceholder?: string; field: KeychainField; empty: string }
+  { label: string; field: KeychainField; empty: string }
 > = {
   "expo-secure-store": {
     label: "Expo SecureStore",
@@ -59,7 +59,7 @@ export type KeychainDraft =
 
 /** One key and its value, or, with no key, a pasted JSON object of string keys and values. */
 export function parseKeychainDraft(key: string, value: string): KeychainDraft {
-  if (key) return { ok: true, values: { [key]: value } };
+  if (key.trim()) return { ok: true, values: { [key]: value } };
   let payload: unknown;
   try {
     payload = JSON.parse(value);
@@ -76,13 +76,22 @@ export function parseKeychainDraft(key: string, value: string): KeychainDraft {
   return { ok: true, values: Object.fromEntries(entries) as Record<string, string> };
 }
 
-/** @ref LLP 0020#hub-ui — show significant whitespace while sending the original identifier. */
+/** @ref LLP 0020#hub-ui — show invisible characters while sending the original identifier. */
 export function displayKeychainIdentifier(identifier: string): string {
-  if (identifier === identifier.trim() && !/ {2,}|[^\S ]|"/.test(identifier)) return identifier;
-  return JSON.stringify(identifier).replace(/\s/g, (space) => {
-    const codePoint = space.charCodeAt(0).toString(16).padStart(4, "0");
-    return `\\u${codePoint}`;
-  });
+  if (
+    identifier === identifier.trim() &&
+    !/ {2,}|[^\S ]|["\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(identifier)
+  ) {
+    return identifier;
+  }
+  return JSON.stringify(identifier).replace(
+    /[\s\p{Cc}\p{Default_Ignorable_Code_Point}]/gu,
+    (character) =>
+      character
+        .split("")
+        .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+        .join(""),
+  );
 }
 
 function keysLabel(keys: string[]): string {
