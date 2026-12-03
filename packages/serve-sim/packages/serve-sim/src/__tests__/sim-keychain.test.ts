@@ -98,11 +98,31 @@ describe("requestKeychain", () => {
     }
   });
 
-  test("gives the request an expiry an hour out", async () => {
+  test("a process exit releases its mailbox lock", async () => {
+    const root = container();
+    const fixture = join(import.meta.dir, "fixtures/keychain-queue.child.ts");
+    const child = Bun.spawn(
+      [process.execPath, fixture, root, String(Date.now()), '["fixture"]', "30000"],
+      { stdout: "ignore", stderr: "inherit" },
+    );
+    try {
+      const [request] = await waitForRequests(root);
+      child.kill("SIGKILL");
+      await child.exited;
+      await fs.unlink(join(mailbox(root).requests, request!));
+      expect(await requestKeychain(root, [SET], { timeoutMs: 50 })).toBeNull();
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("gives an explicitly queued request an expiry an hour out", async () => {
     const root = container();
     const before = Date.now();
     const answered = answerOnce(root, ({ nonce }) => ({ nonce, results: [{ status: 0 }] }));
-    await requestKeychain(root, [SET], { timeoutMs: 3000 });
+    await requestKeychain(root, [SET], { timeoutMs: 3000, keepQueued: true });
     const { expiresAt } = (await answered) as unknown as { expiresAt: number };
     expect(expiresAt).toBeGreaterThanOrEqual(before + QUEUED_REQUEST_TTL_MS);
     expect(expiresAt).toBeLessThanOrEqual(Date.now() + QUEUED_REQUEST_TTL_MS);
@@ -240,20 +260,22 @@ describe("requestKeychain", () => {
     },
   );
 
-  test.each(["directory", "oversized"] as const)(
-    "refuses a %s answer and releases the app lock",
+  test.each(["directory", "fifo", "oversized"] as const)(
+    "refuses an invalid answer (%s) and releases the app lock",
     async (kind) => {
       const root = container();
       try {
-        const first = requestKeychain(root, [SET]);
-        const rejected = expect(first).rejects.toThrow("unreadable keychain answer");
+        const first = requestKeychain(root, [SET]).catch((error: unknown) => error);
         const [name] = await waitForRequests(root);
         const request = join(mailbox(root).requests, name!);
         const { nonce } = JSON.parse(await fs.readFile(request, "utf-8"));
         const reply = join(mailbox(root).responses, `${nonce}.json`);
         if (kind === "directory") await fs.mkdir(reply);
+        else if (kind === "fifo") execFileSync("/usr/bin/mkfifo", [reply]);
         else await fs.writeFile(reply, Buffer.alloc(MAX_KEYCHAIN_REQUEST_BYTES + 1));
-        await rejected;
+        const outcome = await first;
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain("unreadable keychain answer");
         expect(readdirSync(mailbox(root).requests)).toEqual([]);
         const answered = answerOnce(root, ({ nonce }) => ({ nonce, results: [{ status: 0 }] }));
         expect(await requestKeychain(root, [SET])).toEqual([{ status: 0 }]);

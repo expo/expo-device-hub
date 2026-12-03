@@ -22,13 +22,15 @@ enum KeychainMailboxIO {
     )
     private static let validNonce = try! NSRegularExpression(pattern: "^" + nonce + "$")
 
-    enum Failure: LocalizedError {
-        case unsafeDirectory, unreadableAnswer, invalidFilename, requestTooLarge, invalidOrder
+    enum Failure: Error, CustomStringConvertible {
+        case unsafeDirectory, unsafeLock, unreadableAnswer, invalidFilename, requestTooLarge, invalidOrder
 
-        var errorDescription: String? {
+        var description: String {
             switch self {
             case .unsafeDirectory:
                 return "The app's Keychain mailbox must use real directories owned by this user."
+            case .unsafeLock:
+                return "The Keychain lock must be a private file owned by this user."
             case .unreadableAnswer:
                 return "The app sent an unreadable keychain answer. Update serve-sim and restart the app."
             case .invalidFilename:
@@ -39,6 +41,22 @@ enum KeychainMailboxIO {
                 return "Keychain request exceeds 1 MiB. Send fewer or smaller items."
             }
         }
+    }
+
+    // Keep the lock file in place. Removing it could make two writers lock different inodes.
+    static func tryLock(_ path: String) throws -> Int32? {
+        let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        var info = stat()
+        if fstat(fd, &info) != 0 || !regular(info) || info.st_nlink != 1 || (info.st_mode & 0o777) != 0o600 {
+            close(fd)
+            throw Failure.unsafeLock
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+        let error = posixError()
+        close(fd)
+        if error.code == .EWOULDBLOCK { return nil }
+        throw error
     }
 
     static func publish(_ container: String, nonce: String, body: String, now: Double) throws -> String {

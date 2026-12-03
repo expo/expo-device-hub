@@ -91,6 +91,8 @@ interface SimCaptureHandle {
 }
 
 interface NativeKeychainMailbox {
+  tryLock(path: string): boolean;
+  unlock(): void;
   publish(nonce: string, request: string, now: number): Promise<string>;
   readAnswer(nonce: string): Promise<string | null>;
   finish(name: string, keepQueued: boolean): Promise<boolean>;
