@@ -1,5 +1,6 @@
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./format";
 import type { AppFolderEntry } from "./folder";
+import { randomId } from "../random-id";
 
 // Uploads stream to the host in base64 chunks over the action channel, which
 // decodes and appends each one; `app.install` or `media.add` then uses the
@@ -186,7 +187,7 @@ async function installDroppedSource(
   transport: AppDropTransport,
 ) {
   const prefix = kind === "app" ? "serve-sim-install" : "serve-sim-upload";
-  const uploadId = `${prefix}-${crypto.randomUUID()}.${ext}`;
+  const uploadId = `${prefix}-${randomId()}.${ext}`;
 
   try {
     onProgress(0);

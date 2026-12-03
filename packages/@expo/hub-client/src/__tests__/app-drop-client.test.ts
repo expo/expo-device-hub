@@ -107,6 +107,23 @@ test("installs over its own authenticated connection and closes it after the las
   await wait(40);
 });
 
+test("installs on an insecure origin, where crypto.randomUUID is undefined", async () => {
+  // Browsers expose randomUUID only in secure contexts, e.g. not on http://192.168.x.x.
+  const real = globalThis.crypto;
+  stubGlobal("crypto", { getRandomValues: real.getRandomValues.bind(real), subtle: real.subtle });
+  expect(typeof (globalThis.crypto as Partial<Crypto>).randomUUID).toBe("undefined");
+  const { sockets, actions } = fakeHost();
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  await backend.installFile(new File(["x"], "App.tgz"), () => {});
+  await settle();
+  expect(actions()).toEqual(["upload.append", "app.install", "upload.remove"]);
+  const install = sockets[0]!.frames.find((frame) => frame.action === "app.install")!;
+  expect(install.params!.uploadId).toMatch(
+    /^serve-sim-install-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tgz$/,
+  );
+  await wait(20);
+});
+
 test("a failed install removes the staged upload and still closes its connection", async () => {
   const { sockets, actions } = fakeHost({ stdout: "", stderr: "install failed", exitCode: 1 });
   const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
