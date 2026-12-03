@@ -411,9 +411,9 @@ image and `X-Expo-Screenshot-Metadata` header, but it does not save a session
 artifact; `X-Expo-Screenshot-Artifact` reports `disabled`. An empty body or
 `false` keeps the manual behavior. Any other JSON returns 400 and a body over
 1 KiB returns 413, both before the capture. `GET /api/screenshot` returns
-`{"ok":true,"options":["automation","maxWidth","format","quality"]}`. Servers
-without automation answer that `GET` with 405, so check it before you send an
-automated capture: an older server ignores the body and saves the artifact.
+`{"ok":true,"options":["automation","maxWidth","format","quality"]}`. Check for
+`automation` in the response before sending an automated capture. Older servers
+can ignore the body and save an artifact.
 
 Responses report `Server-Timing` for capture, encoding, artifact saving, and
 server total. Total includes response construction and excludes transfer. Benchmark a running local session

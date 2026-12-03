@@ -204,4 +204,22 @@ describe("API client", () => {
     expect(png).toBeInstanceOf(Uint8Array);
     expect(Array.from(png as Uint8Array)).toEqual([0x89, 0x50, 0x4e, 0x47]);
   });
+
+  test("requires JSON capabilities for GET /api/screenshot", async () => {
+    const path = "/api/screenshot";
+    const options = ["automation", "maxWidth", "format", "quality"];
+    const request = createApiClient(async () => jsonResponse({ ok: true, options }));
+    await expect(request(path, { method: "GET" })).resolves.toEqual({ ok: true, options });
+
+    const legacy = createApiClient(
+      async () =>
+        new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+          headers: { "Content-Type": "image/png" },
+        }),
+    );
+    await expect(legacy(path, { method: "GET" })).rejects.toMatchObject({
+      status: 200,
+      code: "invalid_response",
+    });
+  });
 });

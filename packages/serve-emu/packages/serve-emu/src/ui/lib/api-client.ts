@@ -99,6 +99,7 @@ export function createApiClient(fetcher: FetchLike = globalThis.fetch) {
 
     if (
       response.ok &&
+      method === "POST" &&
       path === "/api/screenshot" &&
       response.headers.get("content-type")?.toLowerCase().startsWith("image/png")
     ) {

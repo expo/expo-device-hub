@@ -71,7 +71,7 @@ function invalidScreenshotRequest(): Response {
   );
 }
 
-// @ref LLP 0003#android-screenshot-images -- servers without this answer GET with 405, so a client can tell before its first automated capture.
+// @ref LLP 0003#android-screenshot-images — clients probe for support before their first automated capture.
 /** The `GET /api/screenshot` probe. It reads no device, so it never starts one. */
 export function screenshotCapabilitiesResponse(): Response {
   const body: ScreenshotCapabilitiesResponse = { ok: true, options: [...SCREENSHOT_OPTIONS] };

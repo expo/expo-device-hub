@@ -529,8 +529,8 @@ export type ScreenshotRequest = { automation?: boolean };
 export const SCREENSHOT_OPTIONS = ["automation", "maxWidth", "format", "quality"] as const;
 
 /**
- * `GET /api/screenshot`. Servers without it answer 405, so a client reads `options` before it
- * sends an automated capture that an older server would save as an artifact.
+ * `GET /api/screenshot`. Clients check `options` before sending an automated capture
+ * because older servers can save it as an artifact.
  */
 export type ScreenshotCapabilitiesResponse = ApiSuccess<{ options: string[] }>;
 

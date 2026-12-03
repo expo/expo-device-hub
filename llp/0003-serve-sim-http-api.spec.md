@@ -1076,9 +1076,9 @@ eas-cli `packages/build-tools/src/steps/utils/deviceSessionHost.ts` and
 `GET /api/screenshot` is the capability probe. It returns
 `{"ok": true, "options": ["automation", "maxWidth", "format", "quality"]}` with
 `Cache-Control: no-store`, and it reads no device, so the router answers it
-before it resolves or starts one. Servers without automation answer that `GET`
-with 405 and would save an artifact for an automated `POST`, so a client checks
-`options` before its first automated capture. serve-emu has no action catalog
+before it resolves or starts one. A client checks for `automation` in the
+response before capturing because older servers can save an artifact for
+an automated `POST`. serve-emu has no action catalog
 like serve-sim's `actions.describe`, and `/api` starts a device session, so the
 probe sits on the screenshot path itself. [observed: `packages/serve-emu/packages/serve-emu/src/middleware.ts`
 `routeRequest`, `packages/serve-emu/packages/serve-emu/src/server.ts`,
