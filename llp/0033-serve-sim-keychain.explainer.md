@@ -44,7 +44,7 @@ tmp/serve-sim-keychain/responses/<nonce>.json               app writes, one rena
 
 ## Running and closed apps
 
-A request to a running app that loaded the dylib gets an answer at once. An app that is closed, or that started before the session armed the loader, does not answer. With `keepQueued`, the request stays in the mailbox, and the dylib applies it when the app next starts. Only a queued request lasts an hour. An immediate request expires after its reply window and grace period, even if the host exits while waiting. The helper acknowledges an expired request without applying its operations [observed: `requestKeychainUnlocked` in `src/sim-keychain.ts` and `answer` in `Sources/SimKeychain/sim-keychain.m`].
+A request to a running app that loaded the dylib gets an answer at once. An app that is closed, or that started before the session armed the loader, does not answer. With `keepQueued`, the request stays in the mailbox, and the dylib applies it when the app next starts. Only a queued request lasts an hour. An immediate request expires after its reply window and grace period, even if the host exits while waiting. For a relaunch, expiry also includes the time allowed for the launch command. If the launch fails and the request cannot be withdrawn, the CLI asks the caller to check the result in the app. The helper acknowledges an expired request without applying its operations [observed: `requestKeychainUnlocked` in `src/sim-keychain.ts` and `answer` in `Sources/SimKeychain/sim-keychain.m`].
 
 A closed app gets a set or single-item delete queued at once. An alias delete needs an answer because the next app launch could load a helper that does not support it. Open the app or use `--relaunch` to delete a SecureStore key [observed: `deleteKeychainValues` in `src/keychain.ts`, `executeOperation` in `Sources/SimKeychain/sim-keychain.m`].
 
@@ -63,7 +63,7 @@ Without a built dylib the capability declines, so the session still starts. A `c
 `serve-sim keychain set|delete|list` (`src/keychain-cli.ts`) maps string keys and values to attributes in `src/keychain.ts`. JSON file input validates own entries without rebuilding an object, so credential names such as `__proto__` survive and every non-string value is refused before publication [observed: `parseKeychainEntries` in `src/keychain-cli.ts`]:
 
 - `expo-secure-store` (default) writes service `<keychainService>:no-auth`, with account and generic as the key's bytes, and `whenUnlocked`, as SecureStore does. Like SecureStore's `setItemAsync`, a successful `set` then removes the `:auth` and legacy items, so `getItemAsync` cannot return an older copy. `delete` removes all three services SecureStore reads.
-- `generic-password` writes the key as a string account in a given service, for other libraries.
+- `generic-password` writes the key as a string account in a given service. Listing returns only string accounts in that service so every listed key can be deleted by the same format.
 
 The CLI selects a single booted iOS Simulator. When several booted iOS Simulators match, pass `-d` with the intended device's UUID [observed: `targetOf` in `src/keychain-cli.ts`].
 

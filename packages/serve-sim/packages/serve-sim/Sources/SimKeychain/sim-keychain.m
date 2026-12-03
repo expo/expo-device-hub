@@ -128,7 +128,7 @@ static NSDictionary *deleteAliases(NSDictionary *operation) {
     NSString *error = nil;
     NSMutableDictionary *query = itemQuery(item, &error);
     if (query == nil) return result(errSecParam, error);
-    OSStatus status = scopeMutation(query, &error);
+    OSStatus status = scopeMatchingItem(query, &error);
     if (status == errSecItemNotFound) continue;
     if (status != errSecSuccess) return result(status, error);
     NSString *nextGroup = query[(__bridge id)kSecAttrAccessGroup];
@@ -247,9 +247,14 @@ static NSDictionary *listItems(NSDictionary *operation, size_t *metadataBudget) 
   size_t used = 0;
   for (NSDictionary *row in rows) {
     NSString *service = row[(__bridge id)kSecAttrService];
-    NSString *account = attributeBase64(row[(__bridge id)kSecAttrAccount]);
+    id rawAccount = row[(__bridge id)kSecAttrAccount];
+    NSString *account = attributeBase64(rawAccount);
     if (![service isKindOfClass:NSString.class] || account == nil) continue;
-    NSMutableDictionary *item = [@{@"service" : service, @"account" : account} mutableCopy];
+    NSMutableDictionary *item = [@{
+      @"service" : service,
+      @"account" : account,
+      @"accountAsData" : @([rawAccount isKindOfClass:NSData.class]),
+    } mutableCopy];
     NSString *group = row[(__bridge id)kSecAttrAccessGroup];
     if ([group isKindOfClass:NSString.class]) item[@"accessGroup"] = group;
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:item options:0 error:nil];

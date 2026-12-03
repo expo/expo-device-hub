@@ -55,7 +55,7 @@ import { textToKeyEvents, UnsupportedCharacterError, sendKeyEventsToWs } from ".
 import { logBufferCache } from "./log-buffer";
 import { foregroundTracker } from "./foreground-tracker";
 import { crashRuntime } from "./crash/runtime";
-import { dirnameOf, isPortFree, servePreview } from "./runtime";
+import { dirnameOf, errorWithCauses, isPortFree, servePreview } from "./runtime";
 import { isLoopbackHost } from "./middleware-utils";
 import { runRecordingShutdown, runShutdownSteps } from "./shutdown-budget";
 import { launchAppAsync } from "./launch-app";
@@ -1249,17 +1249,6 @@ async function startNetworkCapture(
   }));
 }
 
-// An aggregate such as CapabilityRollbackError names only the outcome; its causes say which
-// simctl calls failed, so print them too.
-function startupErrorMessage(error: unknown): string {
-  if (!(error instanceof Error)) return String(error);
-  if (!(error instanceof AggregateError)) return error.message;
-  const causes = [
-    ...new Set(error.errors.map((cause) => startupErrorMessage(cause).trim())),
-  ].filter((cause) => cause && !error.message.includes(cause));
-  return causes.length > 0 ? `${error.message} Causes: ${causes.join("; ")}` : error.message;
-}
-
 function printStartupError(message: string, quiet: boolean): void {
   if (quiet) console.log(JSON.stringify({ error: message }));
   else console.error(message);
@@ -1348,7 +1337,7 @@ async function serve(
   try {
     await verifyResidentBoots();
   } catch (error) {
-    return failStartup(startupErrorMessage(error));
+    return failStartup(errorWithCauses(error));
   }
 
   const capture = await timeStartup(
@@ -1368,7 +1357,7 @@ async function serve(
       },
     );
   } catch (error) {
-    return failStartup(startupErrorMessage(error));
+    return failStartup(errorWithCauses(error));
   }
   if (sessionStopping) return;
 
@@ -1543,7 +1532,7 @@ async function serve(
       }
     }
     return failStartup(
-      startupErrorMessage(
+      errorWithCauses(
         failures.length === 1
           ? error
           : new AggregateError(failures, "Preview startup and cleanup failed"),
@@ -1691,7 +1680,7 @@ async function serve(
       } catch (error) {
         if (error instanceof AggregateError) {
           backgroundFailure ??= error;
-          console.error(`Warm Simulator cleanup failed: ${startupErrorMessage(error)}`);
+          console.error(`Warm Simulator cleanup failed: ${errorWithCauses(error)}`);
           // After a claim the job may already use its device. serve-sim then exits non-zero at
           // stop; the launcher's stop confirms the shutdown of every device itself.
           if (!claimed) {
@@ -1699,7 +1688,7 @@ async function serve(
             process.kill(process.pid, "SIGTERM");
           }
         } else if (!warmupCancellation.signal.aborted && !sessionStopping) {
-          console.error(`Could not warm Simulator ${udid}: ${startupErrorMessage(error)}`);
+          console.error(`Could not warm Simulator ${udid}: ${errorWithCauses(error)}`);
         }
       }
     }
@@ -2126,7 +2115,7 @@ Examples:
     try {
       validatedAdditionalDylibs();
     } catch (error) {
-      printStartupError(startupErrorMessage(error), !!opts.quiet);
+      printStartupError(errorWithCauses(error), !!opts.quiet);
       process.exit(1);
     }
     try {
@@ -2139,7 +2128,7 @@ Examples:
       }
       if (!opts.adopt) captureRuntime.setUpstream(upstream);
     } catch (error) {
-      printStartupError(startupErrorMessage(error), !!opts.quiet);
+      printStartupError(errorWithCauses(error), !!opts.quiet);
       process.exit(1);
     }
     if (opts.transport !== "http" && opts.transport !== "webrtc") {
@@ -2278,7 +2267,7 @@ Examples:
     try {
       egressPolicy = egressPolicyOverride(requestedCapabilities);
     } catch (error) {
-      printStartupError(startupErrorMessage(error), !!opts.quiet);
+      printStartupError(errorWithCauses(error), !!opts.quiet);
       process.exit(1);
     }
     const isStreamHelper = process.env[STREAM_HELPER_ENV] === "1";
@@ -2580,7 +2569,7 @@ Examples:
         }
       } catch (error) {
         if (sessionStopping) return;
-        printStartupError(startupErrorMessage(error), !!opts.quiet);
+        printStartupError(errorWithCauses(error), !!opts.quiet);
         sessionStopping = true;
         try {
           await stopNetworkCapture();

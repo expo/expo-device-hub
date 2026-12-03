@@ -11,6 +11,7 @@ import {
   type KeychainTarget,
   type KeychainWriteSummary,
 } from "./keychain";
+import { errorWithCauses } from "./runtime";
 import { KEYCHAIN_ACCESSIBLE, type KeychainAccessible } from "./sim-keychain";
 
 interface KeychainCliOptions {
@@ -24,9 +25,9 @@ interface KeychainCliOptions {
 
 const KeychainEntries = z.array(z.tuple([z.string(), z.string()]));
 
-function fail(message: string): never {
+function fail(message: string): void {
   console.error(message);
-  process.exit(1);
+  process.exitCode = 1;
 }
 
 async function targetOf(bundleId: string, opts: KeychainCliOptions): Promise<KeychainTarget> {
@@ -82,8 +83,8 @@ function report(
     console.log(JSON.stringify({ udid: target.udid, bundleId: target.bundleId, ...summary }));
   } else if (!summary.applied) {
     console.log(
-      `${target.bundleId} did not answer, so the change applies when it next starts. ` +
-        "Pass --relaunch to apply it now.",
+      `${target.bundleId} did not answer. The request is queued for up to one hour. ` +
+        "Open the app to apply it, or pass --relaunch.",
     );
   } else {
     for (const { key, ok, message } of summary.keys) {
@@ -91,7 +92,7 @@ function report(
     }
   }
   if (summary.applied && summary.keys.some(({ ok }) => !ok)) {
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
@@ -99,7 +100,7 @@ async function run(action: () => Promise<void>): Promise<void> {
   try {
     await action();
   } catch (error) {
-    fail(error instanceof Error ? error.message : String(error));
+    fail(errorWithCauses(error));
   }
 }
 
@@ -199,6 +200,7 @@ export function registerKeychainCommands(
           `${bundleId} did not answer. Open it in a serve-sim session and retry; ` +
             "an app opened before the session started needs a restart.",
         );
+        return;
       }
       if (opts.json) console.log(JSON.stringify({ udid: target.udid, bundleId, keys }));
       else for (const key of keys) console.log(key);
