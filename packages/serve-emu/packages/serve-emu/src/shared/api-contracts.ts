@@ -85,8 +85,12 @@ export function isStreamMode(value: unknown): value is StreamMode {
   return typeof value === "string" && STREAM_MODES.some((mode) => mode === value);
 }
 
-/** Input transport used while the Android Emulator gRPC source provides video. */
-export const INPUT_SOURCES = ["scrcpy", "grpc"] as const;
+/**
+ * Input transport used while the Android Emulator gRPC source provides video.
+ * `split` sends touches through emulator gRPC and keys, text and buttons
+ * through scrcpy, in one ordered queue.
+ */
+export const INPUT_SOURCES = ["scrcpy", "grpc", "split"] as const;
 export type InputSource = (typeof INPUT_SOURCES)[number];
 export const DEFAULT_GRPC_INPUT_SOURCE: InputSource = "scrcpy";
 export function isInputSource(value: unknown): value is InputSource {

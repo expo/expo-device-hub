@@ -184,7 +184,7 @@ if (values.help) {
   console.log(`serve-emu — host an Android device over WebSocket/WebRTC
 
 Usage:
-  serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode <scrcpy|grpc-screenshot>] [--grpc-image-mode <png|mmap|rgb888>] [--input-source <scrcpy|grpc>] [--encoder <software|hardware>] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms]
+  serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode <scrcpy|grpc-screenshot>] [--grpc-image-mode <png|mmap|rgb888>] [--input-source <scrcpy|grpc|split>] [--encoder <software|hardware>] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms]
   serve-emu --transport webrtc [--stun-url url[,url...]] [--turn-url url[,url...] --turn-username user --turn-credential pass]
   serve-emu --avd <name> [--restart-avd]
   serve-emu --avd-list
@@ -237,10 +237,12 @@ Options:
                          are returned without falling back to software.
                          SERVE_EMU_HARDWARE_ENCODER pins videotoolbox, nvenc, or vaapi.
                          SERVE_EMU_VAAPI_DEVICE overrides /dev/dri/renderD128.
-      --input-source <scrcpy|grpc>
+      --input-source <scrcpy|grpc|split>
                          Input transport for gRPC streaming (default: scrcpy).
                          scrcpy runs a control-only server; grpc sends input
-                         through the emulator's gRPC endpoint.
+                         through the emulator's gRPC endpoint; split sends
+                         touches through gRPC and keys, text and buttons
+                         through scrcpy, in one ordered queue.
       --transport <websocket|webrtc>
                          Browser video transport (default: websocket).
                          With websocket, each browser tab can switch to WebRTC

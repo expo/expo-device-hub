@@ -1197,8 +1197,38 @@ export type GrpcSessionDependencies = {
   encoderDrainTimeoutMs?: number;
   readDisplaySizeSignal?: (serial: string, signal: AbortSignal) => Promise<string>;
   startScrcpyControl?: typeof startScrcpyControl;
+  /**
+   * `split` input only: how long to wait when the channel changes between gRPC and scrcpy.
+   * Defaults to `SERVE_EMU_SPLIT_SWITCH_DELAY_MS` or {@link DEFAULT_SPLIT_SWITCH_DELAY_MS}.
+   */
+  splitSwitchDelayMs?: number;
   runtime?: Partial<GrpcSessionRuntime>;
 };
+
+/** The channel that carries one gesture when the input source is `split`. */
+export type SplitInputChannel = "grpc" | "scrcpy";
+
+/** Touches go to the emulator panel; keys, text and buttons go to scrcpy, which handles any character. */
+export function splitInputChannel(gesture: Gesture): SplitInputChannel {
+  return gesture.type === "tap" || gesture.type === "swipe" || gesture.type === "touch"
+    ? "grpc"
+    : "scrcpy";
+}
+
+/**
+ * Neither channel says when Android has its input: a scrcpy write ends when it leaves this
+ * process, and a gRPC touch ends when the emulator takes it. So when the channel changes,
+ * the next input waits this long for the previous one to reach Android's input dispatcher.
+ */
+// @ref LLP 0008#split-input-in-grpc-mode -- 15 ms kept 0/200 bursts in order under adb load
+export const DEFAULT_SPLIT_SWITCH_DELAY_MS = 15;
+
+function splitSwitchDelayFromEnv(): number | undefined {
+  const raw = process.env.SERVE_EMU_SPLIT_SWITCH_DELAY_MS;
+  if (raw === undefined || raw === "") return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 && value <= 1_000 ? value : undefined;
+}
 
 export type GrpcSessionClient = {
   getScreenshot(format: ImageFormatRequest, signal?: AbortSignal): Promise<EmuImage>;
@@ -1621,8 +1651,10 @@ export async function startGrpcSession(
   let scrcpyControl: ScrcpyControlSession | null = null;
   let removeScrcpyControlListeners: (() => void) | null = null;
   let controls: ControlInputQueue | null = null;
+  const splitSwitchDelayMs =
+    dependencies.splitSwitchDelayMs ?? splitSwitchDelayFromEnv() ?? DEFAULT_SPLIT_SWITCH_DELAY_MS;
   const scrcpyControlStartup =
-    inputSource === "scrcpy" ? openScrcpyControl({ serial, signal: lifetime.signal }) : null;
+    inputSource !== "grpc" ? openScrcpyControl({ serial, signal: lifetime.signal }) : null;
   // A later gRPC startup step may fail before this promise is awaited. Keep
   // the speculative startup rejection handled while preserving it for await.
   void scrcpyControlStartup?.catch(() => {});
@@ -2050,6 +2082,35 @@ export async function startGrpcSession(
       },
     });
 
+  // @ref LLP 0008#split-input-in-grpc-mode -- one queue, two channels, a wait when the channel changes
+  const createSplitControls = (session: ScrcpyControlSession) => {
+    const writer = new SocketControlWriter(session.controlSocket);
+    let previous: SplitInputChannel | null = null;
+    return new ControlInputQueue({
+      dispatcher: {
+        async dispatchGesture(gesture, _screen, signal) {
+          const channel = splitInputChannel(gesture);
+          if (previous !== null && previous !== channel && splitSwitchDelayMs > 0) {
+            await runtime.sleep(splitSwitchDelayMs, signal);
+          }
+          previous = channel;
+          if (channel === "grpc") return dispatchGesture(gesture, signal);
+          // Keys, text and buttons carry no coordinates, so any screen size compiles them.
+          const compiled = compileGesture(gesture, nativeTouchSize);
+          for (const step of compiled.steps) {
+            if (step.delayMs > 0) await runtime.sleep(step.delayMs, signal);
+            await writer.write(step.packet, signal);
+          }
+        },
+        resetVideo: resetGrpcVideo,
+        close(reason) {
+          writer.close(reason);
+          void releaseInput();
+        },
+      },
+    });
+  };
+
   const createScrcpyControls = (session: ScrcpyControlSession) => {
     const writer = new SocketControlWriter(session.controlSocket);
     return new ControlInputQueue({
@@ -2091,7 +2152,7 @@ export async function startGrpcSession(
     if (displaySizePollTimer) clearTimeout(displaySizePollTimer);
     displaySizePollTimer = null;
     controls?.close(new Error("gRPC screenshot session closed"));
-    const inputRelease = inputSource === "grpc" ? releaseInput() : Promise.resolve();
+    const inputRelease = inputSource !== "scrcpy" ? releaseInput() : Promise.resolve();
     const encoderClose = Promise.all([
       encoderLifecycle?.close() ?? Promise.resolve(),
       recordingEncoder?.close() ?? Promise.resolve(),
@@ -2177,7 +2238,7 @@ export async function startGrpcSession(
         nativeTouchSize = size;
       },
     });
-    if (inputSource === "scrcpy") {
+    if (inputSource !== "grpc") {
       if (!scrcpyControlStartup) {
         throw new Error("scrcpy control startup was not initialized");
       }
@@ -2204,7 +2265,10 @@ export async function startGrpcSession(
         controlSession.controlSocket.off("error", onControlError);
         controlSession.proc.off("exit", onProcessExit);
       };
-      controls = createScrcpyControls(controlSession);
+      controls =
+        inputSource === "split"
+          ? createSplitControls(controlSession)
+          : createScrcpyControls(controlSession);
     } else {
       controls = createGrpcControls();
     }

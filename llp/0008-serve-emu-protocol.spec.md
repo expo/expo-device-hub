@@ -5,7 +5,7 @@
 **Systems:** ServeEmu
 **Author:** Imported from expo/serve-emu in #78 (original authors are in that repo)
 **Date:** 2026-09-09
-**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-emu/packages/serve-emu/docs/protocol.md`; links and paths updated); 2026-10-17 (upgrade checklist revalidates the omitted server-default arguments)
+**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-emu/packages/serve-emu/docs/protocol.md`; links and paths updated); 2026-10-17 (upgrade checklist revalidates the omitted server-default arguments); 2026-12-03 (split input source; Claude Code, directed by Krystof Woldrich)
 **Related:** LLP 0009
 
 > File paths such as `src/…` are relative to `packages/serve-emu/packages/serve-emu`, unless the text gives a path from the repository root.
@@ -119,6 +119,15 @@ Codec-configuration packets contain SPS/PPS data. `serve-emu` caches the latest
 configuration and prepends it to key frames so that a browser joining or
 refreshing mid-stream can initialize its decoder. Slow clients drop frames until
 the next key frame and may request a video reset.
+
+## Split input in gRPC mode
+
+`--input-source split` (also selectable per device through `PUT /api/stream-mode`) is opt-in. It sends taps, swipes and touches through emulator gRPC `sendTouch`, and keys, text, Back, Home, Recents and Power through the control-only scrcpy server [observed: `splitInputChannel` and `createSplitControls` in `src/grpc-session.ts`].
+
+- Touches use the same gRPC `sendTouch` path as `--input-source grpc`, so they need no `dumpsys window displays` read.
+- Keys and text stay on scrcpy on purpose: emulator gRPC keyboard input does not handle special characters well [confirmed: Krystof Woldrich, 2026-12-03].
+
+One `ControlInputQueue` feeds both channels and runs one entry at a time, so serve-emu never sends two inputs at once. That alone does not keep Android's order. A scrcpy write is complete when it leaves serve-emu, and a gRPC `sendTouch` is complete when the emulator takes it; each still travels to Android's input dispatcher afterwards, by different paths. With no wait, a key followed at once by a tap reached the dispatcher after the tap's DOWN in 19 of 20 bursts, and under four parallel adb loops a drag followed by a key was reordered in 3 of 20 [observed: `dumpsys input` RecentQueue, Pixel_9_EAS_API_35, 2026-12-03]. So when the channel changes, the next input waits `DEFAULT_SPLIT_SWITCH_DELAY_MS` (15 ms; `SERVE_EMU_SPLIT_SWITCH_DELAY_MS` overrides it). With it, 200 bursts under the same load arrived in order [observed: same probe]. The wait is a measured margin, not a guarantee: neither channel reports when Android has the input, and the only scrcpy message that gets a reply without changing device state, `GET_CLIPBOARD`, reads the user's clipboard.
 
 ## Control socket packets
 

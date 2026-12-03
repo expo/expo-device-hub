@@ -91,6 +91,7 @@ const GRPC_ENCODER_OPTIONS: ReadonlyArray<SelectOption<DeviceGrpcEncoder>> = [
 const GRPC_INPUT_SOURCE_OPTIONS: ReadonlyArray<SelectOption<DeviceInputSource>> = [
   { value: "scrcpy", label: "scrcpy" },
   { value: "grpc", label: "gRPC" },
+  { value: "split", label: "Split (touch gRPC, keys scrcpy)" },
 ];
 
 const HTTP_CODEC_OPTIONS: ReadonlyArray<SelectOption<DeviceHttpCodec>> = [

@@ -1033,7 +1033,7 @@ describe("createRouter stream mode", () => {
       repeatFrameMs: 500,
       grpcImageMode: "png",
       inputSource: "scrcpy",
-      availableInputSources: ["scrcpy", "grpc"],
+      availableInputSources: ["scrcpy", "grpc", "split"],
       encoder: "software",
       encoderName: null,
       availableEncoders: ["software", "hardware"],
