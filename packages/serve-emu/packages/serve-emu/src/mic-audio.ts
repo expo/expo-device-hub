@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AudioFormatRequest } from "./emulator-grpc.ts";
-import { execBuffer, execText } from "./exec.ts";
+import { ExecError, execBuffer, execText } from "./exec.ts";
 import { resolveFfmpeg } from "./h264-encoder.ts";
 
 /**
@@ -24,12 +24,15 @@ const MAX_MIC_AUDIO_SECONDS = 600;
 const MAX_MIC_AUDIO_FILE_BYTES = 200 * 1024 * 1024;
 
 const CONVERT_TIMEOUT_MS = 60_000;
+/** ffmpeg runs with `-loglevel error`, so its stderr is short. */
+const MAX_FFMPEG_STDERR_BYTES = 64 * 1024;
 
 /**
  * The ffmpeg demuxers that may read an audio file. An upload can be any bytes, and ffmpeg
  * picks the demuxer from the content. Without this list, an "audio" file that is an HLS
  * playlist or a concat list makes ffmpeg read the host files or URLs that it names.
- * `mov` also reads MP4 and M4A; it follows no external references unless asked to.
+ * `mov` also reads MP4 and M4A, and `asf` reads WMA; they follow no external references unless
+ * asked to.
  */
 export const MIC_FFMPEG_DEMUXERS = [
   "wav",
@@ -43,6 +46,7 @@ export const MIC_FFMPEG_DEMUXERS = [
   "caf",
   "aiff",
   "amr",
+  "asf",
 ] as const;
 
 /** The audio cannot be used: the caller's file is at fault, or no converter can read it. */
@@ -277,9 +281,10 @@ async function convertWithTool(
   const failures: string[] = [];
   const ffmpeg = (dependencies.resolveFfmpeg ?? resolveFfmpeg)();
   const maxPcmBytes = MAX_MIC_AUDIO_SECONDS * MIC_BYTES_PER_SECOND;
-  // Decode one second more than the limit, so audio that is too long fails and is not cut.
-  const decodeSeconds = MAX_MIC_AUDIO_SECONDS + 1;
-  const maxBuffer = decodeSeconds * MIC_BYTES_PER_SECOND + 1024 * 1024;
+  // Bound the decode by the samples ffmpeg writes, not by `-t`. `-t` counts the container's
+  // timeline, so an audio track that starts after a video track was cut short, not rejected.
+  // Room for one byte more than the limit (so too long audio is seen) and for stderr.
+  const maxBuffer = maxPcmBytes + 2 + MAX_FFMPEG_STDERR_BYTES;
   const converted = await runBuffer(
     ffmpeg,
     [
@@ -294,8 +299,6 @@ async function convertWithTool(
       MIC_FFMPEG_DEMUXERS.join(","),
       "-i",
       path,
-      "-t",
-      String(decodeSeconds),
       "-ac",
       "1",
       "-ar",
@@ -306,10 +309,11 @@ async function convertWithTool(
     ],
     { timeout: CONVERT_TIMEOUT_MS, maxBuffer, signal, lane: "background" },
   );
+  const tooLong =
+    converted.stdout.length > maxPcmBytes ||
+    (converted.error instanceof ExecError && converted.error.code === "output-limit");
+  if (tooLong) throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
   if (converted.status === 0 && !converted.error && converted.stdout.length > 0) {
-    if (converted.stdout.length > maxPcmBytes) {
-      throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
-    }
     // ffmpeg writes whole 16-bit samples; drop a torn last byte if the pipe was cut.
     return converted.stdout.subarray(0, converted.stdout.length - (converted.stdout.length % 2));
   }
