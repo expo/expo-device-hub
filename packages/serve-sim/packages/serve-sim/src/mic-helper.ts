@@ -1,6 +1,7 @@
+import { execFileSync } from "child_process";
 import { createHash } from "crypto";
 import { existsSync, readFileSync, unlinkSync } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { hasProcessExited, isProcessAlive, sleepSync } from "./process-utils";
 import { stateDir } from "./state";
 
@@ -141,19 +142,62 @@ function waitForExit(pid: number, budgetMs: number): boolean {
   return hasProcessExited(pid);
 }
 
-export function stopMicHelper(udid: string): void {
+const MIC_HELPER_BINARY = "serve-sim-mic-helper";
+
+/** Returns the command `pid` runs. Throws when the lookup fails. */
+export type MicProcessNameReader = (pid: number) => string;
+
+function readMicProcessName(pid: number): string {
+  return execFileSync("ps", ["-o", "comm=", "-p", String(pid)], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  }).trim();
+}
+
+/**
+ * True when `pid` runs the mic helper binary. After a crash or a reboot, the
+ * pid file can name a process that reused the PID, and it must not get a signal.
+ * Throws when `ps` fails while the process lives: the PID may still be the helper,
+ * and dropping its files would hide a helper that still holds the shm.
+ */
+function isMicHelperProcess(pid: number, udid: string, readName: MicProcessNameReader): boolean {
+  try {
+    return basename(readName(pid)) === MIC_HELPER_BINARY;
+  } catch {
+    if (!isProcessAlive(pid)) return false;
+    throw new Error(
+      `Could not check whether pid ${pid} on ${udid} is the mic helper, so it was not ` +
+        `stopped. Check it with \`ps -p ${pid}\`, stop it if it is the helper, then retry.`,
+    );
+  }
+}
+
+/** Sends `signal` only while `pid` still runs the helper binary. */
+function signalMicHelper(
+  pid: number,
+  udid: string,
+  signal: NodeJS.Signals,
+  readName: MicProcessNameReader,
+): boolean {
+  if (!isMicHelperProcess(pid, udid, readName)) return false;
+  try {
+    process.kill(pid, signal);
+  } catch {}
+  return true;
+}
+
+export function stopMicHelper(
+  udid: string,
+  readName: MicProcessNameReader = readMicProcessName,
+): void {
   const pf = micHelperPidFile(udid);
   if (!existsSync(pf)) return;
   const pid = readMicHelperPid(udid);
-  if (pid !== null && !hasProcessExited(pid)) {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {}
+  // A PID that another process reused is stale state: remove the files, send no signal.
+  if (pid !== null && !hasProcessExited(pid) && signalMicHelper(pid, udid, "SIGTERM", readName)) {
     // Give it a moment to clean up the shm region.
-    if (!waitForExit(pid, 1500)) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {}
+    if (!waitForExit(pid, 1500) && signalMicHelper(pid, udid, "SIGKILL", readName)) {
       // Keep the pid file: dropping it would hide a helper that still holds the shm.
       if (!waitForExit(pid, 1500)) {
         throw new Error(
