@@ -1262,6 +1262,71 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       }
     }, 90_000);
   }
+  // The movie writer takes its buffers from the same frame pool as the video data outputs at the
+  // same angle, so a slow delegate that held pool buffers used to cost the movie frames too.
+  test("a slow video data delegate does not cost a movie recording frames", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+    expect(enabled).not.toBeNull();
+    const first = Number(enabled![1] ?? enabled![2]);
+    process.kill(first, "SIGTERM");
+    await waitFor(() => {
+      try {
+        process.kill(first, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    // The synthetic source publishes a new 30 fps frame every tick, so the writer renders each one.
+    const synthetic = spawn(
+      HELPER,
+      [
+        "--shm",
+        shmNameForUdid(udid!),
+        "--socket",
+        join(scratch, "slow-movie.sock"),
+        "--source",
+        "synthetic",
+        "--arg",
+        "1280x720",
+      ],
+      { stdio: "ignore" },
+    );
+    try {
+      const before = lines(APP, "movie-frames").length;
+      const rates = lines(APP, "rate").length;
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureSlowOutput",
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        "hold",
+        "-ServeSimFixtureAngle",
+        "0",
+      ]);
+      // Record through the seconds where the slow output's queue used to fill the pool.
+      await waitFor(() => lines(APP, "rate").length >= rates + 4);
+      simctl(["spawn", udid!, "notifyutil", "-p", "dev.expo.serve-sim.fixture.stop-movie"]);
+      await waitFor(() => lines(APP, "movie-frames").length > before);
+      const [frames, seconds] = lines(APP, "movie-frames")
+        .at(-1)!
+        .split("\t")[2]!
+        .split(" ")
+        .map(Number);
+      expect(seconds!).toBeGreaterThan(2);
+      // The feed runs at 30 fps. A starved pool held the movie near the slow output's 5 fps.
+      expect(frames! / seconds!).toBeGreaterThanOrEqual(20);
+    } finally {
+      synthetic.kill("SIGKILL");
+      cli(["disable"]);
+    }
+  }, 90_000);
   test("sample timestamps keep increasing after the app returns from the background", async () => {
     try {
       simctl(["terminate", udid!, APP]);
