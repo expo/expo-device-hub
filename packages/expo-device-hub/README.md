@@ -103,6 +103,20 @@ an `http` or `https` origin, or a subdomain wildcard such as `https://*.expo.dev
 covers subdomains only, not `https://expo.dev` itself. With `--require-token`, the page also
 sends the token.
 
+### Turn off a simulator capability
+
+The Hub sets up the in-app `clipboard` reader on iOS simulators it opens. Clipboard reads fall
+back to this reader when `simctl pbpaste` fails. In a local loopback preview without
+`--require-token`, the Hub also sets up `keychain` for writing values inside apps. Pass
+`--disable <capability>` to leave one off. You can repeat the flag.
+
+```sh
+npx expo-device-hub --disable keychain
+```
+
+With `clipboard` disabled, ordinary reads use only `simctl pbpaste`. Copy still uses its separate
+Simulator helper. With `keychain` disabled, the Keychain section is hidden.
+
 ### Restrict a session to one device
 
 ```sh

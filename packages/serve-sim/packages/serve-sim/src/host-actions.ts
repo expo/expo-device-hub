@@ -893,6 +893,7 @@ async function runProcedureAsync(
   serveSimBinPath: string,
   deviceName?: (udid: string) => string | undefined,
   prepareKeychain?: (udid: string) => Promise<void>,
+  appClipboardReader?: boolean,
 ): Promise<HostActionResult> {
   switch (action) {
     case "clipboard.read":
@@ -903,7 +904,11 @@ async function runProcedureAsync(
       try {
         if (action === "clipboard.read") {
           const { readSimPasteboardResult } = await import("./sim-pasteboard-reader");
-          return ok(JSON.stringify(await readSimPasteboardResult(p.udid)));
+          const result =
+            appClipboardReader === false
+              ? await readSimPasteboardResult(p.udid, { appReader: false })
+              : await readSimPasteboardResult(p.udid);
+          return ok(JSON.stringify(result));
         }
         if (action === "clipboard.write") {
           await writeSimPasteboard(p.udid, parseParams(action, raw).text);
@@ -1233,6 +1238,7 @@ async function runHostActionUnqueuedAsync(
   streamSettings?: StreamSettings,
   deviceName?: (udid: string) => string | undefined,
   prepareKeychain?: (udid: string) => Promise<void>,
+  appClipboardReader?: boolean,
 ): Promise<HostActionResult> {
   if (action === "app.install") {
     const p = parseParams(action, params);
@@ -1244,7 +1250,15 @@ async function runHostActionUnqueuedAsync(
     );
   }
   return isProcedureAction(action)
-    ? runProcedureAsync(action, params, streamSettings, binPath, deviceName, prepareKeychain)
+    ? runProcedureAsync(
+        action,
+        params,
+        streamSettings,
+        binPath,
+        deviceName,
+        prepareKeychain,
+        appClipboardReader,
+      )
     : runInvocation(buildInvocation(action, params, binPath));
 }
 
@@ -1265,6 +1279,7 @@ export async function runHostActionAsync(
   streamSettings?: StreamSettings,
   deviceName?: (udid: string) => string | undefined,
   prepareKeychain?: (udid: string) => Promise<void>,
+  appClipboardReader?: boolean,
 ): Promise<HostActionResult> {
   const { action, params } = msg;
   if (typeof action !== "string" || !isHostActionName(action)) {
@@ -1283,6 +1298,7 @@ export async function runHostActionAsync(
         streamSettings,
         deviceName,
         prepareKeychain,
+        appClipboardReader,
       ),
     );
   const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);
