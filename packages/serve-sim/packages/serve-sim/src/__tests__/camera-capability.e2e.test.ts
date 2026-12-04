@@ -892,8 +892,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
         APP,
         CAMERA,
         "-ServeSimFixtureMovie",
-        "-ServeSimFixtureMovieMode",
-        mode,
+        ...(mode ? ["-ServeSimFixtureMovieMode", mode] : []),
         ...extra,
       ]);
       await waitFor(() => done(since));
@@ -948,6 +947,19 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       "removed camera inputs=1 running=1",
       "finished ok=1 error=-11818",
     ]);
+    expect(since("movie-raw")).toEqual(["1280x720"]);
+  }, 60_000);
+  test("a movie output added before the camera records the simulated camera", async () => {
+    simctl(["privacy", udid!, "grant", "microphone", APP]);
+    const before = lines(APP, "mic-input").length;
+    // The fixture stops the recording after one second.
+    const since = await recordMovie(
+      "",
+      (s) => s("movie-raw").length === 1 || s("movie").some((l) => l.includes("ok=0")),
+      ["-ServeSimFixtureMovieCameraLast"],
+    );
+    expect(lines(APP, "mic-input").slice(before).at(-1)).toEndWith("\tadded");
+    expect(since("movie")).toEqual(["recording=1", "started", "finished ok=1 error=0"]);
     expect(since("movie-raw")).toEqual(["1280x720"]);
   }, 60_000);
   test("a movie larger than its file size cap does not report success", async () => {

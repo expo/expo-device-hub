@@ -805,6 +805,17 @@ static void RecordCameraDiscovery(void) {
     Record(@"camera", error.localizedDescription ?: @"input refused");
     return;
   }
+  if ([arguments containsObject:@"-ServeSimFixtureMovieCameraLast"]) {
+    // A microphone, then a movie output, then the camera. The session is AVFoundation's until the
+    // camera joins.
+    AVCaptureDevice *mic = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    AVCaptureDeviceInput *micInput = mic ? [AVCaptureDeviceInput deviceInputWithDevice:mic error:NULL] : nil;
+    if (micInput && [session canAddInput:micInput]) [session addInput:micInput];
+    Record(@"mic-input", micInput ? @"added" : @"none");
+    self.movieOutput = [AVCaptureMovieFileOutput new];
+    self.movieRecorder = [MovieRecorder new];
+    [session addOutput:self.movieOutput];
+  }
   [session addInput:input];
   self.currentInput = input;
   AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
@@ -826,7 +837,7 @@ static void RecordCameraDiscovery(void) {
     self.photoRecorder = [PhotoRecorder new];
     [session addOutput:self.photoOutput];
   }
-  if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureMovie"]) {
+  if (!self.movieOutput && [NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureMovie"]) {
     self.movieOutput = [AVCaptureMovieFileOutput new];
     self.movieRecorder = [MovieRecorder new];
     [session addOutput:self.movieOutput];
