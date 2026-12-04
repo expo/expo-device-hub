@@ -4,6 +4,9 @@ import type { DeviceClient } from "@expo/hub-client";
 import { StreamPanel } from "../dashboard/StreamPanel";
 import { createGlobalStubs } from "./test-globals";
 
+/** The callbacks of the connected ResizeObserver stubs. A test calls them to report a resize. */
+const resizeCallbacks = new Set<() => void>();
+
 /**
  * Renders a StreamPanel for `client`, then gives `check` the panel's section.
  * `createNodeMock` gives the elements that the panel measures their sizes.
@@ -29,11 +32,17 @@ async function withPanel(
     removeEventListener() {},
   });
   stubGlobal("requestAnimationFrame", () => 0);
+  resizeCallbacks.clear();
   stubGlobal(
     "ResizeObserver",
     class {
+      constructor(private readonly callback: () => void) {
+        resizeCallbacks.add(callback);
+      }
       observe() {}
-      disconnect() {}
+      disconnect() {
+        resizeCallbacks.delete(this.callback);
+      }
     },
   );
   stubGlobal("window", {
@@ -160,6 +169,64 @@ test("drop notices sit above the toolbar's measured top edge", async () => {
       if (element.type === "section") return { getBoundingClientRect: rect(0, 800) };
       if ((element.props as Record<string, unknown>)["data-testid"] === "device-controls") {
         return { getBoundingClientRect: rect(520, 568), offsetParent: null };
+      }
+      return null;
+    },
+  );
+});
+
+// A toolbar that wraps to a second row grows the frame viewport's bottom padding. That
+// moves a width-limited frame and its toolbar up, but no observed element resizes.
+test("drop notices move up when a taller toolbar moves the frame", async () => {
+  const PANEL_HEIGHT = 800;
+  const FRAME_HEIGHT = 300;
+  const TOP_PADDING = 100;
+  const GAP = 32;
+  let toolbarHeight = 48;
+  let readBottomPadding = () => 48 + GAP;
+  // The frame is centered in the viewport's content box, and the toolbar sits below it.
+  const toolbarTop = () => {
+    const content = PANEL_HEIGHT - TOP_PADDING - readBottomPadding();
+    return TOP_PADDING + (content - FRAME_HEIGHT) / 2 + FRAME_HEIGHT + GAP;
+  };
+  await withPanel(
+    "android",
+    { status: "streaming" },
+    async (section) => {
+      readBottomPadding = () => {
+        const [viewport] = section().findAll(
+          (node) => node.type === "div" && node.props["data-testid"] === "device-frame-viewport",
+        );
+        return Number(/(\d+)px$/.exec(viewport!.props.style.padding)![1]);
+      };
+      const stackBottom = () =>
+        section().findAll((node) => node.type === "div" && node.props["aria-live"] === "polite")[0]!
+          .props.style.bottom;
+      await act(async () => section().props.onDrop(dropOf("App.tgz")));
+      await act(async () => resizeCallbacks.forEach((callback) => callback()));
+      // Toolbar top 592: 208 px plus a 16 px gap.
+      expect(stackBottom()).toBe(224);
+      // A second row of 40 px. The toolbar resizes before the padding changes.
+      toolbarHeight = 88;
+      await act(async () => resizeCallbacks.forEach((callback) => callback()));
+      // The padding grows by 40 px, so the toolbar top moves up 20 px to 572.
+      expect(toolbarTop()).toBe(572);
+      expect(stackBottom()).toBe(244);
+    },
+    (element) => {
+      if (element.type === "section") {
+        return {
+          getBoundingClientRect: () => ({ top: 0, bottom: PANEL_HEIGHT, height: PANEL_HEIGHT }),
+        };
+      }
+      if ((element.props as Record<string, unknown>)["data-testid"] === "device-controls") {
+        return {
+          getBoundingClientRect: () => {
+            const top = toolbarTop();
+            return { top, bottom: top + toolbarHeight, height: toolbarHeight };
+          },
+          offsetParent: null,
+        };
       }
       return null;
     },

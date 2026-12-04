@@ -99,12 +99,14 @@ export function StreamPanel({
   const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
   const panelRef = useRef<HTMLElement | null>(null);
   // The desktop toolbar follows the frame, so it sits above the panel padding when
-  // the frame is limited by the panel's width, such as a landscape device.
+  // the frame is limited by the panel's width, such as a landscape device. A taller
+  // toolbar grows the viewport padding, which moves such a frame up without resizing it.
   const controlsClearance = useDistanceFromBottom(
     panelRef,
     controlsRef,
     DESKTOP_PADDING + STREAM_CONTROLS_HEIGHT,
     !viewport.mobile,
+    controlsHeight,
   );
   const appDrop = useAppDrop(client.appInstall, device.id, {
     // Keep the notices above the controls. On mobile the bar is the panel's last row.
