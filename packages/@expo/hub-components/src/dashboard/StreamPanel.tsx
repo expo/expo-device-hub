@@ -31,6 +31,7 @@ import { useModelUnavailableToast } from "./ModelPreviewToast";
 import { ScreenshotToaster, useScreenshotToast } from "./ScreenshotToast";
 import { STREAM_CONTROLS_HEIGHT, StreamControls } from "./StreamControls";
 import { useAppDrop } from "./AppDrop";
+import { useDistanceFromBottom } from "./useDistanceFromBottom";
 import { useElementHeight } from "./useElementHeight";
 import { useInertSiblings } from "./useInertSiblings";
 
@@ -96,15 +97,23 @@ export function StreamPanel({
   // The desktop toolbar can wrap to more rows, and the frame keeps clear of its real height.
   const controlsRef = useRef<HTMLDivElement>(null);
   const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
+  const panelRef = useRef<HTMLElement | null>(null);
+  // The desktop toolbar follows the frame, so it sits above the panel padding when
+  // the frame is limited by the panel's width, such as a landscape device.
+  const controlsClearance = useDistanceFromBottom(
+    panelRef,
+    controlsRef,
+    DESKTOP_PADDING + STREAM_CONTROLS_HEIGHT,
+    !viewport.mobile,
+  );
   const appDrop = useAppDrop(client.appInstall, device.id, {
     // Keep the notices above the controls. On mobile the bar is the panel's last row.
     // On desktop the centered toolbar reaches the notices' column in a narrow window.
-    bottom: viewport.mobile ? STREAM_CONTROLS_HEIGHT + 16 : DESKTOP_PADDING + controlsHeight + 16,
+    bottom: (viewport.mobile ? STREAM_CONTROLS_HEIGHT : controlsClearance) + 16,
   });
   const [presentation, setPresentation] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const keyboardRef = useRef<HTMLInputElement | null>(null);
-  const panelRef = useRef<HTMLElement | null>(null);
   const wasTyping = useRef(false);
   const fullScreenRef = useRef<HTMLButtonElement | null>(null);
   const presenting = viewport.mobile && presentation;
@@ -375,6 +384,7 @@ export function StreamPanel({
           {!viewport.mobile && (
             <div
               ref={controlsRef}
+              data-testid="device-controls"
               style={{
                 position: "absolute",
                 left: "50%",

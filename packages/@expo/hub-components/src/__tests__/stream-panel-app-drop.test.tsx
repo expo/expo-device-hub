@@ -1,14 +1,18 @@
 import { expect, mock, test } from "bun:test";
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { act, create, type ReactTestRenderer, type TestRendererOptions } from "react-test-renderer";
 import type { DeviceClient } from "@expo/hub-client";
 import { StreamPanel } from "../dashboard/StreamPanel";
 import { createGlobalStubs } from "./test-globals";
 
-/** Renders a StreamPanel for `client`, then gives `check` the panel's section. */
+/**
+ * Renders a StreamPanel for `client`, then gives `check` the panel's section.
+ * `createNodeMock` gives the elements that the panel measures their sizes.
+ */
 async function withPanel(
   platform: "ios" | "android",
   client: Record<string, unknown>,
   check: (section: () => ReturnType<ReactTestRenderer["root"]["findByType"]>) => Promise<void>,
+  createNodeMock: NonNullable<TestRendererOptions["createNodeMock"]> = () => null,
 ) {
   const { stubGlobal, restoreGlobals } = createGlobalStubs();
   stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -25,6 +29,13 @@ async function withPanel(
     removeEventListener() {},
   });
   stubGlobal("requestAnimationFrame", () => 0);
+  stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
   stubGlobal("window", {
     innerWidth: 1280,
     innerHeight: 800,
@@ -68,6 +79,7 @@ async function withPanel(
           DeviceScreen={() => null}
           displayScreen={(screen) => screen ?? null}
         />,
+        { createNodeMock },
       );
     });
     await check(() => renderer!.root.findByType("section"));
@@ -128,3 +140,28 @@ for (const [platform, client] of [
     });
   });
 }
+
+// A landscape device in a narrow window limits the frame by width, so the toolbar
+// that follows the frame sits well above the panel padding. The notices go above it.
+test("drop notices sit above the toolbar's measured top edge", async () => {
+  const rect = (top: number, bottom: number) => () => ({ top, bottom, height: bottom - top });
+  await withPanel(
+    "android",
+    { status: "streaming" },
+    async (section) => {
+      await act(async () => section().props.onDrop(dropOf("App.tgz")));
+      const [stack] = section().findAll(
+        (node) => node.type === "div" && node.props["aria-live"] === "polite",
+      );
+      // The panel ends at 800 and the toolbar starts at 520: 280 px plus a 16 px gap.
+      expect(stack!.props.style.bottom).toBe(296);
+    },
+    (element) => {
+      if (element.type === "section") return { getBoundingClientRect: rect(0, 800) };
+      if ((element.props as Record<string, unknown>)["data-testid"] === "device-controls") {
+        return { getBoundingClientRect: rect(520, 568), offsetParent: null };
+      }
+      return null;
+    },
+  );
+});
