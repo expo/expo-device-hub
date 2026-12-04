@@ -64,7 +64,7 @@ const CAPABILITY_LOADER_NAME = "libServeSimCapabilityLoader.dylib";
 const INSERT = "DYLD_INSERT_LIBRARIES";
 const CONFIG_VAR = "SERVE_SIM_CAPABILITIES_CONFIG";
 // @ref LLP 0011#boot-is-a-readiness-barrier — a just-booted iOS 27 simulator can take more than 15 s per spawn.
-const ARMING_TIMEOUT_MS = 30_000;
+const LOADER_SPAWN_TIMEOUT_MS = 30_000;
 
 function releaseLaunchStateUnlocked(
   udid: string,
@@ -274,7 +274,7 @@ async function armInsert(
 ): Promise<void> {
   const desired = startupDylibs(capabilities);
   // Read the insert fresh: another tool may have changed it since any earlier snapshot.
-  const insert = await readInsert(udid, ARMING_TIMEOUT_MS);
+  const insert = await readInsert(udid, LOADER_SPAWN_TIMEOUT_MS);
   if (verifyBoot) await verifyBoot();
   const retained = withoutOurs(insert, previousStartup);
   const next = [...new Set([...retained, dylib, ...desired, ...additionalDylibs()])].join(":");
@@ -283,12 +283,12 @@ async function armInsert(
   if (configPath !== capabilityConfigPath(udid)) {
     await simctl(
       ["spawn", udid, "launchctl", "setenv", CONFIG_VAR, capabilityConfigPath(udid)],
-      ARMING_TIMEOUT_MS,
+      LOADER_SPAWN_TIMEOUT_MS,
     );
     if (insert !== next && verifyBoot) await verifyBoot();
   }
   if (insert !== next)
-    await simctl(["spawn", udid, "launchctl", "setenv", INSERT, next], ARMING_TIMEOUT_MS);
+    await simctl(["spawn", udid, "launchctl", "setenv", INSERT, next], LOADER_SPAWN_TIMEOUT_MS);
   writeManagedStartupDylibs(udid, desired);
   armedHere.add(udid);
 }
@@ -325,9 +325,9 @@ async function snapshotCapabilityLaunch(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const startupDylibs = managedStartupDylibs(udid);
-  const insert = await readInsert(udid, ARMING_TIMEOUT_MS);
+  const insert = await readInsert(udid, LOADER_SPAWN_TIMEOUT_MS);
   const configPath = (
-    await simctl(["spawn", udid, "launchctl", "getenv", CONFIG_VAR], ARMING_TIMEOUT_MS)
+    await simctl(["spawn", udid, "launchctl", "getenv", CONFIG_VAR], LOADER_SPAWN_TIMEOUT_MS)
   ).trim();
   if (verifyBoot) await verifyBoot();
   return { config, configPath, insert, startupDylibs };
@@ -335,7 +335,7 @@ async function snapshotCapabilityLaunch(
 
 async function restoreLaunchEnvironment(udid: string, name: string, value: string): Promise<void> {
   const update = value ? ["setenv", name, value] : ["unsetenv", name];
-  await simctl(["spawn", udid, "launchctl", ...update], ARMING_TIMEOUT_MS);
+  await simctl(["spawn", udid, "launchctl", ...update], LOADER_SPAWN_TIMEOUT_MS);
 }
 
 async function restoreCapabilityLaunch(
@@ -505,7 +505,7 @@ export function removeCapabilityLoaderSync(udid: string): void {
       rest === ""
         ? ["spawn", udid, "launchctl", "unsetenv", INSERT]
         : ["spawn", udid, "launchctl", "setenv", INSERT, rest];
-    simctlSync(clear, 15_000);
+    simctlSync(clear, LOADER_SPAWN_TIMEOUT_MS);
     writeManagedStartupDylibs(udid, []);
     try {
       unlinkSync(capabilityConfigPath(udid));
@@ -582,7 +582,7 @@ export async function removeCapabilityLoader(udid: string): Promise<void> {
     rest === ""
       ? ["spawn", udid, "launchctl", "unsetenv", INSERT]
       : ["spawn", udid, "launchctl", "setenv", INSERT, rest];
-  await simctl(clear, 15_000);
+  await simctl(clear, LOADER_SPAWN_TIMEOUT_MS);
   writeManagedStartupDylibs(udid, []);
   try {
     unlinkSync(capabilityConfigPath(udid));
@@ -708,7 +708,7 @@ function assertCapabilityOwner(
   }
 }
 
-export async function configureCapability(
+async function configureCapabilityUnlocked(
   udid: string,
   definition: CapabilityDefinition,
   {
@@ -720,26 +720,52 @@ export async function configureCapability(
   }: ConfigureOptions,
 ): Promise<void> {
   const context: CapabilityContext = { udid, bundleId, options, enabled };
-  await withLaunchStateLock(udid, async () => {
-    if (!enabled) {
-      if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
-        await disableCapabilityUnlocked(udid, bundleId, definition.name, { relaunch: false });
-      }
-      await definition.setEnabled(context);
-      return;
+  if (!enabled) {
+    if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
+      await disableCapabilityUnlocked(udid, bundleId, definition.name, { relaunch: false });
     }
-    assertCapabilityOwner(udid, definition, ownerPid);
-    const preparation = await prepareCapability(definition, context);
-    if (!preparation) {
-      throw new Error(
-        `Capability ${definition.name} declined to start on ${udid}. Check its configuration and retry.`,
-      );
-    }
-    await publishPreparations(udid, bundleId, [preparation], ownerPid);
-    if (relaunch) {
-      const state = readLaunchState(udid);
-      if (state) await relaunchTarget(udid, bundleId, state);
-    }
+    await definition.setEnabled(context);
+    return;
+  }
+  assertCapabilityOwner(udid, definition, ownerPid);
+  const preparation = await prepareCapability(definition, context);
+  if (!preparation) {
+    throw new Error(
+      `Capability ${definition.name} declined to start on ${udid}. Check its configuration and retry.`,
+    );
+  }
+  await publishPreparations(udid, bundleId, [preparation], ownerPid);
+  if (relaunch) {
+    const state = readLaunchState(udid);
+    if (state) await relaunchTarget(udid, bundleId, state);
+  }
+}
+
+export async function configureCapability(
+  udid: string,
+  definition: CapabilityDefinition,
+  options: ConfigureOptions,
+): Promise<void> {
+  await withLaunchStateLock(udid, () => configureCapabilityUnlocked(udid, definition, options));
+}
+
+/**
+ * For a command that runs beside the session that owns the device: records the capability under
+ * that session (LLP 0007), so its teardown removes it. `sessionOwner` runs under the device lock,
+ * so a session that has already released the device is never named. Returns false, and changes
+ * nothing, when no live session owns the device.
+ */
+export async function configureSessionCapability(
+  udid: string,
+  definition: CapabilityDefinition,
+  options: Omit<ConfigureOptions, "ownerPid">,
+  sessionOwner: (udid: string) => number | null,
+): Promise<boolean> {
+  return withLaunchStateLock(udid, async () => {
+    const ownerPid = sessionOwner(udid);
+    if (ownerPid === null) return false;
+    await configureCapabilityUnlocked(udid, definition, { ...options, ownerPid });
+    return true;
   });
 }
 

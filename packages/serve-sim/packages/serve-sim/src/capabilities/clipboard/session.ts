@@ -11,10 +11,14 @@ import {
 import { LaunchStateLockedError } from "../runtime/lock";
 import { clipboardCapability } from "./definition";
 import { createCapabilitySession, type CapabilitySessionBackend } from "../runtime/session";
+import { TIME_ZONE_CAPABILITY } from "../../time-zone-capability";
 
 // An exit listener cannot wait for long. A lock that another process holds past this is left to
 // that process, which drops this process's records once it is gone.
 const EXIT_LOCK_TIMEOUT_MS = 5_000;
+
+// These records are released along with the device session that owns them.
+const SESSION_RECORDS = new Set([TIME_ZONE_CAPABILITY]);
 
 const setUpInProcess = new Set<string>();
 let releasesOnExit = false;
@@ -68,7 +72,17 @@ const backend: CapabilitySessionBackend = {
   releaseOwnership: (udid, name) => releaseCapabilityOwnership(udid, name, process.pid),
   isEnabled: isCapabilityEnabled,
   isArmed: isCapabilityArmed,
-  readState: readLaunchState,
+  readState(udid) {
+    const state = readLaunchState(udid);
+    if (!state) return null;
+    return {
+      capabilities: Object.fromEntries(
+        Object.entries(state.capabilities).filter(
+          ([, record]) => !SESSION_RECORDS.has(record.name),
+        ),
+      ),
+    };
+  },
   rearm: rearmCapabilityLoader,
   release: (udid) => releaseSession(udid, process.pid, () => {}),
   acquired: releaseOnExit,

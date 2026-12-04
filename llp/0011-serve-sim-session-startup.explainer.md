@@ -71,10 +71,11 @@ So the `launchctl` calls that arm the capability loader, or roll an arm back, wa
 to 30 seconds. The limit is not longer, so that a customer does not wait a long time
 when a simulator is stuck [confirmed: Gabe Debes, 2026-11-12]. These calls run right
 after a boot, for example when a capture reboot rearms the loader. A rearm can make 5 such calls, and the device lock is held during
-them. Cleanup calls, such as stale-loader removal and session release, keep their
-15-second limit, so a stalled simulator cannot hold them for long [observed:
-`src/capabilities/runtime/manager.ts` `ARMING_TIMEOUT_MS`]. No data shows how long a spawn takes
-on a 3-CPU runner, because the old limit stopped every slow sample there.
+them. While removing the loader, clearing the config variable and reading the
+insert each keep a 15-second limit. Writing the updated insert gets 30 seconds
+[observed: `src/capabilities/runtime/manager.ts` `LOADER_SPAWN_TIMEOUT_MS`]. No data shows how
+long a spawn takes on a 3-CPU runner, because the old limit stopped every slow
+sample there.
 
 ## Additional boot dylibs
 

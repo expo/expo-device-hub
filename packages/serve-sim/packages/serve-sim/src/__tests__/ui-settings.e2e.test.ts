@@ -1,8 +1,12 @@
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "child_process";
-import { existsSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
+import { capabilityConfigPath } from "../capabilities";
+import { SPRINGBOARD_STALE_KEY } from "../time-zone";
+import { timeZoneFile } from "../time-zone-capability";
+import { UI_OPTIONS } from "../ui-settings";
 
 // Drives the built CLI's `ui` verb against whatever simulator is already
 // booted (the CI `sim-test.yml` job boots one before running this directory).
@@ -198,32 +202,32 @@ describeIfSim("serve-sim ui (simulator-wide options)", () => {
     15_000,
   );
 
-  test("status reports every option as json", () => {
+  test("status reports every option and the read-only metadata as json", () => {
     const status = JSON.parse(cli("status", "--json")) as Record<string, string>;
-    expect(Object.keys(status).sort()).toEqual([
-      "appearance",
-      "color-filter",
-      "hardware-keyboard",
-      "increase-contrast",
-      "liquid-glass",
-      "reduce-motion",
-      "reduce-transparency",
-      "show-borders",
-      "text-size",
-      "time-zone",
-      "voiceover",
-    ]);
+    expect(Object.keys(status).sort()).toEqual(
+      [...Object.keys(UI_OPTIONS), SPRINGBOARD_STALE_KEY].sort(),
+    );
+    expect(status[SPRINGBOARD_STALE_KEY]).toMatch(/^(yes|no)$/);
   });
 
   // `simctl getenv` reads the launchd_sim store new processes inherit from.
-  test("time zone sets and clears TZ on the simulator's launchd", () => {
+  // No server streams this device, so the CLI leaves the capability off: apps get the zone from
+  // launchd at launch. `simctl getenv` reads the launchd_sim store new processes inherit from.
+  test("time zone sets TZ and the zone file, and clears them for host", () => {
+    const zoneFile = () => readFileSync(timeZoneFile(udid!), "utf-8").trim();
     cli("time-zone", "Asia/Tokyo");
     expect(simEnv("TZ")).toBe("Asia/Tokyo");
     expect(cli("time-zone")).toBe("Asia/Tokyo");
+    expect(zoneFile()).toBe("Asia/Tokyo");
+    const config = capabilityConfigPath(udid!);
+    expect(existsSync(config) ? readFileSync(config, "utf-8") : "").not.toContain(
+      "libServeSimTimeZone",
+    );
     cli("time-zone", "europe/berlin");
     expect(simEnv("TZ")).toBe("Europe/Berlin");
     cli("time-zone", "host");
     expect(simEnv("TZ")).toBeNull();
     expect(cli("time-zone")).toBe("host");
-  });
+    expect(zoneFile()).toBe("host");
+  }, 30_000);
 });
