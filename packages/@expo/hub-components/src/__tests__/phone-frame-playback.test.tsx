@@ -139,7 +139,9 @@ for (const mode of ["2d", "3d"] as const) {
     await render({ ...client, status: "error", error: "Connection failed" }, mode);
     expect(renderer!.root.findAllByProps({ "data-testid": "playback-recovery" })).toHaveLength(0);
     const alert = renderer!.root.findByProps({ role: "alert" });
-    expect(alert.findAll((node) => node.children.includes("Connection failed"))).not.toHaveLength(0);
+    expect(alert.findAll((node) => node.children.includes("Connection failed"))).not.toHaveLength(
+      0,
+    );
     await render({ ...client, status: "idle" }, mode);
     expect(renderer!.root.findAllByProps({ "data-testid": "playback-recovery" })).toHaveLength(0);
   });

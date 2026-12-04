@@ -276,7 +276,10 @@ export function PhoneFrame({
             {...modelOptions}
           />
           {needsRecovery && playback && (
-            <PlaybackRecovery playback={playback} overModel={modelPreview.model.id === "ios:iphone-duo"} />
+            <PlaybackRecovery
+              playback={playback}
+              overModel={modelPreview.model.id === "ios:iphone-duo"}
+            />
           )}
           <DeviceScreenStatus
             loading={loading}

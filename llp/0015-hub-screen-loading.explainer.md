@@ -125,7 +125,7 @@ While a helper restarts, iOS keeps what the last config of the same connection s
 
 On iOS, a temporary drop stays `reconnecting` until the stream returns, the adapter reports a real error, or the drop lasts 30 s (see [Errors](#errors)). Android keeps its own reconnect grace: after 5 s without the stream, it reports `error` ("Disconnected — retrying…" or the WebRTC error), and a source switch can hold `reconnecting` longer [observed: `STREAM_RECONNECT_GRACE_MS` in `stream-reconnect.ts`, the WebRTC status effect in `useAndroidDevice.ts`].
 
-The Duo playback prompt is a compact rounded card over the model, while flat previews retain their full recovery surface. Both keep their media mounted [observed: `PlaybackRecovery.tsx` and `PhoneFrame.tsx`].
+The Duo playback prompt is a translucent card over the model, while flat previews retain their full recovery surface. Both keep their media mounted [observed: `PlaybackRecovery.tsx` and `PhoneFrame.tsx`].
 
 ## Errors
 
