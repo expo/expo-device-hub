@@ -174,8 +174,10 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
 
 - (void)tick {
     if (self.finished || _stopping) return;
-    // A paused recording still ends when the session stops or the feed goes away.
-    if (!SimCamOutputSessionIsRunning(_output) || !SimCamFeedIsAttached()) {
+    // A paused recording still ends when the session stops, the feed goes away, or the app removes
+    // the last camera input from a session that keeps running for audio.
+    if (!SimCamOutputSessionIsRunning(_output) || !SimCamFeedIsAttached() ||
+        !SimCamOutputSessionHasFakeCamera(_output)) {
         [self stopWithCode:AVErrorSessionWasInterrupted];
         return;
     }

@@ -933,6 +933,23 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       expect(since("movie-raw")).toEqual(["A 1280x720"]);
     }, 60_000);
   }
+  test("a movie finishes with an interruption when the app removes its camera input", async () => {
+    // Without a grant, iOS shows a microphone prompt that outlives the app and the suite.
+    simctl(["privacy", udid!, "grant", "microphone", APP]);
+    const since = await recordMovie(
+      "remove-camera",
+      (s) => s("movie-raw").length === 1 || s("movie").some((l) => l.includes("ok=0")),
+      ["-ServeSimFixtureAddMicInput"],
+    );
+    // The session keeps running for the microphone, but the movie has no camera.
+    expect(since("movie")).toEqual([
+      "recording=1",
+      "started",
+      "removed camera inputs=1 running=1",
+      "finished ok=1 error=-11818",
+    ]);
+    expect(since("movie-raw")).toEqual(["1280x720"]);
+  }, 60_000);
   test("a movie larger than its file size cap does not report success", async () => {
     // Noise does not compress, so the writer buffers a lot of data between two size checks.
     const noise = writeBmp(join(scratch, "noise.bmp"), 1280, 720, () => [

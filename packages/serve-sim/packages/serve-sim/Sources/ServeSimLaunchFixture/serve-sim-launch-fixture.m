@@ -1126,6 +1126,22 @@ static void RecordCameraDiscovery(void) {
             CMTimeGetSeconds(strongMovie.recordedDuration), strongMovie.recordedFileSize]);
       });
     };
+  } else if ([mode isEqualToString:@"remove-camera"]) {
+    // Half a second in, removes the camera input and keeps the session running for the
+    // microphone. Stops the recording two seconds later if it is still going.
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        FixtureSceneDelegate *strongSelf = weakSelf;
+        [strongSelf.session removeInput:strongSelf.currentInput];
+        Record(@"movie", [NSString stringWithFormat:@"removed camera inputs=%lu running=%d",
+            (unsigned long)strongSelf.session.inputs.count, strongSelf.session.running]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+          [weakMovie stopRecording];
+        });
+      });
+    };
   } else if ([mode isEqualToString:@"release"]) {
     // Closes the camera screen half a second in: stops the session and drops every reference to it
     // and its outputs in one main-queue turn, without stopping the recording. The writer setup on
