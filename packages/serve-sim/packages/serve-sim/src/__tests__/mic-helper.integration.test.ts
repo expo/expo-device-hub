@@ -19,6 +19,7 @@ const SIMMIC_SHM_SIZE =
 const SIMMIC_SOURCE_SILENCE = 0;
 const SIMMIC_SOURCE_FILE = 1;
 const SIMMIC_SOURCE_STREAM = 2;
+const SIMMIC_NO_START_FRAME = 0xffffffffffffffffn;
 
 const SIMMIC_HEALTH_INITIALIZED = 1 << 0;
 const SIMMIC_HEALTH_HOOKS_BOUND = 1 << 1;
@@ -74,6 +75,10 @@ let lib:
       munmap: (addr: unknown, len: bigint) => number;
       close: (fd: number) => number;
       shm_unlink: (name: Buffer) => number;
+      mach_absolute_time: () => bigint;
+      mach_timebase_info: (infoBuf: Uint8Array) => number;
+      timebaseNumer: bigint;
+      timebaseDenom: bigint;
       toArrayBuffer: (ptr: unknown, byteOffset: number, byteLength: number) => ArrayBuffer;
     };
 
@@ -90,7 +95,14 @@ async function loadFfi(): Promise<NonNullable<typeof lib>> {
     munmap: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
     close: { args: [FFIType.i32], returns: FFIType.i32 },
     shm_unlink: { args: [FFIType.cstring], returns: FFIType.i32 },
+    mach_absolute_time: { args: [], returns: FFIType.u64 },
+    mach_timebase_info: { args: [FFIType.ptr], returns: FFIType.i32 },
   });
+  const tbBuf = new Uint8Array(8);
+  handle.symbols.mach_timebase_info(tbBuf as never);
+  const tbView = new DataView(tbBuf.buffer);
+  const timebaseNumer = BigInt(tbView.getUint32(0, true) || 1);
+  const timebaseDenom = BigInt(tbView.getUint32(4, true) || 1);
   lib = {
     shm_open: (name, oflag, mode) =>
       Number(handle.symbols.shm_open(name as never, oflag, mode) as number),
@@ -100,9 +112,40 @@ async function loadFfi(): Promise<NonNullable<typeof lib>> {
     munmap: (addr, len) => Number(handle.symbols.munmap(addr as never, len as never) as number),
     close: (fd) => Number(handle.symbols.close(fd) as number),
     shm_unlink: (name) => Number(handle.symbols.shm_unlink(name as never) as number),
+    mach_absolute_time: () => BigInt(handle.symbols.mach_absolute_time() as bigint | number),
+    mach_timebase_info: (infoBuf) =>
+      Number(handle.symbols.mach_timebase_info(infoBuf as never) as number),
+    timebaseNumer,
+    timebaseDenom,
     toArrayBuffer: (ptr, off, len) => toArrayBuffer(ptr as never, off, len),
   };
   return lib;
+}
+
+async function nowNs(): Promise<bigint> {
+  const sys = await loadFfi();
+  return (sys.mach_absolute_time() * sys.timebaseNumer) / sys.timebaseDenom;
+}
+
+function writeLastReadNs(buffer: ArrayBuffer, ns: bigint): void {
+  const view = new DataView(buffer);
+  view.setBigUint64(152, ns, true);
+}
+
+async function startReaderHeartbeat(buffer: ArrayBuffer): Promise<() => void> {
+  writeLastReadNs(buffer, await nowNs());
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped) return;
+    void nowNs().then((ns) => {
+      if (!stopped) writeLastReadNs(buffer, ns);
+    });
+  }, 25);
+  timer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 function isMapFailed(ptr: unknown): boolean {
@@ -149,6 +192,7 @@ interface MicRingHeader {
   active: number;
   sourceKind: number;
   streamGen: number;
+  startFrame: bigint;
   writeFrame: bigint;
   lastWriteNs: bigint;
   hookFlags: number;
@@ -156,6 +200,7 @@ interface MicRingHeader {
   fakePropReadCount: number;
   ioProcWrapCount: number;
   lastHookPid: number;
+  lastReadNs: bigint;
 }
 
 function readHeader(buffer: ArrayBuffer): MicRingHeader {
@@ -170,6 +215,7 @@ function readHeader(buffer: ArrayBuffer): MicRingHeader {
     active: view.getUint32(24, true),
     sourceKind: view.getUint32(28, true),
     streamGen: view.getUint32(32, true),
+    startFrame: view.getBigUint64(40, true),
     writeFrame: view.getBigUint64(64, true),
     lastWriteNs: view.getBigUint64(72, true),
     hookFlags: view.getUint32(128, true),
@@ -177,6 +223,7 @@ function readHeader(buffer: ArrayBuffer): MicRingHeader {
     fakePropReadCount: view.getUint32(136, true),
     ioProcWrapCount: view.getUint32(140, true),
     lastHookPid: view.getUint32(144, true),
+    lastReadNs: view.getBigUint64(152, true),
   };
 }
 
@@ -254,10 +301,76 @@ function writeSineWav(
   writeFileSync(filePath, buf);
 }
 
+function writeTwoToneWav(
+  filePath: string,
+  opts: {
+    sampleRate: number;
+    firstFreqHz: number;
+    firstDurationSec: number;
+    secondFreqHz: number;
+    secondDurationSec: number;
+    amplitude?: number;
+  },
+): void {
+  const {
+    sampleRate,
+    firstFreqHz,
+    firstDurationSec,
+    secondFreqHz,
+    secondDurationSec,
+    amplitude = 0.5,
+  } = opts;
+  const firstFrames = Math.floor(sampleRate * firstDurationSec);
+  const secondFrames = Math.floor(sampleRate * secondDurationSec);
+  const numFrames = firstFrames + secondFrames;
+  const channels = 1;
+  const dataBytes = numFrames * channels * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * channels * 2, 28);
+  buf.writeUInt16LE(channels * 2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+
+  let offset = 44;
+  for (let i = 0; i < numFrames; i++) {
+    const freqHz = i < firstFrames ? firstFreqHz : secondFreqHz;
+    const phaseIdx = i < firstFrames ? i : i - firstFrames;
+    const sample = Math.round(
+      Math.sin((2 * Math.PI * freqHz * phaseIdx) / sampleRate) * amplitude * 32767,
+    );
+    buf.writeInt16LE(sample, offset);
+    offset += 2;
+  }
+  writeFileSync(filePath, buf);
+}
+
+function estimateFreqHz(pcmStereo: Int16Array, frameCount: number): number {
+  let zeroCrossings = 0;
+  let prev = pcmStereo[0] ?? 0;
+  for (let i = 1; i < frameCount; i++) {
+    const sample = pcmStereo[i * 2] ?? 0;
+    if ((prev < 0 && sample >= 0) || (prev >= 0 && sample < 0)) {
+      zeroCrossings++;
+    }
+    prev = sample;
+  }
+  return zeroCrossings / 2 / (frameCount / SIMMIC_SAMPLE_RATE);
+}
+
 interface HelperReply {
   ok: boolean;
   connected?: boolean;
   source?: string;
+  playbackState?: string;
   arg?: string;
   loop?: boolean;
   writeFrame?: number;
@@ -420,6 +533,7 @@ describeIf("SimMicHelper integration", () => {
   let tempDir = "";
   let tone440Path = "";
   let shortTone1000Path = "";
+  let twoTonePath = "";
   let corruptWavPath = "";
   let helper: ChildProcess | null = null;
   let helperStderr = "";
@@ -428,6 +542,7 @@ describeIf("SimMicHelper integration", () => {
     tempDir = mkdtempSync(join(tmpdir(), "serve-sim-mic-test-"));
     tone440Path = join(tempDir, "tone-440-44k-mono.wav");
     shortTone1000Path = join(tempDir, "tone-1000-48k-stereo.wav");
+    twoTonePath = join(tempDir, "two-tone-1000-500-48k.wav");
     corruptWavPath = join(tempDir, "corrupt.wav");
 
     // 0.5 s @ 44.1 kHz with 440 Hz = 220.0 exact cycles so loop wrap is click-free.
@@ -444,6 +559,14 @@ describeIf("SimMicHelper integration", () => {
       freqHz: 1000,
       durationSec: 0.12,
       amplitude: 0.4,
+    });
+    writeTwoToneWav(twoTonePath, {
+      sampleRate: 48000,
+      firstFreqHz: 1000,
+      firstDurationSec: 0.4,
+      secondFreqHz: 500,
+      secondDurationSec: 0.6,
+      amplitude: 0.5,
     });
     writeFileSync(corruptWavPath, "not a valid wav file");
 
@@ -521,8 +644,10 @@ describeIf("SimMicHelper integration", () => {
       expect(header.active).toBe(0);
       expect(header.sourceKind).toBe(SIMMIC_SOURCE_SILENCE);
       expect(header.streamGen).toBeGreaterThanOrEqual(1);
+      expect(header.startFrame).toBe(SIMMIC_NO_START_FRAME);
       expect(header.writeFrame).toBe(0n);
       expect(header.lastWriteNs).toBeGreaterThan(0n);
+      expect(header.lastReadNs).toBe(0n);
       expect(handle.mode & 0o777).toBe(0o600);
       expect(statSync(SOCKET_PATH).mode & 0o777).toBe(0o600);
     } finally {
@@ -534,6 +659,7 @@ describeIf("SimMicHelper integration", () => {
     const initial = await sendHelperCommand(SOCKET_PATH, { action: "status" });
     expect(initial.ok).toBe(true);
     expect(initial.source).toBe("silence");
+    expect(initial.playbackState).toBe("idle");
     expect(initial.connected).toBe(false);
     expect(initial.loop).toBe(false);
     expect(initial.writeFrame).toBe(0);
@@ -613,11 +739,119 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("switch to looping file paces at 48 kHz (±5%) with click-free loop seam", async () => {
-    const handle = await openExistingShm(SHM_NAME);
+  test("file source arms until reader heartbeat wakes it, pauses on idle, and resumes from paused position", async () => {
+    const handle = await openExistingShm(SHM_NAME, true);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    let stopHeartbeat: (() => void) | null = null;
+    try {
+      writeLastReadNs(handle.buffer, 0n);
+      const wBefore = readHeader(handle.buffer).writeFrame;
+      const switched = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: twoTonePath,
+        loop: false,
+      });
+      expect(switched.ok).toBe(true);
+      expect(switched.source).toBe("file");
+      expect(switched.playbackState).toBe("armed");
+      expect(switched.connected).toBe(false);
+
+      // Must remain armed and not advance writeFrame while no app is pulling audio.
+      await new Promise((r) => setTimeout(r, 150));
+      const armedHeader = readHeader(handle.buffer);
+      expect(armedHeader.active).toBe(0);
+      expect(armedHeader.sourceKind).toBe(SIMMIC_SOURCE_FILE);
+      expect(armedHeader.writeFrame).toBe(wBefore);
+
+      // Simulating a recording app (lastReadNs heartbeat) must wake immediately at frame 0 (1000 Hz).
+      stopHeartbeat = await startReaderHeartbeat(handle.buffer);
+      const woke = await waitFor(() => readHeader(handle.buffer).active === 1, 1000);
+      expect(woke).toBe(true);
+      const playingStatus = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(playingStatus.playbackState).toBe("playing");
+      expect(playingStatus.connected).toBe(true);
+
+      const startFrame1 = readHeader(handle.buffer).startFrame;
+      expect(startFrame1).toBe(wBefore);
+      // Let ~250 ms of the 400 ms 1000 Hz first half write, then stop recording.
+      const playedFirst = await waitFor(
+        () => readHeader(handle.buffer).writeFrame >= startFrame1 + 12_000n,
+        1000,
+      );
+      expect(playedFirst).toBe(true);
+      const firstHalfPcm = readRingFrames(handle.buffer, startFrame1, 9600);
+      const firstHz = estimateFreqHz(firstHalfPcm, 9600);
+      expect(firstHz).toBeGreaterThan(940);
+      expect(firstHz).toBeLessThan(1060);
+
+      // Stop reader heartbeat -> helper must pause within ~350 ms without advancing to EOF.
+      stopHeartbeat();
+      stopHeartbeat = null;
+      const paused = await waitFor(() => readHeader(handle.buffer).active === 0, 1000);
+      expect(paused).toBe(true);
+      const pausedStatus = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(pausedStatus.playbackState).toBe("armed");
+      expect(pausedStatus.connected).toBe(false);
+
+      const wPaused = readHeader(handle.buffer).writeFrame;
+      await new Promise((r) => setTimeout(r, 150));
+      expect(readHeader(handle.buffer).writeFrame).toBe(wPaused);
+
+      // Resume reader heartbeat -> must resume from paused position and advance into 500 Hz second half.
+      stopHeartbeat = await startReaderHeartbeat(handle.buffer);
+      const resumed = await waitFor(() => readHeader(handle.buffer).active === 1, 1000);
+      expect(resumed).toBe(true);
+      const startFrame2 = readHeader(handle.buffer).startFrame;
+      expect(startFrame2).toBe(wPaused);
+
+      // Wait for the rest of the clip to finish (non-looping -> ended).
+      const ended = await waitFor(() => readHeader(handle.buffer).active === 0, 2000);
+      expect(ended).toBe(true);
+      stopHeartbeat();
+      stopHeartbeat = null;
+
+      const endedStatus = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(endedStatus.playbackState).toBe("ended");
+      expect(endedStatus.connected).toBe(false);
+
+      // Inspect the last 9600 frames before EOF -> must be the 500 Hz second half.
+      const wEnd = readHeader(handle.buffer).writeFrame;
+      expect(wEnd - startFrame2).toBeGreaterThanOrEqual(12_000n);
+      const tailPcm = readRingFrames(handle.buffer, wEnd - 9600n, 9600);
+      const secondHz = estimateFreqHz(tailPcm, 9600);
+      expect(secondHz).toBeGreaterThan(450);
+      expect(secondHz).toBeLessThan(550);
+
+      // Explicit `action: "play"` replays the ended file from frame 0 (1000 Hz) even with no reader.
+      writeLastReadNs(handle.buffer, 0n);
+      const replay = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(replay.ok).toBe(true);
+      expect(replay.playbackState).toBe("playing");
+      expect(replay.connected).toBe(true);
+      const startFrame3 = readHeader(handle.buffer).startFrame;
+      expect(startFrame3).toBe(wEnd);
+      expect(
+        await waitFor(() => readHeader(handle.buffer).writeFrame >= startFrame3 + 9600n, 1000),
+      ).toBe(true);
+      const replayPcm = readRingFrames(handle.buffer, startFrame3, 9600);
+      const replayHz = estimateFreqHz(replayPcm, 9600);
+      expect(replayHz).toBeGreaterThan(940);
+      expect(replayHz).toBeLessThan(1060);
+    } finally {
+      if (stopHeartbeat) stopHeartbeat();
+      writeLastReadNs(handle.buffer, 0n);
+      await closeShm(handle);
+    }
+  });
+
+  test("switch to looping file and play paces at 48 kHz (±5%) with click-free loop seam", async () => {
+    const handle = await openExistingShm(SHM_NAME, true);
     expect(handle).not.toBeNull();
     if (!handle) return;
     try {
+      writeLastReadNs(handle.buffer, 0n);
       const genBefore = readHeader(handle.buffer).streamGen;
       const switched = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
@@ -629,7 +863,13 @@ describeIf("SimMicHelper integration", () => {
       expect(switched.source).toBe("file");
       expect(switched.arg).toBe(tone440Path);
       expect(switched.loop).toBe(true);
-      expect(switched.connected).toBe(true);
+      expect(switched.playbackState).toBe("armed");
+      expect(switched.connected).toBe(false);
+
+      const played = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(played.ok).toBe(true);
+      expect(played.playbackState).toBe("playing");
+      expect(played.connected).toBe(true);
 
       const h0 = readHeader(handle.buffer);
       expect(h0.active).toBe(1);
@@ -638,6 +878,8 @@ describeIf("SimMicHelper integration", () => {
       expect(h0.writeFrame).toBeGreaterThan(0n);
 
       // Measure pacing over >= 1.0 s so 44.1 kHz (44100 fps) would fail ±5% of 48 kHz.
+      // Wait briefly past the initial 60 ms startup burst before anchoring the window.
+      await new Promise((r) => setTimeout(r, 80));
       const t0 = performance.now();
       const w0 = readHeader(handle.buffer).writeFrame;
       await new Promise((r) => setTimeout(r, 1050));
@@ -691,11 +933,12 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("switch to non-looping file sets active=0 once EOF is reached", async () => {
-    const handle = await openExistingShm(SHM_NAME);
+  test("switch to non-looping file and play sets active=0 and playbackState=ended once EOF is reached", async () => {
+    const handle = await openExistingShm(SHM_NAME, true);
     expect(handle).not.toBeNull();
     if (!handle) return;
     try {
+      writeLastReadNs(handle.buffer, 0n);
       const switched = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
         source: "file",
@@ -705,7 +948,13 @@ describeIf("SimMicHelper integration", () => {
       expect(switched.ok).toBe(true);
       expect(switched.source).toBe("file");
       expect(switched.loop).toBe(false);
-      expect(switched.connected).toBe(true);
+      expect(switched.playbackState).toBe("armed");
+      expect(switched.connected).toBe(false);
+
+      const played = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(played.ok).toBe(true);
+      expect(played.playbackState).toBe("playing");
+      expect(played.connected).toBe(true);
 
       const finished = await waitFor(() => readHeader(handle.buffer).active === 0, 2000);
       expect(finished).toBe(true);
@@ -713,23 +962,26 @@ describeIf("SimMicHelper integration", () => {
       const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
       expect(status.ok).toBe(true);
       expect(status.source).toBe("file");
+      expect(status.playbackState).toBe("ended");
       expect(status.connected).toBe(false);
     } finally {
       await closeShm(handle);
     }
   });
 
-  test("switch to silence (and none alias) sets active=0 and stops advancing writeFrame", async () => {
+  test("switch to silence (and none alias) sets active=0, stops advancing writeFrame, and rejects play", async () => {
     const handle = await openExistingShm(SHM_NAME);
     expect(handle).not.toBeNull();
     if (!handle) return;
     try {
-      const play = await sendHelperCommand(SOCKET_PATH, {
+      const switched = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
         source: "file",
         arg: tone440Path,
         loop: true,
       });
+      expect(switched.ok).toBe(true);
+      const play = await sendHelperCommand(SOCKET_PATH, { action: "play" });
       expect(play.ok).toBe(true);
       expect(await waitFor(() => readHeader(handle.buffer).active === 1, 1000)).toBe(true);
 
@@ -740,7 +992,12 @@ describeIf("SimMicHelper integration", () => {
       });
       expect(silenced.ok).toBe(true);
       expect(silenced.source).toBe("silence");
+      expect(silenced.playbackState).toBe("idle");
       expect(silenced.connected).toBe(false);
+
+      const playOnSilence = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(playOnSilence.ok).toBe(false);
+      expect(playOnSilence.error).toContain("Select an audio file");
 
       const hAfter = readHeader(handle.buffer);
       expect(hAfter.active).toBe(0);
@@ -768,12 +1025,14 @@ describeIf("SimMicHelper integration", () => {
     expect(handle).not.toBeNull();
     if (!handle) return;
     try {
-      const started = await sendHelperCommand(SOCKET_PATH, {
+      const switched = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
         source: "file",
         arg: tone440Path,
         loop: true,
       });
+      expect(switched.ok).toBe(true);
+      const started = await sendHelperCommand(SOCKET_PATH, { action: "play" });
       expect(started.ok).toBe(true);
       expect(started.connected).toBe(true);
 
@@ -871,9 +1130,14 @@ describeIf("SimMicHelper integration", () => {
       });
       expect(switched.ok).toBe(true);
       expect(switched.source).toBe("stream");
+      expect(switched.playbackState).toBe("idle");
       expect(switched.connected).toBe(false);
       expect(readHeader(handle.buffer).active).toBe(0);
       expect(readHeader(handle.buffer).sourceKind).toBe(SIMMIC_SOURCE_STREAM);
+
+      const playOnStream = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(playOnStream.ok).toBe(false);
+      expect(playOnStream.error).toContain("Select an audio file");
 
       // Invalid audio parameters must be rejected.
       const badRate = await sendHelperCommand(SOCKET_PATH, {
@@ -1109,12 +1373,14 @@ describeIf("SimMicHelper integration", () => {
     expect(handle).not.toBeNull();
     if (!handle) return;
     try {
-      const play = await sendHelperCommand(SOCKET_PATH, {
+      const switched = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
         source: "file",
         arg: tone440Path,
         loop: true,
       });
+      expect(switched.ok).toBe(true);
+      const play = await sendHelperCommand(SOCKET_PATH, { action: "play" });
       expect(play.ok).toBe(true);
       expect(play.connected).toBe(true);
       const wBefore = readHeader(handle.buffer).writeFrame;

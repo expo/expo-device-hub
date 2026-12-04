@@ -32,7 +32,11 @@
 
 #define SIMMIC_MAX_SHM_NAME_LEN        31u
 #define SIMMIC_CHUNK_FRAMES            480u    // 10 ms at 48 kHz
+#define SIMMIC_PLAY_BURST_FRAMES       2880u   // 60 ms initial burst at 48 kHz for instant frame-0 sync
 #define SIMMIC_SLEEP_SLICE_NS          10000000ULL  // 10 ms max sleep slice
+#define SIMMIC_ARMED_POLL_NS           5000000ULL   // 5 ms poll slice while armed waiting for recording
+#define SIMMIC_READER_ACTIVE_NS        200000000ULL // wake armed file if a reader pulled within 200 ms
+#define SIMMIC_READER_IDLE_NS          250000000ULL // pause file after 250 ms without reader pulls
 #define SIMMIC_MAX_PACE_LAG_NS         200000000ULL // re-anchor after >200 ms stall
 #define SIMMIC_STREAM_IDLE_NS          (2ULL * NSEC_PER_SEC)
 #define SIMMIC_JITTER_CAPACITY_FRAMES  12000u  // 250 ms at 48 kHz
@@ -274,6 +278,33 @@ static uint32_t HeaderSourceKind(SimMicSourceKind k) {
     }
 }
 
+typedef NS_ENUM(NSInteger, SimMicPlaybackState) {
+    SimMicPlaybackIdle    = 0,
+    SimMicPlaybackArmed   = 1,
+    SimMicPlaybackPlaying = 2,
+    SimMicPlaybackEnded   = 3,
+};
+
+static NSString *PlaybackStateName(int state) {
+    switch (state) {
+        case SimMicPlaybackArmed:   return @"armed";
+        case SimMicPlaybackPlaying: return @"playing";
+        case SimMicPlaybackEnded:   return @"ended";
+        case SimMicPlaybackIdle:
+        default:                    return @"idle";
+    }
+}
+
+static BOOL IsReaderActive(SimMicRingHeader *header, uint64_t thresholdNs) {
+    if (!header) return NO;
+    uint64_t last = atomic_load_explicit(&header->lastReadNs, memory_order_acquire);
+    if (last == 0) return NO;
+    uint64_t now = NowNs();
+    return now >= last && (now - last) < thresholdNs;
+}
+
+static _Atomic int gPlaybackState = SimMicPlaybackIdle;
+
 @interface SimMicFileContext : NSObject {
 @public
     atomic_bool cancelled;
@@ -285,6 +316,7 @@ static uint32_t HeaderSourceKind(SimMicSourceKind k) {
 @property (nonatomic, strong) AVAudioPCMBuffer *outBuf;
 @property (nonatomic, assign) AVAudioChannelCount outChannels;
 @property (nonatomic, assign) BOOL loop;
+@property (nonatomic, assign) BOOL manualPlay;
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, strong) dispatch_semaphore_t firstWriteReady;
 @property (nonatomic, strong) dispatch_semaphore_t stopped;
@@ -450,59 +482,117 @@ static void RunFileLoop(SimMicFileContext *ctx) {
         };
 
     int16_t pcm[SIMMIC_CHUNK_FRAMES * SIMMIC_CHANNELS];
-    uint64_t startNs = NowNs();
-    uint64_t framesWritten = 0;
-    BOOL publishedActive = NO;
     BOOL signaledReady = NO;
+    BOOL hitEof = NO;
+    BOOL manualPlay = ctx.manualPlay;
 
-    while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
-        @autoreleasepool {
-            outBuf.frameLength = 0;
-            NSError *convErr = nil;
-            AVAudioConverterOutputStatus status =
-                [converter convertToBuffer:outBuf error:&convErr withInputFromBlock:inputBlock];
-            if (status == AVAudioConverterOutputStatus_Error) {
-                fprintf(stderr, "[serve-sim-mic] audio conversion failed: %s\n",
-                        convErr.localizedDescription.UTF8String ?: "?");
+    while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire) && !hitEof) {
+        // Default file mode waits in "armed" until a Simulator app pulls audio (lastReadNs fresh).
+        // Explicit `action: "play"` (manualPlay == YES) plays immediately without waiting.
+        if (!manualPlay && !IsReaderActive(header, SIMMIC_READER_ACTIVE_NS)) {
+            atomic_store_explicit(&header->active, 0u, memory_order_release);
+            atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
+            if (!signaledReady) {
+                signaledReady = YES;
+                dispatch_semaphore_signal(ctx.firstWriteReady);
+            }
+            while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire) &&
+                   !IsReaderActive(header, SIMMIC_READER_ACTIVE_NS)) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)SIMMIC_ARMED_POLL_NS };
+                nanosleep(&ts, NULL);
+            }
+            if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) break;
+        }
+
+        // Entering playing state: record startFrame before writing frame 0 / resumed frame,
+        // burst SIMMIC_PLAY_BURST_FRAMES (60 ms) immediately so readers catch up to exact
+        // startFrame with zero priming skip, then pace at 48 kHz wall clock.
+        uint64_t startW = atomic_load_explicit(&header->writeFrame, memory_order_relaxed);
+        atomic_store_explicit(&header->startFrame, startW, memory_order_release);
+        atomic_fetch_add_explicit(&header->streamGen, 1u, memory_order_release);
+        atomic_store_explicit(&gPlaybackState, SimMicPlaybackPlaying, memory_order_release);
+
+        BOOL publishedActive = NO;
+        uint64_t burstWritten = 0;
+        BOOL pacingAnchored = NO;
+        uint64_t startNs = 0;
+        uint64_t pacedFrames = 0;
+
+        while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+            // Pause and preserve file position if recording stopped (not in manual play mode).
+            if (!manualPlay && publishedActive && !IsReaderActive(header, SIMMIC_READER_IDLE_NS)) {
+                atomic_store_explicit(&header->active, 0u, memory_order_release);
+                atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
                 break;
             }
 
-            AVAudioFrameCount n = outBuf.frameLength;
-            if (n > SIMMIC_CHUNK_FRAMES) n = SIMMIC_CHUNK_FRAMES;
-            if (n > 0) {
-                float *const *chData = outBuf.floatChannelData;
-                const float *left = chData[0];
-                const float *right = outCh > 1 ? chData[1] : chData[0];
-                for (AVAudioFrameCount i = 0; i < n; i++) {
-                    pcm[(size_t)i * 2] = FloatToS16(left[i]);
-                    pcm[(size_t)i * 2 + 1] = FloatToS16(right[i]);
+            @autoreleasepool {
+                outBuf.frameLength = 0;
+                NSError *convErr = nil;
+                AVAudioConverterOutputStatus status =
+                    [converter convertToBuffer:outBuf error:&convErr withInputFromBlock:inputBlock];
+                if (status == AVAudioConverterOutputStatus_Error) {
+                    fprintf(stderr, "[serve-sim-mic] audio conversion failed: %s\n",
+                            convErr.localizedDescription.UTF8String ?: "?");
+                    hitEof = YES;
+                    break;
                 }
-                WriteRingFrames(header, pcm, (uint32_t)n);
-                if (!publishedActive &&
-                    !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
-                    atomic_store_explicit(&header->active, 1u, memory_order_release);
-                    publishedActive = YES;
-                }
-                if (!signaledReady) {
-                    signaledReady = YES;
-                    dispatch_semaphore_signal(ctx.firstWriteReady);
-                }
-                framesWritten += n;
 
-                uint64_t targetNs =
-                    startNs + (uint64_t)(((__uint128_t)framesWritten * NSEC_PER_SEC) / SIMMIC_SAMPLE_RATE);
-                uint64_t nowNs = NowNs();
-                if (nowNs > targetNs + SIMMIC_MAX_PACE_LAG_NS) {
-                    startNs = nowNs;
-                    framesWritten = 0;
-                } else if (targetNs > nowNs) {
-                    SleepUntilNs(targetNs, &ctx->cancelled);
-                }
-            }
+                AVAudioFrameCount n = outBuf.frameLength;
+                if (n > SIMMIC_CHUNK_FRAMES) n = SIMMIC_CHUNK_FRAMES;
+                if (n > 0) {
+                    float *const *chData = outBuf.floatChannelData;
+                    const float *left = chData[0];
+                    const float *right = outCh > 1 ? chData[1] : chData[0];
+                    for (AVAudioFrameCount i = 0; i < n; i++) {
+                        pcm[(size_t)i * 2] = FloatToS16(left[i]);
+                        pcm[(size_t)i * 2 + 1] = FloatToS16(right[i]);
+                    }
+                    WriteRingFrames(header, pcm, (uint32_t)n);
+                    if (!publishedActive &&
+                        !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                        atomic_store_explicit(&header->active, 1u, memory_order_release);
+                        publishedActive = YES;
+                    }
+                    if (!signaledReady) {
+                        signaledReady = YES;
+                        dispatch_semaphore_signal(ctx.firstWriteReady);
+                    }
 
-            if (status == AVAudioConverterOutputStatus_EndOfStream ||
-                ((eof || status == AVAudioConverterOutputStatus_InputRanDry) && n == 0)) {
-                break;
+                    if (burstWritten < SIMMIC_PLAY_BURST_FRAMES) {
+                        burstWritten += n;
+                    } else {
+                        if (!pacingAnchored) {
+                            startNs = NowNs();
+                            pacedFrames = 0;
+                            pacingAnchored = YES;
+                        }
+                        pacedFrames += n;
+                        uint64_t targetNs =
+                            startNs + (uint64_t)(((__uint128_t)pacedFrames * NSEC_PER_SEC) / SIMMIC_SAMPLE_RATE);
+                        uint64_t nowNs = NowNs();
+                        if (nowNs > targetNs + SIMMIC_MAX_PACE_LAG_NS) {
+                            startNs = nowNs;
+                            pacedFrames = 0;
+                        } else if (targetNs > nowNs) {
+                            SleepUntilNs(targetNs, &ctx->cancelled);
+                        }
+                    }
+                }
+
+                if (status == AVAudioConverterOutputStatus_EndOfStream ||
+                    ((eof || status == AVAudioConverterOutputStatus_InputRanDry) && n == 0)) {
+                    // Let readers finish draining the buffered opening burst before clearing active.
+                    if (burstWritten > 0 && !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                        uint64_t drainFrames =
+                            burstWritten > SIMMIC_PLAY_BURST_FRAMES ? SIMMIC_PLAY_BURST_FRAMES : burstWritten;
+                        uint64_t drainNs =
+                            (uint64_t)(((__uint128_t)drainFrames * NSEC_PER_SEC) / SIMMIC_SAMPLE_RATE);
+                        SleepUntilNs(NowNs() + drainNs, &ctx->cancelled);
+                    }
+                    hitEof = YES;
+                    break;
+                }
             }
         }
     }
@@ -513,11 +603,12 @@ static void RunFileLoop(SimMicFileContext *ctx) {
 
     BOOL wasCancelled = atomic_load_explicit(&ctx->cancelled, memory_order_acquire);
     if (!wasCancelled) {
-        // Non-looping file reached EOF: mark inactive asynchronously to avoid
+        // Non-looping file reached EOF: mark ended asynchronously to avoid
         // any deadlock with StopFileSourceLocked waiting on ctx.stopped.
         dispatch_async(gSourceQueue, ^{
             if (gFileGeneration == myGen && gActiveSource == SimMicSourceFile && gHeader) {
                 atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+                atomic_store_explicit(&gPlaybackState, SimMicPlaybackEnded, memory_order_release);
             }
         });
     }
@@ -694,19 +785,55 @@ static BOOL SwitchSource(SimMicSourceKind kind, NSString *arg, BOOL loop, NSStri
         atomic_fetch_add_explicit(&gHeader->streamGen, 1u, memory_order_release);
 
         if (kind == SimMicSourceSilence) {
+            atomic_store_explicit(&gHeader->startFrame, SIMMIC_NO_START_FRAME, memory_order_release);
             atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+            atomic_store_explicit(&gPlaybackState, SimMicPlaybackIdle, memory_order_release);
             ok = YES;
         } else if (kind == SimMicSourceFile) {
-            // Keep active = 0 until RunFileLoop writes its first fresh chunk.
+            // Keep active = 0 until RunFileLoop begins playing (armed until recording or play).
             atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+            atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
             StartFileSourceLocked(preparedFile, arg);
             ok = YES;
         } else if (kind == SimMicSourceStream) {
             JitterReset();
+            atomic_store_explicit(&gHeader->startFrame, SIMMIC_NO_START_FRAME, memory_order_release);
             atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+            atomic_store_explicit(&gPlaybackState, SimMicPlaybackIdle, memory_order_release);
             EnsureStreamIdleTimerLocked();
             ok = YES;
         }
+    });
+    if (errOut) *errOut = err;
+    return ok;
+}
+
+static BOOL PlayActiveFile(NSString **errOut) {
+    __block BOOL ok = NO;
+    __block NSString *err = nil;
+    dispatch_sync(gSourceQueue, ^{
+        if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
+            err = @"helper is shutting down";
+            ok = NO;
+            return;
+        }
+        if (gActiveSource != SimMicSourceFile || !gActiveArg.length) {
+            err = @"Select an audio file before playing.";
+            ok = NO;
+            return;
+        }
+        SimMicFileContext *preparedFile = PrepareFileSource(gActiveArg, gActiveLoop, &err);
+        if (!preparedFile) {
+            ok = NO;
+            return;
+        }
+        StopFileSourceLocked();
+        preparedFile.manualPlay = YES;
+        atomic_store_explicit(&gHeader->sourceKind, SIMMIC_SOURCE_FILE, memory_order_release);
+        atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+        atomic_store_explicit(&gPlaybackState, SimMicPlaybackPlaying, memory_order_release);
+        StartFileSourceLocked(preparedFile, gActiveArg);
+        ok = YES;
     });
     if (errOut) *errOut = err;
     return ok;
@@ -897,6 +1024,16 @@ static NSData *EncodeReply(NSDictionary *dict) {
             gHeader ? atomic_load_explicit(&gHeader->writeFrame, memory_order_acquire) : 0;
         m[@"connected"] = connected ? @YES : @NO;
         if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
+        if (!m[@"playbackState"]) {
+            if (gActiveSource == SimMicSourceFile) {
+                m[@"playbackState"] =
+                    PlaybackStateName(atomic_load_explicit(&gPlaybackState, memory_order_acquire));
+            } else if (gActiveSource == SimMicSourceStream) {
+                m[@"playbackState"] = connected ? @"playing" : @"idle";
+            } else {
+                m[@"playbackState"] = @"idle";
+            }
+        }
         if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
         if (!m[@"loop"]) m[@"loop"] = gActiveLoop ? @YES : @NO;
         if (!m[@"writeFrame"]) m[@"writeFrame"] = @(writeFrame);
@@ -976,6 +1113,16 @@ static BOOL HandleControlLine(int fd, NSData *data, uint64_t *ownerOut,
 
     if ([action isEqualToString:@"status"]) {
         NSData *r = EncodeReply(@{ @"ok": @YES });
+        WriteAll(fd, r.bytes, r.length);
+        return NO;
+    }
+
+    if ([action isEqualToString:@"play"]) {
+        NSString *err = nil;
+        BOOL ok = PlayActiveFile(&err);
+        NSData *r = EncodeReply(ok
+            ? @{ @"ok": @YES }
+            : @{ @"ok": @NO, @"error": err ?: @"play failed" });
         WriteAll(fd, r.bytes, r.length);
         return NO;
     }
@@ -1327,8 +1474,10 @@ static int OpenShm(const char *name) {
     atomic_store_explicit(&h->active, 0u, memory_order_relaxed);
     atomic_store_explicit(&h->sourceKind, SIMMIC_SOURCE_SILENCE, memory_order_relaxed);
     atomic_store_explicit(&h->streamGen, 1u, memory_order_relaxed);
+    atomic_store_explicit(&h->startFrame, SIMMIC_NO_START_FRAME, memory_order_relaxed);
     atomic_store_explicit(&h->writeFrame, 0u, memory_order_relaxed);
     atomic_store_explicit(&h->lastWriteNs, NowNs(), memory_order_relaxed);
+    atomic_store_explicit(&h->lastReadNs, 0ULL, memory_order_relaxed);
 
     // Publish magic LAST after a release barrier so readers never observe a
     // partially initialized header with valid magic.
