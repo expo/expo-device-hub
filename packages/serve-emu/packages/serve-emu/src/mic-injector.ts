@@ -8,6 +8,7 @@ import {
 } from "./emulator-grpc.ts";
 import { MIC_BYTES_PER_SECOND, MIC_FORMAT, type MicPcm } from "./mic-audio.ts";
 import { MicPrimerError, primeEmulatorMic } from "./mic-primer.ts";
+import { MicJitterBuffer } from "./mic-jitter-buffer.ts";
 import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import type { MicrophoneStatus, MicrophoneStreamState } from "./shared/api-contracts.ts";
@@ -91,6 +92,14 @@ export function attenuateMonoPcmForEmulator(pcm: MicPcm): MicPcm {
 
 export type MicInjectorStatus = MicrophoneStatus;
 
+/** {@link MicInjector.replay} and {@link MicInjector.setLoop} need a loaded audio file. */
+export class NoAudioClipError extends Error {
+  constructor() {
+    super("no audio clip loaded");
+    this.name = "NoAudioClipError";
+  }
+}
+
 export type MicInjectorDependencies = {
   /** True while an app records from the microphone. */
   isRecording?(signal: AbortSignal): Promise<boolean>;
@@ -122,13 +131,24 @@ export type MicInjectorDependencies = {
   recordingStaleMs?: number;
 };
 
-type Source = {
+type ClipSource = {
+  kind: "audio";
   pcm: MicPcm;
   label: string;
   loop: boolean;
-  /** Byte offset of the next packet. */
+  /** Byte offset of the next packet. At `pcm.length`, a one-shot clip has finished. */
   offset: number;
 };
+
+type StreamSource = {
+  kind: "stream";
+  /** The stream generation. Pushes for any other id are stale. */
+  id: number;
+  label: string;
+  buffer: MicJitterBuffer;
+};
+
+type Source = ClipSource | StreamSource;
 
 export class MicInjector {
   readonly serial: string;
@@ -153,6 +173,10 @@ export class MicInjector {
   /** Cancels the call. Separate, so that dispose can end the call cleanly after the loop. */
   readonly #streamAbort = new AbortController();
   #source: Source | null = null;
+  #nextStreamId = 0;
+  /** The last known recording state. Live audio is kept only while it is true and fresh. */
+  #recording = false;
+  #lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;
   #state: MicrophoneStreamState = "idle";
   #lastError: string | null = null;
   #stream: AudioInjectionStream | null = null;
@@ -184,18 +208,93 @@ export class MicInjector {
 
   /**
    * Plays mono 16-bit PCM at {@link MIC_FORMAT}'s rate, from the start. It replaces the current
-   * source. Without `loop`, the microphone goes back to silence at the end. The audio advances
-   * only while the call is open, so audio played before an app records starts when the call
-   * opens.
+   * source. Without `loop`, the microphone sends silence at the end, and the clip stays loaded
+   * so that {@link replay} can play it again. The audio advances only while the call is open,
+   * so audio played before an app records starts when the call opens.
    */
   play(pcm: MicPcm, options: { label: string; loop?: boolean }): MicInjectorStatus {
-    if (this.#abort.signal.aborted) throw new Error("microphone injector is disposed");
+    this.#assertOpen();
     // Whole 16-bit frames only, so a packet never starts in the middle of a sample and a 1-byte
     // buffer cannot leave an empty looping source.
     if (pcm.length < 2) throw new Error("audio has no samples");
     const scaled = attenuateMonoPcmForEmulator(pcm);
-    this.#source = { pcm: scaled, label: options.label, loop: options.loop ?? false, offset: 0 };
+    this.#source = {
+      kind: "audio",
+      pcm: scaled,
+      label: options.label,
+      loop: options.loop ?? false,
+      offset: 0,
+    };
     this.#start();
+    return this.status();
+  }
+
+  /** Plays the loaded clip again from its start. `loop` changes the loop flag when it is set. */
+  replay(options: { loop?: boolean } = {}): MicInjectorStatus {
+    const clip = this.#clip();
+    clip.offset = 0;
+    if (options.loop !== undefined) clip.loop = options.loop;
+    this.#start();
+    return this.status();
+  }
+
+  /**
+   * Changes the loop flag of the loaded clip and keeps its position. A finished clip that now
+   * loops starts again from the beginning.
+   */
+  setLoop(loop: boolean): MicInjectorStatus {
+    const clip = this.#clip();
+    clip.loop = loop;
+    if (loop && clip.offset >= clip.pcm.length) clip.offset = 0;
+    return this.status();
+  }
+
+  /**
+   * Starts a live stream that replaces the current source. Push its audio with
+   * {@link pushStreamPcm} and the returned `streamId`. A later source makes the id stale.
+   */
+  startStream(options: { sampleRate?: number; label?: string } = {}): {
+    streamId: number;
+    status: MicInjectorStatus;
+  } {
+    this.#assertOpen();
+    const buffer = new MicJitterBuffer({ sampleRate: options.sampleRate });
+    const streamId = ++this.#nextStreamId;
+    this.#source = { kind: "stream", id: streamId, label: options.label ?? "live", buffer };
+    this.#start();
+    return { streamId, status: this.status() };
+  }
+
+  #isRecordingFresh(): boolean {
+    return this.#recording && this.#now() - this.#lastConfirmedRecordingAt <= this.#recordingStaleMs;
+  }
+
+  /**
+   * Queues mono 16-bit PCM for the live stream `streamId`. Returns false when that stream is
+   * not the current source. While no app records, the audio is dropped, so that stale audio
+   * cannot build up and play in a burst when a recording starts.
+   */
+  pushStreamPcm(streamId: number, pcm: Uint8Array, sampleRate: number): boolean {
+    if (this.#abort.signal.aborted) return false;
+    const source = this.#source;
+    if (source?.kind !== "stream" || source.id !== streamId) return false;
+    source.buffer.setSampleRate(sampleRate);
+    if (!this.#isRecordingFresh()) {
+      // LLP 0026 (Android rule 2a) — audio that nothing records must not queue.
+      source.buffer.clear();
+      return true;
+    }
+    source.buffer.push(pcm, sampleRate);
+    return true;
+  }
+
+  /**
+   * Ends the live stream `streamId` and sends silence. The call stays open (LLP 0026, Android
+   * rule 3). A stale id changes nothing.
+   */
+  endStream(streamId: number): MicInjectorStatus {
+    const source = this.#source;
+    if (source?.kind === "stream" && source.id === streamId) this.#source = null;
     return this.status();
   }
 
@@ -207,22 +306,47 @@ export class MicInjector {
   }
 
   status(): MicInjectorStatus {
-    const source = this.#source;
     return {
       serial: this.serial,
       supported: true,
       stream: this.#state,
-      source: source
-        ? {
-            kind: "audio",
-            label: source.label,
-            loop: source.loop,
-            positionMs: Math.round((source.offset / MIC_BYTES_PER_SECOND) * 1_000),
-            durationMs: Math.round((source.pcm.length / MIC_BYTES_PER_SECOND) * 1_000),
-          }
-        : { kind: "silence" },
+      source: this.#sourceStatus(),
       lastError: this.#lastError,
     };
+  }
+
+  #sourceStatus(): MicrophoneStatus["source"] {
+    const source = this.#source;
+    if (!source) return { kind: "silence" };
+    if (source.kind === "stream") {
+      return {
+        kind: "stream",
+        label: source.label,
+        sampleRate: source.buffer.sampleRate,
+        bufferedMs: Math.round(source.buffer.bufferedMs),
+        droppedMs: Math.round(source.buffer.droppedMs),
+      };
+    }
+    return {
+      kind: "audio",
+      label: source.label,
+      loop: source.loop,
+      positionMs: Math.round((source.offset / MIC_BYTES_PER_SECOND) * 1_000),
+      durationMs: Math.round((source.pcm.length / MIC_BYTES_PER_SECOND) * 1_000),
+      finished: !source.loop && source.offset >= source.pcm.length,
+    };
+  }
+
+  #assertOpen(): void {
+    if (this.#abort.signal.aborted) throw new Error("microphone injector is disposed");
+  }
+
+  /** The loaded audio file, or a {@link NoAudioClipError}. */
+  #clip(): ClipSource {
+    this.#assertOpen();
+    const source = this.#source;
+    if (source?.kind !== "audio") throw new NoAudioClipError();
+    return source;
   }
 
   /**
@@ -251,6 +375,7 @@ export class MicInjector {
     }
     this.#streamAbort.abort(new Error("microphone injector disposed"));
     this.#resetStream();
+    this.#recording = false;
     this.#state = "idle";
   }
 
@@ -466,6 +591,8 @@ export class MicInjector {
         if (message !== this.#lastError) this.#log(`${this.serial}: ${message}`);
         this.#lastError = message;
         this.#state = "waiting";
+        this.#recording = false;
+        if (this.#source?.kind === "stream") this.#source.buffer.clear();
         this.#stream = null;
         this.#resetStream();
         if (this.#verifyBoot) {
@@ -515,6 +642,7 @@ export class MicInjector {
         recordingSince = null;
         lastConfirmedAt = null;
       }
+      this.#recording = false;
       this.#state = "waiting";
       await this.#wait(RECORDING_POLL_MS, signal);
     }
@@ -527,44 +655,45 @@ export class MicInjector {
     onWrite?: () => void,
   ): Promise<void> {
     let stream: AudioInjectionStream;
-    let recording: boolean;
-    let lastConfirmedRecordingAt: number;
+    let active: boolean;
+    let confirmedAt: number;
     if (primedStream) {
       stream = primedStream;
       this.#stream = stream;
       if (signal.aborted) return;
       try {
-        recording = await this.#isRecording(signal);
+        active = await this.#isRecording(signal);
         if (signal.aborted) return;
       } catch {
-        recording = false;
+        active = false;
       }
-      lastConfirmedRecordingAt = this.#now();
+      confirmedAt = this.#now();
     } else {
       const openStartedAt = this.#now();
       stream = await this.#openStream(MIC_FORMAT, this.#streamAbort.signal);
       this.#stream = stream;
       if (signal.aborted) return;
       const openedAt = this.#now();
-      recording = true;
-      lastConfirmedRecordingAt = openedAt;
+      active = true;
+      confirmedAt = openedAt;
       if (openedAt - openStartedAt > 0) {
         try {
-          const active = await this.#isRecording(signal);
+          active = await this.#isRecording(signal);
           if (signal.aborted) return;
-          recording = active;
-          if (active) lastConfirmedRecordingAt = this.#now();
+          if (active) confirmedAt = this.#now();
         } catch {
-          recording = false;
+          active = false;
         }
       }
     }
-    this.#state = recording ? "streaming" : "paused";
+    this.#recording = active;
+    this.#lastConfirmedRecordingAt = active ? confirmedAt : Number.NEGATIVE_INFINITY;
+    if (!active && this.#source?.kind === "stream") this.#source.buffer.clear();
+    this.#state = active ? "streaming" : "paused";
     this.#lastError = null;
-    let sawInactive = !recording;
+    let sawInactive = !active;
     let failure: unknown = null;
-    const isRecordingFresh = () =>
-      recording && this.#now() - lastConfirmedRecordingAt <= this.#recordingStaleMs;
+    const isRecordingFresh = () => this.#isRecordingFresh();
     let wakePaused: (() => void) | null = null;
     const wake = () => {
       const resolve = wakePaused;
@@ -603,14 +732,15 @@ export class MicInjector {
       while (!watchSignal.aborted && !failure) {
         await this.#wait(RECORDING_POLL_MS, watchSignal);
         try {
-          const active = await this.#isRecording(watchSignal);
-          if (active) {
-            recording = true;
-            lastConfirmedRecordingAt = this.#now();
+          const pollActive = await this.#isRecording(watchSignal);
+          if (pollActive) {
+            this.#recording = true;
+            this.#lastConfirmedRecordingAt = this.#now();
             wake();
           } else {
-            recording = false;
+            this.#recording = false;
             sawInactive = true;
+            if (this.#source?.kind === "stream") this.#source.buffer.clear();
           }
         } catch {
           // Keep the last positive read only until RECORDING_STALE_MS expires.
@@ -624,8 +754,8 @@ export class MicInjector {
         isRecordingFresh,
         waitForResume,
         () => failure,
-        () => recording,
-        () => lastConfirmedRecordingAt,
+        () => this.#recording,
+        () => this.#lastConfirmedRecordingAt,
         () => sawInactive,
         () => {
           sawInactive = false;
@@ -673,6 +803,9 @@ export class MicInjector {
         // new writes begin; polling cannot prove how early a new recording started, so we never
         // credit unverified idle-poll time as drained audio.
         if (!paused) {
+          // Live audio queued just before the stop would play stale at the next recording.
+          const source = this.#source;
+          if (source?.kind === "stream") source.buffer.clear();
           if (hasWritten) {
             const now = this.#now();
             const leadMs = Math.max(0, sentMs - (now - startedAt));
@@ -728,15 +861,14 @@ export class MicInjector {
   #nextPacket(): Buffer {
     const source = this.#source;
     if (!source) return SILENCE;
+    if (source.kind === "stream") return source.buffer.readPacket(PACKET_BYTES);
+    if (!source.loop && source.offset >= source.pcm.length) return SILENCE;
     const packet = Buffer.alloc(PACKET_BYTES);
     let filled = 0;
     while (filled < PACKET_BYTES) {
       if (source.offset >= source.pcm.length) {
-        if (!source.loop) {
-          // The rest of the packet stays silent.
-          if (this.#source === source) this.#source = null;
-          break;
-        }
+        // A one-shot clip stays loaded at its end, and the rest of the packet stays silent.
+        if (!source.loop) break;
         source.offset = 0;
       }
       const copied = source.pcm.copy(
@@ -748,6 +880,8 @@ export class MicInjector {
       filled += copied;
       source.offset += copied;
     }
+    // Wrap a loop at once, so a looping clip never reads as finished between two packets.
+    if (source.loop && source.offset >= source.pcm.length) source.offset = 0;
     return packet;
   }
 }
