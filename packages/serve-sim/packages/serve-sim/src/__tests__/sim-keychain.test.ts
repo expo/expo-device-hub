@@ -208,7 +208,7 @@ describe("requestKeychain", () => {
       await fs.rename(path, `${path}.claimed`);
     })();
     await expect(requestKeychain(root, [SET], { timeoutMs: 100 })).rejects.toThrow(
-      "took the keychain request but did not answer",
+      "The app took the keychain request but did not answer. Check the result in the app before retrying.",
     );
   }, 10_000);
 
