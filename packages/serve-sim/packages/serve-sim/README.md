@@ -316,7 +316,8 @@ Sources:
 
 - **placeholder** — animated programmatic frames (default).
 - **file** — image (PNG/JPEG/HEIC/…) or video (mp4/mov/m4v/webm/…). The CLI sniffs the kind from the extension and falls back to magic bytes for files without an extension.
-- **webcam** — live `AVCaptureDevice` (built-in, Continuity, external).
+- **webcam** — live `AVCaptureDevice` on the host Mac (built-in, Continuity, external).
+- **stream** — JPEG frames from the viewing browser over the authenticated control connection.
 
 ## Network capture
 
