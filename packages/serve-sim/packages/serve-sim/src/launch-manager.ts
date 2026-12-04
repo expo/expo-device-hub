@@ -685,7 +685,10 @@ async function openUrlInAppUnlocked(
 }
 
 export async function openUrlInApp(udid: string, bundleId: string, openUrl: string): Promise<void> {
-  await withLaunchStateLock(udid, () => openUrlInAppUnlocked(udid, bundleId, openUrl));
+  await withLaunchStateLock(udid, () => {
+    const verifyBoot = residentBootVerifier(udid, readLaunchState(udid));
+    return openUrlInAppUnlocked(udid, bundleId, openUrl, verifyBoot);
+  });
 }
 
 export async function approveUrlScheme(

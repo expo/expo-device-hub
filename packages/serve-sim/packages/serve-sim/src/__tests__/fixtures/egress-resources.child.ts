@@ -59,7 +59,7 @@ const originalSimctl = simctlModule.simctl;
 mock.module("../../simctl", () => ({
   ...simctlModule,
   simctl: async (args: string[], options?: number) => {
-    if (args[0] === "spawn" && args[2] !== "launchctl") {
+    if (args[0] === "spawn" && args[2]?.endsWith("/serve-sim-egress-check")) {
       const result = await executeCheck(args[2]!, args.slice(3), { encoding: "utf8" });
       return result.stdout;
     }
@@ -655,6 +655,51 @@ fs.writeFileSync(${JSON.stringify(bootFile)}, JSON.stringify({pid:1234,startedAt
     expect(calls.every((args) => args[4] === "getenv")).toBe(true);
   });
 }
+
+test.each(["before approval", "during approval", "no replacement"])(
+  "standalone app.openUrl only uses the enrolled boot (%s)",
+  async (when) => {
+    const boot = { pid: 1234, startedAt: "1720000000:42" };
+    const replacement = JSON.stringify({ ...boot, startedAt: "1720000001:42" });
+    await prepareResidentEgress(udid, "passthrough");
+    writeFileSync(bootFile, JSON.stringify(boot));
+    await bootFixture();
+    const { runHostActionAsync } = await import("../../host-actions");
+    const log = join(state.dir, "open-url-commands");
+    writeFileSync(log, "");
+    if (when === "before approval") writeFileSync(bootFile, replacement);
+    await withShimsAsync(
+      {
+        xcrun: `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, (args[1] === "spawn" ? args[3] : args[1]) + "\\n");
+if (${when === "during approval"} && args[3] === "defaults") {
+  fs.writeFileSync(${JSON.stringify(bootFile)}, ${JSON.stringify(replacement)});
+}
+`,
+      },
+      async () => {
+        const result = await runHostActionAsync(
+          {
+            action: "app.openUrl",
+            params: { udid, bundleId: "com.example.test", url: "example://screen" },
+          },
+          "unused",
+        );
+        const calls = readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+        if (when === "no replacement") {
+          expect(result.exitCode).toBe(0);
+          expect(calls).toEqual(["defaults", "openurl"]);
+        } else {
+          expect(result.exitCode).toBe(1);
+          expect(result.stderr).toContain("Simulator boot changed");
+          expect(calls).toEqual(when === "before approval" ? [] : ["defaults"]);
+        }
+      },
+    );
+  },
+);
 
 test("a replacement boot during the wait cannot run callbacks or publish ready", async () => {
   await prepareResidentEgress(udid, "passthrough");
