@@ -6,7 +6,7 @@ import { findBootedDevice, resolveDevice } from "./device";
 import { debugUi } from "./debug";
 import { setHardwareKeyboard } from "./native";
 import { dirnameOf } from "./runtime";
-import { ensureStateDir, stateDir } from "./state";
+import { ensureStateDir, stateDir } from "./state-paths";
 import { withStateLock } from "./state-lock";
 
 // Bun's bundler inlines a bare `__dirname` as the build machine's source

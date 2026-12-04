@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { ensureStateDir, stateDir, writeServeSimState } from "../state";
-import { writeLaunchState } from "../launch-state";
-import { withLaunchStateLock, withLaunchStateLockSync } from "../launch-state-lock";
+import { writeServeSimState } from "../state";
+import { ensureStateDir, stateDir } from "../state-paths";
+import { writeLaunchState } from "../capabilities/runtime/state";
+import { withLaunchStateLock, withLaunchStateLockSync } from "../capabilities/runtime/lock";
 
 let root: string;
 const saved = { state: process.env.SERVE_SIM_STATE_DIR, tmp: process.env.TMPDIR };

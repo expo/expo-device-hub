@@ -2,7 +2,7 @@ import { readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { isHingeAngle } from "./hinge-angle";
 import { HINGE_POSES, type HingePhysicalOrientation, type HingePose } from "./hinge-control";
-import { ensureStateDir, stateDir } from "./state";
+import { ensureStateDir, stateDir } from "./state-paths";
 
 type SavedHingeState = {
   hingeAngle: number;

@@ -23,8 +23,8 @@ import {
   stateDir,
   stateFileForDevice,
   type ServeSimDeviceState,
-  ensureStateDir,
 } from "./state";
+import { ensureStateDir } from "./state-paths";
 import { isLoopbackHost } from "./middleware-utils";
 
 const MAX_MESSAGE_BYTES = 64 * 1024;

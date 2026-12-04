@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { foregroundTracker } from "../foreground-tracker";
-import { clearLaunchState, removeCapabilityLoaderSync } from "../launch-manager";
+import { clearLaunchState, removeCapabilityLoaderSync } from "../capabilities/runtime/manager";
 import { simctlSync } from "../simctl";
-import { readSimPasteboardResult } from "../sim-pasteboard-reader";
+import { readSimPasteboardResult } from "../capabilities/clipboard";
 import {
   armClipboardForAllApps,
   askAppPasteboard,
@@ -21,7 +21,7 @@ import {
   withSkipPbpaste,
   writeTestPasteboard,
 } from "./pasteboard-sim";
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { useTempStateDir } from "./helpers";
 
 const stateDir = useTempStateDir();
@@ -45,7 +45,7 @@ for (const app of PASTEBOARD_TEST_APPS) {
 
     afterAll(() => {
       session?.unsubscribe();
-    }, 60_000);
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     // vmmap refuses to examine Safari, so this runs on our own app. The
     // answer assertions below prove the load either way; this one proves it
@@ -91,7 +91,7 @@ describeWildcard(`clipboard armed for every app (${udid ?? "<skipped>"})`, () =>
     terminatePasteboardApps(udid!);
     clearLaunchState(udid!);
     removeCapabilityLoaderSync(udid!);
-  }, 60_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test("an app launched after arming answers without being relaunched", async () => {
     ensureFixtureInstalled(udid!);
@@ -115,7 +115,7 @@ describeWildcard(`clipboard from an untracked app (${udid ?? "<skipped>"})`, () 
     terminatePasteboardApps(udid!);
     clearLaunchState(udid!);
     removeCapabilityLoaderSync(udid!);
-  }, 60_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test("an app started before arming requires an explicit restart", async () => {
     ensureFixtureInstalled(udid!);
@@ -147,7 +147,7 @@ describeIfInject(
     afterAll(() => {
       clearLaunchState(udid!);
       removeCapabilityLoaderSync(udid!);
-    });
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     test("tells you to open an app without restarting SpringBoard", async () => {
       await armClipboardForAllApps(udid!);
