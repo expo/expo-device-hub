@@ -24,6 +24,7 @@ typedef struct {
   _Atomic int resync;   // set by simmic_reader_resync(): drop old ring data
   int synced;           // `read` belongs to `ring`, `owner`, and `gen`
   int priming;          // waiting until enough frames are buffered
+  int pinned;           // keep `read` pinned at `startFrame` when priming finishes (exact frame-0 start)
   uint64_t read;        // next ring frame
   double frac;          // fractional read position for resampling
   double phase;         // tone source

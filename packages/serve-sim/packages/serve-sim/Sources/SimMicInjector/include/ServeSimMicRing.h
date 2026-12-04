@@ -61,6 +61,9 @@
 // Staleness threshold: if helper stops updating lastWriteNs (e.g. SIGKILL), readers emit silence.
 #define SIMMIC_STALE_NS          500000000ULL  // 500 ms
 
+// Sentinel for SimMicRingHeader.startFrame when no clip-start boundary is published.
+#define SIMMIC_NO_START_FRAME    UINT64_MAX
+
 typedef struct {
   // Cache line 0 (bytes 0..63): immutable metadata + helper lifecycle
   uint32_t magic;
@@ -69,27 +72,33 @@ typedef struct {
   uint32_t channels;
   uint32_t capacityFrames;
   uint32_t ownerPid;
-  _Atomic uint32_t active;      // 1 = helper actively writing non-silence audio; 0 = silence/stopped
+  _Atomic uint32_t active;      // 1 = helper actively writing non-silence audio; 0 = silence/stopped/armed
   _Atomic uint32_t sourceKind;  // SIMMIC_SOURCE_*
-  _Atomic uint32_t streamGen;   // bumped on source switch / stream start
-  uint32_t reserved0[7];
+  _Atomic uint32_t streamGen;   // bumped on source switch / stream start / play / resume
+  uint32_t reserved0Pad;        // aligns startFrame to 8 bytes
+  _Atomic uint64_t startFrame;  // writeFrame where current file clip/resume began, or SIMMIC_NO_START_FRAME
+  uint32_t reserved0[4];
 
   // Cache line 1 (bytes 64..127): writer hot cache line
   alignas(64) _Atomic uint64_t writeFrame;   // monotonic total frames written (release store)
   _Atomic uint64_t lastWriteNs;              // mach_absolute_time() converted to ns
   uint8_t reserved1[48];
 
-  // Cache line 2 (bytes 128..191): reader-written hook-health telemetry
+  // Cache line 2 (bytes 128..191): reader-written hook-health telemetry & recording heartbeat
   alignas(64) _Atomic uint32_t hookFlags;
   _Atomic uint32_t hookAppCount;
   _Atomic uint32_t fakePropReadCount;
   _Atomic uint32_t ioProcWrapCount;
   _Atomic uint32_t lastHookPid;
-  uint8_t reserved2[44];
+  uint32_t reserved2Pad;                     // aligns lastReadNs to 8 bytes
+  _Atomic uint64_t lastReadNs;               // mach_absolute_time() ns; updated on active input IOProc pulls
+  uint8_t reserved2[32];
 } SimMicRingHeader;
 
+_Static_assert(offsetof(SimMicRingHeader, startFrame) == 40, "startFrame must be at offset 40");
 _Static_assert(offsetof(SimMicRingHeader, writeFrame) == 64, "writeFrame must be at offset 64");
 _Static_assert(offsetof(SimMicRingHeader, hookFlags) == 128, "hookFlags must be at offset 128");
+_Static_assert(offsetof(SimMicRingHeader, lastReadNs) == 152, "lastReadNs must be at offset 152");
 _Static_assert(sizeof(SimMicRingHeader) <= SIMMIC_SAMPLES_OFFSET, "SimMicRingHeader overflows samples offset");
 // Readers in other processes use the 64-bit atomics in shared memory, so
 // they must not fall back to a process-local lock.
