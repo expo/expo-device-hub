@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { createClipboardSession } from "../capabilities/clipboard";
+import { clipboardCapability, createClipboardSession } from "../capabilities/clipboard";
+import { requireClockSession } from "../clock-capability";
 import {
   capabilityConfigPath,
   enableCapabilities,
@@ -12,7 +13,6 @@ import {
 } from "../capabilities/runtime/manager";
 import { writeLaunchState } from "../capabilities/runtime/state";
 import { simMiddleware } from "../middleware";
-import { clipboardCapability } from "../capabilities/clipboard";
 import { installShims, recordState, useTempStateDir } from "./helpers";
 
 const UDID = `CLIPBOARD-SESSION-${process.pid}`;
@@ -53,7 +53,8 @@ if (args[2] === process.env.TEST_CLIPBOARD_OFF_DEVICE) {
 if (args[3] === "launchctl") {
   const file = join(dirname(process.env.TEST_CLIPBOARD_CALLS), args[2] + ".env");
   const env = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  if (args[4] === "getenv") console.log(env[args[5]] ?? "");
+  if (args[4] === "managerpid") console.log("100");
+  else if (args[4] === "getenv") console.log(env[args[5]] ?? "");
   else {
     if (args[4] === "setenv") env[args[5]] = args[6];
     else if (args[4] === "unsetenv") delete env[args[5]];
@@ -83,6 +84,37 @@ afterEach(() => {
 });
 
 describe("clipboard session", () => {
+  test("the default Hub reader owns a clock-compatible session", async () => {
+    const clipboard = createClipboardSession();
+    try {
+      await clipboard.initialize(UDID);
+      await requireClockSession(UDID);
+      expect(readLaunchState(UDID)?.sessionLoaderAbis?.[process.pid]).toBe(1);
+    } finally {
+      await clipboard.dispose();
+    }
+    expect(readLaunchState(UDID)).toBeNull();
+  });
+
+  test("initializing the Hub reader does not upgrade an older foreign session", async () => {
+    const older = Bun.spawn(["sleep", "30"]);
+    const clipboard = createClipboardSession();
+    try {
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        capabilities: {},
+        sessionPids: [older.pid],
+      });
+      await clipboard.initialize(UDID);
+      expect(readLaunchState(UDID)?.sessionLoaderAbis?.[older.pid]).toBeUndefined();
+      await expect(requireClockSession(UDID)).rejects.toThrow(/older capability loader/);
+    } finally {
+      await clipboard.dispose();
+      older.kill();
+      await older.exited;
+    }
+  });
+
   test("initializes each device once, including simultaneous requests, without restarting apps", async () => {
     const clipboard = createClipboardSession();
     await Promise.all([
@@ -232,6 +264,20 @@ describe("clipboard session", () => {
       UDID,
       null,
       [{ name: "time-zone", dylib: "/time-zone.dylib", scope: "allApps" }],
+      { relaunch: false },
+    );
+    await clipboard.dispose();
+    expect(readLaunchState(UDID)).toBeNull();
+    expect(existsSync(capabilityConfigPath(UDID))).toBe(false);
+  });
+
+  test("disposal releases a clock record a command made under this session", async () => {
+    const clipboard = createClipboardSession();
+    await clipboard.initialize(UDID);
+    await enableCapabilities(
+      UDID,
+      null,
+      [{ name: "clock", dylib: "/clock.dylib", scope: "allApps", bootSession: "100" }],
       { relaunch: false },
     );
     await clipboard.dispose();

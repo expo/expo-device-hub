@@ -17,6 +17,8 @@ import { freePortAsync } from "./helpers";
  */
 const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = join(PKG_DIR, "dist/serve-sim.js");
+const API_REQUEST_TIMEOUT_MS = 20_000;
+const API_TEST_TIMEOUT_MS = API_REQUEST_TIMEOUT_MS + 5_000;
 
 async function waitFor(check: () => Promise<boolean>, budgetMs: number): Promise<boolean> {
   const deadline = Date.now() + budgetMs;
@@ -99,6 +101,15 @@ describeIfSim("serve-sim --require-token (built CLI)", () => {
     server?.kill("SIGKILL");
   });
 
+  function fetchAuthenticatedApi(): Promise<Response> {
+    // /api also discovers device state. Stop a slow request before Bun times out the test and
+    // kills the CLI process shared by the suite.
+    return fetch(`${baseUrl}/api`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+    });
+  }
+
   test("liveness stays open so a probe without the token still works", async () => {
     expect((await fetch(`${baseUrl}/healthz`)).status).toBe(200);
   });
@@ -118,24 +129,28 @@ describeIfSim("serve-sim --require-token (built CLI)", () => {
     }
   });
 
-  test("accepts a bearer token on the api", async () => {
-    const response = await fetch(`${baseUrl}/api`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(response.status).toBe(200);
-  });
+  test(
+    "accepts a bearer token on the api",
+    async () => {
+      const response = await fetchAuthenticatedApi();
+      expect(response.status).toBe(200);
+    },
+    API_TEST_TIMEOUT_MS,
+  );
 
   // The page opens the control socket with this, so a gated /api still has to hand it over. The
   // protection is that /api itself needs the token first, which the refusal test above covers.
-  test("still gives an authenticated caller the token the page needs", async () => {
-    const response = await fetch(`${baseUrl}/api`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const config = (await response.json()) as { execToken?: string; requireToken?: boolean };
-    expect(config.execToken).toBe(token);
-    // The Share button adds the token to the link only when this flag is set.
-    expect(config.requireToken).toBe(true);
-  });
+  test(
+    "still gives an authenticated caller the token the page needs",
+    async () => {
+      const response = await fetchAuthenticatedApi();
+      const config = (await response.json()) as { execToken?: string; requireToken?: boolean };
+      expect(config.execToken).toBe(token);
+      // The Share button adds the token to the link only when this flag is set.
+      expect(config.requireToken).toBe(true);
+    },
+    API_TEST_TIMEOUT_MS,
+  );
 
   // The page replaces its whole config from this stream, so a share link built after a device
   // switch is only tokened if the pushed config says the preview is gated.

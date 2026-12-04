@@ -29,6 +29,8 @@ export {
   capabilityConfigPath,
   capabilityLoaderDir,
   capabilityLoaderPath,
+  capabilityBootSession,
+  launchdCapabilityConfig,
   waitForLaunchUpdates,
   releaseLaunchState,
   reserveDeviceSession,

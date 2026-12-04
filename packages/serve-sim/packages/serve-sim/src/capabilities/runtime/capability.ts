@@ -1,6 +1,7 @@
 /** A dylib loaded inside each eligible app process. */
 export interface PreparedCapability {
   dylib: string;
+  bootSession?: string;
   env?: Record<string, string>;
   committed?(): void;
   failed?(error: unknown): void;
