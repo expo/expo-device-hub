@@ -52,7 +52,7 @@ enum CoreDeviceDisplayInfo {
 
     // The C shim returns the bits of an owned Swift getter result. Move the value
     // into ARC once so its destruction balances the retain performed by the getter.
-    private static func takeOwnedValue<Bits: BitwiseCopyable, Value>(_ bits: Bits, as: Value.Type) -> Value {
+    static func takeOwnedValue<Bits: BitwiseCopyable, Value>(_ bits: Bits, as: Value.Type) -> Value {
         precondition(MemoryLayout<Bits>.size == MemoryLayout<Value>.size)
         return withUnsafeTemporaryAllocation(of: Value.self, capacity: 1) { storage in
             let destination = storage.baseAddress!

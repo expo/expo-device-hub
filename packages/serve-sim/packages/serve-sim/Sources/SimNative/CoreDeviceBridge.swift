@@ -343,7 +343,7 @@ actor CoreDeviceBridge {
               let visibilityType = unsafeBitCast(visibilityMetadata, to: Any.Type.self) as? any Hashable.Type
         else { return nil }
         let managerType = unsafeBitCast(managerMetadata, to: CoreDeviceManagerObject.Type.self)
-        let visibilitySet = Self.makeVisibilitySet(visibilityType)
+        let visibilitySet = Self.visibilitySet(fromOwnedCases: coreDeviceVisibilityAllCases(), as: visibilityType)
         return withExtendedLifetime(visibilitySet) {
             let rawSet = withUnsafePointer(to: visibilitySet) {
                 UnsafeRawPointer($0).load(as: UnsafeMutableRawPointer.self)
@@ -359,11 +359,12 @@ actor CoreDeviceBridge {
         await managerTask?.value?.initialized() == true
     }
 
-    private static func makeVisibilitySet<T: Hashable>(_: T.Type) -> Any {
-        // Open Apple's actual enum type, using its allCases getter rather than
-        // constructing enum tags or hashing a substitute Swift type.
-        let cases = unsafeBitCast(coreDeviceVisibilityAllCases(), to: [T].self)
-        return Set(cases)
+    // Open Apple's actual enum type, using its allCases getter rather than
+    // constructing enum tags or hashing a substitute Swift type. The getter
+    // returns its Array at +1, so take ownership instead of bit casting a
+    // borrowed copy that would never release it.
+    static func visibilitySet<T: Hashable>(fromOwnedCases cases: UnsafeRawPointer, as _: T.Type) -> Any {
+        Set(CoreDeviceDisplayInfo.takeOwnedValue(cases, as: [T].self))
     }
 
     func capability(udid: String, metadataSymbol: String, witnessSymbol: String) async throws -> CoreDeviceCapabilityObject {
