@@ -277,6 +277,17 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         [self->_writer finishWritingWithCompletionHandler:^{
             dispatch_async(self->_queue, ^{
                 NSError *final = self->_writer.status == AVAssetWriterStatusCompleted ? error : self->_writer.error;
+                // The size check in tick sees only what the writer has flushed, and the writer
+                // buffers, so the closed file can be larger than the cap. An app takes the success
+                // flag as a usable movie, so such a file fails. It stays on disk.
+                struct stat st;
+                if (self->_writer.status == AVAssetWriterStatusCompleted && self->_maxFileSize > 0 &&
+                    stat(self->_url.fileSystemRepresentation, &st) == 0 && st.st_size > self->_maxFileSize) {
+                    simcam_log(@"movie: %@ is %lld bytes, over its cap of %lld", self->_url.lastPathComponent,
+                        (long long)st.st_size, self->_maxFileSize);
+                    final = SimCamMovieError(AVErrorMaximumFileSizeReached, NO,
+                        @"The movie is larger than its maximum file size.");
+                }
                 [self finishWithError:final];
             });
         }];
