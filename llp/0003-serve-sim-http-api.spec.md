@@ -651,8 +651,11 @@ success toast says "Installed and opened" only when the reply has
 `components/app-toasts.tsx`, `media-drop.test.ts`].
 HubClient's `appInstall` sends `launch: true` unless the caller passes
 `{ launch: false }`. It resolves `{ opened }` from the reply's `metadata.opened`,
-so an install only, or an older host, gives `opened: false` [observed: HubClient
-`src/app-drop/upload.ts`, `src/app-drop/client.ts`, `src/exec-ws.ts`].
+so an install only, or an older host, gives `opened: false`. When the app installs
+but does not open, the host replies with exit code 1 and `APP_NOT_OPENED` stderr, so
+the install rejects; `describeUploadError` titles that error "Installed <name>"
+[observed: HubClient `src/app-drop/upload.ts`, `src/app-drop/client.ts`,
+`src/app-drop/errors.ts`, `src/exec-ws.ts`; serve-sim `src/host-actions.ts`].
 
 The preview also accepts dropped `.app` directories when the browser exposes
 filesystem entries. It walks every directory batch before streaming a gzip tar

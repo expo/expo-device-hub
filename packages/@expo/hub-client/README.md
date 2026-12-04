@@ -548,6 +548,10 @@ await client.appInstall?.installFolder(item.webkitGetAsEntry()!, onProgress);
 The app opens after it installs. Pass `{ launch: false }` as the third argument to install
 only. Both methods resolve `{ opened }`, which is true only when the server reports that the
 app opened. A serve-sim without the launch option installs only, so `opened` is false.
+When the app installs but does not open, the promise rejects with an error message that
+starts with `APP_NOT_OPENED`. `describeUploadError(name, "app", error.message)` then gives
+the title "Installed <name>" and puts the cause in details. Do not offer a retry for this
+error: the app is already installed.
 
 ```ts
 const { opened } = await client.appInstall!.installFile(file, onProgress, { launch: false });
@@ -575,7 +579,7 @@ device before a retry. The serve-sim preview does not show this text. Pass `fals
 `progress(null)`, that is, before the install request was sent. The format
 checks (`isAppArchiveName`, `isUnsupportedAppArchive`) and their messages
 (`UNSUPPORTED_INSTALL_FORMAT`, `APP_FOLDER_GUIDANCE`, `APP_FOLDER_UNREADABLE`,
-`UNSUPPORTED_DROP`) are exported too, so a drop target can refuse a file before it uploads.
+`UNSUPPORTED_DROP`, `APP_NOT_OPENED`) are exported too, so a drop target can refuse a file before it uploads.
 
 ## Remote connections
 

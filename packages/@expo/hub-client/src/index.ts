@@ -65,6 +65,7 @@ export { createPacedKeySender, type PacedKeySender } from "./paced-key-sender";
 export { textToKeyEventsLenient } from "./text-to-keys";
 export { describeUploadError, UNSUPPORTED_DROP, type UploadErrorText } from "./app-drop/errors";
 export {
+  APP_NOT_OPENED,
   isAppArchiveName,
   isUnsupportedAppArchive,
   UNSUPPORTED_INSTALL_FORMAT,

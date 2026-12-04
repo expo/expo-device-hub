@@ -896,7 +896,9 @@ export type AppInstallResult = {
   /**
    * True only when the Simulator server reports that the app opened. It is
    * false for an install only, and for an older server that installs without
-   * opening the app.
+   * opening the app. When the app installs but does not open, the install
+   * rejects instead: the error message starts with `APP_NOT_OPENED`, and
+   * `describeUploadError` titles it "Installed <name>".
    */
   opened: boolean;
 };
