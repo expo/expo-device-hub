@@ -133,7 +133,13 @@ function stubCamera(opts: {
     sendHelperCommand: async (_udid, command) => {
       calls.commands.push(command);
       return (command as { action: string }).action === "status"
-        ? (opts.status ?? { ok: true, protocol: 3, source: "placeholder", mirror: "unset" })
+        ? (opts.status ?? {
+            ok: true,
+            protocol: 3,
+            helperRevision: 1,
+            source: "placeholder",
+            mirror: "unset",
+          })
         : { ok: true };
     },
     spawnHelper: (args) => {
@@ -195,7 +201,20 @@ test("a running helper without the current protocol is replaced with its feed", 
   expect(calls.stopped).toEqual([5000]);
 });
 
-test("a running helper with the current protocol is reused", async () => {
+test("a running helper with the current protocol but no helper revision is replaced with its feed", async () => {
+  // A helper from an earlier release reports the same shm protocol but rejects the stream source.
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, protocol: 3, source: "image", arg: "/stub/blue.png", mirror: "on" },
+  });
+  await capability.setEnabled({ ...enableImage, options: {} });
+  expect(calls.stopped).toEqual([4000]);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "image", arg: "/stub/blue.png" }]);
+  expect(calls.commands).toContainEqual({ action: "setMirror", mode: "on" });
+  expect(calls.commands.some((c) => (c as { action: string }).action === "switch")).toBe(false);
+});
+
+test("a running helper with the current protocol and helper revision is reused", async () => {
   const { capability, calls } = stubCamera({ alivePid: 4000 });
   await capability.setEnabled({ ...enableImage, options: {} });
   expect(calls.stopped).toEqual([]);
