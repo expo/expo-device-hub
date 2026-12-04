@@ -4,6 +4,10 @@ import { existsSync, statSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import net from "net";
 import { tmpdir } from "os";
 import { join } from "path";
+import * as relay from "../camera-frames";
+import { cameraHelperSocketFile } from "../camera-helper";
+
+type Relay = typeof relay;
 
 const HELPER_PATH =
   process.env.SERVE_SIM_CAMERA_HELPER_PATH ??
@@ -111,7 +115,9 @@ const describeIf = shouldRun ? describe : describe.skip;
 describeIf("SimCameraHelper pushed frames", () => {
   const tag = `${process.pid.toString(36)}${Date.now().toString(36)}`.slice(-10);
   const shmName = `/sscam-psh-${tag}`;
-  const socketPath = `/tmp/sscam-psh-${tag}.sock`;
+  // The relay finds the helper by device, so the helper listens at that device's socket path.
+  const udid = `frame-push-${tag}`;
+  const socketPath = cameraHelperSocketFile(udid);
   const scratch = mkdtempSync(join(tmpdir(), "serve-sim-frame-test-"));
   const imagePath = join(scratch, "tiny.jpg");
   const largeImagePath = join(scratch, "large.bmp");
@@ -129,6 +135,24 @@ describeIf("SimCameraHelper pushed frames", () => {
     const result = await command({ action: "switch", source, arg });
     result.socket.end();
     expect(result.reply.ok).toBe(true);
+    return result.reply;
+  }
+  async function relayFrames(from: Relay, owner: symbol, ms: number): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      from.writeCameraFrame(udid, TINY_JPEG, owner);
+      await Bun.sleep(30);
+    }
+  }
+  async function relayPublishes(from: Relay, owner: symbol): Promise<boolean> {
+    const before = header.seq();
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      from.writeCameraFrame(udid, TINY_JPEG, owner);
+      await Bun.sleep(30);
+      if (header.seq() > before && header.active()) return true;
+    }
+    return false;
   }
   async function stream(): Promise<net.Socket> {
     const result = await command({ action: "frames" });
@@ -276,6 +300,59 @@ describeIf("SimCameraHelper pushed frames", () => {
     expect(header.active()).toBe(true);
     current.end();
   });
+
+  test("a CLI switch away and back refuses the relay's older claim", async () => {
+    const owner = Symbol("viewer");
+    const selected = await switchSource("stream");
+    expect(typeof selected.streamSelection).toBe("number");
+    // The relay reads the CLI's quiet output, which spreads the helper's switch reply.
+    const params = { udid, source: "stream" };
+    const stdout = JSON.stringify({ udid, ...selected });
+    relay.applyCameraActionResult("camera.switch", params, { exitCode: 0, stdout }, owner);
+    try {
+      expect(await relayPublishes(relay, owner)).toBe(true);
+      await switchSource("image", imagePath);
+      const reselected = await switchSource("stream");
+      expect(reselected.streamSelection).not.toBe(selected.streamSelection);
+      const before = header.seq();
+      await relayFrames(relay, owner, 1000);
+      expect(header.seq()).toBe(before);
+      expect(relay.ownsCameraFrameStream(udid, owner)).toBe(false);
+      expect(relay.cameraFrameStreamLost(udid)).toBe(true);
+
+      const again = await switchSource("stream");
+      relay.claimCameraFrameStream(udid, owner, again.streamSelection as number);
+      expect(await relayPublishes(relay, owner)).toBe(true);
+    } finally {
+      relay.closeCameraFrameStreams(owner);
+    }
+  }, 10_000);
+
+  test("a relay in another server cannot take back a newer claim", async () => {
+    // A second module instance stands in for a second preview server with its own claims.
+    const other = (await import(`../camera-frames.ts?relay=${tag}`)) as Relay;
+    const first = Symbol("first viewer");
+    const second = Symbol("second viewer");
+    relay.claimCameraFrameStream(
+      udid,
+      first,
+      (await switchSource("stream")).streamSelection as number,
+    );
+    try {
+      expect(await relayPublishes(relay, first)).toBe(true);
+      const selection = (await switchSource("stream")).streamSelection as number;
+      other.claimCameraFrameStream(udid, second, selection);
+      expect(await relayPublishes(other, second)).toBe(true);
+      const before = header.seq();
+      await relayFrames(relay, first, 1000);
+      expect(header.seq()).toBe(before);
+      expect(relay.ownsCameraFrameStream(udid, first)).toBe(false);
+      expect(await relayPublishes(other, second)).toBe(true);
+    } finally {
+      relay.closeCameraFrameStreams(first);
+      other.closeCameraFrameStreams(second);
+    }
+  }, 15_000);
 
   test("rejects large decoded dimensions before allocating the image", async () => {
     const socket = await stream();

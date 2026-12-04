@@ -376,8 +376,10 @@ Examples:
 
   // Mirror lives in the shm header so it can hot-swap. Push every time: a fresh helper
   // starts at UNSET, which keeps whatever mode the injector had before.
+  // The reply also carries the stream selection, which the preview relay sends with its frames.
+  let streamSelection: unknown;
   try {
-    await sendHelperCommand(udid, { action: "setMirror", mode: mirror });
+    ({ streamSelection } = await sendHelperCommand(udid, { action: "setMirror", mode: mirror }));
   } catch {} // non-fatal; dylib falls back to env or default
 
   const result = {
@@ -390,6 +392,7 @@ Examples:
     mirror,
     hotSwapped: false,
     helperRelaunched: !wasStreaming,
+    ...(streamSelection !== undefined ? { streamSelection } : {}),
   };
   if (quiet) {
     console.log(JSON.stringify(result));
