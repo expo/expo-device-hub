@@ -1175,6 +1175,35 @@ static void RecordCameraDiscovery(void) {
         });
       });
     };
+  } else if ([mode isEqualToString:@"swap-camera"]) {
+    // Half a second in, swaps the back camera for the front one in one configuration, and waits
+    // between the remove and the add so the recording sees the session without a camera for a
+    // while. Stops the recording a second and a half later.
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        FixtureSceneDelegate *strongSelf = weakSelf;
+        AVCaptureDevice *front =
+            [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                               mediaType:AVMediaTypeVideo
+                                                position:AVCaptureDevicePositionFront];
+        AVCaptureDeviceInput *frontInput = front ? [AVCaptureDeviceInput deviceInputWithDevice:front error:NULL] : nil;
+        [strongSelf.session beginConfiguration];
+        [strongSelf.session removeInput:strongSelf.currentInput];
+        usleep(500000);
+        if (frontInput) [strongSelf.session addInput:frontInput];
+        [strongSelf.session commitConfiguration];
+        if (frontInput) strongSelf.currentInput = frontInput;
+        AVCaptureDeviceInput *active = (AVCaptureDeviceInput *)strongSelf.session.inputs.firstObject;
+        Record(@"movie", [NSString stringWithFormat:@"swapped camera pos=%ld inputs=%lu running=%d",
+            (long)active.device.position, (unsigned long)strongSelf.session.inputs.count,
+            strongSelf.session.running]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+          [weakMovie stopRecording];
+        });
+      });
+    };
   } else if ([mode isEqualToString:@"release"]) {
     // Closes the camera screen half a second in: stops the session and drops every reference to it
     // and its outputs in one main-queue turn, without stopping the recording. The writer setup on

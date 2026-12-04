@@ -308,6 +308,7 @@ static char kSimCamSessionConfigSidesKey;
 static char kSimCamSessionPendingLayersKey;
 static char kSimCamOutputAddedWithoutConnectionsKey;
 static char kSimCamSessionFakeRunKey;
+static char kSimCamSessionCommittedCameraKey;
 
 @interface AVCaptureSession (SimCamOriginals)
 - (NSArray<AVCaptureInput *> *)simcam_inputs;
@@ -325,8 +326,10 @@ BOOL SimCamOutputSessionIsRunning(AVCaptureOutput *output) {
         [session simcam_isRunning];
 }
 
-BOOL SimCamOutputSessionHasFakeCamera(AVCaptureOutput *output) {
-    return SimCamSessionHasFakeCamera([objc_getAssociatedObject(output, &kSimCamOutputSessionKey) target]);
+BOOL SimCamOutputSessionHasCommittedCamera(AVCaptureOutput *output) {
+    AVCaptureSession *session = [objc_getAssociatedObject(output, &kSimCamOutputSessionKey) target];
+    if (!session) return NO;
+    return [objc_getAssociatedObject(session, &kSimCamSessionCommittedCameraKey) boolValue];
 }
 
 // Blocks nest and a fake input can land inside one, so each commit pops its own begin's side.
@@ -339,6 +342,15 @@ static NSMutableArray<NSNumber *> *SimCamConfigSides(id session) {
             OBJC_ASSOCIATION_RETAIN);
     }
     return sides;
+}
+
+// @ref LLP 0007.000#movie-recording — a camera swap inside one configuration does not end a movie.
+// A recording reads this from its own queue. An added camera counts at once; a removed one counts
+// only when no configuration is open, or at the outermost commit, as AVFoundation applies it.
+static void SimCamPublishSessionCamera(AVCaptureSession *session, BOOL onlyOutsideConfig) {
+    if (onlyOutsideConfig && SimCamConfigSides(session).count > 0) return;
+    objc_setAssociatedObject(session, &kSimCamSessionCommittedCameraKey,
+        SimCamSessionHasFakeCamera(session) ? @YES : nil, OBJC_ASSOCIATION_RETAIN);
 }
 
 static void SimCamPushConfigSide(id session, BOOL native) {
@@ -506,6 +518,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         SimCamSetPosition(self, p);
         SimCamMarkCameraInUse();
         SimCamMarkSessionUsingFakeCamera(self, YES);
+        SimCamPublishSessionCamera(self, NO);
         [self simcam_takeBackHandedOverOutputs];
         NSMutableArray *tracked = SimCamSessionTrackedInputs(self);
         if (![tracked containsObject:input]) [tracked addObject:input];
@@ -535,6 +548,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         SimCamSetPosition(self, p);
         SimCamMarkCameraInUse();
         SimCamMarkSessionUsingFakeCamera(self, YES);
+        SimCamPublishSessionCamera(self, NO);
         [self simcam_takeBackHandedOverOutputs];
         NSMutableArray *tracked = SimCamSessionTrackedInputs(self);
         if (![tracked containsObject:input]) [tracked addObject:input];
@@ -559,6 +573,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         if (tracked.count == 0) {
             SimCamMarkSessionUsingFakeCamera(self, NO);
             SimCamTrackRunningFakeSession(self, NO);
+            SimCamPublishSessionCamera(self, YES);
         }
         simcam_log(@"removeInput: fake input — untracked (count=%lu)",
             (unsigned long)tracked.count);
@@ -665,7 +680,9 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     simcam_log(@"beginConfiguration intercepted (session=%p)", self);
 }
 - (void)simcam_commitConfiguration {
-    if (SimCamPopConfigSideWasNative(self)) {
+    BOOL native = SimCamPopConfigSideWasNative(self);
+    SimCamPublishSessionCamera(self, YES);
+    if (native) {
         SimCamWithNativeSession(^{ [self simcam_commitConfiguration]; });
         return;
     }
