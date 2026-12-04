@@ -109,6 +109,8 @@ function stubCamera(opts: {
   status?: CameraHelperReply;
   spawnedStatus?: CameraHelperReply | Error;
   loader?: boolean;
+  /** Error a helper started by this stub returns for every switch. */
+  rejectSwitch?: string;
 }) {
   let alivePid = opts.alivePid ?? null;
   let nextPid = 5000;
@@ -133,13 +135,25 @@ function stubCamera(opts: {
     readHelperPid: () => alivePid,
     sendHelperCommand: async (_udid, command) => {
       calls.commands.push(command);
-      if ((command as { action: string }).action !== "status") return { ok: true };
+      const action = (command as { action: string }).action;
+      if (action === "switch" && opts.rejectSwitch && alivePid !== opts.alivePid) {
+        return { ok: false, error: opts.rejectSwitch };
+      }
+      if (action !== "status") return { ok: true };
       // A helper this test spawned reports its own first source.
       if (calls.spawned.length > 0 && opts.spawnedStatus) {
         if (opts.spawnedStatus instanceof Error) throw opts.spawnedStatus;
         return opts.spawnedStatus;
       }
-      return opts.status ?? { ok: true, protocol: 3, source: "placeholder", mirror: "unset" };
+      return (
+        opts.status ?? {
+          ok: true,
+          protocol: 3,
+          helperRevision: 1,
+          source: "placeholder",
+          mirror: "unset",
+        }
+      );
     },
     spawnHelper: (args) => {
       alivePid = nextPid++;
@@ -200,7 +214,64 @@ test("a running helper without the current protocol is replaced with its feed", 
   expect(calls.stopped).toEqual([5000]);
 });
 
-test("a running helper with the current protocol is reused", async () => {
+test("a running helper with the current protocol but no helper revision is replaced with its feed", async () => {
+  // A helper from an earlier release reports the same shm protocol but rejects the stream source.
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, protocol: 3, source: "image", arg: "/stub/blue.png", mirror: "on" },
+  });
+  await capability.setEnabled({ ...enableImage, options: {} });
+  expect(calls.stopped).toEqual([4000]);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "image", arg: "/stub/blue.png" }]);
+  expect(calls.commands).toContainEqual({ action: "setMirror", mode: "on" });
+  expect(calls.commands.some((c) => (c as { action: string }).action === "switch")).toBe(false);
+});
+
+test("a replaced helper that rejects the requested source fails enable and keeps the old feed", async () => {
+  // For example --webcam on a host with no usable webcam: the outdated helper served an image.
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, protocol: 3, source: "image", arg: "/stub/blue.png", mirror: "on" },
+    rejectSwitch: "no usable webcam",
+  });
+  await expect(
+    capability.setEnabled({ ...enableImage, options: { kind: "webcam" } }),
+  ).rejects.toThrow("no usable webcam");
+  expect(calls.stopped).toEqual([4000]);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "image", arg: "/stub/blue.png" }]);
+  expect(calls.commands).toContainEqual({ action: "setMirror", mode: "on" });
+  expect(calls.commands).toContainEqual({ action: "switch", source: "webcam", arg: undefined });
+});
+
+test("a replaced helper switches to the requested source after it starts with the old feed", async () => {
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, protocol: 3, source: "image", arg: "/stub/blue.png", mirror: "on" },
+  });
+  const prepared = await capability.setEnabled(enableImage);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "image", arg: "/stub/blue.png" }]);
+  expect(calls.commands).toContainEqual({
+    action: "switch",
+    source: "image",
+    arg: "/stub/red.png",
+  });
+  // The replacement belongs to this enable, so a failed publication stops it.
+  calls.stopped.length = 0;
+  await prepared!.rollback!(new Error("publication failed"));
+  expect(calls.stopped).toEqual([5000]);
+});
+
+test("a replaced helper that already runs the requested source gets no switch", async () => {
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, protocol: 3, source: "image", arg: "/stub/red.png" },
+  });
+  await capability.setEnabled(enableImage);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "image", arg: "/stub/red.png" }]);
+  expect(calls.commands.some((c) => (c as { action: string }).action === "switch")).toBe(false);
+});
+
+test("a running helper with the current protocol and helper revision is reused", async () => {
   const { capability, calls } = stubCamera({ alivePid: 4000 });
   await capability.setEnabled({ ...enableImage, options: {} });
   expect(calls.stopped).toEqual([]);
@@ -246,6 +317,19 @@ test("a feed carried over from an old helper that fails to start leaves the plac
   expect(prepared).not.toBeNull();
   expect(calls.stopped).toEqual([4000]);
   expect(calls.spawned).toEqual([{ pid: 5000, source: "video", arg: "/stub/gone.mp4" }]);
+});
+
+test("enable fails when it asks an old helper's replacement for that helper's failing feed", async () => {
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, source: "video", arg: "/stub/gone.mp4", mirror: "unset" },
+    spawnedStatus: failedFirstSource,
+  });
+  await expect(
+    capability.setEnabled({ ...enableImage, options: { kind: "video", arg: "/stub/gone.mp4" } }),
+  ).rejects.toThrow("camera source video failed: video has no video track");
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "video", arg: "/stub/gone.mp4" }]);
+  expect(calls.stopped).toEqual([4000, 5000]);
 });
 
 test("enable fails and stops the new helper when it does not report its source", async () => {

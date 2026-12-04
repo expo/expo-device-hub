@@ -254,6 +254,12 @@ const defaultDeps: CameraRuntimeDeps = {
 
 /** The shm header version, SIMCAM_SHM_VERSION in SimCamShared.h. The helper reports it as `protocol`. */
 const CAMERA_HELPER_PROTOCOL = 3;
+/**
+ * SIMCAM_HELPER_REVISION in SimCameraHelper/main.m, reported as `helperRevision`. Increase both
+ * when the helper's control protocol or its set of sources changes, so a running helper from an
+ * earlier release is replaced instead of reused.
+ */
+const CAMERA_HELPER_REVISION = 1;
 const MIRROR_MODES = new Set(["auto", "on", "off"]);
 
 /** The feed a running helper reports, so a replacement helper can carry it over. */
@@ -285,10 +291,15 @@ async function ensureHelperWithSource(
   const shmName = shmNameForUdid(opts.udid);
   let source = opts.source;
   let mirror: string | undefined;
+  let previous: ResolvedSource | null = null;
   if (deps.isHelperAlive(opts.udid)) {
     const status = await deps.sendHelperCommand(opts.udid, { action: "status" });
     const current = currentFeed(status);
-    if (status.protocol === CAMERA_HELPER_PROTOCOL && !opts.forceBuild) {
+    if (
+      status.protocol === CAMERA_HELPER_PROTOCOL &&
+      status.helperRevision === CAMERA_HELPER_REVISION &&
+      !opts.forceBuild
+    ) {
       // Enabling without a source joins the feed another session picked, unless a failed switch left none.
       if (!source) {
         if (current.source) return { shmName, spawnedPid: null };
@@ -303,19 +314,38 @@ async function ensureHelperWithSource(
       if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
       return { shmName, spawnedPid: null };
     }
-    // A helper from an earlier release writes a header the injector rejects, and --build must run
-    // the new binary. Replace it, keeping its feed.
-    source ??= current.source;
+    // A helper from an earlier release writes a header the injector rejects or lacks a source this
+    // release uses, and --build must run the new binary. Replace it, keeping its feed.
+    previous = current.source;
+    source ??= previous;
     mirror = current.mirror;
   }
-  return replaceHelper(deps, opts.udid, shmName, {
-    source: source ?? { kind: "placeholder" },
-    // A feed carried over from the old helper was not asked for now, so a placeholder may replace it.
-    requested: opts.source !== null,
+  // @ref LLP 0007.000 — a replacement starts with the old feed, then switches.
+  // Starting it with the requested source would lose a working feed when that source fails.
+  const startSource = previous ?? source ?? { kind: "placeholder" };
+  const replaced = await replaceHelper(deps, opts.udid, shmName, {
+    source: startSource,
+    // A feed carried over from the old helper was not asked for now, so a placeholder may replace
+    // it. When the start source is the requested one, the helper must report it working.
+    requested: opts.source !== null && sameSource(opts.source, startSource),
     mirror,
     // Build before the old helper stops, so a failed build keeps the running feed.
     helperBin: (!opts.forceBuild && deps.locateHelper()) || deps.buildHelper(),
   });
+  if (source && !sameSource(source, startSource)) {
+    const reply = await deps.sendHelperCommand(opts.udid, {
+      action: "switch",
+      source: source.kind,
+      arg: source.arg,
+    });
+    // The replacement keeps the old feed and stays running for the sessions that use it.
+    if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
+  }
+  return replaced;
+}
+
+function sameSource(a: ResolvedSource, b: ResolvedSource): boolean {
+  return a.kind === b.kind && a.arg === b.arg;
 }
 
 /** Stops any helper on `udid` and starts `helperBin` with the given feed. */
