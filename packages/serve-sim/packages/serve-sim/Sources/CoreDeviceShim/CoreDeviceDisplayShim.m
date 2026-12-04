@@ -11,6 +11,7 @@ typedef void *(*DisplaysFn)(void * __attribute__((swift_context))) __attribute__
 typedef uint32_t (*DisplayIDFn)(void * __attribute__((swift_context))) __attribute__((swiftcall));
 typedef uint8_t (*DisplayActiveFn)(void * __attribute__((swift_context))) __attribute__((swiftcall));
 typedef struct SSCoreDeviceSwiftString (*OrientationFn)(void * __attribute__((swift_context))) __attribute__((swiftcall));
+typedef void *(*InitializeWithTakeFn)(void *, void *, void *) __attribute__((swiftcall));
 typedef void (*DestroyFn)(void *, void *) __attribute__((swiftcall));
 typedef unsigned (*SinglePayloadTagFn)(const void *, unsigned, void *) __attribute__((swiftcall));
 
@@ -52,6 +53,14 @@ void *SSCoreDeviceDisplays(void *info) { return displays(info); }
 uint32_t SSCoreDeviceDisplayID(void *display) { return displayID(display); }
 uint8_t SSCoreDeviceDisplayActive(void *display) { return displayActive(display); }
 struct SSCoreDeviceSwiftString SSCoreDeviceDisplayOrientation(void *display) { return displayOrientation(display); }
+
+// Swift ABI value witness initializeWithTake consumes the getter's +1 result
+// and initializes the destination using the concrete Array or String metadata.
+void SSCoreDeviceInitializeWithTake(void *destination, void *source, void *metadata) {
+    void *entry = ptrauth_strip(valueWitnesses(metadata)[4], ptrauth_key_function_pointer);
+    InitializeWithTakeFn take = ptrauth_sign_unauthenticated(entry, ptrauth_key_function_pointer, 0);
+    take(destination, source, metadata);
+}
 
 void SSCoreDeviceDestroyValue(void *value, void *metadata) {
     void *entry = ptrauth_strip(valueWitnesses(metadata)[1], ptrauth_key_function_pointer);
