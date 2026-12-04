@@ -59,6 +59,17 @@ export function attenuateMonoPcmForEmulator(pcm: MicPcm): MicPcm {
 
 export type MicInjectorStatus = MicrophoneStatus;
 
+/**
+ * Why a live stream ended, for its owner:
+ *
+ * - `replaced`: a new live stream or an audio file took the microphone.
+ * - `stopped`: {@link MicInjector.stop} sent silence.
+ * - `disposed`: the injector stopped, because its emulator or serve-emu stopped.
+ *
+ * {@link MicInjector.endStream} does not tell the owner, because the owner called it.
+ */
+export type MicStreamEndReason = "replaced" | "stopped" | "disposed";
+
 /** {@link MicInjector.replay} and {@link MicInjector.setLoop} need a loaded audio file. */
 export class NoAudioClipError extends Error {
   constructor() {
@@ -94,6 +105,8 @@ type StreamSource = {
   id: number;
   label: string;
   buffer: MicJitterBuffer;
+  /** Called once, when another source replaces this stream or the injector stops. */
+  onEnd?: (reason: MicStreamEndReason) => void;
 };
 
 type Source = ClipSource | StreamSource;
@@ -147,13 +160,16 @@ export class MicInjector {
     // buffer cannot leave an empty looping source.
     if (pcm.length < 2) throw new Error("audio has no samples");
     const scaled = attenuateMonoPcmForEmulator(pcm);
-    this.#source = {
-      kind: "audio",
-      pcm: scaled,
-      label: options.label,
-      loop: options.loop ?? false,
-      offset: 0,
-    };
+    this.#replaceSource(
+      {
+        kind: "audio",
+        pcm: scaled,
+        label: options.label,
+        loop: options.loop ?? false,
+        offset: 0,
+      },
+      "replaced",
+    );
     this.#start();
     return this.status();
   }
@@ -181,15 +197,34 @@ export class MicInjector {
   /**
    * Starts a live stream that replaces the current source. Push its audio with
    * {@link pushStreamPcm} and the returned `streamId`. A later source makes the id stale.
+   *
+   * `onEnd` runs once, synchronously, when a later source, {@link stop}, or {@link dispose} ends
+   * this stream, so its owner (for example a WebSocket) can tell its client at once. It runs after
+   * the new source is in place. An error it throws is logged and ignored.
    */
-  startStream(options: { sampleRate?: number; label?: string } = {}): {
+  startStream(
+    options: {
+      sampleRate?: number;
+      label?: string;
+      onEnd?: (reason: MicStreamEndReason) => void;
+    } = {},
+  ): {
     streamId: number;
     status: MicInjectorStatus;
   } {
     this.#assertOpen();
     const buffer = new MicJitterBuffer({ sampleRate: options.sampleRate });
     const streamId = ++this.#nextStreamId;
-    this.#source = { kind: "stream", id: streamId, label: options.label ?? "live", buffer };
+    this.#replaceSource(
+      {
+        kind: "stream",
+        id: streamId,
+        label: options.label ?? "live",
+        buffer,
+        ...(options.onEnd ? { onEnd: options.onEnd } : {}),
+      },
+      "replaced",
+    );
     this.#start();
     return { streamId, status: this.status() };
   }
@@ -225,8 +260,21 @@ export class MicInjector {
 
   /** Sends silence. An open call stays open (LLP 0026, Android rule 3). */
   stop(): MicInjectorStatus {
-    this.#source = null;
+    this.#replaceSource(null, "stopped");
     return this.status();
+  }
+
+  /** Sets the source, then tells the owner of a live stream that it ended. */
+  #replaceSource(next: Source | null, reason: MicStreamEndReason): void {
+    const previous = this.#source;
+    this.#source = next;
+    if (previous?.kind !== "stream" || !previous.onEnd) return;
+    try {
+      previous.onEnd(reason);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.#log(`${this.serial}: live stream owner failed: ${message}`);
+    }
   }
 
   status(): MicInjectorStatus {
@@ -281,6 +329,8 @@ export class MicInjector {
   async dispose(): Promise<void> {
     if (this.#abort.signal.aborted) return;
     this.#abort.abort(new Error("microphone injector disposed"));
+    // Tell a live stream's owner at once, not after the call has ended.
+    this.#replaceSource(null, "disposed");
     await this.#run?.catch(() => {});
     const stream = this.#stream;
     this.#stream = null;

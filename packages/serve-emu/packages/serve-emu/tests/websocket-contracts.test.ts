@@ -3,6 +3,8 @@ import {
   isWsClientMessage,
   parseWsClientJson,
   parseWsClientMessage,
+  parseWsMicClientJson,
+  parseWsMicServerMessage,
   parseWsServerMessage,
   type WsServerMessage,
 } from "../src/shared/websocket-contracts.ts";
@@ -42,5 +44,43 @@ describe("WebSocket contracts", () => {
     expect(() =>
       parseWsServerMessage({ type: "video-session", size: { width: 0, height: 2400 } }),
     ).toThrow("positive finite");
+  });
+});
+
+describe("microphone WebSocket contracts", () => {
+  test("parses the stop message and rejects anything else", () => {
+    expect(parseWsMicClientJson('{"type":"stop"}')).toEqual({ type: "stop" });
+    expect(() => parseWsMicClientJson("{")).toThrow("valid JSON");
+    expect(() => parseWsMicClientJson('{"type":"play"}')).toThrow('must be "stop"');
+    expect(() => parseWsMicClientJson("[]")).toThrow("must be an object");
+  });
+
+  test("parses every server text envelope", () => {
+    const microphone = {
+      serial: "emulator-5554",
+      supported: true,
+      stream: "waiting",
+      source: { kind: "stream", label: "tab", sampleRate: 48_000, bufferedMs: 0, droppedMs: 0 },
+      lastError: null,
+    };
+    expect(parseWsMicServerMessage({ type: "mic-status", microphone })).toEqual({
+      type: "mic-status",
+      microphone,
+    } as never);
+    for (const reason of ["replaced", "stopped", "shutdown"]) {
+      expect(parseWsMicServerMessage({ type: "mic-stopped", reason })).toEqual({
+        type: "mic-stopped",
+        reason,
+      } as never);
+    }
+    expect(parseWsMicServerMessage({ type: "error", error: "bad frame" })).toEqual({
+      type: "error",
+      error: "bad frame",
+    });
+    expect(() => parseWsMicServerMessage({ type: "mic-stopped", reason: "gone" })).toThrow(
+      "stop reason",
+    );
+    expect(() => parseWsMicServerMessage({ type: "mic-status", microphone: {} })).toThrow();
+    expect(() => parseWsMicServerMessage({ type: "error" })).toThrow("unsupported");
   });
 });

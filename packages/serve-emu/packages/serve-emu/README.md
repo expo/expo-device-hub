@@ -633,6 +633,34 @@ all audio to 44.1 kHz mono. An upload can be at most 50 MB; pass a longer file
 to `--mic-audio`. Audio can be at most 10 minutes long; longer audio returns
 `400`.
 
+#### Live microphone stream
+
+`/ws/microphone` streams live PCM into the microphone, for example from a
+browser tab. It does not need a video session, and it is separate from the
+video `/ws`. It uses the same token and `Origin` checks as `/ws`. Optional
+query parameters: `?sampleRate=<hz>` (8000 to 192000, default 44100) and
+`?label=<text>` (at most 200 characters, default `browser`). A physical device
+returns `409`, and a bad parameter returns `400`.
+
+- **Binary frames, client to server:** bytes 0 to 3 are the sample rate as a
+  little-endian uint32 (8000 to 192000 Hz). The other bytes are mono signed
+  16-bit little-endian PCM at that rate. A frame is at most 256 KiB.
+  serve-emu converts the audio to 44.1 kHz and keeps at most 240 ms of it.
+- **Text frames, client to server:** `{"type":"stop"}` ends the stream. A text
+  frame is at most 4 KiB.
+- **Text frames, server to client:** `{"type":"mic-status","microphone":…}`
+  when the stream starts and after a stop. `{"type":"mic-stopped","reason":…}`
+  before the server closes the socket, when a newer `/ws/microphone` socket or
+  `POST /api/microphone/audio` replaces the stream (`replaced`), `DELETE
+/api/microphone/audio` stops it (`stopped`), or the emulator or serve-emu
+  stops (`shutdown`). `{"type":"error","error":…}` for a bad frame.
+
+A frame that is too large closes the socket with `1009`. A bad frame gets an
+`error`, and the socket stays open. When the client sends `stop` or closes the
+socket, the microphone sends silence. `encodeMicPcmFrame` and
+`decodeMicPcmFrame`, exported from `serve-emu/middleware`, build and read a
+binary frame.
+
 serve-emu uses the emulator's `injectAudio` gRPC call, which is fragile. The
 rules are in LLP 0026, and serve-emu follows them for you:
 
