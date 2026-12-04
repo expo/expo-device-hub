@@ -3,8 +3,8 @@ import { type RefObject, useLayoutEffect, useState } from "react";
 /**
  * The distance in px from the bottom edge of `container` up to the top edge of
  * `target`, kept current as the container, the target, or the element the
- * target is positioned in resizes. It is `initial` until measured, and while
- * `enabled` is false.
+ * target is positioned in resizes. It is `initial` until measured. While
+ * `enabled` is false, it keeps its last value.
  */
 export function useDistanceFromBottom(
   containerRef: RefObject<HTMLElement | null>,
