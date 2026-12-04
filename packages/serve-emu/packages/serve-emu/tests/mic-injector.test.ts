@@ -544,6 +544,65 @@ describe("MicInjector live streams", () => {
     expect(() => injector.startStream()).toThrow("disposed");
   });
 
+  test("tells the owner of a live stream when another source replaces or ends it", async () => {
+    const { injector, logs } = setup();
+    const ends: string[] = [];
+    const onEnd = (name: string) => (reason: string) => ends.push(`${name}:${reason}`);
+
+    const first = injector.startStream({ onEnd: onEnd("first") });
+    injector.startStream({ onEnd: onEnd("second") });
+    expect(ends).toEqual(["first:replaced"]);
+    // The owner is told after the new source is in place.
+    injector.play(constantPcm(100, 1), { label: "file" });
+    expect(ends).toEqual(["first:replaced", "second:replaced"]);
+    // A file has no owner to tell.
+    injector.stop();
+    expect(ends).toHaveLength(2);
+
+    injector.startStream({ onEnd: onEnd("third") });
+    injector.stop();
+    expect(ends.at(-1)).toBe("third:stopped");
+
+    // The owner that ends its own stream is not told again.
+    const fourth = injector.startStream({ onEnd: onEnd("fourth") });
+    injector.endStream(fourth.streamId);
+    injector.stop();
+    expect(ends).toHaveLength(3);
+    // A stale id ends nothing and tells nobody.
+    injector.endStream(first.streamId);
+
+    // A failing callback does not break the injector.
+    injector.startStream({
+      onEnd: () => {
+        throw new Error("socket is gone");
+      },
+    });
+    expect(() => injector.startStream({ onEnd: onEnd("sixth") })).not.toThrow();
+    expect(logs.some((line) => line.includes("socket is gone"))).toBe(true);
+
+    await injector.dispose();
+    expect(ends.at(-1)).toBe("sixth:disposed");
+    // A second dispose does not tell anyone again.
+    await injector.dispose();
+    expect(ends.filter((end) => end.startsWith("sixth"))).toEqual(["sixth:disposed"]);
+  });
+
+  test("MicInjectors.delete and disposeAll end live streams as disposed", async () => {
+    const injectors = new MicInjectors(
+      (serial) => new MicInjector(serial, { isRecording: async () => false }),
+    );
+    const ends: string[] = [];
+    injectors.get("emulator-5554").startStream({ onEnd: (reason) => ends.push(`a:${reason}`) });
+    injectors.get("emulator-5556").startStream({ onEnd: (reason) => ends.push(`b:${reason}`) });
+    const deleted = injectors.delete("emulator-5554");
+    // The owner hears at once, before the call has ended.
+    expect(ends).toEqual(["a:disposed"]);
+    await deleted;
+    const all = injectors.disposeAll();
+    expect(ends).toEqual(["a:disposed", "b:disposed"]);
+    await all;
+  });
+
   test("discards pushed PCM while no app records", async () => {
     const { clock, injector, streams } = setup();
     const { streamId } = injector.startStream();

@@ -13,10 +13,18 @@ import { captureScreenshot, screenshotResponse } from "./screenshot-response.ts"
 import { MicAudioError } from "./mic-audio.ts";
 import { MicInjectors } from "./mic-injector.ts";
 import {
+  assertMicrophoneSupported,
   handleMicrophoneRequest,
   MAX_MIC_AUDIO_UPLOAD_BYTES,
   MicrophoneInputError,
 } from "./microphone.ts";
+import {
+  attachMicSocket,
+  type BunMicSocketHandlers,
+  fromBunMicSocket,
+  MAX_MIC_WS_FRAME_BYTES,
+  parseMicSocketOptions,
+} from "./mic-ws.ts";
 import { getExecSnapshot } from "./exec.ts";
 import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { applyFoldRequest, getFoldStatus } from "./fold.ts";
@@ -264,13 +272,26 @@ type DeviceGridResponse = {
   devices: GridDevice[];
 };
 
-type WsData = {
+/** A video and gesture socket on `/ws`. */
+type StreamWsData = {
+  kind: "stream";
   id: number;
   frameMeta: boolean;
   video: boolean;
   context: DeviceContext;
   handle?: Client;
 };
+
+/** A live microphone socket on `/ws/microphone`. It needs no stream session. */
+type MicrophoneWsData = {
+  kind: "microphone";
+  serial: string;
+  sampleRate: number;
+  label: string;
+  handlers?: BunMicSocketHandlers;
+};
+
+type WsData = StreamWsData | MicrophoneWsData;
 
 type Client = {
   touches: ClientTouchState;
@@ -302,6 +323,11 @@ type WebRtcPublisherLike = Pick<
 >;
 
 const MAX_WS_MESSAGE_BYTES = 16 * 1024;
+/**
+ * Bun's limit for any WebSocket message. Bun drops a larger message with 1006, so it sits above
+ * the microphone frame limit, and each socket kind closes a message over its own limit with 1009.
+ */
+const MAX_WS_PAYLOAD_BYTES = 2 * MAX_MIC_WS_FRAME_BYTES;
 const DROP_FRAME_BUFFERED_BYTES = 512 * 1024;
 const CLOSE_CLIENT_BUFFERED_BYTES = 16 * 1024 * 1024;
 const VIDEO_RESET_COOLDOWN_MS = 500;
@@ -1837,7 +1863,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       // CSRF / cross-origin guard: reject upgrades and state-changing requests
       // whose Origin does not match the host. Applied even without auth so the
       // control channel is never open to arbitrary cross-origin pages.
-      if (url.pathname === "/ws" || (req.method !== "GET" && req.method !== "HEAD")) {
+      if (
+        url.pathname === "/ws" ||
+        url.pathname === "/ws/microphone" ||
+        (req.method !== "GET" && req.method !== "HEAD")
+      ) {
         if (!originAllowed(req)) {
           return new Response(JSON.stringify({ ok: false, error: "forbidden origin" }), {
             status: 403,
@@ -2887,6 +2917,23 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       });
       if (microphoneResponse) return microphoneResponse;
 
+      // The microphone outlives a stream session, so this socket does not need one to stream.
+      if (url.pathname === "/ws/microphone") {
+        let options: { sampleRate: number; label: string };
+        try {
+          sessions.assertCurrent(requestContext);
+          options = parseMicSocketOptions(url.searchParams);
+          assertMicrophoneSupported(requestContext.serial);
+        } catch (err) {
+          return errorResponse(err);
+        }
+        const ok = srv.upgrade(req, {
+          data: { kind: "microphone", serial: requestContext.serial, ...options },
+        });
+        if (ok) return undefined as unknown as Response;
+        return new Response("upgrade failed", { status: 400 });
+      }
+
       if (url.pathname === "/ws") {
         if (requestContext.status !== "streaming") {
           return new Response(JSON.stringify(health(requestContext)), {
@@ -2904,6 +2951,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
         const ok = srv.upgrade(req, {
           data: {
+            kind: "stream",
             id: nextId++,
             frameMeta,
             video,
@@ -2921,8 +2969,23 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       return new Response("not found", { status: 404 });
     },
     websocket: {
-      maxPayloadLength: MAX_WS_MESSAGE_BYTES,
+      maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
       open(ws) {
+        if (ws.data.kind === "microphone") {
+          // The injectors are already disposed, and a new one would outlive the server.
+          if (stopRequested) {
+            ws.close(1001, "shutdown");
+            return;
+          }
+          const { serial, sampleRate, label } = ws.data;
+          attachMicSocket(fromBunMicSocket(ws as ServerWebSocket<MicrophoneWsData>), {
+            injectors: micInjectors,
+            serial,
+            sampleRate,
+            label,
+          });
+          return;
+        }
         const context = ws.data.context;
         if (!sessions.isCurrent(context)) {
           sendJson(ws, {
@@ -2956,13 +3019,24 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
       },
       message(ws, raw) {
+        if (ws.data.kind === "microphone") {
+          const handlers = ws.data.handlers;
+          if (typeof raw === "string") handlers?.text?.(raw);
+          else handlers?.binary?.(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+          return;
+        }
         const context = ws.data.context;
         if (!sessions.isCurrent(context)) {
           ws.close(1012, "device session changed");
           return;
         }
-        if (typeof raw !== "string") return;
-        if (raw.length > MAX_WS_MESSAGE_BYTES) {
+        if (typeof raw !== "string") {
+          if (raw.byteLength > MAX_WS_MESSAGE_BYTES) {
+            ws.close(1009, "message too large");
+          }
+          return;
+        }
+        if (raw.length > MAX_WS_MESSAGE_BYTES || Buffer.byteLength(raw) > MAX_WS_MESSAGE_BYTES) {
           ws.close(1009, "message too large");
           return;
         }
@@ -3009,6 +3083,10 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
       },
       close(ws) {
+        if (ws.data.kind === "microphone") {
+          ws.data.handlers?.close?.();
+          return;
+        }
         if (ws.data.handle) {
           void ws.data.handle.touches.close().catch(() => {});
           ws.data.context.clients.delete(ws.data.handle);
@@ -3036,6 +3114,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const stop = (): Promise<void> => {
     if (stopTask) return stopTask;
     stopRequested = true;
+    // Before the listener stops, so a live microphone socket hears a `shutdown` first.
+    const micDisposal = micInjectors.disposeAll();
     server.stop(true);
     const context = sessions.current;
     const error = new UploadManagerError("closed", "server is stopping", {
@@ -3045,7 +3125,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     stopTask = Promise.all([
       sessions.close("server stopping"),
       uploads.close(error),
-      micInjectors.disposeAll(),
+      micDisposal,
     ]).then(() => {});
     return stopTask;
   };

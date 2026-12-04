@@ -1,8 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { ControlInputQueue } from "../src/control-input-queue.ts";
 import { decodeWav, type MicPcm } from "../src/mic-audio.ts";
 import { MicInjector, MicInjectors } from "../src/mic-injector.ts";
+import { encodeMicPcmFrame } from "../src/mic-ws.ts";
 import { handleMicrophoneRequest } from "../src/microphone.ts";
+import { startServer } from "../src/server.ts";
 import { parseMicrophoneStatusResponse } from "../src/shared/api-contracts.ts";
+import { parseWsMicServerMessage } from "../src/shared/websocket-contracts.ts";
+import type { EmuSession } from "../src/stream-session.ts";
+import { readNoOrientation } from "./fixtures/orientation.ts";
 
 /**
  * Device-backed microphone checks. They run only when `SERVE_EMU_TEST_SERIAL` names a booted
@@ -182,6 +188,28 @@ function audible(pcm: MicPcm): { startMs: number; samples: Float64Array } {
   throw new Error("the recording is silent");
 }
 
+/** A stream session with no frames, so the server starts without scrcpy. The microphone needs none. */
+function idleSession(serial: string): EmuSession {
+  let resolveEnd: (value: null) => void = () => {};
+  const end = new Promise<null>((resolve) => {
+    resolveEnd = resolve;
+  });
+  const controls = new ControlInputQueue({ writer: { async write() {} } });
+  return {
+    mode: "scrcpy",
+    inputSource: "scrcpy",
+    serial,
+    meta: { deviceName: serial, codecId: "h264", width: 720, height: 1280 },
+    controls,
+    readFrame: () => end,
+    onFatal: () => () => {},
+    async close() {
+      controls.close();
+      resolveEnd(null);
+    },
+  };
+}
+
 describe.skipIf(!SERIAL)(`microphone on a real emulator (${SERIAL ?? "unset"})`, () => {
   afterAll(async () => {
     if (!SERIAL) return;
@@ -240,6 +268,82 @@ describe.skipIf(!SERIAL)(`microphone on a real emulator (${SERIAL ?? "unset"})`,
       );
       injector.endStream(streamId);
       expect(injector.status().source).toEqual({ kind: "silence" });
+    },
+    TIMEOUT_MS,
+  );
+
+  test(
+    "streams 880 Hz PCM over /ws/microphone, then sends silence after the socket closes",
+    async () => {
+      // Proxy the shared injectors so `started.stop()` cleans up server resources without
+      // ending the long-lived gRPC call outside a capture (LLP 0026 rule 3); `afterAll` ends it.
+      const borrowedInjectors = {
+        get: (serial: string) => injectors.get(serial),
+        status: (serial: string) => injectors.status(serial),
+        delete: async () => {},
+        disposeAll: async () => {},
+      } as unknown as MicInjectors;
+      const started = await startServer(
+        { serial: SERIAL!, host: "127.0.0.1", port: 0 },
+        {
+          openSession: async () => idleSession(SERIAL!),
+          readOrientation: readNoOrientation,
+          micInjectors: borrowedInjectors,
+        },
+      );
+      let socket: WebSocket | null = null;
+      try {
+        const rate = 48_000;
+        const chunkSamples = (rate * 20) / 1_000;
+        socket = new WebSocket(
+          `ws://127.0.0.1:${started.server.port}/ws/microphone?sampleRate=${rate}&label=e2e-ws`,
+        );
+        const messages: unknown[] = [];
+        socket.addEventListener("message", (event) => {
+          if (typeof event.data === "string") messages.push(JSON.parse(event.data));
+        });
+        const closed = new Promise<number>((resolve) =>
+          socket!.addEventListener("close", (event) => resolve(event.code)),
+        );
+        await new Promise<void>((resolve, reject) => {
+          socket!.addEventListener("open", () => resolve(), { once: true });
+          socket!.addEventListener("error", () => reject(new Error("socket failed")), {
+            once: true,
+          });
+        });
+        let chunk = 0;
+        const live = await record(3, async () => {
+          const startedAt = performance.now();
+          while (performance.now() - startedAt < 2_800) {
+            socket!.send(
+              encodeMicPcmFrame(tone(880, rate, chunk * chunkSamples, chunkSamples), rate),
+            );
+            chunk++;
+            await Bun.sleep(Math.max(0, startedAt + chunk * 20 - performance.now()));
+          }
+        });
+        expect(parseWsMicServerMessage(messages[0])).toMatchObject({
+          type: "mic-status",
+          microphone: { source: { kind: "stream", label: "e2e-ws", sampleRate: rate } },
+        });
+        expect(Math.abs(dominantFrequency(audible(live).samples) - 880)).toBeLessThanOrEqual(10);
+
+        socket.close(1000, "done");
+        expect(await closed).toBe(1000);
+        // The server sees the close a moment after the client.
+        const deadline = performance.now() + 2_000;
+        while (injectors.status(SERIAL!).source.kind !== "silence") {
+          if (performance.now() > deadline) throw new Error("the stream did not end");
+          await Bun.sleep(10);
+        }
+        // LLP 0026 (Android rule 3): the call stays open and sends silence.
+        expect(injectors.status(SERIAL!).stream).not.toBe("idle");
+        const after = await record(2);
+        expect(rms(toFloat(after, 0, 2_000))).toBeLessThan(0.01);
+      } finally {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.close(1000, "cleanup");
+        await started.stop();
+      }
     },
     TIMEOUT_MS,
   );

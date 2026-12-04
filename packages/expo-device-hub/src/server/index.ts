@@ -38,6 +38,7 @@ import {
   EMU_TOKEN_SUBPROTOCOL_PREFIX,
   emuAllowsOrigin,
   emuCameraFeeds,
+  emuMicWebSocketHandler,
   emuWebSocketHandler,
   handleEmuRequest,
   finishAndroidScreenRecording,
@@ -332,6 +333,7 @@ export const webSocketHandlers = {
   [`${SIM_PREFIX}/exec-ws`]: gatedSocket(simWebSocketHandler),
   [`${SIM_PREFIX}/helper/ws`]: gatedSocket(simWebSocketHandler),
   [`${EMU_PREFIX}/ws`]: gatedSocket(emuWebSocketHandler),
+  [`${EMU_PREFIX}/ws/microphone`]: gatedSocket(emuMicWebSocketHandler),
 };
 
 function filterBooted(list: HubDeviceList): HubDeviceList {
