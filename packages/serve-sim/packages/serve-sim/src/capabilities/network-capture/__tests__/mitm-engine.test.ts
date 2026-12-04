@@ -27,7 +27,7 @@ import {
   startMitmProxy,
 } from "../mitm-engine";
 import { CaptureStore } from "../store";
-import { useTempStateDir } from "../../__tests__/helpers";
+import { useTempStateDir } from "../../../__tests__/helpers";
 
 const MARKER = "serve-sim-capture-Qz7pLm";
 const SELF = 400;
@@ -234,7 +234,12 @@ describe("describeFailure", () => {
   });
 });
 
-test("proxy startup retries address conflicts and cleans every attempt", async () => {
+// Leave time for serial proxy shutdowns so the fixture restores its environment before the next test.
+function testProxyFixture(name: string, run: () => Promise<void>): void {
+  test(name, run, 60_000);
+}
+
+testProxyFixture("proxy startup retries address conflicts and cleans every attempt", async () => {
   const dir = mkdtempSync(join(tmpdir(), "serve-sim-mitm-retry-"));
   const executable = join(dir, "mitmdump");
   const attempts = join(dir, "attempts");
@@ -301,7 +306,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test("proxy startup chooses another listener port when an upstream uses the selected port", async () => {
+testProxyFixture("uses a different listener port than the upstream", async () => {
   const dir = mkdtempSync(join(tmpdir(), "serve-sim-mitm-own-port-"));
   const executable = join(dir, "mitmdump");
   const launched = join(dir, "launched");
@@ -365,7 +370,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test("keeps one CA per user, so every capture start trusts the same certificate", async () => {
+testProxyFixture("keeps one CA per user across capture starts", async () => {
   const dir = mkdtempSync(join(tmpdir(), "serve-sim-mitm-ca-"));
   const executable = join(dir, "mitmdump");
   // Like mitmdump: make a CA only when the confdir has none, and reuse one it finds.
@@ -427,7 +432,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test("a first start that loses the race to save the CA starts again with the saved one", async () => {
+testProxyFixture("starts again with the saved CA after losing the first-start race", async () => {
   const dir = mkdtempSync(join(tmpdir(), "serve-sim-mitm-ca-race-"));
   const executable = join(dir, "mitmdump");
   const runs = join(dir, "runs");
