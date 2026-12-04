@@ -79,7 +79,21 @@ import {
   readCameraWiring,
 } from "./camera.ts";
 import { MicInjectors } from "./mic-injector.ts";
-import { handleMicrophoneRequest, isMicrophonePath, MicrophoneInputError } from "./microphone.ts";
+import {
+  assertMicrophoneSupported,
+  handleMicrophoneRequest,
+  isMicrophonePath,
+  MicrophoneInputError,
+} from "./microphone.ts";
+import {
+  attachMicSocket,
+  type EarlyMicMessage,
+  MAX_MIC_WS_FRAME_BYTES,
+  MAX_MIC_WS_TEXT_BYTES,
+  type MicSocket,
+  parseMicSocketOptions,
+  refuseMicSocket,
+} from "./mic-ws.ts";
 import {
   clearAppData,
   forceStopApp,
@@ -204,6 +218,15 @@ import {
 
 export { fromBunSocket, fromWsSocket } from "./stream-socket.ts";
 export type { StreamSocket, WsWebSocketLike } from "./stream-socket.ts";
+export {
+  decodeMicPcmFrame,
+  encodeMicPcmFrame,
+  fromBunMicSocket,
+  fromWsMicSocket,
+  MAX_MIC_WS_FRAME_BYTES,
+  MAX_MIC_WS_TEXT_BYTES,
+} from "./mic-ws.ts";
+export type { MicSocket, WsMicWebSocketLike } from "./mic-ws.ts";
 export { pickDevice } from "./adb.ts";
 export type { ScrcpySession } from "./scrcpy.ts";
 export type {
@@ -3692,6 +3715,87 @@ export function createRouter(
     app.attachWebSocket(socket, { frameMeta: opts.frameMeta, video: opts.video });
   };
 
+  // `/ws/microphone`. The injector lives as long as the emulator, not a stream session, so this
+  // never calls `ensure`: a client can stream audio while no video plays. With a token,
+  // `request` is the upgrade, and a socket without the token is closed, as `attachWebSocket` does.
+  const attachMicrophoneWebSocket = async (
+    socket: MicSocket,
+    opts: { serial?: string | null; request?: Request; sampleRate?: number; label?: string } = {},
+  ): Promise<void> => {
+    if (sessionToken && !(opts.request && upgradeHasSessionToken(opts.request, sessionToken))) {
+      socket.close(1008, "Unauthorized");
+      return;
+    }
+    if (stopped) {
+      refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
+      return;
+    }
+    // The client can go away or send frames while the serial resolves.
+    let closed = false;
+    const earlyMessages: EarlyMicMessage[] = [];
+    const MAX_EARLY_MIC_MESSAGES = 16;
+    socket.onClose(() => {
+      closed = true;
+    });
+    socket.onBinaryMessage((data) => {
+      if (closed) return;
+      if (data.byteLength > MAX_MIC_WS_FRAME_BYTES) {
+        closed = true;
+        try {
+          socket.close(1009, "message too large");
+        } catch {}
+        return;
+      }
+      if (earlyMessages.length >= MAX_EARLY_MIC_MESSAGES) earlyMessages.shift();
+      earlyMessages.push({ kind: "binary", data });
+    });
+    socket.onTextMessage((text) => {
+      if (closed) return;
+      if (text.length > MAX_MIC_WS_TEXT_BYTES || Buffer.byteLength(text) > MAX_MIC_WS_TEXT_BYTES) {
+        closed = true;
+        try {
+          socket.close(1009, "message too large");
+        } catch {}
+        return;
+      }
+      if (earlyMessages.length < MAX_EARLY_MIC_MESSAGES) {
+        earlyMessages.push({ kind: "text", text });
+      }
+    });
+    const url = opts.request ? new URL(opts.request.url) : null;
+    let serial: string;
+    let options: { sampleRate: number; label: string };
+    try {
+      // Explicit options win over the upgrade's query, and pass the same checks.
+      const params = new URLSearchParams(url?.search ?? "");
+      if (opts.sampleRate !== undefined) params.set("sampleRate", String(opts.sampleRate));
+      if (opts.label !== undefined) params.set("label", opts.label);
+      options = parseMicSocketOptions(params);
+    } catch (err) {
+      refuseMicSocket(socket, errMsg(err), 1008, "invalid microphone options");
+      return;
+    }
+    try {
+      serial = await resolveSerial(opts.serial ?? url?.searchParams.get("device"));
+    } catch (err) {
+      if (!closed) refuseMicSocket(socket, errMsg(err), 1008, "device unavailable");
+      return;
+    }
+    try {
+      assertMicrophoneSupported(serial);
+    } catch (err) {
+      if (!closed)
+        refuseMicSocket(socket, errMsg(err), 1008, "microphone needs an Android emulator");
+      return;
+    }
+    if (closed) return;
+    if (stopped || stoppingSerials.has(serial)) {
+      refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
+      return;
+    }
+    attachMicSocket(socket, { injectors: micInjectors, serial, ...options, earlyMessages });
+  };
+
   const stopAll = (): Promise<void> => {
     if (stopAllTask) return stopAllTask;
     stopped = true;
@@ -3744,6 +3848,7 @@ export function createRouter(
     handleRequest,
     authorizeUpgrade,
     attachWebSocket,
+    attachMicrophoneWebSocket,
     stopAll,
   };
 }
