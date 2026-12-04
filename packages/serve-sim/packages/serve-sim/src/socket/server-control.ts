@@ -89,7 +89,7 @@ function binaryDevice(data: Buffer): string | null {
 }
 
 const QUEUED_CAMERA_ACTIONS = new Set(["camera.inject", "camera.switch", "camera.stopWebcam"]);
-const QUEUED_MIC_ACTIONS = new Set(["mic.enable", "mic.switch", "mic.disable"]);
+const QUEUED_MIC_ACTIONS = new Set(["mic.enable", "mic.switch", "mic.play", "mic.disable"]);
 
 /**
  * Resolves a camera or mic action's device name or UDID to the canonical UDID. The feed claim,
@@ -200,7 +200,7 @@ function wireExecSocket(
   request: Request,
   opts: ExecChannelOptions,
   runAction: ExecRunAction,
-  resolveTarget: typeof resolveCameraTarget,
+  resolveTarget: typeof resolveStreamTarget,
 ): void {
   let closed = false;
   const socketOwner = Symbol("exec socket");
@@ -618,7 +618,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
           return runHostActionAsync(msg, binPath, streamSettings, deviceName);
         });
       }
-      if (action === "mic.enable" || action === "mic.switch" || action === "mic.disable") {
+      if (typeof action === "string" && QUEUED_MIC_ACTIONS.has(action)) {
         return serializeDeviceAction(micActions, udid.toUpperCase(), () => {
           const source = (params as { source?: unknown }).source;
           if (action !== "mic.disable" && source === "stream" && isCancelled?.()) {
