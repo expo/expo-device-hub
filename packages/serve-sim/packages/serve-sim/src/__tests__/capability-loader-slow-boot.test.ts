@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { capabilityLoaderPath, rearmCapabilityLoader } from "../launch-manager";
+import { capabilityLoaderPath, rearmCapabilityLoader } from "../capabilities/runtime/manager";
 import { useTempStateDir, withShimsAsync } from "./helpers";
 
 const UDID = "11111111-2222-3333-4444-555555555555";
