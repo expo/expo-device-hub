@@ -34,6 +34,10 @@ import { servePreview } from "./src/runtime";
 const PORT = Number(process.env.PORT) || 3200;
 const CLIENT_DIR = resolve(import.meta.dir, "src/client");
 const CLIENT_ENTRY = resolve(CLIENT_DIR, "client.tsx");
+// The client bundles HubClient's app drop code, and the files it imports, by
+// relative path. Watch all of HubClient's source so a change there rebuilds the
+// client without a list of files to keep in step with those imports.
+const HUB_CLIENT_SRC_DIR = resolve(import.meta.dir, "../../../@expo/hub-client/src");
 
 // The in-page UI routes host requests (shell exec, simulator settings, SSE
 // side-channels) through one `/exec-ws` control socket, authenticated with
@@ -153,6 +157,12 @@ watch(CLIENT_DIR, { recursive: true }, (_event, filename) => {
   if (!/\.(tsx?|css)$/.test(name)) return;
   if (/\.tsx?$/.test(name)) pendingClientBuild = true;
   if (name.endsWith(".css")) pendingTailwindBuild = true;
+  scheduleWatchedBuild();
+});
+
+watch(HUB_CLIENT_SRC_DIR, { recursive: true }, (_event, filename) => {
+  if (!filename || !/\.tsx?$/.test(String(filename))) return;
+  pendingClientBuild = true;
   scheduleWatchedBuild();
 });
 
