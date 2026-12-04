@@ -6,6 +6,7 @@ import {
   MAX_AHEAD_MS,
   MicInjector,
   MicInjectors,
+  NoAudioClipError,
   PACKET_MS,
   RECORDING_POLL_MS,
 } from "../src/mic-injector.ts";
@@ -244,7 +245,15 @@ describe("MicInjector", () => {
     const once = streams[0]!.packets;
     expect(once.slice(0, 5).every((packet) => packet.readInt16LE(0) === 50)).toBe(true);
     expect(isSilent(once.at(-1)!)).toBe(true);
-    expect(injector.status().source).toEqual({ kind: "silence" });
+    // The finished clip stays loaded, so it can be replayed.
+    expect(injector.status().source).toEqual({
+      kind: "audio",
+      label: "once",
+      loop: false,
+      positionMs: 100,
+      durationMs: 100,
+      finished: true,
+    });
 
     injector.play(constantPcm(100, 14), { label: "loop", loop: true });
     const start = once.length;
@@ -306,6 +315,340 @@ describe("MicInjector", () => {
     // Input buffer stays untouched.
     expect(input.readInt16LE(0)).toBe(32_767);
     expect(input.readInt16LE(2)).toBe(-32_768);
+  });
+});
+
+const everySample = (packet: Buffer, value: number) => {
+  for (let offset = 0; offset < packet.length; offset += 2) {
+    if (packet.readInt16LE(offset) !== value) return false;
+  }
+  return true;
+};
+
+describe("MicInjector file clips", () => {
+  test("replays a finished one-shot clip from the start", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(100, 100), { label: "once" });
+    await clock.advance(1_000);
+    const packets = streams[0]!.packets;
+    expect(isSilent(packets.at(-1)!)).toBe(true);
+    expect(injector.status().source).toMatchObject({ finished: true, positionMs: 100 });
+
+    expect(injector.replay().source).toEqual({
+      kind: "audio",
+      label: "once",
+      loop: false,
+      positionMs: 0,
+      durationMs: 100,
+      finished: false,
+    });
+    const start = packets.length;
+    await clock.advance(1_000);
+    const replayed = packets.slice(start);
+    // 100 ms is exactly five packets of the clip, then silence again.
+    expect(replayed.slice(0, 5).every((packet) => everySample(packet, 50))).toBe(true);
+    expect(replayed.slice(5).every(isSilent)).toBe(true);
+    expect(injector.status().source).toMatchObject({ finished: true });
+    // The same call carries the replay (LLP 0026, Android rule 3).
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.ended).toBe(false);
+    await injector.dispose();
+  });
+
+  test("replay can switch the clip to looping", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(100, 100), { label: "once" });
+    await clock.advance(1_000);
+    const start = streams[0]!.packets.length;
+    expect(injector.replay({ loop: true }).source).toMatchObject({ loop: true, finished: false });
+    await clock.advance(1_000);
+    const looped = streams[0]!.packets.slice(start);
+    expect(looped.length).toBeGreaterThan(40);
+    expect(looped.every((packet) => everySample(packet, 50))).toBe(true);
+    // A replay without `loop` keeps the current loop flag.
+    expect(injector.replay().source).toMatchObject({ loop: true, positionMs: 0 });
+    await injector.dispose();
+  });
+
+  test("setLoop(true) wraps a finished clip and plays it again", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(100, 100), { label: "once" });
+    await clock.advance(1_000);
+    expect(injector.setLoop(true).source).toEqual({
+      kind: "audio",
+      label: "once",
+      loop: true,
+      positionMs: 0,
+      durationMs: 100,
+      finished: false,
+    });
+    const start = streams[0]!.packets.length;
+    await clock.advance(1_000);
+    expect(streams[0]!.packets.slice(start).every((packet) => everySample(packet, 50))).toBe(true);
+    await injector.dispose();
+  });
+
+  test("setLoop(false) lets a looping clip stop at its end", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(100, 100), { label: "loop", loop: true });
+    await clock.advance(1_000);
+    expect(injector.setLoop(false).source).toMatchObject({ loop: false, finished: false });
+    await clock.advance(1_000);
+    expect(isSilent(streams[0]!.packets.at(-1)!)).toBe(true);
+    expect(injector.status().source).toMatchObject({
+      kind: "audio",
+      loop: false,
+      positionMs: 100,
+      finished: true,
+    });
+    await injector.dispose();
+  });
+
+  test("setLoop(true) on a playing clip keeps its position", async () => {
+    const { clock, injector, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(400, 100), { label: "tone" });
+    await clock.advance(40);
+    const before = injector.status().source;
+    expect(before).toMatchObject({ kind: "audio", loop: false, finished: false });
+    if (before.kind !== "audio") throw new Error("expected audio source");
+    expect(before.positionMs).toBeGreaterThan(0);
+    expect(before.positionMs).toBeLessThan(before.durationMs);
+    expect(injector.setLoop(true).source).toMatchObject({
+      loop: true,
+      positionMs: before.positionMs,
+      finished: false,
+    });
+    // replay mid-playback resets position to 0 and can disable loop
+    expect(injector.replay({ loop: false }).source).toMatchObject({
+      loop: false,
+      positionMs: 0,
+      finished: false,
+    });
+    await injector.dispose();
+  });
+
+  test("replay and setLoop need a loaded clip", async () => {
+    const { injector } = setup();
+    expect(() => injector.replay()).toThrow(NoAudioClipError);
+    expect(() => injector.setLoop(true)).toThrow("no audio clip loaded");
+    injector.play(constantPcm(100, 1), { label: "x" });
+    injector.stop();
+    expect(() => injector.replay()).toThrow(NoAudioClipError);
+    injector.startStream();
+    expect(() => injector.replay({ loop: true })).toThrow(NoAudioClipError);
+    expect(() => injector.setLoop(false)).toThrow(NoAudioClipError);
+    await injector.dispose();
+    expect(() => injector.replay()).toThrow("disposed");
+    expect(() => injector.setLoop(true)).toThrow("disposed");
+  });
+});
+
+describe("MicInjector live streams", () => {
+  test("starts a stream and reports its buffer", async () => {
+    const { clock, injector, setRecording } = setup();
+    const started = injector.startStream({ sampleRate: 48_000, label: "browser" });
+    expect(started.streamId).toBe(1);
+    expect(started.status).toMatchObject({
+      stream: "waiting",
+      source: {
+        kind: "stream",
+        label: "browser",
+        sampleRate: 48_000,
+        bufferedMs: 0,
+        droppedMs: 0,
+      },
+    });
+    const next = injector.startStream();
+    expect(next.streamId).toBe(2);
+    expect(next.status.source).toEqual({
+      kind: "stream",
+      label: "live",
+      sampleRate: 44_100,
+      bufferedMs: 0,
+      droppedMs: 0,
+    });
+    expect(() => injector.startStream({ sampleRate: 1_000 })).toThrow(RangeError);
+
+    setRecording(true);
+    await clock.advance(RECORDING_POLL_MS);
+    expect(injector.status().stream).toBe("streaming");
+    // 20 ms at 48 kHz becomes about 20 ms at 44.1 kHz in the buffer.
+    expect(injector.pushStreamPcm(next.streamId, Buffer.alloc(1_920), 48_000)).toBe(true);
+    expect(injector.status().source).toMatchObject({
+      kind: "stream",
+      sampleRate: 48_000,
+      bufferedMs: 20,
+    });
+    await injector.dispose();
+  });
+
+  test("sends pushed PCM on the call while an app records, and endStream keeps the call", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    const { streamId } = injector.startStream();
+    await clock.advance(0);
+    const stream = streams[0]!;
+    // The first burst fills the lead with silence, because no audio has arrived yet.
+    expect(stream.packets.length).toBe(MAX_AHEAD_MS / PACKET_MS);
+    expect(stream.packets.every(isSilent)).toBe(true);
+
+    expect(injector.pushStreamPcm(streamId, constantPcm(40, 100), 44_100)).toBe(true);
+    const start = stream.packets.length;
+    await clock.advance(40);
+    const live = stream.packets.slice(start);
+    expect(live.length).toBe(2);
+    expect(live.every((packet) => everySample(packet, 50))).toBe(true);
+
+    // An underrun sends silence instead of waiting or skipping ahead.
+    await clock.advance(100);
+    expect(isSilent(stream.packets.at(-1)!)).toBe(true);
+
+    expect(injector.endStream(streamId).source).toEqual({ kind: "silence" });
+    expect(injector.pushStreamPcm(streamId, constantPcm(20, 100), 44_100)).toBe(false);
+    await clock.advance(200);
+    expect(isSilent(stream.packets.at(-1)!)).toBe(true);
+    // LLP 0026 (Android rule 3): the call stays open after the stream ends.
+    expect(stream.ended).toBe(false);
+    expect(streams.length).toBe(1);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("ignores a stale stream id after a newer stream, a file, or a stop", async () => {
+    const { injector } = setup();
+    const chunk = constantPcm(20, 100);
+    const first = injector.startStream().streamId;
+    const second = injector.startStream().streamId;
+    expect(second).toBeGreaterThan(first);
+    expect(injector.pushStreamPcm(first, chunk, 44_100)).toBe(false);
+    // Ending an old stream leaves the newer one alone.
+    expect(injector.endStream(first).source).toMatchObject({ kind: "stream" });
+
+    injector.play(constantPcm(100, 1), { label: "file" });
+    expect(injector.pushStreamPcm(second, chunk, 44_100)).toBe(false);
+    expect(injector.endStream(second).source).toMatchObject({ kind: "audio", label: "file" });
+
+    const third = injector.startStream().streamId;
+    expect(third).toBeGreaterThan(second);
+    injector.stop();
+    expect(injector.pushStreamPcm(third, chunk, 44_100)).toBe(false);
+
+    const fourth = injector.startStream().streamId;
+    await injector.dispose();
+    expect(injector.pushStreamPcm(fourth, chunk, 44_100)).toBe(false);
+    expect(() => injector.startStream()).toThrow("disposed");
+  });
+
+  test("discards pushed PCM while no app records", async () => {
+    const { clock, injector, streams } = setup();
+    const { streamId } = injector.startStream();
+    await clock.advance(1_000);
+    expect(injector.status().stream).toBe("waiting");
+    expect(injector.pushStreamPcm(streamId, constantPcm(200, 100), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({ bufferedMs: 0, droppedMs: 0 });
+    expect(streams).toEqual([]);
+    await injector.dispose();
+  });
+
+  test("clears queued live audio when the recording stops", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    const { streamId } = injector.startStream();
+    await clock.advance(240);
+    const stream = streams[0]!;
+    expect(injector.pushStreamPcm(streamId, constantPcm(200, 100), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({ bufferedMs: 200 });
+
+    // The next poll sees that the recording stopped, before the pacer drains the queue.
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS - 240 + PACKET_MS);
+    expect(injector.status().source).toMatchObject({ kind: "stream", bufferedMs: 0 });
+    const paused = stream.packets.length;
+
+    // Audio pushed while paused is dropped too.
+    expect(injector.pushStreamPcm(streamId, constantPcm(100, 100), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({ bufferedMs: 0 });
+
+    setRecording(true);
+    await clock.advance(RECORDING_POLL_MS);
+    expect(stream.packets.length).toBeGreaterThan(paused);
+    // The next recording starts clean instead of with a burst of stale audio.
+    expect(stream.packets.slice(paused).every(isSilent)).toBe(true);
+    await injector.dispose();
+  });
+
+  test("validates and tracks sampleRate while idle and accepts audio while starting", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    let resolveOpen!: (stream: FakeStream) => void;
+    const stream = fakeStream();
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      isRecording: async () => recording,
+      openStream: () =>
+        new Promise((resolve) => {
+          resolveOpen = resolve;
+        }),
+    });
+    const { streamId } = injector.startStream();
+    await clock.advance(0);
+    expect(injector.status().stream).toBe("waiting");
+    // Invalid rate throws even while idle, and valid rate updates status.
+    expect(() => injector.pushStreamPcm(streamId, constantPcm(20, 100), 0)).toThrow(RangeError);
+    expect(injector.pushStreamPcm(streamId, constantPcm(20, 100), 48_000)).toBe(true);
+    expect(injector.status().source).toMatchObject({
+      kind: "stream",
+      sampleRate: 48_000,
+      bufferedMs: 0,
+    });
+
+    // Transition to "starting" (openStream still pending): audio pushed now is kept.
+    recording = true;
+    await clock.advance(RECORDING_POLL_MS);
+    expect(injector.status().stream).toBe("starting");
+    expect(injector.pushStreamPcm(streamId, constantPcm(40, 100), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({ bufferedMs: 40 });
+    resolveOpen(stream);
+    await clock.advance(40);
+    expect(stream.packets.slice(0, 2).every((packet) => everySample(packet, 50))).toBe(true);
+    await injector.dispose();
+  });
+
+  test("recovers without deadlocking when stream ends cleanly or write throws, clearing stale audio", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    const { streamId } = injector.startStream();
+    await clock.advance(0);
+    expect(streams.length).toBe(1);
+    const first = streams[0]!;
+    // Queue live audio, then simulate server closing cleanly (grpc-status: 0 -> stream.done resolves)
+    // and write() throwing without stream.done rejecting.
+    expect(injector.pushStreamPcm(streamId, constantPcm(200, 100), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({ bufferedMs: 200 });
+    await first.end();
+
+    // Injector must exit #sendAudio without deadlocking, clear stale buffer, and reopen.
+    await clock.advance(RECORDING_POLL_MS + PACKET_MS);
+    expect(streams.length).toBe(2);
+    expect(injector.status().stream).toBe("streaming");
+    // Stale pre-failure audio must NOT leak into the reopened stream.
+    expect(streams[1]!.packets.every(isSilent)).toBe(true);
+
+    // Also verify write() throwing independently of stream.done recovers cleanly.
+    const second = streams[1]!;
+    second.write = async () => {
+      throw new Error("write exploded");
+    };
+    await clock.advance(RECORDING_POLL_MS + PACKET_MS);
+    expect(streams.length).toBe(3);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
   });
 });
 

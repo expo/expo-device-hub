@@ -611,12 +611,23 @@ serve-emu --avd Pixel_8 --mic-audio ~/fixtures/voice.wav --mic-loop
 curl "$BASE/api/microphone"
 curl -X POST "$BASE/api/microphone/audio?loop=true&label=voice" \
   --data-binary @voice.wav
+curl -X PATCH "$BASE/api/microphone/audio?loop=false"
+curl -X POST "$BASE/api/microphone/replay"
 curl -X DELETE "$BASE/api/microphone/audio"
 ```
 
 `POST /api/microphone/audio` replaces the current audio. `DELETE` sends
 silence. `GET /api/microphone` reports the state of the injection and the
-audio that plays. WAV files (PCM or float) always work. Other formats need
+audio that plays.
+
+When an audio file without `loop` reaches its end, the microphone sends
+silence, but the file stays loaded and its status shows `finished: true`.
+`POST /api/microphone/replay` plays the loaded file again from its start, and
+an optional `?loop=true|false` sets its loop flag. `PATCH
+/api/microphone/audio?loop=true|false` changes the loop flag without a new
+upload; a finished file that starts to loop plays again from its start. Both
+return `409` when no audio file is loaded (for example after `DELETE`) and
+`400` for a bad `loop` value. WAV files (PCM or float) always work. Other formats need
 `ffmpeg` (or `SERVE_EMU_FFMPEG`), or `afconvert` on macOS. serve-emu converts
 all audio to 44.1 kHz mono. An upload can be at most 50 MB; pass a longer file
 to `--mic-audio`. Audio can be at most 10 minutes long; longer audio returns
