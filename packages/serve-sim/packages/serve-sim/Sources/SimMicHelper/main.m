@@ -38,6 +38,8 @@
 #define SIMMIC_READER_ACTIVE_NS        200000000ULL // wake armed file if a reader pulled within 200 ms
 #define SIMMIC_READER_IDLE_NS          250000000ULL // pause file after 250 ms without reader pulls
 #define SIMMIC_MAX_PACE_LAG_NS         200000000ULL // re-anchor after >200 ms stall
+#define SIMMIC_EOF_PAD_FRAMES          6144u   // 128 ms zero tail so readers clear 40 ms priming + lookahead
+#define SIMMIC_EOF_DRAIN_EXTRA_FRAMES  2880u   // +60 ms extra drain window for final reader callback
 #define SIMMIC_STREAM_IDLE_NS          (2ULL * NSEC_PER_SEC)
 #define SIMMIC_JITTER_CAPACITY_FRAMES  12000u  // 250 ms at 48 kHz
 #define SIMMIC_JITTER_PREFILL_FRAMES   1440u   // 30 ms prefill at 48 kHz
@@ -582,10 +584,23 @@ static void RunFileLoop(SimMicFileContext *ctx) {
 
                 if (status == AVAudioConverterOutputStatus_EndOfStream ||
                     ((eof || status == AVAudioConverterOutputStatus_InputRanDry) && n == 0)) {
-                    // Let readers finish draining the buffered opening burst before clearing active.
-                    if (burstWritten > 0 && !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
-                        uint64_t drainFrames =
+                    // Publish zero padding past file EOF so readers can always satisfy their
+                    // 40 ms priming cushion and interpolation lookahead (even on clips < 40 ms
+                    // and on the final callback of longer clips), then allow drain time before
+                    // clearing active.
+                    if (publishedActive && !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                        memset(pcm, 0, sizeof(pcm));
+                        uint32_t padLeft = SIMMIC_EOF_PAD_FRAMES;
+                        while (padLeft > 0 &&
+                               !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                            uint32_t chunk =
+                                padLeft > SIMMIC_CHUNK_FRAMES ? SIMMIC_CHUNK_FRAMES : padLeft;
+                            WriteRingFrames(header, pcm, chunk);
+                            padLeft -= chunk;
+                        }
+                        uint64_t burstDrain =
                             burstWritten > SIMMIC_PLAY_BURST_FRAMES ? SIMMIC_PLAY_BURST_FRAMES : burstWritten;
+                        uint64_t drainFrames = burstDrain + SIMMIC_EOF_DRAIN_EXTRA_FRAMES;
                         uint64_t drainNs =
                             (uint64_t)(((__uint128_t)drainFrames * NSEC_PER_SEC) / SIMMIC_SAMPLE_RATE);
                         SleepUntilNs(NowNs() + drainNs, &ctx->cancelled);
