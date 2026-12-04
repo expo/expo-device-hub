@@ -479,6 +479,21 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
   Record(@"movie-raw", [self tagged:[NSString stringWithFormat:@"%.0fx%.0f", track.naturalSize.width,
       track.naturalSize.height]]);
   Record(@"movie-duration", CMTimeGetSeconds(asset.duration) >= 0.5 ? @"long" : @"short");
+  // How many frames the movie holds and over how long, so a test can see dropped frames.
+  AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:NULL];
+  AVAssetReaderTrackOutput *samples = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track
+                                                                                outputSettings:nil];
+  if (reader && [reader canAddOutput:samples]) {
+    [reader addOutput:samples];
+    long frames = 0;
+    if ([reader startReading]) {
+      for (CMSampleBufferRef sample; (sample = [samples copyNextSampleBuffer]); CFRelease(sample)) {
+        if (CMSampleBufferGetNumSamples(sample) > 0) frames++;
+      }
+    }
+    Record(@"movie-frames", [self tagged:[NSString stringWithFormat:@"%ld %.2f", frames,
+        CMTimeGetSeconds(track.timeRange.duration)]]);
+  }
   AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
   generator.appliesPreferredTrackTransform = YES;
   NSError *frameError = nil;
@@ -895,6 +910,13 @@ static void RecordCameraDiscovery(void) {
     [self.slowOutput setSampleBufferDelegate:self.slowRecorder
                                        queue:dispatch_queue_create("fixture.slow-frames", DISPATCH_QUEUE_SERIAL)];
     [session addOutput:self.slowOutput];
+    // -ServeSimFixtureAngle turns the slow output too, so it shares a frame pool with the others.
+    NSString *slowAngle = FixtureArgument(@"-ServeSimFixtureAngle");
+    if (slowAngle) {
+      if (@available(iOS 17.0, *)) {
+        [self.slowOutput connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = slowAngle.doubleValue;
+      }
+    }
     __block id lastContents = nil;
     __block NSInteger ticks = 0;
     __block NSInteger lastSlow = 0;
