@@ -176,6 +176,26 @@ test("a failed install removes the staged upload and still closes its connection
   expect(sockets[0]!.closed).toBe(true);
 });
 
+test("an app that installs but does not open rejects, and the exported text says Installed", async () => {
+  // Imported from the package entry, as an outside consumer would.
+  const { APP_NOT_OPENED, describeUploadError } = await import("../index");
+  fakeHost({ stdout: "", stderr: `${APP_NOT_OPENED}\nsimctl launch failed`, exitCode: 1 });
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  const error = await backend
+    .installFile(new File(["x"], "App.tgz"), () => {})
+    .then(
+      () => null,
+      (reason: Error) => reason,
+    );
+  expect(error?.message).toStartWith(APP_NOT_OPENED);
+  expect(describeUploadError("App.tgz", "app", error!.message)).toEqual({
+    title: "Installed App.tgz",
+    body: "The app did not open. Open it from the Home Screen.",
+    details: "simctl launch failed",
+  });
+  await wait(30);
+});
+
 test("folder installs pack with the given Worker factory", async () => {
   const { sockets } = fakeHost();
   const started: string[] = [];
