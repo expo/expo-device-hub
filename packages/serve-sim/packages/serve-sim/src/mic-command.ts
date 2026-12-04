@@ -19,6 +19,7 @@ const SWITCH_USAGE =
 
 const HELP = `Usage: serve-sim mic enable [-d udid] [--file <path> [--loop] | --stream] [--build]
        serve-sim mic switch <silence|file|stream> [path] [--loop] [-d udid]
+       serve-sim mic play [-d udid]
        serve-sim mic status [-d udid]
        serve-sim mic disable [-d udid]
 
@@ -27,6 +28,10 @@ session arms the microphone before apps start. Start the session before opening
 apps so they carry the capability loader. Enable, disable, and source changes
 never restart apps or change microphone permissions. Disable stops the feed:
 apps that carry the microphone record silence until the next enable.
+
+File sources arm at frame 0 and begin playing automatically when an app starts
+recording (pausing when recording stops and resuming where they left off). Use
+\`serve-sim mic play\` to start or replay the loaded file from frame 0 immediately.
 
 The host microphone is never used. Sources are silence, a file, or a stream.
 
@@ -42,12 +47,13 @@ Other:
 
 Examples:
   serve-sim mic enable                               # silence
-  serve-sim mic enable --file ~/Music/speech.wav     # play a file once
+  serve-sim mic enable --file ~/Music/speech.wav     # arm file, play on record
   serve-sim mic enable --file ~/Music/tone.wav --loop
   serve-sim mic enable --stream                      # audio that a client sends
   serve-sim mic switch silence                       # hot-swap to silence
   serve-sim mic switch ~/Music/speech.wav --loop     # hot-swap to a file
-  serve-sim mic status                               # JSON: alive, source, hookHealth
+  serve-sim mic play                                 # start or replay loaded file
+  serve-sim mic status                               # JSON: alive, source, playbackState, hookHealth
   serve-sim mic disable`;
 
 function fail(message: string): never {
@@ -188,6 +194,30 @@ export async function mic(args: string[], globalQuiet = false) {
     return;
   }
 
+  // `serve-sim mic play [-d udid]` — start or replay the loaded audio file immediately from frame 0.
+  if (filtered[0] === "play") {
+    if (filtered.length > 1 || fileFlag || stream || loop || forceBuild) {
+      fail("Usage: serve-sim mic play [-d udid] [--quiet]");
+    }
+    const udid = targetDevice() ?? fail("No booted simulator.");
+    if (!isMicHelperAlive(udid)) {
+      fail("mic helper not running for this device — run `serve-sim mic enable` first.");
+    }
+    let reply: MicHelperReply;
+    try {
+      reply = await sendMicHelperCommand(udid, { action: "play" });
+    } catch (error) {
+      fail(`play failed: ${errorMessage(error)}`);
+    }
+    if (!reply.ok) fail(`play failed: ${reply.error ?? "?"}`);
+    if (quiet) console.log(JSON.stringify({ ...reply, udid }));
+    else {
+      const target = reply.arg ?? "audio file";
+      console.log(`Playing ${target} on ${udid}${reply.loop ? " (loop)" : ""}`);
+    }
+    return;
+  }
+
   // `serve-sim mic status [-d udid]` — JSON probe for scripts and humans.
   // The preview UI reads the same shared implementation through middleware.
   if (filtered[0] === "status") {
@@ -207,7 +237,7 @@ export async function mic(args: string[], globalQuiet = false) {
   if (filtered.length !== 1 || filtered[0] !== "enable") {
     const what = filtered.length === 1 ? ` '${filtered[0]}'` : "";
     fail(
-      `Unknown mic command${what}. Use enable, disable, switch, or status. ` +
+      `Unknown mic command${what}. Use enable, disable, switch, play, or status. ` +
         "`mic enable [-d udid] [--file path]` enables the device-wide microphone.",
     );
   }

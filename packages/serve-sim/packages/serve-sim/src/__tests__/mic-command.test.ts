@@ -89,6 +89,7 @@ describe("mic CLI usage", () => {
       const help = stdout.join("\n");
       expect(help).toContain("Usage: serve-sim mic enable");
       expect(help).toContain("serve-sim mic switch <silence|file|stream>");
+      expect(help).toContain("serve-sim mic play");
       expect(help).toContain("serve-sim mic status");
       expect(help).toContain("serve-sim mic disable");
       expect(help).not.toMatch(/webcam|--host/i);
@@ -107,7 +108,7 @@ describe("mic CLI usage", () => {
 
     // A bare `mic` never enables anything.
     expect(await runMic([])).toBe(1);
-    expect(stderr.join("\n")).toContain("Use enable, disable, switch, or status");
+    expect(stderr.join("\n")).toContain("Use enable, disable, switch, play, or status");
 
     for (const option of ["--webcam", "--microphone", "--host", "--mirror"]) {
       expect(await runMic(["enable", option])).toBe(1);
@@ -121,7 +122,7 @@ describe("mic CLI usage", () => {
     expect(await runMic(["status"])).toBe(0);
     expect(JSON.parse(stdout[0]!)).toEqual({ alive: false, error: "no booted simulator" });
 
-    for (const args of [["disable"], ["switch", "silence"], ["enable"]]) {
+    for (const args of [["disable"], ["switch", "silence"], ["play"], ["enable"]]) {
       expect(await runMic(args)).toBe(1);
       expect(stderr.join("\n")).toContain("No booted simulator");
     }
@@ -374,6 +375,64 @@ describe("mic switch", () => {
     send.mockRejectedValue(new Error("helper timeout"));
     expect(await runMic(["switch", "stream"], true)).toBe(1);
     expect(stderr).toEqual(["switch failed: helper timeout"]);
+  });
+});
+
+describe("mic play", () => {
+  test("requires a running helper and rejects extra arguments or flags", async () => {
+    expect(await runMic(["play"])).toBe(1);
+    expect(stderr).toEqual([
+      "mic helper not running for this device — run `serve-sim mic enable` first.",
+    ]);
+
+    const send = helperRunning();
+    for (const args of [
+      ["play", "extra"],
+      ["play", "--loop"],
+      ["play", "--stream"],
+      ["play", "--file", audioFile()],
+    ]) {
+      expect(await runMic(args)).toBe(1);
+      expect(stderr.join("\n")).toContain("Usage: serve-sim mic play");
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("sends action=play and prints readable or quiet JSON output", async () => {
+    const file = audioFile();
+    const send = helperRunning({
+      ok: true,
+      source: "file",
+      playbackState: "playing",
+      connected: true,
+      arg: file,
+      loop: false,
+    });
+
+    expect(await runMic(["play", "-d", UDID], true)).toBe(0);
+    expect(send.mock.calls).toEqual([[UDID, { action: "play" }]]);
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({
+      ok: true,
+      source: "file",
+      playbackState: "playing",
+      connected: true,
+      arg: file,
+      loop: false,
+      udid: UDID,
+    });
+
+    expect(await runMic(["play"])).toBe(0);
+    expect(stdout).toEqual([`Playing ${file} on ${UDID}`]);
+  });
+
+  test("reports rejected play and transport errors", async () => {
+    const send = helperRunning({ ok: false, error: "Select an audio file before playing." });
+    expect(await runMic(["play"], true)).toBe(1);
+    expect(stderr).toEqual(["play failed: Select an audio file before playing."]);
+
+    send.mockRejectedValue(new Error("helper timeout"));
+    expect(await runMic(["play"], true)).toBe(1);
+    expect(stderr).toEqual(["play failed: helper timeout"]);
   });
 });
 
