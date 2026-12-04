@@ -52,7 +52,8 @@ static NSError *SimCamMovieError(NSInteger code, BOOL finished, NSString *descri
 - (instancetype)initWithOutput:(AVCaptureMovieFileOutput *)output
                            url:(NSURL *)url
                       delegate:(id<AVCaptureFileOutputRecordingDelegate>)delegate;
-- (void)start;
+// `previous` is the recording that this one replaces, or nil.
+- (void)startAfter:(SimCamMovieRecording *)previous;
 - (void)stopWithCode:(NSInteger)code;
 - (void)setPaused:(BOOL)paused;
 @property (atomic, readonly) BOOL finished;
@@ -122,9 +123,11 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
     return CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), _pausedTotal);
 }
 
-- (void)start {
+- (void)startAfter:(SimCamMovieRecording *)previous {
     _keepAlive = self;
-    if ([NSFileManager.defaultManager fileExistsAtPath:_url.path]) {
+    // The recording it replaces makes its file at its first frame, so compare the URLs too.
+    BOOL sameAsPrevious = [previous.url.URLByStandardizingPath isEqual:_url.URLByStandardizingPath];
+    if (sameAsPrevious || [NSFileManager.defaultManager fileExistsAtPath:_url.path]) {
         [self finishWithError:SimCamMovieError(AVErrorFileAlreadyExists, NO, @"The file already exists.")];
         return;
     }
@@ -319,16 +322,17 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         [self simcam_startRecordingToOutputFileURL:url recordingDelegate:delegate];
         return;
     }
-    if (SimCamActiveRecording(self)) {
-        [NSException raise:NSInvalidArgumentException format:@"Already recording"];
-    }
     if (!url || !delegate) {
         [NSException raise:NSInvalidArgumentException format:@"A recording needs a file URL and a delegate"];
     }
+    // Like AVFoundation, a new URL during a recording finishes the current file and records to the
+    // new one. The current recording keeps itself alive until its delegate hears didFinish.
+    SimCamMovieRecording *previous = SimCamActiveRecording(self);
+    [previous stopWithCode:0];
     SimCamMovieRecording *r = [[SimCamMovieRecording alloc] initWithOutput:self url:url delegate:delegate];
     [r setQueueSpecific];
     objc_setAssociatedObject(self, &kSimCamMovieRecordingKey, r, OBJC_ASSOCIATION_RETAIN);
-    [r start];
+    [r startAfter:previous];
 }
 - (void)simcam_stopRecording {
     SimCamMovieRecording *r = SimCamActiveRecording(self);
