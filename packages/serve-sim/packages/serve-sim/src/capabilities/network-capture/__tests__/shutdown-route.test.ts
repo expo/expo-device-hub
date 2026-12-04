@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 
-import { freePortAsync, installShims, UDID, useTempStateDir } from "../../__tests__/helpers";
+import { freePortAsync, installShims, UDID, useTempStateDir } from "../../../__tests__/helpers";
 import { readFileSync } from "node:fs";
-import { simMiddleware, retryPendingCaptureCleanup } from "../../middleware";
-import { servePreview, type PreviewServer } from "../../runtime";
+import { simMiddleware, retryPendingCaptureCleanup } from "../../../middleware";
+import { servePreview, type PreviewServer } from "../../../runtime";
 import { captureRuntime } from "../runtime";
 
 let port: number;
@@ -14,7 +14,7 @@ let stateDir: ReturnType<typeof useTempStateDir>;
 beforeAll(async () => {
   shims = installShims({
     xcrun: readFileSync(
-      new URL("../../__tests__/fixtures/grid-shutdown-xcrun.cjs", import.meta.url),
+      new URL("../../../__tests__/fixtures/grid-shutdown-xcrun.cjs", import.meta.url),
       "utf8",
     ),
   });
