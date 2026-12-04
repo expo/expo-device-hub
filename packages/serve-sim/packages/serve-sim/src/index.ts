@@ -20,12 +20,11 @@ import {
   mkdirSync,
   openSync,
   closeSync,
-  readSync,
   readFileSync,
   unlinkSync,
   writeFileSync,
 } from "fs";
-import { createHash, randomBytes } from "crypto";
+import { randomBytes } from "crypto";
 import { networkInterfaces, tmpdir } from "os";
 import { extname, join, resolve } from "path";
 import WebSocket from "ws";
@@ -49,7 +48,7 @@ import { textToKeyEvents, UnsupportedCharacterError, sendKeyEventsToWs } from ".
 import { logBufferCache } from "./log-buffer";
 import { foregroundTracker } from "./foreground-tracker";
 import { crashRuntime } from "./crash/runtime";
-import { dirnameOf, sleepSync, isPortFree, servePreview } from "./runtime";
+import { dirnameOf, isPortFree, servePreview } from "./runtime";
 import { isLoopbackHost } from "./middleware-utils";
 import { runRecordingShutdown, runShutdownSteps } from "./shutdown-budget";
 import { launchAppAsync } from "./launch-app";
@@ -91,14 +90,20 @@ import { formatEventLogLine } from "./event-log-format";
 import {
   cameraStateDir as simcamStateDir,
   cameraHelperBundlesFile as helperBundlesFile,
-  cameraHelperPidFile as helperPidFile,
-  cameraHelperSocketFile as helperSocketFile,
   isCameraHelperAlive as isHelperAlive,
   readCameraStatus,
   stopCameraHelper,
   readInjectedCameraBundles as readInjectedBundles,
   sendCameraHelperCommand as sendHelperCommand,
 } from "./camera-helper";
+import { detectMediaKind, resolveSourceArg, type ResolvedSource } from "./camera-media";
+import {
+  buildCameraDylib,
+  buildCameraHelper,
+  ensureHelperWithSource,
+  locateCameraDylib,
+  locateCameraHelper,
+} from "./camera-runtime";
 import { parseIceUrlList, streamHelperArgs, streamSettingsEqual } from "./stream-runtime-args";
 import {
   MAX_MJPEG_STREAM_FPS,
@@ -420,15 +425,6 @@ function readDeviceNamesByUdid(): Map<string, string> {
     }
   } catch {}
   return names;
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function getLocalNetworkIP(): string | null {
@@ -1189,255 +1185,12 @@ async function softwareKeyboard(deviceArg?: string) {
 
 // ─── Camera injection ───
 
-/**
- * Resolve the path to the SimCameraInjector dylib. The dev/source layout
- * places it under packages/serve-sim/dist/simcam/; the published npm tarball
- * ships the same file at <package>/dist/simcam/.
- */
-function locateCameraDylib(): string | null {
-  const candidates = [
-    join(__dirname, "..", "dist", "simcam", "libSimCameraInjector.dylib"),
-    join(__dirname, "simcam", "libSimCameraInjector.dylib"),
-    join(__dirname, "..", "Sources", "SimCameraInjector", "build", "libSimCameraInjector.dylib"),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return resolve(p);
-  }
-  return null;
-}
-
-function buildCameraDylib(): string {
-  const buildScript = join(__dirname, "..", "Sources", "SimCameraInjector", "build.sh");
-  if (!existsSync(buildScript)) {
-    throw new Error(
-      "SimCameraInjector source not found — this build of serve-sim does not " +
-        "include camera support sources. Reinstall from a recent release.",
-    );
-  }
-  console.error("[serve-sim] building libSimCameraInjector.dylib (one-time)…");
-  execSync(`bash "${buildScript}"`, { stdio: "inherit" });
-  const out = locateCameraDylib();
-  if (!out) throw new Error("Build succeeded but dylib not found.");
-  return out;
-}
-
-function locateCameraHelper(): string | null {
-  const candidates = [
-    join(__dirname, "..", "dist", "simcam", "serve-sim-camera-helper"),
-    join(__dirname, "simcam", "serve-sim-camera-helper"),
-  ];
-  for (const p of candidates) if (existsSync(p)) return resolve(p);
-  return null;
-}
-
-function buildCameraHelper(): string {
-  const buildScript = join(__dirname, "..", "Sources", "SimCameraHelper", "build.sh");
-  if (!existsSync(buildScript)) {
-    throw new Error(
-      "SimCameraHelper source not found — webcam support requires building " +
-        "from a checkout that includes Sources/SimCameraHelper.",
-    );
-  }
-  console.error("[serve-sim] building serve-sim-camera-helper (one-time)…");
-  execSync(`bash "${buildScript}"`, { stdio: "inherit" });
-  const out = locateCameraHelper();
-  if (!out) throw new Error("Build succeeded but helper binary not found.");
-  return out;
-}
-
-function shmNameForUdid(udid: string): string {
-  // POSIX shm names on macOS have a 31-char limit. Hash the UDID short.
-  const short = createHash("sha1").update(udid).digest("hex").slice(0, 8);
-  return `/serve-sim-cam-${short}`;
-}
-
 function recordInjectedBundle(udid: string, bundleId: string, helperPid: number): void {
   const existing = readInjectedBundles(udid);
   const bundleIds = existing.includes(bundleId) ? existing : [...existing, bundleId];
   const next = { helperPid, bundleIds };
   mkdirSync(simcamStateDir(), { recursive: true });
   writeFileSync(helperBundlesFile(udid), JSON.stringify(next));
-}
-
-function clearInjectedBundles(udid: string): void {
-  try {
-    unlinkSync(helperBundlesFile(udid));
-  } catch {}
-}
-
-function spawnCameraHelper(args: {
-  udid: string;
-  helperBin: string;
-  shmName: string;
-  socketPath: string;
-  source: CamSourceKind;
-  arg?: string;
-  width?: number;
-  height?: number;
-}): number {
-  const camDir = simcamStateDir();
-  mkdirSync(camDir, { recursive: true });
-  const logPath = join(camDir, `${args.udid}.log`);
-  const out = openSync(logPath, "a");
-  const argv = ["--shm", args.shmName, "--socket", args.socketPath, "--source", args.source];
-  if (args.arg) argv.push("--arg", args.arg);
-  if (args.width) argv.push("--width", String(args.width));
-  if (args.height) argv.push("--height", String(args.height));
-  const child = nodeSpawn(args.helperBin, argv, {
-    detached: true,
-    stdio: ["ignore", out, out],
-  });
-  child.unref();
-  closeSync(out);
-  if (!child.pid) throw new Error("failed to spawn camera helper");
-  writeFileSync(helperPidFile(args.udid), String(child.pid));
-  clearInjectedBundles(args.udid);
-  // Wait briefly until the helper has populated the shm header AND the
-  // control socket is listening (proves it's healthy and ready for switch).
-  const start = Date.now();
-  while (Date.now() - start < 3000) {
-    if (!isProcessAlive(child.pid)) {
-      throw new Error(`camera helper exited early — see log at ${logPath}`);
-    }
-    if (existsSync(args.socketPath)) break;
-    sleepSync(50);
-  }
-  return child.pid;
-}
-
-type CamSourceKind = "placeholder" | "webcam" | "image" | "video";
-
-interface ResolvedSource {
-  kind: CamSourceKind;
-  arg?: string;
-}
-
-// Tell image/video apart from a path. We sniff the file's magic bytes
-// rather than trusting the extension because:
-//   1) the file may have arrived via the in-page drop zone, where it
-//      lands at /tmp/<uuid> with no meaningful suffix; and
-//   2) callers pass real-world paths like .heic / .mov / .gif that
-//      shouldn't need a separate flag in the CLI surface.
-const VIDEO_EXTS = new Set([
-  "mp4",
-  "m4v",
-  "mov",
-  "qt",
-  "avi",
-  "mkv",
-  "webm",
-  "mpg",
-  "mpeg",
-  "3gp",
-  "3g2",
-  "ts",
-  "wmv",
-]);
-const IMAGE_EXTS = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "heic",
-  "heif",
-  "webp",
-  "bmp",
-  "tif",
-  "tiff",
-]);
-
-function detectMediaKind(filePath: string): "image" | "video" | null {
-  const ext = filePath.toLowerCase().split(".").pop() ?? "";
-  if (VIDEO_EXTS.has(ext)) return "video";
-  if (IMAGE_EXTS.has(ext)) return "image";
-
-  // Magic-byte sniff — covers files renamed without an extension, plus
-  // common containers we didn't enumerate above. Read a 16-byte header.
-  let header: Buffer;
-  try {
-    const fd = openSync(filePath, "r");
-    header = Buffer.alloc(16);
-    readSync(fd, header, 0, header.length, 0);
-    closeSync(fd);
-  } catch {
-    return null;
-  }
-
-  // ISO base media: bytes 4..8 are an "ftyp" box. Catches mp4/mov/m4v/3gp.
-  if (header.length >= 8 && header.slice(4, 8).toString("ascii") === "ftyp") {
-    return "video";
-  }
-  // RIFF (WebP / AVI). WEBP / AVI distinguishes via bytes 8..12.
-  if (header.slice(0, 4).toString("ascii") === "RIFF" && header.length >= 12) {
-    const tag = header.slice(8, 12).toString("ascii");
-    if (tag === "AVI ") return "video";
-    if (tag === "WEBP") return "image";
-  }
-  // Matroska / WebM EBML.
-  if (header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
-    return "video";
-  }
-  // PNG.
-  if (header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
-    return "image";
-  }
-  // JPEG.
-  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return "image";
-  // GIF.
-  if (header.slice(0, 6).toString("ascii").startsWith("GIF8")) return "image";
-  // BMP.
-  if (header[0] === 0x42 && header[1] === 0x4d) return "image";
-  return null;
-}
-
-function resolveSourceArg(opts: { file?: string; webcam?: string | true }): ResolvedSource {
-  if (opts.file) {
-    const abs = resolve(opts.file);
-    const kind = detectMediaKind(abs);
-    if (!kind) {
-      throw new Error(`Could not detect image/video type for: ${abs}`);
-    }
-    return { kind, arg: abs };
-  }
-  if (opts.webcam) {
-    return { kind: "webcam", arg: typeof opts.webcam === "string" ? opts.webcam : undefined };
-  }
-  return { kind: "placeholder" };
-}
-
-async function ensureHelperWithSource(opts: {
-  udid: string;
-  source: ResolvedSource;
-  forceBuild: boolean;
-}): Promise<{ helperPid: number | null; shmName: string; relaunched: boolean }> {
-  const shmName = shmNameForUdid(opts.udid);
-  const sockPath = helperSocketFile(opts.udid);
-  if (isHelperAlive(opts.udid)) {
-    // Hot-swap source via control socket — no relaunch needed.
-    const reply = await sendHelperCommand(opts.udid, {
-      action: "switch",
-      source: opts.source.kind,
-      arg: opts.source.arg,
-    });
-    if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
-    return {
-      helperPid: Number(readFileSync(helperPidFile(opts.udid), "utf-8").trim()),
-      shmName,
-      relaunched: false,
-    };
-  }
-  // Need to start a fresh helper. Pre-emptively reap any stale state.
-  stopCameraHelper(opts.udid);
-  const helper = (!opts.forceBuild && locateCameraHelper()) || buildCameraHelper();
-  const pid = spawnCameraHelper({
-    udid: opts.udid,
-    helperBin: helper,
-    shmName,
-    socketPath: sockPath,
-    source: opts.source.kind,
-    arg: opts.source.arg,
-  });
-  return { helperPid: pid, shmName, relaunched: true };
 }
 
 /**
