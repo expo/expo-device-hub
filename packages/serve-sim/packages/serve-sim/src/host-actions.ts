@@ -350,6 +350,9 @@ const ACTION_SCHEMAS = {
     uploadWhen: { source: "file" },
     keepUpload: true,
   }),
+  "mic.play": z.object({ udid: Device }).meta({
+    description: "Start or replay the loaded simulator microphone audio file from the beginning.",
+  }),
   "mic.disable": z.object({ udid: Device }).meta({
     description: "Stop the simulated microphone feed for the device.",
   }),
@@ -803,6 +806,10 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
         p.udid,
         "--quiet",
       ]);
+    }
+    case "mic.play": {
+      const p = parseParams(action, raw);
+      return serveSim(["mic", "play", "-d", p.udid, "--quiet"]);
     }
     case "mic.disable": {
       const p = parseParams(action, raw);
