@@ -88,7 +88,7 @@ import { useGridDevices } from "./hooks/use-grid-devices";
 import { useStreamSettings } from "./hooks/use-stream-settings";
 import type { DeviceKitChromeDescriptor } from "./utils/grid";
 import { avccFallbackReducer, initialAvccFallback, AVCC_FRAME_TIMEOUT_MS } from "./avcc-fallback";
-import { fileExtension } from "./utils/drop";
+import { UNSUPPORTED_DROP } from "./utils/upload-error";
 import { openHostEventStream, runHostAction } from "../socket/client-control";
 import { hidUsageForCode } from "./utils/hid";
 import { keydownForward, shiftedCharacter } from "./utils/mobile-keyboard";
@@ -1670,17 +1670,17 @@ function AppWithConfig({
   const screenshot = useScreenshotToast(config.device);
   const mediaDrop = useMediaDrop({
     udid: config.device,
-    enabled: streaming,
+    // Uploads and installs use the action channel, not the video. Gating on `streaming` dropped
+    // files silently whenever the view showed Connecting..., such as during a reconnect or the
+    // H.264-to-JPEG fallback.
+    enabled: Boolean(config.device),
     onUploadStart: uploads.add,
     onUploadProgress: uploads.setProgress,
     onUploadEnd: (id, ok, message) =>
       uploads.update(id, { status: ok ? "success" : "error", message }),
     onUnsupported: (file) => {
       const id = uploads.add(file.name, "media");
-      uploads.update(id, {
-        status: "error",
-        message: `Unsupported: ${file.type || fileExtension(file)}`,
-      });
+      uploads.update(id, { status: "error", message: UNSUPPORTED_DROP });
     },
     onHostPathDrop: screenshot.dismiss,
   });

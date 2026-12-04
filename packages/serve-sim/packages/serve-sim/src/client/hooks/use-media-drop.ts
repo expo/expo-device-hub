@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import {
   type DropKind,
   addHostMediaToPhotos,
@@ -7,12 +7,12 @@ import {
   uploadDroppedFile,
   uploadDroppedAppFolder,
 } from "../utils/drop";
-import { APP_FOLDER_GUIDANCE } from "../utils/app-drop-folder";
+import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "../utils/app-drop-folder";
 
 import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "../../app-install-format";
 
 type UploadCallbacks = {
-  onUploadStart: (name: string, kind: DropKind) => string;
+  onUploadStart: (name: string, kind: DropKind, queued?: boolean) => string;
   onUploadProgress: (id: string, progress: number | null) => void;
   onUploadEnd: (id: string, ok: boolean, message?: string) => void;
 };
@@ -49,7 +49,7 @@ export function useMediaDrop({
 }: {
   udid: string | undefined;
   enabled: boolean;
-  onUploadStart: (name: string, kind: DropKind) => string;
+  onUploadStart: (name: string, kind: DropKind, queued?: boolean) => string;
   onUploadProgress: (id: string, progress: number | null) => void;
   onUploadEnd: (id: string, ok: boolean, message?: string) => void;
   onUnsupported: (file: File) => void;
@@ -58,6 +58,25 @@ export function useMediaDrop({
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCountRef = useRef(0);
   const folderQueueRef = useRef(Promise.resolve());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    // A file released outside the device (on a toast, the toolbar or the padding) would make
+    // the browser open it and unload the preview. React handlers run first, so this sees only
+    // drags that no drop target took.
+    const cancel = (event: globalThis.DragEvent) => {
+      if (event.defaultPrevented || !event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+      // The "not allowed" cursor; the browser then does not fire the drop.
+      if (event.type === "dragover") event.dataTransfer.dropEffect = "none";
+    };
+    window.addEventListener("dragover", cancel);
+    window.addEventListener("drop", cancel);
+    return () => {
+      window.removeEventListener("dragover", cancel);
+      window.removeEventListener("drop", cancel);
+    };
+  }, []);
 
   const handleDrop = useCallback(
     async (e: DragEvent) => {
@@ -93,10 +112,20 @@ export function useMediaDrop({
       for (const [index, file] of files.entries()) {
         const entry = entries[index];
         if (entry?.isDirectory || /\.app$/i.test(file.name)) {
-          const id = onUploadStart(file.name, "app");
+          if (!entry?.isDirectory || !/\.app$/i.test(entry.name)) {
+            const id = onUploadStart(file.name, "app");
+            // A folder without .app is not an app; a .app without a folder entry cannot be read.
+            onUploadEnd(
+              id,
+              false,
+              entry?.isDirectory ? APP_FOLDER_GUIDANCE : APP_FOLDER_UNREADABLE,
+            );
+            continue;
+          }
+          const id = onUploadStart(file.name, "app", true);
           const upload = async () => {
             try {
-              if (!entry?.isDirectory) throw new Error(APP_FOLDER_GUIDANCE);
+              onUploadProgress(id, 0);
               await uploadDroppedAppFolder(entry, udid, (p) => onUploadProgress(id, p));
               onUploadEnd(id, true);
             } catch (error) {

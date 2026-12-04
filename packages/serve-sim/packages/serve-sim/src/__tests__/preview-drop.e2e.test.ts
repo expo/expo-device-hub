@@ -36,6 +36,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
   let root: string;
   let env: NodeJS.ProcessEnv;
   let browser: Awaited<ReturnType<typeof startTestBrowser>>;
+  let previewUrl: string;
   const sent: Array<{ id: number; action: string; params: Record<string, unknown> }> = [];
   const replies = new Map<number, { exitCode?: number; stderr?: string }>();
 
@@ -85,6 +86,10 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
   }
 
   async function dropPaths(paths: string[]) {
+    // Errors now remain until dismissed; each scenario starts with a clear drop target.
+    await browser.cdp.evaluate(
+      "document.querySelectorAll('[aria-label=\"Dismiss upload error\"]').forEach(button => button.click())",
+    );
     sent.length = 0;
     replies.clear();
     const point = await browser.cdp.evaluate<{ x: number; y: number }>(`(() => {
@@ -103,7 +108,8 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
         await until(
           () =>
             browser.cdp.evaluate<boolean>(
-              "document.body.textContent.includes('Drop media or a Simulator app')",
+              // #root, not body: the inline bundle <script> in body holds this text too.
+              "document.getElementById('root').textContent.includes('Drop media or a Simulator app')",
             ),
           "Preview did not show the Simulator app drop label",
         );
@@ -188,7 +194,12 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       }
     };
     await browser.cdp.send("Network.enable");
-    await browser.cdp.send("Page.navigate", { url: state.url });
+    previewUrl = state.url;
+    await openStreamingPreview();
+  }, 180000);
+
+  async function openStreamingPreview() {
+    await browser.cdp.send("Page.navigate", { url: previewUrl });
     await until(
       () =>
         browser.cdp.evaluate<boolean>(
@@ -197,7 +208,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       "Preview did not enable streamed-device controls",
       60000,
     );
-  }, 180000);
+  }
 
   afterAll(async () => {
     try {
@@ -231,16 +242,33 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
     await until(
       () =>
         browser.cdp.evaluate<boolean>(
-          "[...document.querySelectorAll('[data-testid=upload-toast]')].some(el => el.textContent.includes('device-build.ipa:'))",
+          "[...document.querySelectorAll('[data-testid=upload-toast]')].some(el => el.textContent.includes('Cannot install device-build.ipa'))",
         ),
       "Preview did not report the unsupported IPA",
     );
     const message = await browser.cdp.evaluate<string>(
-      "[...document.querySelectorAll('[data-testid=upload-toast]')].find(el => el.textContent.includes('device-build.ipa:'))?.textContent ?? ''",
+      "[...document.querySelectorAll('[data-testid=upload-toast]')].find(el => el.textContent.includes('Cannot install device-build.ipa'))?.textContent ?? ''",
     );
-    expect(message).toContain("Simulator .app bundle or .tar.gz/.tgz archive");
-    expect(message).toContain("Device .ipa builds and .zip archives are not supported");
+    expect(message).toContain(
+      "This is a device build. Drop a Simulator .app folder or a .tar.gz archive.",
+    );
     expect(sent).toEqual([]);
+    const errorStyle = await browser.cdp.evaluate<string>(
+      "getComputedStyle(document.querySelector('[data-testid=upload-toast] p')).whiteSpace",
+    );
+    expect(errorStyle).toBe("normal");
+    // The guidance must still be readable after the old three-second dismissal.
+    await Bun.sleep(3200);
+    expect(
+      await browser.cdp.evaluate<boolean>(
+        "!!document.querySelector('[aria-label=\"Dismiss upload error\"]')",
+      ),
+    ).toBe(true);
+    const screenshot = process.env.SERVE_SIM_DROP_ERROR_SCREENSHOT;
+    if (screenshot) {
+      const result = await browser.cdp.send("Page.captureScreenshot", { format: "png" });
+      writeFileSync(screenshot, Buffer.from(result.data as string, "base64"));
+    }
   }, 60000);
 
   test("a PNG reaches Photos and its staged upload is removed", async () => {
@@ -268,6 +296,44 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
     await removedUpload();
   }, 240000);
 
+  test("a PNG dropped while the preview shows Connecting... still reaches Photos", async () => {
+    // A stream that is reconnecting, or falling back from H.264 to JPEG, shows Connecting...
+    // The upload and import use the action channel, not the video, so the drop still works.
+    await browser.cdp.send("Network.setBlockedURLs", {
+      urls: ["*/stream.avcc*", "*/stream.mjpeg*"],
+    });
+    try {
+      await browser.cdp.send("Page.navigate", { url: previewUrl });
+      await until(
+        () =>
+          browser.cdp.evaluate<boolean>(
+            "document.getElementById('root')?.textContent.includes('Connecting...') ?? false",
+          ),
+        "Preview did not show Connecting... with the stream blocked",
+      );
+      const before = photoCount();
+      const name = `connecting-photo-${crypto.randomUUID()}.png`;
+      await drop([{ name, bytes: PNG }]);
+      // Wait beyond the host's 120s action deadline, as above, so a slow import cannot land in
+      // the next test's Photos count.
+      await until(
+        () => sent.some(({ id, action }) => action === "media.add" && replies.has(id)),
+        "Media import did not complete",
+        130000,
+      );
+      const request = sent.find((message) => message.action === "media.add")!;
+      expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
+      await until(() => photoCount() === before + 1, "Dropped PNG did not reach Simulator Photos");
+      await removedUpload();
+    } finally {
+      await browser.cdp.send("Network.setBlockedURLs", { urls: [] });
+      // A failed recovery must not replace the error that failed the test.
+      await openStreamingPreview().catch((error: unknown) =>
+        console.warn("[drop-e2e] The preview did not stream again:", error),
+      );
+    }
+  }, 240000);
+
   test("a failed media import reports its error and removes the upload", async () => {
     const before = photoCount();
     await drop([{ name: "invalid-photo.png", bytes: Buffer.from("not an image") }]);
@@ -280,7 +346,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
     await until(
       () =>
         browser.cdp.evaluate<boolean>(
-          "[...document.querySelectorAll('[data-testid=upload-toast]')].some(el => el.textContent.includes('invalid-photo.png:'))",
+          "[...document.querySelectorAll('[data-testid=upload-toast]')].some(el => el.textContent.includes('Could not add invalid-photo.png to Photos'))",
         ),
       "Preview hid the media error",
     );
