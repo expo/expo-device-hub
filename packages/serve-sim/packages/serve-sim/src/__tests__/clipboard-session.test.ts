@@ -250,6 +250,20 @@ describe("clipboard session", () => {
     expect(readFileSync(capabilityConfigPath(UDID), "utf8")).toContain(READER);
   });
 
+  test("disposal releases a time-zone record a command made under this session", async () => {
+    const clipboard = createClipboardSession();
+    await clipboard.initialize(UDID);
+    await enableCapabilities(
+      UDID,
+      null,
+      [{ name: "time-zone", dylib: "/time-zone.dylib", scope: "allApps" }],
+      { relaunch: false },
+    );
+    await clipboard.dispose();
+    expect(readLaunchState(UDID)).toBeNull();
+    expect(existsSync(capabilityConfigPath(UDID))).toBe(false);
+  });
+
   test("disposal waits for pending initialization before withdrawing it", async () => {
     let proceed!: () => void;
     const blocked = new Promise<void>((resolve) => {
