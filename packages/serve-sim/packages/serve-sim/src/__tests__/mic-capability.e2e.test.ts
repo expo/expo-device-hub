@@ -83,6 +83,39 @@ function tone(hz: number): string {
 const wav1000 = tone(1000);
 const wav660 = tone(660);
 
+/** Two-segment 44.1 kHz mono WAV for verifying frame-0 trigger and pause/resume position. */
+function twoTone(firstHz: number, firstSec: number, secondHz: number, secondSec: number): string {
+  const rate = 44_100;
+  const firstFrames = Math.round(rate * firstSec);
+  const secondFrames = Math.round(rate * secondSec);
+  const frames = firstFrames + secondFrames;
+  const wav = Buffer.alloc(44 + frames * 2);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + frames * 2, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(frames * 2, 40);
+  for (let i = 0; i < frames; i++) {
+    const hz = i < firstFrames ? firstHz : secondHz;
+    const sampleIdx = i < firstFrames ? i : i - firstFrames;
+    wav.writeInt16LE(
+      Math.round(0.5 * 32767 * Math.sin((2 * Math.PI * hz * sampleIdx) / rate)),
+      44 + i * 2,
+    );
+  }
+  const path = join(scratch, `two-tone-${firstHz}-${secondHz}.wav`);
+  writeFileSync(path, wav);
+  return path;
+}
+const wavTwoTone = twoTone(1000, 1.8, 500, 3.0);
+
 // get_app_container blocks for ~0.5s, so look each container up once.
 const containers = new Map<string, string>();
 function resultsPath(app: string): string {
@@ -382,6 +415,68 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       cli(["disable"]);
       terminate(APP);
       terminate(SECOND_APP);
+    }
+  }, 90_000);
+
+  test("file source arms at frame 0 until recording starts, pauses on stop, resumes in place, and replays via mic play", async () => {
+    try {
+      cli(["enable", "--file", wavTwoTone]);
+      // Wait longer than the entire 1.8 s 1000 Hz first half with no app recording.
+      // Playback must stay armed at frame 0 instead of advancing into the 500 Hz second half.
+      await Bun.sleep(2_000);
+      const armed = await readMicStatus(udid!);
+      expect(armed.alive).toBe(true);
+      expect(armed.source).toBe("file");
+      expect(armed.playbackState).toBe("armed");
+      expect(armed.connected).toBe(false);
+      expect(armed.writeFrame).toBe(0);
+
+      // First recording triggers playback from frame 0 -> must hear the 1000 Hz first half.
+      expectTone(await record(APP, [...RECORDER, "-seconds", "1.1"]), 1000);
+      expectHealthyHooks(APP);
+
+      // Once the app stops recording, playback pauses and holds position instead of running to EOF.
+      await waitFor(
+        async () => (await readMicStatus(udid!)).playbackState === "armed",
+        5_000,
+        () => "expected file playback to pause back to armed after recording stopped",
+      );
+      const paused = await readMicStatus(udid!);
+      expect(paused.connected).toBe(false);
+      const pausedFrame = paused.writeFrame ?? 0;
+      expect(pausedFrame).toBeGreaterThan(0);
+      await Bun.sleep(1_200);
+      expect((await readMicStatus(udid!)).writeFrame).toBe(pausedFrame);
+
+      // Second recording resumes from the paused position -> full-level 500 Hz second half.
+      expectTone(await record(APP, [...RECORDER, "-seconds", "2.0"]), 500);
+
+      // Finish the remaining clip so the non-looping file reaches EOF cleanly.
+      await record(APP, [...RECORDER, "-seconds", "2.0"]);
+      await waitFor(
+        async () => (await readMicStatus(udid!)).playbackState === "ended",
+        5_000,
+        () => "expected non-looping file to reach ended state after finishing",
+      );
+
+      // `serve-sim mic play` immediately replays the ended file from frame 0.
+      const beforePlay = (await readMicStatus(udid!)).writeFrame ?? 0;
+      const playOut = JSON.parse(cli(["play"])) as {
+        ok?: boolean;
+        playbackState?: string;
+        connected?: boolean;
+      };
+      expect(playOut.ok).toBe(true);
+      expect(playOut.playbackState).toBe("playing");
+      expect(playOut.connected).toBe(true);
+      await waitFor(
+        async () => ((await readMicStatus(udid!)).writeFrame ?? 0) > beforePlay,
+        3_000,
+        () => "expected mic play to advance writeFrame",
+      );
+    } finally {
+      cli(["disable"]);
+      terminate(APP);
     }
   }, 90_000);
 
