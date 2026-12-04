@@ -107,7 +107,13 @@ async function resolveStreamTarget(
   }
   const device = await import("../device");
   try {
-    return { ...params, udid: await device.resolveBootedDeviceAsync(params.udid) };
+    // Disabling a mic stops a host helper and cleans up launch state even after the simulator
+    // shuts down, so it resolves by name without requiring a booted simulator.
+    const udid =
+      action === "mic.disable"
+        ? await device.resolveDeviceAsync(params.udid)
+        : await device.resolveBootedDeviceAsync(params.udid);
+    return { ...params, udid };
   } catch (error) {
     if (error instanceof device.DeviceResolutionError)
       throw new InvalidHostActionError(error.message);
