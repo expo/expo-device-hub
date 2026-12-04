@@ -1676,8 +1676,8 @@ function AppWithConfig({
     enabled: Boolean(config.device),
     onUploadStart: uploads.add,
     onUploadProgress: uploads.setProgress,
-    onUploadEnd: (id, ok, message) =>
-      uploads.update(id, { status: ok ? "success" : "error", message }),
+    onUploadEnd: (id, ok, message, opened) =>
+      uploads.update(id, { status: ok ? "success" : "error", message, opened }),
     onUnsupported: (file) => {
       const id = uploads.add(file.name, "media");
       uploads.update(id, { status: "error", message: UNSUPPORTED_DROP });

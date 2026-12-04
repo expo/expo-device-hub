@@ -545,7 +545,8 @@ times out, the action runs the whole launch once more; other failures and a
 second timeout fail it. Pre-approval is best effort. Launch arguments are limited to 256 arguments of 8,192 characters each
 and 128 KiB total UTF-8 bytes, including terminators. The action replies with
 `{id, stdout, stderr, exitCode}`; invalid parameters and unsupported actions
-reply with `{id, error}`. Installation stays a separate operation. Setup finishes
+reply with `{id, error}`. `app.install` with `launch: true` runs this launch with
+`restart: false` after a successful install (see below). Setup finishes
 before the app stops. If the stop or the launch fails, the action restores the
 previous app target, launch settings, and capability environment. The deep link
 opens after the app is running, so a failed `openUrl` keeps the new launch.
@@ -587,11 +588,12 @@ Android parity remains outside this serve-sim rollout.
 
 The preview and HubClient share one browser drop implementation. Its source is
 in HubClient's `src/app-drop`; serve-sim imports it by relative path and bundles
-it into the preview. The host serves no drop code to HubClient, only data over
-`/exec-ws`: `upload.append`, `app.install` and `upload.remove`. The `/api` config
-advertises `appInstall: true`, and HubClient offers `appInstall` only when the
-flag is present, so an older host shows no drop UI [observed: `previewConfigForState`
-in `middleware.ts`; `useIosDevice.ts`].
+it into the preview and the host (host actions and the install worker). The host
+serves no drop code to HubClient, only data over `/exec-ws`: `upload.append`,
+`app.install` and `upload.remove`. The `/api` config advertises `appInstall: true`,
+and HubClient offers `appInstall` only when the flag is present, so an older host
+shows no drop UI [observed: `previewConfigForState` in `middleware.ts`;
+`useIosDevice.ts`].
 
 Folder handles are enumerated on the page; tar generation, executable detection
 and gzip run in a Worker, one compressed chunk per pull. HubClient starts the
@@ -612,9 +614,48 @@ before uploading. Device `.ipa` builds and `.zip` archives are refused with an
 actionable Simulator-build error before installation. Regular files without a
 gzip header are also refused, including extensionless staged ZIP uploads.
 
+`app.install` takes an optional `launch` flag. With `launch: true`, after a
+successful install the host reads `CFBundleIdentifier` from the bundle it installed
+(the host `.app` or the extracted archive), before cleanup, and launches it as `app.launch` with `restart: false` and no arguments. `simctl install`
+has already stopped a running copy, so the launch starts a new process [observed:
+iOS 26.5 reinstall over a running fixture app, 2026-11-14]. `launch` needs a
+Simulator UDID; a device name is refused before installation. A failed install
+launches nothing. When the install succeeds but the bundle identifier is missing or
+the launch fails, the action replies with exit code 1 and `stderr` that starts with
+`The app was installed but did not open.` followed by the cause. After a successful
+launch the reply also carries `metadata: { opened: true }`. An install without
+`launch` has no metadata. A host that predates `launch` strips the key, installs
+only, and replies exit 0 without metadata, so exit 0 alone does not mean that
+the app opened [observed: `host-actions.ts`, `app-install-launch.test.ts`].
+When the install used the whole action budget, the bundle identifier read still
+gets 5 s. The launch starts after the install and the action deadline does not
+bound it, so `app.install` with `launch: true` can reply after `actionTimeoutMs`:
+the launch waits up to 90 s for the device's launch-state lock, `simctl launch`
+has a 30 s time limit, and a `simctl` timeout gets one retry that can wait both
+times again. Clients set no deadline for `app.install` [observed: `host-actions.ts`,
+`launchWithOneRetry`; `launch-state-lock.ts` `LOCK_TIMEOUT_MS`; `simctl.ts`
+`DEFAULT_TIMEOUT_MS`; `exec-ws.ts`; `client-control.ts`]. A failed
+launch keeps any install warning, such as a cleanup failure, after the cause
+[observed: `host-actions.ts`, `app-install.ts`, `app-install-launch.test.ts`].
+With `launch: true`, the event-log entry and the `[startup]` `app.install` phase
+cover the install and the launch together: the event log names the action "Install
+and open app", an error status can mean that only the launch failed, and
+`details.opened` is `true` after a launch [observed: `eventLogEventForAction` in
+`event-log.ts`; `timeStartup` in `host-actions.ts`; `event-log.test.ts`].
+
 The preview classifies `.tar.gz` and `.tgz` files as app drops, streams them through
-`upload.append`, calls `app.install`, and removes the staged source on success or
-failure. Device `.ipa`/`.zip` drops are rejected before upload.
+`upload.append`, calls `app.install` with `launch: true`, and removes the staged source
+on success or failure. Device `.ipa`/`.zip` drops are rejected before upload. Its
+success toast says "Installed and opened" only when the reply has
+`metadata.opened`, and "Installed" otherwise [observed: `client/utils/drop.ts`,
+`components/app-toasts.tsx`, `media-drop.test.ts`].
+HubClient's `appInstall` sends `launch: true` unless the caller passes
+`{ launch: false }`. It resolves `{ opened }` from the reply's `metadata.opened`,
+so an install only, or an older host, gives `opened: false`. When the app installs
+but does not open, the host replies with exit code 1 and `APP_NOT_OPENED` stderr, so
+the install rejects; `describeUploadError` titles that error "Installed <name>"
+[observed: HubClient `src/app-drop/upload.ts`, `src/app-drop/client.ts`,
+`src/app-drop/errors.ts`, `src/exec-ws.ts`; serve-sim `src/host-actions.ts`].
 
 The preview also accepts dropped `.app` directories when the browser exposes
 filesystem entries. It walks every directory batch before streaming a gzip tar

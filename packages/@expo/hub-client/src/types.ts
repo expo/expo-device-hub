@@ -885,6 +885,24 @@ export type ScreenshotCapture = {
   metadata?: ScreenshotMetadata;
 };
 
+/** Options for one {@link DeviceClient.appInstall} install. */
+export type AppInstallOptions = {
+  /** Open the app after it installs. Defaults to true; `false` installs only. */
+  launch?: boolean;
+};
+
+/** The outcome of an app install. */
+export type AppInstallResult = {
+  /**
+   * True only when the Simulator server reports that the app opened. It is
+   * false for an install only, and for an older server that installs without
+   * opening the app. When the app installs but does not open, the install
+   * rejects instead: the error message starts with `APP_NOT_OPENED`, and
+   * `describeUploadError` titles it "Installed <name>".
+   */
+  opened: boolean;
+};
+
 /**
  * The live state + controls for one device connection. Returned by the hook and
  * consumed by {@link DeviceScreen} (for video + input) and by the surrounding
@@ -897,11 +915,16 @@ export interface DeviceClient {
    * advertise `appInstall`.
    */
   appInstall?: {
-    installFile: (file: File, progress: (value: number | null) => void) => Promise<void>;
+    installFile: (
+      file: File,
+      progress: (value: number | null) => void,
+      options?: AppInstallOptions,
+    ) => Promise<AppInstallResult>;
     installFolder: (
       entry: FileSystemEntry,
       progress: (value: number | null) => void,
-    ) => Promise<void>;
+      options?: AppInstallOptions,
+    ) => Promise<AppInstallResult>;
   } | null;
   platform: DevicePlatform;
   status: ConnectionStatus;

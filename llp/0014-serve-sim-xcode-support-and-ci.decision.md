@@ -34,11 +34,12 @@ when Hub-only changes affect CLI dispatch. [observed: `.eas/workflows/sim-test.y
 `packages/serve-sim/packages/serve-sim/src/__tests__/bundle-portability.test.ts`]
 
 HubClient's `src/app-drop` folder triggers it too: serve-sim bundles that shared
-app drop code into its preview and its install worker. So do the two HubClient
-files that this code imports, `src/random-id.ts` and `src/transport-errors.ts`.
+app drop code into its preview, its host actions and its install worker. So do the
+two HubClient files that this code imports, `src/random-id.ts` and
+`src/transport-errors.ts`.
 A HubClient test fails when serve-sim loads a HubClient file that these paths do
 not cover. [observed: `.eas/workflows/sim-test.yml`; imports of
-`@expo/hub-client/src/app-drop` in `client/utils/drop.ts` and
+`@expo/hub-client/src/app-drop` in `client/utils/drop.ts`, `host-actions.ts` and
 `app-install-worker.ts`; `packages/@expo/hub-client/src/__tests__/app-drop-ci-paths.test.ts`]
 
 - **Checks** (lint and typecheck) run on every PR push [observed: `.eas/workflows/checks.yml`].

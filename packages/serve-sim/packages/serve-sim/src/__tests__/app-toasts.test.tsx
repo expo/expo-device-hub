@@ -162,20 +162,32 @@ describe("UploadToastContent", () => {
     expect(html).toContain("width:42%");
   });
 
-  test("renders completed media and ipa messages", () => {
+  test("renders completed media and app messages", () => {
     const media = renderToStaticMarkup(
       <UploadToastContent
         toast={{ id: "1", name: "photo.png", kind: "media", status: "success", progress: null }}
       />,
     );
-    const ipa = renderToStaticMarkup(
-      <UploadToastContent
-        toast={{ id: "2", name: "App.tgz", kind: "app", status: "success", progress: null }}
-      />,
-    );
+    const app = (opened?: boolean) =>
+      renderToStaticMarkup(
+        <UploadToastContent
+          toast={{
+            id: "2",
+            name: "App.tgz",
+            kind: "app",
+            status: "success",
+            progress: null,
+            opened,
+          }}
+        />,
+      );
 
     expect(media).toContain("Added photo.png to Photos");
-    expect(ipa).toContain("Installed App.tgz");
+    expect(app(true)).toContain("Installed and opened App.tgz");
+    // A host that did not report a launch, such as an older one, installed only.
+    expect(app(false)).toContain("Installed App.tgz");
+    expect(app(false)).not.toContain("opened");
+    expect(app()).not.toContain("opened");
   });
 });
 
