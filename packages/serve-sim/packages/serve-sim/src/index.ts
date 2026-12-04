@@ -83,7 +83,7 @@ import { prepareAppInstall } from "./app-install-worker";
 import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./sim-pasteboard-reader";
 import { camera } from "./camera-command";
-import { cameraCapability, stopExistingHelper } from "./camera-runtime";
+import { cameraCapability, stopCameraHelperDuringShutdown } from "./camera-runtime";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -462,14 +462,6 @@ function disarmDevicesArmedHere(): void {
         `Could not clean up capabilities on ${udid}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-  }
-}
-
-function stopCameraHelperDuringShutdown(udid: string): void {
-  try {
-    stopExistingHelper(udid);
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
   }
 }
 

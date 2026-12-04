@@ -1,7 +1,19 @@
 import { expect, mock, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { useTempStateDir } from "../helpers";
+import { cameraHelperPidFile } from "../../camera-helper";
+import { hasProcessExited } from "../../process-utils";
 import * as commands from "../../simctl";
 
 let calls: string[] = [];
@@ -233,6 +245,37 @@ test("shared UI/adoption stop joins pending native consumers before shutdown", a
     await stopping;
     expect(cleanupOrder).toEqual(["native", "capture"]);
     expect(calls).toEqual(["shutdown owned", "list devices -j"]);
+  });
+});
+
+test("warm retirement sends no signal when the camera pid file names another process", async () => {
+  await fixture(async (dir) => {
+    // SIGTERM ends this shell, and `ps -o comm=` reports a name that is not the helper's.
+    const bin = join(mkdtempSync(join(tmpdir(), "adoption-shutdown-")), "unrelated-process");
+    symlinkSync("/bin/sh", bin);
+    const other = spawn(bin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await new Promise((resolve) => other.stdout!.once("data", resolve));
+    try {
+      const launch = join(dir, "launch-owned.json");
+      const state = JSON.parse(readFileSync(launch, "utf8"));
+      state.capabilities.camera = {
+        name: "camera",
+        dylib: "/owned/camera.dylib",
+        scope: "allApps",
+        ownerPid: process.pid,
+      };
+      writeFileSync(launch, JSON.stringify(state));
+      mkdirSync(dirname(cameraHelperPidFile("owned")), { recursive: true });
+      writeFileSync(cameraHelperPidFile("owned"), String(other.pid));
+      await stopDeviceInProcess("owned", process.pid);
+      expect(hasProcessExited(other.pid!)).toBe(false);
+      expect(existsSync(cameraHelperPidFile("owned"))).toBe(false);
+    } finally {
+      other.kill("SIGKILL");
+      rmSync(dirname(bin), { recursive: true, force: true });
+    }
   });
 });
 
