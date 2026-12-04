@@ -30,6 +30,7 @@ mock.module("../../socket/client-control", () => ({
 }));
 const {
   BROWSER_MIC_FRAME_BLOCKED,
+  BROWSER_MIC_REFUSED_IN_FRAME,
   BROWSER_MIC_UNSUPPORTED,
   browserMicErrorMessage,
   browserMicSupported,
@@ -355,6 +356,35 @@ test("a frame that allows the microphone opens it without asking the embedding p
   expect(sourceStreams.length).toBe(1);
 });
 
+test("a framed browser with no policy API asks the embedding page when getUserMedia is refused", async () => {
+  const posted: unknown[] = [];
+  media = async () => {
+    throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" });
+  };
+  Object.assign(globals.window as object, {
+    parent: { postMessage: (message: unknown) => posted.push(message) },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  await expect(begin()).rejects.toThrow(BROWSER_MIC_REFUSED_IN_FRAME);
+  expect(posted).toEqual([{ type: "serve-sim:permission-request", permission: "microphone" }]);
+});
+
+test("a framed browser whose policy allows the microphone does not ask the embedding page on refusal", async () => {
+  const posted: unknown[] = [];
+  media = async () => {
+    throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" });
+  };
+  Object.assign(globals.window as object, {
+    parent: { postMessage: (message: unknown) => posted.push(message) },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  Object.assign(globals.document as object, {
+    permissionsPolicy: { allowsFeature: (feature: string) => feature === "microphone" },
+  });
+  await expect(begin()).rejects.toThrow("Permission denied");
+  expect(posted).toEqual([]);
+});
+
 test("asks the browser for echo-cancelled audio only", async () => {
   const asked: unknown[] = [];
   media = async (constraints) => {
@@ -605,7 +635,7 @@ test("stopping a session that never started sends no audio stop", async () => {
   expect(disconnected).toBeUndefined();
 });
 
-test("pause stops forwarding but keeps the tracks and the helper's stream", async () => {
+test("pause stops forwarding and resume restarts it without stopping tracks or helper stream", async () => {
   const session = await begin();
   session.start();
   const node = workletNodes[0]!;
@@ -618,7 +648,14 @@ test("pause stops forwarding but keeps the tracks and the helper's stream", asyn
   expect(audioStops).toEqual([]);
   expect(contexts[0]!.closes).toBe(0);
   expect(errors).toEqual([]);
+  session.resume();
+  node.port.onmessage?.(workletChunk([4]));
+  expect(sentChunks.length).toBe(2);
   session.stop();
+  // Calling resume after stop must not re-enable forwarding.
+  session.resume();
+  node.port.onmessage?.(workletChunk([5]));
+  expect(sentChunks.length).toBe(2);
   expect(track.stops).toBe(1);
   expect(audioStops).toEqual([UDID]);
 });
@@ -687,6 +724,7 @@ function fakeSession(counter: { stops: number }) {
     label: "Held microphone",
     start() {},
     pause() {},
+    resume() {},
     stop() {
       counter.stops++;
     },
