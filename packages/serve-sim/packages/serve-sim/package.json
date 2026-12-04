@@ -46,6 +46,7 @@
     "src/single-device.ts",
     "src/native.ts",
     "src/state.ts",
+    "src/state-paths.ts",
     "src/stream-settings.ts",
     "Sources/SimCameraInjector/SimCameraInjector.m",
     "Sources/SimCameraInjector/SimCam*.h",
