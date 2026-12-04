@@ -1717,6 +1717,13 @@ Examples:
     process.exit(1);
   }
 
+  try {
+    ensureStateDir();
+  } catch (error) {
+    printStartupError(startupErrorMessage(error), quiet);
+    process.exit(1);
+  }
+
   let dylib = forceBuild ? null : locateCameraDylib();
   if (!dylib) {
     try {
