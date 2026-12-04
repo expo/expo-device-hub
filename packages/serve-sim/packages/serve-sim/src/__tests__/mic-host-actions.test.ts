@@ -47,13 +47,18 @@ function rejects(action: string, params: Record<string, unknown>) {
 describe("mic action catalog", () => {
   const catalog = describeHostActions();
 
-  test("lists enable, switch, and disable with descriptions", () => {
+  test("lists enable, switch, play, and disable with descriptions", () => {
     expect(catalog["mic.enable"]?.description).toBe(
       "Enable the simulated microphone feed for the device.",
     );
     expect(catalog["mic.switch"]?.description).toBe(
       "Change the simulated microphone feed for the device.",
     );
+    expect(catalog["mic.play"]).toMatchObject({
+      description: "Start or replay the loaded simulator microphone audio file from the beginning.",
+      type: "object",
+      required: ["udid"],
+    });
     expect(catalog["mic.disable"]).toMatchObject({
       description: "Stop the simulated microphone feed for the device.",
       type: "object",
@@ -126,6 +131,8 @@ describe("mic action validation", () => {
       await rejects(action, { udid: UDID, source: "file", target: STAGED, loop: "1" });
       await rejects(action, { udid: "--quiet", source: "silence" });
     }
+    await rejects("mic.play", { udid: "-d" });
+    await rejects("mic.play", {});
     await rejects("mic.disable", { udid: "-d" });
     await rejects("mic.disable", {});
   });
@@ -205,7 +212,15 @@ describe("mic action argv", () => {
     ).toEqual(["serve-sim", "mic", "enable", "-d", UDID, "--quiet", "--stream"]);
   });
 
-  test("builds mic disable", async () => {
+  test("builds mic play and mic disable", async () => {
+    expect(await argv("mic.play", { udid: UDID })).toEqual([
+      "serve-sim",
+      "mic",
+      "play",
+      "-d",
+      UDID,
+      "--quiet",
+    ]);
     expect(await argv("mic.disable", { udid: UDID })).toEqual([
       "serve-sim",
       "mic",
@@ -230,6 +245,14 @@ describe("mic actions in a single-device session", () => {
         policy.scopeAction("mic.switch", { udid: UDID.toLowerCase(), source: "stream" }),
       ),
     ).toEqual(["serve-sim", "mic", "switch", "stream", "-d", UDID, "--quiet"]);
+    expect(await argv("mic.play", policy.scopeAction("mic.play"))).toEqual([
+      "serve-sim",
+      "mic",
+      "play",
+      "-d",
+      UDID,
+      "--quiet",
+    ]);
     expect(await argv("mic.disable", policy.scopeAction("mic.disable"))).toEqual([
       "serve-sim",
       "mic",
@@ -241,7 +264,7 @@ describe("mic actions in a single-device session", () => {
   });
 
   test("refuses another device", () => {
-    for (const action of ["mic.enable", "mic.switch", "mic.disable"]) {
+    for (const action of ["mic.enable", "mic.switch", "mic.play", "mic.disable"]) {
       expect(() => policy.scopeAction(action, { udid: OTHER_UDID, source: "silence" })).toThrow(
         "This single-device session cannot access another device.",
       );
