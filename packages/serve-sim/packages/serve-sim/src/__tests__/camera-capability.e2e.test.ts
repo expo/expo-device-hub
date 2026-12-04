@@ -895,6 +895,88 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 90_000);
+  for (const keepsLate of [false, true]) {
+    test(`a slow video data delegate does not starve the preview or other outputs (alwaysDiscardsLateVideoFrames=${!keepsLate})`, async () => {
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+      const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+      expect(enabled).not.toBeNull();
+      const first = Number(enabled![1] ?? enabled![2]);
+      process.kill(first, "SIGTERM");
+      await waitFor(() => {
+        try {
+          process.kill(first, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      // The synthetic source publishes a new frame every tick, so each tick takes a new buffer
+      // from the injector's frame pool. A still image would reuse one buffer.
+      const synthetic = spawn(
+        HELPER,
+        [
+          "--shm",
+          shmNameForUdid(udid!),
+          "--socket",
+          join(scratch, `slow-${keepsLate}.sock`),
+          "--source",
+          "synthetic",
+          "--arg",
+          "1280x720",
+        ],
+        { stdio: "ignore" },
+      );
+      // Counts for the last three seconds of one launch. The first seconds include launch and
+      // the queue filling up.
+      const measure = async (delayMs: number) => {
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = lines(APP, "rate").length;
+        const args = [
+          CAMERA,
+          "-ServeSimFixtureSlowOutput",
+          "-ServeSimFixtureSlowDelayMs",
+          String(delayMs),
+        ];
+        if (keepsLate) args.push("-ServeSimFixtureSlowKeepsLate");
+        simctl(["launch", udid!, APP, ...args]);
+        const rates = () =>
+          lines(APP, "rate")
+            .slice(before)
+            .map((line) =>
+              Object.fromEntries(
+                line
+                  .split("\t")[2]!
+                  .split(" ")
+                  .map((pair) => pair.split("=") as [string, string])
+                  .map(([key, value]) => [key, Number(value)]),
+              ),
+            );
+        await waitFor(() => rates().length >= 6);
+        const last = rates().slice(-3);
+        const total = (key: string) => last.reduce((sum, rate) => sum + rate[key]!, 0);
+        return { samples: total("samples"), preview: total("preview"), slow: total("slow") };
+      };
+      try {
+        // The same outputs with a delegate that does not sleep give this host's rates. A CI
+        // simulator can deliver far fewer than the feed's 30 fps.
+        const fast = await measure(0);
+        const slow = await measure(200);
+        // Queued deliveries to the slow output that each held a pool buffer used to cut the
+        // preview and the main output to the slow output's 5 fps, a sixth of a 30 fps host.
+        expect(slow.samples).toBeGreaterThanOrEqual(fast.samples * 0.6);
+        expect(slow.preview).toBeGreaterThanOrEqual(fast.preview * 0.6);
+        // The slow output still gets frames as fast as it can take them.
+        expect(slow.slow).toBeGreaterThanOrEqual(9);
+      } finally {
+        synthetic.kill("SIGKILL");
+        cli(["disable"]);
+      }
+    }, 90_000);
+  }
   test("sample timestamps keep increasing after the app returns from the background", async () => {
     try {
       simctl(["terminate", udid!, APP]);
