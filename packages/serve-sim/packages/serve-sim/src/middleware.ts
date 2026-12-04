@@ -23,7 +23,7 @@ import {
   watch,
   type FSWatcher,
 } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { serveSimCliPath } from "./cli-path";
 import { createServer as createNetServer } from "net";
 import { createHash, randomBytes } from "crypto";
@@ -40,7 +40,8 @@ import {
 } from "./screenshot-artifacts";
 import { createAxStreamerCache } from "./ax";
 import { readCameraStatus } from "./camera-helper";
-import { readMicStatus } from "./mic-helper";
+import { ConfinedPath } from "./host-paths";
+import { readMicStatus, type MicStatusReply } from "./mic-helper";
 import {
   applyCameraActionResult,
   cameraFrameStreamLost,
@@ -706,6 +707,20 @@ async function handleHelperStatus(
   }
 }
 
+async function readMicStatusForPreview(udid: string): Promise<MicStatusReply> {
+  const status = await readMicStatus(udid);
+  // Keep full paths only for preview-staged files; external CLI paths are reduced to their
+  // basename so host directory structure and usernames never leak over the preview HTTP API.
+  if (
+    typeof status.arg === "string" &&
+    status.arg.length > 0 &&
+    !ConfinedPath.safeParse(status.arg).success
+  ) {
+    return { ...status, arg: basename(status.arg) };
+  }
+  return status;
+}
+
 /**
  * Serve a device-scoped helper endpoint in-process. Camera and mic status read
  * the helper's persisted state; stream and input routes lazily create a
@@ -740,7 +755,7 @@ function serveHelperInProcess(
     return true;
   }
   if (endpoint === "/mic/status") {
-    void handleHelperStatus(req, res, device, readMicStatus);
+    void handleHelperStatus(req, res, device, readMicStatusForPreview);
     return true;
   }
   // Polled once a second by the panel and the recorder, so creating a session here would start a

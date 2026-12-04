@@ -3,8 +3,9 @@ import { spawn, type ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "fs";
 import { createServer as createNetServer } from "net";
-import { dirname } from "path";
+import { dirname, join } from "path";
 
+import { UPLOAD_ROOT } from "../host-paths";
 import {
   isMicHelperAlive,
   micHelperPidFile,
@@ -369,6 +370,44 @@ describe("GET /helper/<udid>/mic/status", () => {
       ).json();
       expect(lowerBody).toEqual({ ...reply, udid, alive: true, helperPid: dummyHelper.pid });
     });
+  });
+
+  test("reduces external file paths to their basename while preserving staged upload paths", async () => {
+    const externalPath = "/Users/example/Music/private-clip.wav";
+    await withHelperReply(
+      { ok: true, source: "file", arg: externalPath, loop: false, playbackState: "armed" },
+      async () => {
+        const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
+        expect(body).toEqual({
+          ok: true,
+          source: "file",
+          arg: "private-clip.wav",
+          loop: false,
+          playbackState: "armed",
+          udid,
+          alive: true,
+          helperPid: dummyHelper.pid,
+        });
+      },
+    );
+
+    const stagedPath = join(UPLOAD_ROOT, "test-session", "staged-clip.wav");
+    await withHelperReply(
+      { ok: true, source: "file", arg: stagedPath, loop: true, playbackState: "playing" },
+      async () => {
+        const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
+        expect(body).toEqual({
+          ok: true,
+          source: "file",
+          arg: stagedPath,
+          loop: true,
+          playbackState: "playing",
+          udid,
+          alive: true,
+          helperPid: dummyHelper.pid,
+        });
+      },
+    );
   });
 
   test("rejects writes and malformed device IDs", async () => {
