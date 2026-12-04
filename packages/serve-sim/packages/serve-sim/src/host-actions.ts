@@ -32,6 +32,8 @@ import { stateDir } from "./state";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
 import { UI_OPTIONS } from "./ui-settings";
+import { TIME_ZONE_WRITE_TIMEOUT_MS } from "./time-zone";
+import { normalizeMacTimeZone } from "./time-zone-database";
 import { TouchCoordinate, TouchGesture } from "./touch-gesture";
 import { cleanupWarningOf } from "./capabilities/clipboard/copy";
 import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./capabilities/clipboard/pasteboard";
@@ -129,7 +131,7 @@ const ClipboardText = z
 
 function UiSetting(option: string) {
   const spec = UI_OPTIONS[option];
-  if (!spec) throw new Error(`Unknown simulator setting ${option}.`);
+  if (!spec?.values) throw new Error(`Unknown simulator setting ${option}.`);
   return z.object({ udid: Device, value: z.enum([...spec.values, ...(spec.extraValues ?? [])]) });
 }
 
@@ -206,6 +208,19 @@ const ACTION_SCHEMAS = {
   "showBorders.set": UiSetting("show-borders").meta({
     description: "Show or hide button borders.",
   }),
+  "timeZone.get": z
+    .object({ udid: Device })
+    .meta({ description: "Read the time zone, or host for the Mac's zone." }),
+  "timeZone.set": z
+    .object({
+      udid: Device,
+      value: z
+        .string()
+        .max(64)
+        // The canonical name depends on the ICU version: Node resolves Asia/Kolkata to Asia/Calcutta.
+        .refine((zone) => normalizeMacTimeZone(zone) !== null, "must be host or an IANA zone name"),
+    })
+    .meta({ description: "Set the time zone: host, or an IANA name such as Europe/Berlin." }),
   "settings.status": z
     .object({ udid: Device })
     .meta({ description: "Read every simulator setting." }),
@@ -632,6 +647,14 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       return uiGet("show-borders", parseParams(action, raw));
     case "showBorders.set":
       return uiSet("show-borders", parseParams(action, raw));
+    case "timeZone.get":
+      return uiGet("time-zone", parseParams(action, raw));
+    case "timeZone.set":
+      // A kill before the CLI's rollback would leave launchd's TZ changed.
+      return {
+        ...uiSet("time-zone", parseParams(action, raw)),
+        timeoutMs: Math.max(actionTimeoutMs(), TIME_ZONE_WRITE_TIMEOUT_MS),
+      };
     case "settings.status": {
       const p = parseParams(action, raw);
       return serveSim(["ui", "status", "--json", "-d", p.udid]);
