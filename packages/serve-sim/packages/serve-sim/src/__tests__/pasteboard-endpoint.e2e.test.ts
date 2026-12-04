@@ -22,7 +22,7 @@ import {
   withSkipPbpaste,
   writeTestPasteboard,
 } from "./pasteboard-sim";
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { installShims, useTempStateDir } from "./helpers";
 
 const TEST_TOKEN = "test-token";
@@ -446,7 +446,7 @@ for (const app of PASTEBOARD_TEST_APPS) {
 
     afterAll(() => {
       session?.unsubscribe();
-    }, 60_000);
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     test("returns JSON text for an explicit device", async () => {
       const probe = `serve-sim-pasteboard-probe-${app.label.replace(/\s+/g, "-")}`;

@@ -10,7 +10,7 @@ import { getUiOption, setUiOption } from "../ui-settings";
 import { simctlSync } from "../simctl";
 import { WS_MSG_INPUT_ADMITTED } from "../socket/input-protocol";
 import { pasteboardTool as tool } from "./pasteboard-sim";
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 
 const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
 const APP = "dev.expo.serve-sim.launch-fixture";
@@ -77,7 +77,7 @@ describeApp(`simulator app paste (booted sim ${udid ?? "<skipped>"})`, () => {
         if (previousKeyboard) await setUiOption(udid!, "hardware-keyboard", previousKeyboard);
       }
     }
-  }, 30_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   async function pasteOverInputSocket(text: string, pid: string): Promise<void> {
     const deviceSession = getDeviceSession(udid!);

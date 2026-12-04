@@ -8,7 +8,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 
 import { enableCapabilities, disableCapability, releaseSessionSync } from "../launch-manager";
 import { useTempStateDir } from "./helpers";
-import { e2eDevice, requireE2E, readInsert } from "./e2e-preconditions";
+import {
+  LOADER_CLEANUP_HOOK_TIMEOUT_MS,
+  e2eDevice,
+  requireE2E,
+  readInsert,
+} from "./e2e-preconditions";
 
 const BUNDLE_ID = "dev.expo.serve-sim.simnet-probe";
 const PROBE_HOST = "simnet-probe.test";
@@ -159,7 +164,7 @@ describeOrSkip("SimNetProxy injection (real simulator)", () => {
       }
       tempState.restore();
     }
-  }, 60_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   it("sends the app's HTTPS request to the proxy as a CONNECT", async () => {
     const probe = await proxyStandIn();

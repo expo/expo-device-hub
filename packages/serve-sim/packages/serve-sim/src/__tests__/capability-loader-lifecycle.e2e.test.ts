@@ -4,7 +4,12 @@ import { existsSync, writeFileSync } from "fs";
 import { join } from "path";
 
 import { useTempStateDir } from "./helpers";
-import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
+import {
+  LOADER_CLEANUP_HOOK_TIMEOUT_MS,
+  e2eDevice,
+  readInsert,
+  requireE2E,
+} from "./e2e-preconditions";
 import {
   armCapabilityLoader,
   capabilityConfigPath,
@@ -62,14 +67,14 @@ afterEach(() => {
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
   restoreInsert();
-});
+}, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
 afterAll(() => {
   if (!ready) return;
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
   restoreInsert();
-});
+}, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
 describe.skipIf(!ready)("capability loader lifecycle", () => {
   test("arming inserts the capability loader device-wide", async () => {

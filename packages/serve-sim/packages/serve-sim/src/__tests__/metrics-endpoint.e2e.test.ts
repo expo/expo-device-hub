@@ -1,4 +1,4 @@
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "child_process";
 import { join } from "path";
@@ -48,10 +48,8 @@ describeOrSkip("/metrics endpoint (real simulator)", () => {
   }, 60_000);
 
   afterAll(() => {
-    try {
-      execFileSync("bun", ["run", CLI_PATH, "--kill", bootedUdid!], { stdio: "pipe" });
-    } catch {}
-  }, 30_000);
+    execFileSync("bun", ["run", CLI_PATH, "--kill", bootedUdid!], { stdio: "pipe" });
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test("emits the meta frame before any sample", async () => {
     const controller = new AbortController();
