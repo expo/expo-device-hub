@@ -257,8 +257,29 @@ const loopButton = () =>
     (props) => typeof props["aria-label"] === "string" && props["aria-label"].startsWith("Loop:"),
   )[0]!;
 
-const IDLE = { alive: true, source: "silence", connected: false, loop: false };
-const PLAYING = { alive: true, source: "file", arg: "/tmp/speech.wav", connected: true };
+const IDLE = {
+  alive: true,
+  source: "silence",
+  playbackState: "idle",
+  connected: false,
+  loop: false,
+};
+const ARMED = {
+  alive: true,
+  source: "file",
+  playbackState: "armed",
+  arg: "/tmp/speech.wav",
+  connected: false,
+  loop: false,
+};
+const PLAYING = {
+  alive: true,
+  source: "file",
+  playbackState: "playing",
+  arg: "/tmp/speech.wav",
+  connected: true,
+};
+const playButton = () => findAll(tree, (props) => "data-mic-play-button" in props)[0];
 const HOOK_ERROR =
   "Microphone HAL hooks could not bind all CoreAudio symbols on this simulator runtime.";
 
@@ -326,21 +347,23 @@ test("Enable with no source asks for one and sends nothing", async () => {
   expect(find("role", "menu")).toBeDefined();
 });
 
-test("a picked file is staged as a mic source and Enable sends its path with loop on", async () => {
+test("a picked file is staged as a mic source and Enable arms it with loop off by default", async () => {
   await mount(IDLE);
   await pickFile("speech.wav");
   expect(uploads).toEqual([{ name: "speech.wav", prefix: "serve-sim-micsrc", ext: "wav" }]);
   expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(playButton()).toBeUndefined();
   expect(calls).toEqual([]);
   await click("aria-label", "Enable");
   expect(calls).toEqual([
     {
       action: "mic.enable",
-      params: { source: "file", target: "/tmp/speech.wav", loop: true, udid: UDID },
+      params: { source: "file", target: "/tmp/speech.wav", loop: false, udid: UDID },
     },
   ]);
   expect(primary()).toBe("Disable");
-  expect(pill()).toBe("active");
+  expect(pill()).toBe("armed");
+  expect(playButton()?.["aria-label"]).toBe("Play now");
 });
 
 test("a file the user picked but did not enable survives status polls", async () => {
@@ -361,19 +384,19 @@ test("a file that is not audio is refused before any upload", async () => {
   expect(preview()?.mode).toBe("silence");
 });
 
-test("toggling Loop on a playing file hot-swaps it with the new loop value", async () => {
+test("toggling Loop on an enabled file hot-swaps it with the new loop value", async () => {
   await mount(IDLE);
   await pickFile("speech.wav");
   await click("aria-label", "Enable");
-  expect(loopButton()["aria-pressed"]).toBe(true);
-  await click("aria-label", "Loop: on — tap to toggle");
+  expect(loopButton()["aria-pressed"]).toBe(false);
+  await click("aria-label", "Loop: off — tap to toggle");
   expect(calls.slice(1)).toEqual([
     {
       action: "mic.switch",
-      params: { source: "file", target: "/tmp/speech.wav", loop: false, udid: UDID },
+      params: { source: "file", target: "/tmp/speech.wav", loop: true, udid: UDID },
     },
   ]);
-  expect(loopButton()["aria-pressed"]).toBe(false);
+  expect(loopButton()["aria-pressed"]).toBe(true);
   expect(primary()).toBe("Disable");
 });
 
@@ -382,10 +405,10 @@ test("Loop is off without a file, and a toggle before Enable only changes the ne
   expect(loopButton().disabled).toBe(true);
   await pickFile("speech.wav");
   expect(loopButton().disabled).toBe(false);
-  await click("aria-label", "Loop: on — tap to toggle");
+  await click("aria-label", "Loop: off — tap to toggle");
   expect(calls).toEqual([]);
   await click("aria-label", "Enable");
-  expect(calls.map((call) => call.params.loop)).toEqual([false]);
+  expect(calls.map((call) => call.params.loop)).toEqual([true]);
 });
 
 test("the browser microphone enables the stream source and sends audio only after it lands", async () => {
@@ -458,7 +481,7 @@ test("switching from the browser to a file pauses the stream until the switch la
   expect(calls.slice(1)).toEqual([
     {
       action: "mic.switch",
-      params: { source: "file", target: "/tmp/speech.wav", loop: true, udid: UDID },
+      params: { source: "file", target: "/tmp/speech.wav", loop: false, udid: UDID },
     },
   ]);
   expect(sessionLog).toEqual(["start", "pause"]);
@@ -467,7 +490,7 @@ test("switching from the browser to a file pauses the stream until the switch la
   await settle();
   expect(sessionLog).toEqual(["start", "pause", "stop"]);
   expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
-  expect(pill()).toBe("active");
+  expect(pill()).toBe("armed");
 });
 
 test("Clear on a playing source switches the helper to silence and offers Enable again", async () => {
@@ -508,16 +531,22 @@ test("Disable stops the feed, releases the browser microphone, and keeps the sel
   expect(pill()).toBe("ready");
 });
 
-test("a file that reached its end offers Enable to play it again", async () => {
+test("a file that reached its end offers Enable to re-arm and Replay to play immediately", async () => {
   await mount(IDLE);
   await pickFile("speech.wav");
-  await click("aria-label", "Loop: on — tap to toggle");
   await click("aria-label", "Enable");
   await pollStatus({ ...PLAYING, loop: false });
   expect(pill()).toBe("active");
-  await pollStatus({ ...PLAYING, loop: false, connected: false });
+  expect(playButton()?.["aria-label"]).toBe("Replay");
+  await pollStatus({
+    ...PLAYING,
+    playbackState: "ended",
+    loop: false,
+    connected: false,
+  });
   expect(pill()).toBe("ready");
   expect(primary()).toBe("Enable");
+  expect(playButton()?.["aria-label"]).toBe("Replay");
   expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
   await click("aria-label", "Enable");
   expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.enable"]);
@@ -527,6 +556,51 @@ test("a file that reached its end offers Enable to play it again", async () => {
     loop: false,
     udid: UDID,
   });
+});
+
+test("Play now sends mic.play from armed state and Replay restarts an ended file", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  expect(pill()).toBe("armed");
+  expect(playButton()?.["aria-label"]).toBe("Play now");
+
+  await click("aria-label", "Play now");
+  expect(calls.slice(1)).toEqual([{ action: "mic.play", params: { udid: UDID } }]);
+  expect(pill()).toBe("active");
+  expect(playButton()?.["aria-label"]).toBe("Replay");
+
+  await pollStatus({ ...ARMED, playbackState: "ended" });
+  expect(pill()).toBe("ready");
+  expect(primary()).toBe("Enable");
+  expect(playButton()?.["aria-label"]).toBe("Replay");
+
+  await click("aria-label", "Replay");
+  expect(calls.slice(2)).toEqual([{ action: "mic.play", params: { udid: UDID } }]);
+  expect(pill()).toBe("active");
+  expect(primary()).toBe("Disable");
+});
+
+test("a failed Play now surfaces the error banner without leaving the panel busy", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  failingActions.push("mic.play");
+  failureStderr = "Select an audio file before playing.";
+  await click("aria-label", "Play now");
+  expect(banners("error")).toEqual(["Select an audio file before playing."]);
+  expect(playButton()?.disabled).not.toBe(true);
+  expect(primary()).toBe("Disable");
+});
+
+test("an armed file started outside the panel shows Armed, Disable, and Play now", async () => {
+  await mount({ ...ARMED, arg: "/tmp/tone.wav", loop: false });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "tone.wav" });
+  expect(loopButton()["aria-pressed"]).toBe(false);
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("armed");
+  expect(playButton()?.["aria-label"]).toBe("Play now");
+  expect(calls).toEqual([]);
 });
 
 test("a feed started outside the panel is shown with its file and loop setting", async () => {
@@ -543,8 +617,8 @@ test("a source changed by another session replaces the shown one without a switc
   await mount(IDLE);
   await pickFile("speech.wav");
   await click("aria-label", "Enable");
-  await pollStatus({ ...PLAYING, loop: true });
-  await pollStatus({ ...PLAYING, arg: "/tmp/tone.wav", loop: true });
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus({ ...PLAYING, arg: "/tmp/tone.wav", loop: false });
   expect(preview()).toMatchObject({ mode: "file", fileName: "tone.wav" });
   expect(calls.length).toBe(1);
   await pollStatus(IDLE);
@@ -601,12 +675,12 @@ test("a failed switch shows the helper's reason and returns to the source it kep
   await mount(IDLE);
   await pickFile("speech.wav");
   await click("aria-label", "Enable");
-  status = { ...PLAYING, loop: true };
+  status = { ...PLAYING, loop: false };
   failingActions.push("mic.switch");
   await pickFile("broken.wav");
   expect(calls[1]).toEqual({
     action: "mic.switch",
-    params: { source: "file", target: "/tmp/broken.wav", loop: true, udid: UDID },
+    params: { source: "file", target: "/tmp/broken.wav", loop: false, udid: UDID },
   });
   expect(banners("error")).toEqual(["could not open audio file"]);
   expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
