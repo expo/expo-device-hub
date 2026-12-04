@@ -591,7 +591,8 @@ static void SimCamWithNativeSession(void (^block)(void)) {
 - (void)simcam_takeBackHandedOverOutputs {
     for (AVCaptureOutput *output in [[self simcam_outputs] copy]) {
         if (![output isKindOfClass:[AVCaptureVideoDataOutput class]] &&
-            ![output isKindOfClass:[AVCapturePhotoOutput class]]) continue;
+            ![output isKindOfClass:[AVCapturePhotoOutput class]] &&
+            ![output isKindOfClass:[AVCaptureMovieFileOutput class]]) continue;
         SimCamWithNativeSession(^{ [self simcam_removeOutput:output]; });
         if ([objc_getAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey) boolValue])
             [self addOutputWithNoConnections:output];
