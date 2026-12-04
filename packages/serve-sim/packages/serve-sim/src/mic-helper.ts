@@ -26,11 +26,14 @@ export interface MicHookHealth {
   lastHookPid: number;
 }
 
+export type MicPlaybackState = "idle" | "armed" | "playing" | "ended";
+
 export interface MicHelperReply {
   [key: string]: unknown;
   ok?: boolean;
   connected?: boolean;
   source?: string;
+  playbackState?: MicPlaybackState;
   arg?: string;
   loop?: boolean;
   writeFrame?: number;
