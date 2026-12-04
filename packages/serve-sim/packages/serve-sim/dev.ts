@@ -98,6 +98,8 @@ async function buildClient() {
   const result = await Bun.build({
     entrypoints: [CLIENT_ENTRY],
     minify: false,
+    // A broken save reports through result.logs and keeps the dev server watching.
+    throw: false,
     target: "browser",
     format: "esm",
     define: {
