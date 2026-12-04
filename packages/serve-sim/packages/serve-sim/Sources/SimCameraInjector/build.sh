@@ -17,6 +17,7 @@ xcrun --sdk iphonesimulator clang \
     -fobjc-arc \
     -fmodules \
     -fobjc-weak \
+    -O2 \
     -framework Foundation \
     -framework UIKit \
     -framework AVFoundation \
@@ -25,6 +26,7 @@ xcrun --sdk iphonesimulator clang \
     -framework CoreMotion \
     -framework CoreVideo \
     -framework CoreGraphics \
+    -framework ImageIO \
     -framework IOSurface \
     -framework QuartzCore \
     -install_name "@rpath/libSimCameraInjector.dylib" \
