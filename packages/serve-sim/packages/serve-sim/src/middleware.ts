@@ -23,7 +23,7 @@ import {
   watch,
   type FSWatcher,
 } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { serveSimCliPath } from "./cli-path";
 import { createServer as createNetServer } from "net";
 import { createHash, randomBytes } from "crypto";
@@ -40,6 +40,8 @@ import {
 } from "./screenshot-artifacts";
 import { createAxStreamerCache } from "./ax";
 import { readCameraStatus } from "./camera-helper";
+import { ConfinedPath } from "./host-paths";
+import { readMicStatus, type MicStatusReply } from "./mic-helper";
 import {
   applyCameraActionResult,
   cameraFrameStreamLost,
@@ -656,8 +658,15 @@ function helperProxyTarget(
   return { device, upstreamPath: `${suffix}${parsed.search}` };
 }
 
-/** Read camera-helper state without opening the simulator capture session. */
-async function handleCameraStatus(req: SimReq, res: SimRes, device: string): Promise<void> {
+type HelperStatus = { udid: string; alive: boolean };
+
+/** Serve a camera or mic helper's state without opening the simulator capture session. */
+async function handleHelperStatus(
+  req: SimReq,
+  res: SimRes,
+  device: string,
+  readStatus: (udid: string) => Promise<HelperStatus>,
+): Promise<void> {
   if (!isSimulatorUdid(device)) {
     res.writeHead(400, {
       "Content-Type": "application/json",
@@ -675,8 +684,9 @@ async function handleCameraStatus(req: SimReq, res: SimRes, device: string): Pro
     res.end(JSON.stringify({ error: "method_not_allowed" }));
     return;
   }
+  const udid = device.toUpperCase();
   try {
-    const status = await readCameraStatus(device);
+    const status = await readStatus(udid);
     res.writeHead(200, {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
@@ -689,7 +699,7 @@ async function handleCameraStatus(req: SimReq, res: SimRes, device: string): Pro
     });
     res.end(
       JSON.stringify({
-        udid: device,
+        udid,
         alive: false,
         error: error instanceof Error ? error.message : String(error),
       }),
@@ -697,9 +707,23 @@ async function handleCameraStatus(req: SimReq, res: SimRes, device: string): Pro
   }
 }
 
+async function readMicStatusForPreview(udid: string): Promise<MicStatusReply> {
+  const status = await readMicStatus(udid);
+  // Keep full paths only for preview-staged files; external CLI paths are reduced to their
+  // basename so host directory structure and usernames never leak over the preview HTTP API.
+  if (
+    typeof status.arg === "string" &&
+    status.arg.length > 0 &&
+    !ConfinedPath.safeParse(status.arg).success
+  ) {
+    return { ...status, arg: basename(status.arg) };
+  }
+  return status;
+}
+
 /**
- * Serve a device-scoped helper endpoint in-process. Camera status reads the
- * camera helper's persisted state; stream and input routes lazily create a
+ * Serve a device-scoped helper endpoint in-process. Camera and mic status read
+ * the helper's persisted state; stream and input routes lazily create a
  * DeviceSession. Returns false for paths this function doesn't own or when a
  * session-backed route cannot open the requested simulator.
  */
@@ -727,7 +751,11 @@ function serveHelperInProcess(
     }
   }
   if (endpoint === "/camera/status") {
-    void handleCameraStatus(req, res, device);
+    void handleHelperStatus(req, res, device, readCameraStatus);
+    return true;
+  }
+  if (endpoint === "/mic/status") {
+    void handleHelperStatus(req, res, device, readMicStatusForPreview);
     return true;
   }
   // Polled once a second by the panel and the recorder, so creating a session here would start a
@@ -986,6 +1014,7 @@ export function previewConfigForState(
   captureEndpoint: string;
   axEndpoint: string;
   cameraStatusEndpoint: string;
+  micStatusEndpoint: string;
   devtoolsEndpoint: string;
   streamSettingsEndpoint: string;
   gridApiEndpoint: string;
@@ -1032,6 +1061,7 @@ export function previewConfigForState(
     captureEndpoint: endpoint(base, "/network-capture", state.device),
     axEndpoint: endpoint(base, "/ax", state.device),
     cameraStatusEndpoint: `${base === "/" ? "" : base}/helper/${encodeURIComponent(state.device)}/camera/status`,
+    micStatusEndpoint: `${base === "/" ? "" : base}/helper/${encodeURIComponent(state.device)}/mic/status`,
     devtoolsEndpoint: endpoint(base, "/devtools", state.device),
     streamSettingsEndpoint: streamSettingsEndpointFrom(state.streamUrl),
     gridApiEndpoint: gridApiBase,
