@@ -441,13 +441,19 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 // Called on the main queue, so a test mode can act on the recording once it starts or pauses.
 @property(nonatomic, copy) void (^onStart)(void);
 @property(nonatomic, copy) void (^onPause)(void);
+// Prefixes this recorder's records, so a test can tell two recordings apart.
+@property(nonatomic, copy) NSString *tag;
 @end
 
 @implementation MovieRecorder
+- (NSString *)tagged:(NSString *)detail {
+  return self.tag ? [NSString stringWithFormat:@"%@ %@", self.tag, detail] : detail;
+}
+
 - (void)captureOutput:(AVCaptureFileOutput *)output
     didStartRecordingToOutputFileAtURL:(NSURL *)fileURL
                        fromConnections:(NSArray<AVCaptureConnection *> *)connections {
-  Record(@"movie", @"started");
+  Record(@"movie", [self tagged:@"started"]);
   if (self.onStart) dispatch_async(dispatch_get_main_queue(), self.onStart);
 }
 
@@ -463,12 +469,15 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
                         fromConnections:(NSArray<AVCaptureConnection *> *)connections
                                   error:(NSError *)error {
   BOOL ok = error == nil || [error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] boolValue];
-  Record(@"movie", [NSString stringWithFormat:@"finished ok=%d error=%ld", ok, (long)error.code]);
+  Record(@"movie", [self tagged:[NSString stringWithFormat:@"finished ok=%d error=%ld", ok,
+      (long)error.code]]);
+  NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:outputFileURL.path error:NULL][NSFileSize];
+  Record(@"movie-size", [self tagged:[NSString stringWithFormat:@"%lld", size.longLongValue]]);
   if (!ok) return;
   AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outputFileURL options:nil];
   AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-  Record(@"movie-raw", [NSString stringWithFormat:@"%.0fx%.0f", track.naturalSize.width,
-      track.naturalSize.height]);
+  Record(@"movie-raw", [self tagged:[NSString stringWithFormat:@"%.0fx%.0f", track.naturalSize.width,
+      track.naturalSize.height]]);
   Record(@"movie-duration", CMTimeGetSeconds(asset.duration) >= 0.5 ? @"long" : @"short");
   AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
   generator.appliesPreferredTrackTransform = YES;
@@ -585,6 +594,7 @@ static void RecordCameraDiscovery(void) {
 @property(nonatomic) BOOL photoTaken;
 @property(nonatomic, strong) AVCaptureMovieFileOutput *movieOutput;
 @property(nonatomic, strong) MovieRecorder *movieRecorder;
+@property(nonatomic, strong) MovieRecorder *nextMovieRecorder;
 @property(nonatomic, strong) AVCaptureDeviceInput *currentInput;
 @property(nonatomic) BOOL switchedToFront;
 @property(nonatomic, strong) NSTimer *previewWatchTimer;
@@ -1073,6 +1083,36 @@ static void RecordCameraDiscovery(void) {
     if ([mode isEqualToString:@"pause-stop"]) {
       self.movieRecorder.onPause = ^{ [weakSelf.session stopRunning]; };
     }
+  } else if ([mode hasPrefix:@"switch"]) {
+    // Half a second in, starts recording to a second URL without stopping the first recording.
+    // "switch-same" names the URL already in use, and "switch-existing" a file that exists.
+    self.movieRecorder.tag = @"A";
+    MovieRecorder *next = [MovieRecorder new];
+    next.tag = @"B";
+    self.nextMovieRecorder = next;
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    next.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [weakMovie stopRecording];
+      });
+    };
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        AVCaptureMovieFileOutput *strongMovie = weakMovie;
+        NSURL *url = strongMovie.outputFileURL;
+        if (![mode isEqualToString:@"switch-same"]) {
+          url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+              stringByAppendingPathComponent:[NSString stringWithFormat:@"fixture-%d-b.mov", getpid()]]];
+          [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+          if ([mode isEqualToString:@"switch-existing"]) [NSData.data writeToURL:url atomically:YES];
+        }
+        [strongMovie startRecordingToOutputFileURL:url recordingDelegate:next];
+        // The output describes the new recording, which has no frame yet.
+        Record(@"movie-switch", [NSString stringWithFormat:@"recording=%d url=%@ duration=%.1f size=%lld",
+            strongMovie.recording, [strongMovie.outputFileURL isEqual:url] ? @"new" : @"other",
+            CMTimeGetSeconds(strongMovie.recordedDuration), strongMovie.recordedFileSize]);
+      });
+    };
   } else if ([mode isEqualToString:@"release"]) {
     // Closes the camera screen half a second in: stops the session and drops every reference to it
     // and its outputs in one main-queue turn, without stopping the recording. The writer setup on

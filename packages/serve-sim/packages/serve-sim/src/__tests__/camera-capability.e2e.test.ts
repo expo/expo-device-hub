@@ -867,6 +867,71 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  // Launches the fixture with a movie mode and waits until `done` holds for the records since then.
+  // Returns a reader for the details of one kind of record since the launch.
+  async function recordMovie(
+    mode: string,
+    done: (since: (kind: string) => string[]) => boolean,
+    extra: string[] = [],
+  ) {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const kinds = ["movie", "movie-raw", "movie-size", "movie-switch"];
+    const before = new Map(kinds.map((kind) => [kind, lines(APP, kind).length]));
+    const since = (kind: string) =>
+      lines(APP, kind)
+        .slice(before.get(kind))
+        .map((line) => line.split("\t")[2]!);
+    try {
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        mode,
+        ...extra,
+      ]);
+      await waitFor(() => done(since));
+    } finally {
+      cli(["disable"]);
+    }
+    return since;
+  }
+  test("a recording to a new URL finishes the current movie and records the next one", async () => {
+    const since = await recordMovie("switch", (s) => s("movie-raw").length === 2);
+    const movie = since("movie");
+    // AVFoundation finishes the first file before it starts the second, but the two recordings
+    // report on their own queues.
+    expect(movie.slice(0, 2)).toEqual(["recording=1", "A started"]);
+    expect(movie.slice(2, 4).sort()).toEqual(["A finished ok=1 error=0", "B started"]);
+    expect(movie.slice(4)).toEqual(["B finished ok=1 error=0"]);
+    expect(since("movie-switch")).toEqual([
+      expect.stringMatching(/^recording=1 url=new duration=0\.0 /),
+    ]);
+    expect(since("movie-raw").sort()).toEqual(["A 1280x720", "B 1280x720"]);
+  }, 60_000);
+  for (const [mode, target] of [
+    ["switch-same", "the URL already in use"],
+    ["switch-existing", "a file that exists"],
+  ] as const) {
+    test(`a recording to ${target} fails and the current movie still finishes`, async () => {
+      const since = await recordMovie(
+        mode,
+        (s) => s("movie-raw").length === 1 && s("movie").some((l) => l.startsWith("B finished")),
+      );
+      const movie = since("movie");
+      expect(movie.slice(0, 2)).toEqual(["recording=1", "A started"]);
+      expect(movie.slice(2).sort()).toEqual([
+        "A finished ok=1 error=0",
+        "B finished ok=0 error=-11823",
+      ]);
+      expect(since("movie-raw")).toEqual(["A 1280x720"]);
+    }, 60_000);
+  }
   test("a still image switched during a recording reaches both the preview and the movie", async () => {
     try {
       simctl(["terminate", udid!, APP]);
