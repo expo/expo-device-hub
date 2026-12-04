@@ -131,6 +131,8 @@ static dispatch_semaphore_t gPlaceholderStopped;
 static AVCaptureSession *gWebcamSession;
 static SimCamSourceKind gPendingSource;     // for status reporting
 static NSString *gActiveArg = nil;          // selected camera name, image path
+// Why the source from the command line failed, until a later switch succeeds.
+static NSString *gInitialError = nil;
 
 @interface SimCamWebcamWriter : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @end
@@ -880,6 +882,7 @@ static NSData *EncodeReply(NSDictionary *dict) {
         if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
         if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
         if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
+        if (gInitialError) m[@"initialError"] = gInitialError;
     });
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
@@ -924,6 +927,7 @@ static void HandleControlLine(int fd, NSData *data) {
         }
         NSString *err = nil;
         BOOL ok = SwitchSource(k, StringField(cmd, @"arg"), &err);
+        if (ok) dispatch_sync(gSourceQueue, ^{ gInitialError = nil; });
         NSData *r = EncodeReply(ok
             ? @{ @"ok": @YES }
             : @{ @"ok": @NO, @"error": err ?: @"switch failed" });
@@ -1139,19 +1143,21 @@ int main(int argc, const char *argv[]) {
                 initialSource.UTF8String);
             k = SimCamSourcePlaceholder;
         }
+        NSString *err = nil;
+        if (!SwitchSource(k, initialArg, &err)) {
+            fprintf(stderr, "[serve-sim-camera] initial source failed: %s — falling back to placeholder\n",
+                err.UTF8String ?: "?");
+            (void)SwitchSource(SimCamSourcePlaceholder, nil, NULL);
+            gInitialError = err ?: @"the source could not start";
+        }
+
+        // @ref LLP 0007.000#the-first-source — the socket appears only once the first source is known.
         if (socketPath) {
             if (OpenControlSocket(socketPath) < 0) {
                 fprintf(stderr, "[serve-sim-camera] control socket open failed: %s\n", socketPath);
             } else {
                 fprintf(stderr, "[serve-sim-camera] control socket %s\n", socketPath);
             }
-        }
-
-        NSString *err = nil;
-        if (!SwitchSource(k, initialArg, &err)) {
-            fprintf(stderr, "[serve-sim-camera] initial source failed: %s — falling back to placeholder\n",
-                err.UTF8String ?: "?");
-            (void)SwitchSource(SimCamSourcePlaceholder, nil, NULL);
         }
 
         signal(SIGINT, HandleSig);
