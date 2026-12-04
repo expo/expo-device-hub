@@ -39,6 +39,9 @@
 #define TICK_NS (250ull * NSEC_PER_MSEC)
 #define REOPEN_STALE_NS (2000ull * NSEC_PER_MSEC)  // also look for a new ring after 2 s of no writes
 #define CUSHION_FRAMES 1920u                       // 40 ms at 48 kHz
+// Max age of a freshly triggered file clip's startFrame that a new reader will
+// catch up to so it receives exact frame 0 instead of skipping the opening burst.
+#define FILE_START_CATCHUP_FRAMES 9600u            // 200 ms at 48 kHz
 // The writer may be writing up to this many frames past writeFrame. Data
 // further than CAPACITY - OVERRUN_MARGIN behind writeFrame can be overwritten.
 #define OVERRUN_MARGIN 4800u
@@ -237,16 +240,25 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
                       double rate) {
   if (h == NULL || !SimMicRingHeaderValid(h)) {
     r->synced = 0;
+    r->pinned = 0;
     silence(out, frames);
     return;
   }
+  uint64_t now = now_ns();
+  // Publish reader heartbeat even while active == 0 so an armed file source
+  // wakes up immediately when an app begins recording.
+  atomic_store_explicit(&h->lastReadNs, now, memory_order_release);
   atomic_thread_fence(memory_order_acquire);
   uint32_t owner = h->ownerPid;
   uint32_t gen = atomic_load_explicit(&h->streamGen, memory_order_acquire);
-  if ((const void *)h != r->ring || owner != r->owner || gen != r->gen) r->synced = 0;
-  if (!atomic_load_explicit(&h->active, memory_order_acquire) ||
-      writer_stale(h, now_ns(), SIMMIC_STALE_NS)) {
+  if ((const void *)h != r->ring || owner != r->owner || gen != r->gen) {
     r->synced = 0;
+    r->pinned = 0;
+  }
+  if (!atomic_load_explicit(&h->active, memory_order_acquire) ||
+      writer_stale(h, now, SIMMIC_STALE_NS)) {
+    r->synced = 0;
+    r->pinned = 0;
     silence(out, frames);
     return;
   }
@@ -259,6 +271,7 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   if (target > SAFE_SPAN) target = SAFE_SPAN;
   if (need > target) {  // a callback longer than the ring can hold
     r->synced = 0;
+    r->pinned = 0;
     silence(out, frames);
     return;
   }
@@ -266,14 +279,38 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   uint64_t w = atomic_load_explicit(&h->writeFrame, memory_order_acquire);
   // A live mic does not replay old sound, and a slow reader must not read
   // samples the writer has overwritten: start again at the newest frame.
-  // While priming, `read` only marks where the wait started, so the overrun
-  // check does not apply: a callback of more than half the ring would
-  // otherwise restart the wait forever.
-  if (!r->synced || w < r->read || (!r->priming && w - r->read > SAFE_SPAN)) {
+  // For a freshly started/resumed file clip (within FILE_START_CATCHUP_FRAMES),
+  // start at `startFrame` so the recording receives exact frame 0 with no clipped
+  // opening burst.
+  if (!r->synced) {
+    uint32_t src_kind = atomic_load_explicit(&h->sourceKind, memory_order_acquire);
+    uint64_t sf = atomic_load_explicit(&h->startFrame, memory_order_acquire);
+    if (src_kind == SIMMIC_SOURCE_FILE && sf != SIMMIC_NO_START_FRAME && w >= sf &&
+        w - sf <= FILE_START_CATCHUP_FRAMES && w - sf <= SAFE_SPAN) {
+      r->read = sf;
+      r->frac = 0;
+      r->synced = 1;
+      r->priming = (w - sf) < target;
+      r->pinned = r->priming;
+      r->ring = h;
+      r->owner = owner;
+      r->gen = gen;
+    } else {
+      r->read = w;
+      r->frac = 0;
+      r->synced = 1;
+      r->priming = 1;
+      r->pinned = 0;
+      r->ring = h;
+      r->owner = owner;
+      r->gen = gen;
+    }
+  } else if (w < r->read || ((!r->priming || r->pinned) && w - r->read > SAFE_SPAN)) {
     r->read = w;
     r->frac = 0;
     r->synced = 1;
     r->priming = 1;
+    r->pinned = 0;
     r->ring = h;
     r->owner = owner;
     r->gen = gen;
@@ -285,13 +322,17 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
       silence(out, frames);
       return;
     }
-    r->read = w - target;
+    if (!r->pinned) {
+      r->read = w - target;
+      avail = target;
+    }
     r->frac = 0;
     r->priming = 0;
-    avail = target;
+    r->pinned = 0;
   }
   if (avail < need) {  // underrun: keep the data, wait for a full cushion
     r->priming = 1;
+    r->pinned = 0;
     silence(out, frames);
     return;
   }
