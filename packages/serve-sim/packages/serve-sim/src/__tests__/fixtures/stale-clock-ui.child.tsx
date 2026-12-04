@@ -51,7 +51,8 @@ AbortSignal.timeout = (ms: number) => {
   if (nextDeadline) deadlines[nextDeadline] = ms;
   return realTimeout(ms);
 };
-const { SimulatorSettingsTool } = await import("../../client/components/simulator-settings-tool");
+const { ClockControl, SimulatorSettingsTool } =
+  await import("../../client/components/simulator-settings-tool");
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 let renderer: ReactTestRenderer;
@@ -103,6 +104,17 @@ const appearanceSelect = () =>
 async function selectAppearance(value: string) {
   await act(async () => {
     appearanceSelect().props.onChange(value);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+}
+
+// Picks and Back to the host time both send through the Date & Time row's onChange.
+async function pickClock(value: string) {
+  const clock = renderer.root.findByType(ClockControl);
+  await act(async () => {
+    nextDeadline = "clock";
+    clock.props.onChange(value);
+    nextDeadline = "";
     await new Promise((resolve) => setTimeout(resolve, 10));
   });
 }
@@ -202,7 +214,7 @@ test("the Time Zone select is locked while SpringBoard restarts", async () => {
 });
 
 // Another row's write ends `pending`; the restart and the zone write keep their own state.
-test("another row's write does not unlock the zone select or Restart while SpringBoard restarts", async () => {
+test("another row's write or a clock pick does not unlock the zone select or Restart while SpringBoard restarts", async () => {
   await mount();
   await selectZone("Asia/Tokyo");
   const [restartHold, endRestart] = held();
@@ -212,6 +224,10 @@ test("another row's write does not unlock the zone select or Restart while Sprin
     await new Promise((resolve) => setTimeout(resolve, 10));
   });
   await selectAppearance("dark");
+  expect(timeZoneSelect().props.disabled).toBe(true);
+  expect(restartButton()!.props.disabled).toBe(true);
+  await pickClock("2030-01-01T09:00");
+  expect(writes.at(-1)).toBe("clock 2030-01-01T09:00");
   expect(timeZoneSelect().props.disabled).toBe(true);
   expect(restartButton()!.props.disabled).toBe(true);
   await endRestart();
@@ -260,10 +276,29 @@ test("a failed zone write leaves another row's write in flight alone", async () 
   expect(appearanceSelect().props.value).toBe("dark");
 });
 
+test("a clock write leaves another row's write in flight alone", async () => {
+  await mount();
+  const [appearanceHold, endAppearanceWrite] = held();
+  writeHolds.appearance = appearanceHold;
+  await selectAppearance("dark");
+  await pickClock("2030-01-01T09:00");
+  expect(writes.at(-1)).toBe("clock 2030-01-01T09:00");
+  expect(appearanceSelect().props.value).toBe("dark");
+  await endAppearanceWrite();
+  expect(appearanceSelect().props.value).toBe("dark");
+});
+
 // The server's longest zone write, rollback included, outlasts the default host-action deadline.
-test("a zone write waits as long as the server's longest zone write", async () => {
+// A clock write also waits for the zone and clock locks (30 s each), then the device lock (90 s).
+test("zone and clock writes wait as long as the server's longest zone write", async () => {
   await mount();
   await selectZone("Asia/Tokyo");
   expect(deadlines["time-zone"]).toBe(TIME_ZONE_WRITE_TIMEOUT_MS);
   expect(TIME_ZONE_WRITE_TIMEOUT_MS).toBeGreaterThan(120_000);
+  for (const value of ["2030-01-01T09:00", "host"]) {
+    deadlines.clock = 0;
+    await pickClock(value);
+    expect(writes.at(-1)).toBe(`clock ${value}`);
+    expect(deadlines.clock).toBe(TIME_ZONE_WRITE_TIMEOUT_MS);
+  }
 });

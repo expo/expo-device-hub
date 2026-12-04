@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { rmSync } from "fs";
 import { HOST_CLOCK } from "../clock";
 import { withClockLock } from "../clock-capability";
@@ -9,11 +9,14 @@ import { HOST_TIME_ZONE, TIME_ZONE_LOCK_WAIT_MS, TIME_ZONE_WRITE_TIMEOUT_MS } fr
 import {
   CONTENT_SIZE_CATEGORIES,
   UI_OPTIONS,
+  UI_STATUS_METADATA_KEYS,
+  getUiStatus,
   normalizeUiValue,
   parseUiArgs,
   readClock,
   readTimeZone,
   springBoardTimeZoneStale,
+  uiStatusTable,
   writeClock,
   writeTimeZone,
   type ClockDeps,
@@ -39,6 +42,46 @@ beforeEach(() => {
   rmSync(state.dir, { recursive: true, force: true });
 });
 afterAll(() => state.restore());
+
+test("status reports the host's actual time zone for host-default clock displays", async () => {
+  const status = await getUiStatus(UDID);
+  expect(status["host-time-zone"]).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  expect(Object.keys(status).sort()).toEqual(
+    [...Object.keys(UI_OPTIONS), ...UI_STATUS_METADATA_KEYS].sort(),
+  );
+});
+
+test("status samples the host clock in the selected zone before any override", async () => {
+  setSystemTime(new Date("2030-01-01T00:00:00Z"));
+  try {
+    await withShimsAsync(
+      {
+        xcrun:
+          '#!/bin/sh\ncase "$*" in *"launchctl getenv TZ") printf "Asia/Tokyo" ;; *) exit 1 ;; esac\n',
+      },
+      async () => {
+        const status = await getUiStatus(UDID);
+        expect(status.clock).toBe("host");
+        expect(status["time-zone"]).toBe("Asia/Tokyo");
+        expect(status["clock-host-time"]).toBe("2030-01-01T09:00:00+09:00");
+      },
+    );
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("the text status lists the options, not the read-only metadata", () => {
+  expect(
+    uiStatusTable({
+      "host-time-zone": "Europe/Berlin",
+      "clock-host-time": "2030-01-01T09:00:00+01:00",
+      "springboard-time-zone-stale": "no",
+      "time-zone": "host",
+      clock: "host",
+    }),
+  ).toEqual([`${"time-zone".padEnd(20)} host`, `${"clock".padEnd(20)} host`]);
+});
 
 type Scripted = Array<[argv: string[], reply: string | Error]>;
 
@@ -932,7 +975,7 @@ describe("writeClock", () => {
 
   test("names no host zone when it refuses a time in it", async () => {
     const { deps } = clockDeps();
-    // Berlin skips 02:30 on 2030-03-31; the reason may go to a remote caller.
+    // Berlin skips 02:30 on 2030-03-31.
     await expect(writeClock(UDID, "2030-03-31T02:30", deps)).rejects.toThrow(
       "2030-03-31T02:30 does not exist in the host's zone: daylight saving time skips it. Choose another time.",
     );

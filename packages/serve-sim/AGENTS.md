@@ -112,7 +112,10 @@ through `serve-sim` subcommands against a running server:
   (appearance, liquid-glass, color-filter, text-size, reduce-motion,
   increase-contrast, show-borders, reduce-transparency, voiceover,
   hardware-keyboard, time-zone, clock); `ui status
---json` dumps all. Verify sets via `simctl ui <udid> <option>` readback or
+--json` dumps all, plus the read-only `host-time-zone` (the Mac's zone, which
+  `host` resolves to), `clock-host-time` (a host-clock sample in the selected zone),
+  and `springboard-time-zone-stale`; the text table leaves metadata out. Verify sets via
+  `simctl ui <udid> <option>` readback or
   `simctl spawn <udid> defaults read` on com.apple.Accessibility /
   com.apple.mediaaccessibility / com.apple.UIKit.
 - `serve-sim ui time-zone <IANA zone | host>` sets `TZ` on the simulator's
