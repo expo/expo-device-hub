@@ -102,6 +102,18 @@ describe("runHostActionAsync validation", () => {
         BIN,
       ),
     ).rejects.toThrow(/^caDebug\.set: option /);
+    await expect(
+      runHostActionAsync({ action: "camera.mirror", params: { udid: "U", value: "invalid" } }, BIN),
+    ).rejects.toBeInstanceOf(InvalidHostActionError);
+    await expect(
+      runHostActionAsync(
+        {
+          action: "camera.inject",
+          params: { udid: "U", mirror: "invalid", source: "placeholder" },
+        },
+        BIN,
+      ),
+    ).rejects.toBeInstanceOf(InvalidHostActionError);
   });
 
   it("rejects a bundle id carrying shell metacharacters", async () => {
@@ -546,7 +558,7 @@ describe("action catalog", () => {
     expect(catalog["app.install"]).toMatchObject({ args: ["path"], upload: "path" });
     expect(catalog["media.add"]).toMatchObject({ args: ["path"], upload: "path" });
     expect(catalog["camera.inject"]).toMatchObject({
-      args: ["bundleId", "mirror", "source", "target"],
+      args: ["mirror", "source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
       keepUpload: true,

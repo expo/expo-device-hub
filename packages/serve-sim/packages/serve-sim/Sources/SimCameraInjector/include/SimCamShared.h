@@ -27,6 +27,9 @@
 #include <stdatomic.h>
 
 #define SIMCAM_SHM_MAGIC      0x53434D31u  // 'SCM1'
+// Bumps on layout change. The helper also reports it as `protocol` in its status
+// reply, and CAMERA_HELPER_PROTOCOL in src/camera-runtime.ts must match it.
+#define SIMCAM_SHM_VERSION    3u
 #define SIMCAM_PIXEL_BGRA     0u
 #define SIMCAM_DEFAULT_WIDTH  1280u
 #define SIMCAM_DEFAULT_HEIGHT 720u
@@ -47,7 +50,7 @@
 // Control header is 64 bytes. The surface-ID table follows immediately after.
 typedef struct {
     uint32_t magic;        // SIMCAM_SHM_MAGIC
-    uint32_t version;      // bumps on layout change
+    uint32_t version;      // SIMCAM_SHM_VERSION
     uint32_t width;
     uint32_t height;
     uint32_t pixelFormat;  // SIMCAM_PIXEL_BGRA
@@ -56,7 +59,10 @@ typedef struct {
     _Atomic uint64_t frameSeq; // written LAST with release; readers acquire-load
     uint64_t timestampNs;  // mach_absolute_time-based, host monotonic
     uint8_t  mirrorMode;   // SIMCAM_MIRROR_*; UNSET = ignore (use env)
-    uint8_t  reserved[15];
+    _Atomic uint8_t active;
+    uint8_t reserved[2];
+    uint32_t ownerPid;
+    uint8_t reservedTail[8];
 } SimCamShmHeader;
 
 _Static_assert(sizeof(SimCamShmHeader) == 64, "SimCamShmHeader must be 64 bytes");

@@ -80,7 +80,7 @@ npx @expo/serve-sim camera --stop-webcam
 xcrun simctl terminate booted com.acme.MyApp
 
 # 2. Inject a known test image, force no-mirror so any text reads right
-npx @expo/serve-sim camera com.acme.MyApp --file ~/test-assets/reference.png --mirror off
+npx @expo/serve-sim camera enable --file ~/test-assets/reference.png --mirror off
 
 # 3. Navigate to the capture screen
 xcrun simctl openurl booted "myapp://camera/capture"
