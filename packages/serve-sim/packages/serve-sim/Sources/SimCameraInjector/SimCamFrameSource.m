@@ -313,6 +313,36 @@ static void SimCamApplyBufferToLayer(CALayer *layer, id buffer) {
     layer.contents = (__bridge id)surf;
 }
 
+// Deliveries queued on one video data output's delegate queue and not yet finished. Each one
+// holds a sample buffer, so a frame from the oriented-frame pool that preview layers and other
+// readers share. A slow delegate must not use up that pool.
+@interface SimCamDeliveryGate : NSObject {
+@public
+    _Atomic NSInteger pending;
+}
+@end
+
+@implementation SimCamDeliveryGate
+@end
+
+// Real AVFoundation keeps no queue of late frames when alwaysDiscardsLateVideoFrames is YES (the
+// default): a frame that arrives while the delegate is busy is dropped. With NO it queues them, so
+// the injector does too, up to a limit that leaves most of the 12-buffer pool to other readers.
+static const NSInteger kSimCamMaxQueuedLateFrames = 4;
+
+static BOOL SimCamDeliveryGateTryEnter(SimCamDeliveryGate *gate, AVCaptureVideoDataOutput *out) {
+    NSInteger limit = out.alwaysDiscardsLateVideoFrames ? 1 : kSimCamMaxQueuedLateFrames;
+    NSInteger current = atomic_load(&gate->pending);
+    while (current < limit) {
+        if (atomic_compare_exchange_weak(&gate->pending, &current, current + 1)) return YES;
+    }
+    return NO;
+}
+
+static void SimCamDeliveryGateLeave(SimCamDeliveryGate *gate) {
+    atomic_fetch_sub(&gate->pending, 1);
+}
+
 @implementation SimCamRegistry {
     NSMutableArray *_entries;
     NSHashTable<AVCaptureVideoPreviewLayer *> *_layers;
@@ -384,10 +414,12 @@ static void SimCamApplyBufferToLayer(CALayer *layer, id buffer) {
         if (e[@"out"] == out) [toRemove addIndex:i];
     }];
     [_entries removeObjectsAtIndexes:toRemove];
+    SimCamDeliveryGate *gate = [SimCamDeliveryGate new];
     [_entries addObject:[@{
         @"out": out,
         @"del": ref,
         @"queue": queue ?: dispatch_get_main_queue(),
+        @"gate": gate,
     } mutableCopy]];
     NSUInteger entryCount = _entries.count;
     [_lock unlock];
@@ -402,6 +434,10 @@ static void SimCamApplyBufferToLayer(CALayer *layer, id buffer) {
         id oriented = SimCamCachedOrientedBuffer(cached, content, SimCamConnectionAngle(SimCamFakeConnectionForOutput(out)));
         CMSampleBufferRef sb = oriented
             ? SimCamCreateSampleBuffer((__bridge CVPixelBufferRef)oriented, SimCamSampleTime()) : NULL;
+        if (sb && !SimCamDeliveryGateTryEnter(gate, out)) {
+            CFRelease(sb);
+            sb = NULL;
+        }
         if (sb) {
             AVCaptureVideoDataOutput *outRef = out;
             dispatch_queue_t q = queue ?: dispatch_get_main_queue();
@@ -415,6 +451,7 @@ static void SimCamApplyBufferToLayer(CALayer *layer, id buffer) {
                     [del captureOutput:outRef didOutputSampleBuffer:sb fromConnection:conn];
                 }
                 CFRelease(sb);
+                SimCamDeliveryGateLeave(gate);
             });
         }
         CVPixelBufferRelease(cached);
@@ -744,6 +781,7 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
             SimCamWeakRef *ref = e[@"del"];
             id<AVCaptureVideoDataOutputSampleBufferDelegate> del = ref.target;
             dispatch_queue_t q = e[@"queue"];
+            SimCamDeliveryGate *gate = e[@"gate"];
             if (!del) { anyDead = YES; continue; }
             if (!out || !SimCamOutputSessionIsRunning(out)) continue;
             NSNumber *angle = @(SimCamConnectionAngle(SimCamFakeConnectionForOutput(out)));
@@ -752,7 +790,6 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
             [self->_lock lock];
             id lastSent = [self->_outputLastBuffer objectForKey:out];
             BOOL skip = !fresh && !poseChanged && lastSent == oriented && !keepaliveTick;
-            if (!skip) [self->_outputLastBuffer setObject:oriented forKey:out];
             [self->_lock unlock];
             if (skip) continue;
             if (!samples[angle]) {
@@ -760,6 +797,12 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
                 if (!made) continue;
                 samples[angle] = CFBridgingRelease(made);
             }
+            // A busy delegate drops this frame, as AVFoundation does. The last-sent mark stays as
+            // it was, so the next tick delivers this frame even when the source has not changed.
+            if (!SimCamDeliveryGateTryEnter(gate, out)) continue;
+            [self->_lock lock];
+            [self->_outputLastBuffer setObject:oriented forKey:out];
+            [self->_lock unlock];
             CMSampleBufferRef sb = (__bridge CMSampleBufferRef)samples[angle];
             CFRetain(sb);
             __weak SimCamWeakRef *weakRef = ref;
@@ -772,6 +815,7 @@ static CALayerContentsGravity SimCamContentsGravity(CALayer *layer) {
                     [d captureOutput:out didOutputSampleBuffer:sb fromConnection:conn];
                 }
                 CFRelease(sb);
+                SimCamDeliveryGateLeave(gate);
             });
         }
         if (anyDead) {

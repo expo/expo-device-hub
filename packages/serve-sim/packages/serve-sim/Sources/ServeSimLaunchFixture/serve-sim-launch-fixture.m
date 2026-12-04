@@ -381,6 +381,21 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 }
 @end
 
+// A frame processor slower than the camera, as a heavy vision model is.
+@interface SlowFrameRecorder : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(atomic) NSInteger count;
+@property(nonatomic) useconds_t delay;
+@end
+
+@implementation SlowFrameRecorder
+- (void)captureOutput:(AVCaptureOutput *)output
+ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        fromConnection:(AVCaptureConnection *)connection {
+  if (self.delay) usleep(self.delay);
+  self.count++;
+}
+@end
+
 @interface PhotoRecorder : NSObject <AVCapturePhotoCaptureDelegate>
 @end
 
@@ -515,6 +530,11 @@ static void RecordCameraDiscovery(void) {
 @property(nonatomic) BOOL switchedToFront;
 @property(nonatomic, strong) NSTimer *previewWatchTimer;
 @property(nonatomic, strong) id rotationCoordinator;
+@property(nonatomic, strong) AVCaptureVideoDataOutput *slowOutput;
+@property(nonatomic, strong) SlowFrameRecorder *slowRecorder;
+@property(nonatomic) NSInteger sampleCount;
+@property(nonatomic) NSInteger previewChanges;
+@property(nonatomic, strong) NSTimer *rateTimer;
 @end
 
 @implementation FixtureSceneDelegate
@@ -775,6 +795,40 @@ static void RecordCameraDiscovery(void) {
   self.preview = preview;
   self.lastPixel = nil;
 
+  // -ServeSimFixtureSlowOutput adds a second video data output whose delegate takes 200 ms a
+  // frame, and records each second how many new frames the main output, the preview, and the
+  // slow output got. -ServeSimFixtureSlowKeepsLate turns off alwaysDiscardsLateVideoFrames.
+  if ([arguments containsObject:@"-ServeSimFixtureSlowOutput"] && !self.slowOutput) {
+    self.slowOutput = [AVCaptureVideoDataOutput new];
+    self.slowOutput.alwaysDiscardsLateVideoFrames = ![arguments containsObject:@"-ServeSimFixtureSlowKeepsLate"];
+    self.slowRecorder = [SlowFrameRecorder new];
+    // -ServeSimFixtureSlowDelayMs sets the delegate's time per frame (200 ms without it), so a
+    // test can measure the same outputs with a fast delegate on the same host.
+    NSString *delayMs = FixtureArgument(@"-ServeSimFixtureSlowDelayMs");
+    self.slowRecorder.delay = (useconds_t)((delayMs ? delayMs.intValue : 200) * 1000);
+    [self.slowOutput setSampleBufferDelegate:self.slowRecorder
+                                       queue:dispatch_queue_create("fixture.slow-frames", DISPATCH_QUEUE_SERIAL)];
+    [session addOutput:self.slowOutput];
+    __block id lastContents = nil;
+    __block NSInteger ticks = 0;
+    __block NSInteger lastSlow = 0;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.rateTimer = [NSTimer scheduledTimerWithTimeInterval:0.01 repeats:YES block:^(__unused NSTimer *timer) {
+      FixtureSceneDelegate *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      id contents = strongSelf.preview.contents;
+      if (contents && contents != lastContents) strongSelf.previewChanges++;
+      lastContents = contents;
+      if (++ticks % 100) return;
+      NSInteger slow = strongSelf.slowRecorder.count;
+      Record(@"rate", [NSString stringWithFormat:@"samples=%ld preview=%ld slow=%ld",
+          (long)strongSelf.sampleCount, (long)strongSelf.previewChanges, (long)(slow - lastSlow)]);
+      strongSelf.sampleCount = 0;
+      strongSelf.previewChanges = 0;
+      lastSlow = slow;
+    }];
+  }
+
   BOOL keepPreview = [arguments containsObject:@"-ServeSimFixtureKeepPreview"];
   BOOL watchMirror = [arguments containsObject:@"-ServeSimFixtureMirrorWatch"];
   if ((keepPreview || watchMirror) && !self.previewWatchTimer) {
@@ -817,6 +871,7 @@ static void RecordCameraDiscovery(void) {
       + (CVPixelBufferGetHeight(pixelBuffer) / 2) * CVPixelBufferGetBytesPerRow(pixelBuffer)
       + (CVPixelBufferGetWidth(pixelBuffer) / 2) * 4;
   Record(@"sample", @"");
+  self.sampleCount++;
   NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
   if ([arguments containsObject:@"-ServeSimFixturePts"]) {
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
