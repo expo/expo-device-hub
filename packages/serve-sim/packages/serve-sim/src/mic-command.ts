@@ -261,6 +261,7 @@ export async function mic(args: string[], globalQuiet = false) {
 
   const source: MicSourceKind = filePath ? "file" : stream ? "stream" : "silence";
   const wasAlive = isMicHelperAlive(udid);
+  const prevHelperPid = wasAlive ? readMicHelperPid(udid) : null;
   try {
     await setCapabilityEnabled(udid, "mic", {
       bundleId: null,
@@ -278,6 +279,8 @@ export async function mic(args: string[], globalQuiet = false) {
   }
   const shm = micShmNameForUdid(udid);
   const helperPid = readMicHelperPid(udid);
+  const helperRelaunched =
+    !wasAlive || forceBuild || (helperPid !== null && helperPid !== prevHelperPid);
 
   if (quiet) {
     console.log(
@@ -289,7 +292,7 @@ export async function mic(args: string[], globalQuiet = false) {
         loop,
         shm,
         helperPid,
-        helperRelaunched: !wasAlive,
+        helperRelaunched,
       }),
     );
   } else {
