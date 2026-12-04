@@ -305,3 +305,45 @@ test.each(["build.tar.gz", "build.tgz", "BUILD.TAR.GZ"])(
     expect(actions).toEqual(["upload.append", "app.install", "upload.remove"]);
   },
 );
+
+test("cancels a file drop outside the drop zone, so the page does not open the file", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const page = new EventTarget();
+  Object.defineProperty(globalThis, "window", { value: page, configurable: true, writable: true });
+  // Released over an error toast or the page padding: no drop target cancels it.
+  const drag = (type: "dragover" | "drop", types: string[]) => {
+    const event = new Event(type, { cancelable: true });
+    const dataTransfer = { types, dropEffect: "copy" };
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    page.dispatchEvent(event);
+    return { prevented: event.defaultPrevented, dropEffect: dataTransfer.dropEffect };
+  };
+  function Harness() {
+    useMediaDrop({
+      enabled: true,
+      udid: "UDID",
+      onUploadStart: () => "id",
+      onUploadProgress: () => {},
+      onUploadEnd: () => {},
+      onUnsupported: () => {},
+    });
+    return null;
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    expect(drag("dragover", ["Files"])).toEqual({ prevented: true, dropEffect: "none" });
+    expect(drag("drop", ["Files"]).prevented).toBe(true);
+    // Text and links keep the browser default.
+    expect(drag("drop", ["text/plain"]).prevented).toBe(false);
+    await act(async () => {
+      renderer?.unmount();
+    });
+    expect(drag("drop", ["Files"]).prevented).toBe(false);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

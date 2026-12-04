@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import {
   type DropKind,
   addHostMediaToPhotos,
@@ -58,6 +58,25 @@ export function useMediaDrop({
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCountRef = useRef(0);
   const folderQueueRef = useRef(Promise.resolve());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    // A file released outside the device (on a toast, the toolbar or the padding) would make
+    // the browser open it and unload the preview. React handlers run first, so this sees only
+    // drags that no drop target took.
+    const cancel = (event: globalThis.DragEvent) => {
+      if (event.defaultPrevented || !event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+      // The "not allowed" cursor; the browser then does not fire the drop.
+      if (event.type === "dragover") event.dataTransfer.dropEffect = "none";
+    };
+    window.addEventListener("dragover", cancel);
+    window.addEventListener("drop", cancel);
+    return () => {
+      window.removeEventListener("dragover", cancel);
+      window.removeEventListener("drop", cancel);
+    };
+  }, []);
 
   const handleDrop = useCallback(
     async (e: DragEvent) => {
