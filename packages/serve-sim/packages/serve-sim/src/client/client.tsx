@@ -57,6 +57,7 @@ import { SimulatorResizeCornerHandle } from "./components/simulator-resize-corne
 import {
   ServeSimToaster,
   dismissInputSocketError,
+  showCameraFrameGrant,
   showInputSocketError,
 } from "./components/app-toasts";
 import { createInputSocket } from "../socket/client-input";
@@ -133,6 +134,7 @@ import {
   SIMULATOR_RESIZE_VIEWPORT_HEIGHT_RESERVED_FOR_CHROME,
   SIMULATOR_RESIZE_VIEWPORT_INSET_FOR_PRESENTATION,
 } from "./utils/simulator-resize";
+import { stopBrowserCameraExcept } from "./utils/browser-camera";
 import {
   webRtcFallbackDecision,
   type WebRtcCodec,
@@ -206,6 +208,12 @@ function App() {
     const id = setTimeout(() => setChromeGone(true), SIMULATOR_RESIZE_PRESENTATION_TRANSITION_MS);
     return () => clearTimeout(id);
   }, [presentation]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      showCameraFrameGrant();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
   const [logsOpen, setLogsOpen] = useState(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -520,6 +528,10 @@ function App() {
     ? (injectedConfig?.chrome ?? null)
     : null;
   const isStreaming = !!config && sameSimulator(config.device, effectiveUdid);
+  // A browser feed for a device that is no longer shown has no control anywhere.
+  useEffect(() => {
+    stopBrowserCameraExcept(effectiveUdid);
+  }, [effectiveUdid]);
 
   let mainView: ReactNode;
   if (isStreaming && config) {
