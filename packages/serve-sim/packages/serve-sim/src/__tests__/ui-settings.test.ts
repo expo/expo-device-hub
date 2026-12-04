@@ -1,5 +1,7 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "fs";
+import { HOST_CLOCK } from "../clock";
+import { withClockLock } from "../clock-capability";
 import { useTempStateDir, withShimsAsync } from "./helpers";
 import { enrollResidentEgress } from "./resident-egress-helpers";
 import { runHostActionAsync } from "../host-actions";
@@ -16,9 +18,12 @@ import {
   UI_OPTIONS,
   normalizeUiValue,
   parseUiArgs,
+  readClock,
   readTimeZone,
   springBoardTimeZoneStale,
+  writeClock,
   writeTimeZone,
+  type ClockDeps,
   type SimExec,
   type TimeZoneDeps,
 } from "../ui-settings";
@@ -133,6 +138,7 @@ describe("option catalogue", () => {
     expect(Object.keys(UI_OPTIONS).sort()).toEqual(
       [
         "appearance",
+        "clock",
         "color-filter",
         "hardware-keyboard",
         "time-zone",
@@ -532,11 +538,12 @@ describe("writeTimeZone", () => {
     });
     await expect(write).rejects.toBeInstanceOf(AggregateError);
     expect(spawns).toBe(7);
-    const holder = 90_000 + (spawns + 7) * 30_000 + RESIDENT_BOOT_CHECKS_MS;
+    // 15 s reads the boot identity when a clock record is present.
+    const holder = 90_000 + (spawns + 7) * 30_000 + 15_000 + RESIDENT_BOOT_CHECKS_MS;
     // The wait does not outlast another holder, but the caller's deadline covers its own wait,
     // then its own longest hold, then 30 s for the CLI to start, and no more.
     expect(TIME_ZONE_WRITE_TIMEOUT_MS).toBe(TIME_ZONE_LOCK_WAIT_MS + holder + 30_000);
-    expect(TIME_ZONE_WRITE_TIMEOUT_MS).toBe(645_000);
+    expect(TIME_ZONE_WRITE_TIMEOUT_MS).toBe(660_000);
   });
 
   // The capability's longest publish on a Simulator with resident egress: launchd refuses the new
@@ -903,5 +910,290 @@ describe("SpringBoard's zone", () => {
     expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
     sim.pid = 201;
     expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+});
+
+const NOW = Date.UTC(2026, 10, 3);
+
+function clockDeps(zone = HOST_TIME_ZONE, capability: Error | null = null) {
+  const steps: string[] = [];
+  const deps: ClockDeps = {
+    now: () => NOW,
+    readZone: async () => zone,
+    hostZone: () => "Europe/Berlin",
+    readOffset: () => 5_000,
+    requireSession: async () => {},
+    writeOffset: (_udid, offset) => void steps.push(`offset ${offset}`),
+    setCapability: async (_udid, enabled) => {
+      steps.push(`capability ${enabled ? "on" : "off"}`);
+      if (capability) throw capability;
+    },
+  };
+  return { deps, steps };
+}
+
+describe("writeClock", () => {
+  // The offset first: a dylib that loads when the capability turns on finds its directory.
+  test("writes the offset to a time in UTC, then enables the capability", async () => {
+    const { deps, steps } = clockDeps();
+    await writeClock(UDID, "2026-11-04T00:00:00Z", deps);
+    expect(steps).toEqual(["offset 86400000", "capability on"]);
+  });
+
+  test("reads a time without a zone in the simulator's zone", async () => {
+    const { deps, steps } = clockDeps("Asia/Tokyo");
+    await writeClock(UDID, "2026-11-03T10:00:00", deps);
+    expect(steps[0]).toBe("offset 3600000");
+  });
+
+  test("converts with the Mac's zone rules, which the simulator reads", async () => {
+    // Node 22's tz data has Vancouver at UTC-8 in November; the Mac's has UTC-7 all year.
+    const { deps, steps } = clockDeps("America/Vancouver");
+    const asked: string[] = [];
+    deps.zoneOffset = async (zone) => {
+      asked.push(zone);
+      return -7 * 3_600_000;
+    };
+    await writeClock(UDID, "2026-11-03T09:00:00", deps);
+    expect(steps[0]).toBe(`offset ${16 * 3_600_000}`);
+    deps.readOffset = () => 16 * 3_600_000;
+    deps.clockEnabled = () => true;
+    expect(await readClock(UDID, deps)).toBe("2026-11-03T09:00:00-07:00");
+    expect(new Set(asked)).toEqual(new Set(["America/Vancouver"]));
+  });
+
+  test("names no host zone when it refuses a time in it", async () => {
+    const { deps } = clockDeps();
+    // Berlin skips 02:30 on 2030-03-31; the reason may go to a remote caller.
+    await expect(writeClock(UDID, "2030-03-31T02:30", deps)).rejects.toThrow(
+      "2030-03-31T02:30 does not exist in the host's zone: daylight saving time skips it. Choose another time.",
+    );
+  });
+
+  test("reads it in the Mac's zone when the simulator uses the Mac's", async () => {
+    const { deps, steps } = clockDeps();
+    // Berlin is UTC+1 in November.
+    await writeClock(UDID, "2026-11-03T02:00:00", deps);
+    expect(steps[0]).toBe("offset 3600000");
+  });
+
+  test("host writes no offset, so loaded dylibs return, then disables the capability", async () => {
+    const { deps, steps } = clockDeps();
+    await writeClock(UDID, HOST_CLOCK, deps);
+    expect(steps).toEqual(["offset 0", "capability off"]);
+  });
+
+  test("a failed host reset preserves the shifted time reported to callers", async () => {
+    const failure = new Error("capability configuration could not be withdrawn");
+    const { deps, steps } = clockDeps("Asia/Tokyo", failure);
+    let offset = 60_000;
+    deps.readOffset = () => offset;
+    deps.writeOffset = (_udid, value) => {
+      offset = value;
+      steps.push(`offset ${value}`);
+    };
+    deps.clockEnabled = () => true;
+    const before = await readClock(UDID, deps);
+
+    await expect(writeClock(UDID, HOST_CLOCK, deps)).rejects.toBe(failure);
+
+    expect(await readClock(UDID, deps)).toBe(before);
+    expect(steps).toEqual(["offset 0", "capability off", "offset 60000"]);
+  });
+
+  test("host can still be reset when the simulator's zone cannot be read", async () => {
+    const { deps, steps } = clockDeps();
+    deps.readZone = async () => {
+      throw new Error("simctl timed out");
+    };
+    await writeClock(UDID, HOST_CLOCK, deps);
+    expect(steps).toEqual(["offset 0", "capability off"]);
+  });
+
+  test("leaves the capability enabled if the host offset cannot be written", async () => {
+    const { deps, steps } = clockDeps();
+    const failure = new Error("offset file cannot be replaced");
+    deps.writeOffset = () => {
+      throw failure;
+    };
+    await expect(writeClock(UDID, HOST_CLOCK, deps)).rejects.toBe(failure);
+    expect(steps).toEqual([]);
+  });
+
+  test("preserves the capability failure if restoring the offset also fails", async () => {
+    const failure = new Error("capability configuration could not be withdrawn");
+    const { deps, steps } = clockDeps(HOST_TIME_ZONE, failure);
+    deps.writeOffset = (_udid, offset) => {
+      if (offset !== 0) throw new Error("offset file cannot be restored");
+      steps.push(`offset ${offset}`);
+    };
+    await expect(writeClock(UDID, HOST_CLOCK, deps)).rejects.toBe(failure);
+    expect(steps).toEqual(["offset 0", "capability off"]);
+  });
+
+  test("serializes a reset after an in-flight set, leaving the clock at host time", async () => {
+    const { deps, steps } = clockDeps();
+    let started!: () => void;
+    let finish!: () => void;
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    const pending = new Promise<void>((resolve) => (finish = resolve));
+    deps.setCapability = async (_udid, enabled) => {
+      steps.push(`capability ${enabled ? "on" : "off"}`);
+      if (enabled) {
+        started();
+        await pending;
+      }
+    };
+    const set = writeClock(UDID, "2026-11-04T00:00:00Z", deps);
+    await entered;
+    const reset = writeClock(UDID, HOST_CLOCK, deps);
+    finish();
+    await Promise.all([set, reset]);
+    expect(steps).toEqual(["offset 86400000", "capability on", "offset 0", "capability off"]);
+  });
+
+  // The zone lock comes first and is released before the clock lock, so a reset does not wait.
+  test("reads a time without a zone after a running zone write, which may roll back", async () => {
+    let launchdTz = "Europe/Berlin";
+    const exec: SimExec = async (_file, args) => {
+      if (args[1] === "getenv") return "";
+      const verb = args[4];
+      if (verb === "getenv") return launchdTz;
+      if (verb === "setenv") launchdTz = args[6]!;
+      return "";
+    };
+    let entered!: () => void;
+    let fail!: () => void;
+    const zoneEntered = new Promise<void>((resolve) => (entered = resolve));
+    const zone = writeTimeZone(UDID, "Asia/Tokyo", {
+      exec,
+      writeZoneFile: () => {},
+      setCapability: async () => {
+        entered();
+        await new Promise<void>((resolve) => (fail = resolve));
+        throw new Error("Capability loader not built");
+      },
+    });
+    await zoneEntered;
+    expect(launchdTz).toBe("Asia/Tokyo");
+    const { deps, steps } = clockDeps();
+    deps.readZone = (udid) => readTimeZone(udid, exec);
+    const set = writeClock(UDID, "2026-11-03T10:00:00", deps);
+    await writeClock(UDID, HOST_CLOCK, deps);
+    expect(steps).toEqual(["offset 0", "capability off"]);
+    fail();
+    await expect(zone).rejects.toThrow(/not built/);
+    await set;
+    // 10:00 in Berlin (UTC+1), the zone the write put back; in Tokyo it would be 1 h.
+    expect(launchdTz).toBe("Europe/Berlin");
+    expect(steps.slice(2)).toEqual([`offset ${9 * 3_600_000}`, "capability on"]);
+  });
+
+  test("a held clock lock refuses a second writer and permits independent zone changes", async () => {
+    await withClockLock(UDID, async () => {
+      await expect(withClockLock(UDID.toLowerCase(), async () => {}, 0)).rejects.toThrow(
+        /Another clock change.*try again/,
+      );
+      expect(await withTimeZoneLock(UDID, async () => "zone", 0)).toBe("zone");
+    });
+    expect(await withClockLock(UDID, async () => "released", 0)).toBe("released");
+  });
+
+  test("writes nothing when no session owns the device", async () => {
+    const { deps, steps } = clockDeps();
+    deps.requireSession = async () => {
+      throw new Error("needs a serve-sim session");
+    };
+    await expect(writeClock(UDID, "2026-11-04T00:00:00Z", deps)).rejects.toThrow(/session/);
+    expect(steps).toEqual([]);
+  });
+
+  // The session can release the device between that check and the capability change.
+  test("puts the previous offset back when no session owns the device", async () => {
+    const { deps, steps } = clockDeps(HOST_TIME_ZONE, new Error("needs a serve-sim session"));
+    await expect(writeClock(UDID, "2026-11-04T00:00:00Z", deps)).rejects.toThrow(/session/);
+    expect(steps).toEqual(["offset 86400000", "capability on", "offset 5000"]);
+  });
+
+  test("needs no zone for a time that names its own", async () => {
+    const { deps, steps } = clockDeps();
+    deps.readZone = async () => {
+      throw new Error("simctl timed out");
+    };
+    await writeClock(UDID, "2026-11-04T00:00:00Z", deps);
+    expect(steps).toEqual(["offset 86400000", "capability on"]);
+  });
+
+  test("refuses a time before 1970", async () => {
+    const { deps, steps } = clockDeps();
+    await expect(writeClock(UDID, "1969-12-31T23:59:00Z", deps)).rejects.toThrow(/1970/);
+    expect(steps).toEqual([]);
+  });
+
+  test("refuses a wall time that daylight saving time skips in the simulator's zone", async () => {
+    const { deps, steps } = clockDeps("America/New_York");
+    await expect(writeClock(UDID, "2030-03-10T02:30", deps)).rejects.toThrow(
+      /does not exist in America\/New_York/,
+    );
+    expect(steps).toEqual([]);
+  });
+
+  test("refuses a time more than about 200 years away", async () => {
+    const { deps, steps } = clockDeps();
+    await expect(writeClock(UDID, "2299-01-01T00:00:00Z", deps)).rejects.toThrow(/200 years/);
+    expect(steps).toEqual([]);
+  });
+});
+
+describe("readClock", () => {
+  test("reports host without an offset, else the shifted time now in the simulator's zone", async () => {
+    const deps = (offset: number, zone: string, enabled = true): ClockDeps => ({
+      readOffset: () => offset,
+      now: () => NOW,
+      readZone: async () => zone,
+      hostZone: () => "Europe/Berlin",
+      clockEnabled: () => enabled,
+    });
+    expect(await readClock(UDID, deps(0, "Asia/Tokyo"))).toBe(HOST_CLOCK);
+    expect(await readClock(UDID, deps(60_000, "Asia/Tokyo"))).toBe("2026-11-03T09:01:00+09:00");
+    expect(await readClock(UDID, deps(60_000, HOST_TIME_ZONE))).toBe("2026-11-03T01:01:00+01:00");
+  });
+
+  test("reports UTC when the simulator's zone cannot be read, so the time can still be reset", async () => {
+    const value = await readClock(UDID, {
+      readOffset: () => 60_000,
+      now: () => NOW,
+      readZone: async () => {
+        throw new Error("simctl timed out");
+      },
+      clockEnabled: () => true,
+    });
+    expect(value).toBe("2026-11-03T00:01:00Z");
+  });
+
+  // The file outlives the session; apps use the host time once the config drops the clock image.
+  test("reports host once the session that set the time has ended", async () => {
+    expect(
+      await readClock(UDID, {
+        readOffset: () => 60_000,
+        now: () => NOW,
+        readZone: async () => "Asia/Tokyo",
+        clockEnabled: () => false,
+      }),
+    ).toBe(HOST_CLOCK);
+  });
+});
+
+describe("the clock option", () => {
+  test("parses a time and host, and lists what it accepts on a bad value", () => {
+    expect(parseUiArgs(["clock", "2030-01-01T09:00"])).toMatchObject({
+      command: "set",
+      option: "clock",
+      value: "2030-01-01T09:00:00",
+    });
+    expect(normalizeUiValue("clock", "reset")).toBe(HOST_CLOCK);
+    expect(parseUiArgs(["clock", "tomorrow"])).toMatchObject({
+      error: expect.stringMatching(/host/),
+    });
   });
 });

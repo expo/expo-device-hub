@@ -163,6 +163,7 @@ for (const [field, invalid] of [
   ["resident.boot", { resident: { boot: { pid: 0 }, warmupPolicy: "block" } }],
   ["resident.warmupPolicy", { resident: { boot: null, warmupPolicy: "unknown" } }],
   ["resident.assets", { resident: { boot: null, warmupPolicy: "block", assets: { hashes: 1 } } }],
+  ["resident.loaderAbi", { resident: { boot: null, warmupPolicy: "block", loaderAbi: 0 } }],
 ] as const) {
   test(`resident parsing identifies invalid ${field} without incidental TypeErrors`, () => {
     const file = join(state.dir, `launch-${udid}.json`);

@@ -26,15 +26,20 @@ export const RESIDENT_BOOT_CHECKS_MS = 5 * 15_000;
 
 /**
  * How long a caller waits for a zone write: this lock wait, then the write's own longest hold,
- * its rollback included (the device lock, 90 s, 14 simctl spawns of up to 30 s each, and 75 s
- * for the resident egress boot checks), then 30 s for the CLI to start.
- * 30 + 90 + 14 × 30 + 75 + 30 = 645 s. A shorter deadline could kill
- * `serve-sim ui time-zone` after launchd's TZ changed and before the rollback.
+ * its rollback included (the device lock, 90 s, 14 simctl spawns of up to 30 s each, 15 s to
+ * check the boot identity if a clock record is present, and 75 s for the resident egress boot
+ * checks), then 30 s for the CLI to start. 30 + 90 + 14 × 30 + 15 + 75 + 30 = 660 s. A shorter
+ * deadline could kill `serve-sim ui time-zone` after launchd's TZ changed and before the rollback.
  */
 export const TIME_ZONE_WRITE_TIMEOUT_MS =
-  TIME_ZONE_LOCK_WAIT_MS + 90_000 + 14 * 30_000 + RESIDENT_BOOT_CHECKS_MS + 30_000;
+  TIME_ZONE_LOCK_WAIT_MS + 90_000 + 14 * 30_000 + 15_000 + RESIDENT_BOOT_CHECKS_MS + 30_000;
 
 const HOST_ALIASES = new Set(["host", "system", "default", "auto", "none", "reset"]);
+
+/** Whether a value asks for the Mac's setting back. */
+export function isHostAlias(value: string): boolean {
+  return HOST_ALIASES.has(value.trim().toLowerCase());
+}
 // ICU resolves each of these to itself, not to UTC, so they are folded here instead.
 const UTC_ALIASES = new Set(["utc", "gmt", "z", "zulu", "etc/utc", "etc/gmt"]);
 
@@ -65,7 +70,7 @@ export function normalizeTimeZone(value: string): string | null {
   const trimmed = value.trim();
   const lower = trimmed.toLowerCase();
   if (!lower) return null;
-  if (HOST_ALIASES.has(lower)) return HOST_TIME_ZONE;
+  if (isHostAlias(lower)) return HOST_TIME_ZONE;
   if (UTC_ALIASES.has(lower)) return "UTC";
   try {
     const resolved = new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).resolvedOptions()

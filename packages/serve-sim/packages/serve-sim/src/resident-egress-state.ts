@@ -29,6 +29,7 @@ const enrollmentSchema = z
           pageIdentity: z.string().regex(/^\d+:\d+$/),
         })
         .optional(),
+      loaderAbi: z.number().int().positive().optional(),
     }),
   })
   .refine((record) => record.ownerPid === null || record.ownerPids !== undefined, {
