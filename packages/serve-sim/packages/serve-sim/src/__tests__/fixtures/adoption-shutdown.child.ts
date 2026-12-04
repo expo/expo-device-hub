@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { useTempStateDir } from "../helpers";
 import { cameraHelperPidFile } from "../../camera-helper";
+import { micHelperPidFile, micHelperSocketFile } from "../../mic-helper";
 import { hasProcessExited } from "../../process-utils";
 import * as commands from "../../simctl";
 
@@ -279,6 +280,74 @@ test("warm retirement sends no signal when the camera pid file names another pro
   });
 });
 
+test("warm retirement sends no signal when the mic pid file names another process", async () => {
+  await fixture(async (dir) => {
+    const bin = join(mkdtempSync(join(tmpdir(), "adoption-shutdown-mic-")), "unrelated-process");
+    symlinkSync("/bin/sh", bin);
+    const other = spawn(bin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await new Promise((resolve) => other.stdout!.once("data", resolve));
+    try {
+      const launch = join(dir, "launch-owned.json");
+      const state = JSON.parse(readFileSync(launch, "utf8"));
+      state.capabilities.mic = {
+        name: "mic",
+        dylib: "/owned/mic.dylib",
+        scope: "userApps",
+        ownerPid: process.pid,
+      };
+      writeFileSync(launch, JSON.stringify(state));
+      mkdirSync(dirname(micHelperPidFile("owned")), { recursive: true });
+      writeFileSync(micHelperPidFile("owned"), String(other.pid));
+      writeFileSync(micHelperSocketFile("owned"), "");
+      await stopDeviceInProcess("owned", process.pid);
+      expect(hasProcessExited(other.pid!)).toBe(false);
+      expect(existsSync(micHelperPidFile("owned"))).toBe(false);
+      expect(existsSync(micHelperSocketFile("owned"))).toBe(false);
+    } finally {
+      other.kill("SIGKILL");
+      rmSync(dirname(bin), { recursive: true, force: true });
+      rmSync(micHelperSocketFile("owned"), { force: true });
+    }
+  });
+});
+
+test("grid shutdown stops the mic helper and clears launch state", async () => {
+  await fixture(async (dir) => {
+    const bin = join(mkdtempSync(join(tmpdir(), "grid-shutdown-mic-")), "serve-sim-mic-helper");
+    symlinkSync("/bin/sh", bin);
+    const helper = spawn(bin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await new Promise((resolve) => helper.stdout!.once("data", resolve));
+    try {
+      const launch = join(dir, "launch-owned.json");
+      const state = JSON.parse(readFileSync(launch, "utf8"));
+      state.capabilities.mic = {
+        name: "mic",
+        dylib: "/owned/mic.dylib",
+        scope: "userApps",
+        ownerPids: [],
+      };
+      writeFileSync(launch, JSON.stringify(state));
+      mkdirSync(dirname(micHelperPidFile("owned")), { recursive: true });
+      writeFileSync(micHelperPidFile("owned"), String(helper.pid));
+      writeFileSync(micHelperSocketFile("owned"), "");
+      await stopDeviceInProcess("owned");
+      expect(stopped).toBe(true);
+      expect(hasProcessExited(helper.pid!)).toBe(true);
+      expect(existsSync(micHelperPidFile("owned"))).toBe(false);
+      expect(existsSync(micHelperSocketFile("owned"))).toBe(false);
+      expect(existsSync(launch)).toBe(false);
+    } finally {
+      helper.kill("SIGKILL");
+      rmSync(dirname(bin), { recursive: true, force: true });
+      rmSync(micHelperSocketFile("owned"), { force: true });
+    }
+  });
+});
+
 test("shared stop preserves discovery and refuses shutdown after consumer cleanup fails", async () => {
   await fixture(async (dir) => {
     const discovery = join(dir, "server-owned.json");
@@ -307,7 +376,7 @@ test("grid shutdown still stops a Simulator served by a separate helper", async 
     writeFileSync(discovery, JSON.stringify({ pid: process.ppid }));
     await stopDeviceInProcess("owned");
     expect(stopped).toBe(true);
-    expect(calls).toEqual(["shutdown owned"]);
+    expect(calls).toEqual(["shutdown owned", "list devices -j"]);
     expect(existsSync(discovery)).toBe(true);
   });
 });

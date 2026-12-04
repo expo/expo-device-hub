@@ -8,8 +8,10 @@ import {
   micHelperPidFile,
   micHelperSocketFile,
   micStateDir,
+  readMicHelperPid,
   sendMicHelperCommand,
   stopMicHelper,
+  type MicProcessNameReader,
 } from "./mic-helper";
 import { hasProcessExited } from "./process-utils";
 import { dirnameOf, sleepSync } from "./runtime";
@@ -59,7 +61,8 @@ export function buildMicDylib(): string {
     );
   }
   console.error("[serve-sim] building libSimMicInjector.dylib (one-time)…");
-  execFileSync("bash", [buildScript], { stdio: "inherit" });
+  // Route build script stdout to stderr so `--quiet` CLI commands keep stdout pure JSON.
+  execFileSync("bash", [buildScript], { stdio: ["ignore", 2, 2] });
   const out = locateMicDylib();
   if (!out) throw new Error("Build succeeded but mic dylib not found.");
   return out;
@@ -85,7 +88,7 @@ export function buildMicHelper(): string {
     );
   }
   console.error("[serve-sim] building serve-sim-mic-helper (one-time)…");
-  execFileSync("bash", [buildScript], { stdio: "inherit" });
+  execFileSync("bash", [buildScript], { stdio: ["ignore", 2, 2] });
   const out = locateMicHelper();
   if (!out) throw new Error("Build succeeded but mic helper binary not found.");
   return out;
@@ -97,8 +100,20 @@ export function micShmNameForUdid(udid: string): string {
   return `/serve-sim-mic-${short}`;
 }
 
-export function stopExistingMicHelper(udid: string): void {
-  stopMicHelper(udid);
+export function stopExistingMicHelper(udid: string, readName?: MicProcessNameReader): void {
+  stopMicHelper(udid, readName);
+}
+
+/**
+ * Stops the mic helper while a session releases or shuts down the device. A helper that
+ * does not exit is logged, not thrown, so the rest of cleanup still runs.
+ */
+export function stopMicHelperDuringShutdown(udid: string): void {
+  try {
+    stopExistingMicHelper(udid);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+  }
 }
 
 function spawnMicHelper(args: {
@@ -109,7 +124,7 @@ function spawnMicHelper(args: {
   source: MicSourceKind;
   arg?: string;
   loop?: boolean;
-}): void {
+}): number {
   const dir = micStateDir();
   mkdirSync(dir, { recursive: true });
   const logPath = join(dir, `${args.udid}.log`);
@@ -132,7 +147,7 @@ function spawnMicHelper(args: {
     if (hasProcessExited(child.pid)) {
       throw new Error(`mic helper exited early — see log at ${logPath}`);
     }
-    if (existsSync(args.socketPath)) return;
+    if (existsSync(args.socketPath)) return child.pid;
     sleepSync(50);
   }
   // Keep the socket error: it names the log.
@@ -144,6 +159,12 @@ function spawnMicHelper(args: {
   throw new Error(`mic helper did not open its control socket within 3s — see log at ${logPath}`);
 }
 
+export interface EnsureMicHelperResult {
+  shmName: string;
+  /** PID of a newly spawned helper, or null when an already-running helper was reused. */
+  spawnedPid: number | null;
+}
+
 export async function ensureMicHelperWithSource(
   opts: {
     udid: string;
@@ -153,44 +174,71 @@ export async function ensureMicHelperWithSource(
   deps?: {
     locateHelper?: () => string | null;
     buildHelper?: () => string;
+    stopHelper?: (udid: string) => void;
+    spawnHelper?: typeof spawnMicHelper;
+    isAlive?: (udid: string) => boolean;
+    sendCommand?: typeof sendMicHelperCommand;
   },
-): Promise<string> {
+): Promise<EnsureMicHelperResult> {
   const shmName = micShmNameForUdid(opts.udid);
   const sockPath = micHelperSocketFile(opts.udid);
-  if (isMicHelperAlive(opts.udid)) {
+  const checkAlive = deps?.isAlive ?? isMicHelperAlive;
+  const sendCommand = deps?.sendCommand ?? sendMicHelperCommand;
+  const stopHelper = deps?.stopHelper ?? stopExistingMicHelper;
+  const spawnHelper = deps?.spawnHelper ?? spawnMicHelper;
+  const getHelper = deps?.locateHelper ?? locateMicHelper;
+  const doBuildHelper = deps?.buildHelper ?? buildMicHelper;
+
+  if (!opts.forceBuild && checkAlive(opts.udid)) {
     let source = opts.source;
     // Enabling without a source joins whichever feed another session already configured.
     if (!source) {
-      const status = await sendMicHelperCommand(opts.udid, { action: "status" });
-      if (status.source) return shmName;
+      const status = await sendCommand(opts.udid, { action: "status" });
+      if (status.source) return { shmName, spawnedPid: null };
       source = { kind: "silence" };
     }
     // Hot-swap source via control socket — no relaunch needed.
-    const reply = await sendMicHelperCommand(opts.udid, {
+    const reply = await sendCommand(opts.udid, {
       action: "switch",
       source: source.kind,
       ...(source.arg ? { arg: source.arg } : {}),
       ...(source.loop !== undefined ? { loop: source.loop } : {}),
     });
     if (!reply.ok) throw new Error(reply.error || "mic helper rejected switch");
-    return shmName;
+    return { shmName, spawnedPid: null };
   }
-  // Need to start a fresh helper. Pre-emptively reap any stale state.
-  stopExistingMicHelper(opts.udid);
-  const getHelper = deps?.locateHelper ?? locateMicHelper;
-  const doBuildHelper = deps?.buildHelper ?? buildMicHelper;
+
+  // Build before stopping a running helper so a failed build leaves the working feed intact.
   const helper = (!opts.forceBuild && getHelper()) || doBuildHelper();
-  const source = opts.source ?? { kind: "silence" };
-  spawnMicHelper({
+  let source = opts.source;
+  if (!source && checkAlive(opts.udid)) {
+    try {
+      const status = await sendCommand(opts.udid, { action: "status" });
+      if (status.source && ALLOWED_MIC_SOURCES.has(status.source)) {
+        source = {
+          kind: status.source as MicSourceKind,
+          ...(typeof status.arg === "string" && status.source === "file"
+            ? { arg: status.arg }
+            : {}),
+          ...(status.source === "file" && typeof status.loop === "boolean"
+            ? { loop: status.loop }
+            : {}),
+        };
+      }
+    } catch {}
+  }
+  stopHelper(opts.udid);
+  const resolvedSource = source ?? { kind: "silence" };
+  const spawnedPid = spawnHelper({
     udid: opts.udid,
     helperBin: helper,
     shmName,
     socketPath: sockPath,
-    source: source.kind,
-    arg: source.arg,
-    loop: source.loop,
+    source: resolvedSource.kind,
+    arg: resolvedSource.arg,
+    loop: resolvedSource.loop,
   });
-  return shmName;
+  return { shmName, spawnedPid };
 }
 
 export function createMicCapability(deps?: {
@@ -202,21 +250,24 @@ export function createMicCapability(deps?: {
     udid: string;
     source: ResolvedMicSource | null;
     forceBuild: boolean;
-  }) => Promise<string>;
+  }) => Promise<EnsureMicHelperResult>;
   stopHelper?: (udid: string) => void;
+  readHelperPid?: (udid: string) => number | null;
 }): CapabilityDefinition {
   const getDylib = deps?.locateDylib ?? locateMicDylib;
   const getHelper = deps?.locateHelper ?? locateMicHelper;
   const doBuildDylib = deps?.buildDylib ?? buildMicDylib;
   const doBuildHelper = deps?.buildHelper ?? buildMicHelper;
+  const doStopHelper = deps?.stopHelper ?? stopExistingMicHelper;
+  const doReadHelperPid = deps?.readHelperPid ?? readMicHelperPid;
   const doEnsureHelper =
     deps?.ensureHelper ??
     ((opts) =>
       ensureMicHelperWithSource(opts, {
         locateHelper: getHelper,
         buildHelper: doBuildHelper,
+        stopHelper: doStopHelper,
       }));
-  const doStopHelper = deps?.stopHelper ?? stopExistingMicHelper;
 
   // @ref LLP 0007#startup-capabilities — SimMicInjector hooks CoreAudio at startup so apps see the mic before audio init.
   // Armed by default at session start (never building on startup) so apps launched in a session never need a restart.
@@ -255,12 +306,20 @@ export function createMicCapability(deps?: {
             ...(loop !== undefined ? { loop } : {}),
           }
         : null;
-      const shmName = await doEnsureHelper({ udid, source, forceBuild });
+      const { shmName, spawnedPid } = await doEnsureHelper({ udid, source, forceBuild });
       return {
         dylib,
         env: {
           SIMMIC_SHM_NAME: shmName,
         },
+        // A failed publication stops only the helper this enable started, never a feed it reused.
+        ...(spawnedPid === null
+          ? {}
+          : {
+              async rollback() {
+                if (doReadHelperPid(udid) === spawnedPid) doStopHelper(udid);
+              },
+            }),
       };
     },
   };

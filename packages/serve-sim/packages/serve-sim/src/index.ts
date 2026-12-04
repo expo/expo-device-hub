@@ -84,7 +84,7 @@ import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./sim-pasteboard-reader";
 import { camera } from "./camera-command";
 import { cameraCapability, stopCameraHelperDuringShutdown } from "./camera-runtime";
-import { micCapability, stopExistingMicHelper } from "./mic-runtime";
+import { micCapability, stopMicHelperDuringShutdown } from "./mic-runtime";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -467,13 +467,6 @@ function disarmDevicesArmedHere(): void {
   }
 }
 
-function stopMicHelperDuringShutdown(udid: string): void {
-  try {
-    stopExistingMicHelper(udid);
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-  }
-}
 let sessionStopping = false;
 let previewShutdownReady = false;
 let releasingDevices: Promise<void> | undefined;

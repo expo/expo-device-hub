@@ -1,15 +1,20 @@
 import { bootDevice, confirmDeviceBooted, shutdownDevice } from "./device";
 import { retireDeviceSession } from "./device-session";
 import { captureRuntime } from "./capture";
-import { releaseSession } from "./launch-manager";
+import { releaseCapabilitiesAfterShutdown, releaseSession } from "./launch-manager";
 import { stopCameraHelperDuringShutdown } from "./camera-runtime";
-import { stopMicHelper } from "./mic-helper";
+import { stopMicHelperDuringShutdown } from "./mic-runtime";
 import {
   clearServeSimState,
   gridDeviceState,
   writeServeSimState,
   type StreamSettings,
 } from "./state";
+
+function stopCapabilityHelperDuringShutdown(udid: string, capability: { name: string }): void {
+  if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
+  if (capability.name === "mic") stopMicHelperDuringShutdown(udid);
+}
 
 /** Shared by UI device selection and private adoption; callbacks supply session-specific setup. */
 export async function startDeviceInProcess(
@@ -34,22 +39,17 @@ export async function startDeviceInProcess(
 export async function stopDeviceInProcess(udid: string, ownerPid?: number): Promise<void> {
   await retireDeviceSession(udid);
   // The grid keeps its existing capture-cleanup retry; private adoption must drain before shutdown.
-  if (ownerPid === undefined) await shutdownDevice(udid);
-  else {
+  if (ownerPid === undefined) {
+    await shutdownDevice(udid);
+    await releaseCapabilitiesAfterShutdown(udid, (capability) =>
+      stopCapabilityHelperDuringShutdown(udid, capability),
+    );
+  } else {
     await captureRuntime.disableForDevice(udid);
     await releaseSession(
       udid,
       ownerPid,
-      (capability) => {
-        if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
-        if (capability.name === "mic") {
-          try {
-            stopMicHelper(udid);
-          } catch (error) {
-            console.error(error instanceof Error ? error.message : String(error));
-          }
-        }
-      },
+      (capability) => stopCapabilityHelperDuringShutdown(udid, capability),
       { shutdown: true },
     );
   }

@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "fs";
 import { createServer as createNetServer } from "net";
-import { dirname, resolve } from "path";
+import { tmpdir } from "os";
+import { dirname, join, resolve } from "path";
 
 import { micHelperPidFile, micHelperSocketFile } from "../mic-helper";
 import {
@@ -52,7 +61,7 @@ describe("mic runtime", () => {
       writeFileSync(micHelperPidFile(udid), String(helper.pid));
       writeFileSync(micHelperSocketFile(udid), "");
 
-      stopExistingMicHelper(udid);
+      stopExistingMicHelper(udid, () => "serve-sim-mic-helper");
 
       expect(hasProcessExited(helper.pid!)).toBe(true);
       expect(existsSync(micHelperPidFile(udid))).toBe(false);
@@ -81,7 +90,7 @@ describe("mic runtime", () => {
         },
         ensureHelper: async () => {
           ensureCalled = true;
-          return micShmNameForUdid(udid);
+          return { shmName: micShmNameForUdid(udid), spawnedPid: null };
         },
       });
 
@@ -106,7 +115,7 @@ describe("mic runtime", () => {
       locateHelper: () => "/opt/simmic/serve-sim-mic-helper",
       ensureHelper: async (opts) => {
         seen.push(opts);
-        return micShmNameForUdid(opts.udid);
+        return { shmName: micShmNameForUdid(opts.udid), spawnedPid: null };
       },
     });
 
@@ -171,7 +180,7 @@ describe("mic runtime", () => {
         },
         ensureHelper: async () => {
           ensureCalled = true;
-          return micShmNameForUdid(udid);
+          return { shmName: micShmNameForUdid(udid), spawnedPid: null };
         },
       });
 
@@ -196,7 +205,7 @@ describe("mic runtime", () => {
       locateHelper: () => "/opt/simmic/serve-sim-mic-helper",
       ensureHelper: async (opts) => {
         seen.push(opts);
-        return micShmNameForUdid(opts.udid);
+        return { shmName: micShmNameForUdid(opts.udid), spawnedPid: null };
       },
     });
 
@@ -255,7 +264,10 @@ describe("mic runtime", () => {
   test("setEnabled({ enabled: false }) stops the running helper and returns null", async () => {
     const udid = randomUUID().toUpperCase();
     const state = useTempStateDir();
-    const helper = spawn("/bin/sh", ["-c", "echo ready; while :; do sleep 0.1; done"], {
+    const binDir = mkdtempSync(join(tmpdir(), "mic-runtime-helper-"));
+    const helperBin = join(binDir, "serve-sim-mic-helper");
+    symlinkSync("/bin/sh", helperBin);
+    const helper = spawn(helperBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
       stdio: ["ignore", "pipe", "ignore"],
     });
     try {
@@ -277,12 +289,130 @@ describe("mic runtime", () => {
       expect(existsSync(micHelperSocketFile(udid))).toBe(false);
     } finally {
       helper.kill("SIGKILL");
+      rmSync(binDir, { recursive: true, force: true });
       try {
         unlinkSync(micHelperSocketFile(udid));
       } catch {}
       state.restore();
     }
   }, 10_000);
+
+  test("returns rollback only when a new helper was spawned and checks PID before stopping", async () => {
+    const udid = randomUUID().toUpperCase();
+    const stopped: string[] = [];
+    let currentPid: number | null = 4242;
+
+    const spawnedCap = createMicCapability({
+      locateDylib: () => "/opt/simmic/libSimMicInjector.dylib",
+      locateHelper: () => "/opt/simmic/serve-sim-mic-helper",
+      ensureHelper: async () => ({ shmName: micShmNameForUdid(udid), spawnedPid: 4242 }),
+      stopHelper: (id) => stopped.push(id),
+      readHelperPid: () => currentPid,
+    });
+
+    const spawnedResult = await spawnedCap.setEnabled({
+      udid,
+      bundleId: null,
+      options: { kind: "silence" },
+      enabled: true,
+    });
+    expect(typeof spawnedResult?.rollback).toBe("function");
+
+    // If another helper replaced it before rollback, rollback leaves the newer PID alone.
+    currentPid = 9999;
+    await spawnedResult!.rollback!(new Error("publication failed"));
+    expect(stopped).toEqual([]);
+
+    // If the spawned helper is still the active PID, rollback stops it.
+    currentPid = 4242;
+    await spawnedResult!.rollback!(new Error("publication failed"));
+    expect(stopped).toEqual([udid]);
+
+    // Reusing an already-running helper omits rollback so a failed publish never kills an existing feed.
+    const reusedCap = createMicCapability({
+      locateDylib: () => "/opt/simmic/libSimMicInjector.dylib",
+      locateHelper: () => "/opt/simmic/serve-sim-mic-helper",
+      ensureHelper: async () => ({ shmName: micShmNameForUdid(udid), spawnedPid: null }),
+      stopHelper: (id) => stopped.push(id),
+    });
+    const reusedResult = await reusedCap.setEnabled({
+      udid,
+      bundleId: null,
+      options: { kind: "silence" },
+      enabled: true,
+    });
+    expect(reusedResult?.rollback).toBeUndefined();
+  });
+
+  test("ensureMicHelperWithSource rebuilds and replaces a running helper on forceBuild", async () => {
+    const udid = randomUUID().toUpperCase();
+    const events: string[] = [];
+
+    // Failed rebuild leaves the running helper untouched.
+    await expect(
+      ensureMicHelperWithSource(
+        { udid, source: { kind: "silence" }, forceBuild: true },
+        {
+          isAlive: () => true,
+          buildHelper: () => {
+            events.push("build-fail");
+            throw new Error("clang failed");
+          },
+          stopHelper: () => {
+            events.push("stop");
+          },
+          spawnHelper: () => {
+            events.push("spawn");
+            return 1001;
+          },
+        },
+      ),
+    ).rejects.toThrow("clang failed");
+    expect(events).toEqual(["build-fail"]);
+
+    // Successful rebuild preserves the running file source when source is null, then replaces helper.
+    events.length = 0;
+    const spawnedArgs: Array<{ helperBin: string; source: string; arg?: string; loop?: boolean }> =
+      [];
+    const result = await ensureMicHelperWithSource(
+      { udid, source: null, forceBuild: true },
+      {
+        isAlive: () => true,
+        buildHelper: () => {
+          events.push("build");
+          return "/rebuilt/serve-sim-mic-helper";
+        },
+        sendCommand: async () => {
+          events.push("status");
+          return { ok: true, source: "file", arg: "/tmp/active.wav", loop: true };
+        },
+        stopHelper: () => {
+          events.push("stop");
+        },
+        spawnHelper: (args) => {
+          events.push("spawn");
+          spawnedArgs.push({
+            helperBin: args.helperBin,
+            source: args.source,
+            arg: args.arg,
+            loop: args.loop,
+          });
+          return 2026;
+        },
+      },
+    );
+
+    expect(result).toEqual({ shmName: micShmNameForUdid(udid), spawnedPid: 2026 });
+    expect(events).toEqual(["build", "status", "stop", "spawn"]);
+    expect(spawnedArgs).toEqual([
+      {
+        helperBin: "/rebuilt/serve-sim-mic-helper",
+        source: "file",
+        arg: "/tmp/active.wav",
+        loop: true,
+      },
+    ]);
+  });
 
   test("ensureMicHelperWithSource keeps active source on default join and hot-swaps on explicit switch", async () => {
     const udid = randomUUID().toUpperCase();
@@ -323,9 +453,10 @@ describe("mic runtime", () => {
 
     try {
       // Session default arming (source: null) queries status and preserves the active file feed.
-      expect(await ensureMicHelperWithSource({ udid, source: null, forceBuild: false })).toBe(
-        micShmNameForUdid(udid),
-      );
+      expect(await ensureMicHelperWithSource({ udid, source: null, forceBuild: false })).toEqual({
+        shmName: micShmNameForUdid(udid),
+        spawnedPid: null,
+      });
       expect(received).toEqual([{ action: "status" }]);
 
       // When status omits source, default arming falls back to silence.

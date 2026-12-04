@@ -172,6 +172,37 @@ export async function releaseSession(
   });
 }
 
+/**
+ * Cleans up recorded capability state and host-side helpers after an ownerless
+ * shutdown (such as stopping a Simulator from the preview grid). Re-checks under
+ * the device lock that the Simulator is still shut down and not claimed by another
+ * exclusive session before releasing anything.
+ */
+export async function releaseCapabilitiesAfterShutdown(
+  udid: string,
+  onRelease: (capability: RecordedCapability) => void,
+): Promise<void> {
+  await waitForLaunchUpdates();
+  await withLaunchStateLock(udid, async () => {
+    if ((await getDeviceState(udid)) !== "Shutdown") return;
+    const previous = readLaunchState(udid);
+    if (
+      previous?.exclusivePid !== undefined &&
+      previous.exclusivePid !== process.pid &&
+      !ownerIsGone(previous.exclusivePid)
+    ) {
+      return;
+    }
+    if (previous) {
+      for (const record of Object.values(previous.capabilities)) onRelease(record);
+      clearLaunchState(udid);
+    }
+    writeManagedStartupDylibs(udid, []);
+    rmSync(capabilityConfigPath(udid), { force: true });
+    armedHere.delete(udid);
+  });
+}
+
 export async function stopLaunchSession(
   udid: string,
   ownerPid: number,
