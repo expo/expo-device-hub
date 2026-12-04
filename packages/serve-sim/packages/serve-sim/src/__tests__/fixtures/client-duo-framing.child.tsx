@@ -38,7 +38,7 @@ const components: Record<string, Record<string, unknown>> = {
   "app-toasts": {
     ServeSimToaster: Silent,
     dismissInputSocketError: noop,
-    showCameraAllowed: noop,
+    showCameraFrameGrant: noop,
     showInputSocketError: noop,
   },
   "keyboard-capture": { KeyboardCapture: Silent, KeyboardToggleButton: Silent },
