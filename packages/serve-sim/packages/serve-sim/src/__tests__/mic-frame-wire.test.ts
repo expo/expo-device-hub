@@ -414,11 +414,12 @@ test("a closed viewer's late mic stream enable leaves a newer viewer's claim int
       params: { udid: UDID, source: "stream" },
     });
     older.emit("message", Buffer.from(enable), false);
-    older.close();
     newer.emit("message", Buffer.from(enable), false);
 
     await Bun.sleep(0);
     expect(action).toHaveBeenCalledTimes(1);
+    // The older viewer closes while its enable runs. A queued one would not run at all.
+    older.close();
     finishFirst?.(result);
     await Bun.sleep(0);
     expect(action).toHaveBeenCalledTimes(2);
