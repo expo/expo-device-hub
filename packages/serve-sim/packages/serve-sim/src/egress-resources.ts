@@ -183,10 +183,7 @@ export async function verifyResidentEgressPolicy(
   const page = guard.env.SERVE_SIM_EGRESS_POLICY_FILE;
   const before = await control(guard, "status");
   const observed = JSON.parse(
-    await simctl(
-      ["spawn", udid, join(directory, "serve-sim-egress-check"), guard.dylib, page],
-      15_000,
-    ),
+    await simctl(["spawn", udid, join(directory, "serve-sim-egress-check"), guard.dylib, page]),
   ) as Partial<ControlResult> & { pageIdentity?: string };
   if (
     before.policy !== policy ||
