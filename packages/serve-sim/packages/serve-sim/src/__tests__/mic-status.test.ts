@@ -162,4 +162,47 @@ describe("mic status", () => {
     expect(isMicHelperAlive(staleUdid)).toBe(false);
     expect(await readMicStatus(staleUdid)).toEqual({ udid: staleUdid, alive: false });
   });
+
+  test("stopMicHelper spares an unrelated live process on PID reuse and cleans stale files", () => {
+    const reusedUdid = randomUUID().toUpperCase();
+    const pidFile = micHelperPidFile(reusedUdid);
+    const socketPath = micHelperSocketFile(reusedUdid);
+    mkdirSync(dirname(pidFile), { recursive: true });
+    writeFileSync(pidFile, String(dummyHelper.pid));
+    writeFileSync(socketPath, "");
+
+    // dummyHelper runs /bin/sleep, not serve-sim-mic-helper.
+    stopMicHelper(reusedUdid);
+
+    expect(existsSync(pidFile)).toBe(false);
+    expect(existsSync(socketPath)).toBe(false);
+    expect(() => process.kill(dummyHelper.pid!, 0)).not.toThrow();
+  });
+
+  test("stopMicHelper keeps files and throws when process inspection fails on a live pid", () => {
+    const unknownUdid = randomUUID().toUpperCase();
+    const pidFile = micHelperPidFile(unknownUdid);
+    const socketPath = micHelperSocketFile(unknownUdid);
+    mkdirSync(dirname(pidFile), { recursive: true });
+    writeFileSync(pidFile, String(dummyHelper.pid));
+    writeFileSync(socketPath, "");
+
+    try {
+      expect(() =>
+        stopMicHelper(unknownUdid, () => {
+          throw new Error("ps failed");
+        }),
+      ).toThrow(/Could not check whether pid/);
+      expect(existsSync(pidFile)).toBe(true);
+      expect(existsSync(socketPath)).toBe(true);
+      expect(() => process.kill(dummyHelper.pid!, 0)).not.toThrow();
+    } finally {
+      try {
+        unlinkSync(pidFile);
+      } catch {}
+      try {
+        unlinkSync(socketPath);
+      } catch {}
+    }
+  });
 });
