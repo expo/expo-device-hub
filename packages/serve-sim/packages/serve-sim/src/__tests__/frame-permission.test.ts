@@ -4,6 +4,7 @@ import {
   requestFramePermission,
   shouldAskFrameForCamera,
   shouldAskFrameForClipboardRead,
+  shouldAskFrameForMicrophone,
   takeFramePermissionGrant,
 } from "../client/utils/frame-permission";
 
@@ -179,6 +180,34 @@ describe("shouldAskFrameForCamera", () => {
     self.parent = self;
     withGlobals({ window: self, document: {} }, () => {
       expect(shouldAskFrameForCamera()).toBe(false);
+    });
+  });
+});
+
+describe("shouldAskFrameForMicrophone", () => {
+  test("asks after a refusal when the embedding page did not grant the microphone", () => {
+    withFrame("permissionsPolicy", ["camera"], () => {
+      expect(shouldAskFrameForMicrophone()).toBe(true);
+    });
+  });
+
+  test("asks after a refusal when a frame has no policy API", () => {
+    withFrame(null, [], () => {
+      expect(shouldAskFrameForMicrophone()).toBe(true);
+    });
+  });
+
+  test("does not ask when the frame policy allows the microphone", () => {
+    withFrame("featurePolicy", ["microphone"], () => {
+      expect(shouldAskFrameForMicrophone()).toBe(false);
+    });
+  });
+
+  test("does not ask when the page is not framed", () => {
+    const self: { parent?: unknown } = {};
+    self.parent = self;
+    withGlobals({ window: self, document: {} }, () => {
+      expect(shouldAskFrameForMicrophone()).toBe(false);
     });
   });
 });

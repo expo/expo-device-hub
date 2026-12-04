@@ -51,6 +51,8 @@ const CHANGED_ELSEWHERE =
   "The microphone source changed in another session. Pick Browser microphone to reconnect this tab.";
 const BROWSER_KEY = micSourceKey("browser", "", false);
 const SILENCE_KEY = micSourceKey("silence", "", false);
+const LEAVING_BROWSER_STATUS_ATTEMPTS = 3;
+const LEAVING_BROWSER_STATUS_RETRY_MS = 200;
 
 function parsePlaybackState(stdout: string, fallback: MicPlaybackState): MicPlaybackState {
   try {
@@ -96,6 +98,7 @@ export function MicTool({ udid }: { udid: string }) {
   // One-shot from frame 0 by default (matching CLI and Android); toggle Loop to repeat.
   const [loop, setLoop] = useState(false);
   const [pendingPrimary, setPendingPrimary] = useState<"enable" | "disable" | null>(null);
+  const [awaitingPermission, setAwaitingPermission] = useState(false);
   const [pendingSwitch, setPendingSwitch] = useState(false);
   const [pendingPlay, setPendingPlay] = useState(false);
   const isBusy = pendingPrimary !== null || pendingSwitch || pendingPlay;
@@ -174,6 +177,7 @@ export function MicTool({ udid }: { udid: string }) {
       enablingRef.current = false;
       if (mountedRef.current) {
         setPendingPrimary(null);
+        setAwaitingPermission(false);
         setPendingSwitch(false);
         setPendingPlay(false);
         if (ownedBrowser) {
@@ -203,6 +207,7 @@ export function MicTool({ udid }: { udid: string }) {
         busyRef.current = false;
         enablingRef.current = false;
         setPendingPrimary(null);
+        setAwaitingPermission(false);
         setPendingSwitch(false);
         setPendingPlay(false);
         setEnabled(false);
@@ -341,6 +346,7 @@ export function MicTool({ udid }: { udid: string }) {
         if (source === "browser") {
           const controller = new AbortController();
           browserAbortRef.current = controller;
+          setAwaitingPermission(true);
           const session = await startBrowserMic({
             udid,
             signal: controller.signal,
@@ -352,6 +358,7 @@ export function MicTool({ udid }: { udid: string }) {
             session.stop();
             return;
           }
+          setAwaitingPermission(false);
           browserSessionRef.current = session;
           setBrowserLabel(session.label);
         }
@@ -392,17 +399,14 @@ export function MicTool({ udid }: { udid: string }) {
         }
       } catch (error) {
         if (!current()) return;
-        stopBrowserMic();
         setError(browserMicErrorMessage(error));
         if (enable) {
+          stopBrowserMic();
           // Nothing was enabled, so the helper keeps its source and the user keeps the selection.
           appliedSourceRef.current = previousSourceKey;
           return;
         }
-        // A failed switch leaves the helper on its previous source. Without a readback, the next
-        // poll shows it.
-        void fetchMicStatus().then((actual) => {
-          if (!current() || busyRef.current) return;
+        const applyActualStatus = (actual: MicStatusResponse | null) => {
           if (actual) {
             setEnabled(micStatusEnabled(actual));
             setPlaybackState(playbackStateFromStatus(actual));
@@ -413,11 +417,53 @@ export function MicTool({ udid }: { udid: string }) {
           } else if (actual.source === "stream") {
             setWarning(TAB_NOT_SENDING);
           }
+        };
+        if (leavingBrowser) {
+          let helper: MicStatusResponse | null = null;
+          // A failed read is not a source: retry it, and keep the paused stream until a read lands.
+          for (let attempt = 1; ; attempt++) {
+            helper = await fetchMicStatus();
+            if (!current()) return;
+            if (helper || attempt >= LEAVING_BROWSER_STATUS_ATTEMPTS) break;
+            await new Promise((resolve) => setTimeout(resolve, LEAVING_BROWSER_STATUS_RETRY_MS));
+            if (!current()) return;
+          }
+          // The host can reject a file before it reaches the helper, so the stream and its claim stay.
+          if (
+            leaving &&
+            helper?.alive === true &&
+            helper.source === "stream" &&
+            browserSessionRef.current === leaving
+          ) {
+            leaving.resume();
+            browserOwnsHelperRef.current = true;
+            if (browserAbortRef.current) {
+              holdBrowserMic({ udid, session: leaving, abort: browserAbortRef.current });
+            }
+            appliedSourceRef.current = BROWSER_KEY;
+            setSource("browser");
+            setFilePath("");
+            setDroppedFileName(null);
+            setEnabled(true);
+            setPlaybackState("idle");
+            return;
+          }
+          stopBrowserMic();
+          applyActualStatus(helper);
+          return;
+        }
+        stopBrowserMic();
+        // A failed switch leaves the helper on its previous source. Without a readback, the next
+        // poll shows it.
+        void fetchMicStatus().then((actual) => {
+          if (!current() || busyRef.current) return;
+          applyActualStatus(actual);
         });
       } finally {
         if (current()) {
           enablingRef.current = false;
           busyRef.current = false;
+          setAwaitingPermission(false);
           setPendingPrimary(null);
           setPendingSwitch(false);
         }
@@ -516,10 +562,15 @@ export function MicTool({ udid }: { udid: string }) {
     stopBrowserMic();
     enablingRef.current = false;
     busyRef.current = false;
+    setAwaitingPermission(false);
     setPendingPrimary(null);
     setPendingSwitch(false);
-    if (stopPendingEnable) void commandsRef.current.then(() => stopMicAudio(udid));
-  }, [stopBrowserMic, udid]);
+    if (stopPendingEnable) {
+      appliedSourceRef.current = SILENCE_KEY;
+      void commandsRef.current.then(() => stopMicAudio(udid));
+      void micAction("mic.switch", { source: "silence" }).catch(() => {});
+    }
+  }, [micAction, stopBrowserMic, udid]);
 
   const handleSourceFile = useCallback(
     async (file: File) => {
@@ -559,14 +610,56 @@ export function MicTool({ udid }: { udid: string }) {
   );
 
   // While a source is enabled, the effect above switches the helper to silence.
+  // An ended one-shot file has enabled=false while still loaded on the helper, so clear it there too.
   const clearSource = useCallback(() => {
     cancelBrowserRequest();
+    const clearHelperFile =
+      !enabled && appliedSourceRef.current !== null && appliedSourceRef.current !== SILENCE_KEY;
     setSource("silence");
     setFilePath("");
     setDroppedFileName(null);
     setError(null);
     setWarning(null);
-  }, [cancelBrowserRequest]);
+    if (!clearHelperFile) return;
+    const generation = ++operationRef.current;
+    busyRef.current = true;
+    setPendingSwitch(true);
+    setPlaybackState("idle");
+    appliedSourceRef.current = SILENCE_KEY;
+    void micAction("mic.switch", { source: "silence" })
+      .then((res) => {
+        if (!mountedRef.current || generation !== operationRef.current) return;
+        if (res.exitCode !== 0) {
+          throw new Error(
+            res.stderr.trim() ||
+              res.stdout.trim() ||
+              `Could not clear microphone (${res.exitCode})`,
+          );
+        }
+        setPillState((previous) => (previous === "error" ? "error" : "ready"));
+      })
+      .catch((error) => {
+        if (!mountedRef.current || generation !== operationRef.current) return;
+        setError(browserMicErrorMessage(error));
+        void fetchMicStatus().then((actual) => {
+          if (!mountedRef.current || generation !== operationRef.current || busyRef.current) return;
+          if (actual) {
+            setEnabled(micStatusEnabled(actual));
+            setPlaybackState(playbackStateFromStatus(actual));
+            setPillState((previous) => nextMicPillState(previous, actual));
+          }
+          if (!actual?.alive || !showHelperSource(actual)) {
+            appliedSourceRef.current = null;
+          }
+        });
+      })
+      .finally(() => {
+        if (mountedRef.current && generation === operationRef.current) {
+          busyRef.current = false;
+          setPendingSwitch(false);
+        }
+      });
+  }, [cancelBrowserRequest, enabled, fetchMicStatus, micAction, showHelperSource]);
 
   const openFilePicker = useCallback(() => {
     fileInputRef.current?.click();
@@ -628,7 +721,7 @@ export function MicTool({ udid }: { udid: string }) {
     }
   }, []);
 
-  const canCancelEnable = pendingPrimary === "enable" && source === "browser";
+  const canCancelEnable = pendingPrimary === "enable" && source === "browser" && awaitingPermission;
   const primaryDisabled =
     uploading ||
     pendingPlay ||
@@ -638,6 +731,7 @@ export function MicTool({ udid }: { udid: string }) {
   const isSilence = source === "silence";
   const showBrowser = source === "browser";
   const showFile = source === "file" && !!droppedFileName;
+  const hasConfinedFile = source === "file" && filePath.startsWith("/");
   const showPlayButton =
     source === "file" &&
     !!filePath.trim() &&
@@ -650,7 +744,7 @@ export function MicTool({ udid }: { udid: string }) {
       : showBrowser
         ? "browser"
         : "silence";
-  const loopDisabled = source !== "file" || uploading || isBusy;
+  const loopDisabled = !hasConfinedFile || uploading || isBusy;
   const loopLabel = loop ? "on" : "off";
 
   return (
@@ -718,11 +812,12 @@ export function MicTool({ udid }: { udid: string }) {
           {!isSilence && !uploading && (
             <button
               data-clear-source
+              disabled={isBusy && !awaitingPermission}
               onClick={(e) => {
                 e.stopPropagation();
                 clearSource();
               }}
-              className="shrink-0 w-5 h-5 flex items-center justify-center bg-transparent border-none text-white/55 hover:text-white/90 cursor-pointer p-0"
+              className="shrink-0 w-5 h-5 flex items-center justify-center bg-transparent border-none text-white/55 hover:text-white/90 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed p-0"
               aria-label="Clear source"
               title="Clear the source. Apps record silence."
             >
@@ -749,7 +844,17 @@ export function MicTool({ udid }: { udid: string }) {
             </div>
 
             <button
-              onClick={canCancelEnable ? cancelBrowserRequest : enabled ? disableMic : enableMic}
+              onClick={
+                canCancelEnable
+                  ? cancelBrowserRequest
+                  : enabled
+                    ? disableMic
+                    : source === "file" &&
+                        !hasConfinedFile &&
+                        appliedSourceRef.current === sourceKey
+                      ? playMicFile
+                      : enableMic
+              }
               disabled={primaryDisabled}
               className={[
                 "flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 border-none rounded-[7px] text-[12px] font-semibold cursor-pointer disabled:opacity-50 min-h-[36px]",
@@ -790,9 +895,11 @@ export function MicTool({ udid }: { udid: string }) {
               }`}
               aria-label={`Loop: ${loopLabel} — tap to toggle`}
               title={
-                source === "file"
+                hasConfinedFile
                   ? `Loop: ${loopLabel}. Click to toggle. With loop off, the file plays one time.`
-                  : "Loop is available when the source is an audio file"
+                  : source === "file"
+                    ? "Loop can be changed from the CLI or by uploading the audio file here"
+                    : "Loop is available when the source is an audio file"
               }
               aria-pressed={loop}
             >

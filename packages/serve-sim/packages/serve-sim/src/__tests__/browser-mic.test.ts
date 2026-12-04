@@ -5,6 +5,6 @@ test("browser microphone capture forwards PCM and releases the microphone", asyn
   const { exitCode, output } = await runChildSuite("browser-mic.child.ts", {
     timeoutMs: 30_000,
   });
-  expect(output).toContain("37 pass");
+  expect(output).toContain("39 pass");
   expect(exitCode).toBe(0);
 }, 40_000);
