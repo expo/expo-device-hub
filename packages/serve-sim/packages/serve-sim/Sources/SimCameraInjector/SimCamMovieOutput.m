@@ -182,6 +182,15 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         return;
     }
     if (self.paused) return;
+    // A render is expensive, so skip it when the writer would not take the frame.
+    if (_writer) {
+        if (_writer.status == AVAssetWriterStatusFailed) {
+            [self finishWithError:_writer.error];
+            return;
+        }
+        if (!_input.readyForMoreMediaData) return;
+        if (CMTIME_IS_VALID(_lastTime) && CMTimeCompare([self now], _lastTime) <= 0) return;
+    }
     // Sensor pixels: the connection's angle goes into the track transform.
     CVPixelBufferRef pb = [[SimCamRegistry shared] newPixelBufferAtAngle:0];
     if (!pb) return;
