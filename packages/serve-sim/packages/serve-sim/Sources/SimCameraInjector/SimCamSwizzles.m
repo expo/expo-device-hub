@@ -325,6 +325,10 @@ BOOL SimCamOutputSessionIsRunning(AVCaptureOutput *output) {
         [session simcam_isRunning];
 }
 
+BOOL SimCamOutputSessionHasFakeCamera(AVCaptureOutput *output) {
+    return SimCamSessionHasFakeCamera([objc_getAssociatedObject(output, &kSimCamOutputSessionKey) target]);
+}
+
 // Blocks nest and a fake input can land inside one, so each commit pops its own begin's side.
 static NSMutableArray<NSNumber *> *SimCamConfigSides(id session) {
     NSMutableArray<NSNumber *> *sides =
