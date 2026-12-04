@@ -546,29 +546,27 @@ static uint8_t *RenderPixelBufferToShmSize(CVPixelBufferRef pb) {
     return out;
 }
 
-static void RunVideoLoop(NSString *path) {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    AVAsset *asset = [AVAsset assetWithURL:url];
-    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    if (tracks.count == 0) {
-        fprintf(stderr, "[serve-sim-camera] video → %s: no video tracks\n", path.UTF8String);
-        dispatch_semaphore_signal(gVideoStopped);
-        return;
-    }
-    AVAssetTrack *track = tracks.firstObject;
-
+// StartVideoSource has already opened `reader` and read `pending`, the first
+// sample with an image, so the first pass does not open the file again. The
+// loop owns `pending` and releases it. `asset` keeps the track's asset alive,
+// because AVAssetTrack.asset is weak and MakeVideoOutput reads it on each loop.
+static void RunVideoLoop(AVAsset *asset, AVAssetTrack *track, AVAssetReader *reader,
+                         AVAssetReaderTrackOutput *out, CMSampleBufferRef pending) {
+    (void)asset;
     while (!atomic_load(&gVideoCancelled)) {
-        NSString *err = nil;
-        AVAssetReader *reader = nil;
-        AVAssetReaderTrackOutput *out = MakeVideoOutput(&reader, track, &err);
         if (!out) {
-            fprintf(stderr, "[serve-sim-camera] video reader failed: %s\n", err.UTF8String ?: "?");
-            break;
+            NSString *err = nil;
+            out = MakeVideoOutput(&reader, track, &err);
+            if (!out) {
+                fprintf(stderr, "[serve-sim-camera] video reader failed: %s\n", err.UTF8String ?: "?");
+                break;
+            }
         }
 
         uint64_t loopStartNs = MachAbsToNs(mach_absolute_time());
         while (!atomic_load(&gVideoCancelled)) {
-            CMSampleBufferRef sb = [out copyNextSampleBuffer];
+            CMSampleBufferRef sb = pending ?: [out copyNextSampleBuffer];
+            pending = NULL;
             if (!sb) break;  // end of track or read error → loop or exit
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
             CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
@@ -612,7 +610,11 @@ static void RunVideoLoop(NSString *path) {
             break;
         }
         // Otherwise rewind by re-creating the reader on the next iteration.
+        reader = nil;
+        out = nil;
     }
+    if (pending) CFRelease(pending);
+    [reader cancelReading];
     dispatch_semaphore_signal(gVideoStopped);
 }
 
@@ -622,13 +624,38 @@ static BOOL StartVideoSource(NSString *path, NSString **err) {
         if (err) *err = [NSString stringWithFormat:@"video file not found: %@", path];
         return NO;
     }
+    // Check the file before the switch commits: once this returns YES,
+    // SwitchSource has stopped the old source and does not restore it.
+    AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:path]];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!track) { if (err) *err = @"video has no video track"; return NO; }
+    NSString *readerErr = nil;
+    AVAssetReader *reader = nil;
+    AVAssetReaderTrackOutput *out = MakeVideoOutput(&reader, track, &readerErr);
+    if (!out) {
+        if (err) *err = [NSString stringWithFormat:@"could not read video: %@",
+                                                   readerErr ?: @"unknown error"];
+        return NO;
+    }
+    CMSampleBufferRef first = NULL;
+    while ((first = [out copyNextSampleBuffer])) {
+        if (CMSampleBufferGetImageBuffer(first)) break;
+        CFRelease(first);
+    }
+    if (!first) {
+        NSString *reason = reader.status == AVAssetReaderStatusFailed
+            ? reader.error.localizedDescription : nil;
+        [reader cancelReading];
+        if (err) *err = [NSString stringWithFormat:@"could not read video: %@",
+                                                   reason ?: @"the video has no frames"];
+        return NO;
+    }
     if (!gVideoQueue) {
         gVideoQueue = dispatch_queue_create("serve-sim.cam.video", DISPATCH_QUEUE_SERIAL);
     }
     atomic_store(&gVideoCancelled, false);
     gVideoStopped = dispatch_semaphore_create(0);
-    NSString *captured = [path copy];
-    dispatch_async(gVideoQueue, ^{ RunVideoLoop(captured); });
+    dispatch_async(gVideoQueue, ^{ RunVideoLoop(asset, track, reader, out, first); });
     fprintf(stderr, "[serve-sim-camera] video → %s\n", path.UTF8String);
     return YES;
 }

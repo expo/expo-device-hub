@@ -18,6 +18,28 @@ const DEFAULT_HEIGHT = 720;
 const ONE_PIXEL_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
+// A 0.1 s mono 16-bit silent WAV: a media file that AVFoundation opens but
+// that has an audio track and no video track.
+function silentWav(): Buffer {
+  const sampleRate = 8000;
+  const dataBytes = (sampleRate / 10) * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  return buf;
+}
+
 function helperReady(): boolean {
   try {
     return statSync(HELPER_PATH).isFile();
@@ -497,6 +519,28 @@ describeIf("SimCameraHelper shm probe", () => {
       rmSync(png, { force: true });
       await closeShm(handle);
     }
+  });
+
+  test("a video file with no video track fails the switch and keeps the previous source", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const wav = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-audio.wav`);
+    try {
+      writeFileSync(wav, silentWav());
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "video",
+        arg: wav,
+      });
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("no video track");
+      expect(failed.source).toBe("placeholder");
+      expect(failed.connected).toBe(true);
+    } finally {
+      rmSync(wav, { force: true });
+    }
+    const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+    expect(after.source).toBe("placeholder");
+    expect(after.connected).toBe(true);
   });
 
   test("switching to no source reports the camera as disconnected", async () => {
