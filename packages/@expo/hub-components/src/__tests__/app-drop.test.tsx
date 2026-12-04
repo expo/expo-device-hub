@@ -2,6 +2,7 @@ import { expect, test, mock } from "bun:test";
 import { createElement, type DragEvent } from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { UNSUPPORTED_INSTALL_FORMAT } from "@expo/hub-client";
+import { Window } from "happy-dom";
 import { useAppDrop } from "../dashboard/AppDrop";
 import { Button } from "../primitives";
 
@@ -462,5 +463,44 @@ test("maps every lost-connection message to one sentence for the install phase",
     for (const message of messages) expect(bodies.join("\n")).not.toContain(message);
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test("cancels a file drop outside the panel, so the page does not open the file", async () => {
+  const browser = new Window();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    value: browser,
+    configurable: true,
+    writable: true,
+  });
+  // Released over the sidebar or the header: no drop target cancels it.
+  const drag = (type: "dragover" | "drop", types: string[]) => {
+    const event = new browser.Event(type, { bubbles: true, cancelable: true });
+    const dataTransfer = { types, dropEffect: "copy" };
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    browser.document.body.dispatchEvent(event);
+    return { prevented: event.defaultPrevented, dropEffect: dataTransfer.dropEffect };
+  };
+  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    expect(drag("dragover", ["Files"])).toEqual({ prevented: true, dropEffect: "none" });
+    expect(drag("drop", ["Files"]).prevented).toBe(true);
+    // Text and links keep the browser default.
+    expect(drag("drop", ["text/plain"]).prevented).toBe(false);
+    await act(async () => renderer.unmount());
+    expect(drag("drop", ["Files"]).prevented).toBe(false);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+    await browser.happyDOM.close();
   }
 });
