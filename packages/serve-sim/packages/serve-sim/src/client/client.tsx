@@ -57,7 +57,7 @@ import { SimulatorResizeCornerHandle } from "./components/simulator-resize-corne
 import {
   ServeSimToaster,
   dismissInputSocketError,
-  showCameraAllowed,
+  showCameraFrameGrant,
   showInputSocketError,
 } from "./components/app-toasts";
 import { createInputSocket } from "../socket/client-input";
@@ -91,7 +91,6 @@ import type { DeviceKitChromeDescriptor } from "./utils/grid";
 import { avccFallbackReducer, initialAvccFallback, AVCC_FRAME_TIMEOUT_MS } from "./avcc-fallback";
 import { fileExtension } from "./utils/drop";
 import { openHostEventStream, runHostAction } from "../socket/client-control";
-import { takeFramePermissionGrant } from "./utils/frame-permission";
 import { hidUsageForCode } from "./utils/hid";
 import { keydownForward, shiftedCharacter } from "./utils/mobile-keyboard";
 import { KeyboardPasteGate } from "./utils/keyboard-paste-gate";
@@ -211,7 +210,7 @@ function App() {
   }, [presentation]);
   useEffect(() => {
     const timer = setTimeout(() => {
-      if (takeFramePermissionGrant("camera")) showCameraAllowed();
+      showCameraFrameGrant();
     }, 0);
     return () => clearTimeout(timer);
   }, []);
