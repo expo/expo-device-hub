@@ -275,7 +275,12 @@ export function PhoneFrame({
             onModelSettledChange={(settled) => setModelSettledDevice(settled ? device.id : null)}
             {...modelOptions}
           />
-          {needsRecovery && playback && <PlaybackRecovery playback={playback} />}
+          {needsRecovery && playback && (
+            <PlaybackRecovery
+              playback={playback}
+              overModel={modelPreview.model.id === "ios:iphone-duo"}
+            />
+          )}
           <DeviceScreenStatus
             loading={loading}
             error={error}
