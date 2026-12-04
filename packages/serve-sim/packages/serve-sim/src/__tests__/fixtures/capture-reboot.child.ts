@@ -169,15 +169,26 @@ describe("rebootWithCapture", () => {
     expect(runtime.shouldCaptureDevice("OTHER", true)).toBe(true);
   });
 
-  test("keeps the requested choice when the reboot itself fails", async () => {
+  test("keeps the requested choice and offers recovery when boot fails after shutdown", async () => {
     const { runtime, deps } = harness();
     const boot = async () => {
       throw new Error("bootstatus timed out");
     };
     await expect(rebootWithCapture(UDID, true, { ...deps, boot })).rejects.toThrow(
-      "bootstatus timed out",
+      "bootstatus timed out\nThe device may now be shut down. Boot it from the sidebar and try again.",
     );
     expect(runtime.shouldCaptureDevice(UDID, false)).toBe(true);
+  });
+
+  test("reports a shutdown failure without a boot recovery hint", async () => {
+    const { deps, calls } = harness();
+    const shutdown = async () => {
+      throw new Error("shutdown failed");
+    };
+    await expect(rebootWithCapture(UDID, true, { ...deps, shutdown })).rejects.toThrow(
+      /^shutdown failed$/,
+    );
+    expect(calls).not.toContain("device-booted");
   });
 
   test("joins a reboot already running instead of starting a competing one", async () => {
