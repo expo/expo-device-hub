@@ -256,7 +256,12 @@ output directory that the server process can write.
 Use `--require-token` when that access should be restricted.
 
 With it, the server mints one session token at startup, prints it, and writes it
-to the device's state file. Every route is gated as a whole rather than per
+to the device's state file. Serve-sim creates the default state directory with
+mode `0700` and tightens older default directories owned by the current user
+before locking or writing state. The default path must be a real directory
+with a parent that prevents replacement by other users. An existing
+`SERVE_SIM_STATE_DIR` keeps its configured permissions [observed: `src/state.ts`,
+`src/launch-state-lock.ts`]. Every route is gated as a whole rather than per
 route, so a new route is protected by default. `/healthz` and `/readyz` are the
 exceptions, because a liveness probe cannot carry a credential.
 

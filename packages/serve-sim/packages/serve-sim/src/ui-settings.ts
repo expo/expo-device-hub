@@ -125,7 +125,6 @@ function writeDeviceOptionState(
   option: string,
   value: string,
 ): string {
-  ensureStateDir();
   const file = deviceOptionStateFile(udid);
   const temporary = `${file}.${process.pid}.tmp`;
   const current = readDeviceOptionState(udid);
@@ -140,12 +139,8 @@ function writeDeviceOptionState(
   return revision;
 }
 
-function deviceOptionStateLockFile(udid: string): string {
-  return join(stateDir(), `ui-${encodeURIComponent(udid)}.lock`);
-}
-
 function withDeviceOptionStateLock<T>(udid: string, fn: () => Promise<T>): Promise<T> {
-  const path = deviceOptionStateLockFile(udid);
+  const path = join(ensureStateDir(), `ui-${encodeURIComponent(udid)}.lock`);
   return withStateLock(
     path,
     10_000,

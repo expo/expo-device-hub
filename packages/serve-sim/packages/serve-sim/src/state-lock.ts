@@ -27,8 +27,7 @@ export async function withStateLock<T>(
   timeoutError: () => Error,
   fn: () => Promise<T>,
 ): Promise<T> {
-  // Lock directories hold serve-sim state; keep any directory created here private.
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(path), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   let fd: number | undefined;
   while (fd === undefined) {
@@ -62,8 +61,7 @@ export function withStateLockSync<T>(
   reentrantError: () => Error,
   fn: () => T,
 ): T {
-  // Lock directories hold serve-sim state; keep any directory created here private.
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(path), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   let fd: number;

@@ -1,13 +1,16 @@
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   writeFileSync,
   renameSync,
   readFileSync,
-  statSync,
   unlinkSync,
 } from "fs";
 import type { StreamSettings } from "./stream-settings";
@@ -25,17 +28,20 @@ export function stateDir(): string {
   return process.env.SERVE_SIM_STATE_DIR || join(tmpdir(), "serve-sim");
 }
 
-/**
- * Create the state directory readable only by this user. It holds session tokens and
- * capability config. A directory chosen with `SERVE_SIM_STATE_DIR` keeps its permissions;
- * the default directory left by an older release is made private.
- */
+/** @ref LLP 0003#authentication — the default directory keeps local session state private. */
 export function ensureStateDir(): string {
   const dir = stateDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!process.env.SERVE_SIM_STATE_DIR) {
-    const info = statSync(dir);
-    if (info.uid === process.getuid?.() && (info.mode & 0o077) !== 0) chmodSync(dir, 0o700);
+  if (process.env.SERVE_SIM_STATE_DIR) return dir;
+
+  const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const info = fstatSync(fd);
+    if (info.uid !== process.getuid?.())
+      throw new Error(`The default serve-sim state directory must be owned by this user: ${dir}`);
+    if ((info.mode & 0o077) !== 0) fchmodSync(fd, 0o700);
+  } finally {
+    closeSync(fd);
   }
   return dir;
 }
@@ -130,7 +136,6 @@ export function serverBaseUrl(
  *  Writes atomically (temp file + rename) so a concurrent reader never observes
  *  a truncated or partially-written file. */
 export function writeServeSimState(state: ServeSimDeviceState): void {
-  ensureStateDir();
   // One poll reclaims stale locks without waiting on another process's native work.
   withLaunchStateLockSync(
     state.device,

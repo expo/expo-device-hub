@@ -2,4 +2,4 @@
 "@expo/serve-sim": patch
 ---
 
-Serve-sim now keeps its state directory readable only by the current user.
+Keep serve-sim’s default state directory private to the current user.

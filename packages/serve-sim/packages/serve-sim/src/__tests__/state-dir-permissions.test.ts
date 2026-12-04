@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ensureStateDir, stateDir, writeServeSimState } from "../state";
 import { writeLaunchState } from "../launch-state";
-import { withLaunchStateLock } from "../launch-state-lock";
+import { withLaunchStateLock, withLaunchStateLockSync } from "../launch-state-lock";
 
 let root: string;
 const saved = { state: process.env.SERVE_SIM_STATE_DIR, tmp: process.env.TMPDIR };
@@ -50,6 +50,33 @@ describe("serve-sim state directory", () => {
     ensureStateDir();
     expect(mode(stateDir())).toBe(0o700);
   });
+
+  test("the default state directory must be a directory rather than a symlink", () => {
+    delete process.env.SERVE_SIM_STATE_DIR;
+    process.env.TMPDIR = root;
+    const destination = join(root, "existing");
+    mkdirSync(destination);
+    chmodSync(destination, 0o755);
+    symlinkSync(destination, stateDir());
+    expect(() => ensureStateDir()).toThrow();
+    expect(mode(destination)).toBe(0o755);
+  });
+
+  test.each(["async", "sync"])(
+    "%s launch locking tightens a legacy directory before work",
+    async (kind) => {
+      delete process.env.SERVE_SIM_STATE_DIR;
+      process.env.TMPDIR = root;
+      mkdirSync(stateDir());
+      chmodSync(stateDir(), 0o755);
+      const checkMode = () => expect(mode(stateDir())).toBe(0o700);
+      if (kind === "sync") {
+        withLaunchStateLockSync("PRIVATE-STATE-LOCK", checkMode);
+      } else {
+        await withLaunchStateLock("PRIVATE-STATE-LOCK", async () => checkMode());
+      }
+    },
+  );
 
   test("publishing server state makes an older default directory private", () => {
     delete process.env.SERVE_SIM_STATE_DIR;

@@ -303,7 +303,6 @@ function readAllStates(): ServerState[] {
 }
 
 function writeState(state: ServerState) {
-  ensureStateDir();
   writeServeSimState(state);
   debugState("wrote state pid=%d device=%s port=%d", state.pid, state.device, state.port);
 }
