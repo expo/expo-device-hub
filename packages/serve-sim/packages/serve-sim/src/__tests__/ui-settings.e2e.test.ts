@@ -4,9 +4,9 @@ import { execFileSync, spawnSync } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { capabilityConfigPath } from "../capabilities";
-import { SPRINGBOARD_STALE_KEY } from "../time-zone";
+import { HOST_TIME_ZONE_KEY, SPRINGBOARD_STALE_KEY } from "../time-zone";
 import { timeZoneFile } from "../time-zone-capability";
-import { UI_OPTIONS } from "../ui-settings";
+import { UI_OPTIONS, UI_STATUS_METADATA_KEYS } from "../ui-settings";
 
 // Drives the built CLI's `ui` verb against whatever simulator is already
 // booted (the CI `sim-test.yml` job boots one before running this directory).
@@ -203,11 +203,22 @@ describeIfSim("serve-sim ui (simulator-wide options)", () => {
   );
 
   test("status reports every option and the read-only metadata as json", () => {
-    const status = JSON.parse(cli("status", "--json")) as Record<string, string>;
+    // bun test runs this file in UTC; node children get the Mac's zone unless TZ is set.
+    const env = { ...process.env };
+    delete env.TZ;
+    const run = (...args: string[]) =>
+      execFileSync("node", args, { encoding: "utf-8", env, timeout: EXEC_TIMEOUT_MS }).trim();
+    const status = JSON.parse(run(CLI, "ui", "status", "--json", "-d", udid!)) as Record<
+      string,
+      string
+    >;
     expect(Object.keys(status).sort()).toEqual(
-      [...Object.keys(UI_OPTIONS), SPRINGBOARD_STALE_KEY].sort(),
+      [...Object.keys(UI_OPTIONS), ...UI_STATUS_METADATA_KEYS].sort(),
     );
     expect(status[SPRINGBOARD_STALE_KEY]).toMatch(/^(yes|no)$/);
+    expect(status[HOST_TIME_ZONE_KEY]).toBe(
+      run("-p", "Intl.DateTimeFormat().resolvedOptions().timeZone"),
+    );
   });
 
   // Only the clock capability's dylib can shift an app's clock, and no session owns this device.
