@@ -1,8 +1,7 @@
 import type { CapabilityDefinition, CapabilityOverrides } from "./capabilities";
 import { withLaunchStateLock } from "./launch-state-lock";
-import type { SimulatorBootIdentity } from "./launch-state";
+import { EgressOwnershipError, readLaunchState, type SimulatorBootIdentity } from "./launch-state";
 import type { ResidentEgressRecord } from "./resident-egress-state";
-import { readLaunchState } from "./launch-state";
 import {
   assertEgressSessionOwner,
   checkResidentEgress,
@@ -19,7 +18,7 @@ export type EgressControlStatus = { available: false } | { available: true; enab
 function assertPolicyControlOwner(udid: string): void {
   assertEgressSessionOwner(udid);
   if (!readLaunchState(udid)?.sessionPids?.includes(process.pid))
-    throw new Error("This server does not own egress controls for this device.");
+    throw new EgressOwnershipError("This server does not own egress controls for this device.");
 }
 
 // @ref LLP 0007.000#right-panel-controls — policy actions never enroll or claim a session
@@ -27,7 +26,12 @@ export async function egressControlStatus(udid: string): Promise<EgressControlSt
   udid = udid.toUpperCase();
   return withLaunchStateLock(udid, async () => {
     if (!residentEgress(udid)) return { available: false };
-    assertPolicyControlOwner(udid);
+    try {
+      assertPolicyControlOwner(udid);
+    } catch (error) {
+      if (error instanceof EgressOwnershipError) return { available: false };
+      throw error;
+    }
     return { available: true, enabled: (await readResidentEgressPolicy(udid)) === "block" };
   });
 }

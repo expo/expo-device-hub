@@ -121,7 +121,15 @@ export async function rebootWithCapture(
       // @ref LLP 0001#recording-reboot-recovery — preserve the writer while replacing boot-bound capture and HID.
       await closeSession(udid);
       await shutdown(udid);
-      await boot(udid);
+      try {
+        await boot(udid);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `${message}\nThe device may now be shut down. Boot it from the sidebar and try again.`,
+          { cause: error },
+        );
+      }
       await rearm(udid);
       await resumeSession(udid);
       if (!enabled) return runtime.metaFor(udid);

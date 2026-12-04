@@ -364,7 +364,8 @@ only the locked startup may boot a pending enrollment. Ordinary boot commands
 reject a pending enrollment or a bound page. Loader publication rechecks the
 bound boot after reading launchctl and before changing the configuration or
 insert list. Preview app launch uses the same check for launch environment
-snapshot, app actions and rollback. Capture/clipboard health
+snapshot, app actions and rollback. Standalone deep links check the bound boot
+before scheme approval and again before opening the URL. Capture/clipboard health
 checks use the same pinned loader path as publication. Policy updates also reject
 another live owner using the existing session/capability records
 [observed: startup, device, device-lifecycle and launch-manager source].
@@ -410,6 +411,7 @@ Serve-sim camera app injection, direct and preview-grid shutdown, and capture re
 enrollment before obtaining camera resources or changing the device/capture
 state. Camera launch holds the existing device lock through its insert override.
 The resident page and startup record remain intact; dead-boot reclamation is
-still a separate lifecycle requirement. Capture-reboot errors report the cause
-without guessing whether the device shut down [observed: CLI camera, device and
-preview-grid shutdown, capture reboot, host-action errors and their regression fixtures].
+still a separate lifecycle requirement. Capture-reboot errors report the cause.
+If shutdown succeeds and the next boot fails, the error also tells the user to
+boot the Simulator from the sidebar [observed: CLI camera, device and preview-grid
+shutdown, capture reboot, host-action errors and their regression fixtures].
