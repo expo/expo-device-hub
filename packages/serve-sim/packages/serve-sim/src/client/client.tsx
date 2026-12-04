@@ -1670,7 +1670,10 @@ function AppWithConfig({
   const screenshot = useScreenshotToast(config.device);
   const mediaDrop = useMediaDrop({
     udid: config.device,
-    enabled: streaming,
+    // Uploads and installs use the action channel, not the video. Gating on `streaming` dropped
+    // files silently whenever the view showed Connecting..., such as during a reconnect or the
+    // H.264-to-JPEG fallback.
+    enabled: Boolean(config.device),
     onUploadStart: uploads.add,
     onUploadProgress: uploads.setProgress,
     onUploadEnd: (id, ok, message) =>

@@ -36,6 +36,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
   let root: string;
   let env: NodeJS.ProcessEnv;
   let browser: Awaited<ReturnType<typeof startTestBrowser>>;
+  let previewUrl: string;
   const sent: Array<{ id: number; action: string; params: Record<string, unknown> }> = [];
   const replies = new Map<number, { exitCode?: number; stderr?: string }>();
 
@@ -193,7 +194,12 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       }
     };
     await browser.cdp.send("Network.enable");
-    await browser.cdp.send("Page.navigate", { url: state.url });
+    previewUrl = state.url;
+    await openStreamingPreview();
+  }, 180000);
+
+  async function openStreamingPreview() {
+    await browser.cdp.send("Page.navigate", { url: previewUrl });
     await until(
       () =>
         browser.cdp.evaluate<boolean>(
@@ -202,7 +208,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       "Preview did not enable streamed-device controls",
       60000,
     );
-  }, 180000);
+  }
 
   afterAll(async () => {
     try {
@@ -289,6 +295,38 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
     expect(sent.some((message) => message.action === "media.add")).toBe(true);
     await removedUpload();
   }, 240000);
+
+  test("a PNG dropped while the preview shows Connecting... still reaches Photos", async () => {
+    // A stream that is reconnecting, or falling back from H.264 to JPEG, shows Connecting...
+    // The upload and import use the action channel, not the video, so the drop still works.
+    await browser.cdp.send("Network.setBlockedURLs", {
+      urls: ["*/stream.avcc*", "*/stream.mjpeg*"],
+    });
+    try {
+      await browser.cdp.send("Page.navigate", { url: previewUrl });
+      await until(
+        () =>
+          browser.cdp.evaluate<boolean>(
+            "document.getElementById('root')?.textContent.includes('Connecting...') ?? false",
+          ),
+        "Preview did not show Connecting... with the stream blocked",
+      );
+      const before = photoCount();
+      const name = `connecting-photo-${crypto.randomUUID()}.png`;
+      await drop([{ name, bytes: PNG }]);
+      await until(
+        () => sent.some(({ id, action }) => action === "media.add" && replies.has(id)),
+        "Media import did not complete",
+      );
+      const request = sent.find((message) => message.action === "media.add")!;
+      expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
+      await until(() => photoCount() === before + 1, "Dropped PNG did not reach Simulator Photos");
+      await removedUpload();
+    } finally {
+      await browser.cdp.send("Network.setBlockedURLs", { urls: [] });
+      await openStreamingPreview();
+    }
+  }, 120000);
 
   test("a failed media import reports its error and removes the upload", async () => {
     const before = photoCount();
