@@ -152,11 +152,16 @@ interface ExecChannelOptions {
   streamSettings?: StreamSettings;
 }
 
+/** Runs a host action; `isCancelled` reports that the sending socket has closed. */
+type ExecRunAction = (
+  ...args: [...Parameters<typeof runHostActionAsync>, isCancelled?: () => boolean]
+) => ReturnType<typeof runHostActionAsync>;
+
 function wireExecSocket(
   ws: UpgradeHandlerWebSocket,
   request: Request,
   opts: ExecChannelOptions,
-  runAction: typeof runHostActionAsync,
+  runAction: ExecRunAction,
   resolveTarget: typeof resolveCameraTarget,
 ): void {
   let closed = false;
@@ -433,6 +438,7 @@ function wireExecSocket(
           opts.serveSimBinPath ?? "serve-sim",
           opts.streamSettings,
           opts.deviceName,
+          () => closed,
         );
       })
       .then((result) => {
@@ -501,7 +507,7 @@ function isAllowedExecOrigin(
  */
 export function createExecWebSocketHandler(opts: ExecChannelOptions) {
   const cameraActions = new Map<string, Promise<void>>();
-  const runAction: typeof runHostActionAsync = (msg, binPath, streamSettings, deviceName) => {
+  const runAction: ExecRunAction = (msg, binPath, streamSettings, deviceName, isCancelled) => {
     const { action, params } = msg;
     const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
     if (
@@ -512,9 +518,16 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
     ) {
       return runHostActionAsync(msg, binPath, streamSettings, deviceName);
     }
-    const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() =>
-      runHostActionAsync(msg, binPath, streamSettings, deviceName),
-    );
+    const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
+      // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
+      // the frames of the socket that holds the feed. Checked here, when the action reaches the
+      // front of the queue. A queued stop still runs.
+      const source = (params as { source?: unknown }).source;
+      if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
+        throw new InvalidHostActionError("connection closed before the camera action ran");
+      }
+      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+    });
     const settled = result.then(
       () => {},
       () => {},
