@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -60,6 +60,21 @@ describe("serve-sim state directory", () => {
     symlinkSync(destination, stateDir());
     expect(() => ensureStateDir()).toThrow();
     expect(mode(destination)).toBe(0o755);
+  });
+
+  test("the default state directory must be owned by the current user", () => {
+    delete process.env.SERVE_SIM_STATE_DIR;
+    process.env.TMPDIR = root;
+    const dir = stateDir();
+    mkdirSync(dir);
+    chmodSync(dir, 0o755);
+    const getuid = spyOn(process, "getuid").mockReturnValue(statSync(dir).uid + 1);
+    try {
+      expect(() => ensureStateDir()).toThrow("must be owned by this user");
+      expect(mode(dir)).toBe(0o755);
+    } finally {
+      getuid.mockRestore();
+    }
   });
 
   test.each(["async", "sync"])(

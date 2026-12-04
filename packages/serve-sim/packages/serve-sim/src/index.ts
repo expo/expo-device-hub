@@ -2319,6 +2319,7 @@ async function serve(
         const cleanupConfirmed = recordingsFinished && !backgroundFailure;
         if (!cleanupConfirmed) {
           try {
+            ensureStateDir();
             writeFileSync(
               recordingShutdownFailureFile(process.pid),
               JSON.stringify({
