@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "events";
+import * as device from "../device";
 import * as hostActions from "../host-actions";
 import {
   applyMicActionResult,
@@ -431,6 +432,65 @@ test("a closed viewer's late mic stream enable leaves a newer viewer's claim int
     older.close();
     newer.close();
     action.mockRestore();
+  }
+});
+
+test("mic.disable resolves shut-down simulator names without requiring a booted device", async () => {
+  const resolveAny = spyOn(device, "resolveDeviceAsync").mockResolvedValue(UDID);
+  const resolveBooted = spyOn(device, "resolveBootedDeviceAsync").mockRejectedValue(
+    new device.DeviceResolutionError("No booted simulator matches that device name."),
+  );
+  const dispatched: Array<{ action: unknown; params: unknown }> = [];
+  const action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => {
+    dispatched.push({ action: msg.action, params: msg.params });
+    return { stdout: "", stderr: "", exitCode: 0 };
+  });
+  const socket = new TestSocket();
+  try {
+    const handler = createExecWebSocketHandler({
+      path: "/exec-ws",
+      execToken: "mic-test",
+    });
+    handler(new Request("http://localhost/exec-ws"), socket);
+    socket.emit("message", Buffer.from('{"token":"mic-test"}'), false);
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({ id: 1, action: "mic.disable", params: { udid: "Shutdown iPhone" } }),
+      ),
+      false,
+    );
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          id: 2,
+          action: "mic.enable",
+          params: { udid: "Shutdown iPhone", source: "silence" },
+        }),
+      ),
+      false,
+    );
+    await Bun.sleep(10);
+
+    expect(resolveAny).toHaveBeenCalledWith("Shutdown iPhone");
+    expect(resolveBooted).toHaveBeenCalledWith("Shutdown iPhone");
+    expect(dispatched).toEqual([{ action: "mic.disable", params: { udid: UDID } }]);
+    expect(socket.sent.find((m) => m.id === 1)).toEqual({
+      id: 1,
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(socket.sent.find((m) => m.id === 2)).toEqual({
+      id: 2,
+      error: "No booted simulator matches that device name.",
+    });
+  } finally {
+    socket.close();
+    action.mockRestore();
+    resolveBooted.mockRestore();
+    resolveAny.mockRestore();
   }
 });
 
