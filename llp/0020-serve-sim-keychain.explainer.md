@@ -81,9 +81,14 @@ The `keychain.set`, `keychain.delete`, and `keychain.list` host actions run the 
 
 Controls require the helper to acknowledge writes and deletes. Open the app or request a relaunch. A failed action with no helper reply rejects. The client accepts `applied: false` from earlier preview builds as an unconfirmed result. The client refuses Keychain actions whose full JSON message exceeds the standalone server's 4 MiB WebSocket limit, including UTF-8, escaping, and the request ID [observed: `control-socket.ts`, `exec-ws.ts`].
 
+## Hub UI
+
+The inspector's Keychain section, `KeychainSection` in `@expo/hub-components`, appears when `capabilities.keychain` is set. It lists the foreground app's SecureStore keys, each with Delete, and sets one key, or every key of a pasted JSON object, with Set or Set and relaunch. The home screen counts as no app. An optional Service field is SecureStore's `keychainService`. The list shows its service. Choose List keys or press Enter to apply an edited service before deleting. A successful Set also refreshes the list for its service. If an earlier preview returns an unconfirmed result or the connection loses the reply, the section asks the user to verify the change in the app before retrying.
+
+The inspector waits for a fresh app report after the foreground feed clears or disconnects. The draft stays with its app across a relaunch and clears when another user app comes to the foreground. While the device reconnects, the mounted section keeps its pending write and result, and restores the controls only when the live client reports access again [observed: `KeychainSection.tsx`, `InspectorSections.tsx`, `keychainInput.ts`].
+
 ## Not there yet
 
-- No Hub UI yet.
 - No Android support: serve-emu has no equivalent of the in-app write.
 - Items protected by biometrics (`kSecAttrAccessControl`) are not written.
 - Local queued requests can outlive the CLI that submitted them. The helper claims and removes them on its next launch. Older regular mailbox files are pruned on the next host request. Expiry bounds when an operation can take effect. File removal also needs a helper or host cleanup pass.

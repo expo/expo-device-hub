@@ -39,7 +39,17 @@ server's selected device.
 `/metrics`, `/logs`, `/ax`, `/appstate`, `/api/events` and `/grid/api/status/events`
 are server-sent event streams; the rest return JSON.
 
-Each `/appstate` foreground message is `{bundleId, pid, isReactNative, label}`. The server reads
+Each `/appstate` message reports `{bundleId, pid, isReactNative, label}`. The named
+`foreground-clear` event carries `null` when the initial snapshot has no app, the
+tracker loses the current app, or another bundle comes into view before its details
+are ready. The server skips older
+lookups after this event. A restarted log stream uses a bounded SpringBoard history
+lookup to recover an app that stayed open or is still launching. A new stream uses
+the same lookup when accessibility cannot identify an app, including when all
+viewers disconnected and later returned. A live foreground
+event supersedes that lookup. The tracker applies background and bootstrap events
+from the replacement stream to the recovered state before it publishes the current
+app. The server reads
 `label` (`CFBundleDisplayName`, else `CFBundleName`, or `null`) from the bundle path that
 simctl reports (`src/foreground-app-details.ts`). A known React Native shell (Expo Go)
 is reported at once without `label`, so the reload control does not wait for simctl; its
@@ -48,9 +58,6 @@ is reported at once without `label`, so the reload control does not wait for sim
 `/private/var/run/com.apple.security.cryptexd/mnt/…`, outside `ALLOWED_ROOTS`, and
 `app.infoPlist` refuses that path [observed: 2026-11-12, staging session].
 
-The stream sends a named `foreground-clear` event with JSON `null` when the
-tracked app leaves the foreground or an initial snapshot has no app. A clear
-retires pending metadata so a slow lookup cannot restore the old app.
 [observed: `src/foreground-tracker.ts`, `src/middleware.ts`]
 
 ## Recording video
