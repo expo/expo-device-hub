@@ -52,6 +52,7 @@ const CALLS: Array<[string, string, Record<string, unknown> | undefined]> = [
   ["mic-tool", "mic.switch", { source: "file", target: STAGED, loop: false, udid: UDID }],
   ["mic-tool", "mic.switch", { source: "stream", udid: UDID }],
   ["mic-tool", "mic.switch", { source: "silence", udid: UDID }],
+  ["mic-tool", "mic.play", { udid: UDID }],
   ["mic-tool", "mic.disable", { udid: UDID }],
 
   // location-emulation-tool.tsx — negative coordinates are the one value that starts with "-"

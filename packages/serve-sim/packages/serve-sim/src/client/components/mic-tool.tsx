@@ -23,6 +23,7 @@ import {
   MIC_LARGE_AUDIO_WARNING,
   MIC_POLL_INTERVAL_MS,
   type MicPillState,
+  type MicPlaybackState,
   type MicSource,
   type MicStatusResponse,
   audioFileExtension,
@@ -51,6 +52,36 @@ const CHANGED_ELSEWHERE =
 const BROWSER_KEY = micSourceKey("browser", "", false);
 const SILENCE_KEY = micSourceKey("silence", "", false);
 
+function parsePlaybackState(stdout: string, fallback: MicPlaybackState): MicPlaybackState {
+  try {
+    const parsed = JSON.parse(stdout) as { playbackState?: unknown; connected?: unknown };
+    if (
+      parsed.playbackState === "idle" ||
+      parsed.playbackState === "armed" ||
+      parsed.playbackState === "playing" ||
+      parsed.playbackState === "ended"
+    ) {
+      return parsed.playbackState;
+    }
+    if (parsed.connected === true) return "playing";
+  } catch {}
+  return fallback;
+}
+
+function playbackStateFromStatus(reply: MicStatusResponse): MicPlaybackState {
+  if (reply.alive !== true) return "idle";
+  if (
+    reply.playbackState === "idle" ||
+    reply.playbackState === "armed" ||
+    reply.playbackState === "playing" ||
+    reply.playbackState === "ended"
+  ) {
+    return reply.playbackState;
+  }
+  if (reply.connected === true) return "playing";
+  return "idle";
+}
+
 // The host microphone is never a source, so this panel has no control for it.
 export function MicTool({ udid }: { udid: string }) {
   const [open, setOpen] = useState(false);
@@ -62,17 +93,19 @@ export function MicTool({ udid }: { udid: string }) {
   const [uploading, setUploading] = useState(false);
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  // A clip that repeats keeps apps supplied with audio during a test.
-  const [loop, setLoop] = useState(true);
+  // One-shot from frame 0 by default (matching CLI and Android); toggle Loop to repeat.
+  const [loop, setLoop] = useState(false);
   const [pendingPrimary, setPendingPrimary] = useState<"enable" | "disable" | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState(false);
-  const isBusy = pendingPrimary !== null || pendingSwitch;
+  const [pendingPlay, setPendingPlay] = useState(false);
+  const isBusy = pendingPrimary !== null || pendingSwitch || pendingPlay;
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   // Comes from every status poll, so an action that clears `error` does not hide it.
   const [hookError, setHookError] = useState<string | null>(null);
   // True while a file or the browser microphone is the helper's source. Silence is the idle state.
   const [enabled, setEnabled] = useState(false);
+  const [playbackState, setPlaybackState] = useState<MicPlaybackState>("idle");
   const [pillState, setPillState] = useState<MicPillState>("ready");
 
   const [browserLabel, setBrowserLabel] = useState<string | null>(null);
@@ -142,8 +175,10 @@ export function MicTool({ udid }: { udid: string }) {
       if (mountedRef.current) {
         setPendingPrimary(null);
         setPendingSwitch(false);
+        setPendingPlay(false);
         if (ownedBrowser) {
           setEnabled(false);
+          setPlaybackState("idle");
           setPillState("ready");
         }
       }
@@ -169,7 +204,9 @@ export function MicTool({ udid }: { udid: string }) {
         enablingRef.current = false;
         setPendingPrimary(null);
         setPendingSwitch(false);
+        setPendingPlay(false);
         setEnabled(false);
+        setPlaybackState("idle");
         setPillState("disconnected");
         setError(message);
         if (ownedHelper) void commandsRef.current.then(() => stopMicAudio(udid));
@@ -214,6 +251,7 @@ export function MicTool({ udid }: { udid: string }) {
         setPillState((previous) => nextMicPillState(previous, reply));
         if (reply.alive !== true) {
           setEnabled(false);
+          setPlaybackState("idle");
           appliedSourceRef.current = null;
           stopBrowserMic();
           return;
@@ -222,6 +260,7 @@ export function MicTool({ udid }: { udid: string }) {
         // The helper is running but did not answer: keep the source and the microphone.
         if (!observedSourceKey) return;
         setEnabled(micStatusEnabled(reply));
+        setPlaybackState(playbackStateFromStatus(reply));
         if (observedSourceKey === appliedSourceRef.current) return;
         // An idle startup helper on silence must not wipe a source the user picked before this poll.
         if (appliedSourceRef.current === null && observedSourceKey === SILENCE_KEY) {
@@ -331,11 +370,17 @@ export function MicTool({ udid }: { udid: string }) {
               `Could not update microphone (${res.exitCode})`,
           );
         if (leaving) stopBrowserMic();
+        const nextPlayback: MicPlaybackState =
+          source === "file" ? parsePlaybackState(res.stdout, "armed") : "idle";
         setEnabled(source !== "silence");
+        setPlaybackState(nextPlayback);
+        // File sources arm until an app records (or stay Active if one is already recording).
         // The next status poll reports Active for the browser once its audio arrives.
-        setPillState((previous) =>
-          previous === "error" ? "error" : source === "file" ? "active" : "ready",
-        );
+        setPillState((previous) => {
+          if (previous === "error") return "error";
+          if (source === "file") return nextPlayback === "playing" ? "active" : "armed";
+          return "ready";
+        });
         // The server accepts audio only from the socket whose stream action succeeded.
         browserSessionRef.current?.start();
         if (browserSessionRef.current && browserAbortRef.current) {
@@ -360,6 +405,7 @@ export function MicTool({ udid }: { udid: string }) {
           if (!current() || busyRef.current) return;
           if (actual) {
             setEnabled(micStatusEnabled(actual));
+            setPlaybackState(playbackStateFromStatus(actual));
             setPillState((previous) => nextMicPillState(previous, actual));
           }
           if (!actual?.alive || !showHelperSource(actual)) {
@@ -407,6 +453,7 @@ export function MicTool({ udid }: { udid: string }) {
     stopBrowserMic();
     setPendingPrimary("disable");
     setPendingSwitch(false);
+    setPendingPlay(false);
     setError(null);
     setWarning(null);
     try {
@@ -418,6 +465,7 @@ export function MicTool({ udid }: { udid: string }) {
       appliedSourceRef.current = null;
       setHookError(null);
       setEnabled(false);
+      setPlaybackState("idle");
       setPillState("ready");
     } catch (error) {
       if (mountedRef.current && generation === operationRef.current)
@@ -429,6 +477,36 @@ export function MicTool({ udid }: { udid: string }) {
       }
     }
   }, [micAction, stopBrowserMic]);
+
+  const playMicFile = useCallback(async () => {
+    if (source !== "file" || !filePath.trim()) return;
+    const generation = ++operationRef.current;
+    busyRef.current = true;
+    setPendingPlay(true);
+    setError(null);
+    setWarning(null);
+    try {
+      const res = await micAction("mic.play");
+      if (!mountedRef.current || generation !== operationRef.current) return;
+      if (res.exitCode !== 0) {
+        throw new Error(
+          res.stderr.trim() || res.stdout.trim() || `Could not play audio file (${res.exitCode})`,
+        );
+      }
+      setEnabled(true);
+      setPlaybackState("playing");
+      setPillState((previous) => (previous === "error" ? "error" : "active"));
+    } catch (error) {
+      if (mountedRef.current && generation === operationRef.current) {
+        setError(browserMicErrorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current && generation === operationRef.current) {
+        busyRef.current = false;
+        setPendingPlay(false);
+      }
+    }
+  }, [filePath, micAction, source]);
 
   // A running feed is left to applySource, which replaces it without a gap for apps.
   const cancelBrowserRequest = useCallback(() => {
@@ -552,11 +630,19 @@ export function MicTool({ udid }: { udid: string }) {
 
   const canCancelEnable = pendingPrimary === "enable" && source === "browser";
   const primaryDisabled =
-    uploading || pendingPrimary === "disable" || (pendingPrimary === "enable" && !canCancelEnable);
+    uploading ||
+    pendingPlay ||
+    pendingPrimary === "disable" ||
+    (pendingPrimary === "enable" && !canCancelEnable);
 
   const isSilence = source === "silence";
   const showBrowser = source === "browser";
   const showFile = source === "file" && !!droppedFileName;
+  const showPlayButton =
+    source === "file" &&
+    !!filePath.trim() &&
+    (enabled || (playbackState === "ended" && appliedSourceRef.current === sourceKey));
+  const playLabel = playbackState === "armed" ? "Play now" : "Replay";
   const tileMode: MicSourcePreviewProps["mode"] = uploading
     ? "uploading"
     : showFile
@@ -713,6 +799,32 @@ export function MicTool({ udid }: { udid: string }) {
               <Repeat size={20} strokeWidth={2} />
             </button>
           </div>
+
+          {showPlayButton && (
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                data-mic-play-button
+                onClick={playMicFile}
+                disabled={uploading || isBusy}
+                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center justify-center gap-1.5 bg-white/[0.06] border border-white/12 text-white/90 rounded-[7px] text-[12px] font-medium cursor-pointer enabled:hover:bg-white/[0.11] enabled:hover:border-white/20 disabled:opacity-50 disabled:cursor-not-allowed"
+                aria-label={playLabel}
+                title={
+                  playbackState === "armed"
+                    ? "Start playing this audio file from the beginning immediately"
+                    : "Restart this audio file from the beginning"
+                }
+              >
+                <PlayGlyph />
+                <span>{pendingPlay ? "Playing…" : playLabel}</span>
+              </button>
+              {playbackState === "armed" && enabled && (
+                <p className="m-0 text-[10px] leading-[1.4] text-white/45">
+                  Armed — starts from the beginning when an app records, or click Play now.
+                </p>
+              )}
+            </div>
+          )}
 
           {sourceMenuOpen && (
             <div
