@@ -185,10 +185,11 @@ ownership or configuration handoff. The CLI uses a private Unix socket, not the 
 
 The right Tools panel uses authenticated typed host actions `egress.status`
 (`udid`) and `egress.set` (`udid`, `enabled`). The existing selected-device policy
-applies. A mutation requires resident enrollment owned by this server and runs
-under its device lock, with native policy self-check before success. It cannot
-enroll, reboot or claim a session. Existing connections and in-flight operations
-are left alone [confirmed: Gabe Debes, 2026-10-29, right-panel controls and narrowed
+applies. Status reports `{ available: false }` for unenrolled devices and devices
+outside this server's session ownership. A mutation requires resident enrollment
+owned by this server and runs under its device lock, with native policy self-check
+before success. It cannot enroll, reboot or claim a session. Existing connections
+and in-flight operations are left alone [confirmed: Gabe Debes, 2026-10-29, right-panel controls and narrowed
 egress boundary; observed: `src/egress.ts`, `src/host-actions.ts`].
 
 The server creates its owner socket and separate random authority in a private

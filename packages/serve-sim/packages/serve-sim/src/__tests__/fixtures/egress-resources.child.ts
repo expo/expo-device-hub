@@ -422,6 +422,7 @@ test("right-panel policy actions require current ownership and never enroll a de
   const enrolled = readLaunchState(udid)!;
   const page = enrolled.capabilities.egressGuard!.env!.SERVE_SIM_EGRESS_POLICY_FILE!;
   const before = readFileSync(page);
+  expect(JSON.parse((await action("egress.status")).stdout)).toEqual({ available: false });
   expect((await action("egress.set", true)).stderr).toContain("does not own");
   expect(readFileSync(page)).toEqual(before);
   writeLaunchState(udid, { ...enrolled, sessionPids: [process.pid] });
@@ -439,10 +440,12 @@ test("right-panel policy actions require current ownership and never enroll a de
   });
   const shared = readLaunchState(udid)!;
   const unchanged = readFileSync(page);
-  writeLaunchState(udid, { ...shared, sessionPids: [process.pid, process.ppid] });
-  expect((await action("egress.set", true)).stderr).toContain("another session");
-  expect((await action("egress.status")).exitCode).toBe(1);
-  expect(readFileSync(page)).toEqual(unchanged);
+  for (const sessionPids of [[process.ppid], [process.pid, process.ppid]]) {
+    writeLaunchState(udid, { ...shared, sessionPids });
+    expect(JSON.parse((await action("egress.status")).stdout)).toEqual({ available: false });
+    expect((await action("egress.set", true)).stderr).toContain("another session");
+    expect(readFileSync(page)).toEqual(unchanged);
+  }
   writeLaunchState(udid, shared);
   writeFileSync(join(work, "failing-check"), "fail");
   expect((await action("egress.set", true)).exitCode).toBe(1);
