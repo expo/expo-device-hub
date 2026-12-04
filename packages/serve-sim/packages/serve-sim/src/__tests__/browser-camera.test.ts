@@ -5,6 +5,6 @@ test("browser camera lifecycle releases tracks and rejects stale capture", async
   const { exitCode, output } = await runChildSuite("browser-camera.child.ts", {
     timeoutMs: 30_000,
   });
-  expect(output).toContain("26 pass");
+  expect(output).toContain("27 pass");
   expect(exitCode).toBe(0);
 }, 40_000);
