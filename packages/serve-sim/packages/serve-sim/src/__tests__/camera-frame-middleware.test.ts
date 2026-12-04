@@ -302,3 +302,75 @@ test("a camera action by UDID waits for an earlier action's name lookup", async 
     resolve.mockRestore();
   }
 });
+
+test("a stream switch still queued when its socket closes never runs", async () => {
+  const udid = randomUUID().toUpperCase();
+  // Models the helper: each stream selection gets a new ID, drops the frame connections of the
+  // older one, and refuses a handshake that names an older ID.
+  let selection = 0;
+  const connections = new Set<net.Socket>();
+  const chunks: Buffer[] = [];
+  const path = cameraHelperSocketFile(udid);
+  mkdirSync(dirname(path), { recursive: true });
+  paths.push(path);
+  const server = net.createServer((socket) => {
+    peers.push(socket);
+    socket.once("data", (data: Buffer) => {
+      const named = (JSON.parse(data.toString("utf8").split("\n")[0]!) as { selection?: number })
+        .selection;
+      if (named !== selection) {
+        socket.end('{"ok":false}\n');
+        return;
+      }
+      connections.add(socket);
+      socket.write('{"ok":true}\n');
+      socket.on("data", (frame: Buffer) => chunks.push(frame));
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => (release = resolve));
+  let calls = 0;
+  action.mockImplementation(async (msg: { params?: { source?: string } }) => {
+    if (++calls === 2) await slow;
+    if (msg.params?.source !== "stream") return { stdout: "", stderr: "", exitCode: 0 };
+    selection++;
+    for (const socket of connections) socket.destroy();
+    connections.clear();
+    return { stdout: JSON.stringify({ streamSelection: selection }), stderr: "", exitCode: 0 };
+  });
+
+  const sim = middleware();
+  const owner = await connect(sim);
+  const other = await connect(sim);
+  await injectStream(owner, udid, 1);
+  const switchStream = (socket: Socket, id: number) =>
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({ id, action: "camera.switch", params: { udid, source: "stream" } }),
+      ),
+      false,
+    );
+  switchStream(owner, 2);
+  switchStream(other, 1);
+  await Bun.sleep(20);
+  other.close();
+  release();
+  expect(await owner.reply((reply) => reply.id === 2)).toMatchObject({ exitCode: 0 });
+  await Bun.sleep(20);
+
+  expect(calls).toBe(2);
+  expect(selection).toBe(2);
+  const packet = frameMessage(udid, JPEG);
+  await until(() => {
+    owner.emit("message", packet, true);
+    return Buffer.concat(chunks).length >= 4 + JPEG.length;
+  });
+  expect(owner.replies.filter((reply) => "cameraStopped" in reply)).toEqual([]);
+});

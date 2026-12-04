@@ -265,7 +265,11 @@ test("an action finishing after socket close does not claim the camera", async (
 for (const closed of [false, true]) {
   test(`logs action callback failures with socket ${closed ? "closed" : "open"}`, async () => {
     const result = { stdout: "", stderr: "", exitCode: 0 };
-    const action = spyOn(hostActions, "runHostActionAsync").mockResolvedValue(result);
+    // The socket closes while its action runs; a closed socket's queued stream action never runs.
+    const action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async () => {
+      if (closed) socket.close();
+      return result;
+    });
     const log = spyOn(console, "error").mockImplementation(() => {});
     const failure = new Error("camera claim failed");
     let claimed: symbol | null | undefined;
@@ -296,7 +300,6 @@ for (const closed of [false, true]) {
         ),
         false,
       );
-      if (closed) socket.close();
       await Bun.sleep(0);
       expect(log).toHaveBeenCalledWith("serve-sim action result hook failed:", failure);
       if (closed) {
@@ -467,10 +470,11 @@ test("a closed viewer's late stream enable leaves a newer viewer's feed alone", 
       params: { udid: UDID, source: "stream" },
     });
     older.emit("message", Buffer.from(enable), false);
-    older.close();
     newer.emit("message", Buffer.from(enable), false);
     await Bun.sleep(0);
     expect(action).toHaveBeenCalledTimes(1);
+    // The older viewer closes while its enable runs. A queued one would not run at all.
+    older.close();
     finishFirst?.(result);
     await Bun.sleep(0);
     expect(action).toHaveBeenCalledTimes(2);
