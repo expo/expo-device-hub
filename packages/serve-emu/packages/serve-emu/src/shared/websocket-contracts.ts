@@ -1,5 +1,9 @@
 import { parseGesture, type Gesture } from "./control-contracts.ts";
-import type { DeviceSize } from "./api-contracts.ts";
+import {
+  type DeviceSize,
+  type MicrophoneStatus,
+  parseMicrophoneStatusResponse,
+} from "./api-contracts.ts";
 
 export type WsMessageOptions = {
   /** Set false when the sender does not need a JSON acknowledgement. */
@@ -106,4 +110,59 @@ export function isWsServerMessage(value: unknown): value is WsServerMessage {
   } catch {
     return false;
   }
+}
+
+/*
+ * `/ws/microphone`. Binary frames carry PCM: bytes 0 to 3 are the sample rate as a uint32 LE, and
+ * the rest is mono signed 16-bit LE PCM (see `encodeMicPcmFrame` in `src/mic-ws.ts`). The text
+ * frames are below.
+ */
+
+/** Client to server: ends the stream. The server replies with a `mic-status` and closes. */
+export type WsMicStopMessage = { type: "stop" };
+export type WsMicClientMessage = WsMicStopMessage;
+
+/** Why the server closed a microphone socket that it did not refuse. */
+export const WS_MIC_STOPPED_REASONS = ["replaced", "stopped", "shutdown"] as const;
+export type WsMicStoppedReason = (typeof WS_MIC_STOPPED_REASONS)[number];
+
+export type WsMicStatusMessage = { type: "mic-status"; microphone: MicrophoneStatus };
+export type WsMicStoppedMessage = { type: "mic-stopped"; reason: WsMicStoppedReason };
+export type WsMicErrorMessage = { type: "error"; error: string };
+export type WsMicServerMessage = WsMicStatusMessage | WsMicStoppedMessage | WsMicErrorMessage;
+
+export function parseWsMicClientMessage(value: unknown): WsMicClientMessage {
+  const source = record(value, "microphone WebSocket message");
+  if (source.type === "stop") return { type: "stop" };
+  throw new TypeError('microphone WebSocket message type must be "stop"');
+}
+
+export function parseWsMicClientJson(raw: string): WsMicClientMessage {
+  try {
+    return parseWsMicClientMessage(JSON.parse(raw) as unknown);
+  } catch (error) {
+    if (error instanceof SyntaxError)
+      throw new TypeError("microphone WebSocket message must be valid JSON");
+    throw error;
+  }
+}
+
+export function parseWsMicServerMessage(value: unknown): WsMicServerMessage {
+  const source = record(value, "microphone WebSocket server message");
+  if (source.type === "mic-status") {
+    const { microphone } = parseMicrophoneStatusResponse({
+      ok: true,
+      microphone: source.microphone,
+    });
+    return { type: "mic-status", microphone };
+  }
+  if (source.type === "mic-stopped") {
+    const reason = WS_MIC_STOPPED_REASONS.find((candidate) => candidate === source.reason);
+    if (!reason) throw new TypeError("unsupported microphone stop reason");
+    return { type: "mic-stopped", reason };
+  }
+  if (source.type === "error" && typeof source.error === "string") {
+    return { type: "error", error: source.error };
+  }
+  throw new TypeError("unsupported microphone WebSocket server message");
 }

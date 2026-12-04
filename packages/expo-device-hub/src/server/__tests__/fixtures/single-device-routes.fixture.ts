@@ -6,6 +6,7 @@ const platform = process.env.HUB_TEST_PLATFORM as "ios" | "android";
 const id = platform === "ios" ? "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA" : "emulator-5554";
 const token = "single-device-route-test";
 const backendRequests: Request[] = [];
+const micSockets: Array<{ serial?: string | null; request?: Request }> = [];
 const actions: string[] = [];
 let simOptions: Record<string, unknown> = {};
 
@@ -47,11 +48,19 @@ mock.module("../../../../vendor/serve-emu/dist/middleware.js", () => ({
   cameraLaunchArgs: () => [],
   seedCameraFeeds: async () => {},
   fromWsSocket: (socket: unknown) => socket,
+  fromWsMicSocket: (socket: unknown) => socket,
   SESSION_TOKEN_SUBPROTOCOL_PREFIX: "serve-emu.token.",
   createRouter: () => ({
     handleRequest: async (request: Request) => {
       backendRequests.push(request);
       return backendResponse(request, "emu");
+    },
+    authorizeUpgrade: () => true,
+    attachMicrophoneWebSocket: async (
+      _socket: unknown,
+      options: { serial?: string | null; request?: Request },
+    ) => {
+      micSockets.push(options);
     },
     stopAll: async () => {},
   }),
@@ -163,7 +172,46 @@ test("authentication remains required", async () => {
     )?.status,
   ).toBe(401);
 });
+/** Opens the Hub's microphone socket route with a fake socket, and reports how it closed. */
+function openMicSocket(query: string) {
+  const socket = {
+    closed: null as null | { code?: number },
+    on: () => {},
+    send: () => {},
+    close(code?: number) {
+      socket.closed = { code };
+    },
+  };
+  const route = "/vendor/serve-emu/ws/microphone";
+  const handler = server.webSocketHandlers[route as keyof typeof server.webSocketHandlers] as (
+    socket: unknown,
+    request: Request,
+  ) => void;
+  handler(
+    socket,
+    new Request(`http://localhost${route}${query}`, {
+      headers: { authorization: `Bearer ${token}` },
+    }),
+  );
+  return socket;
+}
+
 if (platform === "android") {
+  test("the microphone socket is pinned to the session's device", async () => {
+    micSockets.length = 0;
+    expect(openMicSocket("?device=other").closed).not.toBeNull();
+    expect(micSockets).toEqual([]);
+
+    for (const query of ["", `?device=${id}`]) {
+      expect(openMicSocket(query).closed).toBeNull();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(micSockets.map((options) => options.serial)).toEqual([id, id]);
+    expect(
+      micSockets.map((options) => new URL(options.request!.url).searchParams.get("device")),
+    ).toEqual([id, id]);
+  });
+
   test("Android backend receives a pinned default and refuses overrides and fleet actions", async () => {
     backendRequests.length = 0;
     expect((await request("/vendor/serve-emu/api/screenshot"))?.status).toBe(200);
@@ -174,6 +222,11 @@ if (platform === "android") {
     expect(backendRequests).toHaveLength(1);
   });
 } else {
+  test("the microphone socket never reaches serve-emu in an iOS session", () => {
+    micSockets.length = 0;
+    expect(openMicSocket("").closed).not.toBeNull();
+    expect(micSockets).toEqual([]);
+  });
   test("the actual serve-sim mount receives the immutable policy", () => {
     expect(simOptions.singleDevice).toBe(id);
   });

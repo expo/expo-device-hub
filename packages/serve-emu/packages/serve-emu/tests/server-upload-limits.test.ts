@@ -3,6 +3,7 @@ import { access, readFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { AppManagementError } from "../src/app-management.ts";
 import { MAX_MIC_AUDIO_UPLOAD_BYTES } from "../src/microphone.ts";
+import { MAX_MIC_WS_FRAME_BYTES } from "../src/mic-ws.ts";
 import type { StagedMultipartFile } from "../src/multipart-upload.ts";
 import type { ScrcpySession } from "../src/scrcpy.ts";
 import {
@@ -681,7 +682,9 @@ describe("server request and upload limits", () => {
 
     // The raw microphone upload limit is larger than these small file caps.
     expect(harness.options.maxRequestBodySize).toBe(MAX_MIC_AUDIO_UPLOAD_BYTES);
-    expect(harness.options.websocket?.maxPayloadLength).toBe(16 * 1024);
+    // Bun's ceiling holds the largest microphone frame. Each socket kind closes a message over
+    // its own limit with 1009: 16 KiB on the video `/ws`, 256 KiB on `/ws/microphone`.
+    expect(harness.options.websocket?.maxPayloadLength).toBe(2 * MAX_MIC_WS_FRAME_BYTES);
   });
 
   test("keeps Bun's body ceiling above the file caps when they are larger", async () => {
