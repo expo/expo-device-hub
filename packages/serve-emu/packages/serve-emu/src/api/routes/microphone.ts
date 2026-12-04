@@ -2,7 +2,9 @@ import { MicAudioError } from "../../mic-audio.ts";
 import {
   MAX_MIC_AUDIO_UPLOAD_BYTES,
   MicrophoneInputError,
+  parseMicrophoneLoopOption,
   parseMicrophonePlayOptions,
+  parseMicrophoneReplayOptions,
 } from "../../microphone.ts";
 import { ApiError } from "../api-error.ts";
 import { readBodyBytes } from "../body.ts";
@@ -47,10 +49,32 @@ export function microphoneRoutes(): ContractApiRoute<ApiDependencies>[] {
       },
     },
     {
+      method: "PATCH",
+      path: "/api/microphone/audio",
+      handler: async ({ url, deps }) => {
+        const { loop } = parseInput(() => parseMicrophoneLoopOption(url.searchParams));
+        return Response.json({
+          ok: true,
+          microphone: await callerErrors(async () => deps.setMicrophoneLoop(loop)),
+        });
+      },
+    },
+    {
       method: "DELETE",
       path: "/api/microphone/audio",
       handler: async ({ deps }) =>
         Response.json({ ok: true, microphone: deps.stopMicrophoneAudio() }),
+    },
+    {
+      method: "POST",
+      path: "/api/microphone/replay",
+      handler: async ({ url, deps }) => {
+        const options = parseInput(() => parseMicrophoneReplayOptions(url.searchParams));
+        return Response.json({
+          ok: true,
+          microphone: await callerErrors(async () => deps.replayMicrophoneAudio(options)),
+        });
+      },
     },
   ];
 }

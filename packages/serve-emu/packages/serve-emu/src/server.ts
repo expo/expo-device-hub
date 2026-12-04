@@ -324,6 +324,8 @@ const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
 
 export type ServerDependencies = {
   getHardwareEncoderError?: typeof getHardwareEncoderError;
+  /** Microphone injectors override for tests. */
+  micInjectors?: MicInjectors;
   openSession?: (options: StartEmuSessionOptions) => Promise<EmuSession>;
   openScrcpy?: (
     serial: string,
@@ -408,7 +410,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const listActiveAvds = dependencies.listRunningAvds ?? listRunningAvds;
   const availableAvds = dependencies.listAvds ?? listAvds;
   const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
-  const micInjectors = new MicInjectors();
+  const micInjectors = dependencies.micInjectors ?? new MicInjectors();
   const loadAccessibility =
     dependencies.loadAccessibility ??
     ((serial: string, signal: AbortSignal) => getAccessibilitySnapshot(serial, signal));

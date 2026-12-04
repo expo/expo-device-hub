@@ -1,6 +1,6 @@
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import { decodeMicAudio, MicAudioError, type MicPcm } from "./mic-audio.ts";
-import type { MicInjectors } from "./mic-injector.ts";
+import { type MicInjector, type MicInjectors, NoAudioClipError } from "./mic-injector.ts";
 import { HttpBodyError, readBodyLimited } from "./request-body.ts";
 import type { MicrophoneStatus } from "./shared/api-contracts.ts";
 
@@ -20,19 +20,39 @@ export class MicrophoneInputError extends Error {
   }
 }
 
+/** Reads an optional `loop=true|false` flag. */
+function parseLoopFlag(params: URLSearchParams): boolean | undefined {
+  const loop = params.get("loop");
+  if (loop === null) return undefined;
+  if (loop !== "true" && loop !== "false") {
+    throw new MicrophoneInputError("loop must be true or false");
+  }
+  return loop === "true";
+}
+
 export function parseMicrophonePlayOptions(params: URLSearchParams): {
   loop: boolean;
   label: string;
 } {
-  const loop = params.get("loop");
-  if (loop !== null && loop !== "true" && loop !== "false") {
-    throw new MicrophoneInputError("loop must be true or false");
-  }
+  const loop = parseLoopFlag(params) ?? false;
   const label = params.get("label")?.trim() || "audio";
   if (label.length > MAX_LABEL_LENGTH) {
     throw new MicrophoneInputError(`label must be at most ${MAX_LABEL_LENGTH} characters`);
   }
-  return { loop: loop === "true", label };
+  return { loop, label };
+}
+
+/** `POST /api/microphone/replay`: an optional `loop`. Without it, the loop flag stays. */
+export function parseMicrophoneReplayOptions(params: URLSearchParams): { loop?: boolean } {
+  const loop = parseLoopFlag(params);
+  return loop === undefined ? {} : { loop };
+}
+
+/** `PATCH /api/microphone/audio`: a required `loop`. */
+export function parseMicrophoneLoopOption(params: URLSearchParams): { loop: boolean } {
+  const loop = parseLoopFlag(params);
+  if (loop === undefined) throw new MicrophoneInputError("loop must be true or false");
+  return { loop };
 }
 
 /** Throws when the device cannot take injected audio. */
@@ -54,6 +74,47 @@ function playMicrophoneAudio(
 ): MicrophoneStatus {
   assertMicrophoneSupported(serial);
   return injectors.get(serial).play(pcm, options);
+}
+
+const NO_AUDIO_CLIP = "no audio clip loaded";
+
+/**
+ * Runs a change to the loaded audio file. A serial with no file gets a 409, and a serial with no
+ * injector does not get one.
+ */
+function changeMicrophoneClip(
+  injectors: MicInjectors,
+  serial: string,
+  change: (injector: MicInjector) => MicrophoneStatus,
+): MicrophoneStatus {
+  assertMicrophoneSupported(serial);
+  if (injectors.status(serial).source.kind !== "audio") {
+    throw new MicrophoneInputError(NO_AUDIO_CLIP, 409);
+  }
+  try {
+    return change(injectors.get(serial));
+  } catch (error) {
+    if (error instanceof NoAudioClipError) throw new MicrophoneInputError(error.message, 409);
+    throw error;
+  }
+}
+
+/** Plays the loaded audio file again from its start. */
+export function replayMicrophoneAudio(
+  injectors: MicInjectors,
+  serial: string,
+  options: { loop?: boolean } = {},
+): MicrophoneStatus {
+  return changeMicrophoneClip(injectors, serial, (injector) => injector.replay(options));
+}
+
+/** Changes the loop flag of the loaded audio file, without a new upload. */
+export function setMicrophoneLoop(
+  injectors: MicInjectors,
+  serial: string,
+  loop: boolean,
+): MicrophoneStatus {
+  return changeMicrophoneClip(injectors, serial, (injector) => injector.setLoop(loop));
 }
 
 /** Sends silence. The open call stays open, so the app keeps recording silence, not an error. */
@@ -101,7 +162,11 @@ const methodNotAllowed = () => new Response("method not allowed", { status: 405 
  * so a request for another path never pays for that resolve.
  */
 export function isMicrophonePath(pathname: string): boolean {
-  return pathname === "/api/microphone" || pathname === "/api/microphone/audio";
+  return (
+    pathname === "/api/microphone" ||
+    pathname === "/api/microphone/audio" ||
+    pathname === "/api/microphone/replay"
+  );
 }
 
 /**
@@ -123,7 +188,19 @@ export async function handleMicrophoneRequest(
     await injectors.syncBoot(serial);
     return respond(injectors.status(serial));
   }
-  if (request.method !== "POST" && request.method !== "DELETE") return methodNotAllowed();
+  if (url.pathname === "/api/microphone/replay") {
+    if (request.method !== "POST") return methodNotAllowed();
+    try {
+      const options = parseMicrophoneReplayOptions(url.searchParams);
+      context.beforeMutation?.();
+      return respond(replayMicrophoneAudio(injectors, serial, options));
+    } catch (error) {
+      return errorResponse(error);
+    }
+  }
+  if (request.method !== "POST" && request.method !== "PATCH" && request.method !== "DELETE") {
+    return methodNotAllowed();
+  }
 
   const operationId = context.operationId ?? injectors.beginOperation();
   try {
@@ -134,6 +211,11 @@ export async function handleMicrophoneRequest(
         throw new MicrophoneInputError("microphone request was superseded", 409);
       }
       return respond(stopMicrophoneAudio(injectors, serial));
+    }
+    if (request.method === "PATCH") {
+      const { loop } = parseMicrophoneLoopOption(url.searchParams);
+      context.beforeMutation?.();
+      return respond(setMicrophoneLoop(injectors, serial, loop));
     }
     const options = parseMicrophonePlayOptions(url.searchParams);
     assertMicrophoneSupported(serial);

@@ -477,9 +477,30 @@ export type CameraStatusResponse = ApiSuccess<{ camera: CameraStatus }>;
  */
 const MICROPHONE_STREAM_STATES = ["idle", "waiting", "starting", "streaming", "paused"] as const;
 export type MicrophoneStreamState = (typeof MICROPHONE_STREAM_STATES)[number];
+/**
+ * What the microphone plays.
+ * - `silence`: nothing.
+ * - `audio`: an uploaded file. A one-shot file stays loaded at its end with `finished: true`,
+ *   so `POST /api/microphone/replay` can play it again.
+ * - `stream`: live PCM. `sampleRate` is the input rate; the buffer holds 44.1 kHz audio.
+ */
 export type MicrophoneSourceStatus =
   | { kind: "silence" }
-  | { kind: "audio"; label: string; loop: boolean; positionMs: number; durationMs: number };
+  | {
+      kind: "audio";
+      label: string;
+      loop: boolean;
+      positionMs: number;
+      durationMs: number;
+      finished: boolean;
+    }
+  | {
+      kind: "stream";
+      label: string;
+      sampleRate: number;
+      bufferedMs: number;
+      droppedMs: number;
+    };
 export type MicrophoneStatus = {
   serial: string;
   /** False for a physical device. Only an emulator takes injected audio. */
@@ -882,8 +903,12 @@ export type ApiContractMap = {
   "/api/microphone": { GET: EndpointContract<undefined, MicrophoneStatusResponse> };
   "/api/microphone/audio": {
     POST: EndpointContract<BinaryAudioRequest, MicrophoneStatusResponse>;
+    /** `?loop=true|false` changes the loaded file's loop flag. */
+    PATCH: EndpointContract<undefined, MicrophoneStatusResponse>;
     DELETE: EndpointContract<undefined, MicrophoneStatusResponse>;
   };
+  /** Plays the loaded file again from its start. An optional `?loop=` sets its loop flag. */
+  "/api/microphone/replay": { POST: EndpointContract<undefined, MicrophoneStatusResponse> };
 };
 
 export type ApiPath = keyof ApiContractMap;
@@ -1719,14 +1744,28 @@ export function parseCameraStatusResponse(value: unknown): CameraStatusResponse 
 
 function parseMicrophoneSource(value: unknown): MicrophoneSourceStatus {
   const source = record(value, "microphone.source");
-  const kind = oneOf(source.kind, ["silence", "audio"] as const, "microphone.source.kind");
+  const kind = oneOf(
+    source.kind,
+    ["silence", "audio", "stream"] as const,
+    "microphone.source.kind",
+  );
   if (kind === "silence") return { kind };
+  if (kind === "stream") {
+    return {
+      kind,
+      label: string(source.label, "microphone.source.label"),
+      sampleRate: number(source.sampleRate, "microphone.source.sampleRate"),
+      bufferedMs: number(source.bufferedMs, "microphone.source.bufferedMs"),
+      droppedMs: number(source.droppedMs, "microphone.source.droppedMs"),
+    };
+  }
   return {
     kind,
     label: string(source.label, "microphone.source.label"),
     loop: boolean(source.loop, "microphone.source.loop"),
     positionMs: number(source.positionMs, "microphone.source.positionMs"),
     durationMs: number(source.durationMs, "microphone.source.durationMs"),
+    finished: boolean(source.finished, "microphone.source.finished"),
   };
 }
 
@@ -2322,8 +2361,10 @@ export const API_SUCCESS_PARSERS = {
   "/api/microphone": { GET: parseMicrophoneStatusResponse },
   "/api/microphone/audio": {
     POST: parseMicrophoneStatusResponse,
+    PATCH: parseMicrophoneStatusResponse,
     DELETE: parseMicrophoneStatusResponse,
   },
+  "/api/microphone/replay": { POST: parseMicrophoneStatusResponse },
 } satisfies ApiSuccessParserMap;
 
 export function parseApiSuccess<Path extends ApiPath, Method extends ApiMethod<Path>>(
