@@ -24,8 +24,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 
 ### Breaking
 
-- Remove `GET /api/screenshot`. It now returns 405, and clients must use
-  `POST /api/screenshot`.
+- Use `POST /api/screenshot` to capture an image. `GET /api/screenshot` reports
+  the supported capture options.
 
 ### Added
 
