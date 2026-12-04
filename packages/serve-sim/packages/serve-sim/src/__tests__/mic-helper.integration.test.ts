@@ -20,6 +20,7 @@ const SIMMIC_SOURCE_SILENCE = 0;
 const SIMMIC_SOURCE_FILE = 1;
 const SIMMIC_SOURCE_STREAM = 2;
 const SIMMIC_NO_START_FRAME = 0xffffffffffffffffn;
+const SIMMIC_EOF_PAD_FRAMES = 6144;
 
 const SIMMIC_HEALTH_INITIALIZED = 1 << 0;
 const SIMMIC_HEALTH_HOOKS_BOUND = 1 << 1;
@@ -533,6 +534,7 @@ describeIf("SimMicHelper integration", () => {
   let tempDir = "";
   let tone440Path = "";
   let shortTone1000Path = "";
+  let tinyTone30msPath = "";
   let twoTonePath = "";
   let corruptWavPath = "";
   let helper: ChildProcess | null = null;
@@ -542,6 +544,7 @@ describeIf("SimMicHelper integration", () => {
     tempDir = mkdtempSync(join(tmpdir(), "serve-sim-mic-test-"));
     tone440Path = join(tempDir, "tone-440-44k-mono.wav");
     shortTone1000Path = join(tempDir, "tone-1000-48k-stereo.wav");
+    tinyTone30msPath = join(tempDir, "tone-1000-30ms-48k.wav");
     twoTonePath = join(tempDir, "two-tone-1000-500-48k.wav");
     corruptWavPath = join(tempDir, "corrupt.wav");
 
@@ -559,6 +562,14 @@ describeIf("SimMicHelper integration", () => {
       freqHz: 1000,
       durationSec: 0.12,
       amplitude: 0.4,
+    });
+    // 30 ms = 1440 frames (< 1920-frame 40 ms injector priming cushion).
+    writeSineWav(tinyTone30msPath, {
+      sampleRate: 48000,
+      channels: 1,
+      freqHz: 1000,
+      durationSec: 0.03,
+      amplitude: 0.5,
     });
     writeTwoToneWav(twoTonePath, {
       sampleRate: 48000,
@@ -816,13 +827,18 @@ describeIf("SimMicHelper integration", () => {
       expect(endedStatus.playbackState).toBe("ended");
       expect(endedStatus.connected).toBe(false);
 
-      // Inspect the last 9600 frames before EOF -> must be the 500 Hz second half.
+      // Inspect the 9600 real frames immediately before the EOF zero-padding tail -> must be 500 Hz.
       const wEnd = readHeader(handle.buffer).writeFrame;
-      expect(wEnd - startFrame2).toBeGreaterThanOrEqual(12_000n);
-      const tailPcm = readRingFrames(handle.buffer, wEnd - 9600n, 9600);
+      const eofPad = BigInt(SIMMIC_EOF_PAD_FRAMES);
+      expect(wEnd - startFrame2).toBeGreaterThanOrEqual(12_000n + eofPad);
+      const tailPcm = readRingFrames(handle.buffer, wEnd - eofPad - 9600n, 9600);
       const secondHz = estimateFreqHz(tailPcm, 9600);
       expect(secondHz).toBeGreaterThan(450);
       expect(secondHz).toBeLessThan(550);
+      const padPcm = readRingFrames(handle.buffer, wEnd - eofPad, SIMMIC_EOF_PAD_FRAMES);
+      for (let i = 0; i < padPcm.length; i++) {
+        expect(padPcm[i]).toBe(0);
+      }
 
       // Explicit `action: "play"` replays the ended file from frame 0 (1000 Hz) even with no reader.
       writeLastReadNs(handle.buffer, 0n);
@@ -964,6 +980,40 @@ describeIf("SimMicHelper integration", () => {
       expect(status.source).toBe("file");
       expect(status.playbackState).toBe("ended");
       expect(status.connected).toBe(false);
+
+      // A 30 ms clip (1440 frames, shorter than the injector's 1920-frame priming cushion)
+      // must publish its real frames plus SIMMIC_EOF_PAD_FRAMES zero padding so readers clear
+      // priming and interpolation lookahead for every real sample.
+      const wBeforeTiny = readHeader(handle.buffer).writeFrame;
+      const tinySwitch = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: tinyTone30msPath,
+        loop: false,
+      });
+      expect(tinySwitch.ok).toBe(true);
+      const tinyPlay = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(tinyPlay.ok).toBe(true);
+      expect(await waitFor(() => readHeader(handle.buffer).active === 0, 2000)).toBe(true);
+
+      const hTiny = readHeader(handle.buffer);
+      expect(hTiny.startFrame).toBe(wBeforeTiny);
+      const tinyTotal = Number(hTiny.writeFrame - hTiny.startFrame);
+      expect(tinyTotal).toBe(1440 + SIMMIC_EOF_PAD_FRAMES);
+      // Verify the 40 ms priming cushion + 512-frame callback lookahead (2434 frames) is satisfied.
+      expect(tinyTotal).toBeGreaterThanOrEqual(1920 + 514);
+      const tinyPcm = readRingFrames(handle.buffer, hTiny.startFrame, 1440);
+      const tinyHz = estimateFreqHz(tinyPcm, 1440);
+      expect(tinyHz).toBeGreaterThan(940);
+      expect(tinyHz).toBeLessThan(1060);
+      const tinyPad = readRingFrames(
+        handle.buffer,
+        hTiny.startFrame + 1440n,
+        SIMMIC_EOF_PAD_FRAMES,
+      );
+      for (let i = 0; i < tinyPad.length; i++) {
+        expect(tinyPad[i]).toBe(0);
+      }
     } finally {
       await closeShm(handle);
     }
