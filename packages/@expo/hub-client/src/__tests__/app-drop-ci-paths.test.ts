@@ -7,6 +7,7 @@ const REPO = fileURLToPath(new URL("../../../../../", import.meta.url));
 const HUB_CLIENT_SRC = join(REPO, "packages/@expo/hub-client/src");
 const SERVE_SIM_SRC = join(REPO, "packages/serve-sim/packages/serve-sim/src");
 const WORKFLOW = join(REPO, ".eas/workflows/sim-test.yml");
+const SERVE_SIM_TURBO = join(REPO, "packages/serve-sim/packages/serve-sim/turbo.json");
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { recursive: true, encoding: "utf8" })
@@ -63,12 +64,37 @@ function workflowPaths(): string[] {
   return paths;
 }
 
+/** The repo-root `inputs` of a serve-sim Turborepo task, without the `$TURBO_ROOT$/` prefix. */
+function turboRootInputs(task: string): string[] {
+  const config = JSON.parse(readFileSync(SERVE_SIM_TURBO, "utf8")) as {
+    tasks: Record<string, { inputs?: string[] }>;
+  };
+  const inputs = config.tasks[task]?.inputs ?? [];
+  expect(inputs).toContain("$TURBO_DEFAULT$");
+  return inputs
+    .filter((input) => input.startsWith("$TURBO_ROOT$/"))
+    .map((input) => input.slice("$TURBO_ROOT$/".length));
+}
+
+function uncovered(files: string[], patterns: string[]): string[] {
+  const globs = patterns.map((pattern) => new Bun.Glob(pattern));
+  return files.filter((file) => !globs.some((glob) => glob.match(file)));
+}
+
 // @ref LLP 0014#when-ci-runs — a change to HubClient code that serve-sim bundles runs the serve-sim tests
 describe("serve-sim tests run when the HubClient code they bundle changes", () => {
   test("the sim-test paths cover every HubClient file that serve-sim imports", () => {
     const files = hubClientFilesInServeSim();
     expect(files).toContain("packages/@expo/hub-client/src/app-drop/upload.ts");
-    const globs = workflowPaths().map((path) => new Bun.Glob(path));
-    expect(files.filter((file) => !globs.some((glob) => glob.match(file)))).toEqual([]);
+    expect(uncovered(files, workflowPaths())).toEqual([]);
   });
+
+  // A build or typecheck cached before a change to this code would otherwise be reused.
+  test.each(["build", "typecheck"])(
+    "the serve-sim %s cache key covers every HubClient file that serve-sim imports",
+    (task) => {
+      const files = hubClientFilesInServeSim();
+      expect(uncovered(files, turboRootInputs(task))).toEqual([]);
+    },
+  );
 });

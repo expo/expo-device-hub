@@ -1,0 +1,22 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/app-drop/**",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/random-id.ts",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/transport-errors.ts"
+      ]
+    },
+    "typecheck": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/app-drop/**",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/random-id.ts",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/transport-errors.ts"
+      ]
+    }
+  }
+}
