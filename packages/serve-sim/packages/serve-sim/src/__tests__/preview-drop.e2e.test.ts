@@ -107,7 +107,8 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
         await until(
           () =>
             browser.cdp.evaluate<boolean>(
-              "document.body.textContent.includes('Drop media or a Simulator app')",
+              // #root, not body: the inline bundle <script> in body holds this text too.
+              "document.getElementById('root').textContent.includes('Drop media or a Simulator app')",
             ),
           "Preview did not show the Simulator app drop label",
         );
