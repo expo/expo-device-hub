@@ -73,7 +73,13 @@ mock.module("../../socket/client-control", () => ({
 }));
 
 type OpenOptions = { udid: string; signal: AbortSignal; onError: (message: string) => void };
-type TestSession = { label: string; start(): void; pause(): void; stop(): void };
+type TestSession = {
+  label: string;
+  start(): void;
+  pause(): void;
+  resume(): void;
+  stop(): void;
+};
 const sessionLog: string[] = [];
 const defaultOpenMic = async (_options: OpenOptions): Promise<TestSession> => ({
   label: "Test microphone",
@@ -82,6 +88,9 @@ const defaultOpenMic = async (_options: OpenOptions): Promise<TestSession> => ({
   },
   pause() {
     sessionLog.push("pause");
+  },
+  resume() {
+    sessionLog.push("resume");
   },
   stop() {
     sessionLog.push("stop");
@@ -719,6 +728,7 @@ test("Cancel during the permission prompt stops the late microphone and sends no
       sessionLog.push("start");
     },
     pause() {},
+    resume() {},
     stop() {
       sessionLog.push("stop");
     },
@@ -787,6 +797,7 @@ test("page hide cancels a pending microphone request without leaving the panel b
     label: "Late microphone",
     start() {},
     pause() {},
+    resume() {},
     stop: () => sessionLog.push("stop"),
   });
   await settle();
@@ -850,4 +861,92 @@ test("clearing an active browser microphone stops capture and switches the helpe
   expect(sessionLog).toEqual(["start", "pause", "stop"]);
   expect(primary()).toBe("Enable");
   expect(preview()).toMatchObject({ mode: "silence" });
+});
+
+test("a rejected file switch resumes the paused browser microphone when the helper kept stream", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  expect(sessionLog).toEqual(["start"]);
+
+  status = { alive: true, source: "stream", connected: true };
+  failingActions.push("mic.switch");
+  failureStderr = "could not decode audio file";
+  await pickFile("broken.wav");
+
+  expect(sessionLog).toEqual(["start", "pause", "resume"]);
+  expect(heldMic?.udid).toBe(UDID);
+  expect(preview()).toMatchObject({ mode: "browser", micName: "Test microphone" });
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual(["could not decode audio file"]);
+  expect(banners("warning")).toEqual([]);
+});
+
+test("primary button disables as Enabling once browser permission resolves and mic.enable is in flight", async () => {
+  await mount(IDLE);
+  let release!: () => void;
+  actionGates.set(
+    "mic.enable",
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  await pickBrowser();
+  await click("aria-label", "Enable");
+
+  // Permission resolved and mic.enable is in flight: Cancel is gone and Enable/Clear are disabled.
+  expect(primary()).toBe("Enable");
+  expect(find("aria-label", "Enable")?.disabled).toBe(true);
+  expect(find("aria-label", "Clear source")?.disabled).toBe(true);
+  expect(calls).toEqual([{ action: "mic.enable", params: { source: "stream", udid: UDID } }]);
+
+  release();
+  await settle();
+  expect(primary()).toBe("Disable");
+  expect(sessionLog).toEqual(["start"]);
+});
+
+test("Clear on an ended one-shot file switches the helper to silence so later polls do not restore it", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({
+    ...PLAYING,
+    playbackState: "ended",
+    loop: false,
+    connected: false,
+  });
+  expect(primary()).toBe("Enable");
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+
+  await click("aria-label", "Clear source");
+  expect(calls.at(-1)).toEqual({
+    action: "mic.switch",
+    params: { source: "silence", udid: UDID },
+  });
+  expect(preview()?.mode).toBe("silence");
+  expect(primary()).toBe("Enable");
+
+  await pollStatus(IDLE);
+  expect(preview()?.mode).toBe("silence");
+  expect(primary()).toBe("Enable");
+});
+
+test("external CLI file basename disables Loop and replays via mic.play", async () => {
+  await mount({
+    alive: true,
+    source: "file",
+    playbackState: "ended",
+    arg: "external-clip.wav",
+    loop: false,
+    connected: false,
+  });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "external-clip.wav" });
+  expect(loopButton().disabled).toBe(true);
+  expect(primary()).toBe("Enable");
+
+  await click("aria-label", "Enable");
+  expect(calls).toEqual([{ action: "mic.play", params: { udid: UDID } }]);
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("active");
 });
