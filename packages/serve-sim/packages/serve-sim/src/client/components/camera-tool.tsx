@@ -48,6 +48,11 @@ import {
 
 type CamMirror = "on" | "off";
 
+// A failed switch away from the browser camera reads the helper's source before it stops the
+// paused stream. One failed read must not end a stream the helper still uses.
+const LEAVING_BROWSER_STATUS_ATTEMPTS = 3;
+const LEAVING_BROWSER_STATUS_RETRY_MS = 250;
+
 export function CameraTool({ udid }: { udid: string }) {
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<CamSource>("placeholder");
@@ -386,7 +391,15 @@ export function CameraTool({ udid }: { udid: string }) {
             source,
           }),
         );
-        const helper = leavingBrowser ? await fetchCameraStatus() : null;
+        let helper: Awaited<ReturnType<typeof fetchCameraStatus>> = null;
+        // A failed read is not a source: retry it, and keep the paused stream until a read lands.
+        for (let attempt = 1; leavingBrowser; attempt++) {
+          helper = await fetchCameraStatus();
+          if (!current()) return;
+          if (helper || attempt >= LEAVING_BROWSER_STATUS_ATTEMPTS) break;
+          await new Promise((resolve) => setTimeout(resolve, LEAVING_BROWSER_STATUS_RETRY_MS));
+          if (!current()) return;
+        }
         if (!current()) return;
         // The host can reject a file before it reaches the helper, so the stream and its claim stay.
         if (leaving && helper?.source === "stream" && browserSessionRef.current === leaving) {

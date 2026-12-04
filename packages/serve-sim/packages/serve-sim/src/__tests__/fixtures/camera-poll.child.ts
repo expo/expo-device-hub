@@ -171,8 +171,14 @@ globals.window = {
   removeEventListener() {},
 };
 globals.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
-globals.fetch = async () =>
-  status === null ? new Response("unavailable", { status: 503 }) : Response.json(status);
+// Replies queued here answer status reads first, then reads fall back to `status`.
+const statusReplies: unknown[] = [];
+let statusReads = 0;
+globals.fetch = async () => {
+  statusReads++;
+  const reply = statusReplies.length > 0 ? statusReplies.shift() : status;
+  return reply === null ? new Response("unavailable", { status: 503 }) : Response.json(reply);
+};
 globals.setInterval = (callback: () => void) => {
   poll = callback;
   return 1;
@@ -225,6 +231,8 @@ afterEach(async () => {
   setters = 0;
   stops = 0;
   status = null;
+  statusReplies.length = 0;
+  statusReads = 0;
   hostActions.length = 0;
   hostActionParams.length = 0;
   failingActions.length = 0;
@@ -489,7 +497,11 @@ for (const order of ["status first", "list first"]) {
   });
 }
 
-async function failSwitchAwayFromBrowser(afterFailure: unknown, failedSwitches = 1) {
+async function failSwitchAwayFromBrowser(
+  afterFailure: unknown,
+  failedSwitches = 1,
+  readsAfterFailure: unknown[] = [],
+) {
   status = { alive: true, connected: true, source: "stream", mirror: "off" };
   render();
   await flush();
@@ -506,6 +518,7 @@ async function failSwitchAwayFromBrowser(afterFailure: unknown, failedSwitches =
   click("aria-label", "Choose camera source");
   await flush();
   render();
+  statusReplies.push(...readsAfterFailure);
   click("children", "Studio Display Camera");
   for (let i = 0; i < 4; i++) {
     await flush();
@@ -640,6 +653,68 @@ test("a switch the host rejects before the helper resumes the browser stream", a
   await flush();
   render();
   expect(hostActions.filter((action) => action === "camera.switch")).toHaveLength(2);
+});
+
+// Status reads that fail between retries need real time, because the retry waits on a timer.
+async function settleRetries() {
+  for (let i = 0; i < 10; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await flush();
+    render();
+  }
+}
+
+test("a failed switch retries a failed status read before it stops the browser stream", async () => {
+  const events: string[] = [];
+  openCamera = async () => ({
+    label: "Test camera",
+    start() {},
+    pause() {
+      events.push("pause");
+    },
+    resume() {
+      events.push("resume");
+    },
+    stop() {
+      events.push("stop");
+    },
+  });
+  const switches = await failSwitchAwayFromBrowser(
+    { alive: true, connected: true, source: "stream", mirror: "off" },
+    1,
+    [null],
+  );
+  await settleRetries();
+  expect(switches).toEqual(["stream", "webcam"]);
+  expect(events).toEqual(["pause", "resume"]);
+  expect(frameStops).toEqual([]);
+  expect(heldCamera).not.toBeNull();
+  expect(findProps(tree, "webcamName", "Test camera")).toBeDefined();
+});
+
+test("a failed switch stops the browser stream when every status read fails", async () => {
+  const events: string[] = [];
+  openCamera = async () => ({
+    label: "Test camera",
+    start() {},
+    pause() {
+      events.push("pause");
+    },
+    resume() {
+      events.push("resume");
+    },
+    stop() {
+      events.push("stop");
+    },
+  });
+  const switches = await failSwitchAwayFromBrowser(null);
+  const readsBefore = statusReads;
+  await settleRetries();
+  expect(switches).toEqual(["stream", "webcam"]);
+  expect(events).toEqual(["pause", "stop"]);
+  expect(heldCamera).toBeNull();
+  // The panel reads the status more than once before it gives up on the stream.
+  expect(statusReads).toBeGreaterThan(readsBefore);
 });
 
 test("a failed switch leaves a source restored by the helper alone", async () => {
