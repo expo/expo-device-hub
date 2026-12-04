@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { isLoopbackHost } from "./middleware-utils";
 
 /**
  * DNS rebinding guard. A page on another domain that resolves to this machine is same-origin in the
@@ -43,6 +44,14 @@ function hostnameOf(hostHeader: string): string | null {
 /** Empty, or a colon and a port number. */
 function isPortSuffix(suffix: string): boolean {
   return suffix === "" || /^:\d{1,5}$/.test(suffix);
+}
+
+export function isLoopbackHostHeader(
+  hostHeader: string | readonly string[] | undefined | null,
+): boolean {
+  if (typeof hostHeader !== "string") return false;
+  const hostname = hostnameOf(hostHeader);
+  return hostname !== null && isLoopbackHost(hostname);
 }
 
 export function refusedHostMessage(hostHeader: string): string {

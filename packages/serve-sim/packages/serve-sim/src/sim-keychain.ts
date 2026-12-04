@@ -296,8 +296,9 @@ export async function runKeychainOperations(
   if (!isContainerPath(container)) {
     throw new Error(`${bundleId} is not installed on ${udid}. Install the app and retry.`);
   }
-  // A closed app cannot answer, so its request is queued or withdrawn without a wait.
+  // A closed app cannot answer. Only publish if the caller explicitly allows a queue.
   const closed = !relaunch && (await isRunning(udid, bundleId)) === false;
+  if (closed && !keepQueued) return { applied: false };
   const results = await requestKeychain(container, operations, {
     timeoutMs: closed
       ? 0

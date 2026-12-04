@@ -148,7 +148,7 @@ esac
         expect(refused.stdout.toString()).toBe("");
         expect(refused.stderr.toString()).toContain("the delete was withdrawn");
         expect(refused.stderr.toString()).toContain("pass --relaunch");
-        expect(readdirSync(requests)).toEqual([]);
+        expect(existsSync(requests)).toBe(false);
 
         const queued = deleteKey("generic-password");
         expect(queued.exitCode).toBe(0);

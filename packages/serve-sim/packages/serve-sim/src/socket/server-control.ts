@@ -1,3 +1,4 @@
+import { isLoopbackHostHeader } from "../host-allowlist";
 import { messageToString, requestHost, type SseRequestHandler } from "./control-utils";
 import { isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
@@ -87,6 +88,10 @@ interface ExecChannelOptions {
   deviceName?: (udid: string) => string | undefined;
   /** Trusted initial settings from the owning middleware, never from action parameters. */
   streamSettings?: StreamSettings;
+  /** Whether the owner permits Keychain Controls for this preview. */
+  allowKeychainControls?: () => boolean;
+  /** Owning middleware policy/setup, awaited before Keychain actions. */
+  prepareKeychain?: (udid: string) => Promise<void>;
 }
 
 function wireExecSocket(
@@ -324,6 +329,15 @@ function wireExecSocket(
       send({ id, error: "Network capture is same-origin only." });
       return;
     }
+    if (
+      action.startsWith("keychain.") &&
+      (!opts.allowKeychainControls?.() ||
+        !isLoopbackHostHeader(request.headers.get("host")) ||
+        !isSameOriginRequest(upgradeAuthHeaders(request)))
+    ) {
+      send({ id, error: "Keychain Controls are available only in a local preview." });
+      return;
+    }
     if (!reserveAction(id)) return;
     let params = msg.params as Record<string, unknown> | undefined;
     try {
@@ -338,6 +352,7 @@ function wireExecSocket(
       opts.serveSimBinPath ?? "serve-sim",
       opts.streamSettings,
       opts.deviceName,
+      opts.prepareKeychain,
     )
       .then((result) => {
         try {

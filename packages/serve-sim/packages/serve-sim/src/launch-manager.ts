@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
-import { basename } from "path";
+import { basename, isAbsolute } from "path";
 import {
   capabilitiesToApply,
   capabilityDefinition,
@@ -63,7 +63,7 @@ const INSERT = "DYLD_INSERT_LIBRARIES";
 const CONFIG_VAR = "SERVE_SIM_CAPABILITIES_CONFIG";
 const TERMINATE_TIMEOUT_MS = 15_000;
 // @ref LLP 0011#boot-is-a-readiness-barrier — a just-booted iOS 27 simulator can take more than 15 s per spawn.
-const ARMING_TIMEOUT_MS = 30_000;
+const LAUNCHCTL_TIMEOUT_MS = 30_000;
 
 function releaseLaunchStateUnlocked(
   udid: string,
@@ -258,7 +258,7 @@ async function armInsert(
 ): Promise<void> {
   const desired = startupDylibs(capabilities);
   // Read the insert fresh: another tool may have changed it since any earlier snapshot.
-  const insert = await readInsert(udid, ARMING_TIMEOUT_MS);
+  const insert = await readInsert(udid, LAUNCHCTL_TIMEOUT_MS);
   const retained = withoutOurs(insert, previousStartup);
   const next = [...new Set([...retained, dylib, ...desired, ...additionalDylibs()])].join(":");
   writeManagedStartupDylibs(udid, [...previousStartup, ...desired]);
@@ -266,11 +266,11 @@ async function armInsert(
   if (configPath !== capabilityConfigPath(udid)) {
     await simctl(
       ["spawn", udid, "launchctl", "setenv", CONFIG_VAR, capabilityConfigPath(udid)],
-      ARMING_TIMEOUT_MS,
+      LAUNCHCTL_TIMEOUT_MS,
     );
   }
   if (insert !== next)
-    await simctl(["spawn", udid, "launchctl", "setenv", INSERT, next], ARMING_TIMEOUT_MS);
+    await simctl(["spawn", udid, "launchctl", "setenv", INSERT, next], LAUNCHCTL_TIMEOUT_MS);
   writeManagedStartupDylibs(udid, desired);
   armedHere.add(udid);
 }
@@ -292,16 +292,16 @@ async function snapshotCapabilityLaunch(udid: string): Promise<CapabilityLaunchS
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const startupDylibs = managedStartupDylibs(udid);
-  const insert = await readInsert(udid, ARMING_TIMEOUT_MS);
+  const insert = await readInsert(udid, LAUNCHCTL_TIMEOUT_MS);
   const configPath = (
-    await simctl(["spawn", udid, "launchctl", "getenv", CONFIG_VAR], ARMING_TIMEOUT_MS)
+    await simctl(["spawn", udid, "launchctl", "getenv", CONFIG_VAR], LAUNCHCTL_TIMEOUT_MS)
   ).trim();
   return { config, configPath, insert, startupDylibs };
 }
 
 async function restoreLaunchEnvironment(udid: string, name: string, value: string): Promise<void> {
   const update = value ? ["setenv", name, value] : ["unsetenv", name];
-  await simctl(["spawn", udid, "launchctl", ...update], ARMING_TIMEOUT_MS);
+  await simctl(["spawn", udid, "launchctl", ...update], LAUNCHCTL_TIMEOUT_MS);
 }
 
 async function restoreCapabilityLaunch(
@@ -379,7 +379,7 @@ function removeReleasedStartupSync(udid: string, previousStartup: string[]): voi
   const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
   const removed = previousStartup.filter((path) => !desired.includes(path));
   if (removed.length === 0) return;
-  const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+  const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], LAUNCHCTL_TIMEOUT_MS);
   const caller = new Set(additionalDylibs());
   const next = current
     .split(":")
@@ -431,7 +431,10 @@ export async function armCapabilityLoader(udid: string): Promise<void> {
 export function removeCapabilityLoaderSync(udid: string): void {
   try {
     simctlSync(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);
-    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+    const current = simctlSync(
+      ["spawn", udid, "launchctl", "getenv", INSERT],
+      LAUNCHCTL_TIMEOUT_MS,
+    );
     const rest = withoutOurs(current, managedStartupDylibs(udid)).join(":");
     const clear =
       rest === ""
@@ -605,6 +608,10 @@ type ConfigureOptions = {
   bundleId?: string | null;
   options?: Record<string, string>;
   enabled: boolean;
+  /** Share an existing session's setup without replacing or removing its registration. */
+  preserveForeignOwner?: boolean;
+  /** Report the retained owner before releasing the device lock. */
+  onPreservedOwner?: (pid: number) => void;
 } & EnableOptions;
 
 /**
@@ -652,10 +659,29 @@ export async function configureCapability(
     enabled,
     relaunch = true,
     ownerPid = process.pid,
+    preserveForeignOwner = false,
+    onPreservedOwner,
   }: ConfigureOptions,
 ): Promise<void> {
   const context: CapabilityContext = { udid, bundleId, options, enabled };
   await withLaunchStateLock(udid, async () => {
+    if (preserveForeignOwner) {
+      const state = readLaunchState(udid);
+      const owner = state?.capabilities[definition.name]?.ownerPid;
+      if (state && owner != null && owner !== ownerPid) {
+        // The original owner keeps its record, including when a reboot cleared launchd.
+        if (
+          enabled &&
+          !(await isCapabilityArmed(udid, definition.name, {}, simctl, {
+            preserveForeignLoader: true,
+          }))
+        ) {
+          await publishLaunchState(udid, state);
+        }
+        onPreservedOwner?.(owner);
+        return;
+      }
+    }
     if (!enabled) {
       if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
         await disableCapabilityUnlocked(udid, bundleId, definition.name, { relaunch: false });
@@ -1006,6 +1032,7 @@ export async function isCapabilityArmed(
   name: string,
   expectedEnv: Record<string, string> = {},
   read: (args: string[]) => Promise<string> = simctl,
+  { preserveForeignLoader = false }: { preserveForeignLoader?: boolean } = {},
 ): Promise<boolean> {
   const capability = readLaunchState(udid)?.capabilities[name];
   if (
@@ -1038,8 +1065,11 @@ export async function isCapabilityArmed(
   const inserts = insertEnv.split(":");
   const needsStartupInsert =
     capability.loadPhase === "startup" || capability.loadPhase === "startupAndDeferred";
-  return (
-    inserts.includes(capabilityLoaderPath()) &&
-    (!needsStartupInsert || inserts.includes(capability.dylib))
-  );
+  const hasLoader =
+    inserts.includes(capabilityLoaderPath()) ||
+    (preserveForeignLoader &&
+      inserts.some(
+        (entry) => isAbsolute(entry) && isCapabilityLoaderPath(entry) && existsSync(entry),
+      ));
+  return hasLoader && (!needsStartupInsert || inserts.includes(capability.dylib));
 }

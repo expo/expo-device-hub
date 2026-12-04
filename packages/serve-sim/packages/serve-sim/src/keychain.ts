@@ -102,7 +102,7 @@ const expoSecureStore: KeychainFormat = {
 const genericPassword: KeychainFormat = {
   service: "required",
   places: (key, options) => [withGroup({ service: options.service!, account: b64(key) }, options)],
-  // @ref LLP 0020#formats-and-the-cli — listing must match the string-account query.
+  // @ref LLP 0020#formats-the-cli-and-host-actions — listing must match the string-account query.
   keyOf(item, options) {
     if (item.service !== options.service || item.accountAsData) return null;
     if (item.accountAsData === undefined) {
@@ -215,17 +215,28 @@ function keyResult(
   return { key, status, ok, message: describeKeychainStatus(status, error) };
 }
 
+interface KeychainWriteOptions {
+  relaunch?: boolean;
+  keepQueued?: boolean;
+}
+
+const KEYCHAIN_NO_REPLY =
+  "The app’s Keychain helper did not answer. Open the app or relaunch it and retry.";
+
 export async function setKeychainValues(
   target: KeychainTarget,
   entries: [key: string, value: string][],
-  { relaunch = false }: { relaunch?: boolean } = {},
+  { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
   const operations = keychainSetOperations(target.format, entries, target.options);
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
-    keepQueued: true,
+    keepQueued,
     relaunch,
   });
-  if (!outcome.applied) return { applied: false };
+  if (!outcome.applied) {
+    if (!keepQueued) throw new Error(KEYCHAIN_NO_REPLY);
+    return { applied: false };
+  }
   return {
     applied: true,
     keys: entries.map(([key], index) => keyResult("set", key, outcome.results[index]!)),
@@ -235,17 +246,18 @@ export async function setKeychainValues(
 export async function deleteKeychainValues(
   target: KeychainTarget,
   keys: string[],
-  { relaunch = false }: { relaunch?: boolean } = {},
+  { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
   const operations = keychainDeleteOperations(target.format, keys, target.options);
   // @ref LLP 0020#running-and-closed-apps — a queued alias delete could reach an older helper.
-  const keepQueued = operations.every(({ op }) => op !== "delete-aliases");
+  const queue = keepQueued && operations.every(({ op }) => op !== "delete-aliases");
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
-    keepQueued,
+    keepQueued: queue,
     relaunch,
   });
   if (!outcome.applied) {
-    if (!keepQueued) {
+    if (!keepQueued) throw new Error(KEYCHAIN_NO_REPLY);
+    if (!queue) {
       throw new Error(
         "The Keychain helper did not answer, so the delete was withdrawn. " +
           "Open the app in an up-to-date serve-sim session and retry, or pass --relaunch in the CLI.",
@@ -259,15 +271,19 @@ export async function deleteKeychainValues(
   };
 }
 
-/** Null when the app did not answer: it is closed, or it started before the session. */
-export async function listKeychainKeys(target: KeychainTarget): Promise<string[] | null> {
+export async function listKeychainKeys(target: KeychainTarget): Promise<string[]> {
   assertKeychainRequest(target.format, [], target.options);
   const { accessGroup, service } = target.options;
   const services =
     target.format === "expo-secure-store" ? expoServices(target.options) : [service!];
   const operations = services.map((service) => ({ op: "list" as const, service, accessGroup }));
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
-  if (!outcome.applied) return null;
+  if (!outcome.applied) {
+    throw new Error(
+      `${target.bundleId} did not answer. Open it in a serve-sim session and retry; an app ` +
+        "opened before the session started needs a restart.",
+    );
+  }
   const items = outcome.results.flatMap(({ status, error, items }) => {
     if (status !== SUCCESS) {
       throw new Error(`Could not list keychain items: ${describeKeychainStatus(status, error)}.`);
