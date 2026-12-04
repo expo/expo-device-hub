@@ -3,6 +3,7 @@ import { messageToString, requestHost, type SseRequestHandler } from "./control-
 import { isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
 import type { StreamSettings } from "../stream-settings";
+import type { CapabilityController } from "../capability-session";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
 import { screenshotMetadataFromHeaders } from "../screenshot-metadata";
 import {
@@ -92,7 +93,8 @@ interface ExecChannelOptions {
   allowKeychainControls?: () => boolean;
   /** Owning middleware policy/setup, awaited before Keychain actions. */
   prepareKeychain?: (udid: string) => Promise<void>;
-  appClipboardReader?: boolean;
+  /** The owning middleware's capability sessions, for `capabilities.*`. */
+  capabilities?: CapabilityController;
 }
 
 function wireExecSocket(
@@ -100,6 +102,24 @@ function wireExecSocket(
   request: Request,
   opts: ExecChannelOptions,
 ): void {
+  // @ref LLP 0003#capability-actions — a Keychain toggle needs the same local preview as a Keychain action.
+  const canUseKeychain = () =>
+    opts.allowKeychainControls?.() === true &&
+    isLoopbackHostHeader(request.headers.get("host")) &&
+    isSameOriginRequest(upgradeAuthHeaders(request));
+  const keychainRefusal = "Keychain Controls are available only in a local preview.";
+  const sessions = opts.capabilities;
+  const capabilities: CapabilityController | undefined = sessions && {
+    ...sessions,
+    list(udid) {
+      const states = sessions.list(udid);
+      return canUseKeychain() ? states : states.filter(({ name }) => name !== "keychain");
+    },
+    async set(udid, name, enabled) {
+      if (name === "keychain" && !canUseKeychain()) throw new Error(keychainRefusal);
+      await sessions.set(udid, name, enabled);
+    },
+  };
   const subscriptions = new Map<number, { destroy: () => void }>();
   let actionsInFlight = 0;
   // A ui request spawns simctl or ax just as an action does, so both draw on the same ceiling.
@@ -330,13 +350,8 @@ function wireExecSocket(
       send({ id, error: "Network capture is same-origin only." });
       return;
     }
-    if (
-      action.startsWith("keychain.") &&
-      (!opts.allowKeychainControls?.() ||
-        !isLoopbackHostHeader(request.headers.get("host")) ||
-        !isSameOriginRequest(upgradeAuthHeaders(request)))
-    ) {
-      send({ id, error: "Keychain Controls are available only in a local preview." });
+    if (action.startsWith("keychain.") && !canUseKeychain()) {
+      send({ id, error: keychainRefusal });
       return;
     }
     if (!reserveAction(id)) return;
@@ -354,7 +369,7 @@ function wireExecSocket(
       opts.streamSettings,
       opts.deviceName,
       opts.prepareKeychain,
-      opts.appClipboardReader,
+      capabilities,
     )
       .then((result) => {
         try {

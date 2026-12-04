@@ -124,8 +124,8 @@ import {
   PasteboardUnavailableError,
   readSimPasteboardResult,
 } from "./sim-pasteboard-reader";
+import { createCapabilityController, createCapabilitySession } from "./capability-session";
 import { isCapabilityEnabled } from "./launch-manager";
-import { createCapabilitySession } from "./capability-session";
 import { keychainCapability, locateKeychainDylib } from "./sim-keychain";
 import { PasteboardCopyTimeoutError, cleanupWarningOf } from "./sim-pasteboard-copy";
 
@@ -1486,6 +1486,8 @@ export interface SimMiddlewareOptions {
   prepareForAdoption?: boolean;
   /** Base path to serve the preview at. Default: "/.sim" */
   basePath?: string;
+  /** Devices the standalone owner already opened before mounting the preview. */
+  openedDevices?: readonly string[];
   /** Pin this preview server to a specific simulator UDID. */
   device?: string;
   /** Restrict every route and control action to this simulator UDID. */
@@ -2002,11 +2004,13 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   let networkCapture = options?.networkCapture ?? false;
   let sessionConfigured = false;
   captureRuntime.setUpstream(parseCaptureProxy(options?.networkCaptureProxy));
+  const openedDevices = new Set(options?.openedDevices?.map((udid) => udid.toUpperCase()));
   const clipboardOption = options?.clipboard ?? true;
   const clipboard =
     clipboardOption === "unmanaged"
       ? null
       : createCapabilitySession(clipboardCapability, clipboardOption, {
+          openedDevices,
           // @ref LLP 0010#reading-when-simctl-pbpaste-fails — explicit Clipboard opt-out removes an existing reader.
           preserveForeignOwnerOnDisable: false,
         });
@@ -2018,19 +2022,24 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   // An embedder that cannot attest its mount leaves any existing helper with its owner.
   const keychainOption = options?.keychain ?? (allowKeychainControls() ? true : undefined);
   const keychainAvailable = locateKeychainDylib() !== null;
-  const keychainAdvertised = (udid: string, host: SimReq["headers"]["host"]) =>
-    allowKeychainControls() &&
-    isLoopbackHostHeader(host) &&
-    keychainOption !== undefined &&
-    keychainOption !== false &&
-    keychainAvailable &&
-    (keychainOption !== "unmanaged" || isCapabilityEnabled(udid, keychainCapability.name));
   const keychain =
     keychainOption === undefined ||
     keychainOption === "unmanaged" ||
     (keychainOption === true && !keychainAvailable)
       ? null
-      : createCapabilitySession(keychainCapability, keychainOption);
+      : createCapabilitySession(keychainCapability, keychainOption, { openedDevices });
+  // Open /api/events streams, which a capability choice changes without a state-file event.
+  const configListeners = new Set<() => void>();
+  const capabilities = createCapabilityController({ clipboard, keychain }, () => {
+    for (const listener of configListeners) listener();
+  });
+  const keychainAdvertised = (udid: string, host: SimReq["headers"]["host"]) =>
+    allowKeychainControls() &&
+    isLoopbackHostHeader(host) &&
+    keychainAvailable &&
+    (keychainOption === "unmanaged"
+      ? isCapabilityEnabled(udid, keychainCapability.name)
+      : keychain?.allows(udid) === true);
   const initializeCapabilities = async (udid: string, rebooted = false): Promise<void> => {
     const sessions = { clipboard, keychain };
     await Promise.all(
@@ -2993,6 +3002,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         respond(400, { ok: false, error: "No booted simulator available" });
         return;
       }
+      udid = udid.toUpperCase();
       try {
         if (bodyRead) {
           let body: Buffer | undefined;
@@ -3034,7 +3044,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         }
         const result = session
           ? await session.copyPasteboard()
-          : await readSimPasteboardResult(udid, { appReader: clipboardOption !== false });
+          : await readSimPasteboardResult(udid, { capabilities });
         respond(200, { ok: true, ...result });
       } catch (error) {
         // A failed Copy can still leave Command held; the viewer shows this beside the error.
@@ -3168,12 +3178,14 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       let watcher: FSWatcher | null = null;
       let watcherRetry: ReturnType<typeof setTimeout> | null = null;
       let heartbeat: ReturnType<typeof setInterval> | null = null;
+      let stopListening = () => {};
       req.on("close", () => {
         closed = true;
         if (debounce) clearTimeout(debounce);
         if (watcherRetry) clearTimeout(watcherRetry);
         if (heartbeat) clearInterval(heartbeat);
         watcher?.close();
+        stopListening();
       });
 
       let lastSent = await computeConfig();
@@ -3198,6 +3210,8 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           sendIfChanged();
         }, 150);
       };
+      configListeners.add(onFsEvent);
+      stopListening = () => configListeners.delete(onFsEvent);
 
       const ensureWatcher = () => {
         if (closed || res.writableEnded || watcher || watcherRetry) return;
@@ -3489,7 +3503,6 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     execToken,
     streamSettings,
     allowKeychainControls,
-    appClipboardReader: clipboardOption !== false,
     prepareKeychain: async (udid) => {
       if (keychainOption === false) {
         throw new Error("The keychain capability is off on this server.");
@@ -3537,6 +3550,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return policy ?? undefined;
     },
     deviceName: bootedDeviceName,
+    capabilities,
     onActionResult: (action, params, result) => recordActionEvent(action, params, result),
     onSseRequest(path, websocketRequest) {
       const url = new URL(path, websocketRequest.url);
@@ -3670,6 +3684,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       );
     }
     signal?.throwIfAborted();
+    if (selectedDevice) openedDevices.add(selectedDevice.toUpperCase());
     awaitingAdoption = false;
     configuringSession = false;
   };
