@@ -579,7 +579,10 @@ test("cancels a file drop outside the panel, so the page does not open the file"
     browser.document.body.dispatchEvent(event);
     return { prevented: event.defaultPrevented, dropEffect: dataTransfer.dropEffect };
   };
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
