@@ -45,7 +45,7 @@ for (const app of PASTEBOARD_TEST_APPS) {
 
     afterAll(() => {
       session?.unsubscribe();
-    }, 60_000);
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     // vmmap refuses to examine Safari, so this runs on our own app. The
     // answer assertions below prove the load either way; this one proves it
