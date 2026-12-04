@@ -492,6 +492,11 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("a legacy bundle-id argument with --webcam fails and enables nothing", () => {
+    cli(["disable"]);
+    expect(() => cli(["dev.example.legacy", "--webcam"])).toThrow();
+    expect(isCapabilityEnabled(udid!, "camera")).toBe(false);
+  }, 60_000);
   test("an unknown word or a bare file name does not enable the camera", () => {
     cli(["disable"]);
     expect(() => cli(["enabel", "--file", red])).toThrow();

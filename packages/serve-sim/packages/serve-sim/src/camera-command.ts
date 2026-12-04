@@ -101,6 +101,9 @@ mirroring never restart apps or change camera permissions. Disable stops the
 feed: apps keep their cameras and see an interrupted capture session until the
 next enable. Without a session, disable also removes the camera.
 
+The old form \`camera <bundle-id>\` is deprecated: it ignores the bundle id and
+enables the camera for all apps. With --webcam it fails; use \`camera enable --webcam\`.
+
 Source options (pick one; default is placeholder):
   -f, --file <path>          Image or video file (kind auto-detected)
       --webcam [name]        Live host webcam (default: built-in front camera)
@@ -279,6 +282,17 @@ Examples:
     );
     process.exit(1);
   }
+  // The old form named one app. A webcam is real camera data, so do not quietly send it
+  // to every app. The placeholder and a file are synthetic, so they only get a notice
+  // (below, once the enable goes ahead). Both go to stderr so --quiet JSON stays valid.
+  if (legacyBundleId && webcam) {
+    console.error(
+      `\`serve-sim camera <bundle-id>\` is deprecated: the camera is device-wide now, so ` +
+        `'${filtered[0]}' would send the webcam to all apps. Nothing was enabled. To use the ` +
+        "webcam in all apps, run `serve-sim camera enable --webcam [-d udid]`.",
+    );
+    process.exit(1);
+  }
 
   try {
     validatedAdditionalDylibs();
@@ -316,6 +330,12 @@ Examples:
   } catch (e: any) {
     console.error(e?.message ?? String(e));
     process.exit(1);
+  }
+  if (legacyBundleId) {
+    console.error(
+      `Ignoring bundle id '${filtered[0]}': \`serve-sim camera <bundle-id>\` is deprecated, and ` +
+        "the camera is enabled for all apps. Use `serve-sim camera enable`.",
+    );
   }
   const wasStreaming = isHelperAlive(udid);
   try {

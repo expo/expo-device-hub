@@ -112,6 +112,28 @@ describe("camera CLI argument validation", () => {
     expect(stderr.join("\n")).toContain("Unknown camera command");
   });
 
+  test("a legacy bundle id with --webcam fails and does not enable the camera", async () => {
+    for (const quiet of [false, true]) {
+      expect(await runCamera(["com.example.app", "--webcam"], quiet)).toBe(1);
+      const err = stderr.join("\n");
+      expect(err).toContain("device-wide");
+      expect(err).toContain("serve-sim camera enable --webcam [-d udid]");
+      expect(stdout).toEqual([]);
+    }
+  });
+
+  test("a legacy bundle id without --webcam notes on stderr that it is ignored", async () => {
+    // The unit run registers no capabilities, so the enable fails right after the notice.
+    for (const quiet of [false, true]) {
+      expect(await runCamera(["com.example.app"], quiet)).toBe(1);
+      const err = stderr.join("\n");
+      expect(err).toContain("Ignoring bundle id 'com.example.app'");
+      expect(err).toContain("all apps");
+      expect(err).toContain("Unknown capability 'camera'");
+      expect(stdout).toEqual([]);
+    }
+  });
+
   test("rejects --file and --webcam together", async () => {
     const img = join(scratch, "red.png");
     writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
