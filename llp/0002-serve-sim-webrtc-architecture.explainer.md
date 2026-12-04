@@ -440,7 +440,7 @@ the final close reason.
 
 ## Browser playback permission
 
-Duo presents recovery in a compact rounded card over a transparent stage, keeping the model and its video texture sources mounted [observed: playback overlay in `simulator-view.tsx`].
+Duo presents recovery in a translucent card, keeping the model visible and its video texture sources mounted [observed: playback overlay in `simulator-view.tsx`].
 
 Safari can reject autoplay because of its website preference or the viewer's Low Power Mode. The preview observes the owned video's play promise and pause/playing events, then presents a Start live view control above the Simulator input layer. Its click calls `video.play()` synchronously and never becomes a device touch. Connection errors take priority over the playback prompt. A rejected retry retains the control; a retired video's late promise cannot alter the new view [observed: `src/client/simulator/video-playback.ts`, `src/client/simulator/simulator-view.tsx`].
 

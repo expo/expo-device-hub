@@ -33,6 +33,7 @@ const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2
 // the surface's overflow:hidden clip (see canvasStyle below). ~0.4% covers a
 // 1px seam at any window size while cropping only a sub-pixel of content.
 const CANVAS_SEAM_OVERSHOOT = 1.004;
+const DUO_PLAYBACK_CARD_PADDING = "clamp(8px, 5%, 24px)";
 
 const WS_MSG_TOUCH = 0x03;
 const WS_MSG_BUTTON = 0x04;
@@ -1008,7 +1009,7 @@ export function SimulatorView({
           ...overlayStyle,
           zIndex: 3,
           background: playbackOverlayTarget ? "transparent" : overlayStyle.background,
-          padding: playbackOverlayTarget ? 24 : undefined,
+          padding: playbackOverlayTarget ? DUO_PLAYBACK_CARD_PADDING : undefined,
           boxSizing: "border-box",
           pointerEvents: "auto",
         }}
@@ -1021,9 +1022,12 @@ export function SimulatorView({
             gap: 12,
             ...(playbackOverlayTarget && {
               maxWidth: 320,
-              padding: 24,
+              maxHeight: "100%",
+              overflowY: "auto",
+              boxSizing: "border-box",
+              padding: DUO_PLAYBACK_CARD_PADDING,
               borderRadius: 16,
-              background: "rgba(0,0,0,0.9)",
+              background: "rgba(0,0,0,0.72)",
               boxShadow: "0 8px 32px rgba(0,0,0,0.3)",
               textAlign: "center",
             }),
