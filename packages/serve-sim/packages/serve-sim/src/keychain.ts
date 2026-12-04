@@ -38,14 +38,20 @@ export const KEYCHAIN_FORMATS = [
   "expo-secure-store",
   "generic-password",
   "react-native-keychain",
+  "keychain-access",
 ] as const;
 export type KeychainFormatName = (typeof KEYCHAIN_FORMATS)[number];
 
 export interface KeychainFormatOptions {
-  /** expo-secure-store: its `keychainService` option. generic-password: the item's service. */
+  /**
+   * expo-secure-store: its `keychainService` option. generic-password: the item's service.
+   * keychain-access: `Keychain(service:)`, the bundle ID when omitted.
+   */
   service?: string;
   /** react-native-keychain: the username stored with each password; empty when omitted. */
   username?: string;
+  /** The app, from the target: keychain-access uses it when no service is given. */
+  bundleId?: string;
   accessGroup?: string;
   accessible?: KeychainAccessible;
 }
@@ -110,19 +116,48 @@ const expoSecureStore: KeychainFormat = {
   },
 };
 
+/** The key as a string account in one service, as most Swift and Objective-C wrappers store it. */
+function accountInService(
+  serviceOf: (options: KeychainFormatOptions) => string,
+  formatLabel: string,
+): Pick<KeychainFormat, "places" | "keyOf"> {
+  return {
+    places: (key, options) => [
+      withGroup({ service: serviceOf(options), account: b64(key) }, options),
+    ],
+    // @ref LLP 0020#formats-the-cli-and-host-actions — list the string accounts mutations target.
+    keyOf(item, options) {
+      if (item.service !== serviceOf(options) || item.accountAsData) return null;
+      if (item.accountAsData === undefined) {
+        throw new Error(
+          `Reopen the app in an up-to-date serve-sim session to list ${formatLabel} keys.`,
+        );
+      }
+      return fromB64(item.account);
+    },
+  };
+}
+
 const genericPassword: KeychainFormat = {
   service: "required",
-  places: (key, options) => [withGroup({ service: options.service!, account: b64(key) }, options)],
-  // @ref LLP 0020#formats-the-cli-and-host-actions — listing must match the string-account query.
-  keyOf(item, options) {
-    if (item.service !== options.service || item.accountAsData) return null;
-    if (item.accountAsData === undefined) {
-      throw new Error(
-        "Reopen the app in an up-to-date serve-sim session to list generic-password keys.",
-      );
-    }
-    return fromB64(item.account);
-  },
+  ...accountInService((options) => options.service!, "generic-password"),
+  defaultAccessible: "afterFirstUnlock",
+  checkKey: nonEmpty,
+};
+
+function keychainAccessService(options: KeychainFormatOptions): string {
+  const service = options.service ?? options.bundleId;
+  if (!service)
+    throw new Error("The keychain-access format needs a service or the app's bundle ID.");
+  return service;
+}
+
+// Mirrors KeychainAccess's Keychain.swift (v4.2.2): `Keychain(service:)` stores the key as a string
+// account in the service, and `Keychain()` uses the bundle ID. A set updates an existing item or
+// adds one, and `allKeys()` lists the accounts in the service.
+const keychainAccess: KeychainFormat = {
+  service: "optional",
+  ...accountInService(keychainAccessService, "KeychainAccess"),
   defaultAccessible: "afterFirstUnlock",
   checkKey: nonEmpty,
 };
@@ -147,6 +182,7 @@ const FORMATS: Record<KeychainFormatName, KeychainFormat> = {
   "expo-secure-store": expoSecureStore,
   "generic-password": genericPassword,
   "react-native-keychain": reactNativeKeychain,
+  "keychain-access": keychainAccess,
 };
 
 /** Refuses keys and options the format cannot store, before any request leaves. */
@@ -229,7 +265,8 @@ export interface KeychainTarget {
   udid: string;
   bundleId: string;
   format: KeychainFormatName;
-  options: KeychainFormatOptions;
+  /** The format's options; the bundle ID comes from the target. */
+  options: Omit<KeychainFormatOptions, "bundleId">;
 }
 
 export interface KeychainKeyResult {
@@ -244,6 +281,11 @@ export interface KeychainKeyResult {
 export type KeychainWriteSummary =
   | { applied: true; keys: KeychainKeyResult[] }
   | { applied: false };
+
+const formatOptions = (target: KeychainTarget): KeychainFormatOptions => ({
+  ...target.options,
+  bundleId: target.bundleId,
+});
 
 function keyResult(
   verb: "set" | "delete",
@@ -267,7 +309,7 @@ export async function setKeychainValues(
   entries: [key: string, value: string][],
   { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
-  const operations = keychainSetOperations(target.format, entries, target.options);
+  const operations = keychainSetOperations(target.format, entries, formatOptions(target));
   // @ref LLP 0020#running-and-closed-apps — an older helper cannot apply a clear-set.
   const queue = keepQueued && operations.every(({ op }) => op === "set");
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
@@ -295,7 +337,7 @@ export async function deleteKeychainValues(
   keys: string[],
   { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
-  const operations = keychainDeleteOperations(target.format, keys, target.options);
+  const operations = keychainDeleteOperations(target.format, keys, formatOptions(target));
   // @ref LLP 0020#running-and-closed-apps — alias and service deletes require a helper reply.
   const queue = keepQueued && operations.every(({ op }) => op === "delete");
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
@@ -319,10 +361,13 @@ export async function deleteKeychainValues(
 }
 
 export async function listKeychainKeys(target: KeychainTarget): Promise<string[]> {
-  assertKeychainRequest(target.format, [], target.options);
-  const { accessGroup, service } = target.options;
+  const options = formatOptions(target);
+  assertKeychainRequest(target.format, [], options);
+  const { accessGroup, service } = options;
   const services =
-    target.format === "expo-secure-store" ? expoServices(target.options) : [service!];
+    target.format === "expo-secure-store"
+      ? expoServices(options)
+      : [target.format === "keychain-access" ? keychainAccessService(options) : service];
   const operations = services.map((service) => ({ op: "list" as const, service, accessGroup }));
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
   if (!outcome.applied) {
@@ -337,5 +382,5 @@ export async function listKeychainKeys(target: KeychainTarget): Promise<string[]
     }
     return items ?? [];
   });
-  return keychainKeys(target.format, items, target.options);
+  return keychainKeys(target.format, items, options);
 }

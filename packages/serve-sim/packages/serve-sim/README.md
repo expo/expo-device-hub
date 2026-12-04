@@ -333,9 +333,9 @@ serve-sim keychain delete com.example.app refreshToken
 ```
 
 - A running app can apply the change immediately. Expo SecureStore sets and Generic password
-  sets and deletes can wait up to an hour for a closed app to open. SecureStore deletes and
-  React Native Keychain sets and deletes need a reply from the helper. Open the app or use
-  `--relaunch` to restart it and wait for the reply.
+  or KeychainAccess sets and deletes can wait up to an hour for a closed app to open. SecureStore
+  deletes and React Native Keychain sets and deletes need a reply from the helper. Open the app
+  or use `--relaunch` to restart it and wait for the reply.
   Early native launch callbacks can read before the write; an app that caches that read needs
   another restart after acknowledgement.
 - `--service` matches SecureStore's `keychainService` option, and `--access-group` its `accessGroup`.
@@ -346,6 +346,9 @@ serve-sim keychain delete com.example.app refreshToken
   - `react-native-keychain [--username <name>]`: the key is the service that
     `getGenericPassword({ service })` reads, and the value is its password. Use the bundle ID for
     the library's default service. A set replaces the service's credential, as the library does.
+  - `keychain-access [--service <name>]`: KeychainAccess's `Keychain(service:)`; the key becomes the
+    account. Without `--service`, the bundle ID, as `Keychain()` uses. Only non-synchronizable
+    items are supported; an existing iCloud-synchronizable item is not replaced.
 - The app must run in a serve-sim session, with the default `keychain` capability, and must have
   an `application-identifier` entitlement. Xcode and EAS simulator builds have one.
 - Biometric-protected items are not supported. Values passed as `key=value` arguments are
