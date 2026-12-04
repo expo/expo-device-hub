@@ -2,6 +2,7 @@
 #import "SimCamFakes.h"
 #import "SimCamFrameSource.h"
 #import "SimCamLog.h"
+#import "SimCamMovieOutput.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -66,6 +67,10 @@ static BOOL SwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
         method_exchangeImplementations(o, s);
     }
     return YES;
+}
+
+BOOL SimCamSwizzleInstanceMethod(Class cls, SEL orig, SEL swiz) {
+    return SwizzleInstanceMethod(cls, orig, swiz);
 }
 
 #pragma mark - NSNotificationCenter swizzle (suppress AVF runtime error)
@@ -213,6 +218,12 @@ static NSError *SimCamInterruptedError(void) {
     if (SimCamIsFakeInput(self)) return @[];
     return [self simcam_ports];
 }
+// AVFoundation reads this when it prices a session's movie outputs, and a fake input has no
+// internal state behind it.
+- (CMTime)simcam_videoMinFrameDurationOverride {
+    if (SimCamIsFakeInput(self)) return kCMTimeInvalid;
+    return [self simcam_videoMinFrameDurationOverride];
+}
 @end
 
 #pragma mark - AVCaptureSession swizzles
@@ -281,6 +292,9 @@ static BOOL SimCamOutputAttachedToFakeSession(AVCaptureOutput *output) {
     if (!output) return NO;
     return [objc_getAssociatedObject(output, &kSimCamOutputAttachedToFakeSessionKey) boolValue];
 }
+BOOL SimCamOutputIsOnFakeSession(AVCaptureOutput *output) {
+    return SimCamOutputAttachedToFakeSession(output);
+}
 static void SimCamRefreshAttachedOutputInputsForSession(AVCaptureSession *s) {
     AVCaptureInput *input = SimCamFirstFakeInputForSession(s);
     for (AVCaptureOutput *output in SimCamSessionTrackedOutputs(s)) {
@@ -294,6 +308,7 @@ static char kSimCamSessionConfigSidesKey;
 static char kSimCamSessionPendingLayersKey;
 static char kSimCamOutputAddedWithoutConnectionsKey;
 static char kSimCamSessionFakeRunKey;
+static char kSimCamSessionCommittedCameraKey;
 
 @interface AVCaptureSession (SimCamOriginals)
 - (NSArray<AVCaptureInput *> *)simcam_inputs;
@@ -311,6 +326,12 @@ BOOL SimCamOutputSessionIsRunning(AVCaptureOutput *output) {
         [session simcam_isRunning];
 }
 
+BOOL SimCamOutputSessionHasCommittedCamera(AVCaptureOutput *output) {
+    AVCaptureSession *session = [objc_getAssociatedObject(output, &kSimCamOutputSessionKey) target];
+    if (!session) return NO;
+    return [objc_getAssociatedObject(session, &kSimCamSessionCommittedCameraKey) boolValue];
+}
+
 // Blocks nest and a fake input can land inside one, so each commit pops its own begin's side.
 static NSMutableArray<NSNumber *> *SimCamConfigSides(id session) {
     NSMutableArray<NSNumber *> *sides =
@@ -321,6 +342,15 @@ static NSMutableArray<NSNumber *> *SimCamConfigSides(id session) {
             OBJC_ASSOCIATION_RETAIN);
     }
     return sides;
+}
+
+// @ref LLP 0007.000#movie-recording — a camera swap inside one configuration does not end a movie.
+// A recording reads this from its own queue. An added camera counts at once; a removed one counts
+// only when no configuration is open, or at the outermost commit, as AVFoundation applies it.
+static void SimCamPublishSessionCamera(AVCaptureSession *session, BOOL onlyOutsideConfig) {
+    if (onlyOutsideConfig && SimCamConfigSides(session).count > 0) return;
+    objc_setAssociatedObject(session, &kSimCamSessionCommittedCameraKey,
+        SimCamSessionHasFakeCamera(session) ? @YES : nil, OBJC_ASSOCIATION_RETAIN);
 }
 
 static void SimCamPushConfigSide(id session, BOOL native) {
@@ -488,6 +518,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         SimCamSetPosition(self, p);
         SimCamMarkCameraInUse();
         SimCamMarkSessionUsingFakeCamera(self, YES);
+        SimCamPublishSessionCamera(self, NO);
         [self simcam_takeBackHandedOverOutputs];
         NSMutableArray *tracked = SimCamSessionTrackedInputs(self);
         if (![tracked containsObject:input]) [tracked addObject:input];
@@ -517,6 +548,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         SimCamSetPosition(self, p);
         SimCamMarkCameraInUse();
         SimCamMarkSessionUsingFakeCamera(self, YES);
+        SimCamPublishSessionCamera(self, NO);
         [self simcam_takeBackHandedOverOutputs];
         NSMutableArray *tracked = SimCamSessionTrackedInputs(self);
         if (![tracked containsObject:input]) [tracked addObject:input];
@@ -541,6 +573,7 @@ static void SimCamWithNativeSession(void (^block)(void)) {
         if (tracked.count == 0) {
             SimCamMarkSessionUsingFakeCamera(self, NO);
             SimCamTrackRunningFakeSession(self, NO);
+            SimCamPublishSessionCamera(self, YES);
         }
         simcam_log(@"removeInput: fake input — untracked (count=%lu)",
             (unsigned long)tracked.count);
@@ -573,7 +606,8 @@ static void SimCamWithNativeSession(void (^block)(void)) {
 - (void)simcam_takeBackHandedOverOutputs {
     for (AVCaptureOutput *output in [[self simcam_outputs] copy]) {
         if (![output isKindOfClass:[AVCaptureVideoDataOutput class]] &&
-            ![output isKindOfClass:[AVCapturePhotoOutput class]]) continue;
+            ![output isKindOfClass:[AVCapturePhotoOutput class]] &&
+            ![output isKindOfClass:[AVCaptureMovieFileOutput class]]) continue;
         SimCamWithNativeSession(^{ [self simcam_removeOutput:output]; });
         if ([objc_getAssociatedObject(output, &kSimCamOutputAddedWithoutConnectionsKey) boolValue])
             [self addOutputWithNoConnections:output];
@@ -646,7 +680,9 @@ static void SimCamWithNativeSession(void (^block)(void)) {
     simcam_log(@"beginConfiguration intercepted (session=%p)", self);
 }
 - (void)simcam_commitConfiguration {
-    if (SimCamPopConfigSideWasNative(self)) {
+    BOOL native = SimCamPopConfigSideWasNative(self);
+    SimCamPublishSessionCamera(self, YES);
+    if (native) {
         SimCamWithNativeSession(^{ [self simcam_commitConfiguration]; });
         return;
     }
@@ -1369,6 +1405,8 @@ void SimCamInstallSwizzles(void) {
         @selector(simcam_initWithDevice:error:));
     SwizzleInstanceMethod(input, @selector(device), @selector(simcam_device));
     SwizzleInstanceMethod(input, @selector(ports), @selector(simcam_ports));
+    SwizzleInstanceMethod(input, @selector(videoMinFrameDurationOverride),
+        @selector(simcam_videoMinFrameDurationOverride));
 
     Class sess = [AVCaptureSession class];
     SwizzleInstanceMethod(sess, @selector(addInput:), @selector(simcam_addInput:));
@@ -1486,6 +1524,7 @@ void SimCamInstallSwizzles(void) {
 
     SimCamInstallRotationCoordinatorSwizzles();
     SimCamInstallPickerSwizzles();
+    SimCamInstallMovieOutputSwizzles();
 }
 
 #pragma mark - AVCaptureDeviceRotationCoordinator swizzle (iOS 17+)

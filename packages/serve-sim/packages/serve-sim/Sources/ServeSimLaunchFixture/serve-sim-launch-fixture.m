@@ -7,6 +7,7 @@
 #import <CoreMotion/CoreMotion.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
+#include <notify.h>
 
 static void Record(NSString *kind, NSString *detail) {
   NSArray<NSString *> *dirs =
@@ -434,6 +435,86 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 }
 @end
 
+// Reads a finished movie back the way a player shows it: the track's stored size, and a frame with
+// the track transform applied.
+@interface MovieRecorder : NSObject <AVCaptureFileOutputRecordingDelegate>
+// Called on the main queue, so a test mode can act on the recording once it starts or pauses.
+@property(nonatomic, copy) void (^onStart)(void);
+@property(nonatomic, copy) void (^onPause)(void);
+// Prefixes this recorder's records, so a test can tell two recordings apart.
+@property(nonatomic, copy) NSString *tag;
+@end
+
+@implementation MovieRecorder
+- (NSString *)tagged:(NSString *)detail {
+  return self.tag ? [NSString stringWithFormat:@"%@ %@", self.tag, detail] : detail;
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didStartRecordingToOutputFileAtURL:(NSURL *)fileURL
+                       fromConnections:(NSArray<AVCaptureConnection *> *)connections {
+  Record(@"movie", [self tagged:@"started"]);
+  if (self.onStart) dispatch_async(dispatch_get_main_queue(), self.onStart);
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didPauseRecordingToOutputFileAtURL:(NSURL *)fileURL
+                       fromConnections:(NSArray<AVCaptureConnection *> *)connections {
+  Record(@"movie", @"paused");
+  if (self.onPause) dispatch_async(dispatch_get_main_queue(), self.onPause);
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
+                        fromConnections:(NSArray<AVCaptureConnection *> *)connections
+                                  error:(NSError *)error {
+  BOOL ok = error == nil || [error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] boolValue];
+  Record(@"movie", [self tagged:[NSString stringWithFormat:@"finished ok=%d error=%ld", ok,
+      (long)error.code]]);
+  NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:outputFileURL.path error:NULL][NSFileSize];
+  Record(@"movie-size", [self tagged:[NSString stringWithFormat:@"%lld", size.longLongValue]]);
+  if (!ok) return;
+  AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outputFileURL options:nil];
+  AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+  Record(@"movie-raw", [self tagged:[NSString stringWithFormat:@"%.0fx%.0f", track.naturalSize.width,
+      track.naturalSize.height]]);
+  Record(@"movie-duration", CMTimeGetSeconds(asset.duration) >= 0.5 ? @"long" : @"short");
+  // How many frames the movie holds and over how long, so a test can see dropped frames.
+  AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:NULL];
+  AVAssetReaderTrackOutput *samples = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track
+                                                                                outputSettings:nil];
+  if (reader && [reader canAddOutput:samples]) {
+    [reader addOutput:samples];
+    long frames = 0;
+    if ([reader startReading]) {
+      for (CMSampleBufferRef sample; (sample = [samples copyNextSampleBuffer]); CFRelease(sample)) {
+        if (CMSampleBufferGetNumSamples(sample) > 0) frames++;
+      }
+    }
+    Record(@"movie-frames", [self tagged:[NSString stringWithFormat:@"%ld %.2f", frames,
+        CMTimeGetSeconds(track.timeRange.duration)]]);
+  }
+  AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+  generator.appliesPreferredTrackTransform = YES;
+  NSError *frameError = nil;
+  CGImageRef frame = [generator copyCGImageAtTime:CMTimeMake(1, 4) actualTime:NULL error:&frameError];
+  if (!frame) {
+    Record(@"movie-quad", [NSString stringWithFormat:@"error %ld", (long)frameError.code]);
+    return;
+  }
+  Record(@"movie-quad", [NSString stringWithFormat:@"%zux%zu %@", CGImageGetWidth(frame),
+      CGImageGetHeight(frame), ImageQuadrants(frame)]);
+  CGImageRelease(frame);
+  // The last frame, so a test can see a source change that happened during the recording.
+  CGImageRef last = [generator copyCGImageAtTime:CMTimeSubtract(asset.duration, CMTimeMake(1, 10))
+                                      actualTime:NULL
+                                           error:NULL];
+  if (!last) return;
+  Record(@"movie-end", ImageQuadrants(last));
+  CGImageRelease(last);
+}
+@end
+
 @interface RunningChangeCounter : NSObject
 @property(nonatomic) int changes;
 @end
@@ -526,6 +607,9 @@ static void RecordCameraDiscovery(void) {
 @property(nonatomic, strong) AVCapturePhotoOutput *photoOutput;
 @property(nonatomic, strong) PhotoRecorder *photoRecorder;
 @property(nonatomic) BOOL photoTaken;
+@property(nonatomic, strong) AVCaptureMovieFileOutput *movieOutput;
+@property(nonatomic, strong) MovieRecorder *movieRecorder;
+@property(nonatomic, strong) MovieRecorder *nextMovieRecorder;
 @property(nonatomic, strong) AVCaptureDeviceInput *currentInput;
 @property(nonatomic) BOOL switchedToFront;
 @property(nonatomic, strong) NSTimer *previewWatchTimer;
@@ -736,6 +820,17 @@ static void RecordCameraDiscovery(void) {
     Record(@"camera", error.localizedDescription ?: @"input refused");
     return;
   }
+  if ([arguments containsObject:@"-ServeSimFixtureMovieCameraLast"]) {
+    // A microphone, then a movie output, then the camera. The session is AVFoundation's until the
+    // camera joins.
+    AVCaptureDevice *mic = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    AVCaptureDeviceInput *micInput = mic ? [AVCaptureDeviceInput deviceInputWithDevice:mic error:NULL] : nil;
+    if (micInput && [session canAddInput:micInput]) [session addInput:micInput];
+    Record(@"mic-input", micInput ? @"added" : @"none");
+    self.movieOutput = [AVCaptureMovieFileOutput new];
+    self.movieRecorder = [MovieRecorder new];
+    [session addOutput:self.movieOutput];
+  }
   [session addInput:input];
   self.currentInput = input;
   AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
@@ -757,11 +852,17 @@ static void RecordCameraDiscovery(void) {
     self.photoRecorder = [PhotoRecorder new];
     [session addOutput:self.photoOutput];
   }
+  if (!self.movieOutput && [NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureMovie"]) {
+    self.movieOutput = [AVCaptureMovieFileOutput new];
+    self.movieRecorder = [MovieRecorder new];
+    [session addOutput:self.movieOutput];
+  }
   NSString *angle = FixtureArgument(@"-ServeSimFixtureAngle");
   if (angle) {
     if (@available(iOS 17.0, *)) {
       [output connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = angle.doubleValue;
       [self.photoOutput connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = angle.doubleValue;
+      [self.movieOutput connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = angle.doubleValue;
     }
   }
 
@@ -809,6 +910,13 @@ static void RecordCameraDiscovery(void) {
     [self.slowOutput setSampleBufferDelegate:self.slowRecorder
                                        queue:dispatch_queue_create("fixture.slow-frames", DISPATCH_QUEUE_SERIAL)];
     [session addOutput:self.slowOutput];
+    // -ServeSimFixtureAngle turns the slow output too, so it shares a frame pool with the others.
+    NSString *slowAngle = FixtureArgument(@"-ServeSimFixtureAngle");
+    if (slowAngle) {
+      if (@available(iOS 17.0, *)) {
+        [self.slowOutput connectionWithMediaType:AVMediaTypeVideo].videoRotationAngle = slowAngle.doubleValue;
+      }
+    }
     __block id lastContents = nil;
     __block NSInteger ticks = 0;
     __block NSInteger lastSlow = 0;
@@ -880,6 +988,16 @@ static void RecordCameraDiscovery(void) {
   if (self.photoOutput && !self.photoTaken) {
     self.photoTaken = YES;
     [self.photoOutput capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self.photoRecorder];
+  }
+  if (self.movieOutput && !self.movieOutput.recording) {
+    AVCaptureMovieFileOutput *movie = self.movieOutput;
+    self.movieOutput = nil;
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"fixture-%d.mov", getpid()]]];
+    [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+    [self configureMovieMode:movie];
+    [movie startRecordingToOutputFileURL:url recordingDelegate:self.movieRecorder];
+    Record(@"movie", [NSString stringWithFormat:@"recording=%d", movie.recording]);
   }
   if (!self.queuedOutput && [arguments containsObject:@"-ServeSimFixtureQueuedFrames"]) {
     self.queuedOutput = [AVCaptureVideoDataOutput new];
@@ -970,6 +1088,141 @@ static void RecordCameraDiscovery(void) {
     }
   }
   CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+}
+
+// -ServeSimFixtureMovieMode picks how a movie recording ends. Without it, the fixture stops after
+// one second.
+- (void)configureMovieMode:(AVCaptureMovieFileOutput *)movie {
+  NSString *mode = FixtureArgument(@"-ServeSimFixtureMovieMode");
+  NSString *maxSize = FixtureArgument(@"-ServeSimFixtureMovieMaxSize");
+  if (maxSize) movie.maxRecordedFileSize = maxSize.longLongValue;
+  if ([mode isEqualToString:@"cap"]) {
+    // Only key frames at a high bit rate, so even a still image fills the file quickly. The
+    // recording runs until the file size cap stops it.
+    AVCaptureConnection *connection = [movie connectionWithMediaType:AVMediaTypeVideo];
+    [movie setOutputSettings:@{
+      AVVideoCodecKey: AVVideoCodecTypeH264,
+      AVVideoCompressionPropertiesKey: @{
+        AVVideoMaxKeyFrameIntervalKey: @1,
+        AVVideoAverageBitRateKey: @20000000,
+      },
+    } forConnection:connection];
+  } else if (!mode) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      [movie stopRecording];
+    });
+  } else if ([mode isEqualToString:@"hold"]) {
+    // Records until the test posts the notification, then samples the preview and stops.
+    int token = 0;
+    notify_register_dispatch("dev.expo.serve-sim.fixture.stop-movie", &token, dispatch_get_main_queue(), ^(int t) {
+      notify_cancel(t);
+      [self recordPreviewPixels];
+      [movie stopRecording];
+    });
+  } else if ([mode isEqualToString:@"pause"] || [mode isEqualToString:@"pause-stop"]) {
+    // Pauses after the first frame and never resumes or stops the recording.
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      if (@available(iOS 18.0, *)) [weakMovie pauseRecording];
+    };
+    if ([mode isEqualToString:@"pause-stop"]) {
+      self.movieRecorder.onPause = ^{ [weakSelf.session stopRunning]; };
+    }
+  } else if ([mode hasPrefix:@"switch"]) {
+    // Half a second in, starts recording to a second URL without stopping the first recording.
+    // "switch-same" names the URL already in use, and "switch-existing" a file that exists.
+    self.movieRecorder.tag = @"A";
+    MovieRecorder *next = [MovieRecorder new];
+    next.tag = @"B";
+    self.nextMovieRecorder = next;
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    next.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [weakMovie stopRecording];
+      });
+    };
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        AVCaptureMovieFileOutput *strongMovie = weakMovie;
+        NSURL *url = strongMovie.outputFileURL;
+        if (![mode isEqualToString:@"switch-same"]) {
+          url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+              stringByAppendingPathComponent:[NSString stringWithFormat:@"fixture-%d-b.mov", getpid()]]];
+          [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+          if ([mode isEqualToString:@"switch-existing"]) [NSData.data writeToURL:url atomically:YES];
+        }
+        [strongMovie startRecordingToOutputFileURL:url recordingDelegate:next];
+        // The output describes the new recording, which has no frame yet.
+        Record(@"movie-switch", [NSString stringWithFormat:@"recording=%d url=%@ duration=%.1f size=%lld",
+            strongMovie.recording, [strongMovie.outputFileURL isEqual:url] ? @"new" : @"other",
+            CMTimeGetSeconds(strongMovie.recordedDuration), strongMovie.recordedFileSize]);
+      });
+    };
+  } else if ([mode isEqualToString:@"remove-camera"]) {
+    // Half a second in, removes the camera input and keeps the session running for the
+    // microphone. Stops the recording two seconds later if it is still going.
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        FixtureSceneDelegate *strongSelf = weakSelf;
+        [strongSelf.session removeInput:strongSelf.currentInput];
+        Record(@"movie", [NSString stringWithFormat:@"removed camera inputs=%lu running=%d",
+            (unsigned long)strongSelf.session.inputs.count, strongSelf.session.running]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+          [weakMovie stopRecording];
+        });
+      });
+    };
+  } else if ([mode isEqualToString:@"swap-camera"]) {
+    // Half a second in, swaps the back camera for the front one in one configuration, and waits
+    // between the remove and the add so the recording sees the session without a camera for a
+    // while. Stops the recording a second and a half later.
+    __weak AVCaptureMovieFileOutput *weakMovie = movie;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        FixtureSceneDelegate *strongSelf = weakSelf;
+        AVCaptureDevice *front =
+            [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                               mediaType:AVMediaTypeVideo
+                                                position:AVCaptureDevicePositionFront];
+        AVCaptureDeviceInput *frontInput = front ? [AVCaptureDeviceInput deviceInputWithDevice:front error:NULL] : nil;
+        [strongSelf.session beginConfiguration];
+        [strongSelf.session removeInput:strongSelf.currentInput];
+        usleep(500000);
+        if (frontInput) [strongSelf.session addInput:frontInput];
+        [strongSelf.session commitConfiguration];
+        if (frontInput) strongSelf.currentInput = frontInput;
+        AVCaptureDeviceInput *active = (AVCaptureDeviceInput *)strongSelf.session.inputs.firstObject;
+        Record(@"movie", [NSString stringWithFormat:@"swapped camera pos=%ld inputs=%lu running=%d",
+            (long)active.device.position, (unsigned long)strongSelf.session.inputs.count,
+            strongSelf.session.running]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+          [weakMovie stopRecording];
+        });
+      });
+    };
+  } else if ([mode isEqualToString:@"release"]) {
+    // Closes the camera screen half a second in: stops the session and drops every reference to it
+    // and its outputs in one main-queue turn, without stopping the recording. The writer setup on
+    // the first frame makes the next frame come at once, so a release at didStart could race it.
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.movieRecorder.onStart = ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+        FixtureSceneDelegate *strongSelf = weakSelf;
+        @autoreleasepool {
+          [strongSelf.session stopRunning];
+          [strongSelf.preview removeFromSuperlayer];
+          strongSelf.preview = nil;
+          strongSelf.currentInput = nil;
+          strongSelf.session = nil;
+        }
+        Record(@"movie", @"released");
+      });
+    };
+  }
 }
 
 // Renders the preview layer as drawn, so a test can check the fit and not only the gravity property.

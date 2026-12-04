@@ -741,6 +741,308 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("a movie stores sensor pixels and a track transform for its connection angle", async () => {
+    cli(["enable", "--file", quad]);
+    try {
+      // The mirrored front camera shows the frame at its angle, flipped left to right.
+      for (const [angle, front, shown] of [
+        [90, false, "720x1280 R,G,B,W"],
+        [0, false, `1280x720 ${TURNED[270]}`],
+        [90, true, "720x1280 G,R,W,B"],
+      ] as const) {
+        cli(["mirror", front ? "on" : "auto"]);
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = {
+          movie: lines(APP, "movie").length,
+          quad: lines(APP, "movie-quad").length,
+        };
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureMovie",
+          "-ServeSimFixtureAngle",
+          String(angle),
+          ...(front ? ["-ServeSimFixtureCameraFront"] : []),
+        ]);
+        await waitFor(() =>
+          lines(APP, "movie")
+            .slice(before.movie)
+            .some((line) => line.includes("\tfinished ")),
+        );
+        expect(lines(APP, "movie").slice(before.movie)).toEqual([
+          expect.stringMatching(/\trecording=1$/),
+          expect.stringMatching(/\tstarted$/),
+          expect.stringMatching(/\tfinished ok=1 error=0$/),
+        ]);
+        await waitFor(() => lines(APP, "movie-quad").length > before.quad);
+        // Like a phone, the track keeps the sensor's landscape pixels and its transform turns them.
+        expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
+        expect(lines(APP, "movie-duration").at(-1)).toEndWith("\tlong");
+        expect(lines(APP, "movie-quad").at(-1)).toEndWith(`\t${shown}`);
+      }
+    } finally {
+      cli(["mirror", "auto"]);
+      cli(["disable"]);
+    }
+  }, 90_000);
+  // A paused recording still ends when the session stops or the feed goes away, as on a phone.
+  for (const [mode, interrupt] of [
+    ["pause", "the feed is disabled"],
+    ["pause-stop", "the session stops"],
+  ] as const) {
+    test(`a paused movie finishes with an interruption when ${interrupt}`, async () => {
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+      cli(["enable", "--file", red]);
+      const before = { movie: lines(APP, "movie").length, raw: lines(APP, "movie-raw").length };
+      try {
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureMovie",
+          "-ServeSimFixtureMovieMode",
+          mode,
+        ]);
+        await waitFor(() =>
+          lines(APP, "movie")
+            .slice(before.movie)
+            .some((line) => line.endsWith("\tpaused")),
+        );
+        if (mode === "pause") cli(["disable"]);
+        await waitFor(() =>
+          lines(APP, "movie")
+            .slice(before.movie)
+            .some((line) => line.includes("\tfinished ")),
+        );
+      } finally {
+        cli(["disable"]);
+      }
+      expect(lines(APP, "movie").slice(before.movie)).toEqual([
+        expect.stringMatching(/\trecording=1$/),
+        expect.stringMatching(/\tstarted$/),
+        expect.stringMatching(/\tpaused$/),
+        expect.stringMatching(/\tfinished ok=1 error=-11818$/),
+      ]);
+      await waitFor(() => lines(APP, "movie-raw").length > before.raw);
+      expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
+    }, 60_000);
+  }
+  test("a movie finishes when the app releases its session without stopping the recording", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const before = { movie: lines(APP, "movie").length, raw: lines(APP, "movie-raw").length };
+    try {
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        "release",
+      ]);
+      await waitFor(() =>
+        lines(APP, "movie")
+          .slice(before.movie)
+          .some((line) => line.includes("\tfinished ")),
+      );
+      expect(lines(APP, "movie").slice(before.movie)).toEqual([
+        expect.stringMatching(/\trecording=1$/),
+        expect.stringMatching(/\tstarted$/),
+        expect.stringMatching(/\treleased$/),
+        expect.stringMatching(/\tfinished ok=1 error=-11818$/),
+      ]);
+      await waitFor(() => lines(APP, "movie-raw").length > before.raw);
+      expect(lines(APP, "movie-raw").at(-1)).toEndWith("\t1280x720");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  // Launches the fixture with a movie mode and waits until `done` holds for the records since then.
+  // Returns a reader for the details of one kind of record since the launch.
+  async function recordMovie(
+    mode: string,
+    done: (since: (kind: string) => string[]) => boolean,
+    extra: string[] = [],
+    source = red,
+  ) {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", source]);
+    const kinds = ["movie", "movie-raw", "movie-size", "movie-switch", "movie-frames"];
+    const before = new Map(kinds.map((kind) => [kind, lines(APP, kind).length]));
+    const since = (kind: string) =>
+      lines(APP, kind)
+        .slice(before.get(kind))
+        .map((line) => line.split("\t")[2]!);
+    try {
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureMovie",
+        ...(mode ? ["-ServeSimFixtureMovieMode", mode] : []),
+        ...extra,
+      ]);
+      await waitFor(() => done(since));
+    } finally {
+      cli(["disable"]);
+    }
+    return since;
+  }
+  test("a recording to a new URL finishes the current movie and records the next one", async () => {
+    const since = await recordMovie("switch", (s) => s("movie-raw").length === 2);
+    const movie = since("movie");
+    // AVFoundation finishes the first file before it starts the second, but the two recordings
+    // report on their own queues.
+    expect(movie.slice(0, 2)).toEqual(["recording=1", "A started"]);
+    expect(movie.slice(2, 4).sort()).toEqual(["A finished ok=1 error=0", "B started"]);
+    expect(movie.slice(4)).toEqual(["B finished ok=1 error=0"]);
+    expect(since("movie-switch")).toEqual([
+      expect.stringMatching(/^recording=1 url=new duration=0\.0 /),
+    ]);
+    expect(since("movie-raw").sort()).toEqual(["A 1280x720", "B 1280x720"]);
+  }, 60_000);
+  for (const [mode, target] of [
+    ["switch-same", "the URL already in use"],
+    ["switch-existing", "a file that exists"],
+  ] as const) {
+    test(`a recording to ${target} fails and the current movie still finishes`, async () => {
+      const since = await recordMovie(
+        mode,
+        (s) => s("movie-raw").length === 1 && s("movie").some((l) => l.startsWith("B finished")),
+      );
+      const movie = since("movie");
+      expect(movie.slice(0, 2)).toEqual(["recording=1", "A started"]);
+      expect(movie.slice(2).sort()).toEqual([
+        "A finished ok=1 error=0",
+        "B finished ok=0 error=-11823",
+      ]);
+      expect(since("movie-raw")).toEqual(["A 1280x720"]);
+    }, 60_000);
+  }
+  test("a movie finishes with an interruption when the app removes its camera input", async () => {
+    // Without a grant, iOS shows a microphone prompt that outlives the app and the suite.
+    simctl(["privacy", udid!, "grant", "microphone", APP]);
+    const since = await recordMovie(
+      "remove-camera",
+      (s) => s("movie-raw").length === 1 || s("movie").some((l) => l.includes("ok=0")),
+      ["-ServeSimFixtureAddMicInput"],
+    );
+    // The session keeps running for the microphone, but the movie has no camera.
+    expect(since("movie")).toEqual([
+      "recording=1",
+      "started",
+      "removed camera inputs=1 running=1",
+      "finished ok=1 error=-11818",
+    ]);
+    expect(since("movie-raw")).toEqual(["1280x720"]);
+  }, 60_000);
+  test("a movie keeps recording when the app swaps cameras in one configuration", async () => {
+    // The fixture waits half a second between the remove and the add, then records 1.5 s more.
+    const since = await recordMovie(
+      "swap-camera",
+      (s) => s("movie-frames").length === 1 || s("movie").some((l) => l.includes("ok=0")),
+    );
+    expect(since("movie")).toEqual([
+      "recording=1",
+      "started",
+      // 2 == AVCaptureDevicePositionFront
+      "swapped camera pos=2 inputs=1 running=1",
+      "finished ok=1 error=0",
+    ]);
+    // The movie covers the time after the swap, not only the half second before it.
+    const seconds = Number(since("movie-frames")[0]!.split(" ")[1]);
+    expect(seconds).toBeGreaterThan(1.5);
+  }, 60_000);
+  test("a movie output added before the camera records the simulated camera", async () => {
+    simctl(["privacy", udid!, "grant", "microphone", APP]);
+    const before = lines(APP, "mic-input").length;
+    // The fixture stops the recording after one second.
+    const since = await recordMovie(
+      "",
+      (s) => s("movie-raw").length === 1 || s("movie").some((l) => l.includes("ok=0")),
+      ["-ServeSimFixtureMovieCameraLast"],
+    );
+    expect(lines(APP, "mic-input").slice(before).at(-1)).toEndWith("\tadded");
+    expect(since("movie")).toEqual(["recording=1", "started", "finished ok=1 error=0"]);
+    expect(since("movie-raw")).toEqual(["1280x720"]);
+  }, 60_000);
+  test("a movie larger than its file size cap does not report success", async () => {
+    // Noise does not compress, so the writer buffers a lot of data between two size checks.
+    const noise = writeBmp(join(scratch, "noise.bmp"), 1280, 720, () => [
+      Math.floor(Math.random() * 256),
+      Math.floor(Math.random() * 256),
+      Math.floor(Math.random() * 256),
+    ]);
+    const cap = 1_000_000;
+    const since = await recordMovie(
+      "cap",
+      (s) => s("movie-size").length === 1,
+      ["-ServeSimFixtureMovieMaxSize", String(cap)],
+      noise,
+    );
+    const size = Number(since("movie-size")[0]);
+    const [finished] = since("movie").filter((line) => line.startsWith("finished "));
+    expect(finished).toMatch(/ error=-11811$/);
+    // expo-camera resolves the recording on the success flag, so a file over the cap is a failure.
+    if (size > cap) expect(finished).toBe("finished ok=0 error=-11811");
+    else expect(finished).toBe("finished ok=1 error=-11811");
+  }, 60_000);
+  test("a still image switched during a recording reaches both the preview and the movie", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const before = {
+      movie: lines(APP, "movie").length,
+      end: lines(APP, "movie-end").length,
+      preview: lines(APP, "preview-pixels").length,
+    };
+    try {
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        "hold",
+      ]);
+      await waitFor(() =>
+        lines(APP, "movie")
+          .slice(before.movie)
+          .some((line) => line.endsWith("\tstarted")),
+      );
+      await Bun.sleep(500);
+      // The helper publishes a still image once, so the recording must not take that frame from
+      // the preview.
+      cli(["switch", "file", blue]);
+      await Bun.sleep(1500);
+      simctl(["spawn", udid!, "notifyutil", "-p", "dev.expo.serve-sim.fixture.stop-movie"]);
+      await waitFor(() => lines(APP, "movie-end").length > before.end);
+    } finally {
+      cli(["disable"]);
+    }
+    expect(lines(APP, "movie").slice(before.movie).at(-1)).toMatch(/\tfinished ok=1 error=0$/);
+    expect(lines(APP, "preview-pixels").slice(before.preview).at(-1)).toMatch(
+      /\tcenter=0,0,255,255 /,
+    );
+    expect(lines(APP, "frame").at(-1)).toEndWith("\t0,0,255");
+    expect(lines(APP, "movie-quad").at(-1)).toEndWith(" R,R,R,R");
+    expect(lines(APP, "movie-end").at(-1)).toEndWith("\tB,B,B,B");
+  }, 60_000);
   test("a landscape source fills the preview and the photo the same way in each pose", async () => {
     const { NativeHid, Orientation } = await import("../native");
     const hid = new NativeHid(udid!);
@@ -977,6 +1279,71 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       }
     }, 90_000);
   }
+  // The movie writer takes its buffers from the same frame pool as the video data outputs at the
+  // same angle, so a slow delegate that held pool buffers used to cost the movie frames too.
+  test("a slow video data delegate does not cost a movie recording frames", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+    expect(enabled).not.toBeNull();
+    const first = Number(enabled![1] ?? enabled![2]);
+    process.kill(first, "SIGTERM");
+    await waitFor(() => {
+      try {
+        process.kill(first, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    // The synthetic source publishes a new 30 fps frame every tick, so the writer renders each one.
+    const synthetic = spawn(
+      HELPER,
+      [
+        "--shm",
+        shmNameForUdid(udid!),
+        "--socket",
+        join(scratch, "slow-movie.sock"),
+        "--source",
+        "synthetic",
+        "--arg",
+        "1280x720",
+      ],
+      { stdio: "ignore" },
+    );
+    try {
+      const before = lines(APP, "movie-frames").length;
+      const rates = lines(APP, "rate").length;
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureSlowOutput",
+        "-ServeSimFixtureMovie",
+        "-ServeSimFixtureMovieMode",
+        "hold",
+        "-ServeSimFixtureAngle",
+        "0",
+      ]);
+      // Record through the seconds where the slow output's queue used to fill the pool.
+      await waitFor(() => lines(APP, "rate").length >= rates + 4);
+      simctl(["spawn", udid!, "notifyutil", "-p", "dev.expo.serve-sim.fixture.stop-movie"]);
+      await waitFor(() => lines(APP, "movie-frames").length > before);
+      const [frames, seconds] = lines(APP, "movie-frames")
+        .at(-1)!
+        .split("\t")[2]!
+        .split(" ")
+        .map(Number);
+      expect(seconds!).toBeGreaterThan(2);
+      // The feed runs at 30 fps. A starved pool held the movie near the slow output's 5 fps.
+      expect(frames! / seconds!).toBeGreaterThanOrEqual(20);
+    } finally {
+      synthetic.kill("SIGKILL");
+      cli(["disable"]);
+    }
+  }, 90_000);
   test("sample timestamps keep increasing after the app returns from the background", async () => {
     try {
       simctl(["terminate", udid!, APP]);
