@@ -37,6 +37,15 @@ const PERMISSION_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const ACTIVITY_RE =
   /^([A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+|\.?[A-Za-z][A-Za-z0-9_.$]*)(\/[A-Za-z0-9_.$]+)?$/;
 
+/**
+ * Quotes one word for the device shell. `adb shell a b c` joins its words with spaces and the
+ * device runs the result through `sh -c`, so a `$` in a value is expanded there:
+ * `.Settings$WifiSettingsActivity` would start `.Settings`.
+ */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
 function output(stdout: string, stderr: string): string {
   return `${stdout}${stderr}`.trim();
 }
@@ -217,7 +226,7 @@ export function launchApp(
     const component = act.includes("/") ? act : `${pkg}/${act}`;
     return adb(
       serial,
-      ["shell", "am", "start", "-n", component],
+      ["shell", "am", "start", "-n", shellQuote(component)],
       30_000,
       undefined,
       dependencies.execText,
