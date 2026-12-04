@@ -396,6 +396,12 @@ static BOOL StartWebcamSource(NSString *deviceArg, NSString **err) {
     if (![sess canAddOutput:out]) { if (err) *err = @"session canAddOutput=NO"; return NO; }
     [sess addOutput:out];
     [sess startRunning];
+    if (!sess.isRunning) {
+        // Like the other failure paths, do not keep the session, so that
+        // SwitchSource restores the previous source.
+        if (err) *err = @"camera session did not start";
+        return NO;
+    }
     gWebcamSession = sess;
     fprintf(stderr, "[serve-sim-camera] webcam → %s\n", device.localizedName.UTF8String);
     return YES;
