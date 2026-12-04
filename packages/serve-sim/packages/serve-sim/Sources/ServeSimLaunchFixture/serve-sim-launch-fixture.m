@@ -1061,7 +1061,20 @@ static void RecordCameraDiscovery(void) {
 // one second.
 - (void)configureMovieMode:(AVCaptureMovieFileOutput *)movie {
   NSString *mode = FixtureArgument(@"-ServeSimFixtureMovieMode");
-  if (!mode) {
+  NSString *maxSize = FixtureArgument(@"-ServeSimFixtureMovieMaxSize");
+  if (maxSize) movie.maxRecordedFileSize = maxSize.longLongValue;
+  if ([mode isEqualToString:@"cap"]) {
+    // Only key frames at a high bit rate, so even a still image fills the file quickly. The
+    // recording runs until the file size cap stops it.
+    AVCaptureConnection *connection = [movie connectionWithMediaType:AVMediaTypeVideo];
+    [movie setOutputSettings:@{
+      AVVideoCodecKey: AVVideoCodecTypeH264,
+      AVVideoCompressionPropertiesKey: @{
+        AVVideoMaxKeyFrameIntervalKey: @1,
+        AVVideoAverageBitRateKey: @20000000,
+      },
+    } forConnection:connection];
+  } else if (!mode) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       [movie stopRecording];
     });

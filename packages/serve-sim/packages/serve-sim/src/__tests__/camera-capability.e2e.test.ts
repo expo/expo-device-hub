@@ -873,11 +873,12 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     mode: string,
     done: (since: (kind: string) => string[]) => boolean,
     extra: string[] = [],
+    source = red,
   ) {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
-    cli(["enable", "--file", red]);
+    cli(["enable", "--file", source]);
     const kinds = ["movie", "movie-raw", "movie-size", "movie-switch"];
     const before = new Map(kinds.map((kind) => [kind, lines(APP, kind).length]));
     const since = (kind: string) =>
@@ -932,6 +933,27 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       expect(since("movie-raw")).toEqual(["A 1280x720"]);
     }, 60_000);
   }
+  test("a movie larger than its file size cap does not report success", async () => {
+    // Noise does not compress, so the writer buffers a lot of data between two size checks.
+    const noise = writeBmp(join(scratch, "noise.bmp"), 1280, 720, () => [
+      Math.floor(Math.random() * 256),
+      Math.floor(Math.random() * 256),
+      Math.floor(Math.random() * 256),
+    ]);
+    const cap = 1_000_000;
+    const since = await recordMovie(
+      "cap",
+      (s) => s("movie-size").length === 1,
+      ["-ServeSimFixtureMovieMaxSize", String(cap)],
+      noise,
+    );
+    const size = Number(since("movie-size")[0]);
+    const [finished] = since("movie").filter((line) => line.startsWith("finished "));
+    expect(finished).toMatch(/ error=-11811$/);
+    // expo-camera resolves the recording on the success flag, so a file over the cap is a failure.
+    if (size > cap) expect(finished).toBe("finished ok=0 error=-11811");
+    else expect(finished).toBe("finished ok=1 error=-11811");
+  }, 60_000);
   test("a still image switched during a recording reaches both the preview and the movie", async () => {
     try {
       simctl(["terminate", udid!, APP]);
