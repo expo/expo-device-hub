@@ -106,6 +106,9 @@ describe("app management actions", () => {
       execText: run,
     });
     await launchApp("device-a", "com.example.app", " com.other/.Entry ", { execText: run });
+    await launchApp("device-a", "com.example.app", ".Settings$WifiSettingsActivity", {
+      execText: run,
+    });
 
     expect(calls.map((call) => call.args)).toEqual([
       [
@@ -119,8 +122,19 @@ describe("app management actions", () => {
         "android.intent.category.LAUNCHER",
         "1",
       ],
-      ["-s", "device-a", "shell", "am", "start", "-n", "com.example.app/.MainActivity"],
-      ["-s", "device-a", "shell", "am", "start", "-n", "com.other/.Entry"],
+      ["-s", "device-a", "shell", "am", "start", "-n", "'com.example.app/.MainActivity'"],
+      ["-s", "device-a", "shell", "am", "start", "-n", "'com.other/.Entry'"],
+      // adb joins the words after `shell` and the device runs them through `sh -c`, so an
+      // unquoted `$WifiSettingsActivity` would expand to an empty string and open `.Settings`.
+      [
+        "-s",
+        "device-a",
+        "shell",
+        "am",
+        "start",
+        "-n",
+        "'com.example.app/.Settings$WifiSettingsActivity'",
+      ],
     ]);
     expect(calls.every((call) => call.cmd === "adb")).toBe(true);
     expect(calls.every((call) => call.opts.timeout === 30_000)).toBe(true);
