@@ -9,8 +9,9 @@ import {
   handleCameraRequest,
   readCameraWiring,
 } from "./camera.ts";
-import { screenshotResponse } from "./screenshot-response.ts";
+import { captureScreenshot, screenshotResponse } from "./screenshot-response.ts";
 import { getExecSnapshot } from "./exec.ts";
+import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { applyFoldRequest, getFoldStatus } from "./fold.ts";
 import { getHardwareEncoderError } from "./h264-encoder.ts";
 import {
@@ -56,7 +57,7 @@ import {
 } from "./app-management.ts";
 import { listPermissions, resetPermissions } from "./app-permissions.ts";
 import { getForegroundApp } from "./app-info.ts";
-import { readAppIcon } from "./apk-icon.ts";
+import { readAppDetails } from "./apk-icon.ts";
 import { terminalTransitionAllowed, type SessionStatus } from "./session-status.ts";
 import { FRAME_META_HEADER_BYTES, epochNowMs, writeFrameMetaHeader } from "./shared/frame-meta.ts";
 import {
@@ -865,6 +866,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   };
 
   const errorResponse = (err: unknown, fallbackStatus = 400) => {
+    const permissionError = permissionQueueErrorResponse(err);
+    if (permissionError) return permissionError;
     const error = err instanceof Error ? err.message : String(err);
     if (err instanceof SessionChangedError) {
       return Response.json({ ok: false, code: err.code, error }, { status: 409 });
@@ -2530,10 +2533,16 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           return new Response("method not allowed", { status: 405 });
         }
         try {
-          const png = await runForContext(requestContext, (context) =>
-            screencapPng(context.serial),
+          return await screenshotResponse(
+            () =>
+              runForContext(requestContext, (context) =>
+                captureScreenshot(
+                  () => screencapPng(context.serial),
+                  context.deviceState.orientation,
+                ),
+              ),
+            url,
           );
-          return await screenshotResponse(png, url);
         } catch (err) {
           return errorResponse(err);
         }
@@ -2693,18 +2702,21 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
 
       if (url.pathname === "/api/apps/grant") {
         if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-        return appJsonEndpoint(requestContext, req, (payload) =>
-          grantPermission(
+        return appJsonEndpoint(requestContext, req, (payload) => {
+          // @ref LLP 0013#app-permissions — keep the socket open for the queue and ADB after parsing
+          srv.timeout(req, 0);
+          return grantPermission(
             requestContext.serial,
             String(payload.packageName ?? ""),
             String(payload.permission ?? ""),
-          ),
-        );
+          );
+        });
       }
 
       if (url.pathname === "/api/apps/permissions") {
         if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
         try {
+          srv.timeout(req, 0);
           return Response.json(
             await runForContext(requestContext, (context) =>
               listPermissions(context.serial, url.searchParams.get("packageName") ?? ""),
@@ -2717,20 +2729,22 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
 
       if (url.pathname === "/api/apps/revoke") {
         if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-        return appJsonEndpoint(requestContext, req, (payload) =>
-          revokePermission(
+        return appJsonEndpoint(requestContext, req, (payload) => {
+          srv.timeout(req, 0);
+          return revokePermission(
             requestContext.serial,
             String(payload.packageName ?? ""),
             String(payload.permission ?? ""),
-          ),
-        );
+          );
+        });
       }
 
       if (url.pathname === "/api/apps/reset-permissions") {
         if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-        return appJsonEndpoint(requestContext, req, (payload) =>
-          resetPermissions(requestContext.serial, String(payload.packageName ?? "")),
-        );
+        return appJsonEndpoint(requestContext, req, (payload) => {
+          srv.timeout(req, 0);
+          return resetPermissions(requestContext.serial, String(payload.packageName ?? ""));
+        });
       }
 
       if (url.pathname === "/api/apps/icon") {
@@ -2740,9 +2754,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           return Response.json({
             ok: true,
             packageName: pkg,
-            icon: await runForContext(requestContext, (context) =>
-              readAppIcon(context.serial, pkg),
-            ),
+            ...(await runForContext(requestContext, (context) =>
+              readAppDetails(context.serial, pkg),
+            )),
           });
         } catch (err) {
           return errorResponse(err);
