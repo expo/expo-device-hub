@@ -1,7 +1,17 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
+import { writeLaunchState } from "../launch-state";
 import { freePortAsync, useTempStateDir, withShimsAsync } from "./helpers";
 
 function expectStartupDiagnostics(stderr: string) {
@@ -18,6 +28,13 @@ function expectStartupDiagnostics(stderr: string) {
 const bundleDir = mkdtempSync(join(tmpdir(), "serve-sim-caller-cli-node-"));
 const diagnostic = "SERVE_SIM_ADDITIONAL_DYLIBS needs absolute paths to existing dylibs";
 const UDID = "11111111-2222-3333-4444-555555555555";
+const keychainCapability = {
+  name: "keychain",
+  dylib: "/fixture.dylib",
+  scope: "userApps",
+  bundleId: null,
+  ownerPid: null,
+} as const;
 let entrypoint: string;
 beforeAll(async () => {
   const build = await Bun.build({
@@ -30,6 +47,274 @@ beforeAll(async () => {
   entrypoint = build.outputs[0]!.path;
 });
 afterAll(() => rmSync(bundleDir, { recursive: true, force: true }));
+
+test.each([
+  { firstState: "Shutdown", device: "Fixture Phone", ambiguous: false },
+  { firstState: "Shutdown", device: undefined, ambiguous: false },
+  { firstState: "Booted", device: "Fixture Phone", ambiguous: true },
+  { firstState: "Booted", device: undefined, ambiguous: true },
+])(
+  "Keychain CLI selects only a unique booted iOS device ($firstState, $device)",
+  async ({ firstState, device, ambiguous }) => {
+    const state = useTempStateDir();
+    const selected = "11111111-2222-3333-4444-666666666666";
+    const devices = {
+      devices: {
+        "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+          { udid: UDID, state: firstState, name: "Fixture Phone" },
+          { udid: selected, state: "Booted", name: "Fixture Phone" },
+        ],
+        "com.apple.CoreSimulator.SimRuntime.watchOS-26-5": [
+          {
+            udid: "11111111-2222-3333-4444-777777777777",
+            state: "Booted",
+            name: "Fixture Phone",
+          },
+        ],
+      },
+    };
+    try {
+      writeLaunchState(selected, {
+        launchArgs: [],
+        capabilities: { keychain: keychainCapability },
+      });
+      await withShimsAsync(
+        {
+          xcrun: `#!/bin/sh
+if [ "$2" = list ]; then printf '%s\\n' '${JSON.stringify(devices)}'; exit 0; fi
+if [ "$2" = get_app_container ] && [ "$3" = '${selected}' ]; then exit 0; fi
+exit 1
+`,
+        },
+        async () => {
+          const result = Bun.spawnSync(
+            [
+              "node",
+              entrypoint,
+              "keychain",
+              "list",
+              "dev.example.fixture",
+              ...(device === undefined ? [] : ["-d", device]),
+            ],
+            { env: { ...process.env }, timeout: 10_000 },
+          );
+          expect(result.exitCode).toBe(1);
+          expect(result.stderr.toString()).toContain(
+            ambiguous
+              ? "Several booted simulators match; specify a simulator UDID."
+              : `dev.example.fixture is not installed on ${selected}`,
+          );
+        },
+      );
+    } finally {
+      state.restore();
+    }
+  },
+  20_000,
+);
+
+test("Keychain CLI withdraws an unanswered SecureStore delete and tells the caller to retry", async () => {
+  const state = useTempStateDir();
+  const bundleId = "dev.example.fixture";
+  const container = join(state.dir, "app");
+  const requests = join(container, "tmp", "serve-sim-keychain", "requests");
+  try {
+    mkdirSync(container);
+    writeLaunchState(UDID, {
+      launchArgs: [],
+      capabilities: { keychain: keychainCapability },
+    });
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+case "$2" in
+  get_app_container) printf '%s\\n' "$SERVE_SIM_TEST_APP_CONTAINER" ;;
+  spawn) exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+      },
+      async () => {
+        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
+        const command = ["node", cli, "keychain", "delete", bundleId, "token"];
+        const target = ["-d", UDID, "--service", "auth", "--json"];
+        const deleteKey = (format: string) =>
+          Bun.spawnSync([...command, ...target, "--format", format], {
+            env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
+            timeout: 10_000,
+          });
+        const refused = deleteKey("expo-secure-store");
+        expect(refused.exitCode).toBe(1);
+        expect(refused.stdout.toString()).toBe("");
+        expect(refused.stderr.toString()).toContain("the delete was withdrawn");
+        expect(refused.stderr.toString()).toContain("pass --relaunch");
+        expect(readdirSync(requests)).toEqual([]);
+
+        const queued = deleteKey("generic-password");
+        expect(queued.exitCode).toBe(0);
+        expect(JSON.parse(queued.stdout.toString())).toEqual({
+          udid: UDID,
+          bundleId,
+          applied: false,
+        });
+        expect(readdirSync(requests)).toHaveLength(1);
+      },
+    );
+  } finally {
+    state.restore();
+  }
+}, 25_000);
+
+test("Keychain CLI flushes the full JSON result when a write in the batch fails", async () => {
+  const state = useTempStateDir();
+  const bundleId = "dev.example.fixture";
+  const container = join(state.dir, "app");
+  const requests = join(container, "tmp", "serve-sim-keychain", "requests");
+  const responses = join(container, "tmp", "serve-sim-keychain", "responses");
+  const keys = Array.from({ length: 200 }, (_, index) => `fixture-${index}-${"x".repeat(190)}`);
+  try {
+    mkdirSync(container);
+    writeLaunchState(UDID, {
+      launchArgs: [],
+      capabilities: { keychain: keychainCapability },
+    });
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+case "$2" in
+  get_app_container) printf '%s\n' "$SERVE_SIM_TEST_APP_CONTAINER" ;;
+  spawn) printf '%s\n' '123 0 UIKitApplication:${bundleId}' ;;
+  *) exit 1 ;;
+esac
+`,
+      },
+      async () => {
+        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
+        const child = Bun.spawn(
+          [
+            "node",
+            cli,
+            "keychain",
+            "set",
+            bundleId,
+            "-d",
+            UDID,
+            "--format",
+            "generic-password",
+            "--service",
+            "auth",
+            "--from-file",
+            "-",
+            "--json",
+          ],
+          {
+            env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
+            stdin: new Blob([
+              JSON.stringify(Object.fromEntries(keys.map((key) => [key, "fixture"]))),
+            ]),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        try {
+          let name: string | undefined;
+          const deadline = performance.now() + 5000;
+          while (name === undefined && child.exitCode === null && performance.now() < deadline) {
+            if (existsSync(requests))
+              name = readdirSync(requests).find((file) => file.endsWith(".json"));
+            if (name === undefined) await Bun.sleep(10);
+          }
+          if (!name) throw new Error("The CLI did not publish a request");
+          const path = join(requests, name);
+          const { nonce } = JSON.parse(readFileSync(path, "utf8"));
+          rmSync(path);
+          const reply = join(responses, `${nonce}.json`);
+          writeFileSync(
+            `${reply}.pending`,
+            JSON.stringify({
+              nonce,
+              results: keys.map((_, index) => ({ status: index === 0 ? -50 : 0 })),
+            }),
+          );
+          renameSync(`${reply}.pending`, reply);
+          // Hold off reading from the pipe while the CLI reports the result.
+          await Bun.sleep(100);
+          const [code, output] = await Promise.all([
+            child.exited,
+            new Response(child.stdout).text(),
+          ]);
+          expect(code).toBe(1);
+          const result = JSON.parse(output);
+          expect(result.keys.map(({ key }: { key: string }) => key)).toEqual(keys);
+          expect(result.keys[0].ok).toBe(false);
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          await child.exited;
+        }
+      },
+    );
+  } finally {
+    state.restore();
+  }
+}, 15_000);
+
+test.each([
+  { mode: "publish", detail: "Keychain mailbox must use real directories" },
+  {
+    mode: "claimed",
+    detail: "could not be withdrawn. Check the result in the app before retrying.",
+  },
+])("Keychain CLI reports both relaunch failures ($mode)", async ({ mode, detail }) => {
+  const state = useTempStateDir();
+  const bundleId = "dev.example.fixture";
+  const container = join(state.dir, "app");
+  try {
+    mkdirSync(container);
+    writeLaunchState(UDID, { launchArgs: [], capabilities: { keychain: keychainCapability } });
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+root="$SERVE_SIM_TEST_APP_CONTAINER"
+mailbox="$root/tmp/serve-sim-keychain"
+case "$2" in
+  get_app_container) printf '%s\n' "$root" ;;
+  terminate)
+    if [ '${mode}' = publish ]; then
+      mkdir -p "$mailbox"
+      : > "$mailbox/requests"
+    fi
+    ;;
+  launch)
+    if [ '${mode}' = claimed ]; then
+      for request in "$mailbox/requests/"*.json; do
+        mv "$request" "$request.$$.claimed"
+      done
+    fi
+    printf '%s\n' 'fixture launch refused' >&2
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+`,
+      },
+      async () => {
+        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
+        const result = Bun.spawnSync(
+          ["node", cli, "keychain", "set", bundleId, "token=fixture", "-d", UDID, "--relaunch"],
+          {
+            env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
+            timeout: 10_000,
+          },
+        );
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr.toString()).toContain("fixture launch refused");
+        expect(result.stderr.toString()).toContain(detail);
+      },
+    );
+  } finally {
+    state.restore();
+  }
+});
 
 test.each([
   "none",
