@@ -269,7 +269,8 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // memory only: the 
 static Selection g_sel;
 static struct stat g_plist_stat;
 static int g_plist_have;
-static int g_sel_default;   // the last resolution used the host default input
+static char g_plist_uid[512];  // explicit configured UID, or "" for host default
+static int g_sel_has_input;    // whether g_sel.selected last reported input buffers
 static uint64_t g_next_check;
 
 // Set once by simmic_hal_start(), read only after.
@@ -347,16 +348,17 @@ static AudioObjectID device_for_uid(const char *uid) {
 // The Simulator's selected input device. audiosettings.plist names it by UID;
 // "__sim__hostUseSystemDefaultDeviceUID" (EAS), no plist, or a UID that does
 // not exist means the host's default input, which is 0 when there is none
-// [observed]. *used_default tells the caller to check that default again.
+// [observed]. `explicit_uid` receives the configured non-default UID (or "").
 static AudioObjectID resolve_selected_input(int have_plist, char *uid, size_t cap,
-                                            int *used_default) {
+                                            char *explicit_uid, size_t explicit_cap) {
   AudioObjectID dev = 0;
   uid[0] = 0;
+  explicit_uid[0] = 0;
   if (have_plist && read_input_uid(uid, cap) &&
       strcmp(uid, "__sim__hostUseSystemDefaultDeviceUID") != 0) {
-    dev = device_for_uid(uid);
+    strlcpy(explicit_uid, uid, explicit_cap);
+    dev = device_for_uid(explicit_uid);
   }
-  *used_default = dev == 0;
   if (dev == 0) dev = get_u32(SYSTEM_OBJECT, SEL_DEFAULT_INPUT, 0);
   return dev;
 }
@@ -367,8 +369,9 @@ static int same_stat(const struct stat *a, const struct stat *b) {
          a->st_ino == b->st_ino;
 }
 
-// At most every 100 ms: read the plist again when it changed, and the host
-// default input again when the selection uses it (a mic plugged in or out).
+// At most every 100 ms: read the plist again when it changed, and revalidate
+// the resolved HAL device (configured UID or host default) plus its input
+// stream availability so unplugging or replugging a mic updates the strategy.
 static void refresh_selection(void) {
   uint64_t now = mach_absolute_time();
   pthread_mutex_lock(&g_lock);
@@ -376,7 +379,9 @@ static void refresh_selection(void) {
   int due = !resolved || now >= g_next_check;
   if (due) g_next_check = now + g_check_ticks;
   struct stat prev = g_plist_stat;
-  int prev_have = g_plist_have, prev_default = g_sel_default;
+  int prev_have = g_plist_have, prev_has_input = g_sel_has_input;
+  char prev_uid[512];
+  strlcpy(prev_uid, g_plist_uid, sizeof(prev_uid));
   AudioObjectID prev_sel = g_sel.selected;
   pthread_mutex_unlock(&g_lock);
   if (!due) return;
@@ -385,18 +390,21 @@ static void refresh_selection(void) {
   int have = stat(g_plist, &st) == 0;
   int same_file = have == prev_have && (!have || same_stat(&st, &prev));
   if (resolved && same_file) {
-    if (!prev_default) return;
-    // The selection follows the host default input: read only that again.
+    // Revalidate the configured UID (if any) and host default without re-reading disk.
     probe_enter();
-    AudioObjectID now_default = get_u32(SYSTEM_OBJECT, SEL_DEFAULT_INPUT, 0);
+    AudioObjectID now_sel = prev_uid[0] ? device_for_uid(prev_uid) : 0;
+    if (now_sel == 0) now_sel = get_u32(SYSTEM_OBJECT, SEL_DEFAULT_INPUT, 0);
+    UInt32 now_in = now_sel ? config_buffers(now_sel, SCOPE_INPUT) : NO_BUFFERS;
+    int now_has_input = now_in != NO_BUFFERS && now_in > 0;
     probe_exit();
-    if (now_default == prev_sel) return;
+    if (now_sel == prev_sel && now_has_input == prev_has_input) return;
   }
 
   char uid[512];
-  int used_default = 0;
+  char explicit_uid[512];
   probe_enter();
-  AudioObjectID sel = resolve_selected_input(have, uid, sizeof(uid), &used_default);
+  AudioObjectID sel =
+      resolve_selected_input(have, uid, sizeof(uid), explicit_uid, sizeof(explicit_uid));
   UInt32 in = sel ? config_buffers(sel, SCOPE_INPUT) : NO_BUFFERS;
   UInt32 out = sel ? config_buffers(sel, SCOPE_OUTPUT) : NO_BUFFERS;
   probe_exit();
@@ -414,7 +422,8 @@ static void refresh_selection(void) {
   pthread_mutex_lock(&g_lock);
   g_plist_have = have;
   if (have) g_plist_stat = st;
-  g_sel_default = used_default;
+  strlcpy(g_plist_uid, explicit_uid, sizeof(g_plist_uid));
+  g_sel_has_input = has_input;
   int changed = g_sel.gen == 0 || strategy != g_sel.strategy || sel != g_sel.selected ||
                 target != g_sel.target;
   if (changed) {
@@ -1113,9 +1122,13 @@ static OSStatus hook_DevStop(AudioObjectID dev, AudioDeviceIOProcID id) {
   pthread_mutex_lock(&g_wrap_lock);
   for (int i = 0; i < MAX_WRAPS; i++) {
     Wrap *w = g_wraps[i];
-    if (w == NULL || w->dev != dev || w->id != id) continue;
-    frames = atomic_load(&w->max_frames);
-    rate = atomic_load(&w->rate);
+    if (w == NULL || w->dev != dev || (id != NULL && w->id != id)) continue;
+    if (e == 0) simmic_reader_resync(&w->reader);
+    UInt32 f = atomic_load(&w->max_frames);
+    if (f >= frames) {
+      frames = f;
+      rate = atomic_load(&w->rate);
+    }
   }
   pthread_mutex_unlock(&g_wrap_lock);
   simmic_log("deviceStop dev=%u err=%d largest callback=%u frames at %.0f Hz", dev, (int)e, frames,
