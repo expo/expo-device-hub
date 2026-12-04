@@ -4,7 +4,11 @@ import {
   sendMicAudio,
   stopMicAudio,
 } from "../../socket/client-control";
-import { framePolicyBlocks, requestFramePermission } from "./frame-permission";
+import {
+  framePolicyBlocks,
+  requestFramePermission,
+  shouldAskFrameForMicrophone,
+} from "./frame-permission";
 
 const MIC_SAMPLE_RATE = 48_000;
 // The transport refuses rates outside this range.
@@ -17,12 +21,16 @@ export const BROWSER_MIC_UNSUPPORTED =
   "This browser has no microphone API. Open the preview over HTTPS or localhost, then pick Browser microphone again.";
 export const BROWSER_MIC_FRAME_BLOCKED =
   "The page showing this preview blocks the microphone. Allow the microphone when that page asks, then pick Browser microphone again.";
+export const BROWSER_MIC_REFUSED_IN_FRAME =
+  "Microphone access was refused. Allow the microphone when the page showing this preview asks, or in this page's site settings, then pick Browser microphone again.";
 
 export interface BrowserMicSession {
   label: string;
   start(): void;
   // Stops sending audio but keeps the helper's stream, so a switch away replaces it without a gap.
   pause(): void;
+  // Sends audio again after a pause, for a switch that left the helper's stream in place.
+  resume(): void;
   stop(): void;
 }
 
@@ -272,10 +280,21 @@ export async function startBrowserMic({
     requestFramePermission("microphone");
     throw new Error(BROWSER_MIC_FRAME_BLOCKED);
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true },
-    video: false,
-  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true },
+      video: false,
+    });
+  } catch (error) {
+    // Without a policy API, a frame policy refusal looks like a site settings refusal.
+    const name = error instanceof Error ? error.name : "";
+    if ((name === "NotAllowedError" || name === "SecurityError") && shouldAskFrameForMicrophone()) {
+      requestFramePermission("microphone");
+      throw new Error(BROWSER_MIC_REFUSED_IN_FRAME, { cause: error });
+    }
+    throw error;
+  }
   let stopped = false;
   let started = false;
   let paused = false;
@@ -383,6 +402,9 @@ export async function startBrowserMic({
       },
       pause() {
         paused = true;
+      },
+      resume() {
+        if (!stopped) paused = false;
       },
       stop,
     };
