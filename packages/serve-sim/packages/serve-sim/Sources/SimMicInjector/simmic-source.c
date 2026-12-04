@@ -377,7 +377,10 @@ void simmic_source_read(SimMicReader *r, float *out, uint32_t frames, double rat
     }
     return;
   }
-  if (atomic_exchange_explicit(&r->resync, 0, memory_order_relaxed)) r->synced = 0;
+  if (atomic_exchange_explicit(&r->resync, 0, memory_order_relaxed)) {
+    r->synced = 0;
+    r->pinned = 0;
+  }
   uint32_t slot;
   SimMicRingHeader *h = reader_enter(&slot);
   read_ring(r, h, out, frames, rate);
