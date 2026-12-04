@@ -479,6 +479,7 @@ export function eventLogEventForAction(
       };
     case "mic.enable":
     case "mic.switch":
+    case "mic.play":
     case "mic.disable":
       return {
         device,
