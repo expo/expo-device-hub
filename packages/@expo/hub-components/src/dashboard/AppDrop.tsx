@@ -1,4 +1,4 @@
-import { useRef, useState, type DragEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import { VisuallyHidden } from "@radix-ui/react-visually-hidden";
 import {
   APP_FOLDER_GUIDANCE,
@@ -26,8 +26,9 @@ let nextNoticeId = 0;
 
 /**
  * Drops do not wait for the video stream: an install opens its own connection. A file
- * drop that the panel does not cancel makes the browser open the file, which can unload
- * the page and lose the queued drops.
+ * drop that the page does not cancel makes the browser open the file, which can unload
+ * the page and lose the queued drops. So the hook also cancels file drops outside the
+ * panel, for example on the sidebar.
  *
  * `bottom` is the notice stack's distance from the panel's bottom edge, in pixels. Set it
  * above any bar at the bottom of the panel, so the notices do not cover its buttons.
@@ -40,6 +41,22 @@ export function useAppDrop(
   const queue = useRef(Promise.resolve());
   const [over, setOver] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, Notice>>({});
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    // React handlers run first, so this sees only drags that no drop target took.
+    const cancel = (event: globalThis.DragEvent) => {
+      if (event.defaultPrevented || !event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+      // The "not allowed" cursor; the browser then does not fire the drop.
+      if (event.type === "dragover") event.dataTransfer.dropEffect = "none";
+    };
+    window.addEventListener("dragover", cancel);
+    window.addEventListener("drop", cancel);
+    return () => {
+      window.removeEventListener("dragover", cancel);
+      window.removeEventListener("drop", cancel);
+    };
+  }, []);
   const update = (id: string, title: string, done = false) =>
     setMessages((current) => ({ ...current, [id]: { deviceId, title, done } }));
   // The same title, body and details as the serve-sim preview's drop errors.
