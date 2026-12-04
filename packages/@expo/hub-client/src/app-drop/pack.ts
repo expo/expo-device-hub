@@ -1,0 +1,89 @@
+import { readAppFolder, type AppFolderEntry } from "./folder";
+
+/**
+ * Starts a packing Worker that runs `./worker`. HubClient's default starts the
+ * copy built into the package from a `blob:` URL; the serve-sim preview starts
+ * the copy that its own server serves.
+ */
+export type AppDropWorkerFactory = () => Worker | Promise<Worker>;
+
+// Folder handles only work on the page. File objects are cloneable; all content
+// reads, mode detection, tar generation and compression happen in the worker.
+export async function packAppInWorker(
+  entry: AppFolderEntry,
+  onProgress: (progress: number) => void,
+  startWorker: AppDropWorkerFactory,
+) {
+  const folder = await readAppFolder(entry);
+  const worker = await startWorker();
+  let controller: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>>;
+  let ready!: () => void;
+  let rejectReady!: (error: Error) => void;
+  const started = new Promise<void>((resolve, reject) => {
+    ready = resolve;
+    rejectReady = reject;
+  });
+  let finishPull: (() => void) | undefined;
+  let finished = false;
+  const fail = (message: string) => {
+    if (finished) return;
+    finished = true;
+    const error = new Error(message);
+    rejectReady(error);
+    controller.error(error);
+    finishPull?.();
+    worker.terminate();
+  };
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>(
+    {
+      start(value) {
+        controller = value;
+      },
+      async pull() {
+        await started;
+        await new Promise<void>((resolve) => {
+          finishPull = resolve;
+          worker.postMessage({ type: "pull" });
+        });
+      },
+      cancel() {
+        finished = true;
+        worker.terminate();
+        finishPull?.();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  worker.onmessage = ({ data }) => {
+    switch (data.type) {
+      case "ready":
+        ready();
+        break;
+      case "progress":
+        onProgress(data.progress);
+        break;
+      case "chunk":
+        controller.enqueue(data.bytes);
+        finishPull?.();
+        break;
+      case "done":
+        finished = true;
+        controller.close();
+        finishPull?.();
+        worker.terminate();
+        break;
+      case "error":
+        fail(data.message);
+        break;
+    }
+  };
+  worker.onerror = () => fail("App packing failed. Try a .tar.gz/.tgz archive.");
+  try {
+    worker.postMessage({ type: "start", ...folder });
+  } catch (error) {
+    worker.terminate();
+    throw error;
+  }
+  await started;
+  return stream;
+}

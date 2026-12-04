@@ -1,4 +1,5 @@
-import { packAppFolderItems, type AppFolderItem } from "./app-drop-folder";
+import { packAppFolderItems } from "./archive";
+import type { AppFolderItem } from "./folder";
 
 type Request = { type: "start"; items: AppFolderItem[]; bytes: number } | { type: "pull" };
 const scope = self as unknown as {

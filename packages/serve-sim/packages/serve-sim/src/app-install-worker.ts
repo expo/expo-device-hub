@@ -15,7 +15,10 @@ import { join, posix } from "node:path";
 import { ReadableStream, DecompressionStream } from "node:stream/web";
 import { untar, TarTypeFlag, streamToAsyncIterable } from "multitars";
 import { appArchiveHeaders } from "./app-archive-headers";
-import { isUnsupportedAppArchive, UNSUPPORTED_INSTALL_FORMAT } from "./app-install-format";
+import {
+  isUnsupportedAppArchive,
+  UNSUPPORTED_INSTALL_FORMAT,
+} from "../../../../@expo/hub-client/src/app-drop/format";
 import { resolveAppSourceLink, type AppSourceLink } from "./app-source-links";
 
 const MAX_BYTES = 2 * 1024 ** 3;

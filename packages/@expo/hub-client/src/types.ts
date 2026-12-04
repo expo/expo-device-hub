@@ -813,6 +813,14 @@ export interface DeviceConnectionOptions {
    * it: its cookie covers every request.
    */
   token?: string | null;
+  /**
+   * Starts the Worker that packs a dropped `.app` folder for
+   * {@link DeviceClient.appInstall}. By default the client starts the Worker
+   * built into this package from a `blob:` URL, which needs `worker-src blob:`
+   * in the page's Content Security Policy. A page with a stricter policy can
+   * start the `@expo/hub-client/app-drop-worker` entry from its own origin.
+   */
+  createAppDropWorker?: () => Worker | Promise<Worker>;
 }
 
 /** Which element the implementation paints into. */
@@ -883,6 +891,18 @@ export type ScreenshotCapture = {
  * Hub UI (logs panel, Home control, device lists).
  */
 export interface DeviceClient {
+  /**
+   * iOS Simulator installs from dropped files and folders. Null until the
+   * device's config arrives, and for a Simulator server that does not
+   * advertise `appInstall`.
+   */
+  appInstall?: {
+    installFile: (file: File, progress: (value: number | null) => void) => Promise<void>;
+    installFolder: (
+      entry: FileSystemEntry,
+      progress: (value: number | null) => void,
+    ) => Promise<void>;
+  } | null;
   platform: DevicePlatform;
   status: ConnectionStatus;
   error: string | null;

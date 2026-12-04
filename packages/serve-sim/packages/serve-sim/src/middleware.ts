@@ -990,6 +990,8 @@ export function previewConfigForState(
   gridMemoryEndpoint: string;
   previewEndpoint: string;
   execToken: string;
+  /** This middleware stages uploads and runs `app.install` for browser app drops. */
+  appInstall: true;
   /** Inlined so the first paint has the bezel instead of reflowing into it. */
   chrome: DeviceKitChromeDescriptor | null;
   /** @deprecated Use streamSettings. */
@@ -1036,6 +1038,7 @@ export function previewConfigForState(
     gridMemoryEndpoint: gridApiBase + "/memory",
     previewEndpoint: base === "" ? "/" : base,
     execToken,
+    appInstall: true,
     chrome: bootedDeviceChrome(state.device),
     ...(legacyCodec ? { codec: legacyCodec } : {}),
     ...(streamSettings ? { streamSettings } : {}),

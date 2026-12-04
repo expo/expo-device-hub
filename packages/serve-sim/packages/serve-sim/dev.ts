@@ -34,6 +34,10 @@ import { servePreview } from "./src/runtime";
 const PORT = Number(process.env.PORT) || 3200;
 const CLIENT_DIR = resolve(import.meta.dir, "src/client");
 const CLIENT_ENTRY = resolve(CLIENT_DIR, "client.tsx");
+// The client bundles HubClient's app drop code, and the files it imports, by
+// relative path. Watch all of HubClient's source so a change there rebuilds the
+// client without a list of files to keep in step with those imports.
+const HUB_CLIENT_SRC_DIR = resolve(import.meta.dir, "../../../@expo/hub-client/src");
 
 // The in-page UI routes host requests (shell exec, simulator settings, SSE
 // side-channels) through one `/exec-ws` control socket, authenticated with
@@ -94,6 +98,8 @@ async function buildClient() {
   const result = await Bun.build({
     entrypoints: [CLIENT_ENTRY],
     minify: false,
+    // A broken save reports through result.logs and keeps the dev server watching.
+    throw: false,
     target: "browser",
     format: "esm",
     define: {
@@ -153,6 +159,12 @@ watch(CLIENT_DIR, { recursive: true }, (_event, filename) => {
   if (!/\.(tsx?|css)$/.test(name)) return;
   if (/\.tsx?$/.test(name)) pendingClientBuild = true;
   if (name.endsWith(".css")) pendingTailwindBuild = true;
+  scheduleWatchedBuild();
+});
+
+watch(HUB_CLIENT_SRC_DIR, { recursive: true }, (_event, filename) => {
+  if (!filename || !/\.tsx?$/.test(String(filename))) return;
+  pendingClientBuild = true;
   scheduleWatchedBuild();
 });
 
@@ -275,7 +287,7 @@ async function devMiddleware(request: Request): Promise<Response | undefined> {
 
   if (path === "/app-drop-worker.js") {
     const result = await Bun.build({
-      entrypoints: [resolve(import.meta.dir, "src/client/utils/app-drop-worker.ts")],
+      entrypoints: [resolve(import.meta.dir, "../../../@expo/hub-client/src/app-drop/worker.ts")],
       target: "browser",
       format: "esm",
     });

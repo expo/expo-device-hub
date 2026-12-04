@@ -63,5 +63,12 @@ export {
 } from "./mobile-keyboard";
 export { createPacedKeySender, type PacedKeySender } from "./paced-key-sender";
 export { textToKeyEventsLenient } from "./text-to-keys";
+export { describeUploadError, UNSUPPORTED_DROP, type UploadErrorText } from "./app-drop/errors";
+export {
+  isAppArchiveName,
+  isUnsupportedAppArchive,
+  UNSUPPORTED_INSTALL_FORMAT,
+} from "./app-drop/format";
+export { APP_FOLDER_GUIDANCE } from "./app-drop/folder";
 
 export { useMobileViewport } from "./useMobileViewport";

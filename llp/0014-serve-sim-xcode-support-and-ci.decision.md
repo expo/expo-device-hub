@@ -33,6 +33,14 @@ because the packaged middleware regression exercises those files and must run
 when Hub-only changes affect CLI dispatch. [observed: `.eas/workflows/sim-test.yml`;
 `packages/serve-sim/packages/serve-sim/src/__tests__/bundle-portability.test.ts`]
 
+HubClient's `src/app-drop` folder triggers it too: serve-sim bundles that shared
+app drop code into its preview and its install worker. So do the two HubClient
+files that this code imports, `src/random-id.ts` and `src/transport-errors.ts`.
+A HubClient test fails when serve-sim loads a HubClient file that these paths do
+not cover. [observed: `.eas/workflows/sim-test.yml`; imports of
+`@expo/hub-client/src/app-drop` in `client/utils/drop.ts` and
+`app-install-worker.ts`; `packages/@expo/hub-client/src/__tests__/app-drop-ci-paths.test.ts`]
+
 - **Checks** (lint and typecheck) run on every PR push [observed: `.eas/workflows/checks.yml`].
 - **serve-sim tests** run on every push to a PR that is ready for review, and when a draft becomes ready. A draft runs them only with the `ci-ready` label: adding the label starts a run, and each later push runs again while the label stays. Iterate on a draft without the label [confirmed: Gabe Debes, 2026-10-17; observed: the `types` and `if` of the `pull_request` trigger in `.eas/workflows/sim-test.yml`]. A run builds the package and fixtures once with Xcode 26, then runs the unit shards and two Simulator jobs on each runtime: one job runs `*.slow.e2e.test.ts`, the other runs the rest. `.eas/functions/test-sim-runtime` selects each group.
 - **serve-sim Xcode 27 build** runs every night at 06:17 GMT, and on any PR, draft or ready, while it has the `xcode-27` label: adding the label starts a run [confirmed: Gabe Debes, 2026-10-17; observed: `.eas/workflows/sim-test-xcode27.yml`]. EAS runs scheduled workflows only from the default branch [observed: EAS Workflows syntax reference, `on.schedule.cron`].

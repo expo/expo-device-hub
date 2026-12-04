@@ -46,6 +46,11 @@
       "import": "./dist/shapes/index.mjs",
       "default": "./dist/shapes/index.mjs"
     },
+    "./app-drop-worker": {
+      "types": "./dist/app-drop/worker.d.ts",
+      "import": "./dist/app-drop/worker.mjs",
+      "default": "./dist/app-drop/worker.mjs"
+    },
     "./models": {
       "types": "./dist/models/index.d.ts",
       "import": "./dist/models/index.mjs",
@@ -78,6 +83,7 @@
   },
   "scripts": {
     "build": "swc src -d dist --strip-leading-paths --out-file-extension mjs --delete-dir-on-start --ignore \"**/__tests__/**\" && tsc -p tsconfig.build.json",
+    "build:worker": "bun scripts/build-app-drop-worker.ts",
     "dev": "swc src -d dist --strip-leading-paths --out-file-extension mjs --ignore \"**/__tests__/**\" -w",
     "clean": "rm -rf dist",
     "test": "bun test",
@@ -88,6 +94,7 @@
     "format:check": "oxfmt --check"
   },
   "dependencies": {
+    "multitars": "^1.0.2",
     "use-sync-external-store": "^1.7.0"
   },
   "devDependencies": {

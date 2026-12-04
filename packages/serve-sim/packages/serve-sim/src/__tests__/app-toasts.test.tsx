@@ -7,7 +7,10 @@ import {
   ShareLinkToastContent,
   UploadToastContent,
 } from "../client/components/app-toasts";
-import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "../client/utils/app-drop-folder";
+import {
+  APP_FOLDER_GUIDANCE,
+  APP_FOLDER_UNREADABLE,
+} from "../../../../../@expo/hub-client/src/app-drop/folder";
 
 describe("UploadToastContent", () => {
   test("labels a queued folder without showing upload progress", () => {
