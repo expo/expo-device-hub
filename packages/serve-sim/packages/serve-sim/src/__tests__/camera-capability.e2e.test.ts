@@ -454,6 +454,28 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("adding a real audio input to a fake camera session does not crash", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const beforeMic = lines(APP, "mic-input").length;
+      const beforeFrames = lines(APP, "frame").length;
+      // Without a grant, iOS shows a microphone prompt that outlives the app and the suite,
+      // and later suites on this simulator can no longer make their app key.
+      simctl(["privacy", udid!, "grant", "microphone", APP]);
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureAddMicInput"]);
+      await waitFor(
+        () =>
+          lines(APP, "mic-input").length > beforeMic &&
+          lines(APP, "frame").length > beforeFrames &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
   test("a session enabling the camera without a source keeps the current feed", async () => {
     try {
       cli(["enable", "--file", red]);
@@ -468,18 +490,58 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
-  test("a session enabling the camera without a source restores a feed a failed switch emptied", async () => {
+  test("a session enabling the camera without a source after a failed switch keeps the restored feed", async () => {
     try {
       cli(["enable", "--file", red]);
       expect(() => cli(["switch", "webcam", "serve-sim-missing-camera"])).toThrow();
-      expect((await readCameraStatus(udid!)).source).toBe("none");
+      expect((await readCameraStatus(udid!)).source).toBe("image");
       await cameraCapability.setEnabled({
         udid: udid!,
         bundleId: null,
         options: {},
         enabled: true,
       });
-      expect((await readCameraStatus(udid!)).source).toBe("placeholder");
+      expect((await readCameraStatus(udid!)).source).toBe("image");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("enabling an audio-only video on a fresh helper fails with the source error", async () => {
+    cli(["disable"]);
+    const wav = join(scratch, "silence.wav");
+    const audioOnly = join(scratch, "audio-only.mp4");
+    // 0.1 s of 16-bit mono silence, converted to an MP4 with only an AAC track.
+    const pcm = Buffer.alloc(1600);
+    const header = Buffer.alloc(44);
+    header.write("RIFF", 0);
+    header.writeUInt32LE(36 + pcm.length, 4);
+    header.write("WAVEfmt ", 8);
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(8000, 24);
+    header.writeUInt32LE(16000, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write("data", 36);
+    header.writeUInt32LE(pcm.length, 40);
+    writeFileSync(wav, Buffer.concat([header, pcm]));
+    execFileSync("afconvert", ["-f", "mp4f", "-d", "aac", wav, audioOnly]);
+    type Failure = { status?: number; stdout?: string; stderr?: string };
+    const failure = ((): Failure | null => {
+      try {
+        cli(["enable", "--file", audioOnly]);
+        return null;
+      } catch (error) {
+        return error as Failure;
+      }
+    })();
+    try {
+      expect(failure?.status).toBe(1);
+      expect(String(failure?.stderr)).toContain("no video track");
+      // --quiet keeps stdout free of a result that names the failed source.
+      expect(String(failure?.stdout ?? "")).toBe("");
+      expect((await readCameraStatus(udid!)).alive).toBe(false);
     } finally {
       cli(["disable"]);
     }
