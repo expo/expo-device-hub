@@ -200,6 +200,17 @@ describe("mic enable", () => {
       source: "file",
       arg: file,
       loop: true,
+      helperRelaunched: true,
+    });
+
+    // Without --build, reusing a live helper reports helperRelaunched: false.
+    expect(await runMic(["enable", "--file", file, "-q"])).toBe(0);
+    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({
+      udid: UDID,
+      enabled: true,
+      source: "file",
+      arg: file,
+      loop: false,
       helperRelaunched: false,
     });
   });
