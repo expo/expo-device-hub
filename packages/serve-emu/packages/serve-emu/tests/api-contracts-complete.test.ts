@@ -22,6 +22,7 @@ import {
   parseLocationUpdateResponse,
   parseLogcatEvent,
   parseLogcatEventJson,
+  parseMicrophoneStatusResponse,
   parseNetworkResponse,
   parseNightModeResponse,
   parseOrientationResponse,
@@ -32,6 +33,7 @@ import {
   parseSessionSnapshot,
   parseSoftwareKeyboardResponse,
   parseStreamEncoderSettingsResponse,
+  type MicrophoneSourceStatus,
   type RoutePlaybackSnapshot,
   type SessionSnapshot,
 } from "../src/shared/api-contracts.ts";
@@ -473,6 +475,61 @@ describe("complete API success contracts", () => {
     expect(parseRouteMutationResponse({ ok: true, route: routeSnapshot }).route).toEqual(
       routeSnapshot,
     );
+  });
+
+  test("parses every microphone source variant", () => {
+    const base = { serial: "emulator-5554", supported: true, stream: "streaming", lastError: null };
+    const sources: MicrophoneSourceStatus[] = [
+      { kind: "silence" },
+      {
+        kind: "audio",
+        label: "tone",
+        loop: false,
+        positionMs: 100,
+        durationMs: 100,
+        finished: true,
+      },
+      { kind: "stream", label: "live", sampleRate: 48_000, bufferedMs: 40, droppedMs: 0 },
+    ];
+    for (const source of sources) {
+      expect(
+        parseMicrophoneStatusResponse({ ok: true, microphone: { ...base, source } }).microphone
+          .source,
+      ).toEqual(source);
+    }
+    for (const method of ["POST", "PATCH", "DELETE"] as const) {
+      expect(
+        parseApiSuccess("/api/microphone/audio", method, {
+          ok: true,
+          microphone: { ...base, source: sources[1] },
+        }).microphone.source,
+      ).toEqual(sources[1]!);
+    }
+    expect(
+      parseApiSuccess("/api/microphone/replay", "POST", {
+        ok: true,
+        microphone: { ...base, source: sources[2] },
+      }).microphone.source,
+    ).toEqual(sources[2]!);
+
+    expect(() =>
+      parseMicrophoneStatusResponse({
+        ok: true,
+        microphone: { ...base, source: { ...sources[1], finished: "yes" } },
+      }),
+    ).toThrow("microphone.source.finished must be a boolean");
+    expect(() =>
+      parseMicrophoneStatusResponse({
+        ok: true,
+        microphone: { ...base, source: { ...sources[2], sampleRate: "48000" } },
+      }),
+    ).toThrow("microphone.source.sampleRate must be a finite number");
+    expect(() =>
+      parseMicrophoneStatusResponse({
+        ok: true,
+        microphone: { ...base, source: { kind: "radio" } },
+      }),
+    ).toThrow("microphone.source.kind is invalid");
   });
 
   test("parses both recorded event variants and session mutations", () => {

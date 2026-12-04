@@ -12,6 +12,7 @@ import {
 } from "../src/api/router.ts";
 import { createApiRoutes } from "../src/api/routes/index.ts";
 import { placeholderCameraImage } from "../src/camera.ts";
+import { MicrophoneInputError } from "../src/microphone.ts";
 import {
   MAX_APK_MULTIPART_BYTES,
   MAX_MEDIA_MULTIPART_BYTES,
@@ -89,7 +90,9 @@ const EXPECTED_ROUTES = [
   ["DELETE", "/api/camera/image"],
   ["GET", "/api/microphone"],
   ["POST", "/api/microphone/audio"],
+  ["PATCH", "/api/microphone/audio"],
   ["DELETE", "/api/microphone/audio"],
+  ["POST", "/api/microphone/replay"],
 ] as const satisfies readonly (readonly [ApiMethod, string])[];
 
 const METHOD_ORDER: readonly ApiMethod[] = [
@@ -185,7 +188,14 @@ const microphoneStatus = {
   serial: "emulator-5554",
   supported: true,
   stream: "waiting",
-  source: { kind: "audio", label: "tone", loop: true, positionMs: 0, durationMs: 1000 },
+  source: {
+    kind: "audio",
+    label: "tone",
+    loop: true,
+    positionMs: 0,
+    durationMs: 1000,
+    finished: false,
+  },
   lastError: null,
 } as const;
 
@@ -452,6 +462,8 @@ function fakeDependencies(overrides: Partial<ApiDependencies> = {}): ApiDependen
     getMicrophone: () => microphoneStatus,
     playMicrophoneAudio: async () => microphoneStatus,
     stopMicrophoneAudio: () => microphoneStatus,
+    replayMicrophoneAudio: () => microphoneStatus,
+    setMicrophoneLoop: () => microphoneStatus,
   };
 
   return { ...dependencies, ...overrides };
@@ -484,6 +496,10 @@ function validRequest(method: ApiMethod, path: string): Request {
       body: new Uint8Array([82, 73, 70, 70]),
       headers: { "Content-Type": "audio/wav" },
     });
+  }
+
+  if (key === "PATCH /api/microphone/audio" || key === "POST /api/microphone/replay") {
+    return new Request(`${BASE_URL}${path}?loop=true`, { method });
   }
 
   if (key === "POST /api/camera/image") {
@@ -540,14 +556,14 @@ const silentLogger: ApiLogger = {
 };
 
 describe("domain API route table", () => {
-  test("registers the exact 67 method/path pairs across 48 paths", () => {
+  test("registers the exact 69 method/path pairs across 49 paths", () => {
     const routes = createApiRoutes();
 
     expect(routes.map(({ method, path }) => [method, path])).toEqual(
       EXPECTED_ROUTES.map(([method, path]) => [method, path]),
     );
-    expect(routes).toHaveLength(67);
-    expect(new Set(routes.map((route) => route.path)).size).toBe(48);
+    expect(routes).toHaveLength(69);
+    expect(new Set(routes.map((route) => route.path)).size).toBe(49);
     const contractPairs = Object.entries(API_SUCCESS_PARSERS).flatMap(([path, methods]) =>
       Object.keys(methods).map((method) => `${method} ${path}`),
     );
@@ -575,12 +591,12 @@ describe("domain API route table", () => {
     expect(invoked).toEqual(EXPECTED_ROUTES.map(([method, path]) => `${method} ${path}`));
   });
 
-  test("returns structured OPTIONS 405 with exact Allow for all 48 paths", async () => {
+  test("returns structured OPTIONS 405 with exact Allow for all 49 paths", async () => {
     const router = createApiRouter(createApiRoutes());
     const deps = fakeDependencies();
     const paths = [...new Set(EXPECTED_ROUTES.map((route) => route[1]))];
 
-    expect(paths).toHaveLength(48);
+    expect(paths).toHaveLength(49);
     for (const path of paths) {
       const response = await router.handle(
         new Request(`${BASE_URL}${path}`, { method: "OPTIONS" }),
@@ -867,6 +883,54 @@ describe("domain API failures", () => {
       "conflict",
       "location control requires an Android Emulator",
     );
+  });
+
+  test("maps microphone replay and loop input errors to 400 and a missing clip to 409", async () => {
+    const router = createApiRouter(createApiRoutes());
+    const seen: unknown[] = [];
+    const deps = fakeDependencies({
+      replayMicrophoneAudio: (options) => {
+        seen.push(options);
+        throw new MicrophoneInputError("no audio clip loaded", 409);
+      },
+      setMicrophoneLoop: (loop) => {
+        seen.push(loop);
+        return microphoneStatus;
+      },
+    });
+    await expectFailure(
+      await router.handle(
+        new Request(`${BASE_URL}/api/microphone/replay`, { method: "POST" }),
+        deps,
+      ),
+      409,
+      "conflict",
+      "no audio clip loaded",
+    );
+    await expectFailure(
+      await router.handle(
+        new Request(`${BASE_URL}/api/microphone/replay?loop=maybe`, { method: "POST" }),
+        deps,
+      ),
+      400,
+      "invalid_request",
+      "loop must be true or false",
+    );
+    await expectFailure(
+      await router.handle(
+        new Request(`${BASE_URL}/api/microphone/audio`, { method: "PATCH" }),
+        deps,
+      ),
+      400,
+      "invalid_request",
+      "loop must be true or false",
+    );
+    const patched = await router.handle(
+      new Request(`${BASE_URL}/api/microphone/audio?loop=false`, { method: "PATCH" }),
+      deps,
+    );
+    expect(patched!.status).toBe(200);
+    expect(seen).toEqual([{}, false]);
   });
 
   test("maps downstream errors to a safe 502 response", async () => {
