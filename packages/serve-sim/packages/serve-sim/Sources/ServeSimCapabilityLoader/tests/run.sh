@@ -46,6 +46,16 @@ xcrun clang \
 # Without a zone file in the environment, the constructor of the included dylib stays inert.
 env -u SERVE_SIM_TIME_ZONE_FILE "$OUT_DIR/time-zone-capability-test"
 
+xcrun clang \
+    -std=c11 -g -O1 \
+    -Wall -Wextra -Werror -Wconversion -Wshadow \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+    -Wl,-U,_serve_sim_startup \
+    -o "$OUT_DIR/clock-capability-test" \
+    "$HERE/../../ServeSimClock/tests/clock-capability-test.c"
+
+"$OUT_DIR/clock-capability-test"
+
 # clang --analyze exits 0 even when it reports, and -Werror does not change that,
 # so the findings themselves are the signal.
 ANALYSIS="$OUT_DIR/analysis.txt"

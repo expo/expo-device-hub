@@ -32,6 +32,7 @@ import { stateDir } from "./state";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
 import { UI_OPTIONS, clearSpringBoardZone } from "./ui-settings";
+import { CLOCK_WRITE_TIMEOUT_MS, normalizeClock } from "./clock";
 import { SPRINGBOARD_RESTART_COMMAND_TIMEOUT_MS, TIME_ZONE_WRITE_TIMEOUT_MS } from "./time-zone";
 import { withTimeZoneLock } from "./time-zone-lock";
 import { UiInputError } from "./ui-input-error";
@@ -223,6 +224,23 @@ const ACTION_SCHEMAS = {
         .refine((zone) => normalizeMacTimeZone(zone) !== null, "must be host or an IANA zone name"),
     })
     .meta({ description: "Set the time zone: host, or an IANA name such as Europe/Berlin." }),
+  "clock.get": z.object({ udid: Device }).meta({
+    description:
+      "Read the clock: host for the Mac's time, or the shifted time now in the simulator's zone, with its offset.",
+  }),
+  "clock.set": z
+    .object({
+      udid: Device,
+      value: z
+        .string()
+        .max(40)
+        .refine((time) => normalizeClock(time) !== null, "must be host or a date and time"),
+    })
+    .meta({
+      description:
+        "Set the clock while a session owns the device: host, or a date and time such as " +
+        "2030-01-01T09:00 (the simulator's zone) or 2030-01-01T09:00Z. The time keeps ticking.",
+    }),
   "settings.status": z
     .object({ udid: Device })
     .meta({ description: "Read every simulator setting." }),
@@ -656,6 +674,14 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       return {
         ...uiSet("time-zone", parseParams(action, raw)),
         timeoutMs: Math.max(actionTimeoutMs(), TIME_ZONE_WRITE_TIMEOUT_MS),
+      };
+    case "clock.get":
+      return uiGet("clock", parseParams(action, raw));
+    case "clock.set":
+      // A kill before the CLI's rollback would leave the new offset or launchd's insert changed.
+      return {
+        ...uiSet("clock", parseParams(action, raw)),
+        timeoutMs: Math.max(actionTimeoutMs(), CLOCK_WRITE_TIMEOUT_MS),
       };
     case "settings.status": {
       const p = parseParams(action, raw);

@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  CAPABILITY_LOADER_ABI,
   assertResidentMetadataPresent,
   capabilityConfigPath,
   capabilityLoaderDir,
@@ -443,6 +444,8 @@ async function prepareResidentEgressUnlocked(
         boot: null,
         warmupPolicy: policy,
         assets: { hashes, pageIdentity: pageIdentity(page) },
+        // Sessions on this boot arm the loader copied above, not their own install's (LLP 0007).
+        loaderAbi: CAPABILITY_LOADER_ABI,
       },
     };
     // Enrollment precedes config publication and boot; it is not an admission acknowledgement.

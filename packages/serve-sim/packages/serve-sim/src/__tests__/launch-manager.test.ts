@@ -316,6 +316,18 @@ describe("state without a launched app", () => {
 });
 
 describe("releaseLaunchState", () => {
+  test("releases only the exiting session's loader ABI", () => {
+    writeRawState(
+      JSON.stringify({
+        sessionPids: [process.pid, process.ppid],
+        sessionLoaderAbis: { [process.pid]: 1, [process.ppid]: 1 },
+        launchArgs: [],
+        capabilities: {},
+      }),
+    );
+    expect(releaseLaunchState(UDID, process.pid)).toBe(true);
+    expect(readLaunchState(UDID)?.sessionLoaderAbis).toEqual({ [process.ppid]: 1 });
+  });
   const record = (ownerPid: number | null) => ({
     name: "probe",
     bundleId: "a",

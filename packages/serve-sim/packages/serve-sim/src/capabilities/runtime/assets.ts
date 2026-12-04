@@ -24,3 +24,9 @@ export function capabilityLoaderDir(): string {
 export function capabilityLoaderPath(): string {
   return join(capabilityLoaderDir(), "libServeSimCapabilityLoader.dylib");
 }
+
+/** The ABI of this install's capability loader. ABI 1 adds the wall-clock entry point. */
+export const CAPABILITY_LOADER_ABI = 1;
+
+/** The first loader ABI with the wall-clock entry point, `serve_sim_set_wall_clock_offset`. */
+export const WALL_CLOCK_LOADER_ABI = 1;

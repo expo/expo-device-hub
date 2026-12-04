@@ -11,6 +11,7 @@ import {
 import {
   assertCapabilityLoaderBuilt,
   capabilityConfigPath,
+  capabilityLoaderAbi,
   capabilityLoaderPath,
   managedStartupDylibs,
   writeManagedStartupDylibs,
@@ -66,6 +67,35 @@ const CONFIG_VAR = "SERVE_SIM_CAPABILITIES_CONFIG";
 // @ref LLP 0011#boot-is-a-readiness-barrier — a just-booted iOS 27 simulator can take more than 15 s per spawn.
 const LOADER_SPAWN_TIMEOUT_MS = 30_000;
 
+/** Same launchd_sim identity used by simulator UI settings; changes on reboot. */
+export async function capabilityBootSession(
+  udid: string,
+  read: (args: string[]) => Promise<string> = (args) => simctl(args, 15_000),
+): Promise<string> {
+  const boot = (await read(["spawn", udid, "launchctl", "managerpid"])).trim();
+  if (!/^\d+$/.test(boot)) {
+    throw new Error(
+      `Could not identify the boot session for simulator ${udid}. Make sure it is booted and try again.`,
+    );
+  }
+  return boot;
+}
+
+/**
+ * This process's record of the loader ABI it arms. A resident boot arms a pinned copy whose ABI
+ * can be unknown; then the process records none, so a clock command refuses it.
+ */
+function withArmedLoaderAbi(
+  abis: Record<number, number> | undefined,
+  udid: string,
+): Record<number, number> {
+  const next = { ...abis };
+  const abi = capabilityLoaderAbi(udid);
+  if (abi === undefined) delete next[process.pid];
+  else next[process.pid] = abi;
+  return next;
+}
+
 function releaseLaunchStateUnlocked(
   udid: string,
   ownerPid: number,
@@ -85,6 +115,7 @@ function releaseLaunchStateUnlocked(
     else released.push(record);
   }
   const sessionPids = previous.sessionPids?.filter((pid) => pid !== ownerPid);
+  if (previous.sessionLoaderAbis) delete previous.sessionLoaderAbis[ownerPid];
   const exclusivePid = previous.exclusivePid;
   if (exclusivePid === ownerPid || (exclusivePid !== undefined && ownerIsGone(exclusivePid)))
     delete previous.exclusivePid;
@@ -377,16 +408,68 @@ function validateStartupDylibs(paths: string[]): void {
   }
 }
 
-async function publishLaunchState(
+interface PreparedCapabilityLaunch {
+  state: LaunchState;
+  config: string;
+  startupDylibs: string[];
+}
+
+async function prepareCapabilityLaunch(
   udid: string,
   state: LaunchState,
-  snapshot?: CapabilityLaunchSnapshot,
-  verifyBoot?: () => Promise<unknown>,
-): Promise<void> {
+  requested: readonly Capability[] = [],
+): Promise<PreparedCapabilityLaunch> {
+  const scoped = Object.values(state.capabilities).some(
+    (capability) => capability.bootSession !== undefined || capability.name === "clock",
+  );
+  if (scoped) {
+    const boot = await capabilityBootSession(udid);
+    if (
+      requested.some(
+        (capability) => capability.bootSession !== undefined && capability.bootSession !== boot,
+      )
+    ) {
+      throw new Error(
+        `Simulator ${udid} restarted while its capability was prepared; retry the command.`,
+      );
+    }
+    state = {
+      ...state,
+      capabilities: Object.fromEntries(
+        Object.entries(state.capabilities).filter(([, capability]) =>
+          capability.bootSession === undefined
+            ? capability.name !== "clock"
+            : capability.bootSession === boot,
+        ),
+      ),
+    };
+  }
   const config = renderCapabilityConfig(state);
   assertResidentConfigRetained(udid, config);
   const desiredStartupDylibs = startupDylibs(state.capabilities);
   validateStartupDylibs(desiredStartupDylibs);
+  return { state, config, startupDylibs: desiredStartupDylibs };
+}
+
+async function publishLaunchState(
+  udid: string,
+  state: LaunchState,
+  snapshot?: CapabilityLaunchSnapshot,
+  requested: readonly Capability[] = [],
+): Promise<void> {
+  await publishPreparedCapabilityLaunch(
+    udid,
+    await prepareCapabilityLaunch(udid, state, requested),
+    snapshot,
+  );
+}
+
+async function publishPreparedCapabilityLaunch(
+  udid: string,
+  { state, config, startupDylibs: desiredStartupDylibs }: PreparedCapabilityLaunch,
+  snapshot?: CapabilityLaunchSnapshot,
+  verifyBoot?: () => Promise<unknown>,
+): Promise<void> {
   verifyBoot ??= residentBootVerifier(udid, state);
   const previous = snapshot ?? (await snapshotCapabilityLaunch(udid, verifyBoot));
   // Running apps' loaders watch the config. Removals go out before arming, so an app launched
@@ -460,6 +543,7 @@ export async function rearmCapabilityLoader(udid: string): Promise<void> {
     await publishLaunchState(udid, {
       ...previous,
       sessionPids: [...new Set([...(previous.sessionPids ?? []), process.pid])],
+      sessionLoaderAbis: withArmedLoaderAbi(previous.sessionLoaderAbis, udid),
     });
   });
 }
@@ -622,17 +706,17 @@ export async function withAppLaunchState(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const hasCapabilities = Object.keys(state.capabilities).length > 0;
-    if (hasCapabilities) validateStartupDylibs(startupDylibs(state.capabilities));
+    const prepared = hasCapabilities ? await prepareCapabilityLaunch(udid, state) : undefined;
     const previousEnvironment = hasCapabilities
       ? await snapshotCapabilityLaunch(udid, verifyBoot)
       : undefined;
     const wasArmed = armedHere.has(udid);
     if (!hasCapabilities && verifyBoot) await verifyBoot();
     try {
-      if (hasCapabilities)
+      if (prepared)
         await timeStartup(
           "app.launch.capabilities",
-          () => publishLaunchState(udid, state, previousEnvironment, verifyBoot),
+          () => publishPreparedCapabilityLaunch(udid, prepared, previousEnvironment, verifyBoot),
           udid,
         );
       else {
@@ -650,7 +734,7 @@ export async function withAppLaunchState(
           await restoreCapabilityLaunch(
             udid,
             previousEnvironment,
-            startupDylibs(state.capabilities),
+            prepared?.startupDylibs ?? [],
             verifyBoot,
           );
           if (!wasArmed) armedHere.delete(udid);
@@ -753,17 +837,22 @@ export async function configureCapability(
  * For a command that runs beside the session that owns the device: records the capability under
  * that session (LLP 0007), so its teardown removes it. `sessionOwner` runs under the device lock,
  * so a session that has already released the device is never named. Returns false, and changes
- * nothing, when no live session owns the device.
+ * nothing, when no live session owns the device. When enabling, a record that session already
+ * holds is left as it is if `keep` accepts it; `keep` runs under the device lock.
  */
 export async function configureSessionCapability(
   udid: string,
   definition: CapabilityDefinition,
   options: Omit<ConfigureOptions, "ownerPid">,
   sessionOwner: (udid: string) => number | null,
+  keep?: (recorded: RecordedCapability) => boolean | Promise<boolean>,
 ): Promise<boolean> {
   return withLaunchStateLock(udid, async () => {
     const ownerPid = sessionOwner(udid);
     if (ownerPid === null) return false;
+    const recorded = readLaunchState(udid)?.capabilities[definition.name];
+    if (options.enabled && recorded?.ownerPids.includes(ownerPid) && (await keep?.(recorded)))
+      return true;
     await configureCapabilityUnlocked(udid, definition, { ...options, ownerPid });
     return true;
   });
@@ -932,12 +1021,17 @@ async function enableCapabilitiesUnlocked(
   const state: LaunchState = {
     ...(previous ?? { launchArgs: [], capabilities: {} }),
     capabilities: { ...previous?.capabilities, ...added },
+    ...(ownerPid === process.pid || armSession
+      ? { sessionLoaderAbis: withArmedLoaderAbi(previous?.sessionLoaderAbis, udid) }
+      : {}),
     ...(armSession
-      ? { sessionPids: [...new Set([...(previous?.sessionPids ?? []), process.pid])] }
+      ? {
+          sessionPids: [...new Set([...(previous?.sessionPids ?? []), process.pid])],
+        }
       : {}),
   };
   if (armSession) armedHere.add(udid);
-  await publishLaunchState(udid, state);
+  await publishLaunchState(udid, state, undefined, capabilities);
   if (relaunch) await relaunchTarget(udid, bundleId, state);
 }
 
@@ -1047,6 +1141,18 @@ async function disableCapabilityUnlocked(
   if (relaunch && removed && booted) await relaunchTarget(udid, bundleId, state);
 }
 
+/** The loader config launchd hands to apps it starts; empty when it hands none. */
+export async function launchdCapabilityConfig(
+  udid: string,
+  read: (args: string[]) => Promise<string> = simctl,
+): Promise<string> {
+  // @ref LLP 0011#additional-boot-dylibs — Boot inheritance can survive an empty launchctl environment.
+  return (
+    (await read(["spawn", udid, "launchctl", "getenv", CONFIG_VAR])).trim() ||
+    (await read(["getenv", udid, CONFIG_VAR]).catch(() => "")).trim()
+  );
+}
+
 export async function isCapabilityArmed(
   udid: string,
   name: string,
@@ -1061,11 +1167,7 @@ export async function isCapabilityArmed(
     return false;
   }
   const configPath = capabilityConfigPath(udid);
-  // @ref LLP 0011#additional-boot-dylibs — Boot inheritance can survive an empty launchctl environment.
-  const configEnv =
-    (await read(["spawn", udid, "launchctl", "getenv", CONFIG_VAR])).trim() ||
-    (await read(["getenv", udid, CONFIG_VAR]).catch(() => "")).trim();
-  if (configEnv !== configPath) return false;
+  if ((await launchdCapabilityConfig(udid, read)) !== configPath) return false;
   let config: string;
   try {
     config = readFileSync(configPath, "utf8");

@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020); 2026-12-02 (added the time-zone capability and records owned by the device's session)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020); 2026-12-02 (added the time-zone capability, records owned by the device's session, and the wall clock wrappers for the clock capability)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -301,12 +301,14 @@ something that reliably removes it:
   list, from a one-shot enable, outlives the command that created it. A record
   owned by sessions is released, with its host helper, when its last owner exits.
   The insert is removed only when no live session or capability needs it.
-- A one-shot command may instead record a capability under the live session that
-  owns the device, adding that session to the record's owners, so the record ends
-  with its sessions
+- A one-shot command, such as `ui time-zone` or `ui clock`, may instead record a
+  capability under the live session that owns the device, adding that session to
+  the record's owners, so the record ends with its sessions
   (`configureSessionCapability` in `src/capabilities/runtime/manager.ts`). It picks that session
   under the device lock and changes nothing when no live session owns the device,
-  so a session that has already released the device is never named.
+  so a session that has already released the device is never named. `ui clock`
+  also checks for one before it writes its offset file, which apps of a session
+  that died may still follow.
 
 For the CLI's boot/install/launch ordering and readiness boundary, see
 [LLP 0011](0011-serve-sim-session-startup.explainer.md) (Draft).
@@ -415,6 +417,82 @@ Capture's startup image resolves existing Objective-C runtime functions and enum
 session factory methods without sending Objective-C messages during initialization.
 Proxy dictionaries are constructed only when those factories are called. Its build checks
 that no framework or Objective-C runtime dependency has been linked into the image.
+
+## The wall clock
+
+dyld interposes functions only for images inserted at `exec`. A capability that the loader
+`dlopen`s later cannot replace a C function in other images, and `dyld_dynamic_interpose`
+had no effect on iOS 26.5. So the loader carries the clock capability's hooks itself: it
+interposes `clock_gettime`, `clock_gettime_nsec_np`, `gettimeofday`, `time` and
+`timespec_get`, and adds an offset for `CLOCK_REALTIME` only. Monotonic clocks stay real, so
+timers and animations are not affected. Foundation's `NSDate` and JavaScriptCore's `Date` read
+these functions, so they move too.
+
+Deadlines need the real clock. libpthread and the kernel judge an absolute deadline with it, so
+`pthread_cond_timedwait` and `dispatch_walltime` move a deadline back by the offset. libdispatch
+also reads the wall clock itself to judge its deadlines, so its own reads, from its `__TEXT`, stay
+real. Without this, a later time hangs timed waits, and an earlier one ends them at once.
+
+The offset is 0 until the clock capability calls `serve_sim_set_wall_clock_offset`, through
+`wall-clock.h`, and with 0 each wrapper passes straight through. The wrappers are in every
+process that carries the loader, daemons included, at the cost of one atomic read per call.
+The clock capability is `startupAndDeferred` and links libSystem only, so an app launched after
+a change reads the new time from its first call, and an app that was running loads it later.
+An app that loads it later, or that started between the offset write and the config record,
+gets `NSSystemClockDidChangeNotification` and the significant time change: the image posts them
+when the offset file or the config is newer than the app.
+When the loader's config no longer names a clock image, the session has ended, and the app
+goes back to the host time. The image of any serve-sim install counts, because the Hub vendors
+its own and a session that died leaves the image it inserted
+[observed: `Sources/ServeSimCapabilityLoader/serve-sim-capability-loader.c`,
+`Sources/ServeSimClock/ServeSimClock.c`].
+The clock-change notification stays in the app. The significant time change goes out once for
+the apps that apply a change before its post, and again for an app that applies it later, each
+post claimed as for the [time zone](#the-time-zone), with a marker next to the offset file. Its
+name adds the offset the image applied to the identity of the offset file, because the end of a
+session moves apps back to the host time with the offset file unchanged. Each offset write removes
+the markers of earlier changes [observed:
+`Sources/ServeSimCapabilityLoader/significant-time-change.h`, `src/capability-files.ts`].
+A clock record names its simulator boot through `launchctl managerpid`, the same identity used
+by UI settings. Readback rejects a record from another boot, even while its owning preview
+process remains alive. Before any capability publication, including clipboard setup,
+capture rearming, and app launch, the launch manager removes clock records from earlier boots
+before validating startup image paths. A removed old install's clock image therefore does not
+block a later launch; missing images for the current boot and other startup capabilities still
+fail before changing launch configuration or stopping an app. A new explicit clock set records
+the current boot. Other capabilities retain their existing reboot behavior.
+Sessions also record the ABI of the loader they arm, including the default Hub clipboard setup. A
+process records that ABI only for itself, never for a foreign capability owner. A clock command
+refuses an older owning session before writing its offset; a one-shot command cannot upgrade
+the loader already loaded by that session's apps. Each live session counts, and so does each
+owner of a capability record, because sessions can share a record. The user must upgrade and
+restart the owning session and relaunch its apps.
+A resident egress boot arms the loader copy pinned at enrollment, not the loader of the install
+that runs the session ([LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)). Enrollment
+records the ABI of that copy, and a session that arms it records that ABI. An enrollment without
+an ABI comes from an older install: one that enrolled the boot and pinned its own loader, or one
+whose commands rewrote the launch state, as its schema drops the field it does not know. Then
+the pinned copy itself tells. serve-sim reads the copy's Mach-O symbol table (`LC_SYMTAB`, thin
+or universal, without running a tool), and the copy has the wall-clock ABI only when it exports
+`serve_sim_set_wall_clock_offset`: an external symbol defined in a section. The answer is kept
+for the file's path, size and modification time. A session that arms the copy records that ABI,
+and the clock command checks it, so restarting the session recovers the clock after such a
+rewrite. A copy that does not export the hook has no ABI: a clock command refuses before writing
+its offset, and a restart does not help, because only a cold start with a fresh egress
+enrollment pins a newer loader
+[observed: `src/capabilities/runtime/config.ts`, `src/capabilities/runtime/mach-o.ts`,
+`src/capabilities/runtime/manager.ts`, `src/capabilities/runtime/state.ts`,
+`src/egress-resources.ts`, `src/clock-capability.ts`].
+
+A new time from a compatible install keeps a clock record the session already holds, when its
+boot identity matches, its image follows the same offset file, and launchd still hands apps the
+loader's config, and only writes the offset. The record keeps the image of the
+install that made it, and apps follow the new offset through that image. Recording it again from
+another install would withdraw the record while the loader is armed, and apps would show the host
+time until it is back. The image of the install that sets the time is recorded only when the
+session holds no clock record yet. Every image follows the same offset file, so an app that
+loaded another install's image, such as one a session that died left, takes that time too
+[observed: `src/clock-capability.ts`, `setClockCapability`].
 
 ## Host resource lifecycle
 

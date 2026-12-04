@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 
 import { changePostProblems, sharedPostUnchecked, type ChangePosts } from "./time-change-posts";
 
-// The rules the time-zone E2E test applies to the posts of one change, checked on records such as
-// the launch fixture writes.
+// The rules the time-zone and clock E2E tests apply to the posts of one change, checked on
+// records such as the launch fixture writes.
 
 function app(name: string, before: number, applied: number, appliedAt: number, after: number) {
   return { app: name, before, applied, appliedAt, after } satisfies ChangePosts;
