@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -32,7 +33,7 @@ export function Dropdown({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ top: number; left: number; minWidth: number } | null>(null);
+  const [pos, setPos] = useState<PopupPos | null>(null);
 
   const place = () => {
     const rect = triggerRef.current?.getBoundingClientRect();
@@ -49,25 +50,19 @@ export function Dropdown({
     if (open) place();
   }, [open]);
 
-  // Second pass once the popup has a size: keep it inside the viewport. The settings triggers sit
-  // near the panel's right edge and the option list is wider than the trigger, and the last few
-  // triggers sit near the bottom of the window, where a downward list would open off screen.
+  // Second pass once the popup has a size: keep it inside the viewport.
   useLayoutEffect(() => {
     if (!open || !pos) return;
     const popup = popupRef.current;
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!popup || !rect) return;
-    const margin = 8;
-    const maxLeft = window.innerWidth - popup.offsetWidth - margin;
-    const left = pos.left > maxLeft ? Math.max(margin, maxLeft) : pos.left;
-    const above = rect.top - popup.offsetHeight - 4;
-    const top =
-      pos.top + popup.offsetHeight <= window.innerHeight - margin
-        ? pos.top
-        : above >= margin
-          ? above
-          : Math.max(margin, window.innerHeight - popup.offsetHeight - margin);
-    if (top !== pos.top || left !== pos.left) setPos({ ...pos, top, left });
+    const next = fitPopup(
+      pos,
+      rect.top,
+      { width: popup.offsetWidth, height: popup.offsetHeight },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+    if (next.top !== pos.top || next.left !== pos.left || next.bottom !== pos.bottom) setPos(next);
   }, [open, pos]);
 
   useEffect(() => {
@@ -98,7 +93,7 @@ export function Dropdown({
     };
   }, [open]);
 
-  // Focus the selected option once per open — keyed off `pos` because the
+  // Focus the search box or the selected option once per open — keyed off `pos` because the
   // popup only exists after placement, but guarded so scroll repositions
   // don't yank focus back from arrow-key navigation.
   const focusedThisOpen = useRef(false);
@@ -107,16 +102,8 @@ export function Dropdown({
       focusedThisOpen.current = false;
       return;
     }
-    if (!pos || focusedThisOpen.current) return;
-    const items = [
-      ...(popupRef.current?.querySelectorAll<HTMLButtonElement>("[role=option]") ?? []),
-    ];
-    if (!items.length) return;
-    focusedThisOpen.current = true;
-    const selected = multiple
-      ? -1
-      : items.findIndex((item) => item.getAttribute("aria-selected") === "true");
-    items[Math.max(selected, 0)]?.focus();
+    if (!pos || focusedThisOpen.current || !popupRef.current) return;
+    focusedThisOpen.current = focusOpenedPopup(popupRef.current, multiple);
   }, [open, pos, multiple]);
 
   const onPopupKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -173,8 +160,12 @@ export function Dropdown({
               setOpen(false);
               triggerRef.current?.focus();
             }}
-            style={{ top: pos.top, left: pos.left, minWidth: pos.minWidth }}
-            className="fixed max-h-90 overflow-y-auto bg-panel border border-white/12 rounded-[10px] p-1 shadow-[0_8px_24px_rgba(0,0,0,0.5)] text-[12px] text-white/90 z-50"
+            style={
+              pos.bottom === undefined
+                ? { top: pos.top, left: pos.left, minWidth: pos.minWidth }
+                : { bottom: pos.bottom, left: pos.left, minWidth: pos.minWidth }
+            }
+            className="fixed max-h-[min(22.5rem,calc(100dvh-16px))] overflow-y-auto bg-panel border border-white/12 rounded-[10px] p-1 shadow-[0_8px_24px_rgba(0,0,0,0.5)] text-[12px] text-white/90 z-50"
           >
             {children}
           </div>,
@@ -182,6 +173,56 @@ export function Dropdown({
         )}
     </>
   );
+}
+
+/** `bottom` is set when the popup opens above its trigger. */
+type PopupPos = { top: number; left: number; minWidth: number; bottom?: number };
+
+/**
+ * Keeps the popup inside the viewport. The settings triggers sit near the panel's right edge and
+ * the option list is wider than the trigger, and the last few triggers sit near the bottom of the
+ * window, where a downward list would open off screen. A popup above its trigger is held by its
+ * bottom edge, so a filter that shrinks the list leaves it against the trigger.
+ */
+export function fitPopup(
+  pos: PopupPos,
+  triggerTop: number,
+  popup: { width: number; height: number },
+  viewport: { width: number; height: number },
+): PopupPos {
+  const margin = 8;
+  const maxLeft = viewport.width - popup.width - margin;
+  const left = pos.left > maxLeft ? Math.max(margin, maxLeft) : pos.left;
+  const fitsBelow = pos.top + popup.height <= viewport.height - margin;
+  if (fitsBelow) return { ...pos, left, bottom: undefined };
+  if (triggerTop - popup.height - 4 >= margin) {
+    return { ...pos, left, bottom: viewport.height - triggerTop + 4 };
+  }
+  const top = Math.max(margin, viewport.height - popup.height - margin);
+  return { ...pos, top, left, bottom: undefined };
+}
+
+/**
+ * Focuses the search box when there is one, else the selected option. With a search box, the
+ * selected option still scrolls into view. Returns false while the popup has nothing to focus.
+ */
+export function focusOpenedPopup(
+  popup: Pick<HTMLElement, "querySelector" | "querySelectorAll">,
+  multiple?: boolean,
+): boolean {
+  const items = [...popup.querySelectorAll<HTMLButtonElement>("[role=option]")];
+  const selected = multiple
+    ? -1
+    : items.findIndex((item) => item.getAttribute("aria-selected") === "true");
+  const search = popup.querySelector<HTMLInputElement>("input[type=search]");
+  if (search) {
+    search.focus();
+    items[selected]?.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+  if (!items.length) return false;
+  items[Math.max(selected, 0)]?.focus();
+  return true;
 }
 
 export function DropdownOption({
@@ -209,6 +250,69 @@ export function DropdownOption({
   );
 }
 
+export type SelectOption = {
+  value: string;
+  label: string;
+  /** More text the search matches, such as a zone's current name. */
+  keywords?: string;
+};
+
+const fold = (text: string) => text.toLowerCase().replace(/[_\s]+/g, " ");
+
+/** `_` and a space are interchangeable, so "los angeles" finds `America/Los_Angeles`. */
+export function filterSelectOptions(options: SelectOption[], query: string): SelectOption[] {
+  const needle = fold(query.trim());
+  if (!needle) return options;
+  return options.filter((o) => fold(`${o.label} ${o.value} ${o.keywords ?? ""}`).includes(needle));
+}
+
+type OptionListProps = {
+  options: SelectOption[];
+  value: string;
+  onChange: (next: string) => void;
+};
+
+function OptionList({ options, value, onChange }: OptionListProps) {
+  return options.map((o) => (
+    <DropdownOption key={o.value} selected={o.value === value} onClick={() => onChange(o.value)}>
+      {o.label}
+    </DropdownOption>
+  ));
+}
+
+// Mounted with the popup, so the query resets itself every time the list opens.
+function FilteredOptions({
+  options,
+  value,
+  onChange,
+  placeholder,
+}: OptionListProps & { placeholder: string }) {
+  const [query, setQuery] = useState("");
+  const visible = useMemo(() => filterSelectOptions(options, query), [options, query]);
+  // Hold the full list's width, so filtering does not shrink the popup under the cursor.
+  const listRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.style.minWidth = `${listRef.current.offsetWidth}px`;
+  }, []);
+  return (
+    <div ref={listRef}>
+      {/* Negative offsets cancel the popup padding so the box covers rows passing under it. */}
+      <div className="sticky -top-1 -mt-1 -mx-1 px-1 pt-1 pb-1 bg-panel">
+        <input
+          type="search"
+          aria-label={placeholder}
+          placeholder={placeholder}
+          value={query}
+          onChange={(e) => setQuery((e.target as HTMLInputElement).value)}
+          className="w-full box-border bg-white/[0.06] border border-white/10 rounded-md text-white/90 text-[12px] font-[inherit] py-1 px-2 outline-none placeholder:text-white/40 focus:border-[#0a84ff] [&::-webkit-search-cancel-button]:appearance-none"
+        />
+      </div>
+      <OptionList options={visible} value={value} onChange={onChange} />
+      {visible.length === 0 && <div className="px-2.5 py-1 text-white/45">No matches</div>}
+    </div>
+  );
+}
+
 // Custom <select> replacement in the device-picker dropdown style.
 export function Select({
   label,
@@ -217,13 +321,18 @@ export function Select({
   disabled,
   onChange,
   className,
+  searchable,
+  searchPlaceholder = "Search…",
 }: {
   label: string;
   value: string;
-  options: Array<{ value: string; label: string }>;
+  options: SelectOption[];
   disabled?: boolean;
   onChange: (next: string) => void;
   className?: string;
+  /** For lists too long to scan. Adds a filter box that takes focus on open. */
+  searchable?: boolean;
+  searchPlaceholder?: string;
 }) {
   const selected = options.find((o) => o.value === value);
   return (
@@ -234,15 +343,16 @@ export function Select({
       className={className}
       closeOnSelect
     >
-      {options.map((o) => (
-        <DropdownOption
-          key={o.value}
-          selected={o.value === value}
-          onClick={() => onChange(o.value)}
-        >
-          {o.label}
-        </DropdownOption>
-      ))}
+      {searchable ? (
+        <FilteredOptions
+          options={options}
+          value={value}
+          onChange={onChange}
+          placeholder={searchPlaceholder}
+        />
+      ) : (
+        <OptionList options={options} value={value} onChange={onChange} />
+      )}
     </Dropdown>
   );
 }
