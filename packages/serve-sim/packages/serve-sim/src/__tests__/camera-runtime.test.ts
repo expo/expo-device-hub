@@ -107,6 +107,7 @@ for (const [when, failFrom] of [
 function stubCamera(opts: {
   alivePid?: number | null;
   status?: CameraHelperReply;
+  spawnedStatus?: CameraHelperReply | Error;
   loader?: boolean;
 }) {
   let alivePid = opts.alivePid ?? null;
@@ -132,9 +133,13 @@ function stubCamera(opts: {
     readHelperPid: () => alivePid,
     sendHelperCommand: async (_udid, command) => {
       calls.commands.push(command);
-      return (command as { action: string }).action === "status"
-        ? (opts.status ?? { ok: true, protocol: 3, source: "placeholder", mirror: "unset" })
-        : { ok: true };
+      if ((command as { action: string }).action !== "status") return { ok: true };
+      // A helper this test spawned reports its own first source.
+      if (calls.spawned.length > 0 && opts.spawnedStatus) {
+        if (opts.spawnedStatus instanceof Error) throw opts.spawnedStatus;
+        return opts.spawnedStatus;
+      }
+      return opts.status ?? { ok: true, protocol: 3, source: "placeholder", mirror: "unset" };
     },
     spawnHelper: (args) => {
       alivePid = nextPid++;
@@ -211,4 +216,43 @@ test("--build rebuilds and replaces a running helper", async () => {
   expect(calls.builds).toBe(1);
   expect(calls.stopped).toEqual([4000]);
   expect(calls.spawned).toEqual([{ pid: 5000, source: "webcam", arg: undefined }]);
+});
+
+const failedFirstSource: CameraHelperReply = {
+  ok: true,
+  protocol: 3,
+  source: "placeholder",
+  mirror: "unset",
+  initialError: "video has no video track",
+};
+
+test("enable fails and stops the new helper when the requested source fails to start", async () => {
+  const { capability, calls } = stubCamera({ spawnedStatus: failedFirstSource });
+  await expect(
+    capability.setEnabled({ ...enableImage, options: { kind: "video", arg: "/stub/audio.mp4" } }),
+  ).rejects.toThrow("camera source video failed: video has no video track");
+  expect(calls.spawned.map((s) => s.pid)).toEqual([5000]);
+  // The first stop runs before the spawn and finds no helper.
+  expect(calls.stopped).toEqual([null, 5000]);
+});
+
+test("a feed carried over from an old helper that fails to start leaves the placeholder", async () => {
+  const { capability, calls } = stubCamera({
+    alivePid: 4000,
+    status: { ok: true, source: "video", arg: "/stub/gone.mp4", mirror: "unset" },
+    spawnedStatus: failedFirstSource,
+  });
+  const prepared = await capability.setEnabled({ ...enableImage, options: {} });
+  expect(prepared).not.toBeNull();
+  expect(calls.stopped).toEqual([4000]);
+  expect(calls.spawned).toEqual([{ pid: 5000, source: "video", arg: "/stub/gone.mp4" }]);
+});
+
+test("enable fails and stops the new helper when it does not report its source", async () => {
+  const { capability, calls } = stubCamera({ spawnedStatus: new Error("helper timeout") });
+  await expect(capability.setEnabled(enableImage)).rejects.toThrow(
+    "camera helper did not report its source: helper timeout",
+  );
+  // The first stop runs before the spawn and finds no helper.
+  expect(calls.stopped).toEqual([null, 5000]);
 });
