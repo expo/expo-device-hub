@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-02 (added the time-zone capability and records owned by the device's session)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -294,9 +294,42 @@ something that reliably removes it:
   (`null`) outlives the command that created it; a record owned by a session is
   released when that session exits, including its host helper. The insert is
   removed only when no live session or capability needs it.
+- A one-shot command may instead record a capability under the live session that
+  owns the device, so that session's teardown removes it
+  (`configureSessionCapability` in `src/capabilities/runtime/manager.ts`). It picks that session
+  under the device lock and changes nothing when no live session owns the device,
+  so a session that has already released the device is never named.
 
 For the CLI's boot/install/launch ordering and readiness boundary, see
 [LLP 0011](0011-serve-sim-session-startup.explainer.md) (Draft).
+
+## The time zone
+
+`serve-sim ui time-zone` sets `TZ` on the simulator's launchd, then writes the zone to a
+file per device. While a session owns the device, the time-zone capability (scope
+`allApps`) is recorded under that session. Its dylib watches the file's directory and, on
+a change, sets `TZ` in the app, resets the system time zone and posts the zone-change
+notifications, so a running app switches without a restart. `TZ` goes first, so an app
+that starts between the two steps gets the new zone from launchd. At load, the dylib
+applies the file only when it is newer than the process: after a reboot clears `TZ`, the
+file still names the zone set before it. A failed change restores launchd's `TZ` first,
+then the file, for the same reason. Restoring `host` only unsets launchd's `TZ`: the read before
+the change found no boot `TZ`, so it is not read again. When launchd's `TZ` cannot be restored, the
+file is left as it is, since launchd may hold the new zone, and the error names both failures.
+`host` writes the file and publishes the time-zone capability under the session too. An app
+that launched after the session started can load the dylib on reset, even if the earlier zone
+was set before the session. The capability remains registered until session teardown.
+SpringBoard keeps the zone it inherited at launch. Each zone write samples its process ID
+before and after the transaction, including rollback. If it starts during that window, it
+might have inherited either the previous or attempted zone. When a process ID read fails,
+the record keeps any earlier possibilities and both transaction zones. The warning clears
+when every recorded possibility matches the current zone, when a successful read finds no
+SpringBoard, or when a later read sees a new process ID after the transaction. A failed
+status read leaves a warning visible. The explicit SpringBoard restart and its record clear
+share the time-zone write lock, so the action cannot clear a warning from a concurrent write
+[observed:
+`src/ui-settings.ts`, `src/host-actions.ts`, `src/time-zone-capability.ts`,
+`Sources/ServeSimTimeZone/ServeSimTimeZone.m`].
 
 ## Not there yet
 

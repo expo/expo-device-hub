@@ -733,25 +733,32 @@ plus `increment` and `decrement` for `textSize`; aliases are refused. `timeZone`
 `serve-sim ui time-zone` takes, its aliases and any letter case included: `host`, `UTC`, or an
 IANA name such as `Europe/Berlin` that the Mac's tz database has; ICU also accepts
 legacy IDs such as `BST` and `SystemV/EST5`, which are refused. The name ICU resolves it to is
-set, because the canonical name depends on the ICU version. A simulator booted with
-`SIMCTL_CHILD_TZ` keeps that zone while launchd has no `TZ`: `timeZone.get` reports it, and
-`timeZone.set` to `host` is refused with a message that names it, because only a reboot without
-`SIMCTL_CHILD_TZ` clears it. Another zone can still be set. A device name passed to the
-time-zone CLI must identify one booted Simulator. Zone writes to one Simulator use a per-UDID
-macOS file lock shared across serve-sim state directories. The kernel releases the lock when
-the writer exits. Contention retries nonblocking descriptor-lock attempts every 250 ms against
-a monotonic deadline; waiting does not spin in `lockf`. A competing writer waits up to 30 s for
-the lock, then asks the caller to try again [observed: `src/time-zone-lock.ts`,
-`withTimeZoneLock`; `src/time-zone.ts`,
-`TIME_ZONE_LOCK_WAIT_MS`]. When simctl cannot read the boot `TZ`,
-or reads one, `host` puts the earlier zone back and fails; when that zone cannot be put back, the
-error says so, and names the boot `TZ` when one was read.
-`timeZone.set` has its own execution deadline of three minutes, or the configured action deadline
-when that is longer. A zone write, its rollback included, can take 150 s: 30 s for the zone lock and
-up to 4 simctl spawns of 30 s each. The other 30 s is for the CLI to start. A kill before the
-rollback would leave launchd's `TZ` changed [observed: `src/time-zone.ts`,
-`TIME_ZONE_WRITE_TIMEOUT_MS`].
-`settings.status` returns every setting as JSON.
+set, because the canonical name depends on the ICU version. While a session owns the device, running
+apps switch to the new zone at once; the status bar clock keeps the old zone until a
+`springboard.restart` host action. A simulator booted with `SIMCTL_CHILD_TZ` keeps that zone
+while launchd has no `TZ`: `timeZone.get` reports it, and `timeZone.set` to `host` is refused with
+a message that names it, because only a reboot without `SIMCTL_CHILD_TZ` clears it. Another zone
+can still be set.
+A device name passed to the time-zone CLI must identify one booted Simulator. Zone writes to
+one Simulator use a per-UDID macOS file lock shared across serve-sim state directories.
+The kernel releases the lock when the writer exits. Contention retries nonblocking attempts
+every 250 ms against a monotonic deadline. A competing writer waits up to 30 s for the lock,
+then asks the caller to try again [observed: `src/time-zone-lock.ts`,
+`withTimeZoneLock`; `src/time-zone.ts`, `TIME_ZONE_LOCK_WAIT_MS`].
+When simctl cannot read the boot `TZ`, `host` puts the earlier zone back and fails. When a failed
+write cannot put launchd's `TZ` back either, the error names both failures and the simulator may
+keep the new zone, so the status bar clock counts as stale, as after a change.
+`timeZone.set` has its own execution deadline of 570 s, or the configured
+action deadline when that is longer. A zone write, its rollback included, can take 540 s: 30 s for the
+zone lock, 90 s for the device lock and up to 14 simctl spawns of 30 s each. The other 30 s is for
+the CLI to start. A kill before the rollback would leave launchd's `TZ` changed
+[observed: `src/time-zone.ts`, `TIME_ZONE_WRITE_TIMEOUT_MS`].
+`settings.status` returns every setting as JSON, plus the
+read-only `springboard-time-zone-stale`: `yes` while SpringBoard still runs with the zone it had
+before a change, so its status bar clock shows that zone, and `no` otherwise. A SpringBoard restart
+from anywhere, such as that host action or a reboot, ends it. When SpringBoard's pid could not be
+read before a change, a reboot does not end it, but that host action does. It is not a setting:
+it has no `.get` or `.set` action.
 
 - `softwareKeyboard.toggle`: `{udid}`. Shows or hides the on-screen keyboard, like ⌘K.
 - `memoryWarning`: `{udid}`. Sends a memory warning to the device.

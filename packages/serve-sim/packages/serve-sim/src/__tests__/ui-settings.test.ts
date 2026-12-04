@@ -1,14 +1,19 @@
-import { describe, expect, test } from "bun:test";
-import { HOST_TIME_ZONE } from "../time-zone";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { rmSync } from "fs";
+import { useTempStateDir, withShimsAsync } from "./helpers";
+import { runHostActionAsync } from "../host-actions";
 import { withTimeZoneLock } from "../time-zone-lock";
+import { HOST_TIME_ZONE, TIME_ZONE_LOCK_WAIT_MS, TIME_ZONE_WRITE_TIMEOUT_MS } from "../time-zone";
 import {
   CONTENT_SIZE_CATEGORIES,
   UI_OPTIONS,
   normalizeUiValue,
   parseUiArgs,
   readTimeZone,
+  springBoardTimeZoneStale,
   writeTimeZone,
   type SimExec,
+  type TimeZoneDeps,
 } from "../ui-settings";
 import { UiInputError } from "../ui-input-error";
 
@@ -19,19 +24,26 @@ const UNSETENV = launchctl("unsetenv", "TZ");
 const setenv = (zone: string) => launchctl("setenv", "TZ", zone);
 const BOOT_GETENV = ["simctl", "getenv", UDID, "TZ"];
 const BOOT_GETENV_TIMEOUT = `\`xcrun simctl getenv ${UDID} TZ\` did not finish within 30 s.`;
+const PRINT = launchctl("print", "system/com.apple.SpringBoard");
+const springBoard = (pid: number) =>
+  `system/com.apple.SpringBoard = {\n\tstate = running\n\tpid = ${pid}\n}`;
+
+// writeTimeZone keeps SpringBoard's zone in the state directory.
+const state = useTempStateDir();
+beforeEach(() => {
+  rmSync(state.dir, { recursive: true, force: true });
+});
+afterAll(() => state.restore());
 
 type Scripted = Array<[argv: string[], reply: string | Error]>;
 
-function scriptedExec(script: Scripted) {
-  const calls: string[][] = [];
-  const exec: SimExec = async (_file, args) => {
-    calls.push(args);
+function scriptedExec(script: Scripted): SimExec {
+  return async (_file, args) => {
     const entry = script.find(([argv]) => argv.join("\0") === args.join("\0"));
     if (!entry) throw new Error(`unexpected xcrun ${args.join(" ")}`);
     if (entry[1] instanceof Error) throw entry[1];
     return entry[1];
   };
-  return { exec, calls };
 }
 
 describe("parseUiArgs", () => {
@@ -169,12 +181,12 @@ describe("time-zone option", () => {
 
 describe("readTimeZone", () => {
   test("returns the TZ launchd reports", async () => {
-    const { exec } = scriptedExec([[GETENV, "Asia/Tokyo"]]);
+    const exec = scriptedExec([[GETENV, "Asia/Tokyo"]]);
     expect(await readTimeZone(UDID, exec)).toBe("Asia/Tokyo");
   });
 
   test("maps an unset TZ (empty getenv output) to host", async () => {
-    const { exec } = scriptedExec([
+    const exec = scriptedExec([
       [GETENV, ""],
       [BOOT_GETENV, ""],
     ]);
@@ -182,7 +194,7 @@ describe("readTimeZone", () => {
   });
 
   test("reports the TZ the simulator was booted with when launchd has none", async () => {
-    const { exec } = scriptedExec([
+    const exec = scriptedExec([
       [GETENV, ""],
       [BOOT_GETENV, "UTC"],
     ]);
@@ -190,12 +202,12 @@ describe("readTimeZone", () => {
   });
 
   test("surfaces simctl failures", async () => {
-    const { exec } = scriptedExec([[GETENV, new Error("Invalid device: nope")]]);
+    const exec = scriptedExec([[GETENV, new Error("Invalid device: nope")]]);
     await expect(readTimeZone(UDID, exec)).rejects.toThrow(/Invalid device/);
   });
 
   test("maps simctl's not-found boot TZ to host", async () => {
-    const { exec } = scriptedExec([
+    const exec = scriptedExec([
       [GETENV, ""],
       [BOOT_GETENV, new Error("'TZ' not found")],
     ]);
@@ -203,7 +215,7 @@ describe("readTimeZone", () => {
   });
 
   test("surfaces a failed boot TZ read instead of reporting host", async () => {
-    const { exec } = scriptedExec([
+    const exec = scriptedExec([
       [GETENV, ""],
       [BOOT_GETENV, new Error(BOOT_GETENV_TIMEOUT)],
     ]);
@@ -211,93 +223,276 @@ describe("readTimeZone", () => {
   });
 });
 
+function timeZoneDeps(script: Scripted, capability: Error | null = null) {
+  const exec = scriptedExec(script);
+  const steps: Array<string[] | string> = [];
+  const deps: TimeZoneDeps = {
+    exec: async (file, args) => {
+      steps.push(args);
+      return exec(file, args);
+    },
+    writeZoneFile: (_udid, zone) => void steps.push(`file ${zone}`),
+    setCapability: async (_udid, enabled) => {
+      steps.push(`capability ${enabled ? "on" : "off"}`);
+      if (capability) throw capability;
+    },
+  };
+  return { deps, steps };
+}
+
 describe("writeTimeZone", () => {
-  test("sets TZ on launchd", async () => {
-    const { exec, calls } = scriptedExec([[setenv("Asia/Tokyo"), ""]]);
-    await writeTimeZone(UDID, "Asia/Tokyo", exec);
-    expect(calls).toEqual([setenv("Asia/Tokyo")]);
+  // TZ first: an app that starts between the two steps gets the new zone, and its dylib skips
+  // the older file. The other order leaves that app in the old zone.
+  test("sets TZ, writes the zone file and enables the capability, without restarting SpringBoard", async () => {
+    const { deps, steps } = timeZoneDeps([
+      [GETENV, ""],
+      [BOOT_GETENV, ""],
+      [PRINT, springBoard(100)],
+      [setenv("Asia/Tokyo"), ""],
+    ]);
+    await writeTimeZone(UDID, "Asia/Tokyo", deps);
+    expect(steps).toEqual([
+      GETENV,
+      BOOT_GETENV,
+      PRINT,
+      setenv("Asia/Tokyo"),
+      "file Asia/Tokyo",
+      "capability on",
+      PRINT,
+    ]);
   });
 
-  test("clears TZ for host", async () => {
-    const { exec, calls } = scriptedExec([
+  test("publishes the host reset to both loaded and not-yet-loaded apps", async () => {
+    const { deps, steps } = timeZoneDeps([
       [GETENV, "Asia/Tokyo"],
+      [PRINT, springBoard(100)],
       [UNSETENV, ""],
       [BOOT_GETENV, ""],
     ]);
-    await writeTimeZone(UDID, HOST_TIME_ZONE, exec);
-    expect(calls).toEqual([GETENV, UNSETENV, BOOT_GETENV]);
+    await writeTimeZone(UDID, HOST_TIME_ZONE, deps);
+    expect(steps).toEqual([
+      GETENV,
+      PRINT,
+      UNSETENV,
+      BOOT_GETENV,
+      `file ${HOST_TIME_ZONE}`,
+      "capability on",
+      PRINT,
+    ]);
   });
 
-  test("refuses host while a boot TZ remains, without changing launchd", async () => {
-    const { exec, calls } = scriptedExec([
+  test("refuses host while a boot TZ remains, and keeps the boot zone", async () => {
+    const { deps, steps } = timeZoneDeps([
       [GETENV, ""],
       [BOOT_GETENV, "UTC"],
+      [UNSETENV, ""],
+      [setenv("UTC"), ""],
     ]);
-    const write = writeTimeZone(UDID, HOST_TIME_ZONE, exec);
+    const write = writeTimeZone(UDID, HOST_TIME_ZONE, deps);
     await expect(write).rejects.toBeInstanceOf(UiInputError);
     await expect(write).rejects.toThrow(/booted with TZ=UTC.*SIMCTL_CHILD_TZ/);
-    expect(calls).toEqual([GETENV, BOOT_GETENV]);
+    expect(steps).toEqual([
+      GETENV,
+      BOOT_GETENV,
+      PRINT,
+      UNSETENV,
+      BOOT_GETENV,
+      setenv("UTC"),
+      "file UTC",
+      PRINT,
+    ]);
   });
 
   test("puts the previous zone back when host would leave a boot TZ", async () => {
-    const { exec, calls } = scriptedExec([
+    const { deps, steps } = timeZoneDeps([
       [GETENV, "Asia/Tokyo"],
       [UNSETENV, ""],
       [BOOT_GETENV, "UTC"],
       [setenv("Asia/Tokyo"), ""],
     ]);
-    await expect(writeTimeZone(UDID, HOST_TIME_ZONE, exec)).rejects.toThrow(/TZ=UTC/);
-    expect(calls).toEqual([GETENV, UNSETENV, BOOT_GETENV, setenv("Asia/Tokyo")]);
+    await expect(writeTimeZone(UDID, HOST_TIME_ZONE, deps)).rejects.toThrow(/TZ=UTC/);
+    expect(steps.slice(-3)).toEqual([setenv("Asia/Tokyo"), "file Asia/Tokyo", PRINT]);
   });
 
-  test("surfaces launchctl failures", async () => {
-    const { exec } = scriptedExec([[setenv("Asia/Tokyo"), new Error("launchctl: Could not set")]]);
-    await expect(writeTimeZone(UDID, "Asia/Tokyo", exec)).rejects.toThrow(/Could not set/);
+  test("still applies an unchanged zone", async () => {
+    const { deps, steps } = timeZoneDeps([
+      [GETENV, "Asia/Tokyo"],
+      [setenv("Asia/Tokyo"), ""],
+    ]);
+    await writeTimeZone(UDID, "Asia/Tokyo", deps);
+    expect(steps).toContain("capability on");
+  });
+
+  test("puts the previous zone back when setenv fails", async () => {
+    const { deps, steps } = timeZoneDeps([
+      [GETENV, "Europe/Berlin"],
+      [setenv("Asia/Tokyo"), new Error("launchctl: Could not set environment")],
+      [setenv("Europe/Berlin"), ""],
+    ]);
+    await expect(writeTimeZone(UDID, "Asia/Tokyo", deps)).rejects.toThrow(/Could not set/);
+    expect(steps).toEqual([
+      GETENV,
+      PRINT,
+      setenv("Asia/Tokyo"),
+      setenv("Europe/Berlin"),
+      "file Europe/Berlin",
+      PRINT,
+    ]);
+  });
+
+  // Same order as the change: an app that starts between the two steps gets the restored zone
+  // from launchd. File first would leave it in the failed zone, because its dylib skips a file
+  // older than the app.
+  test("puts the previous zone back, TZ first, when the capability cannot be enabled", async () => {
+    const { deps, steps } = timeZoneDeps(
+      [
+        [GETENV, ""],
+        [BOOT_GETENV, ""],
+        [setenv("Asia/Tokyo"), ""],
+        [UNSETENV, ""],
+      ],
+      new Error("Capability loader not built"),
+    );
+    await expect(writeTimeZone(UDID, "Asia/Tokyo", deps)).rejects.toThrow(/not built/);
+    expect(steps).toEqual([
+      GETENV,
+      BOOT_GETENV,
+      PRINT,
+      setenv("Asia/Tokyo"),
+      "file Asia/Tokyo",
+      "capability on",
+      UNSETENV,
+      `file ${HOST_TIME_ZONE}`,
+      PRINT,
+    ]);
+  });
+
+  // `host` was read with no boot TZ, so a failed boot read during the rollback cannot keep the
+  // new zone in the file while launchd's TZ is already unset.
+  test("puts host back without a second boot TZ read", async () => {
+    const { deps, steps } = timeZoneDeps(
+      [
+        [GETENV, ""],
+        [BOOT_GETENV, ""],
+        [setenv("Asia/Tokyo"), ""],
+        [UNSETENV, ""],
+      ],
+      new Error("Capability loader not built"),
+    );
+    const exec = deps.exec!;
+    let bootReads = 0;
+    // A second boot read would time out.
+    deps.exec = async (file, args) => {
+      if (args.join(" ") === BOOT_GETENV.join(" ") && ++bootReads > 1) {
+        throw new Error(BOOT_GETENV_TIMEOUT);
+      }
+      return exec(file, args);
+    };
+    const error = await writeTimeZone(UDID, "Asia/Tokyo", deps).catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(AggregateError);
+    expect((error as Error).message).toBe("Capability loader not built");
+    expect(steps.slice(-4)).toEqual(["capability on", UNSETENV, `file ${HOST_TIME_ZONE}`, PRINT]);
+  });
+
+  // launchd may still have the new zone: putting the previous zone in the file would switch
+  // running apps back while apps started later, and timeZone.get, keep the new zone.
+  test("leaves the zone file and names both failures when TZ cannot be put back", async () => {
+    const { deps, steps } = timeZoneDeps(
+      [
+        [GETENV, "Europe/Berlin"],
+        [setenv("Asia/Tokyo"), ""],
+        [setenv("Europe/Berlin"), new Error("`xcrun simctl spawn` did not finish within 30 s.")],
+      ],
+      new Error("Capability loader not built"),
+    );
+    const write = writeTimeZone(UDID, "Asia/Tokyo", deps);
+    await expect(write).rejects.toBeInstanceOf(AggregateError);
+    await expect(write).rejects.toThrow(
+      /Asia\/Tokyo or put Europe\/Berlin back, so the simulator may keep Asia\/Tokyo\.\n.*not built\n.*did not finish/,
+    );
+    expect(steps.slice(-4)).toEqual([
+      "file Asia/Tokyo",
+      "capability on",
+      setenv("Europe/Berlin"),
+      PRINT,
+    ]);
+  });
+
+  // A hung simctl can time out both setenvs; launchd may hold either zone, so no file is written.
+  test("writes no zone file when neither TZ change finishes", async () => {
+    const timeout = new Error("`xcrun simctl spawn` did not finish within 30 s.");
+    const { deps, steps } = timeZoneDeps([
+      [GETENV, "Europe/Berlin"],
+      [setenv("Asia/Tokyo"), timeout],
+      [setenv("Europe/Berlin"), timeout],
+    ]);
+    await expect(writeTimeZone(UDID, "Asia/Tokyo", deps)).rejects.toBeInstanceOf(AggregateError);
+    expect(steps).toEqual([GETENV, PRINT, setenv("Asia/Tokyo"), setenv("Europe/Berlin"), PRINT]);
+  });
+
+  test("runs one change at a time per device, so two callers cannot interleave", async () => {
+    const steps: string[] = [];
+    let launchdTz = "";
+    const deps = (tag: string): TimeZoneDeps => ({
+      exec: async (_file, args) => {
+        await Bun.sleep(20);
+        if (args[1] === "getenv") return "";
+        const verb = args[4];
+        if (verb === "getenv") return launchdTz;
+        if (verb === "setenv") launchdTz = args[6]!;
+        if (verb === "print") return "";
+        steps.push(`${tag} ${verb}`);
+        return "";
+      },
+      writeZoneFile: () => void steps.push(`${tag} file`),
+      setCapability: async () => {
+        await Bun.sleep(20);
+        steps.push(`${tag} capability`);
+      },
+    });
+    await Promise.all([
+      writeTimeZone(UDID, "Asia/Tokyo", deps("a")),
+      writeTimeZone(UDID, "Europe/Berlin", deps("b")),
+    ]);
+    const first = steps[0]!.split(" ")[0];
+    const second = first === "a" ? "b" : "a";
+    expect(steps).toEqual([
+      `${first} setenv`,
+      `${first} file`,
+      `${first} capability`,
+      `${second} setenv`,
+      `${second} file`,
+      `${second} capability`,
+    ]);
   });
 
   test("puts the previous zone back when the boot TZ cannot be read", async () => {
-    const { exec, calls } = scriptedExec([
+    const { deps, steps } = timeZoneDeps([
       [GETENV, "Asia/Tokyo"],
       [UNSETENV, ""],
       [BOOT_GETENV, new Error(BOOT_GETENV_TIMEOUT)],
       [setenv("Asia/Tokyo"), ""],
     ]);
-    await expect(writeTimeZone(UDID, HOST_TIME_ZONE, exec)).rejects.toThrow(
+    await expect(writeTimeZone(UDID, HOST_TIME_ZONE, deps)).rejects.toThrow(
       /did not finish within/,
     );
-    expect(calls).toEqual([GETENV, UNSETENV, BOOT_GETENV, setenv("Asia/Tokyo")]);
+    expect(steps).toEqual(expect.arrayContaining(["file Asia/Tokyo", setenv("Asia/Tokyo")]));
+    expect(steps).not.toContain("capability on");
   });
 
-  test("fails with the restore error when the previous zone cannot be put back", async () => {
-    const { exec, calls } = scriptedExec([
-      [GETENV, "Asia/Tokyo"],
-      [UNSETENV, ""],
-      [BOOT_GETENV, new Error(BOOT_GETENV_TIMEOUT)],
-      [setenv("Asia/Tokyo"), new Error("launchctl: Could not set")],
-    ]);
-    const error = await writeTimeZone(UDID, HOST_TIME_ZONE, exec).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(/could not put TZ=Asia\/Tokyo back/);
-    expect(((error as Error).cause as Error).message).toBe(BOOT_GETENV_TIMEOUT);
-    expect(calls).toEqual([GETENV, UNSETENV, BOOT_GETENV, setenv("Asia/Tokyo")]);
-  });
-
-  test("names the boot TZ when the previous zone cannot be put back", async () => {
-    const restoreError = new Error("launchctl: Could not set");
-    const { exec, calls } = scriptedExec([
+  // The boot TZ refusal and the failed restore both reach the caller.
+  test("names the boot TZ when host cannot put the previous zone back", async () => {
+    const { deps } = timeZoneDeps([
       [GETENV, "Europe/Berlin"],
       [UNSETENV, ""],
       [BOOT_GETENV, "Asia/Tokyo"],
-      [setenv("Europe/Berlin"), restoreError],
+      [setenv("Europe/Berlin"), new Error("launchctl: Could not set")],
     ]);
-    const error = await writeTimeZone(UDID, HOST_TIME_ZONE, exec).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
-      "The simulator was booted with TZ=Asia/Tokyo, and could not put TZ=Europe/Berlin back. " +
-        "Set the zone again.",
+    const write = writeTimeZone(UDID, HOST_TIME_ZONE, deps);
+    await expect(write).rejects.toBeInstanceOf(AggregateError);
+    await expect(write).rejects.toThrow(
+      /put Europe\/Berlin back.*\n.*booted with TZ=Asia\/Tokyo.*\n.*Could not set$/,
     );
-    expect((error as Error).cause).toBe(restoreError);
-    expect(calls).toEqual([GETENV, UNSETENV, BOOT_GETENV, setenv("Europe/Berlin")]);
   });
 
   test("a held kernel lock refuses a second writer at its deadline", async () => {
@@ -309,40 +504,373 @@ describe("writeTimeZone", () => {
     expect(await withTimeZoneLock(UDID, async () => "released", 0)).toBe("released");
   });
 
-  test("a refused host write does not undo a zone written while it runs", async () => {
-    // A fake launchd booted with TZ=UTC. The host write stops at the boot TZ read until released.
-    let tz = "Asia/Tokyo";
-    let reachedBootRead!: () => void;
-    const atBootRead = new Promise<void>((resolve) => (reachedBootRead = resolve));
-    let releaseBootRead!: () => void;
-    const bootRead = new Promise<void>((resolve) => (releaseBootRead = resolve));
-    const exec: SimExec = async (_file, args) => {
-      const key = args.join(" ");
-      if (key === BOOT_GETENV.join(" ")) {
-        reachedBootRead();
-        await bootRead;
-        return "UTC";
-      }
-      if (key === GETENV.join(" ")) return tz;
-      if (key === UNSETENV.join(" ")) {
-        tz = "";
+  // The longest hold: `host` over `host`, the capability and the rollback failing, so every step
+  // runs. The capability adds up to 7 spawns under the device lock (90 s): a snapshot (2), arming
+  // (3) and its restore (2) in launch-manager.ts.
+  test("the caller's deadline covers the lock wait and the longest hold", async () => {
+    let spawns = 0;
+    let unsets = 0;
+    const write = writeTimeZone(UDID, HOST_TIME_ZONE, {
+      exec: async (_file, args) => {
+        spawns++;
+        // The rollback's unsetenv.
+        if (args[4] === "unsetenv" && ++unsets === 2) throw new Error("launchctl: Could not unset");
+        if (args[4] === "print") return springBoard(100);
         return "";
-      }
-      const [, , , , verb, , value] = args;
-      if (verb === "setenv" && value) {
-        tz = value;
-        return "";
-      }
-      throw new Error(`unexpected xcrun ${key}`);
-    };
+      },
+      writeZoneFile: () => {},
+      setCapability: async () => {
+        throw new Error("Capability loader not built");
+      },
+    });
+    await expect(write).rejects.toBeInstanceOf(AggregateError);
+    expect(spawns).toBe(7);
+    const holder = 90_000 + (spawns + 7) * 30_000;
+    // The wait does not outlast another holder, but the caller's deadline covers its own wait,
+    // then its own longest hold, then 30 s for the CLI to start, and no more.
+    expect(TIME_ZONE_WRITE_TIMEOUT_MS).toBe(TIME_ZONE_LOCK_WAIT_MS + holder + 30_000);
+    expect(TIME_ZONE_WRITE_TIMEOUT_MS).toBe(570_000);
+  });
+});
 
-    const host = writeTimeZone(UDID, HOST_TIME_ZONE, exec);
-    await atBootRead;
-    const berlin = writeTimeZone(UDID, "Europe/Berlin", exec);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    releaseBootRead();
-    await expect(host).rejects.toBeInstanceOf(UiInputError);
-    await berlin;
-    expect(tz).toBe("Europe/Berlin");
+describe("SpringBoard's zone", () => {
+  // A scripted simulator: launchd's TZ and SpringBoard's pid, which a restart changes.
+  function simulator(tz = "") {
+    const sim = { tz, pid: 100 };
+    const exec: SimExec = async (_file, args) => {
+      const verb = args[4];
+      if (verb === "getenv") return sim.tz;
+      if (verb === "setenv") sim.tz = args[6]!;
+      if (verb === "unsetenv") sim.tz = "";
+      if (verb === "print") return springBoard(sim.pid);
+      return "";
+    };
+    const deps: TimeZoneDeps = { exec, writeZoneFile: () => {}, setCapability: async () => {} };
+    return { sim, exec, set: (zone: string) => writeTimeZone(UDID, zone, deps) };
+  }
+
+  const timeout = () => new Error("`xcrun simctl spawn` did not finish within 30 s.");
+  // Fails the pid reads that `failing` picks, counted from 1 over one write.
+  function unreadablePrint(exec: SimExec, failing: (read: number) => boolean): TimeZoneDeps {
+    let reads = 0;
+    return {
+      exec: async (file, args) => {
+        if (args[4] === "print" && failing(++reads)) throw timeout();
+        return exec(file, args);
+      },
+      writeZoneFile: () => {},
+      setCapability: async () => {},
+    };
+  }
+
+  // The status bar clock shows the zone SpringBoard started with, which no read can name later.
+  test("a failed pid read with no record keeps the previous zone, stale until a restart", async () => {
+    const { sim, exec, set } = simulator();
+    await writeTimeZone(
+      UDID,
+      "Asia/Tokyo",
+      unreadablePrint(exec, () => true),
+    );
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set("Europe/Berlin");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set("Asia/Tokyo");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    // It may have restarted in Tokyo before Berlin, which no read can show.
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 200;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  // SpringBoard restarts in Tokyo after a record with no pid, so host is a change for it.
+  test("a later change adds its previous zone and its pid to a record with no pid", async () => {
+    const { sim, exec, set } = simulator();
+    await writeTimeZone(
+      UDID,
+      "Asia/Tokyo",
+      unreadablePrint(exec, () => true),
+    );
+    sim.pid = 101;
+    await set("Europe/Berlin");
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 102;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("a failed pid read adds its previous zone to a record with no pid", async () => {
+    const { sim, exec, set } = simulator();
+    await writeTimeZone(
+      UDID,
+      "Asia/Tokyo",
+      unreadablePrint(exec, () => true),
+    );
+    sim.pid = 101;
+    await writeTimeZone(
+      UDID,
+      "Europe/Berlin",
+      unreadablePrint(exec, () => true),
+    );
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+  });
+
+  // A running SpringBoard with a pid cannot show that it restarted since then.
+  test("a record with no pid stays stale until the restart action succeeds", async () => {
+    const { sim, exec } = simulator();
+    await writeTimeZone(
+      UDID,
+      "Asia/Tokyo",
+      unreadablePrint(exec, () => true),
+    );
+    sim.pid = 200;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    const restart = () =>
+      runHostActionAsync({ action: "springboard.restart", params: { udid: UDID } }, "serve-sim");
+    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 1\n" }, async () => {
+      expect((await restart()).exitCode).toBe(1);
+    });
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, async () => {
+      expect((await restart()).exitCode).toBe(0);
+    });
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("restart waits for a concurrent time-zone write before clearing its warning", async () => {
+    const { sim, exec } = simulator();
+    let enterWrite!: () => void;
+    let finishWrite!: () => void;
+    const entered = new Promise<void>((resolve) => (enterWrite = resolve));
+    const finish = new Promise<void>((resolve) => (finishWrite = resolve));
+    const write = writeTimeZone(UDID, "Asia/Tokyo", {
+      ...unreadablePrint(exec, () => false),
+      setCapability: async () => {
+        enterWrite();
+        await finish;
+      },
+    });
+    await entered;
+    try {
+      await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, async () => {
+        let restarted = false;
+        const restart = runHostActionAsync(
+          { action: "springboard.restart", params: { udid: UDID } },
+          "serve-sim",
+        ).then((result) => {
+          restarted = true;
+          return result;
+        });
+        try {
+          await Bun.sleep(100);
+          expect(restarted).toBe(false);
+        } finally {
+          finishWrite();
+          await write;
+          sim.pid = 200;
+          expect((await restart).exitCode).toBe(0);
+        }
+        expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+      });
+    } finally {
+      finishWrite();
+      await write;
+    }
+  });
+
+  test("keeps a warning if SpringBoard restarts or starts during the change", async () => {
+    const { sim, exec } = simulator("Europe/Berlin");
+    const restarting = (pid: number | null): TimeZoneDeps => ({
+      exec: async (file, args) => {
+        if (args[4] === "print" && sim.pid === 0) throw new Error("Could not find service");
+        return exec(file, args);
+      },
+      writeZoneFile: () => {},
+      setCapability: async () => {
+        sim.pid = pid ?? 0;
+      },
+    });
+    await writeTimeZone(UDID, "Asia/Tokyo", restarting(200));
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 201;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+    // Not running when the change starts: the one that starts during it may show either zone.
+    sim.pid = 0;
+    await writeTimeZone(UDID, "Europe/Berlin", restarting(300));
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 301;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("retains both possible zones when SpringBoard restarts during a change", async () => {
+    const { sim, exec, set } = simulator();
+    await writeTimeZone(UDID, "Asia/Tokyo", {
+      ...unreadablePrint(exec, () => false),
+      setCapability: async () => {
+        sim.pid = 200;
+      },
+    });
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 201;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("a failed status pid read does not hide a stale warning", async () => {
+    const { sim, exec, set } = simulator();
+    await set("Asia/Tokyo");
+    expect(await springBoardTimeZoneStale(UDID, unreadablePrint(exec, () => true).exec)).toBe(
+      "yes",
+    );
+    sim.pid = 200;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("a failed pid read after the change keeps the warning for an ambiguous restart", async () => {
+    const { sim, exec, set } = simulator();
+    await writeTimeZone(
+      UDID,
+      "Asia/Tokyo",
+      unreadablePrint(exec, (read) => read === 2),
+    );
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 200;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set("Europe/Berlin");
+    sim.pid = 201;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("a zone change leaves SpringBoard stale until the zone is set back", async () => {
+    const { exec, set } = simulator();
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+    await set("Asia/Tokyo");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set("Europe/Berlin");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("a SpringBoard restart from anywhere ends it", async () => {
+    const { sim, exec, set } = simulator();
+    await set("Asia/Tokyo");
+    sim.pid = 200;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+    // The new SpringBoard started in Tokyo, so host is now a change for it.
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set("Asia/Tokyo");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("an unchanged zone, or no SpringBoard, is not stale", async () => {
+    const { exec, set } = simulator("Asia/Tokyo");
+    await set("Asia/Tokyo");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+    const gone = simulator();
+    const noSpringBoard: SimExec = async (file, args) => {
+      if (args[4] === "print") throw new Error("Could not find service");
+      return gone.exec(file, args);
+    };
+    await writeTimeZone(UDID, "Asia/Tokyo", {
+      exec: noSpringBoard,
+      writeZoneFile: () => {},
+      setCapability: async () => {},
+    });
+    expect(await springBoardTimeZoneStale(UDID, gone.exec)).toBe("no");
+  });
+
+  // A timeout is not "no SpringBoard": the one that started in host may still run.
+  test("a failed pid read keeps the record's zone and adds the previous one", async () => {
+    const { sim, exec, set } = simulator();
+    await set("Asia/Tokyo");
+    const unreadable: SimExec = async (file, args) => {
+      if (args[4] === "print") throw new Error("`xcrun simctl spawn` did not finish within 30 s.");
+      return exec(file, args);
+    };
+    await writeTimeZone(UDID, "Europe/Berlin", {
+      exec: unreadable,
+      writeZoneFile: () => {},
+      setCapability: async () => {},
+    });
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    // It may have restarted in Tokyo since the record, which no read can show.
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    // That change read the pid, so a restart from anywhere ends it.
+    sim.pid = 200;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  // SpringBoard restarted outside the action, so the record's pid is gone, and shows Tokyo.
+  test("a failed pid read drops the pid of a record from an earlier SpringBoard", async () => {
+    const { sim, exec, set } = simulator();
+    await set("Asia/Tokyo");
+    sim.pid = 200;
+    await writeTimeZone(
+      UDID,
+      "Europe/Berlin",
+      unreadablePrint(exec, () => true),
+    );
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    // The record names host and Tokyo, so host alone does not end it: SpringBoard shows Tokyo.
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set("Asia/Tokyo");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+  });
+
+  // launchd may keep Tokyo while SpringBoard still shows Berlin.
+  test("a change that cannot be put back leaves SpringBoard stale", async () => {
+    const { exec } = simulator("Europe/Berlin");
+    const write = writeTimeZone(UDID, "Asia/Tokyo", {
+      exec: async (file, args) => {
+        if (args[4] === "setenv" && args[6] === "Europe/Berlin") throw timeout();
+        return exec(file, args);
+      },
+      writeZoneFile: () => {},
+      setCapability: async () => {
+        throw new Error("Capability loader not built");
+      },
+    });
+    await expect(write).rejects.toBeInstanceOf(AggregateError);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+  });
+
+  test("a failed change keeps the record as it was", async () => {
+    const { exec, set } = simulator();
+    await set("Asia/Tokyo");
+    await expect(
+      writeTimeZone(UDID, "Europe/Berlin", {
+        exec,
+        writeZoneFile: () => {},
+        setCapability: async () => {
+          throw new Error("Capability loader not built");
+        },
+      }),
+    ).rejects.toThrow(/not built/);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    await set(HOST_TIME_ZONE);
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
+  });
+
+  test("keeps a warning if SpringBoard restarted before the failed zone was rolled back", async () => {
+    const { sim, exec } = simulator("Europe/Berlin");
+    await expect(
+      writeTimeZone(UDID, "Asia/Tokyo", {
+        ...unreadablePrint(exec, () => false),
+        setCapability: async () => {
+          expect(sim.tz).toBe("Asia/Tokyo");
+          sim.pid = 200;
+          throw new Error("Capability loader not built");
+        },
+      }),
+    ).rejects.toThrow(/not built/);
+    expect(sim.tz).toBe("Europe/Berlin");
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("yes");
+    sim.pid = 201;
+    expect(await springBoardTimeZoneStale(UDID, exec)).toBe("no");
   });
 });
