@@ -110,11 +110,12 @@ export function KeychainSection({
 
   const missing = missingKeychainField(query);
   const shown = KEYCHAIN_FORMAT_UI[format];
-  const usesService = shown.field.option === "service";
+  const fieldOption = shown.field.option;
+  const scopesList = fieldOption !== "username";
   const fieldLabel = shown.field.label.toLowerCase();
-  const serviceChanged = usesService && fieldValue !== (query.service ?? "");
+  const scopeChanged = scopesList && fieldValue !== (query[fieldOption] ?? "");
   const setDisabled = pending !== null || fieldTextRejected || keyTextRejected;
-  const deleteDisabled = pending !== null || serviceChanged || (usesService && fieldTextRejected);
+  const deleteDisabled = pending !== null || scopeChanged || (scopesList && fieldTextRejected);
   const requiredFieldError = `Enter the ${fieldLabel}.`;
 
   useEffect(() => {
@@ -133,7 +134,7 @@ export function KeychainSection({
 
   const listOptions = (): KeychainOptions => ({
     format,
-    ...(usesService && fieldValue ? { service: fieldValue } : {}),
+    ...(scopesList && fieldValue ? { [fieldOption]: fieldValue } : {}),
   });
   function listWith(options: KeychainOptions) {
     setKeys(null);
@@ -142,7 +143,7 @@ export function KeychainSection({
   }
 
   function listFromInput() {
-    if (usesService && !fieldTextRejected) listWith(listOptions());
+    if (scopesList && !fieldTextRejected) listWith(listOptions());
   }
 
   // The app ID is fixed when the write starts: a relaunch moves the foreground away and back.
@@ -196,7 +197,7 @@ export function KeychainSection({
       (target) =>
         setKeychainValues(target, draft.values, {
           ...options,
-          ...(!usesService && fieldValue ? { username: fieldValue } : {}),
+          ...(fieldOption === "username" && fieldValue ? { username: fieldValue } : {}),
           relaunch,
         }),
     );
@@ -263,10 +264,17 @@ export function KeychainSection({
           {fieldTextRejected && (
             <SectionNote role="alert">{`Enter a ${fieldLabel} on one line.`}</SectionNote>
           )}
-          {usesService && !missing && (
+          {fieldOption === "service" && !missing && (
             <SectionNote>{`Keys for service ${displayKeychainIdentifier(
               query.service ?? (query.format === "keychain-access" ? appId : "app"),
             )}.`}</SectionNote>
+          )}
+          {fieldOption === "keyPrefix" && (
+            <SectionNote>
+              {query.keyPrefix
+                ? `Keys with prefix ${displayKeychainIdentifier(query.keyPrefix)}.`
+                : "Keys for all prefixes."}
+            </SectionNote>
           )}
           {shown.note && <SectionNote>{shown.note}</SectionNote>}
           {missing ? (
@@ -335,7 +343,7 @@ export function KeychainSection({
             />
           </div>
           <div style={BUTTONS_STYLE}>
-            {serviceChanged && (
+            {scopeChanged && (
               <Button
                 theme="tertiary"
                 size="xs"

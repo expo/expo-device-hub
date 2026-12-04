@@ -15,6 +15,7 @@ npx @expo/serve-sim keychain list   <bundle-id>
 Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](#formats)),
 `--service <name>`, `--access-group <group>`, `-d <udid|name>`, `-j/--json`.
 `set` also takes `--accessible <when>` and, for `react-native-keychain`, `--username <name>`.
+`keychain-swift` takes `--key-prefix <prefix>` for its `keyPrefix`.
 
 - `--from-file` reads a JSON object of string keys and values; `-` reads stdin. Prefer it to
   `key=value` arguments, which other processes can see.
@@ -30,9 +31,10 @@ Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](
 - **Running app:** the change applies at once. The next `SecureStore.getItemAsync` returns it. An
   app that cached its sign-in state does not notice; pass `--relaunch`.
 - **Closed app:** Expo SecureStore sets and Generic password or KeychainAccess sets and deletes
-  can queue for up to an hour. SecureStore deletes and React Native Keychain sets and deletes
-  require a reply. If the helper has not claimed the request by the deadline, the CLI withdraws
-  it and exits with an error. Open the app in an up-to-date serve-sim session or pass `--relaunch`.
+  can queue for up to an hour. SecureStore deletes require a reply, as do React Native Keychain
+  and KeychainSwift sets and deletes. If the helper has not claimed the request by the deadline,
+  the CLI withdraws it and exits with an error. Open the app in an up-to-date serve-sim session
+  or pass `--relaunch`.
 - **`--relaunch`:** restarts the app and waits for the helper to acknowledge the change. Early
   native launch callbacks can read before the write; restart again after acknowledgement if the
   app caches that read. If publishing fails after the app stops, serve-sim attempts to restart it
@@ -49,6 +51,7 @@ Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](
 | `expo-secure-store`     | Generic password, service `<keychainService>:no-auth`, account and generic = key bytes as data | `--service` = SecureStore `keychainService` (default `app`) |
 | `generic-password`      | Generic password, given service, account = key as a string                                     | `--service` required                                        |
 | `keychain-access`       | Generic password, service = `--service` or the bundle ID, account = key as a string            | `--service` = `Keychain(service:)` (default the bundle ID)  |
+| `keychain-swift`        | Generic password, no service, account = `keyPrefix` + key as a string                          | `--key-prefix` (default none); no `--service`               |
 | `react-native-keychain` | Generic password, service = key, account = username as a string, data = password               | `--username` (default empty); no `--service`                |
 
 For KeychainAccess, serve-sim lists and changes local string accounts in the selected service.
@@ -64,6 +67,11 @@ SecureStore's own `setItemAsync` does.
 service is the app's bundle ID, so pass that as the key for an app that calls
 `getGenericPassword()` without a service. `list` prints the generic-password services of matching non-synchronizable items. Internet credentials (`setInternetCredentials`) are
 not supported.
+
+`keychain-swift` matches the prefixed account across services, as KeychainSwift does. Set and
+Delete clear matching local items within one access group, including items from other libraries.
+If matches span groups, use `--access-group` to select one. List shows nonempty keys from
+service-less string accounts with the selected prefix. Set accepts string values.
 
 ## Errors
 

@@ -137,6 +137,20 @@ test.each([
     queued: false,
   },
   { verb: "set", format: "expo-secure-store", input: "token=synthetic", options: [], queued: true },
+  {
+    verb: "set",
+    format: "keychain-swift",
+    input: "token=synthetic",
+    options: ["--key-prefix", "qa_"],
+    queued: false,
+  },
+  {
+    verb: "delete",
+    format: "keychain-swift",
+    input: "token",
+    options: ["--key-prefix", "qa_"],
+    queued: false,
+  },
 ])(
   "Keychain CLI handles an unanswered $format $verb (queued: $queued)",
   async ({ verb, format, input, options, queued }) => {
@@ -203,11 +217,27 @@ esac
 );
 
 test.each([
-  { verb: "set", args: ["auth=synthetic", "--username", "alice"], op: "clear-set" },
-  { verb: "delete", args: ["auth"], op: "delete-service" },
+  {
+    format: "react-native-keychain",
+    verb: "set",
+    args: ["auth=synthetic", "--username", "alice"],
+    operation: { op: "clear-set", service: "auth" },
+  },
+  {
+    format: "react-native-keychain",
+    verb: "delete",
+    args: ["auth"],
+    operation: { op: "delete-service", service: "auth" },
+  },
+  {
+    format: "keychain-swift",
+    verb: "list",
+    args: ["--key-prefix", "qa_"],
+    operation: { op: "list-service-less", keyPrefix: "qa_" },
+  },
 ])(
-  "Keychain CLI reports a legacy helper's refusal to $verb a service",
-  async ({ verb, args, op }) => {
+  "Keychain CLI reports a legacy helper's refusal to $verb ($format)",
+  async ({ format, verb, args, operation }) => {
     const state = useTempStateDir();
     const bundleId = "dev.example.fixture";
     const container = join(state.dir, "app");
@@ -241,7 +271,7 @@ esac
               "-d",
               UDID,
               "--format",
-              "react-native-keychain",
+              format,
               "--json",
             ],
             {
@@ -269,7 +299,7 @@ esac
             const claimed = `${request}.${process.pid}.claimed`;
             renameSync(request, claimed);
             const { nonce, operations } = JSON.parse(readFileSync(claimed, "utf8"));
-            expect(operations).toMatchObject([{ op, service: "auth" }]);
+            expect(operations).toMatchObject([operation]);
             const reply = join(mailbox, "responses", `${nonce}.json`);
             const pending = join(mailbox, "responses", `.${nonce}.${process.pid}.pending`);
             writeFileSync(
@@ -278,12 +308,18 @@ esac
             );
             renameSync(pending, reply);
             rmSync(claimed);
-            const [exit, output] = await Promise.all([
+            const [exit, stdout, stderr] = await Promise.all([
               child.exited,
-              new Response(child.stdout).json(),
+              new Response(child.stdout).text(),
+              new Response(child.stderr).text(),
             ]);
             expect(exit).toBe(1);
-            expect(output).toMatchObject({
+            if (verb === "list") {
+              expect(stdout).toBe("");
+              expect(stderr).toContain("Update and restart serve-sim, then reopen the app");
+              return;
+            }
+            expect(JSON.parse(stdout)).toMatchObject({
               applied: true,
               keys: [
                 {
