@@ -327,6 +327,38 @@ test("server total includes base64 response preparation", async () => {
   }
 });
 
+test("capture timing excludes time spent reading the request body", async () => {
+  let clock = 0;
+  const timer = spyOn(performance, "now").mockImplementation(() => clock);
+  try {
+    const url = new URL("http://router.test/api/screenshot");
+    const request = new Request(url, {
+      method: "POST",
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          clock += 120;
+          controller.enqueue(new TextEncoder().encode('{"automation":true}'));
+          controller.close();
+        },
+      }),
+    });
+    const response = await screenshotResponse(
+      async () => {
+        clock += 5;
+        return { png: pngHeader(1080, 2400) };
+      },
+      url,
+      request,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("server-timing")).toBe(
+      "total;dur=125.000, capture;dur=5.000, encode;dur=0.000, artifact;dur=0.000",
+    );
+  } finally {
+    timer.mockRestore();
+  }
+});
+
 async function withArtifactDirectory(run: (directory: string) => Promise<void>): Promise<void> {
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");

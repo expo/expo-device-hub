@@ -146,6 +146,7 @@ export async function screenshotResponse(
   ) {
     return Response.json({ ok: false, error: "Invalid screenshot image options" }, { status: 400 });
   }
+  const captureStarted = performance.now();
   let { png, metadata = screenshotMetadata() } = await capture();
   const captured = performance.now();
   let image = png;
@@ -199,7 +200,7 @@ export async function screenshotResponse(
     ...screenshotArtifactHeaders(result),
     ...screenshotMetadataHeaders(metadata),
     "Cache-Control": "no-store",
-    "Server-Timing": `total;dur=${(finished - started).toFixed(3)}, capture;dur=${(captured - started).toFixed(3)}, encode;dur=${(encoded - captured).toFixed(3)}, artifact;dur=${(saved - encoded).toFixed(3)}`,
+    "Server-Timing": `total;dur=${(finished - started).toFixed(3)}, capture;dur=${(captured - captureStarted).toFixed(3)}, encode;dur=${(encoded - captured).toFixed(3)}, artifact;dur=${(saved - encoded).toFixed(3)}`,
     "Access-Control-Expose-Headers": `${SCREENSHOT_ARTIFACT_HEADER}, ${SCREENSHOT_ARTIFACT_ERROR_HEADER}, ${SCREENSHOT_METADATA_HEADER}, Server-Timing`,
   };
   for (const [name, value] of Object.entries(headers)) response.headers.set(name, value);
