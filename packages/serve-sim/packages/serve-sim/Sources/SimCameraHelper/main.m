@@ -1,5 +1,5 @@
 // Host camera source manager. The control socket accepts newline-delimited JSON.
-// {"action":"frames"} claims the selected stream source; subsequent messages
+// {"action":"frames","selection":N} claims the selected stream source; subsequent messages
 // are a big-endian uint32 length followed by encoded image bytes.
 
 #import <AVFoundation/AVFoundation.h>
@@ -113,6 +113,9 @@ static AVCaptureSession *gWebcamSession;
 static SimCamSourceKind gPendingSource;     // for status reporting
 static uint64_t gStreamGeneration = 0;
 static uint64_t gStreamOwner = 0;
+// Changes on each selection of the stream source. A frames handshake that names an older one is
+// refused, so a viewer cannot take back a stream selected after its claim.
+static uint64_t gStreamSelection = 0;
 static uint64_t gLastStreamFrameNs = 0;
 static dispatch_source_t gStreamIdleTimer;
 static NSString *gActiveArg = nil;          // selected camera name, image path
@@ -463,6 +466,8 @@ static void StopImageSource(void) {
 
 static BOOL StartStreamSource(NSString **_err) {
     atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+    // A random start, so a claim from an earlier helper process does not match.
+    gStreamSelection = gStreamSelection ? gStreamSelection + 1 : 1 + arc4random_uniform(1u << 30);
     if (!gStreamIdleTimer) {
         gStreamIdleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gSourceQueue);
         dispatch_source_set_timer(gStreamIdleTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
@@ -921,6 +926,7 @@ static NSData *EncodeReply(NSDictionary *dict) {
         if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
         if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
         if (gInitialError) m[@"initialError"] = gInitialError;
+        if (gActiveSource == SimCamSourceStream) m[@"streamSelection"] = @(gStreamSelection);
     });
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
@@ -974,8 +980,15 @@ static BOOL HandleControlLine(int fd, NSData *data, uint64_t *owner) {
     }
     if ([action isEqualToString:@"frames"]) {
         __block BOOL ok = NO;
+        __block BOOL stale = NO;
+        id selection = cmd[@"selection"];
         dispatch_sync(gSourceQueue, ^{
             if (gActiveSource != SimCamSourceStream) return;
+            if (selection && (![selection isKindOfClass:[NSNumber class]] ||
+                              [selection unsignedLongLongValue] != gStreamSelection)) {
+                stale = YES;
+                return;
+            }
             gStreamOwner = ++gStreamGeneration;
             *owner = gStreamOwner;
             gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
@@ -984,7 +997,8 @@ static BOOL HandleControlLine(int fd, NSData *data, uint64_t *owner) {
         });
         NSData *r = EncodeReply(ok
             ? @{ @"ok": @YES, @"frames": @YES }
-            : @{ @"ok": @NO, @"error": @"Select the stream source before sending frames." });
+            : @{ @"ok": @NO, @"error": stale ? @"The stream source was selected again after this claim."
+                                              : @"Select the stream source before sending frames." });
         write(fd, r.bytes, r.length);
         return ok;
     }

@@ -11,6 +11,7 @@ import {
   closeCameraFrameStream,
   closeCameraFrameStreams,
   MAX_CAMERA_FRAME_BYTES,
+  ownsCameraFrameStream,
   writeCameraFrame,
 } from "../camera-frames";
 
@@ -241,9 +242,24 @@ test("a helper that refuses the stream ends the claim instead of retrying every 
   for (let i = 0; i < 5; i++) writeCameraFrame(udid, frame, sender);
   await Bun.sleep(50);
   expect(handshakes).toBe(1);
+  expect(ownsCameraFrameStream(udid, sender)).toBe(false);
 
   claimCameraFrameStream(udid, owner());
   expect(cameraFrameStreamLost(udid)).toBe(false);
+});
+
+test("the handshake names the stream selection of the claim", async () => {
+  let handshake = "";
+  const udid = await helper((socket) => {
+    socket.once("data", (chunk) => {
+      handshake = chunk.toString();
+    });
+  });
+  const sender = owner();
+  claimCameraFrameStream(udid, sender, 42);
+  writeCameraFrame(udid, frame, sender);
+  await until(() => handshake.length > 0);
+  expect(JSON.parse(handshake)).toEqual({ action: "frames", selection: 42 });
 });
 
 test("a handshake reply that is not JSON ends the claim instead of retrying every frame", async () => {
