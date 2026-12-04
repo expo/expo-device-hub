@@ -23,7 +23,7 @@ https://github.com/user-attachments/assets/fbf890f4-c8c7-4684-82be-d677b8a188f8
   Forwarding this high-volume stream to the browser console is opt in: append
   `?logs=1` to the preview URL.
 - Recent simulator actions are available in the browser tools panel and `serve-sim event-log`.
-- Drag and drop videos and images to add them to the simulator device.
+- Drag and drop images (JPEG, PNG, GIF, HEIC, WebP) and videos (MP4, MOV) to add them to the simulator device.
 - Drop a Simulator `.app` folder or a `.tar.gz`/`.tgz` archive to install it. A folder drop cannot keep symlinks, so use an archive for apps that contain them.
 - Keyboard commands and hot keys are forwarded to the simulator, including CMD+SHIFT+H to go home.
 - Apple Watch, iPad, and iOS support.

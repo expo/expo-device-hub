@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { UNSUPPORTED_INSTALL_FORMAT } from "../app-install-format";
 import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "../client/utils/app-drop-folder";
+import { dropKindFor } from "../client/utils/drop";
 import { describeUploadError, UNSUPPORTED_DROP } from "../client/utils/upload-error";
 
 describe("describeUploadError", () => {
@@ -22,10 +23,16 @@ describe("describeUploadError", () => {
     });
   });
 
-  test("lists what the preview takes for any other file", () => {
-    expect(describeUploadError("notes.txt", "media", UNSUPPORTED_DROP)).toEqual({
-      title: "Cannot add notes.txt",
-      body: "Drop an image, a video, a Simulator .app folder, or a .tar.gz archive.",
+  test.each([
+    ["notes.txt", "text/plain"],
+    ["clip.webm", "video/webm"],
+    ["photo.tiff", "image/tiff"],
+  ])("names the formats the preview takes when %s is dropped", (name, type) => {
+    // An image or a video in a format that Photos does not take is not dropped as media.
+    expect(dropKindFor(new File([], name, { type }))).toBeNull();
+    expect(describeUploadError(name, "media", UNSUPPORTED_DROP)).toEqual({
+      title: `Cannot add ${name}`,
+      body: "Drop a JPEG, PNG, GIF, HEIC or WebP image, an MP4 or MOV video, a Simulator .app folder, or a .tar.gz archive.",
     });
   });
 

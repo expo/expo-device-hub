@@ -33,7 +33,8 @@ export function describeUploadError(name: string, kind: DropKind, message = ""):
   if (text === UNSUPPORTED_DROP) {
     return {
       title: `Cannot add ${name}`,
-      body: "Drop an image, a video, a Simulator .app folder, or a .tar.gz archive.",
+      // Name the formats: a .webm video or a .tiff image is still a video or an image.
+      body: "Drop a JPEG, PNG, GIF, HEIC or WebP image, an MP4 or MOV video, a Simulator .app folder, or a .tar.gz archive.",
     };
   }
   if (text === APP_FOLDER_GUIDANCE) {
