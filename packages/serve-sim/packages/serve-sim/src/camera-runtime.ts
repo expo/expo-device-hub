@@ -259,6 +259,12 @@ const defaultDeps: CameraRuntimeDeps = {
 
 /** The shm header version, SIMCAM_SHM_VERSION in SimCamShared.h. The helper reports it as `protocol`. */
 const CAMERA_HELPER_PROTOCOL = 3;
+/**
+ * SIMCAM_HELPER_REVISION in SimCameraHelper/main.m, reported as `helperRevision`. Increase both
+ * when the helper's control protocol or its set of sources changes, so a running helper from an
+ * earlier release is replaced instead of reused.
+ */
+const CAMERA_HELPER_REVISION = 1;
 const MIRROR_MODES = new Set(["auto", "on", "off"]);
 
 /** The feed a running helper reports, so a replacement helper can carry it over. */
@@ -293,7 +299,11 @@ async function ensureHelperWithSource(
   if (deps.isHelperAlive(opts.udid)) {
     const status = await deps.sendHelperCommand(opts.udid, { action: "status" });
     const current = currentFeed(status);
-    if (status.protocol === CAMERA_HELPER_PROTOCOL && !opts.forceBuild) {
+    if (
+      status.protocol === CAMERA_HELPER_PROTOCOL &&
+      status.helperRevision === CAMERA_HELPER_REVISION &&
+      !opts.forceBuild
+    ) {
       // Enabling without a source joins the feed another session picked, unless a failed switch left none.
       if (!source) {
         if (current.source) return { shmName, spawnedPid: null };
@@ -308,8 +318,8 @@ async function ensureHelperWithSource(
       if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
       return { shmName, spawnedPid: null };
     }
-    // A helper from an earlier release writes a header the injector rejects, and --build must run
-    // the new binary. Replace it, keeping its feed.
+    // A helper from an earlier release writes a header the injector rejects or lacks a source this
+    // release uses, and --build must run the new binary. Replace it, keeping its feed.
     source ??= current.source;
     mirror = current.mirror;
   }
