@@ -916,10 +916,16 @@ static NSString *SourceName(SimCamSourceKind k) {
 static int gControlListenFd = -1;
 static dispatch_source_t gAcceptSource;
 
+// The control protocol and set of sources, separate from SIMCAM_SHM_VERSION, the shm header
+// layout. Increase it with CAMERA_HELPER_REVISION in src/camera-runtime.ts when either changes.
+#define SIMCAM_HELPER_REVISION 1
+
 static NSData *EncodeReply(NSDictionary *dict) {
     NSMutableDictionary *m = dict.mutableCopy;
-    // serve-sim replaces a running helper whose header the injector would reject.
+    // serve-sim replaces a running helper whose header the injector would reject, or that lacks a
+    // command or source this release uses.
     m[@"protocol"] = @(SIMCAM_SHM_VERSION);
+    m[@"helperRevision"] = @(SIMCAM_HELPER_REVISION);
     dispatch_sync(gSourceQueue, ^{
         m[@"connected"] = gHeader && atomic_load_explicit(&gHeader->active, memory_order_acquire) ? @YES : @NO;
         if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);

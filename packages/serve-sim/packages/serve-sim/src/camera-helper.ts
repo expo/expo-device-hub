@@ -22,6 +22,10 @@ export interface CameraHelperReply {
   arg?: string;
   mirror?: string;
   error?: string;
+  /** The shm header version. */
+  protocol?: number;
+  /** The control protocol and source set; absent from helpers of earlier releases. */
+  helperRevision?: number;
 }
 
 export interface CameraStatusReply extends CameraHelperReply {
