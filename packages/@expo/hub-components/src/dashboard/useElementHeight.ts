@@ -2,7 +2,8 @@ import { type RefObject, useLayoutEffect, useState } from "react";
 
 /**
  * The rendered height of an element in px, kept current as it resizes. It is
- * `initial` until the element is measured, and while `enabled` is false.
+ * `initial` until the element is measured. While `enabled` is false, it keeps
+ * its last value.
  */
 export function useElementHeight(
   ref: RefObject<HTMLElement | null>,
