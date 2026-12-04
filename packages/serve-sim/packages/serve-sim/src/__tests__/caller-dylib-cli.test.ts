@@ -79,6 +79,10 @@ Date.now = () => new Error().stack.includes('withStateLock') ? (lockTime += 9000
     writeFileSync(environment, JSON.stringify({ DYLD_INSERT_LIBRARIES: "/foreign.dylib" }));
     // The rollback mode fails the insert write and then its restore.
     if (failFirst) writeFileSync(failure, failureMode === "rollback" ? "2" : "1");
+    // A running process holds the launch lock, so the wait times out instead of taking it.
+    if (failureMode === "lock-timeout") {
+      writeFileSync(join(state.dir, `launch-${UDID}.lock`), String(process.pid));
+    }
     try {
       await withShimsAsync(
         {

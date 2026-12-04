@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -22,11 +22,15 @@ import type { ServeSimDeviceState } from "../state";
 const CLI = join(import.meta.dir, "../../dist/serve-sim.js");
 const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
 const APP = "dev.expo.serve-sim.drop-fixture";
+const HOST_ACTION_TIMEOUT_MS = 120_000;
+// The browser needs the action reply to remove its staged upload before it closes.
+const ACTION_REPLY_TIMEOUT_MS = HOST_ACTION_TIMEOUT_MS + 10_000;
 const sourceUdid = e2eDevice();
 let udid: string | undefined;
 const ready = sourceUdid !== null && existsSync(CLI) && existsSync(CHROME);
 const fixtureReady = existsSync(FIXTURE);
 requireE2E("preview file drops (requires Chrome)", ready);
+requireE2E("preview app archive drops (requires app fixture)", fixtureReady);
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz0AAAAASUVORK5CYII=",
   "base64",
@@ -35,9 +39,8 @@ const PNG = Buffer.from(
 describe.skipIf(!ready)("preview file drops through the real action channel", () => {
   let root: string;
   let env: NodeJS.ProcessEnv;
-  let browser: Awaited<ReturnType<typeof startTestBrowser>>;
-  const sent: Array<{ id: number; action: string; params: Record<string, unknown> }> = [];
-  const replies = new Map<number, { exitCode?: number; stderr?: string }>();
+  let previewUrl: string;
+  let currentAttempt: Awaited<ReturnType<typeof openAttempt>> | undefined;
 
   function simctl(...args: string[]): string {
     return execFileSync("xcrun", ["simctl", ...args], {
@@ -45,22 +48,6 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       timeout: 30000,
       stdio: "pipe",
     });
-  }
-
-  async function until(check: () => boolean | Promise<boolean>, message: string, budget = 30000) {
-    const deadline = Date.now() + budget;
-    while (Date.now() < deadline) {
-      if (await check()) return;
-      await Bun.sleep(100);
-    }
-    const body = browser
-      ? await browser.cdp.evaluate<string>(
-          "[...document.querySelectorAll('[data-testid=upload-toast]')].map(el => el.textContent).join('\\n')",
-        )
-      : "";
-    throw new Error(
-      `${message}: ${JSON.stringify({ body, requests: sent.map(({ id, action }) => ({ action, reply: replies.get(id) })) })}`,
-    );
   }
 
   function photoCount(): number {
@@ -73,62 +60,6 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
         timeout: 5000,
       }),
     );
-  }
-
-  async function drop(files: Array<{ name: string; bytes: Buffer }>) {
-    const paths = files.map(({ name, bytes }) => {
-      const path = join(root, name);
-      writeFileSync(path, bytes);
-      return path;
-    });
-    await dropPaths(paths);
-  }
-
-  async function dropPaths(paths: string[]) {
-    sent.length = 0;
-    replies.clear();
-    const point = await browser.cdp.evaluate<{ x: number; y: number }>(`(() => {
-      const layer = [...document.querySelectorAll('div')].find(el => el.style.touchAction === 'none' && el.getBoundingClientRect().width > 100);
-      if (!layer) throw new Error('No simulator stream');
-      const r = layer.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    for (const type of ["dragEnter", "dragOver", "drop"]) {
-      await browser.cdp.send("Input.dispatchDragEvent", {
-        type,
-        ...point,
-        data: { items: [], files: paths, dragOperationsMask: 1 },
-      });
-      if (type === "dragOver") {
-        await until(
-          () =>
-            browser.cdp.evaluate<boolean>(
-              "document.body.textContent.includes('Drop media or a Simulator app')",
-            ),
-          "Preview did not show the Simulator app drop label",
-        );
-        const screenshot = process.env.SERVE_SIM_DROP_SCREENSHOT;
-        if (screenshot) {
-          const result = await browser.cdp.send("Page.captureScreenshot", { format: "png" });
-          writeFileSync(screenshot, Buffer.from(result.data as string, "base64"));
-        }
-      }
-    }
-  }
-
-  async function removedUpload(): Promise<void> {
-    await until(
-      () =>
-        sent.some(
-          ({ id, action }) => action === "upload.remove" && replies.get(id)?.exitCode === 0,
-        ),
-      "Dropped upload was not removed",
-    );
-    const staging = join(env.TMPDIR!, "serve-sim-uploads");
-    const files = readdirSync(staging, { recursive: true }).filter((name) =>
-      /serve-sim-(upload|install)-/.test(String(name)),
-    );
-    expect(files).toEqual([]);
   }
 
   beforeAll(async () => {
@@ -157,7 +88,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       ...process.env,
       TMPDIR: join(root, "tmp"),
       SERVE_SIM_STATE_DIR: join(root, "state"),
-      SERVE_SIM_ACTION_TIMEOUT_MS: "120000",
+      SERVE_SIM_ACTION_TIMEOUT_MS: String(HOST_ACTION_TIMEOUT_MS),
     };
     const port = await freePortAsync();
     const started = spawnSync("node", [CLI, "--detach", "-p", String(port), udid!], {
@@ -167,7 +98,97 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
     });
     if (started.status !== 0) throw new Error(`Preview startup failed: ${started.stderr}`);
     const state = parseDetachState<ServeSimDeviceState>(started.stdout);
-    browser = await startTestBrowser();
+    previewUrl = state.url;
+  }, 180000);
+
+  async function openAttempt() {
+    const dropRoot = mkdtempSync(join(root, "attempt-"));
+    const browser = await startTestBrowser();
+    const sent: Array<{ id: number; action: string; params: Record<string, unknown> }> = [];
+    const replies = new Map<number, { exitCode?: number; stderr?: string }>();
+    const stopped = new AbortController();
+
+    function close() {
+      stopped.abort();
+      browser.cdp.onEvent = undefined;
+      return browser.close();
+    }
+
+    async function until(check: () => boolean | Promise<boolean>, message: string, budget = 30000) {
+      const deadline = Date.now() + budget;
+      while (Date.now() < deadline) {
+        stopped.signal.throwIfAborted();
+        if (await check()) return;
+        await Bun.sleep(100);
+      }
+      stopped.signal.throwIfAborted();
+      const body = await browser.cdp.evaluate<string>(
+        "[...document.querySelectorAll('[data-testid=upload-toast]')].map(el => el.textContent).join('\\n')",
+      );
+      throw new Error(
+        `${message}: ${JSON.stringify({ body, requests: sent.map(({ id, action }) => ({ action, reply: replies.get(id) })) })}`,
+      );
+    }
+
+    async function drop(files: Array<{ name: string; bytes: Buffer }>) {
+      stopped.signal.throwIfAborted();
+      const paths = files.map(({ name, bytes }) => {
+        const path = join(dropRoot, name);
+        writeFileSync(path, bytes);
+        return path;
+      });
+      await dropPaths(paths);
+    }
+
+    async function dropPaths(paths: string[]) {
+      stopped.signal.throwIfAborted();
+      sent.length = 0;
+      replies.clear();
+      const point = await browser.cdp.evaluate<{ x: number; y: number }>(`(() => {
+        const layer = [...document.querySelectorAll('div')].find(el => el.style.touchAction === 'none' && el.getBoundingClientRect().width > 100);
+        if (!layer) throw new Error('No simulator stream');
+        const r = layer.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`);
+      for (const type of ["dragEnter", "dragOver", "drop"]) {
+        stopped.signal.throwIfAborted();
+        await browser.cdp.send("Input.dispatchDragEvent", {
+          type,
+          ...point,
+          data: { items: [], files: paths, dragOperationsMask: 1 },
+        });
+        if (type === "dragOver") {
+          await until(
+            () =>
+              browser.cdp.evaluate<boolean>(
+                "document.body.textContent.includes('Drop media or a Simulator app')",
+              ),
+            "Preview did not show the Simulator app drop label",
+          );
+          const screenshot = process.env.SERVE_SIM_DROP_SCREENSHOT;
+          if (screenshot) {
+            const result = await browser.cdp.send("Page.captureScreenshot", { format: "png" });
+            writeFileSync(screenshot, Buffer.from(result.data as string, "base64"));
+          }
+        }
+      }
+    }
+
+    async function removedUpload(): Promise<void> {
+      await until(
+        () =>
+          sent.some(
+            ({ id, action }) => action === "upload.remove" && replies.get(id)?.exitCode === 0,
+          ),
+        "Dropped upload was not removed",
+      );
+      const staging = join(env.TMPDIR!, "serve-sim-uploads");
+      const files = readdirSync(staging, { recursive: true }).filter((name) =>
+        /serve-sim-(upload|install)-/.test(String(name)),
+      );
+      expect(files).toEqual([]);
+    }
+
     browser.cdp.onEvent = (method, params) => {
       if (method !== "Network.webSocketFrameSent" && method !== "Network.webSocketFrameReceived")
         return;
@@ -187,21 +208,38 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
         /* Binary/video frames are outside this assertion. */
       }
     };
-    await browser.cdp.send("Network.enable");
-    await browser.cdp.send("Page.navigate", { url: state.url });
-    await until(
-      () =>
-        browser.cdp.evaluate<boolean>(
-          `document.querySelector('[aria-label="Rotate device"]')?.disabled === false`,
-        ),
-      "Preview did not enable streamed-device controls",
-      60000,
-    );
-  }, 180000);
+    try {
+      await browser.cdp.send("Network.enable");
+      await browser.cdp.send("Page.navigate", { url: previewUrl });
+      await until(
+        () =>
+          browser.cdp.evaluate<boolean>(
+            `document.querySelector('[aria-label="Rotate device"]')?.disabled === false`,
+          ),
+        "Preview did not enable streamed-device controls",
+        60000,
+      );
+    } catch (error) {
+      await close();
+      throw error;
+    }
+    return { browser, sent, replies, dropRoot, until, drop, dropPaths, removedUpload, close };
+  }
+
+  // Bun kills a test's child processes on timeout. Its retry needs a new browser.
+  beforeEach(async () => {
+    currentAttempt = await openAttempt();
+  }, 240000);
+
+  afterEach(async () => {
+    const attempt = currentAttempt;
+    currentAttempt = undefined;
+    await attempt?.close();
+  }, 10000);
 
   afterAll(async () => {
     try {
-      await browser?.close();
+      await currentAttempt?.close();
     } finally {
       try {
         if (env && udid)
@@ -222,6 +260,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
   }, 60000);
 
   test("a device IPA shows Simulator-build guidance without uploading", async () => {
+    const { browser, sent, until, drop } = currentAttempt!;
     await drop([
       {
         name: "device-build.ipa",
@@ -244,6 +283,7 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
   }, 60000);
 
   test("a PNG reaches Photos and its staged upload is removed", async () => {
+    const { browser, sent, replies, until, drop, removedUpload } = currentAttempt!;
     const before = photoCount();
     const name = `browser-photo-${crypto.randomUUID()}.png`;
     await drop([{ name, bytes: PNG }]);
@@ -252,53 +292,61 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
     await until(
       () => sent.some(({ id, action }) => action === "media.add" && replies.has(id)),
       "Media import did not complete",
-      130000,
+      ACTION_REPLY_TIMEOUT_MS,
     );
     const request = sent.find((message) => message.action === "media.add")!;
-    expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
-    await until(
-      () =>
-        browser.cdp.evaluate<boolean>(
-          `document.body.textContent.includes(${JSON.stringify(`Added ${name} to Photos`)})`,
-        ),
-      "Preview did not report media success",
-    );
-    await until(() => photoCount() === before + 1, "Dropped PNG did not reach Simulator Photos");
-    expect(sent.some((message) => message.action === "media.add")).toBe(true);
-    await removedUpload();
+    try {
+      expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
+      await until(
+        () =>
+          browser.cdp.evaluate<boolean>(
+            `document.body.textContent.includes(${JSON.stringify(`Added ${name} to Photos`)})`,
+          ),
+        "Preview did not report media success",
+      );
+      await until(() => photoCount() === before + 1, "Dropped PNG did not reach Simulator Photos");
+      expect(sent.some((message) => message.action === "media.add")).toBe(true);
+    } finally {
+      await removedUpload();
+    }
   }, 240000);
 
   test("a failed media import reports its error and removes the upload", async () => {
+    const { browser, sent, replies, until, drop, removedUpload } = currentAttempt!;
     const before = photoCount();
     await drop([{ name: "invalid-photo.png", bytes: Buffer.from("not an image") }]);
     await until(
       () => sent.some(({ id, action }) => action === "media.add" && replies.has(id)),
       "Media request did not complete",
+      ACTION_REPLY_TIMEOUT_MS,
     );
     const request = sent.find((message) => message.action === "media.add")!;
-    expect(replies.get(request.id)?.exitCode).not.toBe(0);
-    await until(
-      () =>
-        browser.cdp.evaluate<boolean>(
-          "[...document.querySelectorAll('[data-testid=upload-toast]')].some(el => el.textContent.includes('invalid-photo.png:'))",
-        ),
-      "Preview hid the media error",
-    );
-    expect(photoCount()).toBe(before);
-    await removedUpload();
-  }, 60000);
+    try {
+      expect(replies.get(request.id)?.exitCode).not.toBe(0);
+      await until(
+        () =>
+          browser.cdp.evaluate<boolean>(
+            "[...document.querySelectorAll('[data-testid=upload-toast]')].some(el => el.textContent.includes('invalid-photo.png:'))",
+          ),
+        "Preview hid the media error",
+      );
+      expect(photoCount()).toBe(before);
+    } finally {
+      await removedUpload();
+    }
+  }, 240000);
 
-  requireE2E("preview app archive drops (requires app fixture)", fixtureReady);
   test.skipIf(!fixtureReady).each(["browser-app.tar.gz", "browser-app.tgz", "Browser.app"])(
     "%s installs and launches the app through the preview",
     async (name) => {
+      const { browser, sent, replies, dropRoot, until, dropPaths, removedUpload } = currentAttempt!;
       try {
         simctl("uninstall", udid!, APP);
       } catch {
         /* It may not be installed. */
       }
       const folder = name.endsWith(".tgz") ? "Café.app" : "Browser.app";
-      const bundle = join(root, folder);
+      const bundle = join(dropRoot, folder);
       cpSync(FIXTURE, bundle, { recursive: true });
       // A 91–100 byte archive path exercises macOS tar's PAX-header prefix.
       const asset = `assets/${"x".repeat(72)}.txt`;
@@ -317,29 +365,33 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       if (name.endsWith(".app")) {
         await dropPaths([bundle]);
       } else {
-        const archive = join(root, name);
+        const archive = join(dropRoot, name);
         if (name.endsWith(".tgz")) {
           // The CLI/EAS node-tar producer emits PAX headers for Unicode paths.
-          await createTar({ cwd: root, gzip: true, file: archive }, [folder]);
+          await createTar({ cwd: dropRoot, gzip: true, file: archive }, [folder]);
         } else {
-          execFileSync("tar", ["-czf", archive, "-C", root, folder]);
+          execFileSync("tar", ["-czf", archive, "-C", dropRoot, folder]);
         }
-        await drop([{ name, bytes: readFileSync(archive) }]);
+        await dropPaths([archive]);
       }
       await until(
         () => sent.some(({ id, action }) => action === "app.install" && replies.has(id)),
         "Archive drop did not reach app.install",
+        ACTION_REPLY_TIMEOUT_MS,
       );
       const request = sent.find((message) => message.action === "app.install")!;
-      expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
-      await until(
-        () =>
-          browser.cdp.evaluate<boolean>(
-            `document.body.textContent.includes(${JSON.stringify("Installed ")} + ${JSON.stringify(name)})`,
-          ),
-        "Preview did not report installation",
-      );
-      await removedUpload();
+      try {
+        expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
+        await until(
+          () =>
+            browser.cdp.evaluate<boolean>(
+              `document.body.textContent.includes(${JSON.stringify("Installed ")} + ${JSON.stringify(name)})`,
+            ),
+          "Preview did not report installation",
+        );
+      } finally {
+        await removedUpload();
+      }
       const installed = simctl("get_app_container", udid!, APP, "app").trim();
       expect(readFileSync(join(installed, asset), "utf8")).toBe("archive asset");
       const container = simctl("get_app_container", udid!, APP, "data").trim();
@@ -353,6 +405,6 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       }, "Installed app did not launch with the test argument");
       simctl("terminate", udid!, APP);
     },
-    90000,
+    240000,
   );
 });
