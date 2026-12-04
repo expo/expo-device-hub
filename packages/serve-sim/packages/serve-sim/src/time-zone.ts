@@ -2,20 +2,37 @@
 
 export const HOST_TIME_ZONE = "host";
 
+/** Read-only status metadata: "yes" while the status bar clock shows a zone set earlier. */
+export const SPRINGBOARD_STALE_KEY = "springboard-time-zone-stale";
+
 /**
  * How long a zone write waits for another one on the same simulator. It is not sized to outlast
- * the other one: while that one still runs, a queued change fails fast and says to try again when
- * it finishes, so a sidebar pick or a host action is not held for minutes.
+ * the other one, which can hold the lock for minutes while it waits for the device lock: while
+ * that one still runs, a queued change fails fast and says to try again when it finishes, so a
+ * sidebar pick or a host action is not held for minutes.
  */
 export const TIME_ZONE_LOCK_WAIT_MS = 30_000;
 
+export const SPRINGBOARD_RESTART_COMMAND_TIMEOUT_MS = 30_000;
+export const SPRINGBOARD_RESTART_TIMEOUT_MS =
+  TIME_ZONE_LOCK_WAIT_MS + SPRINGBOARD_RESTART_COMMAND_TIMEOUT_MS + 5_000;
+
 /**
- * How long a caller waits for a zone write: this lock wait (30 s), then the write's own longest
- * hold, its rollback included (4 simctl spawns of up to 30 s each), then 30 s for the CLI to start.
- * A shorter deadline could kill `serve-sim ui time-zone` after launchd's TZ changed and before the
- * rollback.
+ * How long the resident egress boot checks of one capability publish can take, its rollback
+ * included: on a Simulator with resident egress, up to 5 checks, each an egress helper run of up
+ * to 15 s.
  */
-export const TIME_ZONE_WRITE_TIMEOUT_MS = 30_000 + 4 * 30_000 + 30_000;
+export const RESIDENT_BOOT_CHECKS_MS = 5 * 15_000;
+
+/**
+ * How long a caller waits for a zone write: this lock wait, then the write's own longest hold,
+ * its rollback included (the device lock, 90 s, 14 simctl spawns of up to 30 s each, and 75 s
+ * for the resident egress boot checks), then 30 s for the CLI to start.
+ * 30 + 90 + 14 × 30 + 75 + 30 = 645 s. A shorter deadline could kill
+ * `serve-sim ui time-zone` after launchd's TZ changed and before the rollback.
+ */
+export const TIME_ZONE_WRITE_TIMEOUT_MS =
+  TIME_ZONE_LOCK_WAIT_MS + 90_000 + 14 * 30_000 + RESIDENT_BOOT_CHECKS_MS + 30_000;
 
 const HOST_ALIASES = new Set(["host", "system", "default", "auto", "none", "reset"]);
 // ICU resolves each of these to itself, not to UTC, so they are folded here instead.

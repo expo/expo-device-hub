@@ -292,6 +292,19 @@ console.log("dist/serve-sim      (compiled binary)");
   if (result.status !== 0) throw new Error("ServeSimEgressGuard build failed.");
 }
 
+{
+  const res = spawnSync(
+    "bash",
+    [resolve(root, "Sources/ServeSimTimeZone/build.sh"), resolve(distDir, "capability-loader")],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  if (res.status !== 0) {
+    console.error("ServeSimTimeZone dylib build failed.");
+    process.exit(1);
+  }
+  console.log("dist/capability-loader/libServeSimTimeZone.dylib");
+}
+
 // ─── 6. SimCameraInjector dylib + SimCameraHelper host CLI ───────────────
 // Both ship in dist/simcam/ so they tarball alongside the JS bin. The CLI's
 // `camera` verb resolves them via locateCameraDylib / locateCameraHelper.
