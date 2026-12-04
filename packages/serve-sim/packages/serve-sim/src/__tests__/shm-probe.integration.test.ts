@@ -676,3 +676,41 @@ describeIf("SimCameraHelper shm probe", () => {
     expect(fd).toBeLessThan(0);
   });
 });
+
+describeIf("SimCameraHelper first source", () => {
+  test("a helper whose first source fails reports why in its first status reply", async () => {
+    const tag = `${process.pid.toString(36)}${Date.now().toString(36)}`.slice(-10);
+    const shmName = `/sscam-tsf-${tag}`;
+    const socketPath = `/tmp/sscam-tsf-${tag}.sock`;
+    const wav = `/tmp/sscam-tsf-${tag}-audio.wav`;
+    writeFileSync(wav, silentWav());
+    const helper = spawn(
+      HELPER_PATH,
+      ["--shm", shmName, "--socket", socketPath, "--source", "video", "--arg", wav],
+      { stdio: "ignore" },
+    );
+    try {
+      expect(await waitFor(() => existsSync(socketPath), 5000)).toBe(true);
+      // The socket appears only after the first source is known, so the first reply has it.
+      const status = await sendHelperCommand(socketPath, { action: "status" });
+      expect(status.source).toBe("placeholder");
+      expect(status.connected).toBe(true);
+      expect(String(status.initialError)).toContain("no video track");
+
+      // A later switch that succeeds clears it.
+      const switched = await sendHelperCommand(socketPath, {
+        action: "switch",
+        source: "placeholder",
+      });
+      expect(switched.ok).toBe(true);
+      expect(switched.initialError).toBeUndefined();
+    } finally {
+      helper.kill("SIGTERM");
+      await new Promise((r) => helper.once("exit", r));
+      rmSync(wav, { force: true });
+      try {
+        (await loadFfi()).shm_unlink(Buffer.from(`${shmName}\0`));
+      } catch {}
+    }
+  }, 15_000);
+});
