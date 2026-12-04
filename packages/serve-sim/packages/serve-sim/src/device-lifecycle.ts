@@ -4,7 +4,7 @@ import { bootDevice, confirmDeviceBooted, shutdownDevice } from "./device";
 import { retireDeviceSession } from "./device-session";
 import { captureRuntime } from "./capabilities/network-capture";
 import { releaseSession } from "./capabilities/runtime/manager";
-import { stopCameraHelper } from "./camera-helper";
+import { stopCameraHelperDuringShutdown } from "./camera-runtime";
 import {
   clearServeSimState,
   gridDeviceState,
@@ -50,7 +50,7 @@ export async function stopDeviceInProcess(udid: string, ownerPid?: number): Prom
       udid,
       ownerPid,
       (capability) => {
-        if (capability.name === "camera") stopCameraHelper(udid);
+        if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
       },
       { shutdown: true },
     );

@@ -163,6 +163,18 @@ export function stopExistingHelper(udid: string, readName: ProcessNameReader = r
   clearInjectedBundles(udid);
 }
 
+/**
+ * Stops the helper while a session releases the device. A helper that does not exit is
+ * logged, not thrown, so the rest of the release still runs.
+ */
+export function stopCameraHelperDuringShutdown(udid: string): void {
+  try {
+    stopExistingHelper(udid);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+  }
+}
+
 interface SpawnHelperArgs {
   udid: string;
   helperBin: string;
