@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawn, type ChildProcessByStdio } from "child_process";
-import { existsSync, rmSync, statSync, writeFileSync } from "fs";
+import { execFileSync, spawn, type ChildProcessByStdio } from "child_process";
+import { closeSync, constants, existsSync, openSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import net from "net";
 
@@ -541,6 +541,98 @@ describeIf("SimCameraHelper shm probe", () => {
     const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
     expect(after.source).toBe("placeholder");
     expect(after.connected).toBe(true);
+  });
+
+  // Samples frameSeq while `pending` runs, so a stopped source shows up as a gap.
+  async function frameSeqsDuring<T>(
+    buffer: ArrayBuffer,
+    pending: Promise<T>,
+  ): Promise<{ result: T; seqs: bigint[] }> {
+    const seqs: bigint[] = [readHeader(buffer).frameSeq];
+    let finished = false;
+    const sampler = (async () => {
+      while (!finished) {
+        await new Promise((r) => setTimeout(r, 100));
+        seqs.push(readHeader(buffer).frameSeq);
+      }
+    })();
+    try {
+      return { result: await pending, seqs };
+    } finally {
+      finished = true;
+      await sampler;
+    }
+  }
+
+  test("a failed video switch never stops the current source", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    const wav = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-audio-only.wav`);
+    const starts = () => helperStderr.split("placeholder source running").length;
+    try {
+      writeFileSync(wav, silentWav());
+      const startsBefore = starts();
+      const { result: failed, seqs } = await frameSeqsDuring(
+        handle.buffer,
+        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: wav }),
+      );
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("no video track");
+      // A restarted placeholder logs again; the kept one does not.
+      await new Promise((r) => setTimeout(r, 200));
+      expect(starts()).toBe(startsBefore);
+      const seqAfter = readHeader(handle.buffer).frameSeq;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
+      expect(seqs.at(-1)!).toBeGreaterThan(seqs[0]!);
+    } finally {
+      rmSync(wav, { force: true });
+      await closeShm(handle);
+    }
+  });
+
+  test("a video whose first frame is not ready in time fails before the client gives up", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    // Reading a FIFO blocks until a writer opens it, so this "video" never becomes ready.
+    const fifo = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-slow.mov`);
+    const starts = () => helperStderr.split("placeholder source running").length;
+    try {
+      execFileSync("mkfifo", [fifo]);
+      const startsBefore = starts();
+      const started = Date.now();
+      const { result: failed, seqs } = await frameSeqsDuring(
+        handle.buffer,
+        // The CLI's client gives up after 3 s; the helper must reply first.
+        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: fifo }, 2900),
+      );
+      expect(Date.now() - started).toBeLessThan(2900);
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("not ready");
+      expect(failed.source).toBe("placeholder");
+      expect(failed.connected).toBe(true);
+      expect(starts()).toBe(startsBefore);
+      // Frames kept arriving while the switch waited: every 300 ms window advanced.
+      expect(seqs.length).toBeGreaterThan(10);
+      for (let i = 3; i < seqs.length; i++) expect(seqs[i]!).toBeGreaterThan(seqs[i - 3]!);
+      const seqAfter = readHeader(handle.buffer).frameSeq;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
+      const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(after.source).toBe("placeholder");
+    } finally {
+      // Let the abandoned read see end of file, so it ends and releases what it opened.
+      try {
+        const fd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+        closeSync(fd);
+      } catch {}
+      rmSync(fifo, { force: true });
+      await closeShm(handle);
+    }
   });
 
   test("switching to no source reports the camera as disconnected", async () => {

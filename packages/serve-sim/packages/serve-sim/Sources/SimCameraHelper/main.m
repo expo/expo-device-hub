@@ -552,7 +552,7 @@ static uint8_t *RenderPixelBufferToShmSize(CVPixelBufferRef pb) {
     return out;
 }
 
-// StartVideoSource has already opened `reader` and read `pending`, the first
+// PrepareVideoSource has already opened `reader` and read `pending`, the first
 // sample with an image, so the first pass does not open the file again. The
 // loop owns `pending` and releases it. `asset` keeps the track's asset alive,
 // because AVAssetTrack.asset is weak and MakeVideoOutput reads it on each loop.
@@ -624,24 +624,51 @@ static void RunVideoLoop(AVAsset *asset, AVAssetTrack *track, AVAssetReader *rea
     dispatch_semaphore_signal(gVideoStopped);
 }
 
-static BOOL StartVideoSource(NSString *path, NSString **err) {
-    if (!path.length) { if (err) *err = @"video source needs a path"; return NO; }
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        if (err) *err = [NSString stringWithFormat:@"video file not found: %@", path];
-        return NO;
-    }
-    // Check the file before the switch commits: once this returns YES,
-    // SwitchSource has stopped the old source and does not restore it.
+// The control client (sendCameraHelperCommand) gives up after 3 s. Preparation
+// must finish well before that, so a slow file fails the switch while the
+// client still waits for the reply, and the current source is never stopped.
+#define SIMCAM_VIDEO_PREPARE_TIMEOUT_NS (2 * NSEC_PER_SEC)
+
+// A video opened and read up to its first image, before the switch commits.
+@interface SimCamVideoPrep : NSObject {
+@public
+    AVAsset *asset;
+    AVAssetTrack *track;
+    AVAssetReader *reader;
+    AVAssetReaderTrackOutput *out;
+    CMSampleBufferRef first;
+    NSString *error;
+    BOOL done;
+    BOOL abandoned;
+}
+- (void)discard;
+@end
+
+@implementation SimCamVideoPrep
+- (void)discard {
+    [reader cancelReading];
+    if (first) { CFRelease(first); first = NULL; }
+    reader = nil;
+    out = nil;
+    track = nil;
+    asset = nil;
+}
+- (void)dealloc {
+    if (first) CFRelease(first);
+}
+@end
+
+static void PrepareVideoBlocking(SimCamVideoPrep *prep, NSString *path) {
     AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:path]];
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-    if (!track) { if (err) *err = @"video has no video track"; return NO; }
+    if (!track) { prep->error = @"video has no video track"; return; }
     NSString *readerErr = nil;
     AVAssetReader *reader = nil;
     AVAssetReaderTrackOutput *out = MakeVideoOutput(&reader, track, &readerErr);
     if (!out) {
-        if (err) *err = [NSString stringWithFormat:@"could not read video: %@",
-                                                   readerErr ?: @"unknown error"];
-        return NO;
+        prep->error = [NSString stringWithFormat:@"could not read video: %@",
+                                                 readerErr ?: @"unknown error"];
+        return;
     }
     CMSampleBufferRef first = NULL;
     while ((first = [out copyNextSampleBuffer])) {
@@ -652,17 +679,82 @@ static BOOL StartVideoSource(NSString *path, NSString **err) {
         NSString *reason = reader.status == AVAssetReaderStatusFailed
             ? reader.error.localizedDescription : nil;
         [reader cancelReading];
-        if (err) *err = [NSString stringWithFormat:@"could not read video: %@",
-                                                   reason ?: @"the video has no frames"];
-        return NO;
+        prep->error = [NSString stringWithFormat:@"could not read video: %@",
+                                                 reason ?: @"the video has no frames"];
+        return;
     }
+    prep->asset = asset;
+    prep->track = track;
+    prep->reader = reader;
+    prep->out = out;
+    prep->first = first;
+}
+
+// Opens the video and reads its first image on a background queue, and waits
+// at most SIMCAM_VIDEO_PREPARE_TIMEOUT_NS. The caller has not stopped the
+// current source. On failure it returns nil, and a late result is discarded
+// when its read ends.
+// @ref LLP 0007.000#source-switches — a switch to a video commits only after the video is ready.
+static SimCamVideoPrep *PrepareVideoSource(NSString *path, NSString **err) {
+    if (!path.length) { if (err) *err = @"video source needs a path"; return nil; }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        if (err) *err = [NSString stringWithFormat:@"video file not found: %@", path];
+        return nil;
+    }
+    SimCamVideoPrep *prep = [SimCamVideoPrep new];
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            PrepareVideoBlocking(prep, path);
+            @synchronized (prep) {
+                prep->done = YES;
+                if (prep->abandoned) [prep discard];
+            }
+        }
+        dispatch_semaphore_signal(finished);
+    });
+    long timedOut = dispatch_semaphore_wait(finished,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)SIMCAM_VIDEO_PREPARE_TIMEOUT_NS));
+    @synchronized (prep) {
+        if (timedOut && !prep->done) {
+            prep->abandoned = YES;
+            if (err) *err = [NSString stringWithFormat:
+                @"could not read video: the first frame was not ready within %llu s",
+                (unsigned long long)(SIMCAM_VIDEO_PREPARE_TIMEOUT_NS / NSEC_PER_SEC)];
+            fprintf(stderr, "[serve-sim-camera] video not ready in time, kept the current source: %s\n",
+                    path.UTF8String);
+            return nil;
+        }
+    }
+    if (prep->error) {
+        if (err) *err = prep->error;
+        return nil;
+    }
+    return prep;
+}
+
+// Starts playback from a prepared video. It takes the prepared reader and
+// first sample, so the file is not opened again and this cannot fail.
+static void StartPreparedVideoSource(SimCamVideoPrep *prep, NSString *path) {
     if (!gVideoQueue) {
         gVideoQueue = dispatch_queue_create("serve-sim.cam.video", DISPATCH_QUEUE_SERIAL);
     }
+    AVAsset *asset = prep->asset;
+    AVAssetTrack *track = prep->track;
+    AVAssetReader *reader = prep->reader;
+    AVAssetReaderTrackOutput *out = prep->out;
+    CMSampleBufferRef first = prep->first;
+    prep->first = NULL;  // RunVideoLoop owns it now
     atomic_store(&gVideoCancelled, false);
     gVideoStopped = dispatch_semaphore_create(0);
     dispatch_async(gVideoQueue, ^{ RunVideoLoop(asset, track, reader, out, first); });
     fprintf(stderr, "[serve-sim-camera] video → %s\n", path.UTF8String);
+}
+
+static BOOL StartVideoSource(NSString *path, NSString **err) {
+    SimCamVideoPrep *prep = PrepareVideoSource(path, err);
+    if (!prep) return NO;
+    StartPreparedVideoSource(prep, path);
     return YES;
 }
 
@@ -706,6 +798,16 @@ static void SetActiveSource(SimCamSourceKind kind, NSString *arg, BOOL connected
 static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut) {
     __block BOOL ok = NO;
     __block NSString *err = nil;
+    // Prepare a video before the queue stops the current source, so a file that
+    // fails or is slow leaves the current feed running untouched.
+    SimCamVideoPrep *prep = nil;
+    if (kind == SimCamSourceVideo) {
+        prep = PrepareVideoSource(arg, &err);
+        if (!prep) {
+            if (errOut) *errOut = err;
+            return NO;
+        }
+    }
     dispatch_sync(gSourceQueue, ^{
         SimCamSourceKind previousKind = gActiveSource;
         NSString *previousArg = gActiveArg;
@@ -714,7 +816,12 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
         // Leave `active` alone so an ordinary swap does not post a disconnect.
         gActiveSource = SimCamSourceNone;
         gActiveArg = nil;
-        ok = StartSource(kind, arg, &err);
+        if (prep) {
+            StartPreparedVideoSource(prep, arg);
+            ok = YES;
+        } else {
+            ok = StartSource(kind, arg, &err);
+        }
         if (ok) {
             SetActiveSource(kind, arg, /* connected */ YES);
             return;
