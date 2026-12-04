@@ -22,8 +22,14 @@ import {
 const HOOK_ERROR =
   "Microphone HAL hooks could not bind all CoreAudio symbols on this simulator runtime.";
 // What `GET /helper/<udid>/mic/status` returns at session start: the helper runs on silence.
-const IDLE = { alive: true, source: "silence", connected: false, loop: false };
-const PILL_STATES: MicPillState[] = ["ready", "active", "disconnected", "error"];
+const IDLE = {
+  alive: true,
+  source: "silence",
+  playbackState: "idle" as const,
+  connected: false,
+  loop: false,
+};
+const PILL_STATES: MicPillState[] = ["ready", "armed", "active", "disconnected", "error"];
 
 describe("requestMicStatus", () => {
   test("reads structured status directly from the configured endpoint", async () => {
@@ -80,11 +86,20 @@ describe("micStatusEnabled", () => {
     expect(micStatusEnabled({ alive: false })).toBe(false);
     expect(micStatusEnabled(IDLE)).toBe(false);
     expect(micStatusEnabled({ alive: true, source: "none", connected: false })).toBe(false);
-    // A file that does not loop reached its end: Enable plays it again.
+    // A file that does not loop reached its end: Replay or Enable starts it again.
+    expect(
+      micStatusEnabled({ alive: true, source: "file", playbackState: "ended", connected: false }),
+    ).toBe(false);
     expect(micStatusEnabled({ alive: true, source: "file", connected: false })).toBe(false);
   });
 
-  test("a playing file and a selected stream are enabled", () => {
+  test("an armed or playing file and a selected stream are enabled", () => {
+    expect(
+      micStatusEnabled({ alive: true, source: "file", playbackState: "armed", connected: false }),
+    ).toBe(true);
+    expect(
+      micStatusEnabled({ alive: true, source: "file", playbackState: "playing", connected: true }),
+    ).toBe(true);
     expect(micStatusEnabled({ alive: true, source: "file", connected: true })).toBe(true);
     expect(micStatusEnabled({ alive: true, source: "stream", connected: true })).toBe(true);
     // The stream is selected with no tab sending audio: Disable still applies.
@@ -126,7 +141,25 @@ describe("nextMicPillState", () => {
     }
   });
 
-  test("a file that reached its end is ready", () => {
+  test("an armed file is armed until recording starts, and an ended file is ready", () => {
+    for (const current of PILL_STATES) {
+      expect(
+        nextMicPillState(current, {
+          alive: true,
+          source: "file",
+          playbackState: "armed",
+          connected: false,
+        }),
+      ).toBe("armed");
+    }
+    expect(
+      nextMicPillState("active", {
+        alive: true,
+        source: "file",
+        playbackState: "ended",
+        connected: false,
+      }),
+    ).toBe("ready");
     expect(nextMicPillState("active", { alive: true, source: "file", connected: false })).toBe(
       "ready",
     );
@@ -140,10 +173,14 @@ describe("nextMicPillState", () => {
     expect(nextMicPillState("ready", reply)).toBe("disconnected");
   });
 
-  test("an active helper that dies is disconnected for one poll, then ready", () => {
+  test("an active or armed helper that dies is disconnected for one poll, then ready", () => {
     const first = nextMicPillState("active", { alive: false });
     expect(first).toBe("disconnected");
     expect(nextMicPillState(first, { alive: false })).toBe("ready");
+
+    const fromArmed = nextMicPillState("armed", { alive: false });
+    expect(fromArmed).toBe("disconnected");
+    expect(nextMicPillState(fromArmed, { alive: false })).toBe("ready");
   });
 
   test("a dead helper is ready when nothing was active", () => {
@@ -288,6 +325,13 @@ describe("MicStatusPill — UI state matrix", () => {
     expect(html).not.toContain("rounded-full");
   });
 
+  test("Armed renders a warning dot", () => {
+    const html = renderToStaticMarkup(<MicStatusPill state="armed" />);
+    expect(html).toContain("Armed");
+    expect(html).toContain('data-mic-pill-state="armed"');
+    expect(html).toContain("bg-warning");
+  });
+
   test("Active renders a success dot", () => {
     const html = renderToStaticMarkup(<MicStatusPill state="active" />);
     expect(html).toContain("Active");
@@ -375,10 +419,10 @@ describe("MicTool — markup", () => {
     expect(html).not.toContain("Disconnected");
   });
 
-  test("loops by default, and the toggle is off until a file is selected", () => {
-    const loop = html.match(/<button[^>]*aria-label="Loop: on[^>]*>/)?.[0];
+  test("loop defaults to off, and the toggle is disabled until a file is selected", () => {
+    const loop = html.match(/<button[^>]*aria-label="Loop: off[^>]*>/)?.[0];
     expect(loop).toBeDefined();
-    expect(loop).toContain('aria-pressed="true"');
+    expect(loop).toContain('aria-pressed="false"');
     expect(loop).toContain("disabled");
   });
 

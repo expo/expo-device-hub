@@ -1,15 +1,18 @@
 // The host microphone is never a source: the feed is silence, a file, or this browser's microphone.
 export type MicSource = "silence" | "file" | "browser";
 
-export type MicPillState = "ready" | "active" | "disconnected" | "error";
+export type MicPlaybackState = "idle" | "armed" | "playing" | "ended";
+
+export type MicPillState = "ready" | "armed" | "active" | "disconnected" | "error";
 
 export const MIC_POLL_INTERVAL_MS = 3000;
 
 export interface MicStatusResponse {
   alive?: boolean;
-  /** False on silence, on a file that reached its end, and on a stream with no audio arriving. */
+  /** False on silence, on an armed/ended file, and on a stream with no audio arriving. */
   connected?: boolean;
   source?: string;
+  playbackState?: MicPlaybackState;
   arg?: string;
   loop?: boolean;
   /** The hook counters that apps report. The panel reads only the error derived from them. */
@@ -52,24 +55,30 @@ export function micStatusConnected(reply: MicStatusResponse | null): boolean {
 
 /**
  * True while the helper has a source that Disable would stop. Silence is the idle state of a
- * session, and a file that reached its end plays again on Enable, so neither counts.
+ * session, and a file that reached its end replays on Play or re-arms on Enable, so neither counts.
  */
 export function micStatusEnabled(reply: MicStatusResponse | null): boolean {
   if (reply?.alive !== true) return false;
   if (reply.source === "stream") return true;
-  return reply.source === "file" && reply.connected === true;
+  if (reply.source !== "file") return false;
+  if (reply.playbackState === "armed" || reply.playbackState === "playing") return true;
+  if (reply.playbackState === "ended" || reply.playbackState === "idle") return false;
+  return reply.connected === true;
 }
 
 /**
- * A session starts the helper on silence, so a live helper with no audio is Ready. Only a stream
- * with no tab sending audio, or a helper that died while active, is Disconnected.
+ * A session starts the helper on silence, so a live helper with no audio is Ready. A file waiting
+ * for an app to record is Armed; once playing it becomes Active. Only a stream with no tab sending
+ * audio, or a helper that died while armed/active, is Disconnected.
  */
 export function nextMicPillState(current: MicPillState, reply: MicStatusResponse): MicPillState {
   if (typeof reply.hookHealthError === "string" && reply.hookHealthError) return "error";
-  if (reply.alive !== true) return current === "active" ? "disconnected" : "ready";
+  if (reply.alive !== true)
+    return current === "active" || current === "armed" ? "disconnected" : "ready";
   // The helper is running but did not answer: one missed reply changes nothing.
   if (typeof reply.source !== "string") return current;
   if (micStatusConnected(reply)) return "active";
+  if (reply.source === "file" && reply.playbackState === "armed") return "armed";
   return reply.source === "stream" ? "disconnected" : "ready";
 }
 

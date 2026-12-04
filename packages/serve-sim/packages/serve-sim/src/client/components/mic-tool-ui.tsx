@@ -2,6 +2,7 @@ import type { MicPillState } from "../utils/mic";
 
 const PILL_LABELS: Record<MicPillState, string> = {
   ready: "Ready",
+  armed: "Armed",
   active: "Active",
   disconnected: "Disconnected",
   error: "Error",
@@ -11,9 +12,11 @@ export function MicStatusPill({ state }: { state: MicPillState }) {
   const dotClass =
     state === "active"
       ? "size-1.5 rounded-full bg-success-emerald [box-shadow:0_0_6px_rgba(74,222,128,0.7)]"
-      : state === "disconnected" || state === "error"
-        ? "size-1.5 rounded-full bg-danger-soft [box-shadow:0_0_6px_rgba(248,113,113,0.55)]"
-        : null;
+      : state === "armed"
+        ? "size-1.5 rounded-full bg-warning [box-shadow:0_0_6px_rgba(251,191,36,0.55)]"
+        : state === "disconnected" || state === "error"
+          ? "size-1.5 rounded-full bg-danger-soft [box-shadow:0_0_6px_rgba(248,113,113,0.55)]"
+          : null;
   return (
     <span
       className="text-[11px] text-white/55 font-mono inline-flex items-center gap-1.5 justify-self-end leading-none"
