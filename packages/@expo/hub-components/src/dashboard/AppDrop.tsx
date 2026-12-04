@@ -15,6 +15,8 @@ import { bg, border, Button, font, radius, text, textSize, CloseIcon } from "../
 const GUIDANCE =
   "Drop a Simulator .app folder or .tar.gz/.tgz archive. Use an archive for apps with symlinks: browsers may leave them out.";
 
+const NO_BACKEND = "App drops work only on an iOS Simulator after it connects.";
+
 // A progress or success notice has a title only. An error has serve-sim's title, body and details.
 type Notice = { deviceId: string; title: string; body?: string; details?: string; done: boolean };
 
@@ -49,10 +51,26 @@ export function useAppDrop(
     }));
   };
   const onDrop = (event: DragEvent) => {
-    if (!backend || event.dataTransfer.files.length === 0) return;
+    if (event.dataTransfer.files.length === 0) return;
+    // Cancel the drop even without a backend (Android, or an iOS device that has not
+    // connected yet): drops for other devices can still be queued.
     event.preventDefault();
     event.stopPropagation();
     setOver(null);
+    if (!backend) {
+      for (const file of Array.from(event.dataTransfer.files)) {
+        setMessages((current) => ({
+          ...current,
+          [`app-drop-${++nextNoticeId}`]: {
+            deviceId,
+            title: `Cannot install ${file.name}`,
+            body: NO_BACKEND,
+            done: true,
+          },
+        }));
+      }
+      return;
+    }
     // Acquire directory handles while this browser event is live.
     const entries = Array.from(event.dataTransfer.items)
       .filter((item) => item.kind === "file")
@@ -106,11 +124,12 @@ export function useAppDrop(
     props: {
       onDrop,
       onDragOver: (event: DragEvent) => {
-        if (backend && event.dataTransfer.types.includes("Files")) {
-          event.preventDefault();
-          event.dataTransfer.dropEffect = "copy";
-          setOver(deviceId);
-        }
+        if (!event.dataTransfer.types.includes("Files")) return;
+        // Without this, the drop does not reach onDrop and the browser opens the file.
+        event.preventDefault();
+        if (!backend) return;
+        event.dataTransfer.dropEffect = "copy";
+        setOver(deviceId);
       },
       onDragLeave: (event: DragEvent) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node)) setOver(null);
