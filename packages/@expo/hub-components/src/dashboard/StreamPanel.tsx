@@ -30,6 +30,8 @@ import { PhoneFrame, type PhoneFrameFoldPreview } from "./PhoneFrame";
 import { useModelUnavailableToast } from "./ModelPreviewToast";
 import { ScreenshotToaster, useScreenshotToast } from "./ScreenshotToast";
 import { STREAM_CONTROLS_HEIGHT, StreamControls } from "./StreamControls";
+import { useAppDrop } from "./AppDrop";
+import { useDistanceFromBottom } from "./useDistanceFromBottom";
 import { useElementHeight } from "./useElementHeight";
 import { useInertSiblings } from "./useInertSiblings";
 
@@ -37,6 +39,8 @@ import { useInertSiblings } from "./useInertSiblings";
 const TITLE_GAP = 32;
 /** Space between the bottom of the device frame and the toolbar. */
 const CONTROLS_GAP = 32;
+/** Desktop panel padding. The toolbar sits on it when the frame fills the panel height. */
+const DESKTOP_PADDING = 40;
 
 /**
  * Center panel: the selected device's stream and its controls. Rendered as the
@@ -90,10 +94,28 @@ export function StreamPanel({
   onClipboardFallback?: (request: ClipboardRequest) => void;
 }) {
   const viewport = useMobileViewport();
+  // The desktop toolbar can wrap to more rows, and the frame keeps clear of its real height.
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
+  const panelRef = useRef<HTMLElement | null>(null);
+  // The desktop toolbar follows the frame, so it sits above the panel padding when
+  // the frame is limited by the panel's width, such as a landscape device. A taller
+  // toolbar grows the viewport padding, which moves such a frame up without resizing it.
+  const controlsClearance = useDistanceFromBottom(
+    panelRef,
+    controlsRef,
+    DESKTOP_PADDING + STREAM_CONTROLS_HEIGHT,
+    !viewport.mobile,
+    controlsHeight,
+  );
+  const appDrop = useAppDrop(client.appInstall, device.id, {
+    // Keep the notices above the controls. On mobile the bar is the panel's last row.
+    // On desktop the centered toolbar reaches the notices' column in a narrow window.
+    bottom: (viewport.mobile ? STREAM_CONTROLS_HEIGHT : controlsClearance) + 16,
+  });
   const [presentation, setPresentation] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const keyboardRef = useRef<HTMLInputElement | null>(null);
-  const panelRef = useRef<HTMLElement | null>(null);
   const wasTyping = useRef(false);
   const fullScreenRef = useRef<HTMLButtonElement | null>(null);
   const presenting = viewport.mobile && presentation;
@@ -140,9 +162,6 @@ export function StreamPanel({
       setKeyboardOpen(true);
     }
   };
-  // The desktop toolbar can wrap to more rows, and the frame keeps clear of its real height.
-  const controlsRef = useRef<HTMLDivElement>(null);
-  const controlsHeight = useElementHeight(controlsRef, STREAM_CONTROLS_HEIGHT, !viewport.mobile);
   // PhoneFrame also knows whether the 3D model is loaded; until then the pill says Loading too.
   const [screenLoading, setScreenLoading] = useState(() => deviceScreenLoading(client));
   const captureScreenshot = useScreenshotToast(client, device.name);
@@ -227,20 +246,21 @@ export function StreamPanel({
   return (
     <section
       ref={panelRef}
+      {...appDrop.props}
       onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null))
           setKeyboardOpen(false);
       }}
       style={{
         flex: 1,
-        position: viewport.mobile ? "relative" : undefined,
+        position: "relative",
         minWidth: 0,
         gap: viewport.mobile ? 8 : undefined,
         display: "flex",
         flexDirection: "column",
         padding: viewport.mobile
           ? `calc(${presenting || typing ? 8 : 56}px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))`
-          : 40,
+          : DESKTOP_PADDING,
         ...(presenting
           ? ({
               position: "fixed",
@@ -258,6 +278,7 @@ export function StreamPanel({
         overflow: "hidden",
       }}
     >
+      {appDrop.notice}
       {viewport.mobile && (
         <>
           {client.sendKeyEvents && (
@@ -365,6 +386,7 @@ export function StreamPanel({
           {!viewport.mobile && (
             <div
               ref={controlsRef}
+              data-testid="device-controls"
               style={{
                 position: "absolute",
                 left: "50%",
