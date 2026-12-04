@@ -92,7 +92,7 @@ serve-sim's client pauses diagnosis, keeps a used grace, and checks the sender i
 
 ## Inactive Duo panels
 
-While a consumer attaches an element to each of an iPhone Duo's `displays`, as the 3D preview in `@expo/hub-components/foldable` does, the client keeps a WebRTC peer open for both physical panels. iOS keeps the inactive panel silent until a fold hands off to it, so its silence is not a failure. Each panel passes `judgeStalls: true` only while it is the active display [observed: `duo/useDuoPanelStreams.ts`, `useWebRtcStream.ts`]:
+While a consumer attaches an element to each of an iPhone Duo's `displays`, as the 3D preview in `@expo/hub-client/models` does, the client keeps a WebRTC peer open for both physical panels. iOS keeps the inactive panel silent until a fold hands off to it, so its silence is not a failure. Each panel passes `judgeStalls: true` only while it is the active display [observed: `duo/useDuoPanelStreams.ts`, `useWebRtcStream.ts`]:
 
 - With `judgeStalls: false`, the first-frame timeout does not arm and the playback watchdog does not judge the peer. Turning it off clears a pending timeout and resets the stall samples.
 - A first-frame verdict whose reads finish after the panel turned inactive is dropped.
@@ -123,8 +123,8 @@ None at this time.
 
 ## Browser playback permission
 
-The iOS and Android adapters observe their attached WebRTC videos and expose optional `DeviceClient.playback` with state, error, and an immediate `resume()` action. Duo observes both hidden panel videos but exposes only the active panel's state. A retry calls `video.play()` synchronously, preserving the peer and source without device input. Source ownership and disposal suppress retired results. `DeviceScreen` renders only media and input [observed: `useVideoPlayback.ts`, `video-playback.ts`, `useIosDevice.ts`, `useAndroidDevice.ts`, `duo/useDuoPanelStreams.ts`].
+The iOS and Android adapters observe their attached WebRTC videos and expose optional `DeviceClient.playback` with state, error, and an immediate `resume()` action. Duo exposes the active panel's state and starts both attached videos in the same gesture. The action returns the active panel's attempt so an inactive panel waiting for frames cannot delay it. A retry calls `video.play()` synchronously, preserving the peer and source without device input. Source ownership and disposal suppress retired results. `DeviceScreen` renders only media and input [observed: `useVideoPlayback.ts`, `video-playback.ts`, `useIosDevice.ts`, `useAndroidDevice.ts`, `duo/useDuoPanelStreams.ts`].
 
 Consumers call `usePlaybackRecovery(client)` and render blocked/error recovery outside hidden or inert media wrappers. In development the client warns when playback needs recovery with no registered consumer. Hub's `PhoneFrame` renders the same control above flat media and the 3D stage, replacing its loading spinner while recovery is needed; connection errors take priority. The website must adopt this API separately [confirmed: Gabe Debes, 2026-11-20; observed: `usePlaybackRecovery.ts`, `hub-components/src/dashboard/PhoneFrame.tsx`].
 
-This copies serve-sim's `video-playback.ts` policy (LLP 0002#browser-playback-permission). HubClient owns its copy because it is independently published and does not depend on serve-sim's preview renderer. Its recovery control uses the host's theme CSS variables without adding a dependency on the private HubComponents package [observed: package dependencies and `DeviceScreen.tsx`].
+This copies serve-sim's `video-playback.ts` policy (LLP 0002#browser-playback-permission). HubClient owns its copy because it is independently published and does not depend on serve-sim's preview renderer. The Hub uses its theme tokens in the consumer's recovery card [observed: package dependencies and `hub-components/src/dashboard/PlaybackRecovery.tsx`].

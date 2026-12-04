@@ -12,11 +12,16 @@ import {
 } from "../duo/useDuoPanelStreams";
 import { useMjpegPanel } from "../duo/useMjpegPanel";
 import { sessionTokenFetch } from "../session-token";
-import { type DeviceStreamStats } from "../types";
+import { type DevicePlayback, type DeviceStreamStats } from "../types";
 import { createGlobalStubs } from "./test-globals";
 
 /** What the client reads back from both panels. */
-type PanelSink = { streaming: boolean; error: string | null; stats: DeviceStreamStats | null };
+type PanelSink = {
+  playback?: DevicePlayback;
+  streaming: boolean;
+  error: string | null;
+  stats: DeviceStreamStats | null;
+};
 
 /** A consumer of `DeviceClient.displays`: one element per panel, attached by ref. */
 function DuoPanelStreams({
@@ -549,7 +554,7 @@ test("a WebRTC panel's first loaded frame counts without frame callbacks, as in 
   expect(events.frames).toBe(1);
 });
 
-async function connectWebRtc(feedsOverride: Partial<DuoPanelFeeds> = {}) {
+async function connectWebRtc(feedsOverride: Partial<DuoPanelFeeds> = {}, blockPlayback = false) {
   stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   stubGlobal("window", {
     addEventListener() {},
@@ -586,14 +591,17 @@ async function connectWebRtc(feedsOverride: Partial<DuoPanelFeeds> = {}) {
     onWebRtcFailure() {},
     ...feedsOverride,
   };
+  const sink: PanelSink = { streaming: false, error: null, stats: null };
   const render = (activeScreenId: 1 | 3, next: DuoPanelFeeds) => (
-    <DuoPanelStreams activeScreenId={activeScreenId} feeds={next} />
+    <DuoPanelStreams activeScreenId={activeScreenId} feeds={next} sink={sink} />
   );
   await act(async () => {
     renderer = create(render(1, feeds), {
       createNodeMock: (element) => {
         if (element.type !== "video") return null;
         const video = new PausableVideo();
+        video.allowed = !blockPlayback;
+        video.paused = blockPlayback;
         videos.push(video);
         return video;
       },
@@ -604,6 +612,7 @@ async function connectWebRtc(feedsOverride: Partial<DuoPanelFeeds> = {}) {
     await act(async () => peer.ontrack?.({ streams: [{}], track: {} }));
   }
   return {
+    sink,
     offers,
     videos,
     visibility,
@@ -620,10 +629,44 @@ async function connectWebRtc(feedsOverride: Partial<DuoPanelFeeds> = {}) {
 class PausableVideo extends FakeVideo {
   paused = false;
   plays = 0;
+  allowed = true;
+  firstFrame?: Promise<void>;
   override async play() {
     this.plays++;
+    if (!this.allowed) throw new DOMException("Playback denied", "NotAllowedError");
     this.paused = false;
+    await this.firstFrame;
   }
+}
+
+for (const allowInner of [true, false]) {
+  test(`one Duo recovery click starts both panels (inner accepts: ${allowInner})`, async () => {
+    const { videos, sink, update, offers } = await connectWebRtc({}, true);
+    expect(sink.playback?.state).toBe("blocked");
+    const [cover, inner] = videos;
+    cover!.allowed = true;
+    inner!.allowed = allowInner;
+    let showInnerFrame!: () => void;
+    if (allowInner) inner!.firstFrame = new Promise((resolve) => (showInnerFrame = resolve));
+    const resume = sink.playback!.resume;
+    await act(async () => {
+      const resumed = resume();
+      expect(videos.map((video) => video.plays)).toEqual([2, 2]);
+      await resumed;
+    });
+    expect(sink.playback?.state).toBe("playing");
+    expect(sink.playback?.resume).toBe(resume);
+    await update(3);
+    expect(sink.playback?.state).toBe(allowInner ? "starting" : "blocked");
+    if (allowInner) {
+      await act(async () => showInnerFrame());
+    } else {
+      inner!.allowed = true;
+      await act(async () => sink.playback!.resume());
+    }
+    expect(sink.playback?.state).toBe("playing");
+    expect(offers).toHaveLength(2);
+  });
 }
 
 test("a panel video that the browser paused in a background tab plays again on return", async () => {

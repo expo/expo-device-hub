@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { DeviceScreen, type DeviceClient, type DevicePlayback } from "@expo/hub-client";
+import { DeviceModelScreen } from "@expo/hub-client/models";
 import { act, create, type ReactTestRenderer, type ReactTestInstance } from "react-test-renderer";
 
 import { PhoneFrame } from "../dashboard/PhoneFrame";
 import { type Device } from "../dashboard/data";
-import { FoldableDeviceScreen } from "../foldable/FoldableDeviceScreen";
 import { createGlobalStubs } from "./test-globals";
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
@@ -22,7 +22,7 @@ const device: Device = {
   booted: true,
   physical: false,
   supported: true,
-  deviceFrame: null,
+  deviceModel: "ios:iphone-duo",
 };
 function setup() {
   stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -54,7 +54,6 @@ function fixture(playback?: DevicePlayback): DeviceClient {
       { id: "cover", active: true, attachVideo() {} },
       { id: "inner", active: false, attachVideo() {} },
     ],
-    deviceModelUrl: "https://hub.test/model",
     attachVideo() {},
     sendTouch() {
       throw Error("unexpected input");
@@ -71,7 +70,8 @@ async function render(client: DeviceClient, mode: "2d" | "3d") {
         device={device}
         client={client}
         DeviceScreen={DeviceScreen}
-        FoldableDeviceScreen={FoldableDeviceScreen}
+        DeviceModelScreen={DeviceModelScreen}
+        deviceModelAssets={{ "ios:iphone-duo": "https://hub.test/model.glb" }}
         foldPreview={{ mode }}
         displayScreen={(screen) => screen ?? null}
       />
@@ -138,7 +138,10 @@ for (const mode of ["2d", "3d"] as const) {
     expect(renderer!.root.findByProps({ role: "status" }).children).toEqual(["Playback failed"]);
     await render({ ...client, status: "error", error: "Connection failed" }, mode);
     expect(renderer!.root.findAllByProps({ "data-testid": "playback-recovery" })).toHaveLength(0);
-    expect(renderer!.root.findByProps({ role: "alert" }).children).toEqual(["Connection failed"]);
+    const alert = renderer!.root.findByProps({ role: "alert" });
+    expect(alert.findAll((node) => node.children.includes("Connection failed"))).not.toHaveLength(
+      0,
+    );
     await render({ ...client, status: "idle" }, mode);
     expect(renderer!.root.findAllByProps({ "data-testid": "playback-recovery" })).toHaveLength(0);
   });

@@ -1,6 +1,6 @@
 {
   "name": "@expo/serve-sim",
-  "version": "0.13.3",
+  "version": "0.14.7",
   "homepage": "https://github.com/expo/expo-device-hub/tree/main/packages/serve-sim/packages/serve-sim",
   "bugs": {
     "url": "https://github.com/expo/expo-device-hub/issues"
@@ -65,7 +65,8 @@
     "Sources/SimPasteboardReader/sim-pasteboard-reader.m",
     "Sources/SimPasteboardReader/build.sh",
     "dist/native/serve-sim-native.node",
-    "dist/bin/LiveKitWebRTC.framework"
+    "dist/bin/LiveKitWebRTC.framework",
+    "dist/simperm/serve-sim-permissions"
   ],
   "cpu": [
     "arm64"
@@ -92,7 +93,7 @@
     "lint": "cd ../.. && oxlint",
     "typecheck": "tsc --noEmit -p ../../tsconfig.json",
     "test:capability-loader": "Sources/ServeSimCapabilityLoader/tests/run.sh",
-    "test:middleware-startup": "bash scripts/test/middleware-startup.sh",
+    "test:middleware-startup": "bun test src/__tests__/middleware-startup.test.ts",
     "tart": "bun scripts/tart/cli.ts",
     "tart-test": "bun scripts/tart/cli.ts test",
     "tart-dev": "bun scripts/tart/cli.ts dev"

@@ -9,7 +9,7 @@ import type { DevicePlayback } from "../types";
  * hooks instead of serve-sim's `SimulatorView`.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AVCC_FRAME_TIMEOUT_MS } from "../avcc-fallback";
 import { type SessionFetch, withSessionTokenQuery } from "../session-token";
@@ -308,5 +308,18 @@ export function useDuoPanelStreams(
   );
   const status = duoPanelStatus(feeds?.mode ?? "mjpeg", activeScreenId, { 1: cover, 3: inner });
   const activePanel = activeScreenId === 1 ? cover : inner;
-  return { ...status, stats: activePanel.stats, playback: activePanel.playback };
+  const activePlayback = activePanel.playback;
+  const resumeActive = activePlayback?.resume;
+  const resumeInactive = (activeScreenId === 1 ? inner : cover).playback?.resume;
+  const resume = useCallback(() => {
+    const activeAttempt = resumeActive?.();
+    // Start both attached videos in the gesture. The hidden panel may wait for a frame.
+    void resumeInactive?.();
+    return activeAttempt ?? Promise.resolve();
+  }, [resumeActive, resumeInactive]);
+  const playback = useMemo(
+    () => activePlayback && { ...activePlayback, resume },
+    [activePlayback, resume],
+  );
+  return { ...status, stats: activePanel.stats, playback };
 }
