@@ -1,0 +1,390 @@
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// The host side is src/sim-keychain.ts. Both sides share the app's TMPDIR:
+//   serve-sim-keychain/requests/<name>.json    written by the host with one rename
+//   serve-sim-keychain/responses/<nonce>.json  written here with one rename
+// The calls run inside the app, so they use the app's keychain entitlements and
+// its default access group, which no process outside the app has.
+
+static const size_t kMaxRequestBytes = 1024 * 1024;
+static const size_t kMaxAnswerBytes = 1024 * 1024;
+// Leave room for the envelope plus up to 256 op statuses and short, fixed error messages.
+static const size_t kAnswerOverheadBytes = 64 * 1024;
+static const NSUInteger kMaxOperations = 256;
+
+static BOOL isNonce(id value) {
+  return [value isKindOfClass:NSString.class] && [[NSUUID alloc] initWithUUIDString:value] != nil;
+}
+
+static CFStringRef accessibleConstant(NSString *name) {
+  NSDictionary<NSString *, id> *values = @{
+    @"afterFirstUnlock" : (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+    @"afterFirstUnlockThisDeviceOnly" : (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    @"whenUnlocked" : (__bridge id)kSecAttrAccessibleWhenUnlocked,
+    @"whenUnlockedThisDeviceOnly" : (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+    @"whenPasscodeSetThisDeviceOnly" : (__bridge id)kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+  };
+  return (__bridge CFStringRef)values[name];
+}
+
+static NSData *base64(id value) {
+  if (![value isKindOfClass:NSString.class]) return nil;
+  return [[NSData alloc] initWithBase64EncodedString:value options:0];
+}
+
+// Attribute bytes arrive as base64. Some libraries store the account as data and
+// others as a string, and the keychain matches the type it stored.
+static id attribute(NSData *bytes, BOOL asData) {
+  return asData ? bytes : [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+}
+
+// Service, account, and access group identify a generic password. Generic is an attribute:
+// matching on it would miss an item stored with another value, and the add would then collide.
+static NSMutableDictionary *itemQuery(NSDictionary *operation, NSString **error) {
+  NSString *service = operation[@"service"];
+  NSData *account = base64(operation[@"account"]);
+  BOOL asData = [operation[@"attributesAsData"] isEqual:@YES];
+  if (![service isKindOfClass:NSString.class] || account == nil || attribute(account, asData) == nil) {
+    *error = @"needs a service string and a base64 account";
+    return nil;
+  }
+  NSMutableDictionary *query = [@{
+    (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+    (__bridge id)kSecAttrService : service,
+    (__bridge id)kSecAttrAccount : attribute(account, asData),
+  } mutableCopy];
+  if (operation[@"accessGroup"] != nil) {
+    if (![operation[@"accessGroup"] isKindOfClass:NSString.class]) {
+      *error = @"accessGroup must be a string";
+      return nil;
+    }
+    query[(__bridge id)kSecAttrAccessGroup] = operation[@"accessGroup"];
+  }
+  return query;
+}
+
+static NSDictionary *result(OSStatus status, NSString *error) {
+  return error == nil ? @{@"status" : @(status)} : @{@"status" : @(status), @"error" : error};
+}
+
+// @ref LLP 0020#the-mailbox — only a matching alias can determine the write's group.
+static OSStatus scopeMatchingItem(NSMutableDictionary *query, NSString **error) {
+  id groupKey = (__bridge id)kSecAttrAccessGroup;
+  NSMutableDictionary *lookup = [query mutableCopy];
+  lookup[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
+  lookup[(__bridge id)kSecReturnAttributes] = @YES;
+  CFTypeRef found = NULL;
+  OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)lookup, &found);
+  if (status != errSecSuccess) return status;
+  NSArray *matches = (__bridge_transfer NSArray *)found;
+  NSString *group = nil;
+  for (NSDictionary *match in matches) {
+    NSString *nextGroup = match[groupKey];
+    if (![nextGroup isKindOfClass:NSString.class] || nextGroup.length == 0) {
+      *error = @"keychain did not report an access group";
+      return errSecParam;
+    }
+    if (group != nil && ![group isEqualToString:nextGroup]) {
+      *error = @"select an accessGroup for this item";
+      return errSecParam;
+    }
+    group = nextGroup;
+  }
+  if (group == nil) return errSecItemNotFound;
+  query[groupKey] = group;
+  return errSecSuccess;
+}
+
+// @ref LLP 0020#the-mailbox — resolve an omitted access group before mutating.
+static OSStatus scopeMutation(NSMutableDictionary *query, NSString **error) {
+  if (query[(__bridge id)kSecAttrAccessGroup] != nil) return errSecSuccess;
+  return scopeMatchingItem(query, error);
+}
+
+static NSDictionary *deleteItem(NSDictionary *operation) {
+  NSString *error = nil;
+  NSMutableDictionary *query = itemQuery(operation, &error);
+  if (query == nil) return @{@"status" : @(errSecParam), @"error" : error};
+  OSStatus status = scopeMutation(query, &error);
+  if (status == errSecSuccess) status = SecItemDelete((__bridge CFDictionaryRef)query);
+  return result(status, error);
+}
+
+static NSDictionary *setItem(NSDictionary *operation) {
+  NSString *error = nil;
+  NSMutableDictionary *query = itemQuery(operation, &error);
+  NSData *data = base64(operation[@"data"]);
+  if (query == nil || data == nil) return @{@"status" : @(errSecParam), @"error" : error ?: @"data must be base64"};
+  NSMutableDictionary *attributes = [@{(__bridge id)kSecValueData : data} mutableCopy];
+  if (operation[@"generic"] != nil) {
+    NSData *generic = base64(operation[@"generic"]);
+    id value = generic == nil ? nil : attribute(generic, [operation[@"attributesAsData"] isEqual:@YES]);
+    if (value == nil) return @{@"status" : @(errSecParam), @"error" : @"generic must be base64"};
+    attributes[(__bridge id)kSecAttrGeneric] = value;
+  }
+  if (operation[@"accessible"] != nil) {
+    CFStringRef accessible = [operation[@"accessible"] isKindOfClass:NSString.class]
+        ? accessibleConstant(operation[@"accessible"]) : NULL;
+    if (accessible == NULL) return @{@"status" : @(errSecParam), @"error" : @"unknown accessible value"};
+    attributes[(__bridge id)kSecAttrAccessible] = (__bridge id)accessible;
+  }
+  id replaces = operation[@"replaces"];
+  if (replaces != nil && ![replaces isKindOfClass:NSArray.class])
+    return @{@"status" : @(errSecParam), @"error" : @"replaces must be a list"};
+  // Validate before writing: a replacement must never delete the value we are about to set.
+  // Generic is not identity, account bytes can arrive as string or data, and an omitted group
+  // searches all the app's allowed groups. Only two different explicit groups are disjoint.
+  id groupKey = (__bridge id)kSecAttrAccessGroup;
+  id specifiedGroup = query[groupKey];
+  OSStatus targetStatus = scopeMutation(query, &error);
+  if (targetStatus != errSecSuccess && targetStatus != errSecItemNotFound)
+    return result(targetStatus, error);
+  NSString *resolvedGroup = query[groupKey];
+  NSMutableArray<NSDictionary *> *replacements = [NSMutableArray array];
+  for (id other in replaces) {
+    if (![other isKindOfClass:NSDictionary.class])
+      return @{@"status" : @(errSecParam), @"error" : @"replacement must be an item"};
+    NSMutableDictionary *replacement = itemQuery(other, &error);
+    if (replacement == nil) return @{@"status" : @(errSecParam), @"error" : error};
+    id otherGroup = replacement[groupKey];
+    if ([operation[@"service"] isEqual:other[@"service"]]
+        && [base64(operation[@"account"]) isEqual:base64(other[@"account"])]
+        && (specifiedGroup == nil || otherGroup == nil || [specifiedGroup isEqual:otherGroup])) {
+      return @{@"status" : @(errSecParam), @"error" : @"replacement can match the item being set"};
+    }
+    OSStatus status = scopeMatchingItem(replacement, &error);
+    if (status == errSecItemNotFound) continue;
+    if (status != errSecSuccess) return result(status, error);
+    NSString *replacementGroup = replacement[groupKey];
+    if (resolvedGroup != nil && ![resolvedGroup isEqualToString:replacementGroup])
+      return result(errSecParam, @"select an accessGroup for this item");
+    resolvedGroup = replacementGroup;
+    [replacements addObject:replacement];
+  }
+  // An insert replacing an alias stays in the alias's group.
+  if (resolvedGroup != nil) query[groupKey] = resolvedGroup;
+  OSStatus status = targetStatus;
+  if (status == errSecSuccess) {
+    status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
+  }
+  if (status == errSecItemNotFound) {
+    [query addEntriesFromDictionary:attributes];
+    status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+  }
+  // Other places a library reads the same key, removed only once the new value is in place. A copy
+  // that stays fails the set, as the app could still read the old value there.
+  for (NSDictionary *replacement in replacements) {
+    if (status != errSecSuccess) break;
+    OSStatus removed = SecItemDelete((__bridge CFDictionaryRef)replacement);
+    if (removed != errSecItemNotFound) status = removed;
+  }
+  return result(status, error);
+}
+
+
+static NSString *attributeBase64(id value) {
+  if ([value isKindOfClass:NSData.class]) return [value base64EncodedStringWithOptions:0];
+  if ([value isKindOfClass:NSString.class])
+    return [[value dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+  return nil;
+}
+
+// Attributes only. Values never leave the app through this channel.
+static NSDictionary *listItems(NSDictionary *operation, size_t *metadataBudget) {
+  NSMutableDictionary *query = [@{
+    (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+    (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitAll,
+    (__bridge id)kSecReturnAttributes : @YES,
+  } mutableCopy];
+  NSDictionary *filters = @{@"service" : (__bridge id)kSecAttrService, @"accessGroup" : (__bridge id)kSecAttrAccessGroup};
+  for (NSString *key in filters) {
+    id value = operation[key];
+    if (value == nil) continue;
+    if (![value isKindOfClass:NSString.class]) return @{@"status" : @(errSecParam), @"error" : @"filters must be strings"};
+    query[filters[key]] = value;
+  }
+  CFTypeRef found = NULL;
+  OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
+  NSArray *rows = status == errSecSuccess ? (__bridge_transfer NSArray *)found : @[];
+  NSMutableArray *items = [NSMutableArray array];
+  size_t used = 0;
+  for (NSDictionary *row in rows) {
+    NSString *service = row[(__bridge id)kSecAttrService];
+    NSString *account = attributeBase64(row[(__bridge id)kSecAttrAccount]);
+    if (![service isKindOfClass:NSString.class] || account == nil) continue;
+    NSMutableDictionary *item = [@{@"service" : service, @"account" : account} mutableCopy];
+    NSString *group = row[(__bridge id)kSecAttrAccessGroup];
+    if ([group isKindOfClass:NSString.class]) item[@"accessGroup"] = group;
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:item options:0 error:nil];
+    size_t bytes = encoded.length + 1; // Include the array delimiter.
+    if (encoded == nil || bytes > *metadataBudget - used)
+      return result(errSecParam, @"keychain list exceeds the answer size limit");
+    used += bytes;
+    [items addObject:item];
+  }
+  *metadataBudget -= used;
+  return @{@"status" : @(status == errSecItemNotFound ? errSecSuccess : status), @"items" : items};
+}
+
+static NSDictionary *run(id operation, size_t *metadataBudget) {
+  if (![operation isKindOfClass:NSDictionary.class]) return @{@"status" : @(errSecParam), @"error" : @"not an object"};
+  NSString *op = operation[@"op"];
+  if ([op isEqual:@"set"]) return setItem(operation);
+  if ([op isEqual:@"delete"]) return deleteItem(operation);
+  if ([op isEqual:@"list"]) return listItems(operation, metadataBudget);
+  return @{@"status" : @(errSecParam), @"error" : @"unknown op"};
+}
+
+static BOOL publish(int directory, NSString *nonce, NSArray *results, BOOL expired) {
+  NSMutableDictionary *answer = [@{@"nonce" : nonce, @"results" : results} mutableCopy];
+  if (expired) answer[@"expired"] = @YES;
+  NSData *body = [NSJSONSerialization dataWithJSONObject:answer options:0 error:nil];
+  if (body == nil || body.length > kMaxAnswerBytes) return NO;
+  NSString *pending = [NSString stringWithFormat:@".%@.%d.pending", nonce, getpid()];
+  NSString *done = [nonce stringByAppendingPathExtension:@"json"];
+  int fd = openat(directory, pending.UTF8String, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return NO;
+  size_t written = 0;
+  while (written < body.length) {
+    ssize_t count = write(fd, (const char *)body.bytes + written, body.length - written);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) break;
+    written += (size_t)count;
+  }
+  close(fd);
+  if (written == body.length && renameat(directory, pending.UTF8String, directory, done.UTF8String) == 0)
+    return YES;
+  unlinkat(directory, pending.UTF8String, 0);
+  return NO;
+}
+
+static NSData *readRequest(int directory, const char *name) {
+  int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return nil;
+  struct stat info;
+  NSData *body = nil;
+  if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == getuid() &&
+      info.st_nlink == 1 && info.st_size >= 0 && (size_t)info.st_size <= kMaxRequestBytes) {
+    size_t size = (size_t)info.st_size;
+    NSMutableData *data = [NSMutableData dataWithLength:size + 1];
+    size_t used = 0;
+    while (used < data.length) {
+      ssize_t count = read(fd, (char *)data.mutableBytes + used, data.length - used);
+      if (count < 0 && errno == EINTR) continue;
+      if (count < 0) { used = data.length; break; }
+      if (count == 0) break;
+      used += (size_t)count;
+    }
+    if (used == size) {
+      data.length = used;
+      body = data;
+    }
+  }
+  close(fd);
+  return body;
+}
+
+static void answer(int requests, int responses, NSString *name) {
+  // Claimed names drop the .json suffix, so a second process skips them.
+  NSString *claimed = [name stringByAppendingFormat:@".%d.claimed", getpid()];
+  if (renameat(requests, name.UTF8String, requests, claimed.UTF8String) != 0) return;
+  NSData *body = readRequest(requests, claimed.UTF8String);
+  // The request can carry secrets; it leaves the disk before anything else runs.
+  unlinkat(requests, claimed.UTF8String, 0);
+  id request = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+  if (![request isKindOfClass:NSDictionary.class] || !isNonce(request[@"nonce"])) return;
+  NSString *nonce = request[@"nonce"];
+  if (![nonce isEqualToString:[name substringWithRange:NSMakeRange(16, 36)]]) return;
+  id operations = request[@"operations"];
+  if (![operations isKindOfClass:NSArray.class] || [operations count] > kMaxOperations ||
+      ![request[@"expiresAt"] isKindOfClass:NSNumber.class]) {
+    fprintf(stderr, "[serve-sim] keychain: ignored an unreadable request\n");
+    publish(responses, nonce, @[], NO);
+    return;
+  }
+  if ([request[@"expiresAt"] doubleValue] < NSDate.date.timeIntervalSince1970 * 1000) {
+    publish(responses, nonce, @[], YES);
+    return;
+  }
+  NSMutableArray *results = [NSMutableArray array];
+  size_t metadataBudget = kMaxAnswerBytes - kAnswerOverheadBytes;
+  for (id operation in operations) {
+    @autoreleasepool {
+      [results addObject:run(operation, &metadataBudget)];
+    }
+  }
+  if (!publish(responses, nonce, results, NO))
+    fprintf(stderr, "[serve-sim] keychain: could not publish the answer\n");
+}
+
+static void drain(int requests, int responses) {
+  DIR *directory = fdopendir(requests);
+  if (directory == NULL) {
+    close(requests);
+    return;
+  }
+  NSMutableArray<NSString *> *names = [NSMutableArray array];
+  struct dirent *entry;
+  while ((entry = readdir(directory)) != NULL) {
+    NSString *name = [NSString stringWithUTF8String:entry->d_name];
+    if (name.length == 57 && [name hasSuffix:@".json"] &&
+        [name characterAtIndex:15] == '-' && isNonce([name substringWithRange:NSMakeRange(16, 36)]))
+      [names addObject:name];
+  }
+  for (NSString *name in [names sortedArrayUsingSelector:@selector(compare:)]) {
+    @autoreleasepool {
+      answer(dirfd(directory), responses, name);
+    }
+  }
+  closedir(directory);
+}
+
+// Polled like the clipboard reader. Creating the folders on each pass also covers an app that
+// empties its tmp folder.
+static const int64_t kPollIntervalNs = 100 * NSEC_PER_MSEC;
+
+// Held for the life of the app; ARC would otherwise release it when the setup function returns.
+static dispatch_source_t pollTimer;
+
+static int mailboxDirectory(int parent, const char *name) {
+  if (mkdirat(parent, name, 0700) != 0 && errno != EEXIST) return -1;
+  return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static void poll(NSString *temp) {
+  int tmp = open(temp.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (tmp < 0) return;
+  int root = mailboxDirectory(tmp, "serve-sim-keychain");
+  close(tmp);
+  if (root < 0) return;
+  int responses = mailboxDirectory(root, "responses");
+  if (responses >= 0) {
+    int requests = mailboxDirectory(root, "requests");
+    if (requests >= 0) drain(requests, responses);
+    close(responses);
+  }
+  close(root);
+}
+
+__attribute__((constructor))
+static void sim_keychain_init(void) {
+  const char *tmp = getenv("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') return;
+  NSString *temp = [[NSString stringWithUTF8String:tmp] stringByStandardizingPath];
+  if (temp == nil) return;
+  dispatch_queue_t queue = dispatch_queue_create("dev.expo.serve-sim.keychain", DISPATCH_QUEUE_SERIAL);
+  pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+  dispatch_source_set_timer(pollTimer, DISPATCH_TIME_NOW, kPollIntervalNs, kPollIntervalNs / 4);
+  dispatch_source_set_event_handler(pollTimer, ^{
+    @autoreleasepool {
+      poll(temp);
+    }
+  });
+  dispatch_resume(pollTimer);
+}

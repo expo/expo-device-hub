@@ -83,6 +83,7 @@ import { installAppInvocation, redactHostPaths, runInvocation } from "./host-act
 import { prepareAppInstall } from "./app-install-worker";
 import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./sim-pasteboard-reader";
+import { KEYCHAIN_CAPABILITY, keychainCapability } from "./sim-keychain";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -2838,6 +2839,14 @@ Examples:
       enable: (opts.enable as string[] | undefined) ?? [],
       disable: (opts.disable as string[] | undefined) ?? [],
     };
+    // @ref LLP 0020#where-the-capability-starts — token-gated hosts must opt in explicitly.
+    if (
+      opts.requireToken &&
+      !capabilities.enable.includes(KEYCHAIN_CAPABILITY) &&
+      !capabilities.disable.includes(KEYCHAIN_CAPABILITY)
+    ) {
+      capabilities.disable = [...capabilities.disable, KEYCHAIN_CAPABILITY];
+    }
     try {
       assertKnownCapabilities([...capabilities.enable, ...capabilities.disable]);
     } catch (error) {
@@ -3485,6 +3494,7 @@ program
   .action((args: string[]) => uiSettings(args));
 
 registerCapability(clipboardCapability);
+registerCapability(keychainCapability);
 registerCapability(captureRuntime.capability);
 
 {

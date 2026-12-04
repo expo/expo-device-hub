@@ -1,0 +1,62 @@
+# LLP 0020: serve-sim keychain
+
+**Type:** Explainer
+**Status:** Active
+**Systems:** ServeSim
+**Author:** Gabe Debes
+**Date:** 2026-10-27
+**Revised:** 2026-12-02
+**Related:** LLP 0007, LLP 0010
+
+> File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
+
+## Summary
+
+serve-sim writes keychain items into a simulator app, so a preview can start signed in without app code that imports tokens. A user who seeds a token file must otherwise add code that copies it into SecureStore before the app's auth starts [observed: user feedback, 2026-10-27].
+
+## Why the write runs inside the app
+
+A keychain item belongs to an access group. An app reads only items in the groups its entitlements name, and items it writes go to its default group. `simctl keychain` adds certificates and resets the keychain; it does not add password items [observed: `xcrun simctl keychain` help, Xcode 26]. A process outside the app has none of the app's entitlements.
+
+So the `keychain` capability loads `libSimKeychain.dylib` into each user app through the capability loader ([LLP 0007](0007-serve-sim-capability-loader.explainer.md)). Its `SecItem*` calls run with the app's own entitlements and default access group.
+
+An app needs an `application-identifier` entitlement for any keychain access. Xcode embeds one in simulator builds. An app signed without it gets `errSecMissingEntitlement` (-34018) from its own calls too [observed: spike, iOS 26.5, 2026-10-27]. The launch fixture embeds one for this reason (`Sources/ServeSimLaunchFixture/Entitlements.plist`).
+
+## The mailbox
+
+The host and the app share the app's `tmp` folder, as the clipboard reader does ([LLP 0010](0010-serve-sim-clipboard.explainer.md)):
+
+```
+tmp/serve-sim-keychain/requests/<order>-<nonce>.json        host writes, one rename
+tmp/serve-sim-keychain/responses/<nonce>.json               app writes, one rename
+```
+
+- The dylib polls `requests/` every 100 ms, as the clipboard reader polls its request file, and handles requests in name order on one serial queue. It claims a request by renaming it, and deletes it before it runs any operation, because a request can carry secrets.
+- Each poll first creates the mailbox folders. An app that empties its tmp folder deletes the mailbox, and the next poll makes it again. An earlier version watched the folder; a watch that reopened on the delete event raced the deletion and was lost [observed: replay, 2026-10-27].
+- A request the dylib cannot read, but whose nonce it can read, gets an answer with no results, so the host reports a version mismatch and not an app that quit.
+- The host and helper open app-owned mailbox directories one component at a time. They publish through private files and use directory-relative operations, so a renamed directory cannot redirect cleanup into another folder. They open each message once, require a regular file, and read at most 1 MiB. A request can contain up to 256 operations [observed: `KeychainMailboxIO` in `Sources/SimNative/KeychainMailbox.swift`, `readRequest` and `answer` in `Sources/SimKeychain/sim-keychain.m`].
+- The host serializes requests per app with a lock keyed by the canonical container path in `~/Library/Caches/serve-sim/keychain-locks`. Writers share it across state directories. Clearing app temp leaves the lock in place, and the OS releases it if the writer exits. While holding the lock, the host picks an order after every pending request, even if the clock goes back [observed: `keychainLockPath` in `src/sim-keychain.ts` and `publish` in `Sources/SimNative/KeychainMailbox.swift`].
+- At its deadline the host withdraws an unanswered request unless the caller asked to queue it. A missing request can mean the app claimed it, so the host waits a few more seconds for confirmation. A new request prunes old regular files with mailbox protocol names. Answers hold attribute names and statuses. If a list would make the reply too large, the helper reports that list as an error and keeps the other operation statuses. `app.file.*` rejects the mailbox, and the preview's generic path filter rejects mailbox and Simulator Keychain database paths, including symlinks resolved by that filter [observed: `requestKeychainUnlocked` in `src/sim-keychain.ts`, `scan` in `Sources/SimNative/KeychainMailbox.swift`, `AppRelativePath` in `src/app-files.ts`, `leadsIntoProtectedLocation` in `src/host-paths.ts`].
+- Operations are `set` (update, else add), `delete`, and `list`. Service, account, and access group identify an item. `generic` is written as an attribute and never matched, so an item stored with another `generic` value is updated rather than duplicated. A `set` may list items it `replaces`; the dylib refuses a replacement that could match the target before writing, comparing decoded account bytes and treating an omitted access group as overlapping any allowed group. It deletes replacements only after the set succeeds, and one it cannot delete fails the set [observed: `setItem` in `Sources/SimKeychain/sim-keychain.m`]. `list` returns service, account, and access group; values never leave the app through this channel.
+- Without an explicit access group, each update or delete query must match items in at most one of the app's entitled groups. If it matches several groups, supply `accessGroup` for the intended item. The target and its replacement queries must agree on a group before anything changes. A matching alias can determine the group of an unscoped insert. Missing aliases leave an unscoped insert in the app's default group. Listing can still cover every entitled group [observed: `scopeMutation` and `listItems` in `Sources/SimKeychain/sim-keychain.m`].
+- Attribute bytes travel as base64 with `attributesAsData`, because libraries differ. expo-secure-store stores account and generic as data, and the keychain matches the type it stored.
+
+## Running and closed apps
+
+A request to a running app that loaded the dylib gets an answer at once. An app that is closed, or that started before the session armed the loader, does not answer. With `keepQueued`, the request stays in the mailbox, and the dylib applies it when the app next starts. Only a queued request lasts an hour. An immediate request expires after its reply window and grace period, even if the host exits while waiting. The helper acknowledges an expired request without applying its operations [observed: `requestKeychainUnlocked` in `src/sim-keychain.ts` and `answer` in `Sources/SimKeychain/sim-keychain.m`].
+
+The dylib loads on the app's main queue after launch. A read in `application(_:didFinishLaunchingWithOptions:)` can run before a queued write [observed: spike, iOS 26.5, 2026-10-27]. An Expo app read the queued value on its first JS mount, and a value written while it ran on its next `getItemAsync` [observed: SDK 58 Release build, iOS 26.5, 2026-10-27]. An app that caches its login state after the first read needs a relaunch to see a new value.
+
+## Where the capability starts
+
+The standalone CLI starts Keychain by default for user apps in ordinary local sessions. With `--require-token`, Keychain is off unless the operator also passes `--enable keychain`. Both hosted Expo Simulator launchers pass `--require-token`. A trusted token-gated local session can explicitly opt in. `--disable keychain` wins if both flags are present [observed: capability options in `src/index.ts`; [cold launcher](https://github.com/expo/eas-cli/blob/5ccd24d9f/packages/build-tools/src/steps/utils/deviceSessionHost.ts#L205-L215), [warm launcher](https://github.com/expo/eas-cli/blob/5f560f8fc/packages/simulator-launcher/src/utils/serveSim.ts#L21-L55)].
+
+The mailbox assumes the local host user and app sharing it are trusted. Its nonce correlates responses. Keep Keychain disabled where a hosted preview credential can be shared until the host has a separate rule for Keychain mutations. Turning off injection affects later app launches. A helper that is already loaded can still handle requests until the app exits [observed: `sim_keychain_init` in `Sources/SimKeychain/sim-keychain.m` and the loader lifecycle in LLP 0007].
+
+Without a built dylib the capability declines, so the session still starts. A `com.apple.` bundle ID is refused at once because the loader never reaches a system app [observed: `runKeychainOperations` in `src/sim-keychain.ts`].
+
+## Not there yet
+
+- No CLI, host action, or UI yet.
+- Items protected by biometrics (`kSecAttrAccessControl`) are not written.
+- Local queued requests can outlive the CLI that submitted them. The helper claims and removes them on its next launch. Older regular mailbox files are pruned on the next host request. Expiry bounds when an operation can take effect. File removal also needs a helper or host cleanup pass.
