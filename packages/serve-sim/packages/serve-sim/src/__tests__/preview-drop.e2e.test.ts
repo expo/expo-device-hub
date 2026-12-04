@@ -314,9 +314,12 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       const before = photoCount();
       const name = `connecting-photo-${crypto.randomUUID()}.png`;
       await drop([{ name, bytes: PNG }]);
+      // Wait beyond the host's 120s action deadline, as above, so a slow import cannot land in
+      // the next test's Photos count.
       await until(
         () => sent.some(({ id, action }) => action === "media.add" && replies.has(id)),
         "Media import did not complete",
+        130000,
       );
       const request = sent.find((message) => message.action === "media.add")!;
       expect(replies.get(request.id)?.exitCode, replies.get(request.id)?.stderr).toBe(0);
@@ -324,9 +327,12 @@ describe.skipIf(!ready)("preview file drops through the real action channel", ()
       await removedUpload();
     } finally {
       await browser.cdp.send("Network.setBlockedURLs", { urls: [] });
-      await openStreamingPreview();
+      // A failed recovery must not replace the error that failed the test.
+      await openStreamingPreview().catch((error: unknown) =>
+        console.warn("[drop-e2e] The preview did not stream again:", error),
+      );
     }
-  }, 120000);
+  }, 240000);
 
   test("a failed media import reports its error and removes the upload", async () => {
     const before = photoCount();
