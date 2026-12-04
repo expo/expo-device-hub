@@ -1,19 +1,15 @@
 import { ScreenshotImageOptions } from "./screenshot-options";
 import { convertScreenshot } from "./native";
+import { SCREENSHOT_METADATA_HEADER, screenshotMetadataHeaders } from "./screenshot-metadata";
 import { startDeviceInProcess, stopDeviceInProcess } from "./device-lifecycle";
 export { startDeviceInProcess } from "./device-lifecycle";
 export { gridDeviceState } from "./state";
 import { SingleDevicePolicy } from "./single-device";
-import { getScreenshotDisplayIdsAsync } from "./screenshot-display";
+import { captureScreenshotPngAsync } from "./http-screenshot";
 import { ScreenshotParams } from "./host-actions";
-import {
-  captureScreenshotFileAsync,
-  captureNativeScreenshotAsync,
-  ScreenshotDisplay,
-  SCREENSHOT_DISPLAY_CHANGED,
-} from "./screenshot-store";
+import { ScreenshotDisplay, SCREENSHOT_DISPLAY_CHANGED } from "./screenshot-store";
 import { createReadinessReporter } from "./startup-timing";
-import { fileURLToPath } from "node:url";
+import { isRunningOnEAS } from "./environment";
 import { openSseStream } from "./sse-stream";
 import { parseCaptureProxy } from "./capture/upstream";
 import { execFile, execSync } from "child_process";
@@ -27,9 +23,8 @@ import {
   watch,
   type FSWatcher,
 } from "fs";
-import { readFile, unlink } from "fs/promises";
-import { tmpdir } from "os";
 import { join } from "path";
+import { serveSimCliPath } from "./cli-path";
 import { createServer as createNetServer } from "net";
 import { createHash, randomBytes } from "crypto";
 import type { IncomingMessage, ServerResponse } from "http";
@@ -57,6 +52,7 @@ import {
   type MetricsSamplerCache,
 } from "./metrics-sampler";
 import { handleAppIconRequest } from "./app-icon";
+import { foregroundAppEvents } from "./foreground-app-details";
 import {
   foregroundTracker,
   type ForegroundApp,
@@ -68,7 +64,6 @@ import {
   retireDeviceSession,
   startDeviceSession,
   getDeviceSession,
-  withScreenshotDeviceSession,
   peekDeviceSession,
   retainDeviceSession,
   withDeviceSessionTask,
@@ -257,21 +252,6 @@ function recordScreenshotEvent(udid: string, outcome: ScreenshotOutcome): void {
   }
 }
 
-// Known bundle IDs that are always React Native shells (used as a fallback
-// before the app-container path resolves, since simctl can lag after launch).
-const RN_BUNDLE_IDS = new Set<string>([
-  "host.exp.Exponent", // Expo Go (App Store)
-  "dev.expo.Exponent", // Expo Go dev builds
-]);
-
-const RN_MARKERS = [
-  "Frameworks/React.framework",
-  "Frameworks/hermes.framework",
-  "Frameworks/Hermes.framework",
-  "Frameworks/ExpoModulesCore.framework",
-  "main.jsbundle",
-];
-
 function isSimulatorUdid(value: string): boolean {
   return /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(value);
 }
@@ -300,26 +280,6 @@ function classifyStaleState(
     return state.pid === selfPid ? "recycle-self" : "recycle-helper";
   }
   return "keep";
-}
-
-function detectReactNative(udid: string, bundleId: string): Promise<boolean> {
-  if (RN_BUNDLE_IDS.has(bundleId)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    execFile(
-      "xcrun",
-      ["simctl", "get_app_container", udid, bundleId, "app"],
-      { timeout: 2000 },
-      (err, stdout) => {
-        if (err) return resolve(false);
-        const appPath = stdout.trim();
-        if (!appPath) return resolve(false);
-        for (const marker of RN_MARKERS) {
-          if (existsSync(join(appPath, marker))) return resolve(true);
-        }
-        resolve(false);
-      },
-    );
-  });
 }
 
 type InstalledApp = {
@@ -1007,6 +967,7 @@ export function previewConfigForState(
   singleDevice?: string,
 ): ServeSimState & {
   basePath: string;
+  isRunningOnEAS: boolean;
   logsEndpoint: string;
   crashesEndpoint: string;
   appStateEndpoint: string;
@@ -1052,6 +1013,7 @@ export function previewConfigForState(
     ...publicState,
     ...(singleDevice ? { singleDevice } : {}),
     basePath: base,
+    isRunningOnEAS: isRunningOnEAS(),
     logsEndpoint: endpoint(base, "/logs", state.device),
     crashesEndpoint: endpoint(base, "/crashes", state.device),
     appStateEndpoint: endpoint(base, "/appstate", state.device),
@@ -1229,25 +1191,6 @@ function devtoolsFrontendUrl(
 }
 
 let _html: string | null = null;
-/**
- * Best-effort absolute path to the running serve-sim entry script. Used so
- * the in-page Camera tool can `node <path> camera ...` regardless of PATH.
- * Falls back to the literal `serve-sim` if we can't determine a usable path.
- */
-function serveSimBinPath(): string {
-  // Bun's embedded source paths exist virtually but cannot be exec'd by the OS.
-  if (import.meta.url.startsWith("file:///$bunfs/")) return process.execPath;
-  try {
-    // A mounted middleware's argv[1] belongs to its host app, not this CLI.
-    for (const relative of ["./serve-sim.js", "../dist/serve-sim.js"]) {
-      const cli = fileURLToPath(new URL(relative, import.meta.url));
-      if (existsSync(cli)) return cli;
-    }
-    const argv = process.argv;
-    if (argv[1] && existsSync(argv[1])) return argv[1];
-  } catch {}
-  return "serve-sim";
-}
 
 function loadHtml(): string {
   if (!_html) {
@@ -2290,10 +2233,11 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       if (!state) {
         // Empty-state UI still polls /exec (boot/list helpers), so the page
         // needs the bearer token even before a helper attaches. Inject a
-        // minimal config with just the basePath + token.
+        // minimal config with the basePath, token, and session context.
         const minimal = JSON.stringify({
           basePath: base,
           execToken,
+          isRunningOnEAS: isRunningOnEAS(),
           ...(policy ? { singleDevice: policy.device } : {}),
           ...(shareUrl ? { shareUrl } : {}),
           ...(disableShare ? { disableShare: true } : {}),
@@ -2810,8 +2754,9 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return;
     }
 
-    // Still-PNG capture from native pixels (explicit displays use simctl). Consumed by the
-    // Expo Device Hub dashboard's save-screenshot action and by the serve-sim web
+    // Screenshot (PNG, or JPEG on request). captureScreenshotPngAsync reuses native sessions;
+    // explicit displays and cold sessions with a verified sole display use simctl.
+    // Consumed by the Expo Device Hub dashboard's save-screenshot action and by the serve-sim web
     // UI when it is served through a tunnel (on loopback it uses the
     // screenshot.capture host action instead). Uses the
     // ?device= selection with a booted-simulator fallback.
@@ -2824,6 +2769,29 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         res.end("method not allowed");
         return;
       }
+      let automated = false;
+      try {
+        const body = await readRequestBodyAsync(req, 1024);
+        const parsed = ScreenshotParams.pick({ automation: true })
+          .strict()
+          .safeParse(body?.length ? JSON.parse(body.toString("utf-8")) : {});
+        if (!parsed.success) throw new Error("Invalid screenshot request");
+        automated = parsed.data.automation;
+      } catch (error) {
+        const tooLarge = error instanceof RequestBodyTooLargeError;
+        res.writeHead(tooLarge ? 413 : 400, {
+          "Cache-Control": "no-store",
+          "Content-Type": "application/json",
+        });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: tooLarge ? "Screenshot request is too large" : "Invalid screenshot request",
+          }),
+        );
+        return;
+      }
+      if (automated && !assertBearerAccess(req, res, execToken)) return;
       let udid = selectedDevice;
       if (udid && !isSimulatorUdid(udid)) {
         res.writeHead(400, {
@@ -2866,74 +2834,37 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         return;
       }
       udid = udid.toUpperCase();
-      // HTTP downloads avoid staging and Desktop copies, but share panel election.
-      let file: string | undefined;
       try {
         const captureStarted = performance.now();
-        let nativeDuration = 0;
-        const screenId = display?.data;
-        const capture = async (id: number) => {
-          file ??= join(tmpdir(), `serve-sim-screenshot-${randomBytes(8).toString("hex")}.png`);
-          const result = await captureScreenshotFileAsync({
-            udid,
-            file,
-            display: id,
-            timeoutMs: 5_000,
-          });
-          if (result.exitCode !== 0)
-            throw new Error(result.stderr || "Simulator screenshot failed");
-          const png = await readFile(file);
-          return maxWidth ? await convertScreenshot(png, maxWidth) : png;
-        };
-        const png =
-          screenId !== undefined
-            ? await capture(screenId)
-            : await withScreenshotDeviceSession(udid, streamSettings, async (session) => {
-                const read = () => session.activeScreenId();
-                return Buffer.from(
-                  await captureNativeScreenshotAsync(
-                    await read(),
-                    read,
-                    async (id, timeoutMs) => {
-                      const started = performance.now();
-                      try {
-                        return await session.screenshot(id, timeoutMs, maxWidth);
-                      } finally {
-                        nativeDuration += performance.now() - started;
-                      }
-                    },
-                    5_000,
-                  ),
-                );
-              }).catch(async (error) => {
-                if (error instanceof Error && error.message === SCREENSHOT_DISPLAY_CHANGED)
-                  throw error;
-                // A sole integrated display needs no native panel election. Never
-                // fall back on an unknown profile or a multi-display device.
-                if (!(await getBootedUdids())?.has(udid)) throw error;
-                const ids = await getScreenshotDisplayIdsAsync(udid);
-                if (ids?.length !== 1) throw error;
-                return await capture(ids[0]!);
-              });
+        const { png, nativeMs, metadata } = await captureScreenshotPngAsync({
+          udid,
+          display: display?.data,
+          maxWidth,
+          settings: streamSettings,
+          isBooted: async () => (await getBootedUdids())?.has(udid) ?? false,
+        });
         const captureDuration = performance.now() - captureStarted;
         const encodeStarted = performance.now();
         const image = format === "jpeg" ? await convertScreenshot(png, 0, quality ?? 80) : png;
         const encodeDuration = performance.now() - encodeStarted;
         const artifactStarted = performance.now();
-        const artifact = await saveScreenshotArtifact(png);
-        recordScreenshotEvent(udid, artifact);
+        const artifact = automated
+          ? { status: "disabled" as const }
+          : await saveScreenshotArtifact(png);
+        if (!automated) recordScreenshotEvent(udid, artifact);
         const artifactDuration = performance.now() - artifactStarted;
         // Capture includes native queueing/PNG encoding; simctl also uses temporary-file I/O.
         // Total stops before response delivery; durations overlap, so do not add them.
-        const serverTiming = `total;dur=${(performance.now() - requestStarted).toFixed(3)}, capture;dur=${captureDuration.toFixed(3)}, native;dur=${nativeDuration.toFixed(3)}, artifact;dur=${artifactDuration.toFixed(3)}, encode;dur=${encodeDuration.toFixed(3)}`;
+        const serverTiming = `total;dur=${(performance.now() - requestStarted).toFixed(3)}, capture;dur=${captureDuration.toFixed(3)}, native;dur=${nativeMs.toFixed(3)}, artifact;dur=${artifactDuration.toFixed(3)}, encode;dur=${encodeDuration.toFixed(3)}`;
         res.writeHead(200, {
           "Cache-Control": "no-store",
           "Content-Type": format === "jpeg" ? "image/jpeg" : "image/png",
           "Content-Length": String(image.byteLength),
           // The route allows configured cross-origin callers, and they can only read custom headers listed here.
-          "Access-Control-Expose-Headers": `${SCREENSHOT_ARTIFACT_HEADER}, ${SCREENSHOT_ARTIFACT_ERROR_HEADER}, Server-Timing`,
+          "Access-Control-Expose-Headers": `${SCREENSHOT_ARTIFACT_HEADER}, ${SCREENSHOT_ARTIFACT_ERROR_HEADER}, ${SCREENSHOT_METADATA_HEADER}, Server-Timing`,
           "Server-Timing": serverTiming,
           ...screenshotArtifactHeaders(artifact),
+          ...screenshotMetadataHeaders(metadata),
         });
         res.end(image);
       } catch (err) {
@@ -2943,10 +2874,12 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           (err instanceof Error ? err.message : String(err));
         // The event log is browser-readable; simctl's stderr can name host paths, so it stays here.
         console.error(`Simulator screenshot failed for ${udid}:`, message);
-        recordScreenshotEvent(udid, {
-          status: "capture-failed",
-          error: "simctl screenshot failed",
-        });
+        if (!automated) {
+          recordScreenshotEvent(udid, {
+            status: "capture-failed",
+            error: "simctl screenshot failed",
+          });
+        }
         res.writeHead(500, {
           "Cache-Control": "no-store",
           "Content-Type": "application/json",
@@ -2960,9 +2893,6 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 : "Simulator screenshot failed",
           }),
         );
-      } finally {
-        // Best-effort cleanup; the PNG is already in memory by now.
-        if (file) await unlink(file).catch(() => {});
       }
       return;
     }
@@ -3388,10 +3318,12 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return;
     }
 
-    // SSE: foreground-app change stream. Emits `{bundleId, pid}` events
+    // SSE: foreground-app change stream. Emits `{bundleId, pid, isReactNative, label}` events
     // parsed from SpringBoard's "Setting process visibility to: Foreground"
     // log line. Filtering is done here (not in the browser) so the SSE stream
-    // stays narrow and the client can listen without rate-limit concerns.
+    // stays narrow and the client can listen without rate-limit concerns. `label` is read here,
+    // from the bundle path simctl reports: a client-sent path (`app.infoPlist`) must pass
+    // ConfinedPath, which refuses the runtime root on some hosts.
     if (url === base + "/appstate") {
       const states = await readServeSimStates(policy?.device);
       // The client may have left during that await; its close event has already fired.
@@ -3411,32 +3343,33 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       });
       res.write(":\n\n");
 
-      // SpringBoard's foreground feed is edge-triggered, so a fresh subscriber sees nothing until
-      // the next app switch. The shared tracker seeds itself from the AX bridge on start, so replay
-      // its current app (once known) before streaming changes.
-      let lastApp: ForegroundApp | null = null;
+      // @ref LLP 0003#routes — replay a foreground snapshot and invalidate older app metadata on clear
+      let lastApp: ForegroundApp | null | undefined;
       let generation = 0;
-      const emit = async (app: ForegroundApp) => {
+      const emit = async (app: ForegroundApp | null) => {
         // Dedup on bundleId and pid: the tracker emits same-bundle relaunches with a fresh pid, and
         // clients need the live pid.
-        if (res.writableEnded || (app.bundleId === lastApp?.bundleId && app.pid === lastApp.pid))
+        if (
+          res.writableEnded ||
+          app === lastApp ||
+          (app && lastApp && app.bundleId === lastApp.bundleId && app.pid === lastApp.pid)
+        )
           return;
         lastApp = app;
-        // detectReactNative is awaited, so a later switch can resolve first; only write if no newer
-        // emit has started, otherwise a slow lookup could overwrite the client with a stale app.
+        // The bundle lookup is awaited, so a later switch can resolve first; only write while no
+        // newer emit has started, otherwise a slow lookup could overwrite the client with a stale app.
         const generationAtStart = ++generation;
-        const isReactNative = await detectReactNative(udid, app.bundleId);
-        if (!res.writableEnded && generationAtStart === generation) {
-          res.write(
-            "data: " +
-              JSON.stringify({ bundleId: app.bundleId, pid: app.pid, isReactNative }) +
-              "\n\n",
-          );
+        if (!app) {
+          res.write("event: foreground-clear\ndata: null\n\n");
+          return;
+        }
+        for await (const event of foregroundAppEvents(udid, app)) {
+          if (res.writableEnded || generationAtStart !== generation) return;
+          res.write("data: " + JSON.stringify(event) + "\n\n");
         }
       };
       const subscription = foregroundTracker.subscribe(udid, (app) => void emit(app));
-      const current = foregroundTracker.peek(udid);
-      if (current) void emit(current);
+      void emit(foregroundTracker.peek(udid));
       req.on("close", () => subscription.unsubscribe());
       return;
     }
@@ -3532,10 +3465,12 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         const value = parsed.data[key];
         if (value !== undefined) url.searchParams.set(key, String(value));
       }
-      return (await fetchMiddleware(
+      return (await connectToFetch(
+        connectMiddleware,
         new Request(url, {
           method: "POST",
-          headers: { authorization: `Bearer ${execToken}` },
+          headers: { authorization: `Bearer ${execToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ automation: parsed.data.automation }),
         }),
       ))!;
     },
@@ -3543,7 +3478,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return configuringSession || awaitingAdoption;
     },
     pendingActions,
-    serveSimBinPath: serveSimBinPath(),
+    serveSimBinPath: serveSimCliPath(),
     get singleDevicePolicy() {
       return policy ?? undefined;
     },
