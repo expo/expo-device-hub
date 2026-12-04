@@ -127,7 +127,8 @@ int main(void) {
   fireClaim(&later);
   CHECK(posts == 3, "each later apply after the last post gets one");
 
-  // An image can apply another value from the same file.
+  // An image can apply another value from the same file: the clock goes back to 0 when its session
+  // ends, without a new offset file.
   claimTimeChangeLater(&first, zone, tokyo, -1234);
   fireClaim(&first);
   CHECK(posts == 4, "another value from the same file is another change");

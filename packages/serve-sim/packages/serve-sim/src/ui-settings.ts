@@ -8,6 +8,24 @@ import { setHardwareKeyboard } from "./native";
 import { dirnameOf } from "./runtime";
 import { ensureStateDir, stateDir } from "./state-paths";
 import { withStateLock } from "./state-lock";
+import {
+  HOST_CLOCK,
+  type ZoneOffset,
+  clockNeedsZone,
+  clockTarget,
+  clockValue,
+  normalizeClock,
+} from "./clock";
+import { hostZoneOffset } from "./host-zone-offset";
+import {
+  MAX_CLOCK_OFFSET_MS,
+  clockCapabilityEnabled,
+  readClockOffset,
+  requireClockSession,
+  setClockCapability,
+  withClockLock,
+  writeClockOffset,
+} from "./clock-capability";
 import { HOST_TIME_ZONE, SPRINGBOARD_STALE_KEY } from "./time-zone";
 import { setTimeZoneCapability, writeTimeZoneFile } from "./time-zone-capability";
 import { withTimeZoneLock } from "./time-zone-lock";
@@ -66,9 +84,9 @@ interface UiOptionSpec {
   /**
    * `simctl ui` subcommand, "ax" for the in-sim helper, "device" for a
    * host-side CoreSimulator device setting driven through the native addon,
-   * or "tz" for launchd's TZ.
+   * "tz" for launchd's TZ, or "clock" for the clock capability.
    */
-  via: "appearance" | "increase_contrast" | "content_size" | "ax" | "device" | "tz";
+  via: "appearance" | "increase_contrast" | "content_size" | "ax" | "device" | "tz" | "clock";
   /** Closed value set; open-ended options carry `normalize` and `accepted` instead. */
   values?: readonly string[];
   /** Extra accepted set-values that aren't reported by `get` (text-size). */
@@ -100,6 +118,12 @@ export const UI_OPTIONS: Record<string, UiOptionSpec> = {
     via: "tz",
     normalize: normalizeMacTimeZone,
     accepted: "host | UTC | any IANA zone, e.g. Europe/Berlin",
+  },
+  clock: {
+    via: "clock",
+    normalize: normalizeClock,
+    accepted:
+      "host | a date and time, e.g. 2030-01-01T09:00 (simulator's zone) or 2030-01-01T09:00Z",
   },
 };
 
@@ -578,6 +602,146 @@ export async function writeTimeZone(
   });
 }
 
+// ─── Clock ───
+// Nothing outside an app shifts the simulator's clock: the clock capability's dylib shifts
+// each app's wall clock by an offset, so the chosen time keeps ticking.
+
+export interface ClockDeps {
+  now?: () => number;
+  readZone?: (udid: string) => Promise<string>;
+  hostZone?: () => string;
+  /** Offsets in the Mac's tz database, which the simulator reads. */
+  zoneOffset?: ZoneOffset;
+  readOffset?: (udid: string) => number;
+  clockEnabled?: (udid: string) => boolean | Promise<boolean>;
+  /** Throws when no live session owns the device. */
+  requireSession?: (udid: string) => Promise<void>;
+  writeOffset?: (udid: string, offsetMs: number) => void;
+  setCapability?: (udid: string, enabled: boolean) => Promise<void>;
+}
+
+const macZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+/** The zone the simulator's clock shows: its own, or the Mac's, which serve-sim runs in. */
+async function simulatorZone(
+  udid: string,
+  readZone: (udid: string) => Promise<string>,
+  hostZone: () => string,
+): Promise<string> {
+  const zone = await readZone(udid);
+  return zone === HOST_TIME_ZONE ? hostZone() : zone;
+}
+
+export async function readClock(
+  udid: string,
+  {
+    readOffset = readClockOffset,
+    now = Date.now,
+    readZone = readTimeZone,
+    hostZone = macZone,
+    zoneOffset = hostZoneOffset,
+    clockEnabled = clockCapabilityEnabled,
+  }: ClockDeps = {},
+): Promise<string> {
+  const offset = readOffset(udid);
+  if (offset === 0 || !(await clockEnabled(udid))) return HOST_CLOCK;
+  const at = now();
+  try {
+    return await clockValue(offset, at, await simulatorZone(udid, readZone, hostZone), zoneOffset);
+  } catch {
+    // Still a time, so it can be reset: UTC when the zone cannot be read or is not one.
+    return clockValue(offset, at, "UTC");
+  }
+}
+
+/**
+ * Milliseconds since 1970 of a time, or a UiInputError for one that cannot be set. A time
+ * without a zone is read under the zone lock, so a zone write that may still roll back is not
+ * used. That lock is released before the clock lock is taken, so no write holds both.
+ */
+async function clockWriteTarget(
+  udid: string,
+  value: string,
+  readZone: (udid: string) => Promise<string>,
+  hostZone: () => string,
+  zoneOffset: ZoneOffset,
+): Promise<number> {
+  if (!clockNeedsZone(value)) {
+    return validClockTarget(value, await clockTarget(value, "UTC", zoneOffset), "UTC");
+  }
+  return withTimeZoneLock(udid, async () => {
+    const setting = await readZone(udid);
+    const zone = setting === HOST_TIME_ZONE ? hostZone() : setting;
+    // The reason can go to a remote caller, so it does not name the host's zone.
+    const where = setting === HOST_TIME_ZONE ? "the host's zone" : zone;
+    return validClockTarget(value, await clockTarget(value, zone, zoneOffset), where);
+  });
+}
+
+function validClockTarget(value: string, target: number | null, where: string): number {
+  if (target === null) {
+    throw new UiInputError(
+      `${value} does not exist in ${where}: daylight saving time skips it. Choose another time.`,
+    );
+  }
+  if (target < 0) throw new UiInputError(`${value} is before 1970; choose a later time.`);
+  return target;
+}
+
+/**
+ * The offset goes first, so a dylib that loads when the capability turns on finds its directory;
+ * a time with no session that owns the device writes nothing, and a failed capability change
+ * restores the previous offset. `host` writes no offset before it
+ * disables the capability, because a loaded dylib stays loaded.
+ */
+export async function writeClock(
+  udid: string,
+  value: string,
+  {
+    now = Date.now,
+    readZone = readTimeZone,
+    hostZone = macZone,
+    zoneOffset = hostZoneOffset,
+    readOffset = readClockOffset,
+    requireSession = requireClockSession,
+    writeOffset = writeClockOffset,
+    setCapability = setClockCapability,
+  }: ClockDeps = {},
+): Promise<void> {
+  const target =
+    value === HOST_CLOCK ? 0 : await clockWriteTarget(udid, value, readZone, hostZone, zoneOffset);
+  await withClockLock(udid, async () => {
+    if (value === HOST_CLOCK) {
+      const previous = readOffset(udid);
+      writeOffset(udid, 0);
+      try {
+        await setCapability(udid, false);
+      } catch (e) {
+        try {
+          writeOffset(udid, previous);
+        } catch {}
+        throw e;
+      }
+      return;
+    }
+    const offset = Math.round(target - now());
+    if (Math.abs(offset) > MAX_CLOCK_OFFSET_MS) {
+      throw new UiInputError(`${value} is more than about 200 years away; choose a closer time.`);
+    }
+    await requireSession(udid);
+    const previous = readOffset(udid);
+    writeOffset(udid, offset);
+    try {
+      await setCapability(udid, true);
+    } catch (e) {
+      try {
+        writeOffset(udid, previous);
+      } catch {}
+      throw e;
+    }
+  });
+}
+
 function toToggle(simctlValue: string): string {
   return simctlValue === "enabled" ? "on" : "off";
 }
@@ -594,6 +758,7 @@ export async function getUiOption(udid: string, option: string): Promise<string>
   }
   if (spec.via === "ax") return axRun(udid, "get", option);
   if (spec.via === "tz") return readTimeZone(udid);
+  if (spec.via === "clock") return readClock(udid);
   // simctl's casing is inconsistent (`content_size` prints "Small" but
   // "large") — values are canonically lowercase everywhere here.
   const raw = (await simctlUi(udid, spec.via)).toLowerCase();
@@ -632,6 +797,10 @@ export async function setUiOption(
   }
   if (spec.via === "tz") {
     await writeTimeZone(udid, value);
+    return;
+  }
+  if (spec.via === "clock") {
+    await writeClock(udid, value);
     return;
   }
   await simctlUi(udid, spec.via, spec.toggle ? fromToggle(value) : value);
@@ -731,7 +900,10 @@ Simulator-wide UI options:
   voiceover            on | off
   hardware-keyboard    on | off
   time-zone            host | UTC | <IANA zone, e.g. Europe/Berlin>
-                       (running apps switch while a serve-sim session owns the device; a reboot returns to the host zone)`;
+                       (running apps switch while a serve-sim session owns the device; a reboot returns to the host zone)
+  clock                host | <date and time, e.g. 2030-01-01T09:00 or 2030-01-01T09:00Z>
+                       (needs a serve-sim session that owns the device; a time without a zone is the simulator's;
+                       the time keeps ticking; the status bar clock keeps the Mac's time)`;
 
 export async function uiSettings(args: string[]): Promise<void> {
   if (args.includes("-h") || args.includes("--help")) {
@@ -745,16 +917,23 @@ export async function uiSettings(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const udid = parsed.device
-    ? parsed.option === "time-zone"
-      ? await resolveBootedDeviceAsync(parsed.device)
-      : resolveDevice(parsed.device)
-    : findBootedDevice();
-  if (!udid) {
-    console.error("No booted simulator found. Boot one or pass -d <udid>.");
+  // The message only: an uncaught error would print a line of the bundle instead.
+  try {
+    const needsBootedDevice = parsed.option === "time-zone" || parsed.option === "clock";
+    const udid = parsed.device
+      ? needsBootedDevice
+        ? await resolveBootedDeviceAsync(parsed.device)
+        : resolveDevice(parsed.device)
+      : findBootedDevice();
+    if (!udid) throw new UiInputError("No booted simulator found. Boot one or pass -d <udid>.");
+    await runUiCommand(udid, parsed);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);
   }
+}
 
+async function runUiCommand(udid: string, parsed: UiArgs): Promise<void> {
   if (parsed.command === "status") {
     const status = await getUiStatus(udid);
     if (parsed.json) {
