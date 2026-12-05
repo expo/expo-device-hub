@@ -128,7 +128,9 @@ for Bun-compiled programs. Compiled modules otherwise resolve beneath `/$bunfs/`
 where the native files are absent. A baseline probe reproduced that existing loader
 lookup failure; using the executable directory fixes it while retaining `dist/`
 and the shipped `Sources/` layout. The asset test exercises source, relocated
-ESM/CJS and two-stage compiled output from an unrelated working directory
+ESM/CJS and two-stage compiled output from an unrelated working directory.
+Each fixture bundle runs in a fresh Bun process to avoid the pinned bundler's
+[file descriptor reuse bug](https://github.com/oven-sh/bun/pull/33102)
 [observed: `src/capabilities/runtime/assets.ts`, `src/__tests__/capability-assets.test.ts`].
 In particular,
 do not import the host's HTTP/WebSocket `src/runtime.ts` just to obtain a path helper
