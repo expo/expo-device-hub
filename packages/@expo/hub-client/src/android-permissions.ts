@@ -8,7 +8,7 @@ import {
   readPermissions,
   readPermissionsAfterWrite,
 } from "./app-permissions";
-import { type AppPermission, type AppPermissionAction } from "./types";
+import { type AppPermission } from "./types";
 
 export function parseAndroidPermissions(payload: unknown): AppPermission[] | null {
   const data = asRecord(payload);
@@ -26,7 +26,7 @@ export function parseAndroidPermissions(payload: unknown): AppPermission[] | nul
   return permissions;
 }
 
-const WRITE_PATH: Record<AppPermissionAction, string> = {
+const WRITE_PATH = {
   grant: "/api/apps/grant",
   revoke: "/api/apps/revoke",
 };
@@ -64,6 +64,7 @@ export function androidPermissionsBackend(
   return {
     list,
     write: async (appId, id, action) => {
+      if (action === "grant-always") throw new Error("Always applies only to iOS location");
       await post(WRITE_PATH[action], { packageName: appId, permission: id });
       return readPermissionsAfterWrite(list, appId);
     },
