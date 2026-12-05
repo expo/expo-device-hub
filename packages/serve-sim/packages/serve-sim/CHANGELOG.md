@@ -1,5 +1,16 @@
 # @expo/serve-sim
 
+## 0.14.7
+
+### Patch Changes
+
+- 3032808: Clear the permission controls when an app leaves the foreground.
+- 775823e: Select the Simulator control CLI entry when building serve-sim.
+- cbaf180: Keep Simulator permission requests ordered across reconnects and reject writes that wait too long to start.
+- 7968ab9: Ship the native Simulator permission helper.
+- 7449a7c: Show current Simulator permission state after reload and read back changes before updating controls.
+- c115309: Use native services for Simulator permission changes and notification status reads on a booted Simulator.
+
 ## 0.14.6
 
 ### Patch Changes

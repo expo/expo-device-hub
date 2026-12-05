@@ -1,4 +1,4 @@
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "child_process";
 import { join } from "path";
@@ -14,7 +14,7 @@ import { parseDetachState } from "./detach-state";
  * decodable H.264 stream rather than the endpoint silently emitting nothing.
  */
 
-const CLI_PATH = join(import.meta.dir, "../../src/index.ts");
+const CLI_PATH = join(import.meta.dir, "../index.ts");
 const STREAM_BUDGET_MS = process.env.CI ? 30_000 : 12_000;
 
 // Envelope tags — kept in sync with Swift AVCCEnvelope / TS avcc-codec.
@@ -71,13 +71,8 @@ describeWithSim(`serve-sim AVCC endpoint (booted sim ${bootedUdid ?? "<skipped>"
   }, 60_000);
 
   afterAll(() => {
-    try {
-      execFileSync("bun", ["run", CLI_PATH, "--kill", bootedUdid!], { stdio: "pipe" });
-    } catch {}
-    // `bun run <cli> --kill` (bun startup + simctl teardown) can run past bun's
-    // 5s default hook timeout on a loaded CI runner, flaking the whole file with
-    // an "(unnamed) hook timed out". Give the teardown a generous budget.
-  }, 30_000);
+    execFileSync("bun", ["run", CLI_PATH, "--kill", bootedUdid!], { stdio: "pipe" });
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   test(
     "emits a decoder description and a keyframe",
