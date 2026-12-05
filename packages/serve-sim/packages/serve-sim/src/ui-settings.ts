@@ -10,10 +10,12 @@ import { ensureStateDir, stateDir } from "./state-paths";
 import { withStateLock } from "./state-lock";
 import {
   HOST_CLOCK,
+  CLOCK_HOST_TIME_KEY,
   type ZoneOffset,
   clockNeedsZone,
   clockTarget,
   clockValue,
+  clockInstantValue,
   normalizeClock,
 } from "./clock";
 import { hostZoneOffset } from "./host-zone-offset";
@@ -26,7 +28,7 @@ import {
   withClockLock,
   writeClockOffset,
 } from "./clock-capability";
-import { HOST_TIME_ZONE, SPRINGBOARD_STALE_KEY } from "./time-zone";
+import { HOST_TIME_ZONE, HOST_TIME_ZONE_KEY, SPRINGBOARD_STALE_KEY } from "./time-zone";
 import { setTimeZoneCapability, writeTimeZoneFile } from "./time-zone-capability";
 import { withTimeZoneLock } from "./time-zone-lock";
 import { normalizeMacTimeZone } from "./time-zone-database";
@@ -672,7 +674,8 @@ async function clockWriteTarget(
   return withTimeZoneLock(udid, async () => {
     const setting = await readZone(udid);
     const zone = setting === HOST_TIME_ZONE ? hostZone() : setting;
-    // The reason can go to a remote caller, so it does not name the host's zone.
+    // Name the setting the caller chose: with `host`, that is the host's zone, not the name it
+    // resolves to.
     const where = setting === HOST_TIME_ZONE ? "the host's zone" : zone;
     return validClockTarget(value, await clockTarget(value, zone, zoneOffset), where);
   });
@@ -870,17 +873,44 @@ export async function getUiStatus(udid: string): Promise<Record<string, string>>
     springBoardTimeZoneStale(udid),
     ...nonAxOptions.map(([option]) => getUiOption(udid, option).catch(() => "unsupported")),
   ]);
-  const status: Record<string, string> = { [SPRINGBOARD_STALE_KEY]: stale };
+  // Read-only metadata: keep the host setting distinct from its resolved zone for browser DST.
+  const status: Record<string, string> = {
+    [HOST_TIME_ZONE_KEY]: macZone(),
+    [SPRINGBOARD_STALE_KEY]: stale,
+  };
   for (const [option, spec] of Object.entries(UI_OPTIONS)) {
     if (spec.via === "ax") status[option] = axStatus[option] ?? "unsupported";
   }
   nonAxOptions.forEach(([option], i) => {
     status[option] = nonAxValues[i]!;
   });
+  // @ref LLP 0003#simulator-settings-and-device-actions — The host-default picker uses the Mac's rules.
+  // The browser may have older tz rules: seed an unshifted picker from the same Mac rules as
+  // clock writes. Reuse the zone already read above; a failed read leaves the picker empty.
+  status[CLOCK_HOST_TIME_KEY] = "unsupported";
+  try {
+    const zone =
+      status["time-zone"] === HOST_TIME_ZONE ? status[HOST_TIME_ZONE_KEY]! : status["time-zone"]!;
+    status[CLOCK_HOST_TIME_KEY] = await clockInstantValue(Date.now(), zone, hostZoneOffset);
+  } catch {}
   return status;
 }
 
+/** The read-only metadata `getUiStatus` reports beside the options. */
+export const UI_STATUS_METADATA_KEYS = [
+  HOST_TIME_ZONE_KEY,
+  SPRINGBOARD_STALE_KEY,
+  CLOCK_HOST_TIME_KEY,
+] as const;
+
 // ─── CLI entry (`serve-sim ui …`) ───
+
+/** The text `ui status` lists the options only; `--json` also carries the read-only metadata. */
+export function uiStatusTable(status: Record<string, string>): string[] {
+  return Object.entries(status)
+    .filter(([option]) => Object.hasOwn(UI_OPTIONS, option))
+    .map(([option, value]) => `${option.padEnd(20)} ${value}`);
+}
 
 const USAGE = `Usage: serve-sim ui [status] [--json] [-d udid]
        serve-sim ui <option> [-d udid]            Print the current value
@@ -939,9 +969,7 @@ async function runUiCommand(udid: string, parsed: UiArgs): Promise<void> {
     if (parsed.json) {
       console.log(JSON.stringify(status));
     } else {
-      for (const [option, value] of Object.entries(status)) {
-        console.log(`${option.padEnd(20)} ${value}`);
-      }
+      for (const line of uiStatusTable(status)) console.log(line);
     }
     return;
   }
