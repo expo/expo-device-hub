@@ -445,6 +445,18 @@ their warmup drains, using the same internal device lifecycle as the UI; the ses
 waits for them. A failed claim is consumed and requires stopping that server
 before a cold start.
 
+## Control egress for one Simulator
+
+Pass an exact Simulator UDID with `--enable egressGuard` for block mode or
+`--disable egressGuard` for pass-through. Both flags enroll the guard for the
+life of the boot. Block mode refuses covered new remote connections and
+addressed datagrams. Loopback and existing connections stay available.
+
+To adopt a prepared resident session, select that same UDID with `--adopt`
+and pass the job's egress flag explicitly. Ending serve-sim leaves enrollment
+intact. Shut down the Simulator with its host controls; serve-sim can reclaim
+the pinned enrollment after it confirms the boot has ended.
+
 ## Embed in your dev server
 
 `@expo/serve-sim/middleware` is a **fetch-style** middleware. `simMiddleware(options)` returns a Web-standard request handler with a `.handleWebSocket` hook, so it mounts in any server that speaks `Request`/`Response` (Bun, Deno, Hono, a Node adapter, …). Run `serve-sim --detach` once to start the streaming helper, then wire the two entry points:

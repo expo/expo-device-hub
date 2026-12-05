@@ -86,6 +86,8 @@ function isOwnerPid(pid: unknown): pid is number {
   return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1;
 }
 
+export class EgressOwnershipError extends Error {}
+
 /** Call under the device lock, before reserving it, changing policy or shutting it down. */
 export function assertDeviceOwnership(
   udid: string,
@@ -132,7 +134,7 @@ export function assertDeviceOwnership(
     }
   });
   if (anotherOwner && egress)
-    throw new Error(
+    throw new EgressOwnershipError(
       `Resident egress on ${udid} belongs to another session; stop it before changing policy.`,
     );
   if (anotherOwner) throw new Error(`Cannot use Simulator ${udid}: another session still owns it.`);

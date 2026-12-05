@@ -26,6 +26,7 @@ import {
 } from "./state";
 import { ensureStateDir } from "./state-paths";
 import { isLoopbackHost } from "./middleware-utils";
+import { checkResidentEgressBoot, preflightEgressAdoption, requiredEgressAdoption } from "./egress";
 
 const MAX_MESSAGE_BYTES = 64 * 1024;
 // Adoption may drain a background boot and then boot the selected device.
@@ -108,7 +109,11 @@ function identityMatches(identity: unknown, expected: SessionIdentity): boolean 
 export async function startSessionOwner(
   device: string,
   identity: () => SessionIdentity,
-  configure: (configuration: SessionConfiguration, signal: AbortSignal) => Promise<void>,
+  configure: (
+    configuration: SessionConfiguration,
+    signal: AbortSignal,
+    verifyBoot?: () => Promise<void>,
+  ) => Promise<void | (() => void)>,
   onClaim?: () => void,
 ): Promise<{ close(): Promise<void> }> {
   const directory = mkdtempSync(join(OWNER_ROOT, "serve-sim-owner-"));
@@ -182,6 +187,19 @@ export async function startSessionOwner(
           respond({ ok: false, error: "session_already_configured" });
           return;
         }
+        // Compatibility may wait for the device lock/native probes; it is configuration work.
+        socket.setTimeout(CONFIGURATION_TIMEOUT_MS, () => socket.destroy());
+        const requestedDevice = sessionConfigurationSchema.shape.device.safeParse(
+          request.configuration?.device,
+        );
+        await preflightEgressAdoption(
+          requestedDevice.success ? (requestedDevice.data ?? device) : device,
+          request.configuration?.egressPolicy,
+          process.pid,
+          device,
+        );
+        // Preflight may await native identity reads. A competing claim or disconnect must win.
+        if (claimed || closed || socket.destroyed) return;
         // Reserve before parsing or awaiting native setup. Failure requires a new process.
         claimed = true;
         server.close();
@@ -194,7 +212,25 @@ export async function startSessionOwner(
         const cancel = () => cancellation.abort();
         socket.once("close", cancel);
         try {
-          configurationTask = configure(configuration, cancellation.signal);
+          configurationTask = (async () => {
+            const selectedDevice = configuration.device ?? device;
+            const boot = await requiredEgressAdoption(
+              selectedDevice,
+              configuration.egressPolicy,
+              cancellation.signal,
+            );
+            cancellation.signal.throwIfAborted();
+            const verifyBoot =
+              boot &&
+              (async () => {
+                await checkResidentEgressBoot(selectedDevice, boot);
+                cancellation.signal.throwIfAborted();
+              });
+            const finish = await configure(configuration, cancellation.signal, verifyBoot);
+            if (verifyBoot) await verifyBoot();
+            cancellation.signal.throwIfAborted();
+            finish?.();
+          })();
           await configurationTask;
           cancellation.signal.throwIfAborted();
           if (!closed)
@@ -375,6 +411,7 @@ export async function adoptSession(
       "Prepared serve-sim identity or startup environment is incompatible; use a cold start",
     );
   }
+  await preflightEgressAdoption(device, configuration.egressPolicy, state.pid, expected.device);
   const result = await localOwnerRequest(socketPath, secret, {
     method: "configure",
     identity: expected,

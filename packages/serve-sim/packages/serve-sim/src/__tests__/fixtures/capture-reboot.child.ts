@@ -7,6 +7,7 @@ import { useTempStateDir } from "../helpers";
 import { rebootWithCapture } from "../../capabilities/network-capture/reboot";
 import { createCaptureRuntime } from "../../capabilities/network-capture/runtime";
 import { type CaptureProxy } from "../../capabilities/network-capture/mitm-engine";
+import { writeLaunchState } from "../../capabilities/runtime/state";
 
 const UDID = "ABCD1234-0000-0000-0000-0000000000EF";
 const CA_PEM = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n";
@@ -51,6 +52,48 @@ afterAll(() => {
 });
 
 describe("rebootWithCapture", () => {
+  test("resident egress refuses reboot before capture or device changes", async () => {
+    const privateState = useTempStateDir();
+    const { runtime, deps, calls } = harness();
+    try {
+      await runtime.enableForDevice(UDID);
+      calls.length = 0;
+      const before = runtime.metaFor(UDID);
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        capabilities: {
+          egressGuard: {
+            name: "egressGuard",
+            dylib: "/resident/guard.dylib",
+            env: { SERVE_SIM_EGRESS_POLICY_FILE: "/resident/policy" },
+            scope: "allProcesses",
+            loadPhase: "startup",
+            ownerPid: null,
+            bundleId: null,
+            resident: { boot: { pid: 123, startedAt: "1720000000:42" }, warmupPolicy: "block" },
+          },
+        },
+      });
+      const refusal =
+        "Capture reboot is unavailable while resident egress is enrolled; preserve its boot and guard.";
+      await expect(rebootWithCapture(UDID, true, deps)).rejects.toThrow(refusal);
+      const { runHostActionAsync } = await import("../../host-actions");
+      const result = await runHostActionAsync(
+        { action: "capture.reboot", params: { udid: UDID, enabled: true } },
+        "true",
+      );
+      expect(result).toEqual({
+        stdout: "",
+        stderr: `Could not reboot the device: ${refusal}`,
+        exitCode: 1,
+      });
+      expect(calls).toEqual([]);
+      expect(runtime.metaFor(UDID)).toEqual(before);
+    } finally {
+      privateState.restore();
+    }
+  });
+
   test("starts the new session with the fields the panel chose", async () => {
     const { runtime, deps } = harness();
     const meta = await rebootWithCapture(UDID, /* enabled */ true, deps, [
@@ -126,15 +169,26 @@ describe("rebootWithCapture", () => {
     expect(runtime.shouldCaptureDevice("OTHER", true)).toBe(true);
   });
 
-  test("keeps the requested choice when the reboot itself fails", async () => {
+  test("keeps the requested choice and offers recovery when boot fails after shutdown", async () => {
     const { runtime, deps } = harness();
     const boot = async () => {
       throw new Error("bootstatus timed out");
     };
     await expect(rebootWithCapture(UDID, true, { ...deps, boot })).rejects.toThrow(
-      "bootstatus timed out",
+      "bootstatus timed out\nThe device may now be shut down. Boot it from the sidebar and try again.",
     );
     expect(runtime.shouldCaptureDevice(UDID, false)).toBe(true);
+  });
+
+  test("reports a shutdown failure without a boot recovery hint", async () => {
+    const { deps, calls } = harness();
+    const shutdown = async () => {
+      throw new Error("shutdown failed");
+    };
+    await expect(rebootWithCapture(UDID, true, { ...deps, shutdown })).rejects.toThrow(
+      /^shutdown failed$/,
+    );
+    expect(calls).not.toContain("device-booted");
   });
 
   test("joins a reboot already running instead of starting a competing one", async () => {

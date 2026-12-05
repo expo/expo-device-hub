@@ -22,6 +22,7 @@ import {
   type Capability,
   type RecordedCapability,
   type LaunchState,
+  type SimulatorBootIdentity,
   readLaunchState,
   clearLaunchState,
   writeLaunchState,
@@ -39,6 +40,8 @@ import { simctl, simctlSync } from "../../simctl";
 import { timeStartup } from "../../startup-timing";
 import { additionalDylibs } from "./additional-dylibs";
 import { relaunchTarget } from "../../app-launch-host";
+import { assertEgressSessionOwner } from "../../egress-resources";
+import { checkResidentEgressBootUnlocked } from "../../egress";
 
 export {
   type Capability,
@@ -106,14 +109,22 @@ export async function reserveDeviceSession(udid: string, signal?: AbortSignal): 
   await withLaunchStateLock(udid, async () => {
     signal?.throwIfAborted();
     assertDeviceOwnership(udid, process.pid);
-    const previous = readLaunchState(udid) ?? { launchArgs: [], capabilities: {} };
-    writeLaunchState(udid, {
-      ...previous,
-      exclusivePid: process.pid,
-      sessionPids: [...new Set([...(previous.sessionPids ?? []), process.pid])],
-    });
-    armedHere.add(udid);
+    recordDeviceSessionUnlocked(udid, { exclusive: true });
   });
+}
+
+/** The caller must hold the device lock and have checked ownership. */
+export function recordDeviceSessionUnlocked(
+  udid: string,
+  { exclusive }: { exclusive: boolean },
+): void {
+  const previous = readLaunchState(udid) ?? { launchArgs: [], capabilities: {} };
+  writeLaunchState(udid, {
+    ...previous,
+    ...(exclusive ? { exclusivePid: process.pid } : {}),
+    sessionPids: [...new Set([...(previous.sessionPids ?? []), process.pid])],
+  });
+  armedHere.add(udid);
 }
 
 export function releaseSessionSync(
@@ -252,10 +263,12 @@ async function armInsert(
   capabilities: Record<string, Capability> = readLaunchState(udid)?.capabilities ?? {},
   previousStartup = managedStartupDylibs(udid),
   configPath?: string,
+  verifyBoot?: () => Promise<unknown>,
 ): Promise<void> {
   const desired = startupDylibs(capabilities);
   // Read the insert fresh: another tool may have changed it since any earlier snapshot.
   const insert = await readInsert(udid, ARMING_TIMEOUT_MS);
+  if (verifyBoot) await verifyBoot();
   const retained = withoutOurs(insert, previousStartup);
   const next = [...new Set([...retained, dylib, ...desired, ...additionalDylibs()])].join(":");
   writeManagedStartupDylibs(udid, [...previousStartup, ...desired]);
@@ -265,6 +278,7 @@ async function armInsert(
       ["spawn", udid, "launchctl", "setenv", CONFIG_VAR, capabilityConfigPath(udid)],
       ARMING_TIMEOUT_MS,
     );
+    if (insert !== next && verifyBoot) await verifyBoot();
   }
   if (insert !== next)
     await simctl(["spawn", udid, "launchctl", "setenv", INSERT, next], ARMING_TIMEOUT_MS);
@@ -281,7 +295,22 @@ interface CapabilityLaunchSnapshot {
   startupDylibs: string[];
 }
 
-async function snapshotCapabilityLaunch(udid: string): Promise<CapabilityLaunchSnapshot> {
+export function residentBootVerifier(
+  udid: string,
+  state: LaunchState | null,
+  expected?: SimulatorBootIdentity,
+): (() => Promise<unknown>) | undefined {
+  const resident = state?.capabilities.egressGuard?.resident;
+  if (!resident && !expected) return;
+  const boot = expected ?? resident?.boot;
+  if (!boot) throw new Error(`Resident Simulator boot identity is unavailable on ${udid}`);
+  return () => checkResidentEgressBootUnlocked(udid, boot);
+}
+
+async function snapshotCapabilityLaunch(
+  udid: string,
+  verifyBoot?: () => Promise<unknown>,
+): Promise<CapabilityLaunchSnapshot> {
   let config: string | null = null;
   try {
     config = readFileSync(capabilityConfigPath(udid), "utf8");
@@ -293,6 +322,7 @@ async function snapshotCapabilityLaunch(udid: string): Promise<CapabilityLaunchS
   const configPath = (
     await simctl(["spawn", udid, "launchctl", "getenv", CONFIG_VAR], ARMING_TIMEOUT_MS)
   ).trim();
+  if (verifyBoot) await verifyBoot();
   return { config, configPath, insert, startupDylibs };
 }
 
@@ -305,6 +335,7 @@ async function restoreCapabilityLaunch(
   udid: string,
   previous: CapabilityLaunchSnapshot,
   attemptedStartupDylibs: string[],
+  verifyBoot?: () => Promise<unknown>,
 ): Promise<void> {
   writeManagedStartupDylibs(udid, [...previous.startupDylibs, ...attemptedStartupDylibs]);
   if (previous.config === null) {
@@ -313,7 +344,18 @@ async function restoreCapabilityLaunch(
   } else {
     commitCapabilityConfig(udid, previous.config);
   }
+  const verifyRestore = async () => {
+    try {
+      await verifyBoot?.();
+    } catch (cause) {
+      throw new Error(`Skipped launch environment rollback on ${udid}: ${String(cause)}`, {
+        cause,
+      });
+    }
+  };
+  if (verifyBoot) await verifyRestore();
   await restoreLaunchEnvironment(udid, CONFIG_VAR, previous.configPath);
+  if (verifyBoot) await verifyRestore();
   await restoreLaunchEnvironment(udid, INSERT, previous.insert);
   writeManagedStartupDylibs(udid, previous.startupDylibs);
 }
@@ -332,12 +374,14 @@ async function publishLaunchState(
   udid: string,
   state: LaunchState,
   snapshot?: CapabilityLaunchSnapshot,
+  verifyBoot?: () => Promise<unknown>,
 ): Promise<void> {
   const config = renderCapabilityConfig(state);
   assertResidentConfigRetained(udid, config);
   const desiredStartupDylibs = startupDylibs(state.capabilities);
   validateStartupDylibs(desiredStartupDylibs);
-  const previous = snapshot ?? (await snapshotCapabilityLaunch(udid));
+  verifyBoot ??= residentBootVerifier(udid, state);
+  const previous = snapshot ?? (await snapshotCapabilityLaunch(udid, verifyBoot));
   // Running apps' loaders watch the config. Removals go out before arming, so an app launched
   // next cannot load a withdrawn capability. Additions wait until launchd accepts the insert, so
   // a failed update never lets a running app load something rollback cannot take back.
@@ -357,12 +401,13 @@ async function publishLaunchState(
       state.capabilities,
       previous.startupDylibs,
       previous.configPath,
+      verifyBoot,
     );
     if (config !== withdrawnOnly) commitCapabilityConfig(udid, config);
     writeLaunchState(udid, state);
   } catch (error) {
     try {
-      await restoreCapabilityLaunch(udid, previous, desiredStartupDylibs);
+      await restoreCapabilityLaunch(udid, previous, desiredStartupDylibs, verifyBoot);
     } catch (rollbackError) {
       throw new CapabilityRollbackError(
         [error, rollbackError],
@@ -401,9 +446,10 @@ export async function rearmCapabilityLoader(udid: string): Promise<void> {
         "Rebuild serve-sim's native artifacts and try again.",
     );
   }
-  armedHere.add(udid);
   await withLaunchStateLock(udid, async () => {
     const previous = readLaunchState(udid) ?? { launchArgs: [], capabilities: {} };
+    if (previous.capabilities.egressGuard?.resident) assertEgressSessionOwner(udid);
+    armedHere.add(udid);
     await publishLaunchState(udid, {
       ...previous,
       sessionPids: [...new Set([...(previous.sessionPids ?? []), process.pid])],
@@ -541,13 +587,21 @@ export async function removeCapabilityLoader(udid: string): Promise<void> {
 // @ref LLP 0007#dependency-direction — host launch and URL delivery retain one publication lock.
 export async function withAppLaunchState(
   udid: string,
-  bundleId: string,
-  launchArgs: string[],
-  launch: () => Promise<void>,
-  afterLaunch?: () => Promise<void>,
+  {
+    bundleId,
+    launchArgs,
+    residentBoot,
+  }: {
+    bundleId: string;
+    launchArgs: string[];
+    residentBoot?: SimulatorBootIdentity;
+  },
+  launch: (verifyBoot?: () => Promise<unknown>) => Promise<void>,
+  afterLaunch?: (verifyBoot?: () => Promise<unknown>) => Promise<void>,
 ): Promise<void> {
   await withLaunchStateLock(udid, async () => {
     const previous = readLaunchState(udid);
+    const verifyBoot = residentBootVerifier(udid, previous, residentBoot);
     const state: LaunchState = {
       ...previous,
       bundleId,
@@ -562,13 +616,16 @@ export async function withAppLaunchState(
     }
     const hasCapabilities = Object.keys(state.capabilities).length > 0;
     if (hasCapabilities) validateStartupDylibs(startupDylibs(state.capabilities));
-    const previousEnvironment = hasCapabilities ? await snapshotCapabilityLaunch(udid) : undefined;
+    const previousEnvironment = hasCapabilities
+      ? await snapshotCapabilityLaunch(udid, verifyBoot)
+      : undefined;
     const wasArmed = armedHere.has(udid);
+    if (!hasCapabilities && verifyBoot) await verifyBoot();
     try {
       if (hasCapabilities)
         await timeStartup(
           "app.launch.capabilities",
-          () => publishLaunchState(udid, state, previousEnvironment),
+          () => publishLaunchState(udid, state, previousEnvironment, verifyBoot),
           udid,
         );
       else {
@@ -576,7 +633,8 @@ export async function withAppLaunchState(
         writeLaunchState(udid, state);
       }
       // @ref LLP 0003#launching-an-installed-app — set up before the app stops; a failed launch restores the previous state
-      await launch();
+      if (hasCapabilities && verifyBoot) await verifyBoot();
+      await launch(verifyBoot);
     } catch (error) {
       try {
         if (previous) writeLaunchState(udid, previous);
@@ -586,6 +644,7 @@ export async function withAppLaunchState(
             udid,
             previousEnvironment,
             startupDylibs(state.capabilities),
+            verifyBoot,
           );
           if (!wasArmed) armedHere.delete(udid);
         } else if (previousConfig === undefined)
@@ -600,7 +659,7 @@ export async function withAppLaunchState(
       throw error;
     }
     // URL delivery stays in the device lock, after launch succeeds and outside its rollback catch.
-    await afterLaunch?.();
+    await afterLaunch?.(verifyBoot);
   });
 }
 
@@ -806,6 +865,7 @@ async function enableCapabilitiesUnlocked(
 ): Promise<void> {
   if (capabilities.length === 0 && !armSession) return;
   const previous = readLaunchState(udid);
+  if (armSession && previous?.capabilities.egressGuard?.resident) assertEgressSessionOwner(udid);
   assertResidentMetadataPresent(udid);
   if (capabilities.some((capability) => capability.scope === "allProcesses")) {
     throw new Error(

@@ -36,6 +36,7 @@ import {
 } from "./capabilities/runtime/state";
 import { withLaunchStateLock } from "./capabilities/runtime/lock";
 import { ensureStateDir, stateDir } from "./state-paths";
+import { recordDeviceSessionUnlocked } from "./capabilities/runtime/manager";
 import { getDeviceState } from "./device";
 import { BOOT_TIMEOUT_MS, simctl, simctlBootResident } from "./simctl";
 import { simulatorBootIdentitySchema, type ResidentEgressRecord } from "./resident-egress-state";
@@ -518,7 +519,7 @@ async function bootPreparedResidentEgressUnlocked(
   assertActive();
 }
 
-/** One transaction owns preparation, strict boot and policy admission. */
+/** One transaction owns preparation, strict boot, policy admission and session reservation. */
 export async function startResidentEgress(
   udid: string,
   policy: EgressPolicy,
@@ -538,7 +539,11 @@ export async function startResidentEgress(
       assertActive();
       await publishResidentEgressPolicyUnlocked(udid, policy, checked);
       assertActive();
-      return { ...residentEgress(udid)!.resident.boot! };
+      const boot = residentEgress(udid)?.resident.boot;
+      if (!boot) throw new Error("Resident egress admission did not bind a Simulator boot");
+      // Reserve policy ownership, while allowing a separate stream helper to publish its state.
+      recordDeviceSessionUnlocked(udid, { exclusive: false });
+      return boot;
     } catch (error) {
       if (rollback && !bootAttempted) {
         try {
