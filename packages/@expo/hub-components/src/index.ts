@@ -88,6 +88,7 @@ export {
   type ClipboardToastState,
 } from "./dashboard/ClipboardToast";
 export { LocationSection } from "./dashboard/LocationSection";
+export { MicrophoneSection } from "./dashboard/MicrophoneSection";
 export { PermissionsSection } from "./dashboard/PermissionsSection";
 export { EventsSection } from "./dashboard/EventsSection";
 export { LogsSection } from "./dashboard/LogsSection";
