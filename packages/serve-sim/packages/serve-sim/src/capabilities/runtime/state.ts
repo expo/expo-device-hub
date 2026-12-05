@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { parseResidentEgressRecord } from "../../resident-egress-state";
 import type { CapabilityLoadPhase, CapabilityScope } from "./capability";
