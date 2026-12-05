@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { parseResidentEgressRecord } from "../../resident-egress-state";
 import type { CapabilityLoadPhase, CapabilityScope } from "./capability";
@@ -69,36 +69,73 @@ export function ownerIsGone(ownerPid: number | null): boolean {
   }
 }
 
-/** Call under the device lock, before reserving it or shutting it down. */
-export function assertDeviceOwnership(udid: string, ownerPid: number): void {
+function readOwnershipFile(file: string, udid: string): unknown {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`Cannot read ownership for Simulator ${udid}.`, { cause: error });
+  }
+}
+
+function isOwnershipRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isOwnerPid(pid: unknown): pid is number {
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1;
+}
+
+/** Call under the device lock, before reserving it, changing policy or shutting it down. */
+export function assertDeviceOwnership(
+  udid: string,
+  ownerPid: number,
+  operation: "exclusive" | "egressPolicy" = "exclusive",
+): void {
   const launchFile = stateFile(udid);
-  const raw = existsSync(launchFile) ? JSON.parse(readFileSync(launchFile, "utf8")) : {};
+  const saved = readOwnershipFile(launchFile, udid);
+  const raw = saved === undefined ? {} : saved;
   if (
-    !raw ||
-    typeof raw !== "object" ||
-    Array.isArray(raw) ||
+    !isOwnershipRecord(raw) ||
     (raw.sessionPids !== undefined && !Array.isArray(raw.sessionPids)) ||
-    (raw.capabilities !== undefined &&
-      (!raw.capabilities ||
-        typeof raw.capabilities !== "object" ||
-        Array.isArray(raw.capabilities)))
+    (raw.capabilities !== undefined && !isOwnershipRecord(raw.capabilities))
   ) {
     throw new Error(`Cannot read ownership for Simulator ${udid}.`);
   }
-  const previewFile = stateFileForDevice(udid);
-  const preview = existsSync(previewFile)
-    ? JSON.parse(readFileSync(previewFile, "utf8"))
-    : undefined;
-  const owners = [
+  const egress = operation === "egressPolicy";
+  const preview = readOwnershipFile(stateFileForDevice(udid), udid);
+  const capabilities = Object.entries(raw.capabilities ?? {}).flatMap(([key, record]) => {
+    if (!isOwnershipRecord(record)) return [undefined];
+    if (egress && (record.resident !== undefined || record.scope === "allProcesses")) {
+      parseResidentEgressRecord(key, record, launchFile);
+      return [];
+    }
+    return egress && record.ownerPid === null ? [] : [record.ownerPid];
+  });
+  const owners: unknown[] = [
     ...(raw.sessionPids ?? []),
-    ...Object.values(raw.capabilities ?? {}).map((record: any) => record?.ownerPid),
+    ...capabilities,
     ...(raw.exclusivePid === undefined ? [] : [raw.exclusivePid]),
   ];
-  if (preview !== undefined) owners.push(preview?.pid);
-  if (owners.some((pid) => pid !== null && (!Number.isInteger(pid) || pid <= 1)))
+  if (preview !== undefined) owners.push(isOwnershipRecord(preview) ? preview.pid : undefined);
+  if (!owners.every((pid): pid is number | null => (!egress && pid === null) || isOwnerPid(pid)))
     throw new Error(`Cannot read ownership for Simulator ${udid}.`);
-  if (owners.some((pid) => pid !== ownerPid && !ownerIsGone(pid)))
-    throw new Error(`Cannot use Simulator ${udid}: another session still owns it.`);
+  const anotherOwner = owners.some((pid) => {
+    if (pid === ownerPid) return false;
+    if (!egress || pid === null) return !ownerIsGone(pid);
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      throw new Error(`Cannot verify ownership for Simulator ${udid}.`, { cause: error });
+    }
+  });
+  if (anotherOwner && egress)
+    throw new Error(
+      `Resident egress on ${udid} belongs to another session; stop it before changing policy.`,
+    );
+  if (anotherOwner) throw new Error(`Cannot use Simulator ${udid}: another session still owns it.`);
 }
 
 export function readLaunchState(udid: string, retainOwnerPid?: number): LaunchState | null {
