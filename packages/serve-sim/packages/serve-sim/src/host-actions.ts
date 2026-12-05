@@ -30,8 +30,10 @@ import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-app
 import { isSimctlTimeout } from "./simctl";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
-import { UI_OPTIONS } from "./ui-settings";
-import { TIME_ZONE_WRITE_TIMEOUT_MS } from "./time-zone";
+import { UI_OPTIONS, clearSpringBoardZone } from "./ui-settings";
+import { SPRINGBOARD_RESTART_COMMAND_TIMEOUT_MS, TIME_ZONE_WRITE_TIMEOUT_MS } from "./time-zone";
+import { withTimeZoneLock } from "./time-zone-lock";
+import { UiInputError } from "./ui-input-error";
 import { normalizeMacTimeZone } from "./time-zone-database";
 import { TouchCoordinate, TouchGesture } from "./touch-gesture";
 import { cleanupWarningOf } from "./capabilities/clipboard/copy";
@@ -1122,6 +1124,23 @@ async function runHostActionUnqueuedAsync(
       p.udid,
       { deviceName: deviceName?.(p.udid), isSuccessful: (value) => value.exitCode === 0 },
     );
+  }
+  if (action === "springboard.restart") {
+    const p = parseParams(action, params);
+    try {
+      return await withTimeZoneLock(p.udid, async () => {
+        const result = await runInvocation({
+          ...buildInvocation(action, params, binPath),
+          timeoutMs: SPRINGBOARD_RESTART_COMMAND_TIMEOUT_MS,
+        });
+        // Keep the restart and record clear together so a zone write cannot interleave.
+        if (result.exitCode === 0) clearSpringBoardZone(p.udid);
+        return result;
+      });
+    } catch (error) {
+      if (!(error instanceof UiInputError)) throw error;
+      return { exitCode: 1, stdout: "", stderr: error.message };
+    }
   }
   return isProcedureAction(action)
     ? runProcedureAsync(action, params, streamSettings, binPath, deviceName)

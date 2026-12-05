@@ -8,7 +8,12 @@ import WebSocket from "ws";
 import type { HarEntry } from "../capabilities/network-capture/har";
 import { locateMitmdump } from "../capabilities/network-capture/mitm-engine";
 import { simctlSync } from "../simctl";
-import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
+import {
+  LOADER_CLEANUP_HOOK_TIMEOUT_MS,
+  e2eDevice,
+  readInsert,
+  requireE2E,
+} from "./e2e-preconditions";
 import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
@@ -105,6 +110,7 @@ describeOrSkip("network request fixture", () => {
     await Bun.sleep(1_000);
   }, 180_000);
 
+  // Keep time for the five bounded simctl calls after the server stops.
   afterAll(async () => {
     await stopServer();
     try {
@@ -128,7 +134,7 @@ describeOrSkip("network request fixture", () => {
     } finally {
       tempState.restore();
     }
-  }, 180_000);
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS + 180_000);
 
   async function startServer(defaultCapture = false): Promise<void> {
     serverPort = await freePortAsync();
@@ -160,13 +166,14 @@ describeOrSkip("network request fixture", () => {
   }
 
   async function stopServer(): Promise<void> {
-    if (server?.exitCode === null) {
+    if (server?.exitCode === null && server.signalCode === null) {
       server.kill("SIGTERM");
       await new Promise<void>((done) => {
+        // The insert write follows earlier launchctl calls in the same shutdown.
         const timer = setTimeout(() => {
           server?.kill("SIGKILL");
           done();
-        }, 30_000);
+        }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
         server!.on("exit", () => {
           clearTimeout(timer);
           done();

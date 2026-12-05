@@ -8,16 +8,28 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { Box, FoldHorizontal, Image, Laptop, Maximize, SlidersHorizontal } from "lucide-react";
+import {
+  Box,
+  FoldHorizontal,
+  Image,
+  Laptop,
+  Maximize,
+  RotateCw,
+  SlidersHorizontal,
+  TriangleAlert,
+} from "lucide-react";
 import {
   HOST_TIME_ZONE,
+  SPRINGBOARD_RESTART_TIMEOUT_MS,
+  SPRINGBOARD_STALE_KEY,
   TIME_ZONE_WRITE_TIMEOUT_MS,
   supportedTimeZones,
   timeZoneOffsetLabel,
 } from "../../time-zone";
-import { hostUiRequest } from "../../socket/client-control";
+import { hostUiRequest, runHostAction } from "../../socket/client-control";
 import { parseRuntime } from "../utils/grid";
 import { CollapsibleSection } from "./collapsible-section";
+import { Tooltip } from "./tooltip";
 import { Select, type SelectOption } from "./select";
 import { SettingSwitch } from "./setting-switch";
 import { FOLD_POSE_OPTIONS, type HingeControlsProps } from "./hinge-controls";
@@ -43,8 +55,8 @@ export const TEXT_SIZE_CATEGORIES = [
 const TEXT_SIZE_DEBOUNCE_MS = 250;
 /** `getUiStatus` reports an option it could not read as this. */
 const UNREADABLE = "unsupported";
-/** What a zone write changes; other rows can have writes in flight. */
-const ZONE_KEYS = ["time-zone"];
+/** What a zone write or a SpringBoard restart changes; other rows can have writes in flight. */
+const ZONE_KEYS = ["time-zone", SPRINGBOARD_STALE_KEY];
 
 type SettingsState = Record<string, string>;
 
@@ -147,6 +159,45 @@ const TOGGLE_OPTIONS = [
   { key: "reduce-transparency", label: "Reduce Transparency" },
   { key: "voiceover", label: "VoiceOver" },
 ] as const;
+
+const STALE_CLOCK_WARNING =
+  "The status bar clock shows the old zone until SpringBoard restarts. Relaunch an app that did not switch.";
+
+/** After a zone change: a warning, and the restart that updates the status bar clock. */
+export function StaleClockControls({
+  disabled,
+  onRestart,
+}: {
+  disabled: boolean;
+  onRestart: () => void;
+}) {
+  return (
+    <>
+      <Tooltip label={STALE_CLOCK_WARNING} align="right">
+        {/* Focusable, so a keyboard user can open the tooltip too. */}
+        <span
+          tabIndex={0}
+          role="img"
+          aria-label={STALE_CLOCK_WARNING}
+          className="flex h-6 w-6 items-center justify-center rounded text-amber-400 outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+        >
+          <TriangleAlert aria-hidden="true" size={14} strokeWidth={1.75} />
+        </span>
+      </Tooltip>
+      <Tooltip label="Restart SpringBoard" align="right">
+        <button
+          type="button"
+          aria-label="Restart SpringBoard"
+          onClick={onRestart}
+          disabled={disabled}
+          className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-white outline-none enabled:hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-white/40 disabled:cursor-not-allowed"
+        >
+          <RotateCw aria-hidden="true" size={14} strokeWidth={1.75} />
+        </button>
+      </Tooltip>
+    </>
+  );
+}
 
 /**
  * One task in flight at a time, then the latest one queued; the ones in between are dropped.
@@ -798,6 +849,9 @@ function SimulatorSettings({
 }) {
   const [state, setState] = useState<SettingsState | null>(null);
   const [pending, setPending] = useState<string | null>(null);
+  // Apart from `pending`, so another row's write cannot end them.
+  const [restarting, setRestarting] = useState(false);
+  const [zoneWrites, setZoneWrites] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const supported = isIosRuntime(runtime);
 
@@ -846,7 +900,9 @@ function SimulatorSettings({
 
   const apply = useCallback(
     async (option: string, value: string) => {
+      const zone = option === "time-zone";
       setPending(option);
+      if (zone) setZoneWrites((n) => n + 1);
       setError(null);
       setState((s) => (s ? { ...s, [option]: value } : s));
       try {
@@ -858,8 +914,9 @@ function SimulatorSettings({
             ),
           },
         );
-        // Another row's failed write may have re-read the old zone while this write ran.
-        if (option === "time-zone") await refresh(false, ZONE_KEYS);
+        // The server knows whether SpringBoard's clock is now stale, and another row's failed
+        // write may have re-read the old zone while this write ran.
+        if (zone) await refresh(false, ZONE_KEYS);
       } catch (e) {
         setError(e instanceof Error ? e.message : `Failed to set ${option}`);
         // Re-sync from the simulator rather than restoring a snapshot — with
@@ -867,13 +924,32 @@ function SimulatorSettings({
         // successful sets and would yank the control backwards. Awaited, so the
         // queue sends the next pick only after this read and the read cannot undo it.
         // A zone write can run for minutes while other rows write, so it reads only its own keys.
-        await refresh(false, option === "time-zone" ? ZONE_KEYS : undefined);
+        await refresh(false, zone ? ZONE_KEYS : undefined);
       } finally {
         setPending(null);
+        if (zone) setZoneWrites((n) => n - 1);
       }
     },
     [udid, refresh],
   );
+
+  const restartSpringBoard = useCallback(async () => {
+    setRestarting(true);
+    setError(null);
+    try {
+      const result = await runHostAction(
+        "springboard.restart",
+        { udid },
+        { signal: AbortSignal.timeout(SPRINGBOARD_RESTART_TIMEOUT_MS) },
+      );
+      if (result.exitCode !== 0) throw new Error(result.stderr || "Failed to restart SpringBoard");
+      await refresh(false, ZONE_KEYS);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to restart SpringBoard");
+    } finally {
+      setRestarting(false);
+    }
+  }, [udid, refresh]);
 
   // Slider drags and zone picks queue latest-wins, so out-of-order completions cannot leave
   // the simulator on a stale value. Another row's write ends `pending` while a zone write runs.
@@ -964,15 +1040,25 @@ function SimulatorSettings({
             </SettingRow>
 
             <SettingRow icon={I.timeZone} label="Time Zone">
-              <SettingSelect
-                label="Time Zone"
-                value={timeZone}
-                options={zoneChoices}
-                disabled={!ready || pending === "time-zone" || timeZone === UNREADABLE}
-                onChange={applyTimeZone}
-                searchable
-                searchPlaceholder="Search zones…"
-              />
+              <span className="flex min-w-0 items-center gap-0.5">
+                <SettingSelect
+                  label="Time Zone"
+                  value={timeZone}
+                  options={zoneChoices}
+                  disabled={
+                    !ready || pending === "time-zone" || restarting || timeZone === UNREADABLE
+                  }
+                  onChange={applyTimeZone}
+                  searchable
+                  searchPlaceholder="Search zones…"
+                />
+                {shown[SPRINGBOARD_STALE_KEY] === "yes" && (
+                  <StaleClockControls
+                    disabled={!ready || restarting || zoneWrites > 0}
+                    onRestart={() => void restartSpringBoard()}
+                  />
+                )}
+              </span>
             </SettingRow>
 
             {TOGGLE_OPTIONS.map(({ key, label }) => (
