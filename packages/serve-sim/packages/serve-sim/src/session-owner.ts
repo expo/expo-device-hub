@@ -5,7 +5,6 @@ import {
   constants,
   fstatSync,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -25,6 +24,7 @@ import {
   stateFileForDevice,
   type ServeSimDeviceState,
 } from "./state";
+import { ensureStateDir } from "./state-paths";
 import { isLoopbackHost } from "./middleware-utils";
 
 const MAX_MESSAGE_BYTES = 64 * 1024;
@@ -226,7 +226,7 @@ export async function startSessionOwner(
     const { chmodSync } = await import("fs");
     chmodSync(socketPath, 0o600);
     server.on("error", close);
-    mkdirSync(stateDir(), { recursive: true });
+    ensureStateDir();
     const temporary = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     writeFileSync(temporary, metadata, { mode: 0o600, flag: "wx" });
     renameSync(temporary, file);
