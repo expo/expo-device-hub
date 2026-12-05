@@ -250,7 +250,7 @@ describe("MicInjector", () => {
     const start = once.length;
     await clock.advance(1_000);
     expect(once.slice(start).every((packet) => packet.readInt16LE(0) === 7)).toBe(true);
-    expect(injector.status().source).toMatchObject({ kind: "pcm", label: "loop", loop: true });
+    expect(injector.status().source).toMatchObject({ kind: "audio", label: "loop", loop: true });
 
     injector.stop();
     await clock.advance(200);
@@ -321,6 +321,21 @@ describe("MicInjectors", () => {
     expect(injectors.get("emulator-5554")).toBe(injectors.get("emulator-5554"));
     injectors.get("emulator-5556");
     expect(created).toEqual(["emulator-5554", "emulator-5556"]);
+    await injectors.disposeAll();
+  });
+
+  test("delete disposes a serial's injector, and the next get makes a new one", async () => {
+    const injectors = new MicInjectors(
+      (serial) => new MicInjector(serial, { isRecording: async () => false }),
+    );
+    const old = injectors.get("emulator-5554");
+    old.play(Buffer.alloc(4), { label: "old.wav", loop: true });
+    await injectors.delete("emulator-5554");
+    expect(() => old.play(Buffer.alloc(4), { label: "x" })).toThrow("disposed");
+    expect(injectors.status("emulator-5554").source).toEqual({ kind: "silence" });
+    expect(injectors.get("emulator-5554")).not.toBe(old);
+    // Deleting a serial with no injector does nothing.
+    await injectors.delete("emulator-5556");
     await injectors.disposeAll();
   });
 });
