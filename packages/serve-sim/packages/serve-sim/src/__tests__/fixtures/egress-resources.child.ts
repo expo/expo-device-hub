@@ -27,11 +27,11 @@ import { fileURLToPath } from "node:url";
 
 import { dirname, join } from "node:path";
 
-import * as config from "../../capability-config";
+import * as config from "../../capabilities/runtime/config";
 
-import { readLaunchState, writeLaunchState } from "../../launch-state";
+import { readLaunchState, writeLaunchState } from "../../capabilities/runtime/state";
 
-import { releaseLaunchState } from "../../launch-manager";
+import { releaseLaunchState } from "../../capabilities/runtime/manager";
 
 import { useTempStateDir, withShimsAsync } from "../helpers";
 
@@ -89,7 +89,7 @@ mock.module("../../simctl", () => ({
   },
 }));
 
-mock.module("../../capability-config", () => ({
+mock.module("../../capabilities/runtime/config", () => ({
   ...config,
   capabilityLoaderDir: () => source,
   capabilityLoaderPath: (device?: string) => {
@@ -191,7 +191,7 @@ test("transaction cancellation after boot retains exact boot identity and releas
   expect(existsSync(guard.dylib)).toBe(true);
   expect(existsSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!)).toBe(true);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
-  const { withLaunchStateLock } = await import("../../launch-state-lock");
+  const { withLaunchStateLock } = await import("../../capabilities/runtime/lock");
   let acquired = false;
   await withLaunchStateLock(udid, async () => {
     acquired = true;
@@ -319,7 +319,7 @@ for (const shutdown of ["direct", "grid", "owned", "release", "retirement"] as c
     const { shutdownDevice } = await import("../../device");
     const { stopDeviceInProcess, retireDevicesInBackground } =
       await import("../../device-lifecycle");
-    const { releaseSession } = await import("../../launch-manager");
+    const { releaseSession } = await import("../../capabilities/runtime/manager");
     const { writeServeSimState, gridDeviceState, stateFileForDevice } = await import("../../state");
     writeServeSimState(gridDeviceState(udid, 3200, "/"));
     const discovery = readFileSync(stateFileForDevice(udid));

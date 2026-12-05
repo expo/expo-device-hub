@@ -5,7 +5,6 @@ import {
   chmodSync,
   copyFileSync,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmdirSync,
@@ -24,7 +23,7 @@ import {
   renderCapabilityConfig,
   managedStartupDylibs,
   writeManagedStartupDylibs,
-} from "./capability-config";
+} from "./capabilities/runtime/config";
 import {
   canonicalDeviceKey,
   isSimulatorUdid,
@@ -34,9 +33,9 @@ import {
   clearLaunchState,
   type RecordedCapability,
   type SimulatorBootIdentity,
-} from "./launch-state";
-import { withLaunchStateLock } from "./launch-state-lock";
-import { stateDir } from "./state";
+} from "./capabilities/runtime/state";
+import { withLaunchStateLock } from "./capabilities/runtime/lock";
+import { ensureStateDir, stateDir } from "./state-paths";
 import { getDeviceState } from "./device";
 import { BOOT_TIMEOUT_MS, simctl, simctlBootResident } from "./simctl";
 import { simulatorBootIdentitySchema, type ResidentEgressRecord } from "./resident-egress-state";
@@ -363,8 +362,7 @@ async function prepareResidentEgressUnlocked(
   if (await simulatorEgressBoot(udid, packaged))
     throw new Error("Cannot retrofit resident egress into an already-booted Simulator");
   const previous = readLaunchState(udid);
-  mkdirSync(stateDir(), { recursive: true });
-  const directory = mkdtempSync(join(stateDir(), `egress-${udid}-`));
+  const directory = mkdtempSync(join(ensureStateDir(), `egress-${udid}-`));
   const page = join(directory, "policy");
   const owned: string[] = [];
   let recorded = false;
