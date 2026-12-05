@@ -1,4 +1,4 @@
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "child_process";
 import { existsSync } from "fs";
@@ -91,10 +91,8 @@ describeIfSim(`serve-sim malformed HID input (booted sim ${bootedUdid ?? "<skipp
   }, 60_000);
 
   afterAll(() => {
-    try {
-      execFileSync("node", [CLI, "--kill", bootedUdid!], { stdio: "pipe" });
-    } catch {}
-  }, 30_000);
+    execFileSync("node", [CLI, "--kill", bootedUdid!], { stdio: "pipe" });
+  }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
   async function serverAlive(): Promise<boolean> {
     try {

@@ -8,9 +8,13 @@ import {
   formatCapabilityConfig,
   capabilityConfigPath,
   writeManagedStartupDylibs,
-} from "../capability-config";
+} from "../capabilities/runtime/config";
 
-import { readLaunchState, writeLaunchState, type RecordedCapability } from "../launch-state";
+import {
+  readLaunchState,
+  writeLaunchState,
+  type RecordedCapability,
+} from "../capabilities/runtime/state";
 
 import {
   disableCapability,
@@ -21,7 +25,7 @@ import {
   isCapabilityArmed,
   disarmStaleCapabilityLoader,
   armCapabilityLoader,
-} from "../launch-manager";
+} from "../capabilities/runtime/manager";
 
 import { useTempStateDir, withShimsAsync } from "./helpers";
 

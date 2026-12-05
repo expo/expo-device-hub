@@ -22,9 +22,10 @@ import {
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import * as config from "../../capability-config";
-import { readLaunchState, writeLaunchState } from "../../launch-state";
-import { launchApp, releaseLaunchState } from "../../launch-manager";
+import * as config from "../../capabilities/runtime/config";
+import { readLaunchState, writeLaunchState } from "../../capabilities/runtime/state";
+import { releaseLaunchState } from "../../capabilities/runtime/manager";
+import { launchApp } from "../../launch-app";
 import { useTempStateDir, withShimsAsync } from "../helpers";
 
 const work = mkdtempSync(join(tmpdir(), "serve-sim-egress-resources-"));
@@ -66,7 +67,7 @@ mock.module("../../simctl", () => ({
     return originalSimctl(args, options);
   },
 }));
-mock.module("../../capability-config", () => ({
+mock.module("../../capabilities/runtime/config", () => ({
   ...config,
   capabilityLoaderDir: () => source,
   capabilityLoaderPath: (device?: string) => {
@@ -206,7 +207,7 @@ test("transaction cancellation after boot retains exact boot identity and releas
   expect(existsSync(guard.dylib)).toBe(true);
   expect(existsSync(guard.env!.SERVE_SIM_EGRESS_POLICY_FILE!)).toBe(true);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
-  const { withLaunchStateLock } = await import("../../launch-state-lock");
+  const { withLaunchStateLock } = await import("../../capabilities/runtime/lock");
   let acquired = false;
   await withLaunchStateLock(udid, async () => {
     acquired = true;
@@ -334,7 +335,7 @@ for (const shutdown of ["direct", "grid", "owned", "release", "retirement"] as c
     const { shutdownDevice } = await import("../../device");
     const { stopDeviceInProcess, retireDevicesInBackground } =
       await import("../../device-lifecycle");
-    const { releaseSession } = await import("../../launch-manager");
+    const { releaseSession } = await import("../../capabilities/runtime/manager");
     const { writeServeSimState, gridDeviceState, stateFileForDevice } = await import("../../state");
     writeServeSimState(gridDeviceState(udid, 3200, "/"));
     const discovery = readFileSync(stateFileForDevice(udid));
@@ -619,7 +620,7 @@ for (const operation of ["loader arming", "preview app launch"] as const) {
     await prepareResidentEgress(udid, "passthrough");
     writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
     await bootFixture();
-    const { rearmCapabilityLoader } = await import("../../launch-manager");
+    const { rearmCapabilityLoader } = await import("../../capabilities/runtime/manager");
     const log = join(state.dir, "loader-native-calls");
     const configPath = config.capabilityConfigPath(udid);
     const before = readFileSync(configPath);
@@ -656,7 +657,7 @@ fs.writeFileSync(${JSON.stringify(bootFile)}, JSON.stringify({pid:1234,startedAt
   });
 }
 
-test.each(["before approval", "during approval", "no replacement"])(
+test.each(["before approval", "during approval", "missing metadata", "no replacement"])(
   "standalone app.openUrl only uses the enrolled boot (%s)",
   async (when) => {
     const boot = { pid: 1234, startedAt: "1720000000:42" };
@@ -668,6 +669,7 @@ test.each(["before approval", "during approval", "no replacement"])(
     const log = join(state.dir, "open-url-commands");
     writeFileSync(log, "");
     if (when === "before approval") writeFileSync(bootFile, replacement);
+    if (when === "missing metadata") rmSync(join(state.dir, `launch-${udid}.json`));
     await withShimsAsync(
       {
         xcrun: `#!/usr/bin/env node
@@ -693,8 +695,12 @@ if (${when === "during approval"} && args[3] === "defaults") {
           expect(calls).toEqual(["defaults", "openurl"]);
         } else {
           expect(result.exitCode).toBe(1);
-          expect(result.stderr).toContain("Simulator boot changed");
-          expect(calls).toEqual(when === "before approval" ? [] : ["defaults"]);
+          const expectedError =
+            when === "missing metadata"
+              ? "launch metadata is unavailable"
+              : "Simulator boot changed";
+          expect(result.stderr).toContain(expectedError);
+          expect(calls).toEqual(when === "during approval" ? ["defaults"] : []);
         }
       },
     );
@@ -892,7 +898,7 @@ async function ownerFixture(
           socket.destroy();
           rmSync(pauseBoot, { force: true });
         }
-        const { withLaunchStateLock } = await import("../../launch-state-lock");
+        const { withLaunchStateLock } = await import("../../capabilities/runtime/lock");
         await withLaunchStateLock(udid, async () => {});
       },
       configured: () => configured,

@@ -1,5 +1,5 @@
 import { execSync } from "child_process";
-import { validatedAdditionalDylibs } from "./additional-dylibs";
+import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { checkResidentEgressBoot } from "./egress";
 import { assertNoResidentEgress } from "./egress-resources";
 import { BOOT_TIMEOUT_MS, simctl } from "./simctl";

@@ -4,9 +4,13 @@ import { join } from "node:path";
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-import { formatCapabilityConfig, capabilityConfigPath } from "../capability-config";
+import { formatCapabilityConfig, capabilityConfigPath } from "../capabilities/runtime/config";
 
-import { readLaunchState, writeLaunchState, type RecordedCapability } from "../launch-state";
+import {
+  readLaunchState,
+  writeLaunchState,
+  type RecordedCapability,
+} from "../capabilities/runtime/state";
 
 import { useTempStateDir, withShimsAsync } from "./helpers";
 

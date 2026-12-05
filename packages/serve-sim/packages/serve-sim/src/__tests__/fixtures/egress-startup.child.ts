@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { useTempStateDir, withShimsAsync } from "../helpers";
-import { writeLaunchState } from "../../launch-state";
+import { writeLaunchState } from "../../capabilities/runtime/state";
 
 const work = mkdtempSync(join(tmpdir(), "serve-sim-egress-cli-"));
 const udid = "11111111-1111-4111-8111-111111111111";

@@ -322,7 +322,7 @@ test("resident compatibility follows the selected device before consuming adopti
       configured++;
     },
     async ({ socket, secret, identity, claims, adopt }) => {
-      const { writeLaunchState } = await import("../launch-state");
+      const { writeLaunchState } = await import("../capabilities/runtime/state");
       writeLaunchState(selected, {
         launchArgs: [],
         capabilities: {
@@ -370,7 +370,7 @@ test("an enrolled owner refuses a device switch before consuming the claim", asy
       throw new Error("configuration must not run");
     },
     async ({ socket, secret, identity, claims }) => {
-      const { writeLaunchState } = await import("../launch-state");
+      const { writeLaunchState } = await import("../capabilities/runtime/state");
       writeLaunchState(UDID, {
         launchArgs: [],
         capabilities: {

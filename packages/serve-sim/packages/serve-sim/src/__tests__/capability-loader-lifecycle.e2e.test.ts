@@ -4,7 +4,12 @@ import { existsSync, writeFileSync } from "fs";
 import { join } from "path";
 
 import { useTempStateDir } from "./helpers";
-import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
+import {
+  LOADER_CLEANUP_HOOK_TIMEOUT_MS,
+  e2eDevice,
+  readInsert,
+  requireE2E,
+} from "./e2e-preconditions";
 import {
   armCapabilityLoader,
   capabilityConfigPath,
@@ -14,7 +19,7 @@ import {
   removeCapabilityLoader,
   removeCapabilityLoaderSync,
   capabilityLoaderDir,
-} from "../launch-manager";
+} from "../capabilities/runtime/manager";
 
 // The insert is device-wide state, so every test here asserts it is gone again.
 
@@ -62,14 +67,14 @@ afterEach(() => {
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
   restoreInsert();
-});
+}, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
 afterAll(() => {
   if (!ready) return;
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
   restoreInsert();
-});
+}, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
 describe.skipIf(!ready)("capability loader lifecycle", () => {
   test("arming inserts the capability loader device-wide", async () => {
@@ -100,7 +105,7 @@ describe.skipIf(!ready)("capability loader lifecycle", () => {
   test("one idle session can exit without disarming another", async () => {
     const temp = useTempStateDir();
     const sessions: ChildProcess[] = [];
-    const manager = join(import.meta.dir, "../launch-manager.ts");
+    const manager = join(import.meta.dir, "../capabilities/runtime/manager.ts");
     const startSession = async (): Promise<ChildProcess> => {
       const child = spawn(
         process.execPath,
