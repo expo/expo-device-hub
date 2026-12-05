@@ -21,7 +21,17 @@ const addon = "servesim_capture.py";
 const source = resolve(import.meta.dir, "..");
 const version = JSON.parse(readFileSync(resolve(source, "../package.json"), "utf8")).version;
 
-test("capability assets resolve in source, relocated ESM/CJS and a compiled executable", async () => {
+// A fresh Bun process avoids reusing closed resolver-cache descriptors between builds.
+// https://github.com/oven-sh/bun/pull/33102
+function build(...args: string[]): void {
+  const child = spawnSync(process.execPath, ["build", ...args], {
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  expect(child.status, child.stderr).toBe(0);
+}
+
+test("capability assets resolve in source, relocated ESM/CJS and a compiled executable", () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "capability-assets-")));
   const dist = join(directory, "relocated", "dist");
   const work = join(directory, "unrelated-working-directory");
@@ -67,38 +77,20 @@ test("capability assets resolve in source, relocated ESM/CJS and a compiled exec
     writeFileSync(join(override, reader), "override reader");
     run(process.execPath, [fixture], resolve(import.meta.dir, ".."), override);
 
-    const esm = await Bun.build({
-      entrypoints: [fixture],
-      target: "node",
-      format: "esm",
-      outdir: dist,
-      naming: "middleware.js",
-    });
-    expect(esm.success, String(esm.logs)).toBe(true);
+    const esm = join(dist, "middleware.js");
+    build(fixture, "--target=node", "--format=esm", "--outfile", esm);
     writeFileSync(join(dist, "package.json"), JSON.stringify({ type: "module" }));
-    run("node", [join(dist, "middleware.js")], dist);
+    run("node", [esm], dist);
     copyFileSync(
       resolve(import.meta.dir, "../../dist/middleware.cjs"),
       join(dist, "middleware.cjs"),
     );
     run("node", [join(dist, "middleware.cjs")], dist);
 
-    const stage = join(directory, "stage");
-    const staged = await Bun.build({
-      entrypoints: [fixture],
-      target: "bun",
-      format: "esm",
-      outdir: stage,
-      naming: "probe.js",
-    });
-    expect(staged.success, String(staged.logs)).toBe(true);
+    const staged = join(directory, "stage", "probe.js");
+    build(fixture, "--target=bun", "--format=esm", "--outfile", staged);
     const executable = join(dist, "probe");
-    const compiled = spawnSync(
-      process.execPath,
-      ["build", "--compile", join(stage, "probe.js"), "--outfile", executable],
-      { encoding: "utf8", timeout: 20_000 },
-    );
-    expect(compiled.status, compiled.stderr).toBe(0);
+    build("--compile", staged, "--outfile", executable);
     run(executable, [], dist);
   } finally {
     rmSync(directory, { recursive: true, force: true });

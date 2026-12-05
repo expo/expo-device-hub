@@ -128,7 +128,9 @@ for Bun-compiled programs. Compiled modules otherwise resolve beneath `/$bunfs/`
 where the native files are absent. A baseline probe reproduced that existing loader
 lookup failure; using the executable directory fixes it while retaining `dist/`
 and the shipped `Sources/` layout. The asset test exercises source, relocated
-ESM/CJS and two-stage compiled output from an unrelated working directory
+ESM/CJS and two-stage compiled output from an unrelated working directory.
+Each fixture bundle runs in a fresh Bun process to avoid the pinned bundler's
+[file descriptor reuse bug](https://github.com/oven-sh/bun/pull/33102)
 [observed: `src/capabilities/runtime/assets.ts`, `src/__tests__/capability-assets.test.ts`].
 In particular,
 do not import the host's HTTP/WebSocket `src/runtime.ts` just to obtain a path helper
@@ -367,3 +369,36 @@ Exclusive capabilities, including network capture, cannot replace another live
 session's registration; local cleanup preserves a foreign registration. Capture
 keeps its public request queue for cancellation while the registry and runtime
 share the same resource callbacks and launch-state lock.
+
+## Resident startup scope
+
+The loader has a separate `serve_sim_startup_all_processes` entry point for
+libSystem-only resident images. It accepts only `startup\tprocess` records and
+runs before app code in processes outside app containers too. Existing startup
+callbacks and deferred loading still accept only their original app scopes.
+The TypeScript config writer rejects `allProcesses` with deferred or hybrid load
+phases [observed: loader C, `startup-capability.h`, `src/capabilities/runtime/config.ts`].
+
+A resident egress enrollment stays in the existing per-device launch state and
+startup config after ordinary session release. Its mutable policy is separate
+from enrollment: generic capability removal cannot withdraw the record. Later
+helper processes must discover the same page. Older loaders lack the new entry
+point, so a guard using it cannot silently fall back to app-only initialization.
+These source changes do not establish all-process enforcement or a drained
+transition; required admission checks are described in
+[LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)
+[observed: `src/capabilities/runtime/{state,manager}.ts`].
+
+If an inserted resident loader has disappeared, stale-loader cleanup rejects
+under the device lock without changing enrollment, startup config or inserts.
+Startup arming checks for surviving resident config or inserts before choosing
+the ordinary missing-loader path. A resident rearm failure stops startup
+[observed: `armCapabilityLoader`].
+Removing only the missing loader would leave later guard processes without their
+startup callback. This rejection does not repair or validate that boot; assets
+remain until its death is confirmed [observed: `disarmStaleCapabilityLoader` and
+its missing-loader regression fixture].
+
+App-only readers recognize the process-wide token and skip it silently; only the
+all-process startup entry point may activate that record [observed: scope parser
+and host parser regression].

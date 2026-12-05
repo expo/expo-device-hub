@@ -1,13 +1,14 @@
 import { join } from "path";
 import { ensureStateDir } from "../../state-paths";
 import { STATE_LOCK_POLL_MS, withStateLock, withStateLockSync } from "../../state-lock";
+import { canonicalDeviceKey } from "./state";
 
 // Allow time for the holder to build, terminate, and relaunch an app.
 const LOCK_TIMEOUT_MS = 90_000;
 export const LOCK_POLL_MS = STATE_LOCK_POLL_MS;
 
 function lockFile(udid: string): string {
-  return join(ensureStateDir(), `launch-${udid}.lock`);
+  return join(ensureStateDir(), `launch-${canonicalDeviceKey(udid)}.lock`);
 }
 
 const pendingLaunchUpdates = new Set<Promise<unknown>>();

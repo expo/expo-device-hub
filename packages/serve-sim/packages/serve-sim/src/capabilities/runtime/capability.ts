@@ -8,7 +8,7 @@ export interface PreparedCapability {
 }
 
 /** `allApps` includes system apps such as Safari. */
-export type CapabilityScope = "userApps" | "allApps";
+export type CapabilityScope = "userApps" | "allApps" | "allProcesses";
 
 export interface CapabilityContext {
   udid: string;

@@ -2,10 +2,11 @@ import { execSync } from "child_process";
 
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { timeStartup } from "./startup-timing";
-import { simctl } from "./simctl";
+import { BOOT_TIMEOUT_MS, simctl } from "./simctl";
+
+export { BOOT_TIMEOUT_MS } from "./simctl";
 
 const SHUTDOWN_TIMEOUT_MS = 60_000;
-export const BOOT_TIMEOUT_MS = 120_000;
 const CONFIRM_BOOTED_TIMEOUT_MS = 10_000;
 
 /**
