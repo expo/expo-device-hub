@@ -1,0 +1,321 @@
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+import { deviceApiUrl } from "./android-api-url";
+import {
+  androidMicrophoneAudioPath,
+  androidMicrophoneErrorMessage,
+  androidMicrophoneLoopPath,
+  androidMicrophoneReplayPath,
+  applyMicrophoneRead,
+  NO_ANDROID_MICROPHONE,
+  parseAndroidMicrophoneStatus,
+} from "./android-microphone";
+import { startBrowserMicrophoneSession } from "./browser-microphone";
+import { KeyedWriteTracker } from "./keyed-write-tracker";
+import { sessionTokenFetch, type SessionToken } from "./session-token";
+import { type DeviceBrowserMicrophoneState } from "./types";
+
+const MICROPHONE_POLL_MS = 2500;
+const noop = () => {};
+
+interface UseAndroidMicrophoneOptions {
+  active: boolean;
+  baseUrl: string | null;
+  device: string | null;
+  /** Identity of the current connection. A change invalidates in-flight reads and writes. */
+  scope: string;
+  scopeRef: RefObject<string>;
+  /** A gated backend's session token (see `./session-token`). */
+  token?: SessionToken;
+  /** Starts browser capture. Tests replace it. */
+  startSession?: typeof startBrowserMicrophoneSession;
+}
+
+/**
+ * Audio for an Android emulator's microphone: polls serve-emu for the source, changes the
+ * uploaded audio file, and streams this browser's microphone.
+ *
+ * Only one browser capture runs at a time, and it belongs to one connection. A change of the
+ * device, the backend, or the token stops it, so a microphone never stays open for a device
+ * that the user left.
+ */
+export function useAndroidMicrophone({
+  active,
+  baseUrl,
+  device,
+  scope,
+  scopeRef,
+  token = null,
+  startSession = startBrowserMicrophoneSession,
+}: UseAndroidMicrophoneOptions) {
+  const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
+  const connectionScope = `${scope}\0${token ?? ""}`;
+  const connectionScopeRef = useRef(connectionScope);
+  useLayoutEffect(() => {
+    connectionScopeRef.current = connectionScope;
+  }, [connectionScope]);
+  const [microphone, setMicrophone] = useState(NO_ANDROID_MICROPHONE);
+  const [microphonePending, setMicrophonePending] = useState(false);
+  const [microphoneError, setMicrophoneError] = useState<string | null>(null);
+  const [browserMicrophoneState, setBrowserMicrophoneState] =
+    useState<DeviceBrowserMicrophoneState>("idle");
+  const writeTrackerRef = useRef(new KeyedWriteTracker<"microphone">());
+  // Bumped by everything that is newer than a read in flight: a write that starts or ends, a
+  // status from the socket, and a capture that starts or ends. A read that spans a bump is stale.
+  const versionRef = useRef(0);
+  /** The live browser capture. Its identity tells a late callback that it is not current. */
+  const sessionRef = useRef<{ stop: () => void; onClosed?: () => void } | null>(null);
+  /** Reads the status now, in place of a read in flight. */
+  const refreshRef = useRef<() => void>(noop);
+
+  /** Stops browser capture and releases the microphone. False when there was none. */
+  const stopSession = useCallback((refreshAfterClose = false) => {
+    const session = sessionRef.current;
+    if (!session) return false;
+    // Cleared first, so the callbacks that `stop()` makes are not current.
+    sessionRef.current = null;
+    const stopVersion = ++versionRef.current;
+    const expectedConnection = connectionScopeRef.current;
+    if (refreshAfterClose) {
+      session.onClosed = () => {
+        if (
+          versionRef.current === stopVersion &&
+          connectionScopeRef.current === expectedConnection
+        ) {
+          refreshRef.current();
+        }
+      };
+    }
+    session.stop();
+    setBrowserMicrophoneState("idle");
+    if (refreshAfterClose) {
+      // Clear local stream display immediately so UI does not stall on "stream" while WS closes.
+      setMicrophone((current) =>
+        current.status?.source.kind === "stream"
+          ? {
+              ...current,
+              status: { ...current.status, source: { kind: "silence" } },
+            }
+          : current,
+      );
+    }
+    return true;
+  }, []);
+
+  const write = useCallback(
+    (path: string, init: RequestInit, takesMicrophone = false) => {
+      if (
+        !active ||
+        !baseUrl ||
+        scopeRef.current !== scope ||
+        connectionScopeRef.current !== connectionScope
+      ) {
+        return;
+      }
+      const tracker = writeTrackerRef.current;
+      const request = tracker.start("microphone");
+      if (!request) return;
+      // The write takes the device's microphone, so this browser's microphone is released
+      // first. A write that is ignored releases nothing.
+      if (takesMicrophone) stopSession(false);
+      versionRef.current++;
+      const statusUrl = deviceApiUrl(baseUrl, "/api/microphone", device);
+      const isCurrent = () =>
+        tracker.isCurrent(request) &&
+        scopeRef.current === scope &&
+        connectionScopeRef.current === connectionScope;
+      const applyStatus = (payload: unknown, stale = false) => {
+        setMicrophone((current) =>
+          applyMicrophoneRead(current, parseAndroidMicrophoneStatus(payload), stale),
+        );
+      };
+
+      setMicrophoneError(null);
+      setMicrophonePending(true);
+
+      void sessionFetch(deviceApiUrl(baseUrl, path, device), init)
+        .then(async (response) => {
+          const payload: unknown = await response.json().catch(() => null);
+          if (!isCurrent()) return;
+          if (response.ok) {
+            applyStatus(payload);
+            return;
+          }
+          setMicrophoneError(androidMicrophoneErrorMessage(response.status, payload));
+          const versionBeforeRefresh = versionRef.current;
+          const refreshed: unknown = await sessionFetch(statusUrl, { cache: "no-store" })
+            .then((refresh) => (refresh.ok ? refresh.json() : null))
+            .catch(() => null);
+          if (!isCurrent()) return;
+          applyStatus(refreshed, versionBeforeRefresh !== versionRef.current);
+        })
+        .catch(() => {
+          if (!isCurrent()) return;
+          setMicrophoneError("Microphone update failed");
+        })
+        .finally(() => {
+          if (!tracker.finish(request)) return;
+          versionRef.current++;
+          setMicrophonePending(false);
+        });
+    },
+    [active, baseUrl, connectionScope, device, scope, scopeRef, sessionFetch, stopSession],
+  );
+
+  const setMicrophoneAudio = useCallback(
+    (audio: Blob, options?: { loop?: boolean; label?: string }) =>
+      write(
+        androidMicrophoneAudioPath(options),
+        {
+          method: "POST",
+          headers: { "Content-Type": audio.type || "application/octet-stream" },
+          body: audio,
+        },
+        true,
+      ),
+    [write],
+  );
+
+  const setMicrophoneLoop = useCallback(
+    (loop: boolean) => write(androidMicrophoneLoopPath(loop), { method: "PATCH" }),
+    [write],
+  );
+
+  const replayMicrophoneAudio = useCallback(
+    (options?: { loop?: boolean }) =>
+      write(androidMicrophoneReplayPath(options), { method: "POST" }),
+    [write],
+  );
+
+  const clearMicrophoneAudio = useCallback(
+    () => write("/api/microphone/audio", { method: "DELETE" }, true),
+    [write],
+  );
+
+  const startBrowserMicrophone = useCallback(() => {
+    // A callback from an earlier render must not open a microphone for the device it was made for.
+    if (
+      !active ||
+      !baseUrl ||
+      scopeRef.current !== scope ||
+      connectionScopeRef.current !== connectionScope ||
+      sessionRef.current ||
+      writeTrackerRef.current.pending.size > 0
+    ) {
+      return;
+    }
+    const handle: { stop: () => void; onClosed?: () => void } = { stop: noop };
+    const isCurrent = () =>
+      sessionRef.current === handle &&
+      scopeRef.current === scope &&
+      connectionScopeRef.current === connectionScope;
+    sessionRef.current = handle;
+    versionRef.current++;
+    setMicrophoneError(null);
+    setBrowserMicrophoneState("requesting");
+    const session = startSession({
+      baseUrl,
+      device,
+      token,
+      onStreaming: () => {
+        if (isCurrent()) setBrowserMicrophoneState("streaming");
+      },
+      onStatus: (read) => {
+        if (!isCurrent()) return;
+        versionRef.current++;
+        setMicrophone((current) => applyMicrophoneRead(current, read, false));
+      },
+      onError: (message) => {
+        if (isCurrent()) setMicrophoneError(message);
+      },
+      onEnd: ({ error }) => {
+        if (!isCurrent()) return;
+        sessionRef.current = null;
+        versionRef.current++;
+        setBrowserMicrophoneState("idle");
+        if (error) setMicrophoneError(error);
+        refreshRef.current();
+      },
+      onClosed: () => {
+        handle.onClosed?.();
+      },
+    });
+    handle.stop = () => session.stop();
+  }, [active, baseUrl, connectionScope, device, scope, scopeRef, startSession, token]);
+
+  const stopBrowserMicrophone = useCallback(() => {
+    stopSession(true);
+  }, [stopSession]);
+
+  useEffect(() => {
+    const tracker = writeTrackerRef.current;
+    tracker.reset();
+    versionRef.current++;
+    setMicrophonePending(false);
+    setMicrophone(NO_ANDROID_MICROPHONE);
+    setMicrophoneError(null);
+    setBrowserMicrophoneState("idle");
+    if (!active || !baseUrl) {
+      return;
+    }
+
+    let cancelled = false;
+    let controller: AbortController | null = null;
+    const url = deviceApiUrl(baseUrl, "/api/microphone", device);
+
+    const poll = async (replace: boolean) => {
+      if (cancelled) return;
+      if (controller) {
+        if (!replace) return;
+        controller.abort();
+      }
+      const own = new AbortController();
+      controller = own;
+      const versionAtStart = versionRef.current;
+      try {
+        const response = await sessionFetch(url, { cache: "no-store", signal: own.signal });
+        const read = response.ok ? parseAndroidMicrophoneStatus(await response.json()) : null;
+        if (cancelled || controller !== own || scopeRef.current !== scope) return;
+        const stale = versionAtStart !== versionRef.current || tracker.pending.size > 0;
+        setMicrophone((current) => applyMicrophoneRead(current, read, stale));
+      } catch {
+      } finally {
+        if (controller === own) controller = null;
+      }
+    };
+
+    refreshRef.current = () => void poll(true);
+    void poll(false);
+    const timer = setInterval(() => void poll(false), MICROPHONE_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      controller?.abort();
+      refreshRef.current = noop;
+      tracker.reset();
+      stopSession();
+    };
+  }, [active, baseUrl, device, scope, scopeRef, sessionFetch, stopSession, token]);
+
+  return {
+    microphone: microphone.status,
+    microphoneSupported: microphone.supported,
+    microphonePending,
+    microphoneError,
+    browserMicrophoneState,
+    setMicrophoneAudio,
+    setMicrophoneLoop,
+    replayMicrophoneAudio,
+    clearMicrophoneAudio,
+    startBrowserMicrophone,
+    stopBrowserMicrophone,
+  };
+}
