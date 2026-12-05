@@ -7,7 +7,7 @@ import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
 
-import { CAPTURE_FIELDS } from "./capture/fields";
+import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
 
 import {
   type HostActionResult,
@@ -26,15 +26,15 @@ import {
   captureScreenshotAsync,
   newScreenshotName,
 } from "./screenshot-store";
-import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-manager";
+import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-app";
 import { isSimctlTimeout } from "./simctl";
 import { stateDir } from "./state";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
 import { UI_OPTIONS } from "./ui-settings";
 import { TouchCoordinate, TouchGesture } from "./touch-gesture";
-import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./sim-pasteboard";
-import { cleanupWarningOf } from "./sim-pasteboard-copy";
+import { cleanupWarningOf } from "./capabilities/clipboard/copy";
+import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./capabilities/clipboard/pasteboard";
 import type { StreamSettings } from "./stream-settings";
 import {
   UploadChunk,
@@ -823,7 +823,7 @@ async function runProcedureAsync(
       const p = parseParams(action, raw);
       try {
         if (action === "clipboard.read") {
-          const { readSimPasteboardResult } = await import("./sim-pasteboard-reader");
+          const { readSimPasteboardResult } = await import("./capabilities/clipboard/reader");
           return ok(JSON.stringify(await readSimPasteboardResult(p.udid)));
         }
         if (action === "clipboard.write") {
@@ -932,7 +932,7 @@ async function runProcedureAsync(
     }
     case "capture.reboot": {
       const p = parseParams(action, raw);
-      const { rebootWithCapture } = await import("./capture");
+      const { rebootWithCapture } = await import("./capabilities/network-capture");
       try {
         const meta = p.fields
           ? await rebootWithCapture(p.udid, p.enabled, {}, p.fields)
@@ -956,7 +956,7 @@ async function runProcedureAsync(
     }
     case "capture.enable": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       try {
         const meta = await captureRuntime.enableForDevice(p.udid, p.fields);
         captureRuntime.setDeviceCaptureEnabled(p.udid, true);
@@ -971,7 +971,7 @@ async function runProcedureAsync(
     }
     case "capture.fields": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       const meta = captureRuntime.setFieldsForDevice(p.udid, p.fields);
       if (!meta) {
         // The device's meta tells a caller that capture is off, not that the change failed.
@@ -985,7 +985,7 @@ async function runProcedureAsync(
     }
     case "capture.clear": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       if (!captureRuntime.clearForDevice(p.udid)) {
         return { stdout: "", stderr: "No capture session for this device.", exitCode: 1 };
       }
@@ -993,7 +993,7 @@ async function runProcedureAsync(
     }
     case "capture.body": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       const store = captureRuntime.storeFor(p.udid);
       const body = store?.body(p.id);
       if (body) return ok(JSON.stringify(body));

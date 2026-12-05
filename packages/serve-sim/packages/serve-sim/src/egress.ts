@@ -1,6 +1,10 @@
-import type { CapabilityDefinition, CapabilityOverrides } from "./capabilities";
-import { withLaunchStateLock } from "./launch-state-lock";
-import { EgressOwnershipError, readLaunchState, type SimulatorBootIdentity } from "./launch-state";
+import type { CapabilityDefinition, CapabilityOverrides } from "./capabilities/runtime/capability";
+import { withLaunchStateLock } from "./capabilities/runtime/lock";
+import {
+  EgressOwnershipError,
+  readLaunchState,
+  type SimulatorBootIdentity,
+} from "./capabilities/runtime/state";
 import type { ResidentEgressRecord } from "./resident-egress-state";
 import {
   assertEgressSessionOwner,

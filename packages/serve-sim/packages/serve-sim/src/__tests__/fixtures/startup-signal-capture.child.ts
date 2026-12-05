@@ -40,8 +40,8 @@ mock.module("../../simctl", () => ({
 }));
 const simulatorHost = await import("../../simulator-host");
 mock.module("../../simulator-host", () => ({ ...simulatorHost, openSimulatorHost: () => {} }));
-const launchManager = await import("../../launch-manager");
-mock.module("../../launch-manager", () => ({
+const launchManager = await import("../../capabilities/runtime/manager");
+mock.module("../../capabilities/runtime/manager", () => ({
   ...launchManager,
   applyDefaultCapabilities: async () => {},
   disarmStaleCapabilityLoader: async () => {},
@@ -60,8 +60,8 @@ mock.module("../../launch-manager", () => ({
     armed = false;
   },
 }));
-const { captureReapersForTest } = await import("../../capture/mitm-engine");
-const { captureRuntime } = await import("../../capture/runtime");
+const { captureReapersForTest } = await import("../../capabilities/network-capture/mitm-engine");
+const { captureRuntime } = await import("../../capabilities/network-capture/runtime");
 const captureMetaForOriginal = captureRuntime.metaFor;
 spyOn(captureRuntime, "metaFor").mockImplementation(
   (udid: string) =>

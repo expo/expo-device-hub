@@ -3,7 +3,7 @@ import * as sessions from "../../device-session";
 import * as simctl from "../../simctl";
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { writeLaunchState } from "../../launch-state";
+import { writeLaunchState } from "../../capabilities/runtime/state";
 import { useTempStateDir } from "../helpers";
 
 test("resident grid shutdown rejects before closing capture or running a command", async () => {

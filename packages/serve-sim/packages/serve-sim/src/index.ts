@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { isSimulatorUdid, type SimulatorBootIdentity } from "./launch-state";
+import { isSimulatorUdid, type SimulatorBootIdentity } from "./capabilities/runtime/state";
 import {
   checkResidentEgressBoot,
   egressGuardCapability,
@@ -17,8 +17,8 @@ import {
 } from "./recording-timeouts";
 import { timeStartup } from "./startup-timing";
 import { SingleDevicePolicy } from "./single-device";
-import { captureRuntime } from "./capture/runtime";
-import { rebootedWithCaptureSince } from "./capture/reboot";
+import { captureRuntime } from "./capabilities/network-capture";
+import { rebootedWithCaptureSince } from "./capabilities/network-capture";
 import { Command, InvalidArgumentError } from "commander";
 import { execFileSync, execSync, spawn as nodeSpawn, type ChildProcess } from "child_process";
 import {
@@ -52,6 +52,7 @@ import {
   type StreamSettings,
   type WebRtcIceServer,
 } from "./state";
+import { ensureStateDir } from "./state-paths";
 import { textToKeyEvents, UnsupportedCharacterError, sendKeyEventsToWs } from "./text-to-keys";
 import { logBufferCache } from "./log-buffer";
 import { foregroundTracker } from "./foreground-tracker";
@@ -60,7 +61,7 @@ import { dirnameOf, sleepSync, isPortFree, servePreview } from "./runtime";
 import { isLoopbackHost } from "./middleware-utils";
 import { runRecordingShutdown, runShutdownSteps } from "./shutdown-budget";
 import { launchAppAsync } from "./launch-app";
-import { validatedAdditionalDylibs } from "./additional-dylibs";
+import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { simctl, BOOT_TIMEOUT_MS } from "./simctl";
 import {
   assertKnownCapabilities,
@@ -80,18 +81,18 @@ import {
   reserveDeviceSession,
   stopLaunchSession,
   waitForLaunchUpdates,
-} from "./launch-manager";
-import { LaunchStateLockTimeoutError, withLaunchStateLock } from "./launch-state-lock";
+} from "./capabilities/runtime/manager";
+import { LaunchStateLockTimeoutError, withLaunchStateLock } from "./capabilities/runtime/lock";
 import { assertNoResidentEgress } from "./egress-resources";
-import { parseCaptureFields } from "./capture/fields";
-import { parseCaptureProxy } from "./capture/upstream";
+import { parseCaptureFields } from "./capabilities/network-capture";
+import { parseCaptureProxy } from "./capabilities/network-capture";
 import { killOwnListeners } from "./ports";
 import { bootDevice, findBootedDevice, resolveDevice, resolveDeviceMatches } from "./device";
 import { openSimulatorHost } from "./simulator-host";
 import { installAppInvocation, redactHostPaths, runInvocation } from "./host-actions-utils";
 import { prepareAppInstall } from "./app-install-worker";
 import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
-import { clipboardCapability } from "./sim-pasteboard-reader";
+import { clipboardCapability } from "./capabilities/clipboard";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -125,7 +126,7 @@ import {
   startDeviceSession,
 } from "./device-session";
 import { recordingShutdownGraceMs, stopForStreamReplacement, stopProcess } from "./stop-process";
-import { captureHarPaths, followCaptureHar } from "./capture";
+import { captureHarPaths, followCaptureHar } from "./capabilities/network-capture";
 
 // Budget for capture teardown and capability disarming together.
 const SHUTDOWN_TIMEOUT_MS = 20_000;
@@ -175,10 +176,6 @@ async function replaceHelper(state: ServerState): Promise<void> {
 }
 
 type StreamRuntimeOptions = StreamSettings;
-function ensureStateDir() {
-  mkdirSync(stateDir(), { recursive: true });
-}
-
 function readState(udid?: string): ServerState | null {
   if (udid) {
     return readStateFile(stateFileForDevice(udid));
@@ -315,7 +312,6 @@ function readAllStates(): ServerState[] {
 }
 
 function writeState(state: ServerState) {
-  ensureStateDir();
   writeServeSimState(state);
   debugState("wrote state pid=%d device=%s port=%d", state.pid, state.device, state.port);
 }
@@ -1264,7 +1260,8 @@ function recordInjectedBundle(udid: string, bundleId: string, helperPid: number)
   const existing = readInjectedBundles(udid);
   const bundleIds = existing.includes(bundleId) ? existing : [...existing, bundleId];
   const next = { helperPid, bundleIds };
-  mkdirSync(simcamStateDir(), { recursive: true });
+  ensureStateDir();
+  mkdirSync(simcamStateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(helperBundlesFile(udid), JSON.stringify(next));
 }
 
@@ -1285,7 +1282,8 @@ function spawnCameraHelper(args: {
   height?: number;
 }): number {
   const camDir = simcamStateDir();
-  mkdirSync(camDir, { recursive: true });
+  ensureStateDir();
+  mkdirSync(camDir, { recursive: true, mode: 0o700 });
   const logPath = join(camDir, `${args.udid}.log`);
   const out = openSync(logPath, "a");
   const argv = ["--shm", args.shmName, "--socket", args.socketPath, "--source", args.source];
@@ -1731,6 +1729,7 @@ Examples:
   }
 
   try {
+    ensureStateDir();
     assertNoResidentEgress(udid, "Camera app launch");
     let dylib = forceBuild ? null : locateCameraDylib();
     if (!dylib) {
@@ -1867,7 +1866,9 @@ function resolveTargetDevices(devices: string[]): string[] {
 
 // One per process: the starter remembers the devices whose capture start failed here, so the
 // preview's second call does not repeat a failed start (see createCaptureStarter).
-let captureStarter: ReturnType<(typeof import("./capture"))["createCaptureStarter"]> | undefined;
+let captureStarter:
+  | ReturnType<(typeof import("./capabilities/network-capture"))["createCaptureStarter"]>
+  | undefined;
 
 /**
  * Whether startup can publish the default capabilities and arm the loader in one step: no
@@ -1895,7 +1896,7 @@ async function startNetworkCapture(
   quiet: boolean,
   verifyBoot?: (udid: string) => Promise<unknown>,
 ): Promise<void> {
-  const capture = await import("./capture");
+  const capture = await import("./capabilities/network-capture");
   if (verifyBoot) for (const udid of udids) await verifyBoot(udid);
   if (sessionStopping) return;
   capture.captureRuntime.setFields(capture.resolveCaptureFields(fields));
@@ -2023,7 +2024,10 @@ async function serve(
     return failStartup(startupErrorMessage(error));
   }
 
-  const capture = await timeStartup("capture-module", () => import("./capture"));
+  const capture = await timeStartup(
+    "capture-module",
+    () => import("./capabilities/network-capture"),
+  );
   // The panel can turn capture on too, so a public preview without the token gate refuses it there
   // as well as for --network-capture.
   capture.captureRuntime.refuseCapture(publicCaptureRefusal(host, !!options.requireToken));
@@ -2405,6 +2409,7 @@ async function serve(
         const cleanupConfirmed = recordingsFinished && !backgroundFailure;
         if (!cleanupConfirmed) {
           try {
+            ensureStateDir();
             writeFileSync(
               recordingShutdownFailureFile(process.pid),
               JSON.stringify({
@@ -3084,7 +3089,7 @@ Examples:
     let captureStopping: Promise<void> | null = null;
     const stopNetworkCapture = (): Promise<void> => {
       captureStopping ??= (async () => {
-        const capture = await import("./capture");
+        const capture = await import("./capabilities/network-capture");
         await capture.captureRuntime.disableAll();
       })();
       return captureStopping;
@@ -3186,7 +3191,7 @@ Examples:
         }
         // Set before any capability is applied: `--enable networkCapture` starts capture here, before
         // serve() runs. The flag check above already refuses it; this keeps the runtime in step.
-        (await import("./capture")).captureRuntime.refuseCapture(
+        (await import("./capabilities/network-capture")).captureRuntime.refuseCapture(
           publicCaptureRefusal(opts.host, !!opts.requireToken),
         );
         await startNetworkCapture(
