@@ -727,9 +727,31 @@ barrier reports failure instead of success for input still waiting in the queue.
 Each simulator setting in the sidebar has a read action and a write action on
 `/exec-ws`: `<setting>.get` with `{udid}` and `<setting>.set` with `{udid, value}`,
 for `hardwareKeyboard`, `reduceMotion`, `increaseContrast`, `reduceTransparency`,
-`voiceover`, `liquidGlass`, `colorFilter`, `textSize` and `showBorders`. Values are
+`voiceover`, `liquidGlass`, `colorFilter`, `textSize`, `showBorders` and `timeZone`. Values are
 the canonical values of `serve-sim ui` (`UI_OPTIONS` in `src/ui-settings.ts`),
-plus `increment` and `decrement` for `textSize`; aliases are refused. `settings.status` returns every setting as JSON.
+plus `increment` and `decrement` for `textSize`; aliases are refused. `timeZone` takes what
+`serve-sim ui time-zone` takes, its aliases and any letter case included: `host`, `UTC`, or an
+IANA name such as `Europe/Berlin` that the Mac's tz database has; ICU also accepts
+legacy IDs such as `BST` and `SystemV/EST5`, which are refused. The name ICU resolves it to is
+set, because the canonical name depends on the ICU version. A simulator booted with
+`SIMCTL_CHILD_TZ` keeps that zone while launchd has no `TZ`: `timeZone.get` reports it, and
+`timeZone.set` to `host` is refused with a message that names it, because only a reboot without
+`SIMCTL_CHILD_TZ` clears it. Another zone can still be set. A device name passed to the
+time-zone CLI must identify one booted Simulator. Zone writes to one Simulator use a per-UDID
+macOS file lock shared across serve-sim state directories. The kernel releases the lock when
+the writer exits. Contention retries nonblocking descriptor-lock attempts every 250 ms against
+a monotonic deadline; waiting does not spin in `lockf`. A competing writer waits up to 30 s for
+the lock, then asks the caller to try again [observed: `src/time-zone-lock.ts`,
+`withTimeZoneLock`; `src/time-zone.ts`,
+`TIME_ZONE_LOCK_WAIT_MS`]. When simctl cannot read the boot `TZ`,
+or reads one, `host` puts the earlier zone back and fails; when that zone cannot be put back, the
+error says so, and names the boot `TZ` when one was read.
+`timeZone.set` has its own execution deadline of three minutes, or the configured action deadline
+when that is longer. A zone write, its rollback included, can take 150 s: 30 s for the zone lock and
+up to 4 simctl spawns of 30 s each. The other 30 s is for the CLI to start. A kill before the
+rollback would leave launchd's `TZ` changed [observed: `src/time-zone.ts`,
+`TIME_ZONE_WRITE_TIMEOUT_MS`].
+`settings.status` returns every setting as JSON.
 
 - `softwareKeyboard.toggle`: `{udid}`. Shows or hides the on-screen keyboard, like ⌘K.
 - `memoryWarning`: `{udid}`. Sends a memory warning to the device.

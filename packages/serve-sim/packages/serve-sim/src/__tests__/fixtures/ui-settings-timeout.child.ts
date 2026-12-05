@@ -7,6 +7,7 @@ const childProcess = await import("child_process");
 const realExecFile = childProcess.execFile;
 const fileSystem = { ...(await import("fs")) };
 const timeouts: number[] = [];
+const calls: string[][] = [];
 let hanging = true;
 let keyboardUpdates = 0;
 
@@ -19,6 +20,7 @@ mock.module("child_process", () => ({
     callback: (error: Error | null, stdout: string, stderr: string) => void,
   ) {
     timeouts.push(options.timeout ?? 0);
+    calls.push([file, ...args]);
     // Exercise a real subprocess timeout without spending 30 seconds per backend.
     return realExecFile(
       hanging ? file : "/bin/sh",
@@ -47,6 +49,7 @@ const { getUiOption, setUiOption } = await import("../../ui-settings");
 
 beforeEach(() => {
   timeouts.length = 0;
+  calls.length = 0;
   hanging = true;
   keyboardUpdates = 0;
 });
@@ -66,14 +69,24 @@ test("a boot-session timeout leaves the setting unchanged and releases its lock"
   expect(keyboardUpdates).toBe(1);
 });
 
-test.each(["appearance", "reduce-motion"])("bounds the %s read", async (option) => {
+const LAUNCHCTL = ["xcrun", "simctl", "spawn", "FAKE-DEVICE", "launchctl"];
+
+test.each(["appearance", "reduce-motion", "time-zone"])("bounds the %s read", async (option) => {
   await expect(getUiOption("FAKE-DEVICE", option)).rejects.toThrow("did not finish within 30 s");
   expect(timeouts).toEqual([30_000]);
+  if (option === "time-zone") expect(calls).toEqual([[...LAUNCHCTL, "getenv", "TZ"]]);
 });
 
-test.each(["appearance", "reduce-motion"])("bounds the %s write", async (option) => {
-  await expect(
-    setUiOption("FAKE-DEVICE", option, option === "appearance" ? "dark" : "on"),
-  ).rejects.toThrow("did not finish within 30 s");
+const WRITES: Record<string, string> = {
+  appearance: "dark",
+  "reduce-motion": "on",
+  "time-zone": "UTC",
+};
+
+test.each(Object.keys(WRITES))("bounds the %s write", async (option) => {
+  await expect(setUiOption("FAKE-DEVICE", option, WRITES[option]!)).rejects.toThrow(
+    "did not finish within 30 s",
+  );
   expect(timeouts).toEqual([30_000]);
+  if (option === "time-zone") expect(calls).toEqual([[...LAUNCHCTL, "setenv", "TZ", "UTC"]]);
 });
