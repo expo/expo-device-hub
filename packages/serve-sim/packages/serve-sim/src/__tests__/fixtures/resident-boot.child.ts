@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { capabilityConfigPath, formatCapabilityConfig } from "../../capability-config";
-import { armCapabilityLoader } from "../../launch-manager";
-import { writeLaunchState } from "../../launch-state";
+import { capabilityConfigPath, formatCapabilityConfig } from "../../capabilities/runtime/config";
+import { armCapabilityLoader } from "../../capabilities/runtime/manager";
+import { writeLaunchState } from "../../capabilities/runtime/state";
 import type { ResidentEgressRecord } from "../../resident-egress-state";
 import { simctlRaw, simctlSync } from "../../simctl";
 import { useTempStateDir } from "../helpers";

@@ -1,5 +1,20 @@
 # expo-device-hub
 
+## 0.26.2
+
+### Patch Changes
+
+- 78a7a5a: Keep Android permission reads and changes in order after lost replies.
+- 69d7e13: Include Pixel Fold and Pixel Pro Fold phones, Small Phone, Medium Phone, Pixel Tablet, Small Tablet, and Medium Tablet in supported Android devices and new-device choices.
+- 103c740: Taps and swipes on an Android emulator in gRPC screenshot mode now land where they are aimed when the emulator is turned while the app stays upright, such as the home screen, and when an orientation lock turns the screen while the emulator stays upright. With gRPC input, touches on a turned emulator also no longer land a quarter turn away in apps that rotate with it.
+- 3032808: Add iOS app permission controls with native service readback.
+- 775823e: Remove Node's module-type warning from Simulator control output in Device Hub.
+- c115309: Apply Simulator permission changes through native services and read back their state.
+- cbaf180: Keep Simulator permission requests ordered across reconnects and reject writes that wait too long to start.
+- 7968ab9: Ship the native Simulator permission helper with Device Hub.
+- 31bf20c: Read back permission updates in order and keep Retry available after failures.
+- d3de1da: Fit the dashboard to the visible page on tablets. In iPad Safari and in Chrome on Android tablets, the end of the sidebar and the device controls no longer go below the bottom edge.
+
 ## 0.26.1
 
 ### Patch Changes
