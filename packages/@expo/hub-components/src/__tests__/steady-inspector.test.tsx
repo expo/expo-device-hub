@@ -12,6 +12,7 @@ import {
   SETTINGS_UNAVAILABLE_REASON,
 } from "../dashboard/DeviceOptionsSection";
 import { InspectorSections, SECTION_UNAVAILABLE_NOTE } from "../dashboard/InspectorSections";
+import { MicrophoneSection } from "../dashboard/MicrophoneSection";
 import {
   STREAM_SETTING_UNKNOWN_REASON,
   StreamOptionsSection,
@@ -300,12 +301,132 @@ describe("InspectorSections", () => {
       "Device options",
       "Stream options",
       "Camera",
+      "Microphone",
       "Accessibility",
       "Location",
       "Permissions",
       "Events",
       "Logs",
     ]);
+  });
+
+  describe("Microphone", () => {
+    const PIXEL: Device = { ...IPHONE, id: "pixel", name: "Pixel 10 Pro", platform: "android" };
+    const ANDROID_CONNECTING = {
+      ...CONNECTING,
+      platform: "android",
+      microphone: null,
+      microphonePending: false,
+      microphoneError: null,
+      browserMicrophoneState: "idle",
+    } as DeviceClient;
+    /** An emulator that reported that it takes injected audio. */
+    const ANDROID_STREAMING = {
+      ...STREAMING,
+      platform: "android",
+      capabilities: { ...STREAMING.capabilities, microphone: true },
+      microphone: {
+        supported: true,
+        stream: "waiting",
+        source: { kind: "silence" },
+        lastError: null,
+      },
+      microphonePending: false,
+      microphoneError: null,
+      browserMicrophoneState: "idle",
+    } as unknown as DeviceClient;
+    const titles = () =>
+      renderer!.root.findAllByType(CollapsibleSection).map((node) => node.props.title as string);
+    const microphone = () =>
+      renderer!.root.find(
+        (node) => node.type === CollapsibleSection && node.props.title === "Microphone",
+      );
+    /** The rendered Microphone section, as text. */
+    const microphoneMarkup = () =>
+      JSON.stringify(
+        [renderer!.toJSON()]
+          .flat()
+          .find((node) => typeof node === "object" && node?.props["aria-label"] === "Microphone"),
+      );
+
+    test("an Android device has it between Camera and Accessibility, and an iOS device does not", () => {
+      const android = sectionTitles(
+        renderToStaticMarkup(<InspectorSections client={ANDROID_STREAMING} device={PIXEL} />),
+      );
+      expect(android.slice(android.indexOf("Camera"), android.indexOf("Camera") + 3)).toEqual([
+        "Camera",
+        "Microphone",
+        "Accessibility",
+      ]);
+
+      for (const client of [CONNECTING, STREAMING]) {
+        expect(
+          sectionTitles(
+            renderToStaticMarkup(<InspectorSections client={client} device={IPHONE} />),
+          ),
+        ).not.toContain("Microphone");
+      }
+    });
+
+    test("a physical device keeps the section, which says that it is not available", async () => {
+      const phone: Device = { ...PIXEL, id: "phone", physical: true };
+      const client = {
+        ...ANDROID_STREAMING,
+        capabilities: { ...ANDROID_STREAMING.capabilities, microphone: false },
+        microphone: null,
+      } as DeviceClient;
+      await act(async () => {
+        renderer = create(<InspectorSections client={client} device={phone} />);
+      });
+
+      expect(titles()).toContain("Microphone");
+      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(0);
+      await act(async () => microphone().props.onOpenChange(true));
+      expect(microphoneMarkup()).toContain(SECTION_UNAVAILABLE_NOTE);
+      expect(microphoneMarkup()).not.toContain("Use browser mic");
+    });
+
+    test("keeps its place and stays open while the device reconnects", async () => {
+      await act(async () => {
+        renderer = create(<InspectorSections client={ANDROID_STREAMING} device={PIXEL} />);
+      });
+      const streaming = titles();
+      await act(async () => microphone().props.onOpenChange(true));
+      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(1);
+      expect(microphoneMarkup()).toContain("Use browser mic");
+
+      // A reconnect: the client reports no capabilities and no microphone status.
+      await act(async () =>
+        renderer!.update(<InspectorSections client={ANDROID_CONNECTING} device={PIXEL} />),
+      );
+      expect(titles()).toEqual(streaming);
+      expect(microphone().props.open).toBe(true);
+      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(1);
+      expect(microphoneMarkup()).toContain("Reading microphone…");
+
+      await act(async () =>
+        renderer!.update(<InspectorSections client={ANDROID_STREAMING} device={PIXEL} />),
+      );
+      expect(titles()).toEqual(streaming);
+      expect(microphone().props.open).toBe(true);
+      expect(microphoneMarkup()).toContain("Use browser mic");
+    });
+
+    test("switching from a virtual emulator to a physical phone does not inherit microphone guess", async () => {
+      const phone: Device = { ...PIXEL, id: "phone-1", physical: true };
+      await act(async () => {
+        renderer = create(<InspectorSections client={ANDROID_STREAMING} device={PIXEL} />);
+      });
+      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(1);
+
+      // Switching to a connecting physical phone must not borrow the virtual emulator's capability.
+      await act(async () =>
+        renderer!.update(<InspectorSections client={ANDROID_CONNECTING} device={phone} />),
+      );
+      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(0);
+      await act(async () => microphone().props.onOpenChange(true));
+      expect(microphoneMarkup()).toContain(SECTION_UNAVAILABLE_NOTE);
+    });
   });
 
   test("a section whose capability is absent says so in place of its controls", async () => {
@@ -373,7 +494,9 @@ describe("InspectorSections", () => {
           ...STREAMING.capabilities,
           location: { clear: true },
           clipboard: { paste: true, copy: true },
+          microphone: true,
         },
+        microphone: null,
       } as DeviceClient;
       await act(async () => {
         renderer = create(<InspectorSections client={client} device={IPHONE} />);
