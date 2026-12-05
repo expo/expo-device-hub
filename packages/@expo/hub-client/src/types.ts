@@ -350,6 +350,52 @@ export interface DeviceCameraStatus {
   feeds: readonly DeviceCameraFeed[];
 }
 
+/**
+ * The state of the backend's audio call into the emulator. `waiting` means no app records yet,
+ * `starting` means the call opens, and `streaming` means the app receives the source.
+ */
+export type DeviceMicrophoneStreamState = "idle" | "waiting" | "starting" | "streaming";
+
+/** What an Android emulator's microphone plays. */
+export type DeviceMicrophoneSource =
+  | { kind: "silence" }
+  | {
+      /** An uploaded audio file. A file that does not loop stays loaded at its end. */
+      kind: "audio";
+      label: string;
+      loop: boolean;
+      positionMs: number;
+      durationMs: number;
+      /** True when a file that does not loop reached its end. `replayMicrophoneAudio` plays it again. */
+      finished: boolean;
+    }
+  | {
+      /** Live audio, for example from this browser's microphone. */
+      kind: "stream";
+      label: string;
+      /** The sample rate of the audio that the source sends, in Hz. */
+      sampleRate: number;
+      bufferedMs: number;
+      /** Audio that the backend dropped because it came faster than the emulator read it. */
+      droppedMs: number;
+    };
+
+/** Audio that the backend injects into an Android emulator's microphone. */
+export interface DeviceMicrophoneStatus {
+  /** False for a physical device. Only an emulator takes injected audio. */
+  supported: boolean;
+  stream: DeviceMicrophoneStreamState;
+  source: DeviceMicrophoneSource;
+  /** The last error of the audio call, or null. */
+  lastError: string | null;
+}
+
+/**
+ * Capture from this browser's microphone: `requesting` from the permission prompt until the
+ * first audio can be sent, then `streaming`.
+ */
+export type DeviceBrowserMicrophoneState = "idle" | "requesting" | "streaming";
+
 /** One live CPU, memory, and network sample for the foreground iOS app. */
 export interface DeviceActivitySample {
   /** Milliseconds since the backend sampler started. */
@@ -616,6 +662,8 @@ export interface DeviceCapabilities {
   events: boolean;
   /** Host-fed emulator camera images that the backend can read and replace. */
   camera: boolean;
+  /** Audio that the backend can inject into the device's microphone. */
+  microphone: boolean;
   /** An accessibility tree of the current screen that the backend can read on demand. */
   accessibility: boolean;
   /** Runtime encoder settings that can be read and patched. */
@@ -1016,6 +1064,30 @@ export interface DeviceClient {
   setCameraImage: (facing: DeviceCameraFacing, png: Blob) => void;
   /** Restore the backend's "no image set" card for one facing. */
   clearCameraImage: (facing: DeviceCameraFacing) => void;
+
+  /** Injected microphone audio, or null before the first read or when the backend has none. */
+  microphone: DeviceMicrophoneStatus | null;
+  /** True while an upload, loop change, replay, or clear is in flight. */
+  microphonePending: boolean;
+  /** The last failed microphone change or browser capture, cleared when the next one starts. */
+  microphoneError: string | null;
+  /** Capture from this browser's microphone. It never reads a microphone of the host. */
+  browserMicrophoneState: DeviceBrowserMicrophoneState;
+  /**
+   * Play an audio file into the microphone. It replaces the current source and stops browser
+   * capture. `loop` is false by default: the file plays once and stays loaded.
+   */
+  setMicrophoneAudio: (audio: Blob, options?: { loop?: boolean; label?: string }) => void;
+  /** Change the loop flag of the loaded audio file, without a new upload. */
+  setMicrophoneLoop: (loop: boolean) => void;
+  /** Play the loaded audio file again from its start. Without `loop`, the loop flag stays. */
+  replayMicrophoneAudio: (options?: { loop?: boolean }) => void;
+  /** Send silence. It unloads the audio file and stops browser capture. */
+  clearMicrophoneAudio: () => void;
+  /** Ask for this browser's microphone and stream it into the device's microphone. */
+  startBrowserMicrophone: () => void;
+  /** Stop browser capture and release the browser's microphone. */
+  stopBrowserMicrophone: () => void;
 
   /** Last accessibility snapshot, or null before the first successful read. */
   accessibility: AccessibilitySnapshot | null;

@@ -47,6 +47,7 @@ const NO_CAPABILITIES = {
   activity: false,
   events: false,
   camera: false,
+  microphone: false,
   accessibility: false,
   streamSettings: false,
   location: false,

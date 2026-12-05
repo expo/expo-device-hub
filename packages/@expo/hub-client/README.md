@@ -526,8 +526,8 @@ client.logs; // DeviceLog[]
 client.detachLogs();
 ```
 
-Optional features such as device settings, camera feeds, the accessibility tree, location,
-and app permissions are only available on some backends. Check `client.capabilities` before
+Optional features such as device settings, camera feeds, microphone audio, the accessibility
+tree, location, and app permissions are only available on some backends. Check `client.capabilities` before
 you show their controls. The full `DeviceClient` contract, with a comment on every field, is
 in [`src/types.ts`](./src/types.ts).
 
