@@ -13,6 +13,7 @@ import { type FoldPreviewOption } from "./FoldSettings";
 import { EventsSection } from "./EventsSection";
 import { LocationSection } from "./LocationSection";
 import { LogsSection } from "./LogsSection";
+import { MicrophoneSection } from "./MicrophoneSection";
 import { SectionNote } from "./SectionNote";
 import { type DeviceRendering, StreamOptionsSection } from "./StreamOptionsSection";
 import { type Device, type Platform, type StreamModeAvailability } from "./data";
@@ -65,11 +66,12 @@ export type InspectorSectionsProps = {
 /** The sections that every device of a platform has, also before the device reports its capabilities. */
 const PLATFORM_SECTIONS: Record<Platform, ReadonlySet<CapabilitySection>> = {
   ios: new Set(["accessibility", "location", "permissions", "clipboard", "events"]),
-  android: new Set(["camera", "accessibility", "location", "permissions", "events"]),
+  android: new Set(["camera", "microphone", "accessibility", "location", "permissions", "events"]),
 };
 
 type CapabilitySection =
   | "camera"
+  | "microphone"
   | "accessibility"
   | "location"
   | "permissions"
@@ -78,6 +80,7 @@ type CapabilitySection =
 
 const SECTION_TITLES: Record<CapabilitySection, string> = {
   camera: "Camera",
+  microphone: "Microphone",
   accessibility: "Accessibility",
   location: "Location",
   permissions: "Permissions",
@@ -184,6 +187,9 @@ export function InspectorSections({
       )}
       {section("camera", (client) => (
         <CameraSection client={client} />
+      ))}
+      {section("microphone", (client) => (
+        <MicrophoneSection key={`microphone:${device?.id}`} client={client} />
       ))}
       {section("accessibility", (client) => (
         <AccessibilitySection client={client} />
