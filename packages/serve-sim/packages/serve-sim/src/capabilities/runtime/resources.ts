@@ -16,6 +16,7 @@ export async function prepareCapability(
     capability: {
       name: definition.name,
       dylib: resources.dylib,
+      ...(resources.bootSession === undefined ? {} : { bootSession: resources.bootSession }),
       env: resources.env,
       scope: definition.scope,
       loadDelayMs: definition.loadDelayMs,

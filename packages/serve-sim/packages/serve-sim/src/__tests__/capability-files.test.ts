@@ -1,23 +1,27 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "fs";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { deviceSessionPid } from "../capability-files";
 import { clearLaunchState, readLaunchState, writeLaunchState } from "../capabilities/runtime/state";
 import { withLaunchStateLock } from "../capabilities/runtime/lock";
-import {
-  deviceSessionPid,
-  setTimeZoneCapability,
-  timeZoneFile,
-  writeTimeZoneFile,
-} from "../time-zone-capability";
+import { setTimeZoneCapability, timeZoneFile, writeTimeZoneFile } from "../time-zone-capability";
 
 const UDID = "0F4E3A48-8F26-4A5D-9C7A-1B2C3D4E5F60";
 let directory = "";
 const previous = process.env.SERVE_SIM_STATE_DIR;
 
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), "time-zone-owner-"));
+  directory = mkdtempSync(join(tmpdir(), "capability-owner-"));
   process.env.SERVE_SIM_STATE_DIR = directory;
 });
 
@@ -88,4 +92,23 @@ test("writes the zone file through a temp file outside the watched directory", (
   }
   expect(readFileSync(timeZoneFile(UDID), "utf8")).toBe("Asia/Tokyo\n");
   expect(readdirSync(dirname(timeZoneFile(UDID)))).toEqual(["zone"]);
+});
+
+test("makes an existing default state directory private before writing a capability file", () => {
+  const previousTemp = process.env.TMPDIR;
+  delete process.env.SERVE_SIM_STATE_DIR;
+  process.env.TMPDIR = directory;
+  try {
+    const defaultState = join(directory, "serve-sim");
+    mkdirSync(defaultState);
+    chmodSync(defaultState, 0o755);
+
+    writeTimeZoneFile(UDID, "Asia/Tokyo");
+
+    expect(statSync(defaultState).mode & 0o777).toBe(0o700);
+    expect(readFileSync(timeZoneFile(UDID), "utf8")).toBe("Asia/Tokyo\n");
+  } finally {
+    if (previousTemp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTemp;
+  }
 });
