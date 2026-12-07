@@ -32,6 +32,7 @@ import {
   micActionParams,
   micSourceKey,
   micStatusEnabled,
+  micStatusLanded,
   micStatusSourceKey,
   nextMicPillState,
   requestMicStatus,
@@ -424,7 +425,7 @@ export function MicTool({ udid }: { udid: string }) {
           for (let attempt = 1; ; attempt++) {
             helper = await fetchMicStatus();
             if (!current()) return;
-            if (helper || attempt >= LEAVING_BROWSER_STATUS_ATTEMPTS) break;
+            if (micStatusLanded(helper) || attempt >= LEAVING_BROWSER_STATUS_ATTEMPTS) break;
             await new Promise((resolve) => setTimeout(resolve, LEAVING_BROWSER_STATUS_RETRY_MS));
             if (!current()) return;
           }
