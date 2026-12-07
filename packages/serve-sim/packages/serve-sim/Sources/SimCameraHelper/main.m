@@ -30,7 +30,6 @@ static SimCamSurfaceTable *gSurfaceTable = NULL;
 static SimCamContentRect *gContentRects = NULL;
 static IOSurfaceRef gSurfaces[SIMCAM_SURFACE_RING];
 static CGRect gSurfaceClearedRect[SIMCAM_SURFACE_RING];
-static uint32_t gWriteIndex = 0;            // last ring slot rendered into
 static uint32_t gWidth = SIMCAM_CANVAS_SIZE;
 static uint32_t gHeight = SIMCAM_CANVAS_SIZE;
 static const char *gShmName = NULL;
@@ -43,27 +42,28 @@ static uint64_t MachAbsToNs(uint64_t t) {
     return t * tb.numer / tb.denom;
 }
 
-static void HandleSig(int sig) { (void)sig; gShouldExit = 1; }
+static void RequestShutdown(void) {
+    gShouldExit = 1;
+    CFRunLoopStop(CFRunLoopGetMain());
+}
 
 // Forward decls — definitions live near OpenShm so the control-socket
 // handler (which sits earlier in this file post-refactor) can call them.
 static uint8_t ParseMirrorCode(NSString *mode);
 static NSString *MirrorName(uint8_t code);
 
-// Pick a ring surface the reader isn't holding and isn't the one it last published, so an
-// in-flight frame is never overwritten mid-read. Writers MUST finish with CommitSurface so
-// latestIndex/frameSeq stay coherent for the dylib's tear-detection check.
+// Pick the lowest-indexed ring surface the reader isn't holding and isn't the one last published,
+// so an in-flight frame is never overwritten mid-read. Scanning from 0 ping-pongs slots 0 and 1 in
+// the common case and leaves slots 2..N unfaulted until a reader actually holds multiple frames.
+// Writers MUST finish with CommitSurface so latestIndex/frameSeq stay coherent for tear detection.
 static BOOL AcquireSurface(uint32_t *outIdx) {
     if (!gHeader || !gSurfaceTable) return NO;
     uint32_t count = gSurfaceTable->surfaceCount;
     if (count == 0) return NO;
     uint32_t latest = gSurfaceTable->latestIndex;
-    uint32_t idx = gWriteIndex;
-    for (uint32_t tries = 0; tries < count; tries++) {
-        idx = (idx + 1) % count;
+    for (uint32_t idx = 0; idx < count; idx++) {
         if (idx == latest) continue;
         if (!IOSurfaceIsInUse(gSurfaces[idx])) {
-            gWriteIndex = idx;
             *outIdx = idx;
             return YES;
         }
@@ -229,12 +229,14 @@ static SimCamScaleResult ScalePixelBufferIntoSurface(CVPixelBufferRef pb) {
             MTLPixelFormatBGRA8Unorm, srcW, srcH, 0, &srcRef) != kCVReturnSuccess) return SimCamScaleResultUnavailable;
     CGRect fit = AspectFitRect(srcW, srcH);
     id<MTLCommandBuffer> commands = [gMetalQueue commandBuffer];
-    MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
-    clear.colorAttachments[0].texture = dst;
-    clear.colorAttachments[0].loadAction = MTLLoadActionClear;
-    clear.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-    clear.colorAttachments[0].storeAction = MTLStoreActionStore;
-    [[commands renderCommandEncoderWithDescriptor:clear] endEncoding];
+    if (!CGRectEqualToRect(gSurfaceClearedRect[idx], fit)) {
+        MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+        clear.colorAttachments[0].texture = dst;
+        clear.colorAttachments[0].loadAction = MTLLoadActionClear;
+        clear.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        clear.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[commands renderCommandEncoderWithDescriptor:clear] endEncoding];
+    }
     MPSScaleTransform scale = { fit.size.width / srcW, fit.size.height / srcH, 0, 0 };
     gScaler.scaleTransform = &scale;
     gScaler.clipRect = MTLRegionMake2D((NSUInteger)fit.origin.x, (NSUInteger)fit.origin.y,
@@ -277,18 +279,44 @@ static SimCamWebcamWriter *gWebcamWriter = nil;
 // Visual parity with apps/editor/src/backgrounds/BlueprintBackground.tsx in
 // the device-frames repo: a fixed #019EFF→#0168D4 vertical gradient, a major
 // grid every 120px with minor subdivisions every 24px, and tiny animated
-// cross markers at major intersections that rotate + scale-pulse. All of the
-// static layers (gradient + grid) are rasterized once into a CGImage and
-// blitted each frame; only the crosses are redrawn live.
+// cross markers at major intersections that rotate + scale-pulse.
+//
+// Each ring surface initializes its static blueprint background once directly
+// in the IOSurface (no 6.5 MB cached CGImage or heap staging buffer). Subsequent
+// frames only update the small 23x23 px patches around active or newly-hidden
+// cross markers using analytical gradient+grid tables and an anti-aliased SDF.
 
-#define BP_GRID_MAJOR        120.0
-#define BP_GRID_MINOR_DIV    5
+#define BP_GRID_MAJOR        120
+#define BP_GRID_MINOR        24
 #define BP_CROSS_SIZE        7.0
 #define BP_CROSS_STROKE      4.0
+#define BP_CROSS_HALF_STROKE 2.0
+#define BP_CROSS_PATCH_RAD   11
 
-static CGImageRef gBPBackground = NULL;   // cached gradient + grid
-static uint32_t   gBPCachedW = 0;
-static uint32_t   gBPCachedH = 0;
+typedef struct {
+    int32_t cx;
+    int32_t cy;          // top-down IOSurface Y
+    double  offset;
+    double  speed;
+    double  scaleSpeed;
+    double  scalePhase0;
+} BPCross;
+
+typedef struct {
+    uint32_t w;
+    uint32_t h;
+    uint32_t *gradRow;   // [h] base gradient color per row (0xFFRRGGBB)
+    uint8_t  *xMajor;    // [w] major grid alpha (0..255)
+    uint8_t  *xMinor;    // [w] minor grid alpha (0..255)
+    uint8_t  *yMajor;    // [h] major grid alpha (0..255)
+    uint8_t  *yMinor;    // [h] minor grid alpha (0..255)
+    BPCross  *crosses;
+    uint32_t  crossCount;
+    BOOL      slotReady[SIMCAM_SURFACE_RING];
+    uint8_t  *slotDirty[SIMCAM_SURFACE_RING]; // [crossCount] non-zero if cross drawn on slot
+} BPState;
+
+static BPState *gBP = NULL;
 
 // Match the JS seededRandom in BlueprintBackground.tsx so cross timings line
 // up with the Remotion reference. (The original is `sin(seed*438.8) * K`
@@ -298,132 +326,241 @@ static inline double BPSeededRandom(double seed) {
     return x - floor(x);
 }
 
-static CGImageRef BuildBlueprintBackground(uint32_t w, uint32_t h) {
-    size_t bpr = (size_t)w * 4;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, bpr, cs,
-        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
-    if (!ctx) { CGColorSpaceRelease(cs); return NULL; }
-
-    // Vertical gradient #019EFF → #0168D4.
-    CGFloat colors[8] = {
-        0x01/255.0, 0x9E/255.0, 0xFF/255.0, 1.0,
-        0x01/255.0, 0x68/255.0, 0xD4/255.0, 1.0,
-    };
-    CGGradientRef grad = CGGradientCreateWithColorComponents(cs, colors,
-        (CGFloat[]){0, 1}, 2);
-    CGContextDrawLinearGradient(ctx, grad,
-        CGPointMake(w/2.0, h), CGPointMake(w/2.0, 0), 0);
-    CGGradientRelease(grad);
-
-    double minor = BP_GRID_MAJOR / (double)BP_GRID_MINOR_DIV;
-
-    // Minor grid: stroke 0.5, white α=0.08.
-    CGContextSetRGBStrokeColor(ctx, 1, 1, 1, 0.08);
-    CGContextSetLineWidth(ctx, 0.5);
-    CGContextBeginPath(ctx);
-    for (double y = 0; y <= h + minor; y += minor) {
-        if (fmod(y, BP_GRID_MAJOR) == 0) continue;
-        CGContextMoveToPoint(ctx, 0, y);
-        CGContextAddLineToPoint(ctx, w, y);
-    }
-    for (double x = 0; x <= w + minor; x += minor) {
-        if (fmod(x, BP_GRID_MAJOR) == 0) continue;
-        CGContextMoveToPoint(ctx, x, 0);
-        CGContextAddLineToPoint(ctx, x, h);
-    }
-    CGContextStrokePath(ctx);
-
-    // Major grid: stroke 1.5, white α=0.15.
-    CGContextSetRGBStrokeColor(ctx, 1, 1, 1, 0.15);
-    CGContextSetLineWidth(ctx, 1.5);
-    CGContextBeginPath(ctx);
-    for (double y = 0; y <= h + BP_GRID_MAJOR; y += BP_GRID_MAJOR) {
-        CGContextMoveToPoint(ctx, 0, y);
-        CGContextAddLineToPoint(ctx, w, y);
-    }
-    for (double x = 0; x <= w + BP_GRID_MAJOR; x += BP_GRID_MAJOR) {
-        CGContextMoveToPoint(ctx, x, 0);
-        CGContextAddLineToPoint(ctx, x, h);
-    }
-    CGContextStrokePath(ctx);
-
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    CGColorSpaceRelease(cs);
-    return img;
+// Blend opaque white at alpha (0..255) over a 0xFFRRGGBB pixel.
+static inline uint32_t BPBlendWhite(uint32_t bg, uint32_t a) {
+    if (a == 0) return bg;
+    if (a >= 255) return 0xFFFFFFFFu;
+    uint32_t r = (bg >> 16) & 0xFFu;
+    uint32_t g = (bg >> 8) & 0xFFu;
+    uint32_t b = bg & 0xFFu;
+    r += ((255u - r) * a + 127u) / 255u;
+    g += ((255u - g) * a + 127u) / 255u;
+    b += ((255u - b) * a + 127u) / 255u;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
-static void RenderPlaceholderFrame(uint8_t *out, uint64_t frameIdx) {
-    size_t bpr = (size_t)gWidth * 4;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(out, gWidth, gHeight, 8, bpr, cs,
-        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return;
+static inline uint32_t BPBackgroundPixel(const BPState *bp, uint32_t x, uint32_t y) {
+    uint32_t maj = bp->xMajor[x] > bp->yMajor[y] ? bp->xMajor[x] : bp->yMajor[y];
+    uint32_t min = bp->xMinor[x] > bp->yMinor[y] ? bp->xMinor[x] : bp->yMinor[y];
+    uint32_t ga = maj + ((min * (255u - maj) + 127u) / 255u);
+    return BPBlendWhite(bp->gradRow[y], ga);
+}
 
-    // Cached static background (gradient + grid). Rebuild on dimension change.
-    if (!gBPBackground || gBPCachedW != gWidth || gBPCachedH != gHeight) {
-        if (gBPBackground) CGImageRelease(gBPBackground);
-        gBPBackground = BuildBlueprintBackground(gWidth, gHeight);
-        gBPCachedW = gWidth;
-        gBPCachedH = gHeight;
+static void BPFillGridAxis(uint8_t *maj, uint8_t *min, uint32_t len) {
+    // Minor grid: stroke 0.5, white α=0.08 → effective 1px center coverage α≈0.04 (10/255).
+    // Major grid: stroke 1.5, white α=0.15 → center α=0.15 (38/255), ±1px α≈0.0375 (10/255).
+    const uint8_t minorCenter = 10;
+    const uint8_t majorCenter = 38;
+    const uint8_t majorEdge = 10;
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t modMaj = i % BP_GRID_MAJOR;
+        if (modMaj == 0) {
+            maj[i] = majorCenter;
+        } else if (modMaj == 1 || modMaj == BP_GRID_MAJOR - 1) {
+            maj[i] = majorEdge;
+        }
+        if (modMaj != 0 && (i % BP_GRID_MINOR) == 0) {
+            min[i] = minorCenter;
+        }
     }
-    if (gBPBackground) {
-        CGContextDrawImage(ctx, CGRectMake(0, 0, gWidth, gHeight), gBPBackground);
+}
+
+static void FreeBPState(void) {
+    if (!gBP) return;
+    free(gBP->gradRow);
+    free(gBP->xMajor);
+    free(gBP->xMinor);
+    free(gBP->yMajor);
+    free(gBP->yMinor);
+    free(gBP->crosses);
+    for (uint32_t i = 0; i < SIMCAM_SURFACE_RING; i++) free(gBP->slotDirty[i]);
+    free(gBP);
+    gBP = NULL;
+}
+
+static BPState *CreateBPState(uint32_t w, uint32_t h) {
+    BPState *bp = calloc(1, sizeof(BPState));
+    if (!bp) return NULL;
+    bp->w = w;
+    bp->h = h;
+    bp->gradRow = malloc((size_t)h * sizeof(uint32_t));
+    bp->xMajor = calloc(w, 1);
+    bp->xMinor = calloc(w, 1);
+    bp->yMajor = calloc(h, 1);
+    bp->yMinor = calloc(h, 1);
+    if (!bp->gradRow || !bp->xMajor || !bp->xMinor || !bp->yMajor || !bp->yMinor) {
+        gBP = bp;
+        FreeBPState();
+        return NULL;
+    }
+
+    // Vertical gradient #019EFF (top, y=0) → #0168D4 (bottom, y=h-1).
+    double denom = h > 1 ? (double)(h - 1) : 1.0;
+    for (uint32_t y = 0; y < h; y++) {
+        double frac = (double)y / denom;
+        uint32_t r = 0x01u;
+        uint32_t g = (uint32_t)lround(0x9E + (0x68 - 0x9E) * frac);
+        uint32_t b = (uint32_t)lround(0xFF + (0xD4 - 0xFF) * frac);
+        bp->gradRow[y] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    BPFillGridAxis(bp->xMajor, bp->xMinor, w);
+    BPFillGridAxis(bp->yMajor, bp->yMinor, h);
+
+    uint32_t nx = w > BP_GRID_MAJOR ? (w - 1) / BP_GRID_MAJOR : 0;
+    uint32_t ny = h > BP_GRID_MAJOR ? (h - 1) / BP_GRID_MAJOR : 0;
+    bp->crossCount = nx * ny;
+    if (bp->crossCount > 0) {
+        bp->crosses = malloc((size_t)bp->crossCount * sizeof(BPCross));
+        if (!bp->crosses) {
+            gBP = bp;
+            FreeBPState();
+            return NULL;
+        }
+        uint32_t idx = 0;
+        int seed = 0;
+        for (uint32_t cgY = BP_GRID_MAJOR; cgY < h; cgY += BP_GRID_MAJOR) {
+            int32_t iy = (int32_t)(h - cgY);
+            for (uint32_t cgX = BP_GRID_MAJOR; cgX < w; cgX += BP_GRID_MAJOR) {
+                bp->crosses[idx++] = (BPCross){
+                    .cx = (int32_t)cgX,
+                    .cy = iy,
+                    .offset = BPSeededRandom(seed) * M_PI * 2.0,
+                    .speed = 0.15 + BPSeededRandom(seed + 1) * 0.20,
+                    .scaleSpeed = 0.07 + BPSeededRandom(seed + 2) * 0.12,
+                    .scalePhase0 = BPSeededRandom(seed + 3) * M_PI * 2.0,
+                };
+                seed++;
+            }
+        }
+        for (uint32_t s = 0; s < SIMCAM_SURFACE_RING; s++) {
+            bp->slotDirty[s] = calloc(bp->crossCount, 1);
+            if (!bp->slotDirty[s]) {
+                gBP = bp;
+                FreeBPState();
+                return NULL;
+            }
+        }
+    }
+    return bp;
+}
+
+static void BPFillFullBackground(const BPState *bp, uint8_t *dst, size_t dstStride) {
+    for (uint32_t y = 0; y < bp->h; y++) {
+        uint32_t *row = (uint32_t *)(dst + (size_t)y * dstStride);
+        uint32_t base = bp->gradRow[y];
+        uint32_t yMaj = bp->yMajor[y];
+        uint32_t yMin = bp->yMinor[y];
+        if (yMaj == 0 && yMin == 0) {
+            for (uint32_t x = 0; x < bp->w; x++) {
+                uint32_t xMaj = bp->xMajor[x];
+                uint32_t xMin = bp->xMinor[x];
+                if (xMaj == 0 && xMin == 0) {
+                    row[x] = base;
+                } else {
+                    uint32_t ga = xMaj + ((xMin * (255u - xMaj) + 127u) / 255u);
+                    row[x] = BPBlendWhite(base, ga);
+                }
+            }
+        } else {
+            for (uint32_t x = 0; x < bp->w; x++) {
+                row[x] = BPBackgroundPixel(bp, x, y);
+            }
+        }
+    }
+}
+
+static void RenderPlaceholderToSurface(BPState *bp, uint32_t idx, uint64_t frameIdx) {
+    IOSurfaceRef surface = gSurfaces[idx];
+    IOSurfaceLock(surface, 0, NULL);
+    uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+    size_t dstStride = IOSurfaceGetBytesPerRow(surface);
+
+    if (!bp->slotReady[idx]) {
+        BPFillFullBackground(bp, dst, dstStride);
+        bp->slotReady[idx] = YES;
+        if (bp->slotDirty[idx]) memset(bp->slotDirty[idx], 0, bp->crossCount);
     }
 
     // Cross markers at every interior major intersection. Loops every 30s.
     double t = fmod((double)frameIdx / 30.0, 30.0);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineWidth(ctx, BP_CROSS_STROKE);
+    uint8_t *dirty = bp->slotDirty[idx];
+    for (uint32_t i = 0; i < bp->crossCount; i++) {
+        const BPCross *c = &bp->crosses[i];
+        double scalePhase = t * c->scaleSpeed + c->scalePhase0;
+        double raw = sin(scalePhase * M_PI * 2.0);
+        double scale = raw > 0.0 ? raw : 0.0;
+        BOOL visible = scale > 0.001;
+        if (!visible && !dirty[i]) continue;
 
-    int seed = 0;
-    for (double cy = BP_GRID_MAJOR; cy < gHeight; cy += BP_GRID_MAJOR) {
-        for (double cx = BP_GRID_MAJOR; cx < gWidth; cx += BP_GRID_MAJOR) {
-            double offset      = BPSeededRandom(seed)     * M_PI * 2.0;
-            double speed       = 0.15 + BPSeededRandom(seed + 1) * 0.20;
-            double scaleSpeed  = 0.07 + BPSeededRandom(seed + 2) * 0.12;
-            double scalePhase  = t * scaleSpeed + BPSeededRandom(seed + 3) * M_PI * 2.0;
-            seed++;
+        int32_t x0 = MAX(0, c->cx - BP_CROSS_PATCH_RAD);
+        int32_t x1 = MIN((int32_t)bp->w - 1, c->cx + BP_CROSS_PATCH_RAD);
+        int32_t y0 = MAX(0, c->cy - BP_CROSS_PATCH_RAD);
+        int32_t y1 = MIN((int32_t)bp->h - 1, c->cy + BP_CROSS_PATCH_RAD);
 
-            double raw = sin(scalePhase * M_PI * 2.0);
-            double scale = raw > 0 ? raw : 0;        // half the cycle hidden
-            if (scale <= 0.001) continue;             // skip invisible draws
-
-            double rotation = (t * speed + offset) * M_PI * 2.0;
-            double s = BP_CROSS_SIZE * scale;
-            double opacity = 0.3 + 0.5 * scale;
-
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, cx, cy);
-            CGContextRotateCTM(ctx, rotation);
-            CGContextSetRGBStrokeColor(ctx, 1, 1, 1, 0.7 * opacity);
-            CGContextBeginPath(ctx);
-            CGContextMoveToPoint(ctx, -s, 0);
-            CGContextAddLineToPoint(ctx, s, 0);
-            CGContextMoveToPoint(ctx, 0, -s);
-            CGContextAddLineToPoint(ctx, 0, s);
-            CGContextStrokePath(ctx);
-            CGContextRestoreGState(ctx);
+        if (!visible) {
+            for (int32_t py = y0; py <= y1; py++) {
+                uint32_t *row = (uint32_t *)(dst + (size_t)py * dstStride);
+                for (int32_t px = x0; px <= x1; px++) {
+                    row[px] = BPBackgroundPixel(bp, (uint32_t)px, (uint32_t)py);
+                }
+            }
+            dirty[i] = 0;
+            continue;
         }
+
+        double rotation = (t * c->speed + c->offset) * M_PI * 2.0;
+        float cosR = (float)cos(rotation);
+        float sinR = (float)sin(rotation);
+        float arm = (float)(BP_CROSS_SIZE * scale);
+        float maxD = (float)(BP_CROSS_HALF_STROKE + 0.5);
+        float maxDSq = maxD * maxD;
+        float crossAlpha255 = (float)(0.7 * (0.3 + 0.5 * scale) * 255.0);
+
+        for (int32_t py = y0; py <= y1; py++) {
+            uint32_t *row = (uint32_t *)(dst + (size_t)py * dstStride);
+            float dy = (float)py + 0.5f - (float)c->cy;
+            for (int32_t px = x0; px <= x1; px++) {
+                uint32_t bg = BPBackgroundPixel(bp, (uint32_t)px, (uint32_t)py);
+                float dx = (float)px + 0.5f - (float)c->cx;
+                float u = fabsf(dx * cosR + dy * sinR);
+                float v = fabsf(-dx * sinR + dy * cosR);
+                float du = u > arm ? u - arm : 0.0f;
+                float dv = v > arm ? v - arm : 0.0f;
+                float d1Sq = du * du + v * v;
+                float d2Sq = u * u + dv * dv;
+                float dSq = d1Sq < d2Sq ? d1Sq : d2Sq;
+                if (dSq < maxDSq) {
+                    float cov = maxD - sqrtf(dSq);
+                    if (cov > 1.0f) cov = 1.0f;
+                    uint32_t a = (uint32_t)(cov * crossAlpha255 + 0.5f);
+                    bg = BPBlendWhite(bg, a);
+                }
+                row[px] = bg;
+            }
+        }
+        dirty[i] = 1;
     }
 
-    CGContextRelease(ctx);
+    IOSurfaceUnlock(surface, 0, NULL);
+    CGRect full = WholeCanvas();
+    gSurfaceClearedRect[idx] = full;
+    CommitSurface(idx, full);
 }
 
 static void StartPlaceholderSource(void) {
-    static uint8_t *buf = NULL;
-    size_t need = (size_t)gWidth * gHeight * 4;
-    if (!buf) buf = calloc(1, need);
-    if (!buf) {
-        fprintf(stderr, "[serve-sim-camera] placeholder buf alloc failed (%zu bytes)\n", need);
+    FreeBPState();
+    gBP = CreateBPState(gWidth, gHeight);
+    if (!gBP) {
+        fprintf(stderr, "[serve-sim-camera] placeholder state alloc failed (%ux%u)\n", gWidth, gHeight);
         return;
     }
 
+    BPState *bp = gBP;
     __block uint64_t frameIdx = 0;
-    RenderPlaceholderFrame(buf, frameIdx++);
-    PublishFrame(buf, WholeCanvas());
+    uint32_t firstIdx;
+    if (AcquireSurface(&firstIdx)) {
+        RenderPlaceholderToSurface(bp, firstIdx, frameIdx++);
+    }
 
     gPlaceholderTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
@@ -436,8 +573,10 @@ static void StartPlaceholderSource(void) {
     dispatch_source_set_timer(gPlaceholderTimer,
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs), intervalNs, intervalNs / 10);
     dispatch_source_set_event_handler(gPlaceholderTimer, ^{
-        RenderPlaceholderFrame(buf, frameIdx++);
-        PublishFrame(buf, WholeCanvas());
+        uint32_t idx;
+        if (AcquireSurface(&idx)) {
+            RenderPlaceholderToSurface(bp, idx, frameIdx++);
+        }
     });
     dispatch_resume(gPlaceholderTimer);
     fprintf(stderr, "[serve-sim-camera] placeholder source running @ 30fps (%ux%u, first frame seq=%llu)\n",
@@ -452,10 +591,11 @@ static void StopPlaceholderSource(void) {
         gPlaceholderStopped = nil;
         dispatch_source_cancel(timer);
         // Cancellation does not interrupt an event handler already publishing
-        // a frame. Wait for the cancel handler before releasing the IOSurface
-        // ring during shutdown or a source switch.
+        // a frame. Wait for the cancel handler before releasing placeholder
+        // state or the IOSurface ring during shutdown or a source switch.
         if (stopped) dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
     }
+    FreeBPState();
 }
 
 #pragma mark Webcam source
@@ -592,20 +732,9 @@ static void StopSyntheticSource(void) {
 
 #pragma mark Image source
 
-// Draw a decoded image directly into the next ring IOSurface (no transient 6.5 MB heap copy).
+// Draw a decoded image directly into an acquired ring IOSurface (no transient 6.5 MB heap copy).
 // Only clears the canvas bars when this ring slot's previous content rect differs.
-static BOOL PublishCGImage(CGImageRef img, BOOL allowUpscale, NSString **err) {
-    size_t srcW = CGImageGetWidth(img), srcH = CGImageGetHeight(img);
-    if (srcW == 0 || srcH == 0) {
-        if (err) *err = @"the camera frame was empty";
-        return NO;
-    }
-    uint32_t idx;
-    if (!AcquireSurface(&idx)) {
-        if (err) *err = @"no writable camera frame buffer was available";
-        return NO;
-    }
-    CGRect fit = allowUpscale ? AspectFitRect(srcW, srcH) : NoUpscaleFitRect(srcW, srcH);
+static BOOL PublishCGImageIntoSlot(CGImageRef img, uint32_t idx, CGRect fit, NSString **err) {
     IOSurfaceRef surface = gSurfaces[idx];
     IOSurfaceLock(surface, 0, NULL);
     uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(surface);
@@ -628,6 +757,21 @@ static BOOL PublishCGImage(CGImageRef img, BOOL allowUpscale, NSString **err) {
     IOSurfaceUnlock(surface, 0, NULL);
     CommitSurface(idx, fit);
     return YES;
+}
+
+static BOOL PublishCGImage(CGImageRef img, BOOL allowUpscale, NSString **err) {
+    size_t srcW = CGImageGetWidth(img), srcH = CGImageGetHeight(img);
+    if (srcW == 0 || srcH == 0) {
+        if (err) *err = @"the camera frame was empty";
+        return NO;
+    }
+    uint32_t idx;
+    if (!AcquireSurface(&idx)) {
+        if (err) *err = @"no writable camera frame buffer was available";
+        return NO;
+    }
+    CGRect fit = allowUpscale ? AspectFitRect(srcW, srcH) : NoUpscaleFitRect(srcW, srcH);
+    return PublishCGImageIntoSlot(img, idx, fit, err);
 }
 
 static BOOL StartImageSource(NSString *path, NSString **err) {
@@ -682,24 +826,132 @@ static BOOL StartStreamSource(NSString **_err) {
 static void StopStreamSource(void) {
     gStreamOwner = 0;
     gStreamGeneration++;
+    if (gStreamIdleTimer) {
+        dispatch_source_cancel(gStreamIdleTimer);
+        gStreamIdleTimer = nil;
+    }
+}
+
+// Fast JPEG SOF header scan so stream frames skip ImageIO EXIF/metadata parsing on the hot path.
+static BOOL ParseJpegDimensions(const uint8_t *data, size_t len, uint64_t *outW, uint64_t *outH) {
+    if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) return NO;
+    size_t pos = 2;
+    while (pos + 4 <= len) {
+        while (pos < len && data[pos] != 0xFF) pos++;
+        while (pos < len && data[pos] == 0xFF) pos++;
+        if (pos >= len) return NO;
+        uint8_t marker = data[pos++];
+        if (marker == 0xD9 || marker == 0xDA) return NO;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (pos + 2 > len) return NO;
+        uint16_t segLen = ((uint16_t)data[pos] << 8) | data[pos + 1];
+        if (segLen < 2 || pos + segLen > len) return NO;
+        if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+            if (segLen < 7) return NO;
+            *outH = ((uint64_t)data[pos + 3] << 8) | data[pos + 4];
+            *outW = ((uint64_t)data[pos + 5] << 8) | data[pos + 6];
+            return (*outW > 0 && *outH > 0);
+        }
+        pos += segLen;
+    }
+    return NO;
+}
+
+// Lazy CIContext for stream decoding: avoids loading Metal/CoreImage while idle, and renders
+// JPEG/PNG/BMP frames straight into the ring IOSurface without CoreGraphics's RIPImageData cache
+// (which otherwise holds 32 decoded frames ≈ 150 MiB in DefaultPurgeableMallocZone) or CPU swizzle.
+static CIContext *StreamCIContext(void) {
+    static CIContext *ctx;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ctx = [CIContext contextWithOptions:@{
+            kCIContextWorkingColorSpace: NSNull.null,
+            kCIContextOutputColorSpace: NSNull.null,
+            kCIContextCacheIntermediates: @NO,
+            kCIContextHighQualityDownsample: @NO,
+            kCIContextWorkingFormat: @(kCIFormatBGRA8),
+        }];
+    });
+    return ctx;
 }
 
 static BOOL PublishEncodedFrame(NSData *encoded) {
-    NSDictionary *options = @{ (id)kCGImageSourceShouldCache: @NO };
-    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)encoded, (__bridge CFDictionaryRef)options);
-    if (!src) return NO;
-    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
-    uint64_t width = [properties[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
-    uint64_t height = [properties[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+    if (!encoded || encoded.length == 0) return NO;
+    uint64_t width = 0, height = 0;
+    CGImageSourceRef src = NULL;
+    NSDictionary *options = nil;
+    if (!ParseJpegDimensions((const uint8_t *)encoded.bytes, encoded.length, &width, &height)) {
+        options = @{ (id)kCGImageSourceShouldCache: @NO };
+        src = CGImageSourceCreateWithData((__bridge CFDataRef)encoded, (__bridge CFDictionaryRef)options);
+        if (!src) return NO;
+        NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+        width = [properties[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+        height = [properties[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+    }
     if (!width || !height || width > SIMCAM_MAX_PUSHED_IMAGE_DIMENSION ||
         height > SIMCAM_MAX_PUSHED_IMAGE_DIMENSION || width * height > SIMCAM_MAX_PUSHED_IMAGE_PIXELS) {
-        CFRelease(src);
+        if (src) CFRelease(src);
         return NO;
+    }
+    // Check for a free ring slot before spending CPU/GPU time decoding the frame.
+    uint32_t idx;
+    if (!AcquireSurface(&idx)) {
+        if (src) CFRelease(src);
+        return NO;
+    }
+
+    CGRect fit = NoUpscaleFitRect((size_t)width, (size_t)height);
+    CIContext *ciCtx = StreamCIContext();
+    CIImage *ci = ciCtx ? [CIImage imageWithData:encoded options:@{
+        kCIImageColorSpace: NSNull.null,
+        kCIImageProperties: NSNull.null,
+    }] : nil;
+    if (ci && !CGRectIsEmpty(ci.extent)) {
+        CGFloat srcW = ci.extent.size.width;
+        CGFloat srcH = ci.extent.size.height;
+        if (srcW > 0 && srcH > 0) {
+            fit = NoUpscaleFitRect((size_t)llround(srcW), (size_t)llround(srcH));
+            IOSurfaceRef surface = gSurfaces[idx];
+            if (!CGRectEqualToRect(gSurfaceClearedRect[idx], fit)) {
+                IOSurfaceLock(surface, 0, NULL);
+                FillBlack((uint8_t *)IOSurfaceGetBaseAddress(surface),
+                          IOSurfaceGetBytesPerRow(surface) * gHeight);
+                IOSurfaceUnlock(surface, 0, NULL);
+                gSurfaceClearedRect[idx] = fit;
+            }
+            CGRect fromRect = ci.extent;
+            if (fabs(fit.size.width - srcW) > 0.5 || fabs(fit.size.height - srcH) > 0.5) {
+                ci = [[ci imageByClampingToExtent] imageByApplyingTransform:
+                    CGAffineTransformMakeScale(fit.size.width / srcW, fit.size.height / srcH)];
+                fromRect = CGRectMake(0, 0, fit.size.width, fit.size.height);
+            }
+            CIRenderDestination *dest = [[CIRenderDestination alloc] initWithIOSurface:(__bridge IOSurface *)surface];
+            dest.colorSpace = nil;
+            dest.alphaMode = CIRenderDestinationAlphaNone;
+            NSError *renderErr = nil;
+            CIRenderTask *task = [ciCtx startTaskToRender:ci fromRect:fromRect toDestination:dest
+                                                  atPoint:FlipY(fit).origin error:&renderErr];
+            if (task && [task waitUntilCompletedAndReturnError:&renderErr]) {
+                if (src) CFRelease(src);
+                CommitSurface(idx, fit);
+                return YES;
+            }
+        }
+    }
+
+    // Fallback to ImageIO/CoreGraphics if CoreImage could not decode or render this format.
+    if (!src) {
+        options = @{ (id)kCGImageSourceShouldCache: @NO };
+        src = CGImageSourceCreateWithData((__bridge CFDataRef)encoded, (__bridge CFDictionaryRef)options);
+        if (!src) return NO;
     }
     CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)options);
     CFRelease(src);
     if (!img) return NO;
-    BOOL published = PublishCGImage(img, NO, NULL);
+    size_t imgW = CGImageGetWidth(img), imgH = CGImageGetHeight(img);
+    BOOL published = imgW > 0 && imgH > 0 &&
+        PublishCGImageIntoSlot(img, idx, NoUpscaleFitRect(imgW, imgH), NULL);
     CGImageRelease(img);
     return published;
 }
@@ -1167,7 +1419,7 @@ static BOOL HandleControlLine(int fd, NSData *data, uint64_t *owner) {
     if ([action isEqualToString:@"shutdown"]) {
         NSData *r = EncodeReply(@{ @"ok": @YES, @"shutdown": @YES });
         write(fd, r.bytes, r.length);
-        gShouldExit = 1;
+        dispatch_async(dispatch_get_main_queue(), ^{ RequestShutdown(); });
         return NO;
     }
     if ([action isEqualToString:@"switch"]) {
@@ -1245,60 +1497,67 @@ static void HandleClient(int fd) {
             ssize_t n = read(fd, tmp, sizeof(tmp));
             if (n <= 0) break;
             [buf appendBytes:tmp length:(size_t)n];
-            while (!broken) {
-                NSUInteger avail = buf.length - readPos;
-                if (!frameMode) {
-                    const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
-                    const uint8_t *newline = memchr(bytes, '\n', avail);
-                    if (!newline) {
-                        if (avail > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
-                        break;
-                    }
-                    NSUInteger length = (NSUInteger)(newline - bytes);
-                    if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
-                    NSData *line = [NSData dataWithBytes:bytes length:length];
-                    readPos += length + 1;
-                    if (length > 0 && HandleControlLine(fd, line, &owner)) frameMode = YES;
-                    continue;
-                }
-                // Drain all complete frames currently buffered and decode only the latest one.
-                NSData *latestFrame = nil;
-                while (buf.length - readPos >= 4) {
-                    const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
-                    uint32_t size = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
-                                  | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
-                    if (size == 0 || size > SIMCAM_MAX_PUSHED_FRAME_BYTES) {
-                        fprintf(stderr, "[serve-sim-camera] frame stream out of sync (%u bytes) — closing\n", size);
-                        broken = YES;
-                        break;
-                    }
-                    if (buf.length - readPos < (NSUInteger)size + 4) break;
-                    latestFrame = [NSData dataWithBytes:bytes + 4 length:size];
-                    readPos += (NSUInteger)size + 4;
-                }
-                if (readPos == buf.length) {
-                    buf.length = 0;
-                    readPos = 0;
-                } else if (readPos >= 65536) {
-                    [buf replaceBytesInRange:NSMakeRange(0, readPos) withBytes:NULL length:0];
-                    readPos = 0;
-                }
-                if (broken || !latestFrame) break;
-                __block BOOL stale = NO;
-                @autoreleasepool {
-                    dispatch_sync(gSourceQueue, ^{
-                        if (gActiveSource != SimCamSourceStream || gStreamOwner != owner || gShouldExit) {
-                            stale = YES;
-                            return;
+            @autoreleasepool {
+                while (!broken) {
+                    NSUInteger avail = buf.length - readPos;
+                    if (!frameMode) {
+                        const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
+                        const uint8_t *newline = memchr(bytes, '\n', avail);
+                        if (!newline) {
+                            if (avail > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
+                            break;
                         }
-                        if (PublishEncodedFrame(latestFrame)) {
-                            gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
-                            atomic_store_explicit(&gHeader->active, 1, memory_order_release);
+                        NSUInteger length = (NSUInteger)(newline - bytes);
+                        if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
+                        NSData *line = [NSData dataWithBytes:bytes length:length];
+                        readPos += length + 1;
+                        if (length > 0 && HandleControlLine(fd, line, &owner)) frameMode = YES;
+                        continue;
+                    }
+                    // Drain all complete frames currently buffered and copy/decode only the latest one.
+                    NSUInteger latestOffset = NSNotFound;
+                    uint32_t latestSize = 0;
+                    while (buf.length - readPos >= 4) {
+                        const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
+                        uint32_t size = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
+                                      | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+                        if (size == 0 || size > SIMCAM_MAX_PUSHED_FRAME_BYTES) {
+                            fprintf(stderr, "[serve-sim-camera] frame stream out of sync (%u bytes) — closing\n", size);
+                            broken = YES;
+                            break;
+                        }
+                        if (buf.length - readPos < (NSUInteger)size + 4) break;
+                        latestOffset = readPos + 4;
+                        latestSize = size;
+                        readPos += (NSUInteger)size + 4;
+                    }
+                    NSData *latestFrame = (!broken && latestOffset != NSNotFound)
+                        ? [NSData dataWithBytes:(const uint8_t *)buf.bytes + latestOffset length:latestSize]
+                        : nil;
+                    if (readPos == buf.length) {
+                        buf.length = 0;
+                        readPos = 0;
+                    } else if (readPos >= 65536) {
+                        [buf replaceBytesInRange:NSMakeRange(0, readPos) withBytes:NULL length:0];
+                        readPos = 0;
+                    }
+                    if (broken || !latestFrame) break;
+                    __block BOOL stale = NO;
+                    dispatch_sync(gSourceQueue, ^{
+                        @autoreleasepool {
+                            if (gActiveSource != SimCamSourceStream || gStreamOwner != owner || gShouldExit) {
+                                stale = YES;
+                                return;
+                            }
+                            if (PublishEncodedFrame(latestFrame)) {
+                                gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
+                                atomic_store_explicit(&gHeader->active, 1, memory_order_release);
+                            }
                         }
                     });
+                    // Close a stale connection so the server reconnects instead of sending dropped frames.
+                    if (stale) { broken = YES; break; }
                 }
-                // Close a stale connection so the server reconnects instead of sending dropped frames.
-                if (stale) { broken = YES; break; }
             }
         }
         close(fd);
@@ -1372,9 +1631,8 @@ static BOOL CreateSurfaces(void) {
             fprintf(stderr, "[serve-sim-camera] IOSurfaceCreate failed at %u\n", i);
             return NO;
         }
-        IOSurfaceLock(s, 0, NULL);
-        FillBlack((uint8_t *)IOSurfaceGetBaseAddress(s), IOSurfaceGetBytesPerRow(s) * gHeight);
-        IOSurfaceUnlock(s, 0, NULL);
+        // Leave pages unfaulted until a writer actually uses this ring slot. Each writer clears
+        // bars on first use because gSurfaceClearedRect[i] starts at CGRectZero.
         gSurfaces[i] = s;
         gSurfaceClearedRect[i] = CGRectZero;
         gSurfaceTable->ids[i] = IOSurfaceGetID(s);
@@ -1495,13 +1753,23 @@ int main(int argc, const char *argv[]) {
             }
         }
 
-        signal(SIGINT, HandleSig);
-        signal(SIGTERM, HandleSig);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+        dispatch_source_t sigInt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+        dispatch_source_t sigTerm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigInt, ^{ RequestShutdown(); });
+        dispatch_source_set_event_handler(sigTerm, ^{ RequestShutdown(); });
+        dispatch_resume(sigInt);
+        dispatch_resume(sigTerm);
 
         fprintf(stderr, "[serve-sim-camera] running — Ctrl+C to stop\n");
         while (!gShouldExit) {
-            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+            @autoreleasepool {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]];
+            }
         }
+        dispatch_source_cancel(sigInt);
+        dispatch_source_cancel(sigTerm);
         atomic_store_explicit(&gHeader->active, 0, memory_order_release);
         if (gAcceptSource) dispatch_source_cancel(gAcceptSource);
         if (gControlListenFd >= 0) { close(gControlListenFd); if (socketPath) unlink(socketPath); }
