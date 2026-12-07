@@ -1252,8 +1252,13 @@ describe("MicInjector file clips", () => {
     const { clock, injector, streams, setRecording } = setup();
     setRecording(true);
     injector.play(constantPcm(100, 100), { label: "loop", loop: true });
-    await clock.advance(1_000);
-    expect(injector.setLoop(false).source).toMatchObject({ loop: false, finished: false });
+    // Advance mid-iteration (1_000 ms + 40 ms -> 40 ms into the 100 ms clip).
+    await clock.advance(1_040);
+    expect(injector.setLoop(false).source).toMatchObject({
+      loop: false,
+      positionMs: 40,
+      finished: false,
+    });
     await clock.advance(1_000);
     expect(isSilent(streams[0]!.packets.at(-1)!)).toBe(true);
     expect(injector.status().source).toMatchObject({
@@ -1286,6 +1291,39 @@ describe("MicInjector file clips", () => {
       positionMs: 0,
       finished: false,
     });
+    await injector.dispose();
+  });
+
+  test("setLoop(false) at a packet-aligned boundary stops without an extra playback", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    // Exact multiple of PACKET_MS (20 ms) and MAX_AHEAD_MS (100 ms): initial burst sends the whole clip.
+    injector.play(constantPcm(MAX_AHEAD_MS, 100), { label: "exact", loop: true });
+    await clock.advance(0);
+    const stream = streams[0]!;
+    expect(stream.packets.length).toBe(MAX_AHEAD_MS / PACKET_MS);
+    expect(stream.packets.every((packet) => everySample(packet, 50))).toBe(true);
+    // While looping, status normalizes EOF back to 0 and never reads as finished.
+    expect(injector.status().source).toMatchObject({
+      kind: "audio",
+      loop: true,
+      positionMs: 0,
+      durationMs: MAX_AHEAD_MS,
+      finished: false,
+    });
+
+    // Disabling loop before the next packet wraps finishes at EOF instead of starting iteration 2.
+    expect(injector.setLoop(false).source).toMatchObject({
+      kind: "audio",
+      loop: false,
+      positionMs: MAX_AHEAD_MS,
+      durationMs: MAX_AHEAD_MS,
+      finished: true,
+    });
+    const before = stream.packets.length;
+    await clock.advance(PACKET_MS * 2);
+    expect(stream.packets.length).toBe(before + 2);
+    expect(stream.packets.slice(before).every(isSilent)).toBe(true);
     await injector.dispose();
   });
 
