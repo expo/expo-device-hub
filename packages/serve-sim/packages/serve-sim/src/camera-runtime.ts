@@ -239,6 +239,8 @@ export interface CameraRuntimeDeps {
   sendHelperCommand(udid: string, command: object): Promise<CameraHelperReply>;
   spawnHelper(args: SpawnHelperArgs): number;
   stopHelper(udid: string): void;
+  /** How long a new helper may refuse status connections before enable fails. */
+  helperStartTimeoutMs: number;
 }
 
 const defaultDeps: CameraRuntimeDeps = {
@@ -252,6 +254,7 @@ const defaultDeps: CameraRuntimeDeps = {
   sendHelperCommand,
   spawnHelper: spawnCameraHelper,
   stopHelper: stopExistingHelper,
+  helperStartTimeoutMs: 3000,
 };
 
 /** The shm header version, SIMCAM_SHM_VERSION in SimCamShared.h. The helper reports it as `protocol`. */
@@ -340,7 +343,7 @@ async function replaceHelper(
   // @ref LLP 0007.001#the-first-source — a helper whose source failed runs the placeholder and says why.
   let status: CameraHelperReply;
   try {
-    status = await deps.sendHelperCommand(udid, { action: "status" });
+    status = await readNewHelperStatus(deps, udid);
   } catch (error) {
     stopSpawnedHelper(deps, udid, spawnedPid);
     throw new Error(
@@ -361,6 +364,26 @@ async function replaceHelper(
     } catch {} // non-fatal; the injector falls back to its env or default
   }
   return { shmName, spawnedPid };
+}
+
+/**
+ * The helper creates its socket file with bind() and accepts connections only after listen(), so a
+ * read in between is refused. Retry only that refusal: a timeout or a bad reply fails at once.
+ */
+async function readNewHelperStatus(
+  deps: CameraRuntimeDeps,
+  udid: string,
+): Promise<CameraHelperReply> {
+  const deadline = Date.now() + deps.helperStartTimeoutMs;
+  for (;;) {
+    try {
+      return await deps.sendHelperCommand(udid, { action: "status" });
+    } catch (error) {
+      const refused = (error as { code?: unknown } | null)?.code === "ECONNREFUSED";
+      if (!refused || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
 }
 
 function stopSpawnedHelper(deps: CameraRuntimeDeps, udid: string, pid: number): void {

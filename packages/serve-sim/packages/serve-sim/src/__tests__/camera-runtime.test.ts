@@ -108,8 +108,11 @@ function stubCamera(opts: {
   alivePid?: number | null;
   status?: CameraHelperReply;
   spawnedStatus?: CameraHelperReply | Error;
+  /** The spawned helper refuses this many status connections, as between its bind and listen. */
+  refusedStatusReads?: number;
   loader?: boolean;
 }) {
+  let refused = opts.refusedStatusReads ?? 0;
   let alivePid = opts.alivePid ?? null;
   let nextPid = 5000;
   const calls = {
@@ -134,6 +137,10 @@ function stubCamera(opts: {
     sendHelperCommand: async (_udid, command) => {
       calls.commands.push(command);
       if ((command as { action: string }).action !== "status") return { ok: true };
+      if (calls.spawned.length > 0 && refused > 0) {
+        refused--;
+        throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+      }
       // A helper this test spawned reports its own first source.
       if (calls.spawned.length > 0 && opts.spawnedStatus) {
         if (opts.spawnedStatus instanceof Error) throw opts.spawnedStatus;
@@ -150,6 +157,7 @@ function stubCamera(opts: {
       calls.stopped.push(alivePid);
       alivePid = null;
     },
+    helperStartTimeoutMs: 300,
   };
   return { capability: createCameraCapability(deps), calls };
 }
@@ -254,5 +262,24 @@ test("enable fails and stops the new helper when it does not report its source",
     "camera helper did not report its source: helper timeout",
   );
   // The first stop runs before the spawn and finds no helper.
+  expect(calls.stopped).toEqual([null, 5000]);
+});
+
+test("enable waits for a new helper that refuses its first status connections", async () => {
+  const { capability, calls } = stubCamera({ refusedStatusReads: 2 });
+  const prepared = await capability.setEnabled(enableImage);
+  expect(prepared).not.toBeNull();
+  // The first stop runs before the spawn and finds no helper.
+  expect(calls.stopped).toEqual([null]);
+  expect(calls.commands.filter((c) => (c as { action: string }).action === "status")).toHaveLength(
+    3,
+  );
+});
+
+test("enable fails and stops a new helper that refuses status connections until the deadline", async () => {
+  const { capability, calls } = stubCamera({ refusedStatusReads: Number.POSITIVE_INFINITY });
+  await expect(capability.setEnabled(enableImage)).rejects.toThrow(
+    "camera helper did not report its source: connect ECONNREFUSED",
+  );
   expect(calls.stopped).toEqual([null, 5000]);
 });
