@@ -4,6 +4,7 @@ import { resolve } from "path";
 import { findBootedDevice, resolveDevice } from "./device";
 import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime/manager";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
+import { ensureStateDir } from "./state-paths";
 import {
   cameraCapability,
   locateCameraHelper,
@@ -296,6 +297,8 @@ Examples:
 
   try {
     validatedAdditionalDylibs();
+    // Check the state directory before any notice, so --quiet prints only the JSON error.
+    ensureStateDir();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (quiet) console.log(JSON.stringify({ error: message }));
