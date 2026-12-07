@@ -27,6 +27,7 @@ import { DEVICE_TITLE_HEIGHT, DeviceTitle } from "./DeviceTitle";
 import { deviceScreenLoading } from "./DeviceScreenStatus";
 import { type ClipboardRequest, ClipboardToaster, useClipboardToast } from "./ClipboardToast";
 import { PhoneFrame, type PhoneFrameFoldPreview } from "./PhoneFrame";
+import { useMicrophoneFrameGrantToast } from "./MicrophoneFrameGrantToast";
 import { useModelUnavailableToast } from "./ModelPreviewToast";
 import { ScreenshotToaster, useScreenshotToast } from "./ScreenshotToast";
 import { STREAM_CONTROLS_HEIGHT, StreamControls } from "./StreamControls";
@@ -189,6 +190,9 @@ export function StreamPanel({
   };
   // Android has its own navigation buttons; iOS has only Home.
   const android = client.platform === "android";
+  // If a host frame reloaded the dashboard after granting `allow="microphone"`,
+  // prompt the user to click "Use browser mic" again.
+  useMicrophoneFrameGrantToast(Boolean(client.capabilities.microphone));
 
   const controls = (
     <StreamControls
