@@ -94,6 +94,7 @@ import {
   parseMicSocketOptions,
   refuseMicSocket,
 } from "./mic-ws.ts";
+import { parseWsMicClientJson } from "./shared/websocket-contracts.ts";
 import {
   clearAppData,
   forceStopApp,
@@ -2697,6 +2698,37 @@ export function createRouter(
     return first.serial;
   };
 
+  // Microphone sockets must not guess between multiple connected devices when neither `?device=`
+  // nor a prior selection names one (packages/serve-emu/AGENTS.md device-selection rule).
+  const resolveMicrophoneSerial = async (requested?: string | null): Promise<string> => {
+    const discovered = await readOnlineDevices();
+    for (const serial of stoppingSerials) {
+      if (!discovered.some((device) => device.serial === serial)) {
+        stoppingSerials.delete(serial);
+      }
+    }
+    const online = discovered.filter((device) => !stoppingSerials.has(device.serial));
+    if (requested) {
+      if (!online.some((d) => d.serial === requested)) {
+        throw new Error(`device ${requested} is not connected`);
+      }
+      return requested;
+    }
+    if (selectedSerial && online.some((device) => device.serial === selectedSerial)) {
+      return selectedSerial;
+    }
+    if (online.length === 0) {
+      throw new Error("No booted Android device found. Start an emulator or attach a device.");
+    }
+    if (online.length > 1) {
+      throw new Error(
+        `Multiple Android devices are connected (${online.map((d) => d.serial).join(", ")}). Specify ?device=<serial>.`,
+      );
+    }
+    selectedSerial = online[0]!.serial;
+    return selectedSerial;
+  };
+
   const defaultStreamModeFor = (serial: string): StreamMode => {
     const configured = isEmulatorSerial(serial) ? defaults.streamMode : undefined;
     // @ref LLP 0031#integration — the capture default needs an agent; other emulators use gRPC
@@ -3726,19 +3758,31 @@ export function createRouter(
       socket.close(1008, "Unauthorized");
       return;
     }
+    if (opts.request && !isAllowedMutationOrigin(opts.request, defaults)) {
+      refuseMicSocket(
+        socket,
+        "Browser origin is not allowed to mutate serve-emu state",
+        1008,
+        "forbidden origin",
+      );
+      return;
+    }
     if (stopped) {
       refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
       return;
     }
     // The client can go away or send frames while the serial resolves.
     let closed = false;
+    let earlyStop = false;
+    let earlyBinaryCount = 0;
+    let earlyTextCount = 0;
     const earlyMessages: EarlyMicMessage[] = [];
     const MAX_EARLY_MIC_MESSAGES = 16;
     socket.onClose(() => {
       closed = true;
     });
     socket.onBinaryMessage((data) => {
-      if (closed) return;
+      if (closed || earlyStop) return;
       if (data.byteLength > MAX_MIC_WS_FRAME_BYTES) {
         closed = true;
         try {
@@ -3746,11 +3790,18 @@ export function createRouter(
         } catch {}
         return;
       }
-      if (earlyMessages.length >= MAX_EARLY_MIC_MESSAGES) earlyMessages.shift();
+      if (earlyBinaryCount >= MAX_EARLY_MIC_MESSAGES) {
+        const oldestBinary = earlyMessages.findIndex((entry) => entry.kind === "binary");
+        if (oldestBinary >= 0) {
+          earlyMessages.splice(oldestBinary, 1);
+          earlyBinaryCount--;
+        }
+      }
       earlyMessages.push({ kind: "binary", data });
+      earlyBinaryCount++;
     });
     socket.onTextMessage((text) => {
-      if (closed) return;
+      if (closed || earlyStop) return;
       if (text.length > MAX_MIC_WS_TEXT_BYTES || Buffer.byteLength(text) > MAX_MIC_WS_TEXT_BYTES) {
         closed = true;
         try {
@@ -3758,8 +3809,20 @@ export function createRouter(
         } catch {}
         return;
       }
-      if (earlyMessages.length < MAX_EARLY_MIC_MESSAGES) {
+      let isStop = false;
+      try {
+        parseWsMicClientJson(text);
+        isStop = true;
+      } catch {}
+      if (isStop) {
+        // Never drop or evict a queued stop behind buffered PCM; ignore frames after it.
+        earlyStop = true;
         earlyMessages.push({ kind: "text", text });
+        return;
+      }
+      if (earlyTextCount < MAX_EARLY_MIC_MESSAGES) {
+        earlyMessages.push({ kind: "text", text });
+        earlyTextCount++;
       }
     });
     const url = opts.request ? new URL(opts.request.url) : null;
@@ -3776,7 +3839,7 @@ export function createRouter(
       return;
     }
     try {
-      serial = await resolveSerial(opts.serial ?? url?.searchParams.get("device"));
+      serial = await resolveMicrophoneSerial(opts.serial ?? url?.searchParams.get("device"));
     } catch (err) {
       if (!closed) refuseMicSocket(socket, errMsg(err), 1008, "device unavailable");
       return;
@@ -3849,6 +3912,7 @@ export function createRouter(
     authorizeUpgrade,
     attachWebSocket,
     attachMicrophoneWebSocket,
+    disposeMicrophone: (serial: string) => micInjectors.delete(serial),
     stopAll,
   };
 }

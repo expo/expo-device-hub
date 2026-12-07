@@ -37,6 +37,7 @@ import { SERVER_PLATFORM_FILTER } from "./platform-filter";
 import {
   EMU_PREFIX,
   EMU_TOKEN_SUBPROTOCOL_PREFIX,
+  disposeAndroidMicrophone,
   emuAllowsOrigin,
   emuCameraFeeds,
   emulatorCapture,
@@ -270,8 +271,8 @@ async function routeRequest(request: Request): Promise<Response | null> {
         actionKind === "boot"
           ? await bootHubDevice(action, emuCameraFeeds, emulatorCapture)
           : actionKind === "shutdown"
-            ? await shutdownHubDevice(action)
-            : await removeHubDevice(action);
+            ? await shutdownHubDevice(action, disposeAndroidMicrophone)
+            : await removeHubDevice(action, disposeAndroidMicrophone);
       if (result.ok) refreshDeviceList();
       return jsonResponse(result);
     } catch (error) {

@@ -89,6 +89,10 @@ export const finishAndroidScreenRecording = (): Promise<RecordingFinish> =>
 
 export const shutdownAndroid = (): Promise<void> => androidSession.shutdown();
 
+/** Releases any microphone injector and live socket bound to a stopped Android emulator serial. */
+export const disposeAndroidMicrophone = (serial: string): Promise<void> =>
+  router.disposeMicrophone(serial);
+
 // Preserve embedded-host cleanup. The CLI awaits the same shutdown promise before exiting.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
