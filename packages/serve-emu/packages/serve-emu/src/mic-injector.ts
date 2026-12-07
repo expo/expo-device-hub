@@ -327,11 +327,12 @@ export class MicInjector {
         droppedMs: Math.round(source.buffer.droppedMs),
       };
     }
+    const offset = source.loop && source.offset >= source.pcm.length ? 0 : source.offset;
     return {
       kind: "audio",
       label: source.label,
       loop: source.loop,
-      positionMs: Math.round((source.offset / MIC_BYTES_PER_SECOND) * 1_000),
+      positionMs: Math.round((offset / MIC_BYTES_PER_SECOND) * 1_000),
       durationMs: Math.round((source.pcm.length / MIC_BYTES_PER_SECOND) * 1_000),
       finished: !source.loop && source.offset >= source.pcm.length,
     };
@@ -880,8 +881,8 @@ export class MicInjector {
       filled += copied;
       source.offset += copied;
     }
-    // Wrap a loop at once, so a looping clip never reads as finished between two packets.
-    if (source.loop && source.offset >= source.pcm.length) source.offset = 0;
+    // Keep a packet-aligned EOF offset until the next packet actually wraps, so setLoop(false)
+    // right after the last packet stops instead of queuing a full extra playback.
     return packet;
   }
 }
