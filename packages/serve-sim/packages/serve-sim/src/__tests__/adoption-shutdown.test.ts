@@ -4,7 +4,7 @@ import { runChildSuite } from "./fixtures/run-child-suite";
 test("adoption confirms shutdown and preserves foreign Simulator ownership", async () => {
   const { exitCode, output } = await runChildSuite("adoption-shutdown.child.ts");
   expect(exitCode, output).toBe(0);
-  expect(output).toContain("21 pass");
+  expect(output).toContain("22 pass");
 }, 30_000);
 
 test("preview publication does not wait synchronously on another process", async () => {

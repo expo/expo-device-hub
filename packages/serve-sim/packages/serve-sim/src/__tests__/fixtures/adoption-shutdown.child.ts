@@ -44,7 +44,9 @@ mock.module("../../simctl", () => ({
     throw new Error(`Unexpected native command: ${args.join(" ")}`);
   },
 }));
-const { releaseSession, reserveDeviceSession } = await import("../../capabilities/runtime/manager");
+const { devicesArmedHere, releaseSession, reserveDeviceSession } =
+  await import("../../capabilities/runtime/manager");
+const { stopCameraHelperDuringShutdown } = await import("../../capabilities/camera");
 
 async function fixture(run: (dir: string) => Promise<void>) {
   const state = useTempStateDir();
@@ -375,6 +377,80 @@ test("grid shutdown stops the mic helper while preserving standalone camera feed
         capabilities: Record<string, unknown>;
       };
       expect(Object.keys(remaining.capabilities)).toEqual(["camera"]);
+    } finally {
+      micHelper.kill("SIGKILL");
+      camHelper.kill("SIGKILL");
+      rmSync(micDir, { recursive: true, force: true });
+      rmSync(camDir, { recursive: true, force: true });
+      rmSync(micHelperSocketFile("owned"), { force: true });
+    }
+  });
+});
+
+test("grid shutdown keeps session-owned camera in armedHere so preview teardown stops its helper", async () => {
+  await fixture(async (dir) => {
+    const micDir = mkdtempSync(join(tmpdir(), "grid-session-mic-"));
+    const micBin = join(micDir, "serve-sim-mic-helper");
+    symlinkSync("/bin/sh", micBin);
+    const micHelper = spawn(micBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const camDir = mkdtempSync(join(tmpdir(), "grid-session-cam-"));
+    const camBin = join(camDir, "serve-sim-camera-helper");
+    symlinkSync("/bin/sh", camBin);
+    const camHelper = spawn(camBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await Promise.all([
+      new Promise((resolve) => micHelper.stdout!.once("data", resolve)),
+      new Promise((resolve) => camHelper.stdout!.once("data", resolve)),
+    ]);
+    try {
+      await reserveDeviceSession("owned");
+      const launch = join(dir, "launch-owned.json");
+      writeFileSync(
+        launch,
+        JSON.stringify({
+          sessionPids: [process.pid],
+          launchArgs: [],
+          capabilities: {
+            camera: {
+              name: "camera",
+              dylib: "/owned/camera.dylib",
+              scope: "allApps",
+              ownerPids: [process.pid],
+            },
+            mic: {
+              name: "mic",
+              dylib: "/owned/mic.dylib",
+              scope: "userApps",
+              ownerPids: [process.pid],
+            },
+          },
+        }),
+      );
+      mkdirSync(dirname(micHelperPidFile("owned")), { recursive: true });
+      writeFileSync(micHelperPidFile("owned"), String(micHelper.pid));
+      writeFileSync(micHelperSocketFile("owned"), "");
+      mkdirSync(dirname(cameraHelperPidFile("owned")), { recursive: true });
+      writeFileSync(cameraHelperPidFile("owned"), String(camHelper.pid));
+
+      await stopDeviceInProcess("owned");
+
+      expect(hasProcessExited(micHelper.pid!)).toBe(true);
+      expect(hasProcessExited(camHelper.pid!)).toBe(false);
+      // The preview session still owns the retained camera, so teardown must still visit this device.
+      expect(devicesArmedHere()).toContain("owned");
+
+      for (const udid of devicesArmedHere()) {
+        await releaseSession(udid, process.pid, (capability) => {
+          if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
+        });
+      }
+      expect(hasProcessExited(camHelper.pid!)).toBe(true);
+      expect(existsSync(cameraHelperPidFile("owned"))).toBe(false);
+      expect(existsSync(launch)).toBe(false);
+      expect(devicesArmedHere()).not.toContain("owned");
     } finally {
       micHelper.kill("SIGKILL");
       camHelper.kill("SIGKILL");
