@@ -479,10 +479,96 @@ test("a read that started before a socket status never replaces it", async () =>
   expect(client.microphone?.source).toEqual(LIVE);
 });
 
-test("an upload stops browser capture first", async () => {
+test("an upload keeps live browser capture running until the server accepts it", async () => {
   await mount();
   await act(async () => client.startBrowserMicrophone());
   await act(async () => sessions[0]!.options.onStreaming?.());
+  await act(async () =>
+    sessions[0]!.options.onStatus?.({
+      supported: true,
+      status: { supported: true, stream: "streaming", source: LIVE, lastError: null },
+    }),
+  );
+  log.length = 0;
+  const upload = deferred<Response>();
+  respond = (call) => (call.method === "GET" ? ok(LIVE) : upload.promise);
+
+  await act(async () => client.setMicrophoneAudio(new Blob(["x"]), { label: "clip.wav" }));
+  // Established live capture stays active while the file uploads and decodes.
+  expect(log).toEqual(["POST /api/microphone/audio"]);
+  expect(sessions[0]!.stops).toBe(0);
+  expect(client.browserMicrophoneState).toBe("streaming");
+
+  await act(async () => upload.resolve(ok(CLIP)));
+  expect(log).toEqual(["POST /api/microphone/audio", "stop"]);
+  expect(sessions[0]!.stops).toBe(1);
+  expect(client.browserMicrophoneState).toBe("idle");
+  expect(client.microphone?.source).toEqual(CLIP);
+  expect(client.microphoneError).toBeNull();
+});
+
+test("a rejected upload leaves live browser capture active", async () => {
+  await mount();
+  await act(async () => client.startBrowserMicrophone());
+  await act(async () => sessions[0]!.options.onStreaming?.());
+  await act(async () =>
+    sessions[0]!.options.onStatus?.({
+      supported: true,
+      status: { supported: true, stream: "streaming", source: LIVE, lastError: null },
+    }),
+  );
+  respond = (call) =>
+    call.method === "GET"
+      ? ok(LIVE)
+      : Response.json(
+          { ok: false, error: "audio clip is longer than 10 minutes" },
+          { status: 400 },
+        );
+
+  await act(async () => client.setMicrophoneAudio(new Blob(["x"]), { label: "too-long.wav" }));
+  expect(sessions[0]!.stops).toBe(0);
+  expect(client.browserMicrophoneState).toBe("streaming");
+  expect(client.microphone?.source).toEqual(LIVE);
+  expect(client.microphoneError).toBe("audio clip is longer than 10 minutes");
+
+  // Network failure during upload also keeps live browser capture active.
+  respond = (call) => {
+    if (call.method === "GET") return ok(LIVE);
+    throw new TypeError("network");
+  };
+  await act(async () => client.setMicrophoneAudio(new Blob(["x"]), { label: "retry.wav" }));
+  expect(sessions[0]!.stops).toBe(0);
+  expect(client.browserMicrophoneState).toBe("streaming");
+  expect(client.microphoneError).toBe("Microphone update failed");
+});
+
+test("server replacement triggered by our own upload does not surface a takeover error", async () => {
+  await mount();
+  await act(async () => client.startBrowserMicrophone());
+  await act(async () => sessions[0]!.options.onStreaming?.());
+  const upload = deferred<Response>();
+  respond = (call) => (call.method === "GET" ? ok(CLIP) : upload.promise);
+
+  await act(async () => client.setMicrophoneAudio(new Blob(["x"]), { label: "clip.wav" }));
+  // The server's injector.play() sends mic-stopped: replaced before the HTTP 200 body arrives.
+  await act(async () =>
+    sessions[0]!.options.onEnd?.({
+      reason: "replaced",
+      error: "Browser microphone stopped because another source took over.",
+    }),
+  );
+  expect(client.browserMicrophoneState).toBe("idle");
+  expect(client.microphoneError).toBeNull();
+
+  await act(async () => upload.resolve(ok(CLIP)));
+  expect(client.microphone?.source).toEqual(CLIP);
+  expect(client.microphoneError).toBeNull();
+});
+
+test("an upload still cancels a pending permission request immediately", async () => {
+  await mount();
+  await act(async () => client.startBrowserMicrophone());
+  expect(client.browserMicrophoneState).toBe("requesting");
   log.length = 0;
   respond = () => ok(CLIP);
   await act(async () => client.setMicrophoneAudio(new Blob(["x"]), { label: "clip.wav" }));
@@ -490,7 +576,6 @@ test("an upload stops browser capture first", async () => {
   expect(sessions[0]!.stops).toBe(1);
   expect(client.browserMicrophoneState).toBe("idle");
   expect(client.microphone?.source).toEqual(CLIP);
-  expect(client.microphoneError).toBeNull();
 });
 
 test("a clear stops browser capture first", async () => {

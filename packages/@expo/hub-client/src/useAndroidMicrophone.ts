@@ -72,7 +72,13 @@ export function useAndroidMicrophone({
   // status from the socket, and a capture that starts or ends. A read that spans a bump is stale.
   const versionRef = useRef(0);
   /** The live browser capture. Its identity tells a late callback that it is not current. */
-  const sessionRef = useRef<{ stop: () => void; onClosed?: () => void } | null>(null);
+  const sessionRef = useRef<{
+    stop: () => void;
+    state: "requesting" | "streaming";
+    onClosed?: () => void;
+  } | null>(null);
+  /** True while our own audio upload is replacing an active browser capture on the server. */
+  const replacingSessionRef = useRef(false);
   /** Reads the status now, in place of a read in flight. */
   const refreshRef = useRef<() => void>(noop);
 
@@ -111,7 +117,11 @@ export function useAndroidMicrophone({
   }, []);
 
   const write = useCallback(
-    (path: string, init: RequestInit, takesMicrophone = false) => {
+    (
+      path: string,
+      init: RequestInit,
+      sessionMode: "keep" | "stop-before" | "replace-on-success" = "keep",
+    ) => {
       if (
         !active ||
         !baseUrl ||
@@ -123,9 +133,15 @@ export function useAndroidMicrophone({
       const tracker = writeTrackerRef.current;
       const request = tracker.start("microphone");
       if (!request) return;
-      // The write takes the device's microphone, so this browser's microphone is released
-      // first. A write that is ignored releases nothing.
-      if (takesMicrophone) stopSession(false);
+      // Clear stops capture at once. An upload keeps an established live stream running until
+      // the server accepts the clip (so a rejected file never cuts live recording), while still
+      // cancelling a pending permission request so a later grant cannot overtake the clip.
+      if (sessionMode === "stop-before") {
+        stopSession(false);
+      } else if (sessionMode === "replace-on-success") {
+        if (sessionRef.current?.state === "requesting") stopSession(false);
+        replacingSessionRef.current = true;
+      }
       versionRef.current++;
       const statusUrl = deviceApiUrl(baseUrl, "/api/microphone", device);
       const isCurrent = () =>
@@ -145,7 +161,9 @@ export function useAndroidMicrophone({
         .then(async (response) => {
           const payload: unknown = await response.json().catch(() => null);
           if (!isCurrent()) return;
+          if (sessionMode === "replace-on-success") replacingSessionRef.current = false;
           if (response.ok) {
+            if (sessionMode === "replace-on-success") stopSession(false);
             applyStatus(payload);
             return;
           }
@@ -159,10 +177,12 @@ export function useAndroidMicrophone({
         })
         .catch(() => {
           if (!isCurrent()) return;
+          if (sessionMode === "replace-on-success") replacingSessionRef.current = false;
           setMicrophoneError("Microphone update failed");
         })
         .finally(() => {
           if (!tracker.finish(request)) return;
+          if (sessionMode === "replace-on-success") replacingSessionRef.current = false;
           versionRef.current++;
           setMicrophonePending(false);
         });
@@ -179,7 +199,7 @@ export function useAndroidMicrophone({
           headers: { "Content-Type": audio.type || "application/octet-stream" },
           body: audio,
         },
-        true,
+        "replace-on-success",
       ),
     [write],
   );
@@ -196,7 +216,7 @@ export function useAndroidMicrophone({
   );
 
   const clearMicrophoneAudio = useCallback(
-    () => write("/api/microphone/audio", { method: "DELETE" }, true),
+    () => write("/api/microphone/audio", { method: "DELETE" }, "stop-before"),
     [write],
   );
 
@@ -212,7 +232,11 @@ export function useAndroidMicrophone({
     ) {
       return;
     }
-    const handle: { stop: () => void; onClosed?: () => void } = { stop: noop };
+    const handle: {
+      stop: () => void;
+      state: "requesting" | "streaming";
+      onClosed?: () => void;
+    } = { stop: noop, state: "requesting" };
     const isCurrent = () =>
       sessionRef.current === handle &&
       scopeRef.current === scope &&
@@ -226,7 +250,9 @@ export function useAndroidMicrophone({
       device,
       token,
       onStreaming: () => {
-        if (isCurrent()) setBrowserMicrophoneState("streaming");
+        if (!isCurrent()) return;
+        handle.state = "streaming";
+        setBrowserMicrophoneState("streaming");
       },
       onStatus: (read) => {
         if (!isCurrent()) return;
@@ -236,11 +262,13 @@ export function useAndroidMicrophone({
       onError: (message) => {
         if (isCurrent()) setMicrophoneError(message);
       },
-      onEnd: ({ error }) => {
+      onEnd: ({ reason, error }) => {
         if (!isCurrent()) return;
         sessionRef.current = null;
         versionRef.current++;
         setBrowserMicrophoneState("idle");
+        // Our own upload replaced the server's stream just before the HTTP response landed.
+        if (reason === "replaced" && replacingSessionRef.current) return;
         if (error) setMicrophoneError(error);
         refreshRef.current();
       },
@@ -258,6 +286,7 @@ export function useAndroidMicrophone({
   useEffect(() => {
     const tracker = writeTrackerRef.current;
     tracker.reset();
+    replacingSessionRef.current = false;
     versionRef.current++;
     setMicrophonePending(false);
     setMicrophone(NO_ANDROID_MICROPHONE);
