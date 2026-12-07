@@ -181,13 +181,16 @@ export async function releaseSession(
 }
 
 /**
- * Cleans up recorded capability state and host-side helpers after an ownerless
- * shutdown (such as stopping a Simulator from the preview grid). Re-checks under
- * the device lock that the Simulator is still shut down and not claimed by another
+ * Cleans up selected capability records and their host-side helpers after an
+ * ownerless shutdown (such as stopping a Simulator from the preview grid),
+ * while preserving other recorded capabilities (such as standalone camera
+ * feeds that should be restored on the next grid start). Re-checks under the
+ * device lock that the Simulator is still shut down and not claimed by another
  * exclusive session before releasing anything.
  */
 export async function releaseCapabilitiesAfterShutdown(
   udid: string,
+  shouldRelease: (capability: RecordedCapability) => boolean,
   onRelease: (capability: RecordedCapability) => void,
 ): Promise<void> {
   await waitForLaunchUpdates();
@@ -202,8 +205,22 @@ export async function releaseCapabilitiesAfterShutdown(
       return;
     }
     if (previous) {
-      for (const record of Object.values(previous.capabilities)) onRelease(record);
-      clearLaunchState(udid);
+      const kept: Record<string, RecordedCapability> = {};
+      const released: RecordedCapability[] = [];
+      for (const [name, record] of Object.entries(previous.capabilities)) {
+        if (shouldRelease(record)) released.push(record);
+        else kept[name] = record;
+      }
+      for (const record of released) onRelease(record);
+      if (
+        Object.keys(kept).length === 0 &&
+        !previous.sessionPids?.length &&
+        previous.exclusivePid === undefined
+      ) {
+        clearLaunchState(udid);
+      } else {
+        writeLaunchState(udid, { ...previous, capabilities: kept });
+      }
     }
     writeManagedStartupDylibs(udid, []);
     rmSync(capabilityConfigPath(udid), { force: true });
