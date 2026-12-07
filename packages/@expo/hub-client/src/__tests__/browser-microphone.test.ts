@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 
 import { type AndroidMicrophoneRead } from "../android-microphone";
 import {
+  browserMayAllowMicrophone,
   browserMicrophoneErrorMessage,
+  FRAME_MIC_PERMISSION_REQUESTED_KEY,
   startBrowserMicrophoneSession,
+  takeFrameMicrophonePermissionGrant,
   type BrowserMicrophoneEnd,
 } from "../browser-microphone";
 import { type DeviceMicrophoneSource } from "../types";
@@ -297,9 +300,9 @@ describe("a microphone that cannot start", () => {
     expectReleased(browser);
   }
 
-  test("an embedding page's permissions policy blocks the microphone", async () => {
+  test("an embedding page's permissions policy blocks the microphone and asks the parent frame", async () => {
     const browser = createFakeBrowser();
-    browser.window.parent = {};
+    browser.window.embed();
     const asked: string[] = [];
     browser.document.permissionsPolicy = {
       allowsFeature: (feature) => {
@@ -309,35 +312,126 @@ describe("a microphone that cannot start", () => {
     };
     await expectFailure(
       browser,
-      "Microphone access is blocked by the embedding page's permissions policy.",
+      "The page showing this preview blocks the microphone. Allow the microphone when that page asks, then try again.",
     );
     expect(asked).toEqual(["microphone"]);
     expect(browser.mediaRequests).toHaveLength(0);
+    expect(browser.window.parentMessages).toEqual([
+      {
+        message: { type: "serve-sim:permission-request", permission: "microphone" },
+        targetOrigin: "*",
+      },
+    ]);
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBe("1");
   });
 
-  test("the older featurePolicy name blocks the microphone too", async () => {
+  test("the older featurePolicy name blocks the microphone and asks the parent frame", async () => {
     const browser = createFakeBrowser();
-    browser.window.parent = {};
+    browser.window.embed();
     browser.document.featurePolicy = { allowsFeature: () => false };
     await expectFailure(
       browser,
-      "Microphone access is blocked by the embedding page's permissions policy.",
+      "The page showing this preview blocks the microphone. Allow the microphone when that page asks, then try again.",
     );
+    expect(browser.window.parentMessages).toEqual([
+      {
+        message: { type: "serve-sim:permission-request", permission: "microphone" },
+        targetOrigin: "*",
+      },
+    ]);
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBe("1");
   });
 
-  test("a top-level page does not read the policy", async () => {
+  for (const name of ["NotAllowedError", "PermissionDeniedError", "SecurityError"]) {
+    test(`framed ${name} without a policy API asks the parent frame and names both prompts`, async () => {
+      const browser = createFakeBrowser();
+      browser.window.embed();
+      browser.getUserMedia = async () => {
+        throw namedError(name);
+      };
+      await expectFailure(
+        browser,
+        "Microphone access was refused. Allow the microphone when the page showing this preview asks, or in your browser settings, then try again.",
+      );
+      expect(browser.window.parentMessages).toEqual([
+        {
+          message: { type: "serve-sim:permission-request", permission: "microphone" },
+          targetOrigin: "*",
+        },
+      ]);
+      expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBe("1");
+    });
+  }
+
+  test("framed NotAllowedError when policy already allows microphone does not ask the parent frame", async () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    browser.document.permissionsPolicy = { allowsFeature: () => true };
+    browser.getUserMedia = async () => {
+      throw namedError("NotAllowedError");
+    };
+    await expectFailure(
+      browser,
+      "Microphone permission was denied. Allow microphone access in your browser settings and try again.",
+    );
+    expect(browser.window.parentMessages).toEqual([]);
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+  });
+
+  test("a restricted sessionStorage does not prevent posting the frame permission request", async () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    browser.document.permissionsPolicy = { allowsFeature: () => false };
+    browser.environment.sessionStorage = {
+      getItem: () => {
+        throw new Error("storage blocked");
+      },
+      setItem: () => {
+        throw new Error("storage blocked");
+      },
+      removeItem: () => {
+        throw new Error("storage blocked");
+      },
+    };
+    await expectFailure(
+      browser,
+      "The page showing this preview blocks the microphone. Allow the microphone when that page asks, then try again.",
+    );
+    expect(browser.window.parentMessages).toEqual([
+      {
+        message: { type: "serve-sim:permission-request", permission: "microphone" },
+        targetOrigin: "*",
+      },
+    ]);
+  });
+
+  test("a top-level page does not read the policy or post frame permission requests", async () => {
     const browser = createFakeBrowser();
     browser.document.permissionsPolicy = { allowsFeature: () => false };
     const { events } = await startStreaming(browser);
     expect(events.ends).toEqual([]);
+    expect(browser.window.parentMessages).toEqual([]);
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+
+    const denied = createFakeBrowser();
+    denied.getUserMedia = async () => {
+      throw namedError("NotAllowedError");
+    };
+    await expectFailure(
+      denied,
+      "Microphone permission was denied. Allow microphone access in your browser settings and try again.",
+    );
+    expect(denied.window.parentMessages).toEqual([]);
+    expect(denied.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
   });
 
   test("an embedded page that the policy allows starts", async () => {
     const browser = createFakeBrowser();
-    browser.window.parent = {};
+    browser.window.embed();
     browser.document.permissionsPolicy = { allowsFeature: () => true };
     const { events } = await startStreaming(browser);
     expect(events.ends).toEqual([]);
+    expect(browser.window.parentMessages).toEqual([]);
   });
 
   for (const name of ["NotAllowedError", "PermissionDeniedError"]) {
@@ -380,6 +474,95 @@ describe("a microphone that cannot start", () => {
     );
     expect(browserMicrophoneErrorMessage(null)).toBe("Could not start the browser microphone.");
   });
+});
+
+describe("takeFrameMicrophonePermissionGrant and browserMayAllowMicrophone", () => {
+  test("returns null when no request marker was stored", () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    browser.document.permissionsPolicy = { allowsFeature: () => true };
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBeNull();
+  });
+
+  test("returns 'allowed' and clears the marker once the frame policy allows microphone", () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    browser.window.sessionStorage.setItem(FRAME_MIC_PERMISSION_REQUESTED_KEY, "1");
+    browser.document.permissionsPolicy = { allowsFeature: () => false };
+    // Still blocked: keep the marker until the frame actually reloads with allow="microphone".
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBeNull();
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBe("1");
+
+    browser.document.permissionsPolicy = { allowsFeature: () => true };
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBe("allowed");
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+    // Second call returns null because the marker was consumed.
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBeNull();
+  });
+
+  test("returns 'unknown' and clears the marker when the browser has no policy API", () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    browser.window.sessionStorage.setItem(FRAME_MIC_PERMISSION_REQUESTED_KEY, "1");
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBe("unknown");
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBeNull();
+  });
+
+  test("returns null and clears a stale marker when top-level", () => {
+    const browser = createFakeBrowser();
+    browser.window.sessionStorage.setItem(FRAME_MIC_PERMISSION_REQUESTED_KEY, "1");
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBeNull();
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+  });
+
+  test("returns null safely when sessionStorage throws", () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    browser.environment.sessionStorage = {
+      getItem: () => {
+        throw new Error("storage blocked");
+      },
+      setItem: () => {},
+      removeItem: () => {},
+    };
+    expect(takeFrameMicrophonePermissionGrant(browser.environment)).toBeNull();
+  });
+
+  test("browserMayAllowMicrophone returns false only when browser permissions report denied", async () => {
+    const browser = createFakeBrowser();
+    expect(await browserMayAllowMicrophone(browser.environment)).toBe(true);
+
+    browser.environment.navigator = {
+      permissions: { query: async () => ({ state: "denied" }) },
+    };
+    expect(await browserMayAllowMicrophone(browser.environment)).toBe(false);
+
+    browser.environment.navigator = {
+      permissions: { query: async () => ({ state: "prompt" }) },
+    };
+    expect(await browserMayAllowMicrophone(browser.environment)).toBe(true);
+
+    browser.environment.navigator = {
+      permissions: {
+        query: async () => {
+          throw new TypeError("unsupported");
+        },
+      },
+    };
+    expect(await browserMayAllowMicrophone(browser.environment)).toBe(true);
+  });
+});
+
+describe("browser support checks", () => {
+  async function expectFailure(browser: FakeBrowser, error: string) {
+    const { events } = start(browser);
+    await waitFor(() => events.ends.length === 1, "the end");
+    expect(events.ends).toEqual([{ reason: "failed", error }]);
+    expect(events.streaming).toBe(0);
+    expect(browser.sockets).toHaveLength(0);
+    expectReleased(browser);
+  }
 
   test("a browser without mediaDevices reports no capture support", async () => {
     const browser = createFakeBrowser();

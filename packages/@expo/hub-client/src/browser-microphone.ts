@@ -21,6 +21,8 @@ export interface BrowserMicrophoneEnvironment {
   window: BrowserMicWindow | null;
   document: BrowserMicDocument | null;
   navigator: BrowserMicNavigator | null;
+  /** Optional override for `window.sessionStorage` in tests. */
+  sessionStorage?: BrowserMicStorage | null;
   /** False on a page that the browser gives no microphone, such as plain HTTP on a LAN. */
   isSecureContext: boolean;
   AudioContext: (new () => BrowserMicAudioContext) | null;
@@ -32,8 +34,19 @@ export interface BrowserMicrophoneEnvironment {
   revokeObjectURL: (url: string) => void;
 }
 
+interface BrowserMicParent {
+  postMessage?(message: unknown, targetOrigin: string): void;
+}
+
+interface BrowserMicStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
 interface BrowserMicWindow {
-  parent?: unknown;
+  parent?: BrowserMicParent | unknown;
+  sessionStorage?: BrowserMicStorage | null;
   addEventListener(type: "pagehide", listener: () => void): void;
   removeEventListener(type: "pagehide", listener: () => void): void;
 }
@@ -54,6 +67,9 @@ interface BrowserMicNavigator {
       audio: { echoCancellation: boolean };
       video: false;
     }): Promise<BrowserMicStream>;
+  };
+  permissions?: {
+    query?(descriptor: { name: string }): Promise<{ state: string }>;
   };
 }
 
@@ -169,7 +185,15 @@ export interface BrowserMicrophoneSession {
   stop(): void;
 }
 
-const POLICY_BLOCKED = "Microphone access is blocked by the embedding page's permissions policy.";
+// @ref LLP 0010#framed-previews — protocol and sessionStorage marker shared with serve-sim and expo.dev
+const FRAME_PERMISSION_REQUEST_TYPE = "serve-sim:permission-request";
+const FRAME_PERMISSION_MICROPHONE = "microphone";
+export const FRAME_MIC_PERMISSION_REQUESTED_KEY = "serve-sim:frame-permission-requested:microphone";
+
+const POLICY_BLOCKED =
+  "The page showing this preview blocks the microphone. Allow the microphone when that page asks, then try again.";
+const REFUSED_IN_FRAME =
+  "Microphone access was refused. Allow the microphone when the page showing this preview asks, or in your browser settings, then try again.";
 const PERMISSION_DENIED =
   "Microphone permission was denied. Allow microphone access in your browser settings and try again.";
 const NOT_FOUND = "No browser microphone was found.";
@@ -207,14 +231,131 @@ function isNamed(value: unknown): value is { name: string } {
   );
 }
 
+function errorName(error: unknown): string {
+  return error instanceof Error || isNamed(error) ? error.name : "";
+}
+
+function isPermissionRefusal(error: unknown): boolean {
+  const name = errorName(error);
+  return name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError";
+}
+
+function isFramed(view: BrowserMicWindow | null | undefined): view is BrowserMicWindow {
+  return !!view && !!view.parent && view.parent !== view;
+}
+
+function readFramePolicy(
+  document: BrowserMicDocument | null | undefined,
+): BrowserMicPolicy | undefined {
+  return document?.permissionsPolicy ?? document?.featurePolicy;
+}
+
+function readStorage(environment: BrowserMicrophoneEnvironment): BrowserMicStorage | null {
+  try {
+    if (environment.sessionStorage !== undefined) return environment.sessionStorage;
+    return environment.window?.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** An embedded page can read whether its embedder allows the microphone. */
 function isBlockedByPolicy({ window: view, document }: BrowserMicrophoneEnvironment): boolean {
-  if (!view || !document || view.parent === view) return false;
-  const policy = document.permissionsPolicy ?? document.featurePolicy;
+  if (!isFramed(view) || !document) return false;
+  const policy = readFramePolicy(document);
   try {
-    return policy?.allowsFeature?.("microphone") === false;
+    return policy?.allowsFeature?.(FRAME_PERMISSION_MICROPHONE) === false;
   } catch {
     return false;
+  }
+}
+
+/**
+ * After a refused `getUserMedia` call in a frame, true when the frame policy lacks `microphone`
+ * or the browser has no policy API to check it (e.g. Safari/Firefox). When the policy already
+ * allows `microphone`, the refusal came from browser site settings instead.
+ */
+function shouldAskFrameForMicrophone({
+  window: view,
+  document,
+}: BrowserMicrophoneEnvironment): boolean {
+  if (!isFramed(view)) return false;
+  const policy = readFramePolicy(document);
+  if (!policy || typeof policy.allowsFeature !== "function") return true;
+  try {
+    return !policy.allowsFeature(FRAME_PERMISSION_MICROPHONE);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Asks the embedding page to grant microphone access to this iframe and reloads it on grant.
+ * @ref LLP 0010#framed-previews — why the embedding page, not the preview, grants frame permissions
+ */
+function requestFrameMicrophonePermission(environment: BrowserMicrophoneEnvironment): void {
+  const view = environment.window;
+  if (!isFramed(view)) return;
+  try {
+    readStorage(environment)?.setItem(FRAME_MIC_PERMISSION_REQUESTED_KEY, "1");
+  } catch {
+    // Restricted storage must not prevent posting the permission request.
+  }
+  try {
+    // The request carries no user data, so any target origin is safe.
+    (view.parent as BrowserMicParent).postMessage?.(
+      { type: FRAME_PERMISSION_REQUEST_TYPE, permission: FRAME_PERMISSION_MICROPHONE },
+      "*",
+    );
+  } catch {
+    // Ignore unreachable or non-standard parent windows.
+  }
+}
+
+export type BrowserMicrophoneFrameGrant = "allowed" | "unknown";
+
+/**
+ * On a later load in the same tab after this page asked the embedding page for microphone access:
+ * - `"allowed"` when the frame policy now allows `microphone`
+ * - `"unknown"` when the browser has no policy API to verify it
+ * - `null` otherwise (or while the policy still blocks `microphone`, keeping the marker)
+ */
+export function takeFrameMicrophonePermissionGrant(
+  environment?: Partial<BrowserMicrophoneEnvironment>,
+): BrowserMicrophoneFrameGrant | null {
+  const env = { ...defaultEnvironment(), ...environment };
+  try {
+    const storage = readStorage(env);
+    if (!storage?.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)) return null;
+    if (!isFramed(env.window)) {
+      storage.removeItem(FRAME_MIC_PERMISSION_REQUESTED_KEY);
+      return null;
+    }
+    const policy = readFramePolicy(env.document);
+    if (policy && typeof policy.allowsFeature === "function") {
+      if (!policy.allowsFeature(FRAME_PERMISSION_MICROPHONE)) return null;
+      storage.removeItem(FRAME_MIC_PERMISSION_REQUESTED_KEY);
+      return "allowed";
+    }
+    storage.removeItem(FRAME_MIC_PERMISSION_REQUESTED_KEY);
+    return "unknown";
+  } catch {
+    return null;
+  }
+}
+
+/** A frame grant does not lift a denial that the browser has recorded for this page. */
+export async function browserMayAllowMicrophone(
+  environment?: Partial<BrowserMicrophoneEnvironment>,
+): Promise<boolean> {
+  const env = { ...defaultEnvironment(), ...environment };
+  try {
+    const status = await env.navigator?.permissions?.query?.({
+      name: FRAME_PERMISSION_MICROPHONE,
+    });
+    return status ? status.state !== "denied" : true;
+  } catch {
+    return true;
   }
 }
 
@@ -481,7 +622,10 @@ export function startBrowserMicrophoneSession(
   const run = async () => {
     if (ended) return;
     environment.window?.addEventListener("pagehide", onPageHide);
-    if (isBlockedByPolicy(environment)) return fail(POLICY_BLOCKED);
+    if (isBlockedByPolicy(environment)) {
+      requestFrameMicrophonePermission(environment);
+      return fail(POLICY_BLOCKED);
+    }
     const mediaDevices = environment.navigator?.mediaDevices;
     if (typeof mediaDevices?.getUserMedia !== "function") {
       return fail(environment.isSecureContext ? NO_CAPTURE : INSECURE_PAGE);
@@ -491,6 +635,10 @@ export function startBrowserMicrophoneSession(
     try {
       media = await mediaDevices.getUserMedia({ audio: { echoCancellation: true }, video: false });
     } catch (error) {
+      if (isPermissionRefusal(error) && shouldAskFrameForMicrophone(environment)) {
+        requestFrameMicrophonePermission(environment);
+        return fail(REFUSED_IN_FRAME);
+      }
       return fail(browserMicrophoneErrorMessage(error));
     }
     // The prompt can outlast the session. Release a microphone that comes too late.

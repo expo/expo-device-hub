@@ -48,6 +48,11 @@ export {
 export { useIosDeviceClient } from "./useIosDevice";
 export { useAndroidDeviceClient } from "./useAndroidDevice";
 export {
+  browserMayAllowMicrophone,
+  takeFrameMicrophonePermissionGrant,
+  type BrowserMicrophoneFrameGrant,
+} from "./browser-microphone";
+export {
   useActiveDeviceClient,
   type ActiveDeviceClientOptions,
   type ActiveDeviceTarget,
