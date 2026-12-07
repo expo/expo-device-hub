@@ -71,8 +71,33 @@ describe("Android device support", () => {
     }
   });
 
+  // Samsung publishes Galaxy Z Fold emulator skins, not hardware profiles, so each profile is
+  // made by the user: `galaxy_z_fold8` from ~/.android/devices.xml, or a name typed in Android
+  // Studio's New Hardware Profile. avdmanager appends the profile's manufacturer.
+  test.each([
+    ["galaxy_z_fold8", "Galaxy Z Fold8"],
+    ["Galaxy Z Fold7", "Galaxy Z Fold7"],
+    ["samsung_galaxy_z_fold_8", "Samsung Galaxy Z Fold 8"],
+  ])("supports Samsung Galaxy Z Fold profile %s by id or display name", (id, name) => {
+    expect(isSupportedAndroidDeviceProfile(profile(id, name))).toBe(true);
+    expect(isSupportedAndroidDeviceProfile(profile(id, ""))).toBe(true);
+    expect(isSupportedAndroidDeviceProfile(profile("", name))).toBe(true);
+    for (const metadata of [id, `${id} (Samsung)`]) {
+      expect(
+        isSupportedAndroidDevice(androidDevice({ config: { "hw.device.name": metadata } })),
+      ).toBe(true);
+      expect(isSupportedAndroidDevice(androidDevice({ properties: { Device: metadata } }))).toBe(
+        true,
+      );
+    }
+  });
+
   test.each([
     ["pixel_c", "Pixel C", null],
+    // Other Samsung form factors were not run in Hub.
+    ["galaxy_z_flip8", "Galaxy Z Flip8", null],
+    ["galaxy_z_trifold", "Galaxy Z TriFold", null],
+    ["galaxy_s26", "Galaxy S26", null],
     ["pixel_buds", "Pixel Buds", null],
     ["pixel_watch", "Pixel Watch", "android-wear"],
     ["7in WSVGA (Tablet)", '7" WSVGA (Tablet)', null],
