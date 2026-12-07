@@ -204,6 +204,7 @@ export async function releaseCapabilitiesAfterShutdown(
     ) {
       return;
     }
+    let ownedByCurrentProcess = false;
     if (previous) {
       const kept: Record<string, RecordedCapability> = {};
       const released: RecordedCapability[] = [];
@@ -220,11 +221,17 @@ export async function releaseCapabilitiesAfterShutdown(
         clearLaunchState(udid);
       } else {
         writeLaunchState(udid, { ...previous, capabilities: kept });
+        ownedByCurrentProcess =
+          previous.exclusivePid === process.pid ||
+          (previous.sessionPids?.includes(process.pid) ?? false) ||
+          Object.values(kept).some((record) => record.ownerPids.includes(process.pid));
       }
     }
     writeManagedStartupDylibs(udid, []);
     rmSync(capabilityConfigPath(udid), { force: true });
-    armedHere.delete(udid);
+    // Keep the device in armedHere while this process still owns retained capabilities (such as
+    // a session-owned camera) so preview teardown still stops its detached helper at exit.
+    if (!ownedByCurrentProcess) armedHere.delete(udid);
   });
 }
 
