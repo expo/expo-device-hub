@@ -767,6 +767,7 @@ function fakeSession(serial: string): {
 async function standalone(serial = SERIAL) {
   const recorder = recordingInjectors();
   let failVideo: (message: string) => void = () => {};
+  let online = true;
   const stoppedEmulators: string[] = [];
   const started = await startServer(
     { serial, host: "127.0.0.1", port: 0, token: TOKEN },
@@ -776,6 +777,7 @@ async function standalone(serial = SERIAL) {
         failVideo = fake.failVideo;
         return fake.session;
       },
+      listDevices: async () => (online ? [{ serial, state: "device" }] : []),
       readOrientation: readNoOrientation,
       stopEmulator: async (target) => {
         stoppedEmulators.push(target);
@@ -784,7 +786,16 @@ async function standalone(serial = SERIAL) {
     },
   );
   const base = `127.0.0.1:${started.server.port}`;
-  return { started, recorder, base, failVideo: (msg: string) => failVideo(msg), stoppedEmulators };
+  return {
+    started,
+    recorder,
+    base,
+    failVideo: (msg: string) => failVideo(msg),
+    setOnline: (value: boolean) => {
+      online = value;
+    },
+    stoppedEmulators,
+  };
 }
 
 type BrowserClient = {
@@ -928,8 +939,47 @@ describe("standalone server /ws/microphone", () => {
       expect(client.messages.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
 
       const afterStop = await fetch(`http://${base}/ws/microphone?token=${TOKEN}`);
-      expect(afterStop.status).toBe(400);
+      expect(afterStop.status).toBe(409);
       expect(((await afterStop.json()) as { error: string }).error).toContain("stopped");
+    } finally {
+      await started.stop();
+    }
+  });
+
+  test("rejects microphone uploads and sockets when video is terminal and emulator went offline", async () => {
+    const { started, recorder, base, failVideo, setOnline } = await standalone();
+    try {
+      // Simulate the emulator closing outside serve-emu: capture ends and ADB no longer lists it.
+      setOnline(false);
+      failVideo("emulator window closed");
+
+      const upload = await fetch(
+        `http://${base}/api/microphone/audio?token=${TOKEN}&loop=true&label=stale`,
+        { method: "POST", body: wav() },
+      );
+      expect(upload.status).toBe(409);
+      expect(((await upload.json()) as { error: string }).error).toContain("not connected");
+      // No audio clip was queued onto the disconnected serial.
+      expect(recorder.injectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
+      });
+
+      const wsUpgrade = await fetch(`http://${base}/ws/microphone?token=${TOKEN}`);
+      expect(wsUpgrade.status).toBe(409);
+      expect(((await wsUpgrade.json()) as { error: string }).error).toContain("not connected");
+
+      // While online after a video failure, uploads and sockets still work.
+      setOnline(true);
+      const onlineUpload = await fetch(
+        `http://${base}/api/microphone/audio?token=${TOKEN}&loop=false&label=recovered`,
+        { method: "POST", body: wav() },
+      );
+      expect(onlineUpload.status).toBe(200);
+      expect(recorder.injectors.status(SERIAL).source).toMatchObject({
+        kind: "audio",
+        label: "recovered",
+      });
     } finally {
       await started.stop();
     }
