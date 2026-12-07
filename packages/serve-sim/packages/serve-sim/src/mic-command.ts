@@ -1,8 +1,8 @@
 import { statSync } from "fs";
 import { resolve } from "path";
-import { validatedAdditionalDylibs } from "./additional-dylibs";
+import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { findBootedDevice, resolveDevice } from "./device";
-import { setCapabilityEnabled, stopCapabilityFeed } from "./launch-manager";
+import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime/manager";
 import {
   isMicHelperAlive,
   readMicHelperPid,

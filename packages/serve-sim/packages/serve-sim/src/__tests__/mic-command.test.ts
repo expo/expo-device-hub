@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 
 import * as device from "../device";
-import * as launchManager from "../launch-manager";
+import * as launchManager from "../capabilities/runtime/manager";
 import { mic } from "../mic-command";
 import * as micHelper from "../mic-helper";
 import { micCapability, micShmNameForUdid } from "../mic-runtime";
