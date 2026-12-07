@@ -51,8 +51,12 @@ export async function stopDeviceInProcess(udid: string, ownerPid?: number): Prom
   // The grid keeps its existing capture-cleanup retry; private adoption must drain before shutdown.
   if (ownerPid === undefined) {
     await shutdownDevice(udid);
-    await releaseCapabilitiesAfterShutdown(udid, (capability) =>
-      stopCapabilityHelperDuringShutdown(udid, capability),
+    // Stop mic helpers on grid shutdown while preserving standalone camera records so the
+    // next grid start restores configured camera feeds.
+    await releaseCapabilitiesAfterShutdown(
+      udid,
+      (capability) => capability.name === "mic",
+      (capability) => stopCapabilityHelperDuringShutdown(udid, capability),
     );
   } else {
     await captureRuntime.disableForDevice(udid);

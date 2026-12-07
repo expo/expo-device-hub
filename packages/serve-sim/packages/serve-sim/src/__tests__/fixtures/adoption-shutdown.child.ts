@@ -316,36 +316,70 @@ test("warm retirement sends no signal when the mic pid file names another proces
   });
 });
 
-test("grid shutdown stops the mic helper and clears launch state", async () => {
+test("grid shutdown stops the mic helper while preserving standalone camera feeds", async () => {
   await fixture(async (dir) => {
-    const bin = join(mkdtempSync(join(tmpdir(), "grid-shutdown-mic-")), "serve-sim-mic-helper");
-    symlinkSync("/bin/sh", bin);
-    const helper = spawn(bin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+    const micDir = mkdtempSync(join(tmpdir(), "grid-shutdown-mic-"));
+    const micBin = join(micDir, "serve-sim-mic-helper");
+    symlinkSync("/bin/sh", micBin);
+    const micHelper = spawn(micBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
       stdio: ["ignore", "pipe", "ignore"],
     });
-    await new Promise((resolve) => helper.stdout!.once("data", resolve));
+    const camDir = mkdtempSync(join(tmpdir(), "grid-shutdown-cam-"));
+    const camBin = join(camDir, "serve-sim-camera-helper");
+    symlinkSync("/bin/sh", camBin);
+    const camHelper = spawn(camBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await Promise.all([
+      new Promise((resolve) => micHelper.stdout!.once("data", resolve)),
+      new Promise((resolve) => camHelper.stdout!.once("data", resolve)),
+    ]);
     try {
       const launch = join(dir, "launch-owned.json");
-      const state = JSON.parse(readFileSync(launch, "utf8"));
-      state.capabilities.mic = {
-        name: "mic",
-        dylib: "/owned/mic.dylib",
-        scope: "userApps",
-        ownerPids: [],
-      };
-      writeFileSync(launch, JSON.stringify(state));
+      writeFileSync(
+        launch,
+        JSON.stringify({
+          launchArgs: [],
+          capabilities: {
+            camera: {
+              name: "camera",
+              dylib: "/owned/camera.dylib",
+              scope: "allApps",
+              ownerPids: [],
+            },
+            mic: {
+              name: "mic",
+              dylib: "/owned/mic.dylib",
+              scope: "userApps",
+              ownerPids: [],
+            },
+          },
+        }),
+      );
       mkdirSync(dirname(micHelperPidFile("owned")), { recursive: true });
-      writeFileSync(micHelperPidFile("owned"), String(helper.pid));
+      writeFileSync(micHelperPidFile("owned"), String(micHelper.pid));
       writeFileSync(micHelperSocketFile("owned"), "");
+      mkdirSync(dirname(cameraHelperPidFile("owned")), { recursive: true });
+      writeFileSync(cameraHelperPidFile("owned"), String(camHelper.pid));
+
       await stopDeviceInProcess("owned");
+
       expect(stopped).toBe(true);
-      expect(hasProcessExited(helper.pid!)).toBe(true);
+      expect(hasProcessExited(micHelper.pid!)).toBe(true);
       expect(existsSync(micHelperPidFile("owned"))).toBe(false);
       expect(existsSync(micHelperSocketFile("owned"))).toBe(false);
-      expect(existsSync(launch)).toBe(false);
+      // Standalone camera record and helper survive grid shutdown so the next grid start restores it.
+      expect(hasProcessExited(camHelper.pid!)).toBe(false);
+      expect(existsSync(cameraHelperPidFile("owned"))).toBe(true);
+      const remaining = JSON.parse(readFileSync(launch, "utf8")) as {
+        capabilities: Record<string, unknown>;
+      };
+      expect(Object.keys(remaining.capabilities)).toEqual(["camera"]);
     } finally {
-      helper.kill("SIGKILL");
-      rmSync(dirname(bin), { recursive: true, force: true });
+      micHelper.kill("SIGKILL");
+      camHelper.kill("SIGKILL");
+      rmSync(micDir, { recursive: true, force: true });
+      rmSync(camDir, { recursive: true, force: true });
       rmSync(micHelperSocketFile("owned"), { force: true });
     }
   });
