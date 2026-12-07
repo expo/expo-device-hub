@@ -2930,13 +2930,28 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       });
       if (cameraResponse) return cameraResponse;
 
-      const assertMicrophoneAvailable = (context: DeviceContext) => {
-        if (stopRequested) throw new SessionChangedError(context.generation, null);
-        // Video capture errors abort `context.signal` without changing the selected emulator,
-        // so check publication rather than video liveness.
-        sessions.assertPublished(context);
-        if (stoppedEmulatorSerials.has(context.serial)) {
-          throw new Error(`emulator ${context.serial} is stopped`);
+      const assertMicrophoneAvailable = async (context: DeviceContext): Promise<void> => {
+        const checkPublished = () => {
+          if (stopRequested) throw new SessionChangedError(context.generation, null);
+          // Video capture errors abort `context.signal` without changing the selected emulator,
+          // so check publication rather than video liveness.
+          sessions.assertPublished(context);
+          if (stoppedEmulatorSerials.has(context.serial)) {
+            throw new MicrophoneInputError(`emulator ${context.serial} is stopped`, 409);
+          }
+        };
+        checkPublished();
+        // When video capture is terminal, verify the emulator is still online before accepting a
+        // new socket or committing a mutation so an externally closed emulator cannot queue audio.
+        if (context.signal.aborted) {
+          const devices = await listDevices();
+          checkPublished();
+          const online = devices.some(
+            (device) => device.serial === context.serial && device.state === "device",
+          );
+          if (!online) {
+            throw new MicrophoneInputError(`emulator ${context.serial} is not connected`, 409);
+          }
         }
       };
 
@@ -2953,9 +2968,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       if (url.pathname === "/ws/microphone") {
         let options: { sampleRate: number; label: string };
         try {
-          assertMicrophoneAvailable(requestContext);
           options = parseMicSocketOptions(url.searchParams);
           assertMicrophoneSupported(requestContext.serial);
+          await assertMicrophoneAvailable(requestContext);
         } catch (err) {
           return errorResponse(err);
         }
