@@ -163,6 +163,7 @@ mock.module("../../client/utils/frame-permission", () => ({
 }));
 
 let status: unknown = null;
+const statusQueue: unknown[] = [];
 let poll: (() => void) | undefined;
 let pagehide: (() => void) | undefined;
 const fetched: string[] = [];
@@ -177,7 +178,8 @@ globals.window = {
 globals.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
 globals.fetch = async (input: string) => {
   fetched.push(input);
-  return status === null ? new Response("unavailable", { status: 503 }) : Response.json(status);
+  const next = statusQueue.length > 0 ? statusQueue.shift() : status;
+  return next === null ? new Response("unavailable", { status: 503 }) : Response.json(next);
 };
 globals.setInterval = (callback: () => void) => {
   poll = callback;
@@ -298,6 +300,7 @@ afterEach(async () => {
   await flush();
   slots.length = 0;
   status = null;
+  statusQueue.length = 0;
   calls.length = 0;
   failingActions.length = 0;
   failureStderr = "could not open audio file";
@@ -874,6 +877,33 @@ test("a rejected file switch resumes the paused browser microphone when the help
   failureStderr = "could not decode audio file";
   await pickFile("broken.wav");
 
+  expect(sessionLog).toEqual(["start", "pause", "resume"]);
+  expect(heldMic?.udid).toBe(UDID);
+  expect(preview()).toMatchObject({ mode: "browser", micName: "Test microphone" });
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual(["could not decode audio file"]);
+  expect(banners("warning")).toEqual([]);
+});
+
+test("recovery retries a live timeout status reply before deciding whether to stop the browser mic", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  expect(sessionLog).toEqual(["start"]);
+
+  const fetchesBefore = fetched.length;
+  statusQueue.push(
+    { alive: true, error: "helper timeout" },
+    { alive: true, source: "stream", connected: true },
+  );
+  failingActions.push("mic.switch");
+  failureStderr = "could not decode audio file";
+  await pickFile("broken.wav");
+  // Wait past the 200 ms status retry delay so the second read lands.
+  await Bun.sleep(250);
+  await settle();
+
+  expect(fetched.length - fetchesBefore).toBe(2);
   expect(sessionLog).toEqual(["start", "pause", "resume"]);
   expect(heldMic?.udid).toBe(UDID);
   expect(preview()).toMatchObject({ mode: "browser", micName: "Test microphone" });

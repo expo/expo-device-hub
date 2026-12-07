@@ -14,6 +14,7 @@ import {
   micSourceKey,
   micStatusConnected,
   micStatusEnabled,
+  micStatusLanded,
   micStatusSourceKey,
   nextMicPillState,
   requestMicStatus,
@@ -62,6 +63,17 @@ describe("requestMicStatus", () => {
     expect(await requestMicStatus("/status", async () => Response.json({ alive: false }))).toEqual({
       alive: false,
     });
+  });
+});
+
+describe("micStatusLanded", () => {
+  test("lands only when the helper is gone or reports a recognized source", () => {
+    expect(micStatusLanded(null)).toBe(false);
+    expect(micStatusLanded({ alive: true, error: "helper timeout" })).toBe(false);
+    expect(micStatusLanded({ alive: true, source: "host" })).toBe(false);
+    expect(micStatusLanded({ alive: false })).toBe(true);
+    expect(micStatusLanded(IDLE)).toBe(true);
+    expect(micStatusLanded({ alive: true, source: "stream", connected: true })).toBe(true);
   });
 });
 

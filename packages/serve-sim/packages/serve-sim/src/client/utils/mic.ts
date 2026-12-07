@@ -44,6 +44,14 @@ export async function requestMicStatus(
   }
 }
 
+/**
+ * A read lands when the helper is gone or reports a recognized source. The status route answers a
+ * live helper whose own status read failed, such as a timeout, with HTTP 200, an error and no source.
+ */
+export function micStatusLanded(reply: MicStatusResponse | null): boolean {
+  return reply !== null && (reply.alive === false || micStatusSourceKey(reply) !== null);
+}
+
 /** True while a file or a stream is producing audio. */
 export function micStatusConnected(reply: MicStatusResponse | null): boolean {
   return (
