@@ -44,6 +44,24 @@ device server with `video=false`, `audio=false`, and `control=true`. Only the
 control socket is connected; device, stream, frame, and dummy-byte metadata are
 disabled because no video preamble is read in this control-only mode.
 
+## AIM compositor video
+
+A Hub operator can bind one local AIM compositor socket to one Android serial with
+`--platform android --single-device <serial> --aim-video-socket <absolute-path>`.
+The binding enables the `aim` capture source for that device. The guest runs a
+control-only scrcpy server for input [observed: `src/aim-video.ts` and
+`src/device-capabilities.ts`].
+
+The subscriber sends 20 bytes on the Unix stream. The first four are ASCII
+`AIMV`, followed by four big-endian unsigned 32-bit integers (version 1,
+maximum dimension, maximum FPS and target bits per second). A zero requests
+the producer's native dimension, source cadence or default bitrate respectively.
+The producer returns a dummy byte, the scrcpy v4 H.264 preamble and normal v4
+video packets. Configuration and an IDR make the subscription decodable. A
+single byte `17` on this same socket requests fresh SPS/PPS and an IDR,
+including when Android is idle. Closing the socket releases the subscription.
+The ordinary scrcpy control socket carries gestures [observed: `src/aim-video.ts`].
+
 ## Video preamble
 
 Both supported layouts begin with a 64-byte UTF-8 device name, padded with NUL

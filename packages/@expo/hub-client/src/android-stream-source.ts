@@ -10,6 +10,7 @@ const ANDROID_STREAM_SOURCES = [
   "scrcpy",
   "grpc-screenshot",
   "emulator-capture",
+  "aim",
 ] as const satisfies readonly DeviceStreamSource[];
 
 function isAndroidStreamSource(value: unknown): value is DeviceStreamSource {

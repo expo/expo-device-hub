@@ -96,6 +96,7 @@ const STREAM_SOURCE_OPTIONS: ReadonlyArray<SelectOption<DeviceStreamSource>> = [
   { value: "scrcpy", label: "scrcpy" },
   { value: "grpc-screenshot", label: "gRPC" },
   { value: "emulator-capture", label: "Emulator capture" },
+  { value: "aim", label: "AIM compositor" },
 ];
 const GRPC_IMAGE_MODE_OPTIONS: ReadonlyArray<SelectOption<DeviceGrpcImageMode>> = [
   { value: "png", label: "PNG" },
