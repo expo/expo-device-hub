@@ -41,6 +41,12 @@ static AVFileType SimCamMovieFileType(NSURL *url) {
     return AVFileTypeQuickTimeMovie;
 }
 
+// Tests only: delays the start of a movie's file close, so a test can see what waits for the close.
+static int64_t SimCamTestFinishDelayNs(void) {
+    const char *value = getenv("SIMCAM_TEST_MOVIE_FINISH_DELAY_MS");
+    return value ? (int64_t)atoll(value) * (int64_t)NSEC_PER_MSEC : 0;
+}
+
 static NSError *SimCamMovieError(NSInteger code, BOOL finished, NSString *description) {
     return [NSError errorWithDomain:AVFoundationErrorDomain code:code userInfo:@{
         NSLocalizedDescriptionKey: description,
@@ -56,6 +62,8 @@ static NSError *SimCamMovieError(NSInteger code, BOOL finished, NSString *descri
 - (void)startAfter:(SimCamMovieRecording *)previous;
 - (void)stopWithCode:(NSInteger)code;
 - (void)setPaused:(BOOL)paused;
+// Runs `block` on `queue` once this recording's file is closed, before its delegate hears didFinish.
+- (void)whenClosedOnQueue:(dispatch_queue_t)queue run:(dispatch_block_t)block;
 @property (atomic, readonly) BOOL finished;
 @property (atomic, readonly) BOOL paused;
 @property (nonatomic, readonly) NSURL *url;
@@ -94,6 +102,8 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
     CMTime _pauseStart;
     CMTime _maxDuration;
     int64_t _maxFileSize;
+    // Entered at init and left once, when the file is closed or was never made.
+    dispatch_group_t _closed;
 }
 
 - (instancetype)initWithOutput:(AVCaptureMovieFileOutput *)output
@@ -116,7 +126,13 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
     _lastTime = kCMTimeInvalid;
     _pausedTotal = kCMTimeZero;
     _pauseStart = kCMTimeInvalid;
+    _closed = dispatch_group_create();
+    dispatch_group_enter(_closed);
     return self;
+}
+
+- (void)whenClosedOnQueue:(dispatch_queue_t)queue run:(dispatch_block_t)block {
+    dispatch_group_notify(_closed, queue, block);
 }
 
 - (CMTime)now {
@@ -135,6 +151,17 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         [self finishWithError:SimCamMovieError(AVErrorSessionNotRunning, NO, @"The session is not running.")];
         return;
     }
+    // @ref LLP 0007.001#movie-recording — a replacement records once the previous file is closed.
+    if (previous) {
+        [previous whenClosedOnQueue:_queue run:^{ [self startTimer]; }];
+    } else {
+        [self startTimer];
+    }
+}
+
+- (void)startTimer {
+    // The app can stop a replacement while it waits for the previous file.
+    if (self.finished || _stopping) return;
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
     uint64_t interval = (uint64_t)(NSEC_PER_SEC / kSimCamMovieFrameRate);
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), interval, interval / 10);
@@ -285,25 +312,34 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
                 @"The simulated camera delivered no frames before the recording stopped.")];
             return;
         }
-        [self->_input markAsFinished];
-        [self->_writer finishWritingWithCompletionHandler:^{
-            dispatch_async(self->_queue, ^{
-                NSError *final = self->_writer.status == AVAssetWriterStatusCompleted ? error : self->_writer.error;
-                // The size check in tick sees only what the writer has flushed, and the writer
-                // buffers, so the closed file can be larger than the cap. An app takes the success
-                // flag as a usable movie, so such a file fails. It stays on disk.
-                struct stat st;
-                if (self->_writer.status == AVAssetWriterStatusCompleted && self->_maxFileSize > 0 &&
-                    stat(self->_url.fileSystemRepresentation, &st) == 0 && st.st_size > self->_maxFileSize) {
-                    simcam_log(@"movie: %@ is %lld bytes, over its cap of %lld", self->_url.lastPathComponent,
-                        (long long)st.st_size, self->_maxFileSize);
-                    final = SimCamMovieError(AVErrorMaximumFileSizeReached, NO,
-                        @"The movie is larger than its maximum file size.");
-                }
-                [self finishWithError:final];
-            });
-        }];
+        int64_t delay = SimCamTestFinishDelayNs();
+        if (delay > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), self->_queue, ^{ [self finishWritingWithError:error]; });
+        } else {
+            [self finishWritingWithError:error];
+        }
     });
+}
+
+- (void)finishWritingWithError:(NSError *)error {
+    [self->_input markAsFinished];
+    [self->_writer finishWritingWithCompletionHandler:^{
+        dispatch_async(self->_queue, ^{
+            NSError *final = self->_writer.status == AVAssetWriterStatusCompleted ? error : self->_writer.error;
+            // The size check in tick sees only what the writer has flushed, and the writer
+            // buffers, so the closed file can be larger than the cap. An app takes the success
+            // flag as a usable movie, so such a file fails. It stays on disk.
+            struct stat st;
+            if (self->_writer.status == AVAssetWriterStatusCompleted && self->_maxFileSize > 0 &&
+                stat(self->_url.fileSystemRepresentation, &st) == 0 && st.st_size > self->_maxFileSize) {
+                simcam_log(@"movie: %@ is %lld bytes, over its cap of %lld", self->_url.lastPathComponent,
+                    (long long)st.st_size, self->_maxFileSize);
+                final = SimCamMovieError(AVErrorMaximumFileSizeReached, NO,
+                    @"The movie is larger than its maximum file size.");
+            }
+            [self finishWithError:final];
+        });
+    }];
 }
 
 - (void)cancelTimer {
@@ -318,6 +354,7 @@ static SimCamMovieRecording *SimCamActiveRecording(AVCaptureMovieFileOutput *out
         if (self->_finished) return;
         self->_finished = YES;
         [self cancelTimer];
+        dispatch_group_leave(self->_closed);
         simcam_log(@"movie: finished %@ (frames=%lu, error=%ld)", self->_url.lastPathComponent,
             (unsigned long)self->_frames, (long)error.code);
         id<AVCaptureFileOutputRecordingDelegate> d = self->_delegate;

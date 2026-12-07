@@ -38,8 +38,10 @@ const scratch = mkdtempSync(join(tmpdir(), "serve-sim-camera-lifecycle-"));
 const stateDir = useTempStateDir();
 requireE2E("camera lifecycle", ready);
 
-function simctl(args: string[]): string {
+// `env` reaches a launched app: simctl passes each SIMCTL_CHILD_ variable without its prefix.
+function simctl(args: string[], env: Record<string, string> = {}): string {
   return execFileSync("xcrun", ["simctl", ...args], {
+    env: { ...process.env, ...env },
     encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 30_000,
@@ -874,27 +876,38 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     done: (since: (kind: string) => string[]) => boolean,
     extra: string[] = [],
     source = red,
+    env: Record<string, string> = {},
   ) {
     try {
       simctl(["terminate", udid!, APP]);
     } catch {}
     cli(["enable", "--file", source]);
-    const kinds = ["movie", "movie-raw", "movie-size", "movie-switch", "movie-frames"];
+    const kinds = [
+      "movie",
+      "movie-raw",
+      "movie-size",
+      "movie-switch",
+      "movie-frames",
+      "movie-previous",
+    ];
     const before = new Map(kinds.map((kind) => [kind, lines(APP, kind).length]));
     const since = (kind: string) =>
       lines(APP, kind)
         .slice(before.get(kind))
         .map((line) => line.split("\t")[2]!);
     try {
-      simctl([
-        "launch",
-        udid!,
-        APP,
-        CAMERA,
-        "-ServeSimFixtureMovie",
-        ...(mode ? ["-ServeSimFixtureMovieMode", mode] : []),
-        ...extra,
-      ]);
+      simctl(
+        [
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureMovie",
+          ...(mode ? ["-ServeSimFixtureMovieMode", mode] : []),
+          ...extra,
+        ],
+        env,
+      );
       await waitFor(() => done(since));
     } finally {
       cli(["disable"]);
@@ -912,6 +925,16 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     expect(since("movie-switch")).toEqual([
       expect.stringMatching(/^recording=1 url=new duration=0\.0 /),
     ]);
+    expect(since("movie-raw").sort()).toEqual(["A 1280x720", "B 1280x720"]);
+    // The first file is a complete movie before the second recording starts.
+    expect(since("movie-previous")).toEqual(["closed"]);
+  }, 60_000);
+  test("a recording to a new URL starts only after the current file is closed", async () => {
+    // Holds each file open for a second before the writer closes it, as a slow close would.
+    const since = await recordMovie("switch", (s) => s("movie-raw").length === 2, [], red, {
+      SIMCTL_CHILD_SIMCAM_TEST_MOVIE_FINISH_DELAY_MS: "1000",
+    });
+    expect(since("movie-previous")).toEqual(["closed"]);
     expect(since("movie-raw").sort()).toEqual(["A 1280x720", "B 1280x720"]);
   }, 60_000);
   for (const [mode, target] of [

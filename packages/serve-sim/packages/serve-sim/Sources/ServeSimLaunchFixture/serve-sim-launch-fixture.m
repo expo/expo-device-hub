@@ -443,6 +443,8 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 @property(nonatomic, copy) void (^onPause)(void);
 // Prefixes this recorder's records, so a test can tell two recordings apart.
 @property(nonatomic, copy) NSString *tag;
+// The movie this recording replaced. At didStart, the recorder records whether that file is closed.
+@property(nonatomic, copy) NSURL *previousURL;
 @end
 
 @implementation MovieRecorder
@@ -454,6 +456,13 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
     didStartRecordingToOutputFileAtURL:(NSURL *)fileURL
                        fromConnections:(NSArray<AVCaptureConnection *> *)connections {
   Record(@"movie", [self tagged:@"started"]);
+  if (self.previousURL) {
+    // A file that is still being written has no movie header yet, so it has no tracks.
+    AVURLAsset *previous = [AVURLAsset URLAssetWithURL:self.previousURL options:nil];
+    BOOL closed = [previous tracksWithMediaType:AVMediaTypeVideo].count > 0 &&
+                  CMTimeGetSeconds(previous.duration) > 0;
+    Record(@"movie-previous", closed ? @"closed" : @"open");
+  }
   if (self.onStart) dispatch_async(dispatch_get_main_queue(), self.onStart);
 }
 
@@ -1151,6 +1160,7 @@ static void RecordCameraDiscovery(void) {
               stringByAppendingPathComponent:[NSString stringWithFormat:@"fixture-%d-b.mov", getpid()]]];
           [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
           if ([mode isEqualToString:@"switch-existing"]) [NSData.data writeToURL:url atomically:YES];
+          next.previousURL = strongMovie.outputFileURL;
         }
         [strongMovie startRecordingToOutputFileURL:url recordingDelegate:next];
         // The output describes the new recording, which has no frame yet.
