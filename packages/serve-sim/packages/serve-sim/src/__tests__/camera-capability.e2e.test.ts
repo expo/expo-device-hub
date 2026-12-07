@@ -879,7 +879,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       simctl(["terminate", udid!, APP]);
     } catch {}
     cli(["enable", "--file", source]);
-    const kinds = ["movie", "movie-raw", "movie-size", "movie-switch"];
+    const kinds = ["movie", "movie-raw", "movie-size", "movie-switch", "movie-frames"];
     const before = new Map(kinds.map((kind) => [kind, lines(APP, kind).length]));
     const since = (kind: string) =>
       lines(APP, kind)
@@ -948,6 +948,23 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       "finished ok=1 error=-11818",
     ]);
     expect(since("movie-raw")).toEqual(["1280x720"]);
+  }, 60_000);
+  test("a movie keeps recording when the app swaps cameras in one configuration", async () => {
+    // The fixture waits half a second between the remove and the add, then records 1.5 s more.
+    const since = await recordMovie(
+      "swap-camera",
+      (s) => s("movie-frames").length === 1 || s("movie").some((l) => l.includes("ok=0")),
+    );
+    expect(since("movie")).toEqual([
+      "recording=1",
+      "started",
+      // 2 == AVCaptureDevicePositionFront
+      "swapped camera pos=2 inputs=1 running=1",
+      "finished ok=1 error=0",
+    ]);
+    // The movie covers the time after the swap, not only the half second before it.
+    const seconds = Number(since("movie-frames")[0]!.split(" ")[1]);
+    expect(seconds).toBeGreaterThan(1.5);
   }, 60_000);
   test("a movie output added before the camera records the simulated camera", async () => {
     simctl(["privacy", udid!, "grant", "microphone", APP]);
