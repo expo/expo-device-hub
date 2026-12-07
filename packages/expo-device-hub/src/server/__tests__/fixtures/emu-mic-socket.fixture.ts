@@ -1,14 +1,16 @@
 import { afterAll, expect, mock, test } from "bun:test";
 import { createServer } from "node:http";
 import { type AddressInfo } from "node:net";
-import { WebSocketServer } from "ws";
+import { WebSocket as WsClient, WebSocketServer } from "ws";
 
 /**
  * The Hub's real `/vendor/serve-emu/ws/microphone` route, `ws` wiring as in the CLI, and
  * serve-emu's real router and `ws` adapter. Only the device list and the emulator's
  * `injectAudio` call are fake.
  */
-const singleDevice = process.env.HUB_TEST_MODE === "single-device";
+const mode = process.env.HUB_TEST_MODE ?? "fleet";
+const singleDevice = mode === "single-device";
+const openFleet = mode === "open-fleet";
 const SERIAL = "emulator-5554";
 const OTHER = "emulator-5556";
 const TOKEN = "emu-mic-socket-token";
@@ -26,6 +28,7 @@ const { MicInjector, MicInjectors } = (await import(`${EMU_SRC}/mic-injector.ts`
   MicInjector: new (serial: string, dependencies: object) => Injector;
   MicInjectors: new (create: (serial: string) => Injector) => {
     get(serial: string): Injector;
+    status(serial: string): { stream: string; source: { kind: string } };
     disposeAll(): Promise<void>;
   };
 };
@@ -68,17 +71,34 @@ mock.module("../../../../vendor/serve-emu/dist/middleware.js", () => ({
 mock.module("../../../../vendor/serve-sim/dist/middleware.js", () => ({
   simMiddleware: () => Object.assign(async () => new Response("sim"), { dispose: async () => {} }),
 }));
-// Use this checkout's source; no package build or native action is needed.
+// Use this checkout's source; fake shutdown/remove so Hub device actions run without real ADB.
 const androidUtils = await import("../../../../../@expo/hub-android-utils/src/index");
 const appleUtils = await import("../../../../../@expo/hub-apple-utils/src/index");
-mock.module("@expo/hub-android-utils", () => androidUtils);
+const shutDownSerials: string[] = [];
+const removedAvds: string[] = [];
+mock.module("@expo/hub-android-utils", () => ({
+  ...androidUtils,
+  shutdownDevice: async ({ serial }: { serial: string }) => {
+    shutDownSerials.push(serial);
+    return { value: true, error: null };
+  },
+  waitForAdbOffline: async () => ({ value: true, error: null }),
+  removeDevice: async ({ name }: { name: string }) => {
+    removedAvds.push(name);
+    return { value: true, error: null };
+  },
+}));
 mock.module("@expo/hub-apple-utils", () => appleUtils);
 mock.module("../../device-list-websocket", () => ({
   deviceListWebSocketHandler() {},
   refreshDeviceList() {},
 }));
 process.env.EXPO_DEVICE_HUB_BASE_PATH = "";
-process.env.EXPO_DEVICE_HUB_SESSION_TOKEN = TOKEN;
+if (openFleet) {
+  delete process.env.EXPO_DEVICE_HUB_SESSION_TOKEN;
+} else {
+  process.env.EXPO_DEVICE_HUB_SESSION_TOKEN = TOKEN;
+}
 if (singleDevice) {
   process.env.EXPO_DEVICE_HUB_PLATFORM = "android";
   process.env.EXPO_DEVICE_HUB_SINGLE_DEVICE = SERIAL;
@@ -95,7 +115,8 @@ wss.on("connection", (socket, incoming) => {
   for (const [name, value] of Object.entries(incoming.headers)) {
     if (typeof value === "string") headers.set(name, value);
   }
-  handler(socket, new Request(`http://127.0.0.1${incoming.url}`, { headers }));
+  const host = incoming.headers.host ?? "127.0.0.1";
+  handler(socket, new Request(`http://${host}${incoming.url}`, { headers }));
 });
 const http = createServer();
 http.on("upgrade", (incoming, socket, head) =>
@@ -118,7 +139,10 @@ type Client = {
   closed: Promise<{ code: number; reason: string }>;
 };
 
-function connect(query: string, protocols: string[] = [`serve-emu.token.${TOKEN}`]): Client {
+function connect(
+  query: string,
+  protocols: string[] = openFleet ? [] : [`serve-emu.token.${TOKEN}`],
+): Client {
   const socket = new WebSocket(`ws://127.0.0.1:${port}${ROUTE}${query}`, protocols);
   socket.binaryType = "arraybuffer";
   const messages: Array<Record<string, unknown>> = [];
@@ -129,6 +153,22 @@ function connect(query: string, protocols: string[] = [`serve-emu.token.${TOKEN}
     socket.addEventListener("close", (event) =>
       resolve({ code: event.code, reason: event.reason }),
     ),
+  );
+  return { socket, messages, closed };
+}
+
+function connectWithOrigin(query: string, origin: string) {
+  const socket = new WsClient(
+    `ws://127.0.0.1:${port}${ROUTE}${query}`,
+    openFleet ? [] : [`serve-emu.token.${TOKEN}`],
+    { headers: { origin } },
+  );
+  const messages: Array<Record<string, unknown>> = [];
+  socket.on("message", (data, isBinary) => {
+    if (!isBinary) messages.push(JSON.parse(data.toString()));
+  });
+  const closed = new Promise<{ code: number; reason: string }>((resolve) =>
+    socket.on("close", (code, reason) => resolve({ code, reason: reason.toString() })),
   );
   return { socket, messages, closed };
 }
@@ -177,10 +217,52 @@ test("a binary PCM frame reaches the emulator without a video session", async ()
   expect(injector.status().source).toEqual({ kind: "silence" });
 });
 
-test("a socket without the token closes with 1008", async () => {
-  const client = connect(`?device=${SERIAL}`, ["serve-emu.token.wrong"]);
-  expect(await client.closed).toEqual({ code: 1008, reason: "Unauthorized" });
-  expect(client.messages).toEqual([]);
+if (!openFleet) {
+  test("a socket without the token closes with 1008", async () => {
+    const client = connect(`?device=${SERIAL}`, ["serve-emu.token.wrong"]);
+    expect(await client.closed).toEqual({ code: 1008, reason: "Unauthorized" });
+    expect(client.messages).toEqual([]);
+  });
+}
+
+test("rejects cross-origin microphone upgrades and accepts same-origin upgrades", async () => {
+  const evil = connectWithOrigin(`?device=${SERIAL}`, "https://evil.test");
+  expect(await evil.closed).toEqual({ code: 1008, reason: "forbidden origin" });
+  expect(evil.messages[0]).toMatchObject({ type: "error" });
+
+  const same = connectWithOrigin(`?device=${SERIAL}`, `http://127.0.0.1:${port}`);
+  await waitFor(() => same.messages.length > 0, "same-origin status");
+  expect(same.messages[0]).toMatchObject({ type: "mic-status", microphone: { serial: SERIAL } });
+  same.socket.close();
+  await same.closed;
+});
+
+test("Hub Android shutdown closes a live microphone socket and resets the serial", async () => {
+  const client = connect(`?device=${SERIAL}`);
+  await waitFor(() => client.messages.length > 0, "live status before shutdown");
+  expect(client.messages[0]).toMatchObject({ type: "mic-status", microphone: { serial: SERIAL } });
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (!openFleet) headers.Authorization = `Bearer ${TOKEN}`;
+  const response = await server.default(
+    new Request(`http://127.0.0.1:${port}/api/devices/shutdown`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ platform: "android", id: SERIAL, name: "Pixel_8" }),
+    }),
+  );
+  expect(response?.status).toBe(200);
+  expect(await response?.json()).toEqual({ ok: true, errors: [] });
+  expect(shutDownSerials).toContain(SERIAL);
+
+  const closed = await client.closed;
+  expect(closed.reason).toBe("shutdown");
+  expect(client.messages.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+  // A subsequent reboot on the same serial starts with no active source.
+  expect(injectors.status(SERIAL)).toMatchObject({
+    stream: "idle",
+    source: { kind: "silence" },
+  });
 });
 
 if (singleDevice) {
@@ -200,11 +282,28 @@ if (singleDevice) {
     await client.closed;
   });
 } else {
-  test("a socket can pick any connected emulator", async () => {
+  test("a socket can pick any connected emulator and Hub removal disposes its microphone", async () => {
     const client = connect(`?device=${OTHER}`);
     await waitFor(() => client.messages.length > 0, "the first status");
     expect(client.messages[0]).toMatchObject({ microphone: { serial: OTHER } });
-    client.socket.close();
-    await client.closed;
+
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (!openFleet) headers.Authorization = `Bearer ${TOKEN}`;
+    const response = await server.default(
+      new Request(`http://127.0.0.1:${port}/api/devices/remove`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ platform: "android", id: OTHER, name: "Pixel_Remove" }),
+      }),
+    );
+    expect(response?.status).toBe(200);
+    expect(await response?.json()).toEqual({ ok: true, errors: [] });
+    expect(removedAvds).toContain("Pixel_Remove");
+    expect((await client.closed).reason).toBe("shutdown");
+    expect(client.messages.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+    expect(injectors.status(OTHER)).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
   });
 }

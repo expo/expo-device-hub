@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 // The fixture loads the Hub with environment that is read at import, so it runs in its own process.
-for (const mode of ["single-device", "fleet"]) {
+for (const mode of ["single-device", "fleet", "open-fleet"]) {
   test(`the Hub's /vendor/serve-emu/ws/microphone reaches serve-emu (${mode})`, async () => {
     const child = Bun.spawn([process.execPath, "test", "./fixtures/emu-mic-socket.fixture.ts"], {
       cwd: import.meta.dir,

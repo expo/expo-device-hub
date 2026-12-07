@@ -153,28 +153,41 @@ function fakeMicSocket(): FakeMicSocket {
 
 function routerFor(
   devices: Device[],
-  options: { sessionToken?: string; injectors?: MicInjectors } = {},
+  options: {
+    sessionToken?: string;
+    injectors?: MicInjectors;
+    allowedOrigins?: string[];
+    serial?: string;
+  } = {},
 ) {
   const created: string[] = [];
   const stopped: string[] = [];
   const recorder = recordingInjectors();
   const injectors = options.injectors ?? recorder.injectors;
-  const router = createRouter(options.sessionToken ? { sessionToken: options.sessionToken } : {}, {
-    micInjectors: injectors,
-    listDevices: async () => devices,
-    listAllDevices: async () => devices,
-    listRunningAvds: async () => [],
-    stopEmulator: async (serial) => {
-      stopped.push(serial);
+  const router = createRouter(
+    {
+      ...(options.sessionToken ? { sessionToken: options.sessionToken } : {}),
+      ...(options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
+      ...(options.serial ? { serial: options.serial } : {}),
     },
-    createApp: async ({ serial }) => {
-      created.push(serial);
-      return {} as EmuApp;
+    {
+      micInjectors: injectors,
+      listDevices: async () => devices,
+      listAllDevices: async () => devices,
+      listRunningAvds: async () => [],
+      stopEmulator: async (serial) => {
+        stopped.push(serial);
+      },
+      createApp: async ({ serial }) => {
+        created.push(serial);
+        return {} as EmuApp;
+      },
     },
-  });
+  );
   return { router, created, stopped, injectors, recorder };
 }
 
+const singleEmulator: Device[] = [{ serial: SERIAL, state: "device" }];
 const devices: Device[] = [
   { serial: SERIAL, state: "device" },
   { serial: PHYSICAL, state: "device" },
@@ -225,7 +238,7 @@ describe("microphone PCM frames", () => {
 
 describe("router.attachMicrophoneWebSocket", () => {
   test("streams binary PCM into the emulator without starting a video session", async () => {
-    const { router, created, recorder } = routerFor(devices);
+    const { router, created, recorder } = routerFor(singleEmulator);
     const client = fakeMicSocket();
     await router.attachMicrophoneWebSocket(client.socket, { request: upgrade() });
 
@@ -309,7 +322,7 @@ describe("router.attachMicrophoneWebSocket", () => {
   });
 
   test("requires the session token as a bearer or a subprotocol", async () => {
-    const { router, injectors } = routerFor(devices, { sessionToken: TOKEN });
+    const { router, injectors } = routerFor(singleEmulator, { sessionToken: TOKEN });
     const subprotocol = upgrade("/ws/microphone", {
       "sec-websocket-protocol": `serve-emu.token.${TOKEN}`,
     });
@@ -342,7 +355,7 @@ describe("router.attachMicrophoneWebSocket", () => {
   });
 
   test("a newer socket, an upload, and a stop displace the socket at once", async () => {
-    const { router } = routerFor(devices);
+    const { router } = routerFor(singleEmulator);
     const first = fakeMicSocket();
     await router.attachMicrophoneWebSocket(first.socket, { request: upgrade() });
     const second = fakeMicSocket();
@@ -376,8 +389,8 @@ describe("router.attachMicrophoneWebSocket", () => {
     await router.stopAll();
   });
 
-  test("an emulator stop and a router stop close the socket as a shutdown", async () => {
-    const { router, stopped } = routerFor(devices);
+  test("an emulator stop, disposeMicrophone, and a router stop close the socket as a shutdown", async () => {
+    const { router, stopped } = routerFor(singleEmulator);
     const client = fakeMicSocket();
     await router.attachMicrophoneWebSocket(client.socket, { request: upgrade() });
     const response = await router.handleRequest(
@@ -391,7 +404,20 @@ describe("router.attachMicrophoneWebSocket", () => {
     expect(client.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
     expect(client.closed).toEqual({ code: 1001, reason: "shutdown" });
 
-    const other = routerFor(devices);
+    // Per-serial disposal (used by Hub shutdown/remove) also ends a live socket cleanly.
+    const disposed = routerFor(singleEmulator);
+    const liveDisposed = fakeMicSocket();
+    await disposed.router.attachMicrophoneWebSocket(liveDisposed.socket, { request: upgrade() });
+    await disposed.router.disposeMicrophone(SERIAL);
+    expect(liveDisposed.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+    expect(liveDisposed.closed).toEqual({ code: 1001, reason: "shutdown" });
+    expect(disposed.injectors.status(SERIAL)).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    await disposed.router.stopAll();
+
+    const other = routerFor(singleEmulator);
     const live = fakeMicSocket();
     await other.router.attachMicrophoneWebSocket(live.socket, { request: upgrade() });
     const stopping = other.router.stopAll();
@@ -407,7 +433,7 @@ describe("router.attachMicrophoneWebSocket", () => {
   });
 
   test("a client stop and a disconnect send silence and keep the call open", async () => {
-    const { router, recorder } = routerFor(devices);
+    const { router, recorder } = routerFor(singleEmulator);
     const injector = recorder.injectors.get(SERIAL);
 
     const client = fakeMicSocket();
@@ -437,7 +463,7 @@ describe("router.attachMicrophoneWebSocket", () => {
   });
 
   test("an oversized frame closes the socket with 1009 and ends its stream", async () => {
-    const { router, recorder } = routerFor(devices);
+    const { router, recorder } = routerFor(singleEmulator);
     const injector = recorder.injectors.get(SERIAL);
     const binary = fakeMicSocket();
     await router.attachMicrophoneWebSocket(binary.socket, { request: upgrade() });
@@ -483,33 +509,43 @@ describe("router.attachMicrophoneWebSocket", () => {
     const dropped = fakeMicSocket();
     const pendingDropped = router.attachMicrophoneWebSocket(dropped.socket, { request: upgrade() });
     dropped.disconnect();
-    resolveDevices(devices);
+    resolveDevices(singleEmulator);
     await pendingDropped;
     expect(injectors.status(SERIAL).stream).toBe("idle");
 
-    // 2. Early {"type":"stop"} sent while resolveSerial is pending is replayed and closes 1000.
-    let resolveForEarly!: (list: Device[]) => void;
-    const router2 = createRouter(
-      {},
-      {
-        micInjectors: new MicInjectors(),
-        listDevices: () =>
-          new Promise<Device[]>((resolve) => {
-            resolveForEarly = resolve;
-          }),
-        listAllDevices: async () => devices,
-        createApp: async () => ({}) as EmuApp,
-      },
-    );
-    const earlyStop = fakeMicSocket();
-    const pendingEarly = router2.attachMicrophoneWebSocket(earlyStop.socket, {
-      request: upgrade(),
-    });
-    earlyStop.text(JSON.stringify({ type: "stop" }));
-    resolveForEarly(devices);
-    await pendingEarly;
-    expect(earlyStop.closed).toEqual({ code: 1000, reason: "stopped" });
-    await router2.stopAll();
+    // 2. Early {"type":"stop"} sent while serial resolution is pending is replayed and closes 1000,
+    //    even after a full binary queue or when followed by more PCM frames.
+    for (const order of ["pcm-then-stop", "stop-then-pcm"] as const) {
+      let resolveForEarly!: (list: Device[]) => void;
+      const router2 = createRouter(
+        {},
+        {
+          micInjectors: new MicInjectors(),
+          listDevices: () =>
+            new Promise<Device[]>((resolve) => {
+              resolveForEarly = resolve;
+            }),
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const earlyStop = fakeMicSocket();
+      const pendingEarly = router2.attachMicrophoneWebSocket(earlyStop.socket, {
+        request: upgrade(),
+      });
+      const pcm = encodeMicPcmFrame(constantPcm(20, 400), 44_100);
+      if (order === "pcm-then-stop") {
+        for (let i = 0; i < 20; i++) earlyStop.binary(pcm);
+        earlyStop.text(JSON.stringify({ type: "stop" }));
+      } else {
+        earlyStop.text(JSON.stringify({ type: "stop" }));
+        for (let i = 0; i < 20; i++) earlyStop.binary(pcm);
+      }
+      resolveForEarly(singleEmulator);
+      await pendingEarly;
+      expect(earlyStop.closed).toEqual({ code: 1000, reason: "stopped" });
+      await router2.stopAll();
+    }
 
     // 3. stopAll() while resolveSerial is pending refuses with 1001 and creates no injector.
     let resolveForStop!: (list: Device[]) => void;
@@ -522,7 +558,7 @@ describe("router.attachMicrophoneWebSocket", () => {
           new Promise<Device[]>((resolve) => {
             resolveForStop = resolve;
           }),
-        listAllDevices: async () => devices,
+        listAllDevices: async () => singleEmulator,
         createApp: async () => ({}) as EmuApp,
       },
     );
@@ -531,15 +567,67 @@ describe("router.attachMicrophoneWebSocket", () => {
       request: upgrade(),
     });
     const stopping = router3.stopAll();
-    resolveForStop(devices);
+    resolveForStop(singleEmulator);
     await Promise.all([pendingStop, stopping]);
     expect(duringStop.closed?.code).toBe(1001);
     expect(stopInjectors.status(SERIAL).stream).toBe("idle");
     await router.stopAll();
   });
 
+  test("rejects ambiguous multi-device targets and cross-origin browser upgrades", async () => {
+    const twoEmulators: Device[] = [
+      { serial: SERIAL, state: "device" },
+      { serial: "emulator-5556", state: "device" },
+    ];
+    // Ambiguous fleet without ?device= or prior selection is refused.
+    const fleet = routerFor(twoEmulators);
+    const ambiguous = fakeMicSocket();
+    await fleet.router.attachMicrophoneWebSocket(ambiguous.socket, { request: upgrade() });
+    expect(ambiguous.closed).toEqual({ code: 1008, reason: "device unavailable" });
+    expect(ambiguous.sent[0]).toMatchObject({ type: "error" });
+    expect(String(ambiguous.sent[0]?.error)).toContain("Multiple Android devices");
+    expect(fleet.injectors.status(SERIAL).stream).toBe("idle");
+
+    // Mixed fleet (emulator + physical) without ?device= or prior selection is also refused.
+    const mixed = routerFor(devices);
+    const ambiguousMixed = fakeMicSocket();
+    await mixed.router.attachMicrophoneWebSocket(ambiguousMixed.socket, { request: upgrade() });
+    expect(ambiguousMixed.closed).toEqual({ code: 1008, reason: "device unavailable" });
+    await mixed.router.stopAll();
+
+    // Pre-selected default serial resolves without ?device= even in a multi-device fleet.
+    const pinned = routerFor(twoEmulators, { serial: "emulator-5556" });
+    const pinnedSocket = fakeMicSocket();
+    await pinned.router.attachMicrophoneWebSocket(pinnedSocket.socket, { request: upgrade() });
+    expect(pinnedSocket.sent[0]).toMatchObject({
+      type: "mic-status",
+      microphone: { serial: "emulator-5556" },
+    });
+    await pinned.router.stopAll();
+
+    // Cross-origin upgrade is rejected even when no session token is configured.
+    const open = routerFor(singleEmulator, { allowedOrigins: ["https://allowed.test"] });
+    const evil = fakeMicSocket();
+    await open.router.attachMicrophoneWebSocket(evil.socket, {
+      request: upgrade("/ws/microphone", { origin: "https://evil.test" }),
+    });
+    expect(evil.closed).toEqual({ code: 1008, reason: "forbidden origin" });
+    expect(open.injectors.status(SERIAL).stream).toBe("idle");
+
+    // Same-origin and explicitly configured --cors-origin upgrades succeed.
+    for (const origin of ["http://router.test", "https://allowed.test"]) {
+      const ok = fakeMicSocket();
+      await open.router.attachMicrophoneWebSocket(ok.socket, {
+        request: upgrade("/ws/microphone", { origin }),
+      });
+      expect(ok.sent[0]?.type).toBe("mic-status");
+    }
+    await open.router.stopAll();
+    await fleet.router.stopAll();
+  });
+
   test("a malformed frame gets an error and the socket stays usable", async () => {
-    const { router, recorder } = routerFor(devices);
+    const { router, recorder } = routerFor(singleEmulator);
     const injector = recorder.injectors.get(SERIAL);
     const client = fakeMicSocket();
     await router.attachMicrophoneWebSocket(client.socket, { request: upgrade() });
@@ -642,39 +730,61 @@ describe("microphone socket adapters", () => {
   });
 });
 
-function fakeSession(serial: string): EmuSession {
+function fakeSession(serial: string): {
+  session: EmuSession;
+  failVideo: (message: string) => void;
+} {
   let resolveEnd: (value: null) => void = () => {};
   const end = new Promise<null>((resolve) => {
     resolveEnd = resolve;
   });
+  const fatalListeners = new Set<(failure: { message: string }) => void>();
   const controls = new ControlInputQueue({ writer: { async write() {} } });
-  return {
+  const session: EmuSession = {
     mode: "scrcpy",
     inputSource: "scrcpy",
     serial,
     meta: { deviceName: serial, codecId: "h264", width: 720, height: 1280 },
     controls,
     readFrame: () => end,
-    onFatal: () => () => {},
+    onFatal: (listener) => {
+      fatalListeners.add(listener);
+      return () => fatalListeners.delete(listener);
+    },
     async close() {
       controls.close();
       resolveEnd(null);
+    },
+  };
+  return {
+    session,
+    failVideo: (message: string) => {
+      for (const listener of fatalListeners) listener({ message });
     },
   };
 }
 
 async function standalone(serial = SERIAL) {
   const recorder = recordingInjectors();
+  let failVideo: (message: string) => void = () => {};
+  const stoppedEmulators: string[] = [];
   const started = await startServer(
     { serial, host: "127.0.0.1", port: 0, token: TOKEN },
     {
-      openSession: async () => fakeSession(serial),
+      openSession: async () => {
+        const fake = fakeSession(serial);
+        failVideo = fake.failVideo;
+        return fake.session;
+      },
       readOrientation: readNoOrientation,
+      stopEmulator: async (target) => {
+        stoppedEmulators.push(target);
+      },
       micInjectors: recorder.injectors,
     },
   );
   const base = `127.0.0.1:${started.server.port}`;
-  return { started, recorder, base };
+  return { started, recorder, base, failVideo: (msg: string) => failVideo(msg), stoppedEmulators };
 }
 
 type BrowserClient = {
@@ -788,6 +898,40 @@ describe("standalone server /ws/microphone", () => {
       expect(((await response.json()) as { error: string }).error).toContain("emulator");
     } finally {
       await physical.started.stop();
+    }
+  });
+
+  test("allows /ws/microphone after a fatal video capture error, but refuses after emulator stop", async () => {
+    const { started, recorder, base, failVideo, stoppedEmulators } = await standalone();
+    try {
+      // Trigger a fatal video capture error (aborts video DeviceContext while emulator stays online).
+      failVideo("scrcpy crashed");
+      const healthResponse = await fetch(`http://${base}/health?token=${TOKEN}`);
+      expect(healthResponse.status).toBe(503);
+
+      // Microphone socket must still upgrade and stream PCM independently of video.
+      const client = await openBrowserClient(`ws://${base}/ws/microphone?token=${TOKEN}`);
+      const injector = recorder.injectors.get(SERIAL);
+      await waitFor(() => injector.status().stream === "streaming", "the call to open");
+      client.socket.send(encodeMicPcmFrame(constantPcm(60, 800), 44_100));
+      await waitFor(() => recorder.heard(400), "PCM after video capture failure");
+
+      // Stopping the emulator via /api/avds/stop closes the live socket and rejects new upgrades.
+      const stopRes = await fetch(`http://${base}/api/avds/stop?token=${TOKEN}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: SERIAL }),
+      });
+      expect(stopRes.status).toBe(200);
+      expect(stoppedEmulators).toEqual([SERIAL]);
+      await client.closed;
+      expect(client.messages.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+
+      const afterStop = await fetch(`http://${base}/ws/microphone?token=${TOKEN}`);
+      expect(afterStop.status).toBe(400);
+      expect(((await afterStop.json()) as { error: string }).error).toContain("stopped");
+    } finally {
+      await started.stop();
     }
   });
 });

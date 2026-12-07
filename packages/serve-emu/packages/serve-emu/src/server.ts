@@ -437,6 +437,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const availableAvds = dependencies.listAvds ?? listAvds;
   const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
   const micInjectors = dependencies.micInjectors ?? new MicInjectors();
+  const stoppedEmulatorSerials = new Set<string>();
   const loadAccessibility =
     dependencies.loadAccessibility ??
     ((serial: string, signal: AbortSignal) => getAccessibilitySnapshot(serial, signal));
@@ -1656,6 +1657,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     console.log(
       `${context.stream.mode} ready: ${context.stream.meta.deviceName} • ${context.stream.meta.codecId} • ${context.stream.meta.width}×${context.stream.meta.height}`,
     );
+    stoppedEmulatorSerials.delete(context.serial);
     streamModes.set(context.serial, context.stream.mode);
     grpcImageModes.set(context.serial, grpcImageModeForContext(context));
     encoders.set(context.serial, encoderForContext(context));
@@ -2172,6 +2174,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           }
           const camera = requestedCamera === true;
           const launch = await launchEmulator({ avd: avd.trim(), camera });
+          stoppedEmulatorSerials.delete(launch.serial);
           if (camera && !(await cameraLaunchIsWired(launch, readWiring))) {
             throw new Error(
               `AVD "${avd.trim()}" is already running, so its camera source cannot be changed; ` +
@@ -2220,10 +2223,16 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           }
           if (!serial) throw new Error("serial or running avd is required");
           if (!isEmulatorSerial(serial)) throw new Error(`${serial} is not an emulator`);
+          stoppedEmulatorSerials.add(serial);
           if (serial === requestContext.serial) {
             await stopCurrentSession(requestContext, "current emulator stopped");
           }
-          await killEmulator(serial);
+          try {
+            await killEmulator(serial);
+          } catch (err) {
+            stoppedEmulatorSerials.delete(serial);
+            throw err;
+          }
           // A new boot can get the same serial. It must not record this emulator's audio.
           await micInjectors.delete(serial);
           sessions.assertPublished(requestContext);
@@ -2942,11 +2951,21 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       });
       if (cameraResponse) return cameraResponse;
 
+      const assertMicrophoneAvailable = (context: DeviceContext) => {
+        if (stopRequested) throw new SessionChangedError(context.generation, null);
+        // Video capture errors abort `context.signal` without changing the selected emulator,
+        // so check publication rather than video liveness.
+        sessions.assertPublished(context);
+        if (stoppedEmulatorSerials.has(context.serial)) {
+          throw new Error(`emulator ${context.serial} is stopped`);
+        }
+      };
+
       const microphoneResponse = await handleMicrophoneRequest(req, url, {
         serial: requestContext.serial,
         injectors: micInjectors,
         operationId: micInjectors.beginOperation(),
-        beforeMutation: () => sessions.assertCurrent(requestContext),
+        beforeMutation: () => assertMicrophoneAvailable(requestContext),
         errorResponse: (err) => errorResponse(err, 500),
       });
       if (microphoneResponse) return microphoneResponse;
@@ -2955,7 +2974,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       if (url.pathname === "/ws/microphone") {
         let options: { sampleRate: number; label: string };
         try {
-          sessions.assertCurrent(requestContext);
+          assertMicrophoneAvailable(requestContext);
           options = parseMicSocketOptions(url.searchParams);
           assertMicrophoneSupported(requestContext.serial);
         } catch (err) {
@@ -3007,7 +3026,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       open(ws) {
         if (ws.data.kind === "microphone") {
           // The injectors are already disposed, and a new one would outlive the server.
-          if (stopRequested) {
+          if (stopRequested || stoppedEmulatorSerials.has(ws.data.serial)) {
             ws.close(1001, "shutdown");
             return;
           }
