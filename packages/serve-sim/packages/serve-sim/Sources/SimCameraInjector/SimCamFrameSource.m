@@ -179,38 +179,57 @@ static CIContext *SimCamOrientContext(void) {
     static CIContext *ctx;
     static dispatch_once_t once;
     // No color management, so frames keep the helper's exact pixel values.
-    // Disable intermediate caching and Lanczos downsample to keep per-frame cost low.
+    // Disable intermediate caching, Lanczos downsample, and 64-bit half-float working buffers
+    // to keep per-frame CPU/GPU cost and memory low.
     dispatch_once(&once, ^{
         ctx = [CIContext contextWithOptions:@{
             kCIContextWorkingColorSpace: NSNull.null,
             kCIContextOutputColorSpace: NSNull.null,
             kCIContextCacheIntermediates: @NO,
             kCIContextHighQualityDownsample: @NO,
+            kCIContextWorkingFormat: @(kCIFormatBGRA8),
         }];
     });
     return ctx;
 }
 
+static CVPixelBufferPoolRef gOrientedPools[2];
+static NSLock *gOrientedPoolLock;
+static dispatch_once_t gOrientedPoolOnce;
+
+static inline NSLock *SimCamOrientedPoolLock(void) {
+    dispatch_once(&gOrientedPoolOnce, ^{ gOrientedPoolLock = [NSLock new]; });
+    return gOrientedPoolLock;
+}
+
+static void SimCamFlushOrientedPools(void) {
+    NSLock *lock = SimCamOrientedPoolLock();
+    [lock lock];
+    for (NSUInteger i = 0; i < 2; i++) {
+        if (gOrientedPools[i]) {
+            CVPixelBufferPoolFlush(gOrientedPools[i], kCVPixelBufferPoolFlushExcessBuffers);
+        }
+    }
+    [lock unlock];
+}
+
 static CVPixelBufferRef SimCamRenderOriented(CVPixelBufferRef canvas, CGRect content, NSInteger angle) CF_RETURNS_RETAINED {
     CIImage *image = SimCamOrientedImage(canvas, content, angle);
     size_t width = (size_t)lround(image.extent.size.width), height = (size_t)lround(image.extent.size.height);
-    static CVPixelBufferPoolRef pools[2];
-    static NSLock *poolLock;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ poolLock = [NSLock new]; });
+    NSLock *poolLock = SimCamOrientedPoolLock();
     // Frames come in two shapes, one pool each.
     NSUInteger slot = width > height ? 1 : 0;
     [poolLock lock];
-    if (!pools[slot]) {
+    if (!gOrientedPools[slot]) {
         NSDictionary *attrs = @{
             (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferWidthKey: @(width),
             (id)kCVPixelBufferHeightKey: @(height),
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &pools[slot]);
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &gOrientedPools[slot]);
     }
-    CVPixelBufferPoolRef pool = pools[slot];
+    CVPixelBufferPoolRef pool = gOrientedPools[slot];
     [poolLock unlock];
     CVPixelBufferRef out = NULL;
     // Readers that hold frames too long lose the next ones instead of growing the pool.
@@ -946,6 +965,7 @@ static void SimCamCloseSource(void) {
     gOrientedCanvas = nil;
     [gOrientedBuffers removeAllObjects];
     [gOrientedLock unlock];
+    SimCamFlushOrientedPools();
 }
 
 // @ref LLP 0020#feed-loss-is-an-interruption — the cameras stay present; only the feed comes and goes.
