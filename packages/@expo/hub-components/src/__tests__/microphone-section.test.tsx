@@ -585,6 +585,44 @@ describe("MicrophoneSection", () => {
     expect(button("Cancel").disabled).toBeFalsy();
   });
 
+  test("picking a clip during live capture keeps live controls active if the upload is rejected", async () => {
+    const setMicrophoneAudio = mock<DeviceClient["setMicrophoneAudio"]>(() => {});
+    const stopBrowserMicrophone = mock<DeviceClient["stopBrowserMicrophone"]>(() => {});
+    const liveStatus = microphoneStatus(
+      { kind: "stream", label: "browser", sampleRate: 48_000, bufferedMs: 20, droppedMs: 0 },
+      { stream: "streaming" },
+    );
+    await mount(
+      microphoneClient({
+        microphone: liveStatus,
+        browserMicrophoneState: "streaming",
+        setMicrophoneAudio,
+        stopBrowserMicrophone,
+      }),
+    );
+
+    const file = audioFile();
+    await act(async () =>
+      fileInput().onChange({ target: { files: [file], value: "C:\\fakepath\\greeting.wav" } }),
+    );
+    expect(setMicrophoneAudio).toHaveBeenCalledWith(file, { loop: false, label: "greeting.wav" });
+    expect(stopBrowserMicrophone).not.toHaveBeenCalled();
+
+    // After the server rejects the clip, the error alert renders while live capture stays active.
+    const rejectedClient = microphoneClient({
+      microphone: liveStatus,
+      browserMicrophoneState: "streaming",
+      microphoneError: "audio clip is longer than 10 minutes",
+      stopBrowserMicrophone,
+    });
+    await mount(rejectedClient);
+    expect(button("Stop browser mic").disabled).toBeFalsy();
+    expect(statusDot().tone).toBe("success");
+    const markup = html(rejectedClient);
+    expect(markup).toContain('role="alert"');
+    expect(markup).toContain("audio clip is longer than 10 minutes");
+  });
+
   test("reports a failed change and a failed audio call as alerts", () => {
     const alert = (markup: string) => markup.match(/<span role="alert"[^>]*>([^<]*)<\/span>/)?.[1];
 
