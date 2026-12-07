@@ -1,4 +1,5 @@
 import { parseSingleDevice } from "../single-device";
+import { isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 
 import { type WebRtcStreamCodec } from "@expo/serve-sim/state";
@@ -14,7 +15,7 @@ export const WEBRTC_CODECS = ["vp8", "vp9", "h264"] as const satisfies readonly 
 export const DEFAULT_WEBRTC_ICE_POLICY = "all";
 export const WEBRTC_ICE_POLICIES = ["all", "relay"] as const;
 export type WebRtcIcePolicy = (typeof WEBRTC_ICE_POLICIES)[number];
-export const ANDROID_STREAM_SOURCES = ["scrcpy", "grpc-screenshot"] as const;
+export const ANDROID_STREAM_SOURCES = ["scrcpy", "grpc-screenshot", "aim"] as const;
 export type AndroidStreamSource = (typeof ANDROID_STREAM_SOURCES)[number];
 export const DEFAULT_ANDROID_STREAM_SOURCE: AndroidStreamSource = "grpc-screenshot";
 export const GRPC_IMAGE_MODES = ["png", "mmap", "rgb888"] as const;
@@ -46,6 +47,7 @@ Options:
       --video-bitrate <bps>  H.264/WebRTC target bitrate (100000-50000000)
       --video-fps <fps>      H.264/WebRTC frame rate (1-120; default: ${DEFAULT_VIDEO_FPS})
       --stream-source <source> Android capture source: ${ANDROID_STREAM_SOURCES.join(", ")} (default: ${DEFAULT_ANDROID_STREAM_SOURCE})
+      --aim-video-socket <path>  Use an AIM compositor socket for the selected Android device (requires --single-device)
       --grpc-image-mode <mode> gRPC frames: ${GRPC_IMAGE_MODES.join(", ")} (default: ${DEFAULT_GRPC_IMAGE_MODE}; used when the gRPC source is active)
       --encoder <encoder>   Android gRPC H.264 encoder: ${GRPC_ENCODERS.join(", ")} (default: ${DEFAULT_GRPC_ENCODER})
       --stun-url <urls>      Comma-separated STUN URL(s) for WebRTC ICE
@@ -73,6 +75,7 @@ export type CliOptions = {
   /** Parsed CLI options default to 60; hand-built options and help may omit this. */
   videoFps?: number;
   streamSource?: AndroidStreamSource;
+  aimVideoSocket?: string;
   grpcImageMode?: GrpcImageMode;
   encoder?: GrpcEncoder;
   stunUrls?: string[];
@@ -176,6 +179,7 @@ export function parseCliOptions(args: string[]): CliOptions {
     "video-bitrate"?: string;
     "video-fps"?: string;
     "stream-source"?: string;
+    "aim-video-socket"?: string;
     "grpc-image-mode"?: string;
     encoder?: string;
     "stun-url"?: string;
@@ -212,6 +216,7 @@ export function parseCliOptions(args: string[]): CliOptions {
         "video-bitrate": { type: "string" },
         "video-fps": { type: "string" },
         "stream-source": { type: "string" },
+        "aim-video-socket": { type: "string" },
         "grpc-image-mode": { type: "string" },
         encoder: { type: "string" },
         "stun-url": { type: "string" },
@@ -293,6 +298,17 @@ export function parseCliOptions(args: string[]): CliOptions {
   if (values["stream-source"] !== undefined && streamSource === undefined) {
     throw new Error(`Invalid --stream-source: ${values["stream-source"]}\n\n${HELP}`);
   }
+  const aimVideoSocket = values["aim-video-socket"];
+  if (
+    aimVideoSocket !== undefined &&
+    (!isAbsolute(aimVideoSocket) || !singleDevice || platform !== "android")
+  ) {
+    throw new Error(
+      "--aim-video-socket requires an absolute path, --platform android and --single-device.",
+    );
+  }
+  if (streamSource === "aim" && !aimVideoSocket)
+    throw new Error("--stream-source aim requires --aim-video-socket.");
   const normalizedGrpcImageMode = values["grpc-image-mode"]?.toLowerCase();
   const grpcImageMode = GRPC_IMAGE_MODES.includes(normalizedGrpcImageMode as GrpcImageMode)
     ? (normalizedGrpcImageMode as GrpcImageMode)
@@ -362,6 +378,7 @@ export function parseCliOptions(args: string[]): CliOptions {
     videoBitrate,
     videoFps,
     streamSource,
+    ...(aimVideoSocket ? { aimVideoSocket } : {}),
     grpcImageMode,
     encoder,
     stunUrls,

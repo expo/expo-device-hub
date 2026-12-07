@@ -1,6 +1,7 @@
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { EncodedPacket, EncodedVideoPacketSource, Mp4OutputFormat, Output } from "mediabunny";
+import type { StreamMode } from "./shared/api-contracts.ts";
 import {
   poseForGeometry,
   type RecordingCanvas,
@@ -361,7 +362,7 @@ export class ScreenRecording {
   accept(
     packet: VideoPacket,
     size: { width: number; height: number },
-    source: "scrcpy" | "grpc-screenshot",
+    source: StreamMode,
     geometry?: RecordingGeometry,
   ): void {
     if (!this.active) return;

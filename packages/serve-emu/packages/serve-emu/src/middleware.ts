@@ -66,7 +66,11 @@ import { listPermissions, resetPermissions } from "./app-permissions.ts";
 import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { getForegroundApp } from "./app-info.ts";
 import { readAppDetails } from "./apk-icon.ts";
-import { availableStreamModesForSerial, isEmulatorSerial } from "./device-capabilities.ts";
+import {
+  availableStreamModesForSerial,
+  defaultStreamModeForSerial,
+  isEmulatorSerial,
+} from "./device-capabilities.ts";
 import { loadDeviceGrid } from "./device-grid.ts";
 import { getHardwareEncoderError } from "./h264-encoder.ts";
 import { FrameStatWindow } from "./frame-stat-window.ts";
@@ -219,6 +223,8 @@ export type AppOptions = {
   uploadQueueTimeoutMs?: number;
   /** Default viewer transport. Each browser viewer may select either available path. */
   streamSettings?: StreamSettings;
+  /** An operator-configured AIM video socket, bound to one ADB serial. */
+  aimVideo?: { serial: string; socketPath: string };
   /** Screen capture source. Defaults to scrcpy. */
   streamMode?: StreamMode;
   /** Emulator gRPC image delivery mode. Defaults to PNG. */
@@ -410,8 +416,8 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
     throw new Error(`inputSource must be one of: ${INPUT_SOURCES.join(", ")}`);
   }
   const inputSource = requestedInputSource;
-  if (streamMode === "scrcpy" && inputSource !== "scrcpy") {
-    throw new Error("scrcpy streaming requires scrcpy input");
+  if (streamMode !== "grpc-screenshot" && inputSource !== "scrcpy") {
+    throw new Error(`${streamMode} streaming requires scrcpy input`);
   }
   const openWebRtcPublisher = dependencies.createWebRtcPublisher ?? createWebRtcPublisher;
   const clock = dependencies.clock ?? SYSTEM_APP_CLOCK;
@@ -501,6 +507,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       bitRate: streamEncoderSettings.h264Bitrate,
       maxSize: streamEncoderSettings.maxDimension,
       keyFrameInterval: opts.keyFrameInterval,
+      ...(opts.aimVideo ? { aimVideo: opts.aimVideo } : {}),
       mode: streamMode,
       grpcImageMode,
       encoder,
@@ -1205,6 +1212,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       bitRate: settings.h264Bitrate,
       maxSize: settings.maxDimension,
       keyFrameInterval: opts.keyFrameInterval,
+      ...(opts.aimVideo ? { aimVideo: opts.aimVideo } : {}),
       mode,
       grpcImageMode,
       encoder,
@@ -2514,8 +2522,8 @@ export function createRouter(
     return first.serial;
   };
 
-  const defaultStreamModeFor = (serial: string): StreamMode =>
-    (isEmulatorSerial(serial) ? defaults.streamMode : undefined) ?? "scrcpy";
+  const defaultStreamModeFor = (serial: string) =>
+    defaultStreamModeForSerial(serial, defaults.streamMode, defaults.aimVideo?.serial);
 
   const createConfiguredApp = async (
     serial: string,
@@ -2706,7 +2714,7 @@ export function createRouter(
         ? configuredInputSource
         : "scrcpy";
     const inputSource =
-      streamMode === "scrcpy"
+      streamMode !== "grpc-screenshot"
         ? "scrcpy"
         : (requestedInputSource ??
           (currentMode === "grpc-screenshot" ? currentInputSource : configuredInputSource));
@@ -2887,7 +2895,7 @@ export function createRouter(
     inputSource: inputSourceForApp(app),
     availableInputSources:
       streamSessionForApp(app).mode === "grpc-screenshot" ? [...INPUT_SOURCES] : ["scrcpy"],
-    availableModes: availableStreamModesForSerial(serial),
+    availableModes: availableStreamModesForSerial(serial, defaults.aimVideo?.serial),
     sessionGeneration: sessionGenerations.get(serial) ?? 0,
   });
 
@@ -3040,6 +3048,9 @@ export function createRouter(
         const payload = await readRouterPayload(req);
         const streamModeRequest = parseStreamModeRequest(payload);
         const { mode } = streamModeRequest;
+        if (mode === "aim" && defaults.aimVideo?.serial !== serial) {
+          throw new Error("AIM capture requires a video socket configured for this Android device");
+        }
         if (mode === "grpc-screenshot" && !isEmulatorSerial(serial)) {
           throw new Error("grpc-screenshot is only available for Android Emulator devices");
         }

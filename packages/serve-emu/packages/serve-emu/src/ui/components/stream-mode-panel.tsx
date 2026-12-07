@@ -23,6 +23,7 @@ const OPTION_COPY = {
     label: "scrcpy",
     description: "On-device capture",
   },
+  aim: { label: "AIM compositor", description: "Mac hardware capture" },
   "grpc-screenshot": {
     label: "gRPC screenshot",
     description: "Emulator host capture",
@@ -407,15 +408,17 @@ export function StreamModePanel() {
         ? status === "Loading…"
           ? "Checking the available stream sources…"
           : "Stream source details are unavailable."
-        : !grpcAvailable
-          ? "gRPC screenshot is available only for Android Emulator devices."
-          : loaded.mode === "grpc-screenshot"
-            ? loaded.grpcImageMode === "mmap"
-              ? `Frames use the emulator's shared-memory MMAP path; input uses ${loaded.inputSource}.`
-              : loaded.grpcImageMode === "rgb888"
-                ? `Frames use raw RGB888 pixels over gRPC; input uses ${loaded.inputSource}.`
-                : `Frames use in-band PNG images; input uses ${loaded.inputSource}.`
-            : "Frames and input use the scrcpy server on the device.";
+        : loaded.mode === "aim"
+          ? "The AIM compositor supplies video. The Android scrcpy server handles input."
+          : !grpcAvailable
+            ? "gRPC screenshot is available only for Android Emulator devices."
+            : loaded.mode === "grpc-screenshot"
+              ? loaded.grpcImageMode === "mmap"
+                ? `Frames use the emulator's shared-memory MMAP path; input uses ${loaded.inputSource}.`
+                : loaded.grpcImageMode === "rgb888"
+                  ? `Frames use raw RGB888 pixels over gRPC; input uses ${loaded.inputSource}.`
+                  : `Frames use in-band PNG images; input uses ${loaded.inputSource}.`
+              : "Frames and input use the scrcpy server on the device.";
 
   return (
     <section className="tool-panel stream-mode-panel">
@@ -432,31 +435,33 @@ export function StreamModePanel() {
       >
         <legend className="visually-hidden">Stream source</legend>
         <div className="stream-mode-options">
-          {OPTIONS.map((option) => {
-            const disabled =
-              busy ||
-              deviceSession.transitioning ||
-              !selectionReady ||
-              !availableModes.includes(option.mode);
-            return (
-              <label className="stream-mode-option" key={option.mode}>
-                <input
-                  type="radio"
-                  name="stream-mode"
-                  value={option.mode}
-                  checked={displayedMode === option.mode}
-                  disabled={disabled}
-                  onChange={() => {
-                    if (loaded) void apply(option.mode, loaded.grpcImageMode, loaded.encoder);
-                  }}
-                />
-                <span>
-                  <strong>{option.label}</strong>
-                  <small>{option.description}</small>
-                </span>
-              </label>
-            );
-          })}
+          {OPTIONS.filter((option) => option.mode !== "aim" || availableModes.includes("aim")).map(
+            (option) => {
+              const disabled =
+                busy ||
+                deviceSession.transitioning ||
+                !selectionReady ||
+                !availableModes.includes(option.mode);
+              return (
+                <label className="stream-mode-option" key={option.mode}>
+                  <input
+                    type="radio"
+                    name="stream-mode"
+                    value={option.mode}
+                    checked={displayedMode === option.mode}
+                    disabled={disabled}
+                    onChange={() => {
+                      if (loaded) void apply(option.mode, loaded.grpcImageMode, loaded.encoder);
+                    }}
+                  />
+                  <span>
+                    <strong>{option.label}</strong>
+                    <small>{option.description}</small>
+                  </span>
+                </label>
+              );
+            },
+          )}
         </div>
       </fieldset>
       {grpcSelected && loaded ? (

@@ -396,7 +396,7 @@ export interface DeviceStreamEncoderSettings {
 }
 
 /** Android capture implementations exposed by serve-emu. */
-export type DeviceStreamSource = "scrcpy" | "grpc-screenshot";
+export type DeviceStreamSource = "scrcpy" | "grpc-screenshot" | "aim";
 
 /** Pixel delivery selected for the emulator gRPC screenshot source. */
 export type DeviceGrpcImageMode = "png" | "mmap" | "rgb888";

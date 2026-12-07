@@ -1,4 +1,4 @@
-import { STREAM_MODES, type StreamMode } from "./shared/api-contracts.ts";
+import type { StreamMode } from "./shared/api-contracts.ts";
 
 const EMULATOR_SERIAL = /^emulator-(\d+)$/;
 
@@ -15,6 +15,19 @@ export function isEmulatorSerial(serial: string): boolean {
   return parseEmulatorSerial(serial) !== null;
 }
 
-export function availableStreamModesForSerial(serial: string): StreamMode[] {
-  return isEmulatorSerial(serial) ? [...STREAM_MODES] : ["scrcpy"];
+export function availableStreamModesForSerial(serial: string, aimSerial?: string): StreamMode[] {
+  const modes: StreamMode[] = ["scrcpy"];
+  if (isEmulatorSerial(serial)) modes.push("grpc-screenshot");
+  if (serial === aimSerial) modes.push("aim");
+  return modes;
+}
+
+/** Default to the configured source only on devices that can serve it. */
+export function defaultStreamModeForSerial(
+  serial: string,
+  preferred?: StreamMode,
+  aimSerial?: string,
+): StreamMode {
+  const mode = preferred ?? (serial === aimSerial ? "aim" : "scrcpy");
+  return availableStreamModesForSerial(serial, aimSerial).includes(mode) ? mode : "scrcpy";
 }

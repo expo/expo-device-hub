@@ -79,7 +79,7 @@ export type DeviceSelectionResponse = ApiSuccess<{
   device: string;
 }>;
 
-export const STREAM_MODES = ["scrcpy", "grpc-screenshot"] as const;
+export const STREAM_MODES = ["scrcpy", "grpc-screenshot", "aim"] as const;
 export type StreamMode = (typeof STREAM_MODES)[number];
 export function isStreamMode(value: unknown): value is StreamMode {
   return typeof value === "string" && STREAM_MODES.some((mode) => mode === value);
@@ -180,7 +180,7 @@ export type GrpcCaptureDiagnostics = {
 };
 
 export type StreamModeRequest =
-  | { mode: "scrcpy" }
+  | { mode: "scrcpy" | "aim" }
   | {
       mode: "grpc-screenshot";
       /** Optional for backwards compatibility; omitted means keep the configured mode. */
@@ -1069,7 +1069,7 @@ export function parseDeviceSelectionResponse(value: unknown): DeviceSelectionRes
 export function parseStreamModeRequest(value: unknown): StreamModeRequest {
   const root = record(value, "stream mode request");
   const mode = oneOf(root.mode, STREAM_MODES, "stream mode request.mode");
-  if (mode === "scrcpy") {
+  if (mode !== "grpc-screenshot") {
     if (root.grpcImageMode !== undefined) {
       fail("stream mode request.grpcImageMode is available only with mode grpc-screenshot");
     }

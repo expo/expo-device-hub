@@ -41,6 +41,7 @@ export type StandaloneServeEmuOptions = {
   bitRate?: number;
   maxSize?: number;
   streamMode?: AndroidStreamSource;
+  aimVideo?: { serial: string; socketPath: string };
   grpcImageMode?: GrpcImageMode;
   encoder?: GrpcEncoder;
   streamSettings: StandaloneServeEmuStreamSettings;
@@ -81,7 +82,11 @@ export function standaloneServeEmuOptions(options: CliOptions): StandaloneServeE
     ...(options.videoFps !== undefined ? { maxFps: options.videoFps } : {}),
     ...(options.videoBitrate !== undefined ? { bitRate: options.videoBitrate } : {}),
     ...(options.maxDimension !== undefined ? { maxSize: options.maxDimension } : {}),
-    streamMode: options.streamSource ?? DEFAULT_ANDROID_STREAM_SOURCE,
+    streamMode:
+      options.streamSource ?? (options.aimVideoSocket ? "aim" : DEFAULT_ANDROID_STREAM_SOURCE),
+    ...(options.aimVideoSocket && options.singleDevice
+      ? { aimVideo: { serial: options.singleDevice, socketPath: options.aimVideoSocket } }
+      : {}),
     grpcImageMode: options.grpcImageMode ?? DEFAULT_GRPC_IMAGE_MODE,
     encoder: options.encoder ?? DEFAULT_GRPC_ENCODER,
     ...(options.corsOrigins && options.corsOrigins.length > 0

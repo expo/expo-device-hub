@@ -69,6 +69,20 @@ the device dashboard without a running Expo project:
 npx expo-device-hub
 ```
 
+### Stream Android in Mac
+
+Launch a compatible AIM runtime with `AIM_VIDEO_STREAM=1` and connect ADB.
+Pass the Android serial and compositor socket to the Hub to use the Mac's
+hardware H.264 encoder. The Hub sends input to Android through scrcpy.
+[Tested AIM runtime](https://github.com/krystofwoldrich/aim/commit/2f755e613d19cb0b6c365235c3c43157e44c6eb5)
+
+```sh
+npx expo-device-hub --platform android --single-device "$ANDROID_SERIAL" \
+  --aim-video-socket "$AIM_DATA.aimctl/display.h264" --max-dimension 0 --video-fps 120
+```
+
+The dashboard's stream source selector can switch this device back to scrcpy.
+
 ### Screenshots in EAS sessions
 
 Set `EXPO_DEVICE_HUB_SCREENSHOT_DIRECTORY` to save each preview screenshot as a file.

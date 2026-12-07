@@ -82,7 +82,11 @@ import { listAvds, listRunningAvds, startEmulator, stopEmulator } from "./emulat
 import { parseGesture, type Gesture } from "./input.ts";
 import { ClientTouchState, replayTouchInput } from "./client-touch-state.ts";
 import { ControlInputError, ControlInputQueue } from "./control-input-queue.ts";
-import { availableStreamModesForSerial, isEmulatorSerial } from "./device-capabilities.ts";
+import {
+  availableStreamModesForSerial,
+  defaultStreamModeForSerial,
+  isEmulatorSerial,
+} from "./device-capabilities.ts";
 import { parseGeoFix, setEmulatorLocationAsync, type GeoFix } from "./location.ts";
 import { parseRoutePlaybackRequest } from "./route-playback.ts";
 import { parseSessionReplayMultiplier, SessionReplayConflictError } from "./session-recorder.ts";
@@ -190,6 +194,7 @@ export type ServerOpts = {
   repeatFrameMs?: number;
   /** Screen capture source. Defaults to scrcpy. */
   streamMode?: StreamMode;
+  aimVideo?: { serial: string; socketPath: string };
   /** Emulator gRPC image delivery mode. Defaults to PNG. */
   grpcImageMode?: GrpcImageMode;
   /** Host H.264 encoder for gRPC capture. Defaults to software. */
@@ -354,12 +359,16 @@ function serverLimit(
 }
 
 export async function startServer(opts: ServerOpts, dependencies: ServerDependencies = {}) {
-  const requestedDefaultStreamMode: unknown = opts.streamMode ?? "scrcpy";
+  const requestedDefaultStreamMode: unknown =
+    opts.streamMode ?? (opts.aimVideo?.serial === opts.serial ? "aim" : "scrcpy");
   if (!isStreamMode(requestedDefaultStreamMode)) {
     throw new Error(`streamMode must be one of: ${STREAM_MODES.join(", ")}`);
   }
   if (requestedDefaultStreamMode === "grpc-screenshot" && !isEmulatorSerial(opts.serial)) {
     throw new Error("grpc-screenshot is available only for Android Emulator devices");
+  }
+  if (requestedDefaultStreamMode === "aim" && opts.aimVideo?.serial !== opts.serial) {
+    throw new Error("AIM capture requires a video socket configured for this Android device");
   }
   const defaultStreamMode = requestedDefaultStreamMode;
   const requestedDefaultGrpcImageMode: unknown = opts.grpcImageMode ?? DEFAULT_GRPC_IMAGE_MODE;
@@ -485,7 +494,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     streamEncoderSettings.get(serial) ?? defaultStreamEncoderSettings;
 
   const modeForSerial = (serial: string): StreamMode =>
-    streamModes.get(serial) ?? (isEmulatorSerial(serial) ? defaultStreamMode : "scrcpy");
+    streamModes.get(serial) ??
+    defaultStreamModeForSerial(serial, defaultStreamMode, opts.aimVideo?.serial);
   const grpcImageModeForSerial = (serial: string): GrpcImageMode =>
     grpcImageModes.get(serial) ?? defaultGrpcImageMode;
   const encoderForSerial = (serial: string): GrpcEncoder => encoders.get(serial) ?? defaultEncoder;
@@ -504,6 +514,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     openSession({
       serial,
       mode,
+      ...(opts.aimVideo ? { aimVideo: opts.aimVideo } : {}),
       grpcImageMode,
       encoder,
       inputSource,
@@ -1554,7 +1565,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     repeatFrameMs:
       context.stream.mode === "grpc-screenshot"
         ? opts.repeatFrameMs || DEFAULT_IDLE_REPEAT_MS
-        : (opts.repeatFrameMs ?? SCRCPY_DEFAULTS.repeatFrameMs),
+        : context.stream.mode === "aim"
+          ? 0
+          : (opts.repeatFrameMs ?? SCRCPY_DEFAULTS.repeatFrameMs),
     grpcImageMode: grpcImageModeForContext(context),
     encoder: encoderForContext(context),
     encoderName: context.stream.diagnostics?.().grpcCapture?.encoderName ?? null,
@@ -1565,7 +1578,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       context.stream.mode === "grpc-screenshot"
         ? [...INPUT_SOURCES]
         : (["scrcpy"] satisfies InputSource[]),
-    availableModes: availableStreamModesForSerial(context.serial),
+    availableModes: availableStreamModesForSerial(context.serial, opts.aimVideo?.serial),
     sessionGeneration: context.generation,
   });
 
@@ -1620,8 +1633,12 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       throw new SessionChangedError(expected.generation, active.generation);
     }
     const requestedSerial = active.serial;
-    if (!availableStreamModesForSerial(active.serial).includes(mode)) {
-      throw new Error("grpc-screenshot is available only for Android Emulator devices");
+    if (!availableStreamModesForSerial(active.serial, opts.aimVideo?.serial).includes(mode)) {
+      throw new Error(
+        mode === "aim"
+          ? "AIM capture requires a video socket configured for this Android device"
+          : "grpc-screenshot is available only for Android Emulator devices",
+      );
     }
     let grpcImageMode: GrpcImageMode | undefined;
     let inputSource: InputSource | undefined;
@@ -1879,6 +1896,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           const payload = await readJsonBody(req, MAX_JSON_BODY_BYTES);
           const streamModeRequest = parseStreamModeRequest(payload);
           const { mode: requestedMode } = streamModeRequest;
+          if (requestedMode === "aim" && opts.aimVideo?.serial !== requestContext.serial) {
+            throw new Error(
+              "AIM capture requires a video socket configured for this Android device",
+            );
+          }
           if (requestedMode === "grpc-screenshot" && !isEmulatorSerial(requestContext.serial)) {
             throw new Error("grpc-screenshot is available only for Android Emulator devices");
           }

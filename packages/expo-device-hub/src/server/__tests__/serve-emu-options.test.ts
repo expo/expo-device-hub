@@ -16,6 +16,20 @@ const DEFAULT_ANDROID_STREAM = {
 } as const;
 
 describe("standaloneServeEmuOptions", () => {
+  test("binds the local AIM socket to the single Android device", () => {
+    const socket = "/tmp/example-display.h264";
+    const serial = "127.0.0.1:5601";
+    const args = ["--platform", "android", "--single-device", serial, "--aim-video-socket", socket];
+    expect(standaloneServeEmuOptions(parseCliOptions(args))).toMatchObject({
+      streamMode: "aim",
+      aimVideo: { serial, socketPath: socket },
+    });
+    expect(parseCliOptions([...args, "--stream-source", "scrcpy"]).streamSource).toBe("scrcpy");
+    expect(() => parseCliOptions(["--aim-video-socket", socket])).toThrow("--single-device");
+    expect(() => parseCliOptions(["--stream-source", "aim"])).toThrow("--aim-video-socket");
+    expect(() => parseCliOptions([...args.slice(0, -1), "relative"])).toThrow("absolute path");
+  });
+
   test("passes RGB888 CLI and programmatic options through the embedded server payload", () => {
     const cli = parseCliOptions(["--grpc-image-mode", "RGB888", "--max-dimension", "0"]);
     expect(cli.grpcImageMode).toBe("rgb888");

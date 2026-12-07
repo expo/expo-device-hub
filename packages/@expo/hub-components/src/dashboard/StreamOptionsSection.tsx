@@ -78,6 +78,7 @@ const DEFAULT_STREAM_CAPABILITIES = {
 const STREAM_SOURCE_OPTIONS: ReadonlyArray<SelectOption<DeviceStreamSource>> = [
   { value: "scrcpy", label: "scrcpy" },
   { value: "grpc-screenshot", label: "gRPC" },
+  { value: "aim", label: "AIM compositor" },
 ];
 const GRPC_IMAGE_MODE_OPTIONS: ReadonlyArray<SelectOption<DeviceGrpcImageMode>> = [
   { value: "png", label: "PNG" },
