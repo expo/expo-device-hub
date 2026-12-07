@@ -692,6 +692,34 @@ test("a failed switch retries a failed status read before it stops the browser s
   expect(findProps(tree, "webcamName", "Test camera")).toBeDefined();
 });
 
+test("a failed switch retries a status reply that has an error and no source", async () => {
+  const events: string[] = [];
+  openCamera = async () => ({
+    label: "Test camera",
+    start() {},
+    pause() {
+      events.push("pause");
+    },
+    resume() {
+      events.push("resume");
+    },
+    stop() {
+      events.push("stop");
+    },
+  });
+  // A helper timeout comes back from /camera/status as HTTP 200 with an error and no source.
+  const switches = await failSwitchAwayFromBrowser(
+    { alive: true, connected: true, source: "stream", mirror: "off" },
+    1,
+    [{ alive: true, error: "helper timeout" }],
+  );
+  await settleRetries();
+  expect(switches).toEqual(["stream", "webcam"]);
+  expect(events).toEqual(["pause", "resume"]);
+  expect(frameStops).toEqual([]);
+  expect(heldCamera).not.toBeNull();
+});
+
 test("a failed switch stops the browser stream when every status read fails", async () => {
   const events: string[] = [];
   openCamera = async () => ({

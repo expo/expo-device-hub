@@ -38,6 +38,14 @@ export async function requestCameraStatus(
   }
 }
 
+/**
+ * A read lands when the helper is gone or reports its source. The status route answers a live
+ * helper whose own status read failed, such as a timeout, with HTTP 200, an error and no source.
+ */
+export function cameraStatusLanded(reply: CameraStatusResponse | null): boolean {
+  return reply !== null && (reply.alive === false || typeof reply.source === "string");
+}
+
 export function cameraStatusConnected(reply: CameraStatusResponse | null): boolean {
   return reply?.alive === true && reply.source !== "none" && (reply.connected ?? true);
 }

@@ -28,6 +28,7 @@ import {
   type CameraPillState,
   CAMERA_POLL_INTERVAL_MS,
   cameraStatusConnected,
+  cameraStatusLanded,
   cameraStatusSourceKey,
   cameraSourceKey,
   requestCameraStatus,
@@ -396,7 +397,7 @@ export function CameraTool({ udid }: { udid: string }) {
         for (let attempt = 1; leavingBrowser; attempt++) {
           helper = await fetchCameraStatus();
           if (!current()) return;
-          if (helper || attempt >= LEAVING_BROWSER_STATUS_ATTEMPTS) break;
+          if (cameraStatusLanded(helper) || attempt >= LEAVING_BROWSER_STATUS_ATTEMPTS) break;
           await new Promise((resolve) => setTimeout(resolve, LEAVING_BROWSER_STATUS_RETRY_MS));
           if (!current()) return;
         }
