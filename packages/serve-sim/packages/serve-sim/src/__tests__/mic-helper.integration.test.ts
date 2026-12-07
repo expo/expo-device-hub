@@ -894,8 +894,8 @@ describeIf("SimMicHelper integration", () => {
       expect(h0.writeFrame).toBeGreaterThan(0n);
 
       // Measure pacing over >= 1.0 s so 44.1 kHz (44100 fps) would fail ±5% of 48 kHz.
-      // Wait briefly past the initial 60 ms startup burst before anchoring the window.
-      await new Promise((r) => setTimeout(r, 80));
+      // Wait well past the initial 60 ms startup burst before anchoring the steady-state window.
+      await new Promise((r) => setTimeout(r, 200));
       const t0 = performance.now();
       const w0 = readHeader(handle.buffer).writeFrame;
       await new Promise((r) => setTimeout(r, 1050));
