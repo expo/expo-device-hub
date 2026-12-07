@@ -94,6 +94,12 @@ export {
   type ClipboardToastState,
 } from "./dashboard/ClipboardToast";
 export { LocationSection } from "./dashboard/LocationSection";
+export {
+  MICROPHONE_FRAME_GRANT_TEXT,
+  MicrophoneFrameGrantToast,
+  useMicrophoneFrameGrantToast,
+  type MicrophoneFrameGrantToastDeps,
+} from "./dashboard/MicrophoneFrameGrantToast";
 export { MicrophoneSection } from "./dashboard/MicrophoneSection";
 export { PermissionsSection } from "./dashboard/PermissionsSection";
 export { EventsSection } from "./dashboard/EventsSection";

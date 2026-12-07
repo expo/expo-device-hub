@@ -404,6 +404,41 @@ export function WarningIcon({
   );
 }
 
+/** Lucide `mic` — microphone status and permission notice icon. */
+export function MicrophoneIcon({
+  size = 18,
+  color = "currentColor",
+  strokeWidth = 2,
+  style,
+}: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+      style={style}
+    >
+      <path
+        d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 /**
  * A down chevron drawn on a 12-unit grid, so its 1.5 px lines stay sharp at
  * 12 px, unlike a 24-unit Lucide drawing scaled down. Marks a status that
