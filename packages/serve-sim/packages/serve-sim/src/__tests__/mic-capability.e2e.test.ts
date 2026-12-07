@@ -12,7 +12,7 @@ import {
   isCapabilityEnabled,
   releaseCapabilityOwnership,
   removeCapabilityLoaderSync,
-} from "../launch-manager";
+} from "../capabilities/runtime/manager";
 import { readMicStatus } from "../mic-helper";
 import { micCapability } from "../mic-runtime";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
