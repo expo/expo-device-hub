@@ -224,8 +224,35 @@ export class FakeWebSocket extends Emitter {
   }
 }
 
+export class FakeSessionStorage {
+  readonly data = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.data.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.data.set(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.data.delete(key);
+  }
+}
+
 export class FakeWindow extends Emitter {
+  readonly sessionStorage = new FakeSessionStorage();
+  readonly parentMessages: Array<{ message: unknown; targetOrigin: string }> = [];
   parent: unknown = this;
+
+  /** Embeds this window inside a fake parent window that records `postMessage` calls. */
+  embed() {
+    this.parent = {
+      postMessage: (message: unknown, targetOrigin: string) => {
+        this.parentMessages.push({ message, targetOrigin });
+      },
+    };
+  }
 }
 
 export function deferred<T>() {
