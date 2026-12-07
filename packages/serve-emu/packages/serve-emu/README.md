@@ -903,6 +903,27 @@ bun run packages/serve-emu/src/cli.ts
 
 Useful manual checks include first video frame, browser refresh recovery, multiple tabs, tap/swipe/text/key input, screenshots, logcat SSE, app management, location, route playback, and session replay.
 
+### EAS preview of a CI package
+
+An EAS Android web preview runs `npx expo-device-hub@<value>`, not `serve-emu`. `--package-version` sets `<value>` only with `--type web-preview-only`. The other session types run the latest `expo-device-hub`.
+
+The EAS [Android preview package workflow](https://github.com/expo/expo-device-hub/blob/main/.eas/workflows/android-preview-package.yml) packs `expo-device-hub.tgz` and uploads it as `expo-device-hub-npm-package`. It runs on a PR that is ready for review, and on a draft only with the `ci-ready` label. Changes only to serve-sim or docs do not start it on a push. Adding the label starts it on any PR. The package is built on Linux without the native serve-sim build, so it serves Android only.
+
+Get the download URL from the run, then pass it as `--package-version`. Run these commands from an Expo project directory. The URL is signed and expires, so get a new URL for each session.
+
+```sh
+npx --yes eas-cli@latest workflow:runs --workflow android-preview-package.yml --limit 5
+
+npx --yes eas-cli@latest workflow:view <workflow-run-id> --non-interactive --json \
+  | jq -er '.jobs[].artifacts[]? | select(.name == "expo-device-hub-npm-package") | .downloadUrl'
+
+npx --yes eas-cli@latest simulator:start --platform android --type web-preview-only --non-interactive \
+  --name "serve-emu preview" \
+  --package-version '<download-url>'
+```
+
+To preview `main` without a PR build, pass `--package-version canary`.
+
 ## Package Identity
 
 The npm package, CLI executable, workspace, and supported import specifiers all

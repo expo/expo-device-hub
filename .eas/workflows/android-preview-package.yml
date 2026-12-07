@@ -1,0 +1,82 @@
+name: Android preview package
+
+# Packs expo-device-hub so a PR can run in an EAS Android web preview:
+#   eas simulator:start --platform android --type web-preview-only --package-version '<download-url>'
+# On Android, EAS runs `expo-device-hub@<package-version>`, so the package to pin is the Hub,
+# which vendors serve-emu. The package is built on Linux without the native serve-sim build,
+# so it serves Android only. sim-test.yml packs serve-sim for iOS previews.
+#
+# The triggers match sim-test.yml: a PR that is ready for review, or a draft with the ci-ready
+# label. The paths differ, so a push builds only the package for the platform it changes.
+# pull_request_labeled takes no paths, so adding a label starts both workflows.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    if: ${{ !github.event.pull_request.draft || contains(toJSON(github.event.pull_request.labels), 'ci-ready') }}
+    # The same paths as android-recording.yml: iOS-only and docs-only changes do not affect it.
+    paths:
+      - "**"
+      - "!packages/serve-sim/**"
+      - "!packages/@expo/hub-apple-utils/**"
+      - "!.changeset/**"
+      - "!llp/**"
+      - "!*.md"
+      - "!**/*.md"
+  pull_request_labeled:
+    labels: [ci-ready, eas-approved]
+    if: ${{ !github.event.pull_request.draft || contains(toJSON(github.event.pull_request.labels), 'ci-ready') }}
+
+concurrency:
+  cancel_in_progress: true
+  group: ${{ workflow.filename }}-${{ github.ref }}
+
+defaults:
+  tools:
+    node: 24
+    bun: 1.3.14
+
+jobs:
+  pack:
+    name: Pack expo-device-hub for an Android preview
+    runs_on: linux-medium
+    steps:
+      - uses: eas/checkout
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # serve-sim's native build fails on Linux. The Hub imports serve-sim's middleware on
+      # Android too, so build only that file, as verify-android-recording does.
+      - name: Build packages
+        run: |
+          bunx turbo run build --filter='@expo/hub-*' --filter=serve-emu
+          bun build packages/serve-sim/packages/serve-sim/src/middleware.ts --target node --format esm --external ws --outdir packages/serve-sim/packages/serve-sim/dist
+          bun run --filter expo-device-hub build
+
+      - name: Create npm package
+        run: |
+          mkdir -p release
+          npm pack ./packages/expo-device-hub --ignore-scripts --pack-destination release --json > /tmp/npm-pack.json
+          TARBALL=$(node -p 'JSON.parse(require("fs").readFileSync(0, "utf8"))[0].filename' < /tmp/npm-pack.json)
+          mv "release/$TARBALL" release/expo-device-hub.tgz
+          tar -tzf release/expo-device-hub.tgz > /tmp/hub-package-files.txt
+          for file in \
+            package/dist/server/cli.mjs \
+            package/dist/client/index.html \
+            package/vendor/serve-emu/dist/middleware.js \
+            package/vendor/serve-sim/dist/middleware.js; do
+            grep -qx "$file" /tmp/hub-package-files.txt || { echo "The npm package has no $file" >&2; exit 1; }
+          done
+
+      - name: Install the npm package
+        run: |
+          cd "$(mktemp -d)"
+          npm install "$OLDPWD/release/expo-device-hub.tgz"
+          npx --no-install expo-device-hub --help
+
+      - name: Upload npm package
+        uses: eas/upload_artifact
+        with:
+          type: other
+          name: expo-device-hub-npm-package
+          path: release/expo-device-hub.tgz
