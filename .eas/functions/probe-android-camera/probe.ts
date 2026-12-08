@@ -292,7 +292,6 @@ async function resumedActivity(): Promise<string> {
   const dump = await shell("dumpsys activity activities", 30_000);
   return dump.match(/(?:mResumedActivity|topResumedActivity)[^\n]*/)?.[0]?.trim() ?? "(unknown)";
 }
-/Camera ID: \d+/.test(section) || /CameraDeviceClient|Client\[/.test(section);
 
 // ---------- CPU ----------
 const TICKS = 100; // USER_HZ on Linux x86_64
