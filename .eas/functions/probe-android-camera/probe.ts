@@ -259,12 +259,40 @@ function meanAbsDiff(a: Buffer, b: Buffer): number {
 }
 async function activeCameraClients(): Promise<string> {
   const dump = await shell("dumpsys media.camera", 30_000);
-  return (
-    dump.match(/Active Camera Clients:[\s\S]*?(?=\n\S|\n\n)/)?.[0]?.trim() ?? "(section not found)"
-  );
+  // Closed: "Active Camera Clients: []". Open: "[" then one "(Camera ID: 10, ...)" line per client, then "]".
+  const start = dump.indexOf("Active Camera Clients:");
+  if (start < 0) return "(section not found)";
+  const end = dump.indexOf("]", start);
+  return dump.slice(start, end < 0 ? start + 600 : end + 1).trim();
 }
-const cameraIsOpen = (section: string) =>
-  /Camera ID: \d+/.test(section) || /CameraDeviceClient|Client\[/.test(section);
+const cameraIsOpen = (section: string) => /Camera ID:\s*\d+/.test(section);
+
+// Text and clickable nodes on screen, from a uiautomator dump.
+type UiNode = { text: string; x: number; y: number };
+async function uiNodes(): Promise<UiNode[]> {
+  const xml = await shell(
+    "uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; cat /sdcard/ui.xml",
+    30_000,
+  );
+  const nodes: UiNode[] = [];
+  for (const m of xml.matchAll(/<node [^>]*>/g)) {
+    const attr = (name: string) => m[0].match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? "";
+    const text = attr("text") || attr("content-desc");
+    const b = attr("bounds").match(/\[(\d+),(\d+)\]\[(\d+),(\d+)\]/);
+    if (!text || !b) continue;
+    nodes.push({
+      text,
+      x: (Number(b[1]) + Number(b[3])) >> 1,
+      y: (Number(b[2]) + Number(b[4])) >> 1,
+    });
+  }
+  return nodes;
+}
+async function resumedActivity(): Promise<string> {
+  const dump = await shell("dumpsys activity activities", 30_000);
+  return dump.match(/(?:mResumedActivity|topResumedActivity)[^\n]*/)?.[0]?.trim() ?? "(unknown)";
+}
+/Camera ID: \d+/.test(section) || /CameraDeviceClient|Client\[/.test(section);
 
 // ---------- CPU ----------
 const TICKS = 100; // USER_HZ on Linux x86_64
@@ -583,12 +611,30 @@ async function main(): Promise<void> {
     return activeCameraClients();
   };
   let clients = await openCamera();
-  if (!cameraIsOpen(clients)) {
-    // A first-run screen may block the preview. Tap through and retry once.
-    await shell("input keyevent 66");
-    await sleep(1000);
-    clients = await openCamera();
+  // First-run screens (permissions, location prompt, intro) can block the preview.
+  // Tap known buttons, then retry. Record what was on screen at each step.
+  const screens: unknown[] = [];
+  const buttons =
+    /^(allow|while using the app|only this time|ok|next|got it|done|continue|skip|no thanks|accept|agree)$/i;
+  for (let round = 0; round < 6 && !cameraIsOpen(clients); round++) {
+    const nodes = await uiNodes();
+    const target = nodes.find((n) => buttons.test(n.text.trim()));
+    screens.push({
+      round,
+      activity: await resumedActivity(),
+      texts: nodes.map((n) => n.text).slice(0, 30),
+      tapped: target?.text ?? null,
+    });
+    await screenColor(`first-run-${round}`);
+    if (target) await shell(`input tap ${target.x} ${target.y}`);
+    else await shell("input keyevent 66");
+    await sleep(1500);
+    clients = cameraIsOpen(await activeCameraClients())
+      ? await activeCameraClients()
+      : await openCamera();
   }
+  record("firstRunScreens", screens);
+  record("resumedActivity", await resumedActivity());
   record("activeCameraClients", clients);
   const cameraOpen = cameraIsOpen(clients);
   if (!cameraOpen) fail("no camera client became active; colour checks are not meaningful");
