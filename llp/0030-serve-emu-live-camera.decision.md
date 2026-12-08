@@ -32,7 +32,7 @@ The Android camera work starts from `main`. It does not build on the unmerged iO
 3. To change the picture, serve-emu calls the gRPC method `android.emulation.control.incubating.VirtualSceneService/reloadEnvironment` with the full ini text. The call uses serve-emu's existing gRPC endpoint and token (`ensureEmulatorGrpcEndpoint` in `src/emulator-grpc.ts`).
 4. The live browser feed is one reload for each frame. Each reload sets `scene.mode = imagefile:<slot>.jpg`, and the slot changes on each frame.
 
-Why: this is the only tested path that gives live video in an app that keeps its camera open. It costs 4–5 qemu CPU points over a static image at 1280×960 and 15 fps, with 80–100 ms latency. The browser JPEG reaches the emulator unchanged, so there is 1 encode and 1 decode and no transcode. [observed: LLP 0029, results for A]
+Why: this is the only tested path that gives live video in an app that keeps its camera open. At 1280×960 and 15 fps, it costs about 5–6 % of one CPU core over a still image on an M5 Pro Mac with `-gpu host` (emulator plus frame sender), with 80–100 ms latency. On the 8-core EAS Linux VM with software rendering, it costs about 29 % of one core at about 20 reloads per second, on top of about 66–75 % for an open camera. [observed: LLP 0029, cost and Linux CPU benchmark] The browser JPEG reaches the emulator unchanged, so there is 1 encode and 1 decode and no transcode. [observed: LLP 0029, results for A]
 
 serve-emu does not change the AVD's `config.ini`. Only the launch flags select `environment` mode, so a boot outside serve-emu and the Hub keeps the AVD's own camera settings. The emulator rewrites `environment.ini` on each reload [observed: LLP 0029 cross-check], so the file stays in the AVD directory after the emulator stops.
 

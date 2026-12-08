@@ -5,7 +5,7 @@
 **Systems:** ServeEmu, Hub, AndroidUtils, CI
 **Author:** Claude Opus 5.5 and Gemini 4 Neon (spike, cross-checks, and CI probe), directed by Eric Dauenhauer
 **Date:** 2026-12-07
-**Revised:** 2026-12-08 (Linux CI probe results; moved into the corpus with LLP 0030, Claude Code)
+**Revised:** 2026-12-08 (Linux CI probe and CPU benchmark results; clearer cost tables; moved into the corpus with LLP 0030, Claude Code)
 **Related:** LLP 0008, LLP 0030; LLP 0020 (iOS camera decision) and LLP 0026 (device audio input) are on unmerged branches
 
 > File paths such as `src/…` are relative to `packages/serve-emu/packages/serve-emu`, unless the text gives a path from the repository root.
@@ -61,18 +61,30 @@ A control run rewrote the file at 15 fps and sent no reload. The preview did not
 
 ### Cost
 
-| State                                                                                        | qemu CPU mean                      |
-| -------------------------------------------------------------------------------------------- | ---------------------------------- |
-| Idle, camera closed (any mode: `environment`, `imagefile:`, `videofile:`, `webcam0`, `none`) | about the same, 7–14 % by boot age |
-| Camera open, static image                                                                    | 38–47 %                            |
-| Camera open, live 1280×960 JPEG 15 fps                                                       | +4 to +5 points over static        |
-| Camera open, live 1280×960 JPEG 30 fps                                                       | +17 points over static             |
-| Camera open, live 1280×960 PNG 15 fps                                                        | +11 points over static             |
-| Camera open, looping H.264 1280×960 15 fps                                                   | +7 to +10 points over static       |
-| Camera open, host webcam                                                                     | 57 %                               |
+All CPU numbers in this document are **% of one CPU core**, as `top` reports them. 100 % is one full core. The Mac in this section has 18 cores, so 18 % of one core is 1 % of the whole machine.
 
-- At 15 fps, the feeder process used 1.2–1.4 % CPU and 33–65 MB RSS. At 30 fps, it used 2.4 % CPU. [observed]
-- qemu RSS did not change between a static image and a live feed. [observed]
+Two processes do the work of a live feed:
+
+- **Emulator** (`qemu`): it decodes each JPEG and renders the camera frames. The table gives its CPU.
+- **Frame sender**: a Phase 0 test script that wrote each frame to a file and sent the reload call. In the product, serve-emu does this work. The table gives its CPU separately.
+
+The total extra cost of a live feed is the sum of the two increases.
+
+| State (macOS, `-gpu host`)                                                                   | Emulator            | Frame sender | Total over a still image |
+| -------------------------------------------------------------------------------------------- | ------------------- | ------------ | ------------------------ |
+| Idle, camera closed (any mode: `environment`, `imagefile:`, `videofile:`, `webcam0`, `none`) | 7–14 %, by boot age | none         | —                        |
+| Camera open, still image                                                                     | 38–47 %             | none         | —                        |
+| Camera open, live 1280×960 JPEG, 15 fps                                                      | +4 to +5            | 1.2–1.4 %    | about +5 to +6           |
+| Camera open, live 1280×960 JPEG, 30 fps                                                      | +17                 | 2.4 %        | about +19                |
+| Camera open, live 1280×960 PNG, 15 fps                                                       | +11                 | not measured | —                        |
+| Camera open, looping H.264 1280×960, 15 fps                                                  | +7 to +10           | none         | +7 to +10                |
+| Camera open, host webcam                                                                     | 57 % (total)        | none         | about +10 to +19         |
+
+[observed]
+
+- So a live 1280×960 feed at 15 fps costs about 5–6 % of one core, which is less than 0.5 % of this Mac.
+- The frame sender used 33–65 MB of memory. That is the whole test script, including the Bun runtime. It is not memory that the feed adds. The emulator's memory did not change between a still image and a live feed. [observed]
+- The browser's JPEG encode was not measured.
 - With software rendering on macOS, an open camera costs about 390 % CPU, static or live. serve-emu uses `-gpu host` by default. [observed]
 
 ### Conversions on the chosen path
@@ -144,7 +156,44 @@ A probe ran on 2026-12-08 in a draft PR (#715, now closed) on the EAS `linux-med
   - Live feed: 676 reloads in a run planned for 40 s, 0 failures. (The probe reported 19.6 reloads per second over its measured time, which is more than its 15 fps timer allows, so only the counts are exact.) One RPC took 6.9 ms mean and 8 ms p95. The camera was still open at the end.
   - `videofile:` (H.264 MP4) and a 293-character `imagefile:` path worked. A truncated JPEG returned success and showed a damaged frame, as on macOS.
   - Logs: 3 lines per reload, about 15 MB per hour at 15 fps.
-- CPU, in % of one core, with software rendering: idle 46, still image 233, live 122, `videofile:` 92. The order is not consistent (live cost less than a still image), so these single 14–21 s samples are noisy. They show only that software rendering costs much more than the host GPU on macOS.
+- The probe's CPU samples (one sample of 14–21 s each) were too noisy to use. The benchmark below replaces them.
+
+### Linux CPU benchmark
+
+A second draft PR (#718, now closed) ran a CPU benchmark on 2026-12-08 on the same runner type: 8-core Xeon Platinum 8481C, KVM, `-gpu swiftshader_indirect` (software rendering), emulator 37.3.10, and the stock Camera app. It measured each state for 60 s after a 5 s warm-up. It repeated all states 3 times, in a different order each time. The table gives the median of the 3 samples. All results are `[observed]` from the job log.
+
+The columns:
+
+- **Emulator**: CPU of the `qemu` process, from `/proc/<pid>/stat`.
+- **Frame sender**: CPU of the benchmark script, which did the work of serve-emu (Bun, one HTTP/2 gRPC call and one file write per frame).
+- **Total**: Emulator increase plus Frame sender, over the still image (camera open) or over idle (camera closed).
+- **Whole VM**: all CPU use on the VM, from `/proc/stat`, converted to % of one core (8 cores = 800 %). It includes everything, so it is noisier, but it does not depend on the script's clock.
+- **Reloads/s**: the reload rate that the script measured. See the clock note below the table.
+
+| State                          | Reloads/s | Emulator (min–max)    | Frame sender | Total     | Whole VM | RPC mean / p95 (ms) |
+| ------------------------------ | --------- | --------------------- | ------------ | --------- | -------- | ------------------- |
+| Camera closed, idle            | 0         | 4.6 % (3.7–60.8)      | 0.3 %        | —         | 4 %      | —                   |
+| Camera closed, 15 fps 1280×960 | 19.8      | 18.3 % (15.2–18.6)    | 10.1 %       | about +21 | 22 %     | 5.4 / 5.6           |
+| Camera open, still image       | 0         | 75.4 % (73.4–75.6)    | 0.3 %        | —         | 66 %     | —                   |
+| 5 fps, 640×480                 | 6.8       | 79.1 % (78–79.3)      | 4.7 %        | about +9  | 68 %     | 2.5 / 3.7           |
+| 5 fps, 1280×960                | 6.8       | 81.4 % (81.3–83)      | 4.9 %        | about +11 | 89 %     | 7.0 / 7.8           |
+| 10 fps, 640×480                | 12.5      | 79.0 % (79–88)        | 8.1 %        | about +12 | 87 %     | 2.4 / 3.6           |
+| 10 fps, 1280×960               | 12.5      | 86.0 % (85.5–86.6)    | 8.1 %        | about +19 | 86 %     | 6.8 / 7.6           |
+| 15 fps, 640×480                | 19.7      | 82.5 % (81.5–83.7)    | 10.5 %       | about +19 | 78 %     | 2.3 / 3.5           |
+| 15 fps, 1280×960               | 19.7      | 92.1 % (91.7–95.2)    | 11.0 %       | about +29 | 99 %     | 6.7 / 7.5           |
+| 30 fps, 640×480                | 38.4      | 88.5 % (87.7–91.3)    | 13.5 %       | about +29 | 100 %    | 2.2 / 3.4           |
+| 30 fps, 1280×960               | 38.4      | 105.8 % (103.5–113.2) | 14.3 %       | about +44 | 118 %    | 6.5 / 7.3           |
+
+- 0 failed reloads and 0 skipped frames in all 33 samples. Steal time (CPU that the cloud host took from the VM) was 0 %.
+- The clocks in this VM did not agree. The script's timers ran fast: by the job log's timestamps, each step of 68 s took about 48 s. The measured reload rates were 1.25–1.36 times the target rates, so "15 fps" was about 20 reloads per second. Also, the emulator's CPU was higher than the whole-VM CPU in some rows, which is not possible if both are correct. So treat each number as accurate to about ±30 %. The order of the rows and the ratios between them were the same in all 3 repetitions. [observed]
+- The camera preview frame rate was not measured. The SurfaceFlinger layer lookup did not work on this system image.
+
+What the benchmark shows:
+
+1. An open camera with software rendering is the main cost: about 66–75 % of one core for a still image, against 38–47 % on the Mac with `-gpu host`.
+2. A live feed at 1280×960 and about 20 reloads per second adds about 29 % of one core, which is about 3.6 % of the 8-core VM. At 640×480, it adds about 19 %. The emulator's part scales with the frame size. The sender's part scales with the reload rate.
+3. The frame sender cost much more than on the Mac: about 10–11 % of one core at about 20 reloads per second, against 1.2–1.4 % at 15 per second on the Mac. The cause was not investigated.
+4. Reloads cost CPU also when no app has the camera open: about +21 % of one core at about 20 reloads per second. The emulator decodes each JPEG even with the camera closed. [inferred from the emulator's CPU increase]
 
 ## Open questions
 
@@ -152,6 +201,8 @@ A probe ran on 2026-12-08 in a draft PR (#715, now closed) on the EAS `linux-med
 2. `VirtualSceneService` is an incubating API. A future emulator can change it. serve-emu needs a version check and a fallback to the still-image path.
 3. Does an `environment` `videofile:` scene decode while no app has the camera open? Idle CPU suggests that it does not. This is not proven.
 4. Does the portrait crop also apply at physical rotation 2 (upside-down portrait)? Not tested.
+5. Why did the frame sender cost about 8 times more CPU per reload on the Linux VM than on the Mac? The serve-emu implementation must measure its own cost on CI.
+6. Why did the clocks in the Linux VM disagree (see [Linux CPU benchmark](#linux-cpu-benchmark))? A later CI measurement should take its time from the kernel (`/proc/uptime`), not from Bun's timers.
 
 ## Evidence
 
