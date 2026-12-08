@@ -14,11 +14,23 @@
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import http2 from "node:http2";
-import { existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, readdirSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+  readdirSync,
+} from "node:fs";
 import { cpus, homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ensureEmulatorGrpcEndpoint, type GrpcEndpoint } from "../../../packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts";
+import {
+  ensureEmulatorGrpcEndpoint,
+  type GrpcEndpoint,
+} from "../../../packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts";
 
 const OUT = process.env.PROBE_OUT ?? "/tmp/android-camera-probe";
 const PORT = 5560;
@@ -40,16 +52,36 @@ function fail(message: string): void {
 }
 
 type RunResult = { code: number; stdout: string; stderr: string };
-function run(cmd: string, args: string[], timeoutMs = 30_000, binary = false): Promise<RunResult & { buf: Buffer }> {
+function run(
+  cmd: string,
+  args: string[],
+  timeoutMs = 30_000,
+  binary = false,
+): Promise<RunResult & { buf: Buffer }> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
-      const code = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : 1) : 0;
-      resolve({ code, stdout: binary ? "" : stdout.toString(), stderr: stderr.toString(), buf: stdout });
-    });
+    execFile(
+      cmd,
+      args,
+      { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" },
+      (error, stdout, stderr) => {
+        const code = error
+          ? typeof (error as { code?: unknown }).code === "number"
+            ? (error as { code: number }).code
+            : 1
+          : 0;
+        resolve({
+          code,
+          stdout: binary ? "" : stdout.toString(),
+          stderr: stderr.toString(),
+          buf: stdout,
+        });
+      },
+    );
   });
 }
 const adb = (args: string[], timeoutMs = 30_000) => run("adb", ["-s", SERIAL, ...args], timeoutMs);
-const shell = async (command: string, timeoutMs = 30_000) => (await adb(["shell", command], timeoutMs)).stdout.trim();
+const shell = async (command: string, timeoutMs = 30_000) =>
+  (await adb(["shell", command], timeoutMs)).stdout.trim();
 
 // ---------- SDK and AVD ----------
 function sdkRoot(): string {
@@ -77,7 +109,9 @@ function avdDirectory(name: string): string {
   const avdHome = process.env.ANDROID_AVD_HOME ?? join(userHome, "avd");
   const ini = join(avdHome, `${name}.ini`);
   if (existsSync(ini)) {
-    const path = readFileSync(ini, "utf8").match(/^path=(.*)$/m)?.[1]?.trim();
+    const path = readFileSync(ini, "utf8")
+      .match(/^path=(.*)$/m)?.[1]
+      ?.trim();
     if (path && existsSync(path)) return path;
   }
   return join(avdHome, `${name}.avd`);
@@ -116,7 +150,11 @@ function client(endpoint: GrpcEndpoint): http2.ClientHttp2Session {
 }
 
 type Reload = { status: string; message: string; success: boolean; ms: number };
-function reloadEnvironment(endpoint: GrpcEndpoint, ini: string, token: string | null = endpoint.token): Promise<Reload> {
+function reloadEnvironment(
+  endpoint: GrpcEndpoint,
+  ini: string,
+  token: string | null = endpoint.token,
+): Promise<Reload> {
   return new Promise((resolve) => {
     const t0 = performance.now();
     const headers: http2.OutgoingHttpHeaders = {
@@ -133,7 +171,12 @@ function reloadEnvironment(endpoint: GrpcEndpoint, ini: string, token: string | 
     try {
       request = client(endpoint).request(headers);
     } catch (error) {
-      resolve({ status: "error", message: String(error), success: false, ms: performance.now() - t0 });
+      resolve({
+        status: "error",
+        message: String(error),
+        success: false,
+        ms: performance.now() - t0,
+      });
       return;
     }
     const timer = setTimeout(() => request.close(), 10_000);
@@ -153,7 +196,8 @@ function reloadEnvironment(endpoint: GrpcEndpoint, ini: string, token: string | 
     const done = () => {
       clearTimeout(timer);
       // ReloadEnvironmentResponse { bool success = 1; } -> bytes 08 01
-      const payload = body.length >= 5 ? body.subarray(5, 5 + body.readUInt32BE(1)) : Buffer.alloc(0);
+      const payload =
+        body.length >= 5 ? body.subarray(5, 5 + body.readUInt32BE(1)) : Buffer.alloc(0);
       const success = payload.length >= 2 && payload[0] === 0x08 && payload[1] === 0x01;
       resolve({ status, message, success, ms: performance.now() - t0 });
     };
@@ -168,7 +212,9 @@ const sceneIni = (mode: string) => `version = 1\nscene.mode = ${mode}\n`;
 
 // ---------- screen and camera state ----------
 type Rgb = [number, number, number];
-async function screenColor(label: string): Promise<{ mean: Rgb; pixels: Buffer; width: number; height: number } | null> {
+async function screenColor(
+  label: string,
+): Promise<{ mean: Rgb; pixels: Buffer; width: number; height: number } | null> {
   const raw = await run("adb", ["-s", SERIAL, "exec-out", "screencap"], 30_000, true);
   const png = await run("adb", ["-s", SERIAL, "exec-out", "screencap", "-p"], 30_000, true);
   if (png.buf.length) writeFileSync(join(OUT, "shots", `${label}.png`), png.buf);
@@ -213,9 +259,12 @@ function meanAbsDiff(a: Buffer, b: Buffer): number {
 }
 async function activeCameraClients(): Promise<string> {
   const dump = await shell("dumpsys media.camera", 30_000);
-  return dump.match(/Active Camera Clients:[\s\S]*?(?=\n\S|\n\n)/)?.[0]?.trim() ?? "(section not found)";
+  return (
+    dump.match(/Active Camera Clients:[\s\S]*?(?=\n\S|\n\n)/)?.[0]?.trim() ?? "(section not found)"
+  );
 }
-const cameraIsOpen = (section: string) => /Camera ID: \d+/.test(section) || /CameraDeviceClient|Client\[/.test(section);
+const cameraIsOpen = (section: string) =>
+  /Camera ID: \d+/.test(section) || /CameraDeviceClient|Client\[/.test(section);
 
 // ---------- CPU ----------
 const TICKS = 100; // USER_HZ on Linux x86_64
@@ -228,12 +277,19 @@ function rssMb(pid: number): number {
   const status = readFileSync(`/proc/${pid}/status`, "utf8");
   return Math.round(Number(status.match(/VmRSS:\s+(\d+)/)?.[1] ?? 0) / 1024);
 }
-async function measureCpu(pid: number, seconds: number): Promise<{ cpuPctOfOneCore: number; rssMb: number; seconds: number }> {
+async function measureCpu(
+  pid: number,
+  seconds: number,
+): Promise<{ cpuPctOfOneCore: number; rssMb: number; seconds: number }> {
   const t0 = performance.now();
   const c0 = cpuTicks(pid);
   await sleep(seconds * 1000);
   const wall = (performance.now() - t0) / 1000;
-  return { cpuPctOfOneCore: Math.round(((cpuTicks(pid) - c0) / TICKS / wall) * 1000) / 10, rssMb: rssMb(pid), seconds: Math.round(wall) };
+  return {
+    cpuPctOfOneCore: Math.round(((cpuTicks(pid) - c0) / TICKS / wall) * 1000) / 10,
+    rssMb: rssMb(pid),
+    seconds: Math.round(wall),
+  };
 }
 async function loadAvg(): Promise<string> {
   return readFileSync("/proc/loadavg", "utf8").trim();
@@ -245,33 +301,65 @@ async function ffmpeg(args: string[]): Promise<void> {
   if (r.code !== 0) throw new Error(`ffmpeg ${args.join(" ")}: ${r.stderr}`);
 }
 function jpegComplete(bytes: Buffer): boolean {
-  return bytes.length > 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
+  return (
+    bytes.length > 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[bytes.length - 2] === 0xff &&
+    bytes[bytes.length - 1] === 0xd9
+  );
 }
 
 // ---------- main ----------
 let emulator: ChildProcess | null = null;
 async function main(): Promise<void> {
-  record("host", { cpus: cpus().length, cpuModel: cpus()[0]?.model, loadavg: await loadAvg(), kvm: existsSync("/dev/kvm") });
+  record("host", {
+    cpus: cpus().length,
+    cpuModel: cpus()[0]?.model,
+    loadavg: await loadAvg(),
+    kvm: existsSync("/dev/kvm"),
+  });
   record("sdk", SDK);
   const version = await run(EMULATOR, ["-version"]);
-  const revision = readFileSync(join(SDK, "emulator", "source.properties"), "utf8").match(/Pkg\.Revision=(.*)/)?.[1];
-  record("emulatorVersion", { revision, firstLine: version.stdout.split("\n").find((l) => /version/i.test(l))?.trim() });
+  const revision = readFileSync(join(SDK, "emulator", "source.properties"), "utf8").match(
+    /Pkg\.Revision=(.*)/,
+  )?.[1];
+  record("emulatorVersion", {
+    revision,
+    firstLine: version.stdout
+      .split("\n")
+      .find((l) => /version/i.test(l))
+      ?.trim(),
+  });
 
-  const avds = (await run(EMULATOR, ["-list-avds"])).stdout.split("\n").map((l) => l.trim()).filter((l) => l && !/^(INFO|WARNING|ERROR)/.test(l));
+  const avds = (await run(EMULATOR, ["-list-avds"])).stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !/^(INFO|WARNING|ERROR)/.test(l));
   record("avds", avds);
   if (!avds.length) throw new Error("no AVD found");
   const avd = avds[0];
   const avdDir = avdDirectory(avd);
-  const config = existsSync(join(avdDir, "config.ini")) ? readFileSync(join(avdDir, "config.ini"), "utf8") : "";
+  const config = existsSync(join(avdDir, "config.ini"))
+    ? readFileSync(join(avdDir, "config.ini"), "utf8")
+    : "";
   record("avdConfig", {
     dir: avdDir,
-    lines: config.split("\n").filter((l) => /^(hw\.camera|hw\.gpu|image\.sysdir|abi\.type|tag\.id|hw\.lcd|hw\.ramSize)/.test(l)),
+    lines: config
+      .split("\n")
+      .filter((l) =>
+        /^(hw\.camera|hw\.gpu|image\.sysdir|abi\.type|tag\.id|hw\.lcd|hw\.ramSize)/.test(l),
+      ),
   });
 
   // Record and stop the emulator that eas/start_android_emulator started.
   const before = await qemuProcesses();
-  record("ciEmulatorCommandLine", before.map((p) => p.args));
-  const gpu = process.env.PROBE_GPU ?? before[0]?.args.match(/-gpu\s+(\S+)/)?.[1] ?? "swiftshader_indirect";
+  record(
+    "ciEmulatorCommandLine",
+    before.map((p) => p.args),
+  );
+  const gpu =
+    process.env.PROBE_GPU ?? before[0]?.args.match(/-gpu\s+(\S+)/)?.[1] ?? "swiftshader_indirect";
   record("gpuMode", gpu);
   const devices = (await run("adb", ["devices"])).stdout.match(/^emulator-\d+/gm) ?? [];
   for (const serial of devices) await run("adb", ["-s", serial, "emu", "kill"]);
@@ -288,20 +376,93 @@ async function main(): Promise<void> {
 
   // Frames: solid colours, an animated sequence, an H.264 file.
   const frames = join(OUT, "frames");
-  await ffmpeg(["-f", "lavfi", "-i", "color=c=red:s=1280x960", "-frames:v", "1", "-q:v", "5", join(frames, "red.jpg")]);
-  await ffmpeg(["-f", "lavfi", "-i", "color=c=blue:s=1280x960", "-frames:v", "1", "-q:v", "5", join(frames, "blue.jpg")]);
-  await ffmpeg(["-f", "lavfi", "-i", "color=c=green:s=1280x960", "-frames:v", "1", "-q:v", "5", join(frames, "green.jpg")]);
-  await ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=1280x960:r=15", "-t", "2", "-q:v", "6", join(frames, "seq-%03d.jpg")]);
-  await ffmpeg(["-f", "lavfi", "-i", "color=c=blue:s=1280x960:r=15", "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", join(frames, "blue.mp4")]).catch((e) =>
-    record("videofileFixtureError", String(e)),
-  );
-  const sequence = readdirSync(frames).filter((f) => f.startsWith("seq-")).sort().map((f) => readFileSync(join(frames, f)));
-  record("liveFrames", { count: sequence.length, avgBytes: Math.round(sequence.reduce((a, b) => a + b.length, 0) / sequence.length), allComplete: sequence.every(jpegComplete) });
+  await ffmpeg([
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=red:s=1280x960",
+    "-frames:v",
+    "1",
+    "-q:v",
+    "5",
+    join(frames, "red.jpg"),
+  ]);
+  await ffmpeg([
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=blue:s=1280x960",
+    "-frames:v",
+    "1",
+    "-q:v",
+    "5",
+    join(frames, "blue.jpg"),
+  ]);
+  await ffmpeg([
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=green:s=1280x960",
+    "-frames:v",
+    "1",
+    "-q:v",
+    "5",
+    join(frames, "green.jpg"),
+  ]);
+  await ffmpeg([
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=s=1280x960:r=15",
+    "-t",
+    "2",
+    "-q:v",
+    "6",
+    join(frames, "seq-%03d.jpg"),
+  ]);
+  await ffmpeg([
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=blue:s=1280x960:r=15",
+    "-t",
+    "4",
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+    join(frames, "blue.mp4"),
+  ]).catch((e) => record("videofileFixtureError", String(e)));
+  const sequence = readdirSync(frames)
+    .filter((f) => f.startsWith("seq-"))
+    .sort()
+    .map((f) => readFileSync(join(frames, f)));
+  record("liveFrames", {
+    count: sequence.length,
+    avgBytes: Math.round(sequence.reduce((a, b) => a + b.length, 0) / sequence.length),
+    allComplete: sequence.every(jpegComplete),
+  });
 
   // Relaunch in environment mode. No -grpc flag: serve-emu enables gRPC with `adb emu grpc`.
   const logPath = join(OUT, "emulator.log");
   const log = openSync(logPath, "w");
-  const args = ["-avd", avd, "-port", String(PORT), "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot", "-no-metrics", "-gpu", gpu, "-camera-back", "environment", "-camera-front", "environment"];
+  const args = [
+    "-avd",
+    avd,
+    "-port",
+    String(PORT),
+    "-no-window",
+    "-no-audio",
+    "-no-boot-anim",
+    "-no-snapshot",
+    "-no-metrics",
+    "-gpu",
+    gpu,
+    "-camera-back",
+    "environment",
+    "-camera-front",
+    "environment",
+  ];
   record("launchArgs", args);
   const bootStart = performance.now();
   emulator = spawn(EMULATOR, args, { stdio: ["ignore", log, log], detached: true });
@@ -316,7 +477,10 @@ async function main(): Promise<void> {
   await shell("input keyevent 82"); // dismiss keyguard
   const qemu = (await qemuProcesses())[0];
   record("qemu", { pid: qemu?.pid, args: qemu?.args });
-  const envLog = readFileSync(logPath, "utf8").split("\n").filter((l) => /environment|virtualscene|camera/i.test(l)).slice(0, 40);
+  const envLog = readFileSync(logPath, "utf8")
+    .split("\n")
+    .filter((l) => /environment|virtualscene|camera/i.test(l))
+    .slice(0, 40);
   record("emulatorLogCameraLines", envLog);
 
   // Guest cameras.
@@ -328,22 +492,45 @@ async function main(): Promise<void> {
 
   // gRPC endpoint the same way serve-emu finds it.
   const endpoint = await ensureEmulatorGrpcEndpoint(SERIAL);
-  record("grpcEndpoint", { port: endpoint.port, hasToken: !!endpoint.token, avdName: endpoint.avdName });
+  record("grpcEndpoint", {
+    port: endpoint.port,
+    hasToken: !!endpoint.token,
+    avdName: endpoint.avdName,
+  });
   const noToken = await reloadEnvironment(endpoint, sceneIni("color:#00ff00"), null);
   record("authWithoutToken", noToken);
-  if (endpoint.token && noToken.status !== "16") fail(`reload without token returned status ${noToken.status}, expected 16`);
-  const first = await reloadEnvironment(endpoint, sceneIni(`imagefile:${join(frames, "green.jpg")}`));
+  if (endpoint.token && noToken.status !== "16")
+    fail(`reload without token returned status ${noToken.status}, expected 16`);
+  const first = await reloadEnvironment(
+    endpoint,
+    sceneIni(`imagefile:${join(frames, "green.jpg")}`),
+  );
   record("reloadWithToken", first);
   if (!first.success) fail(`reloadEnvironment failed: ${JSON.stringify(first)}`);
 
   // Open a camera app.
-  record("cameraPackages", (await shell("pm list packages")).split("\n").filter((l) => /camera/i.test(l)));
-  const resolved = await shell("cmd package resolve-activity --brief -a android.media.action.STILL_IMAGE_CAMERA");
+  record(
+    "cameraPackages",
+    (await shell("pm list packages")).split("\n").filter((l) => /camera/i.test(l)),
+  );
+  const resolved = await shell(
+    "cmd package resolve-activity --brief -a android.media.action.STILL_IMAGE_CAMERA",
+  );
   record("cameraActivity", resolved);
   const component = resolved.split("\n").pop()?.trim() ?? "";
   const pkg = component.includes("/") ? component.split("/")[0] : "";
   if (pkg) {
-    for (const permission of ["CAMERA", "RECORD_AUDIO", "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "POST_NOTIFICATIONS", "READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO"]) {
+    for (const permission of [
+      "CAMERA",
+      "RECORD_AUDIO",
+      "ACCESS_FINE_LOCATION",
+      "ACCESS_COARSE_LOCATION",
+      "READ_EXTERNAL_STORAGE",
+      "WRITE_EXTERNAL_STORAGE",
+      "POST_NOTIFICATIONS",
+      "READ_MEDIA_IMAGES",
+      "READ_MEDIA_VIDEO",
+    ]) {
       await shell(`pm grant ${pkg} android.permission.${permission}`);
     }
   }
@@ -378,19 +565,30 @@ async function main(): Promise<void> {
     const reload = await reloadEnvironment(endpoint, sceneIni(mode));
     await sleep(1500);
     const shot = await screenColor(name);
-    colours[name] = { reload, mean: shot?.mean, dominant: shot ? dominant(shot.mean) : "no screenshot" };
+    colours[name] = {
+      reload,
+      mean: shot?.mean,
+      dominant: shot ? dominant(shot.mean) : "no screenshot",
+    };
   }
   record("colourChecks", colours);
   const expected: Record<string, string> = { red: "red", blue: "blue", colorGreen: "green" };
   for (const [name, want] of Object.entries(expected)) {
-    if ((colours[name] as { dominant: string }).dominant !== want) fail(`colour check ${name}: expected ${want}, got ${(colours[name] as { dominant: string }).dominant}`);
+    if ((colours[name] as { dominant: string }).dominant !== want)
+      fail(
+        `colour check ${name}: expected ${want}, got ${(colours[name] as { dominant: string }).dominant}`,
+      );
   }
   record("cameraStillOpenAfterColours", cameraIsOpen(await activeCameraClients()));
 
   // CPU: camera open on a static image.
   await reloadEnvironment(endpoint, sceneIni(`imagefile:${join(frames, "red.jpg")}`));
   await sleep(2000);
-  if (qemu) record("cpuCameraOpenStatic", { ...(await measureCpu(qemu.pid, 30)), loadavg: await loadAvg() });
+  if (qemu)
+    record("cpuCameraOpenStatic", {
+      ...(await measureCpu(qemu.pid, 30)),
+      loadavg: await loadAvg(),
+    });
 
   // Live feed: 15 fps, one reload in flight, a new slot path every frame.
   const logLinesBefore = readFileSync(logPath, "utf8").split("\n").length;
@@ -452,23 +650,32 @@ async function main(): Promise<void> {
     badSamples,
     rpcMsMean: Math.round((times.reduce((x, y) => x + y, 0) / Math.max(1, times.length)) * 10) / 10,
     rpcMsP95: Math.round((times[Math.floor(times.length * 0.95)] ?? 0) * 10) / 10,
-    screenChangedBetweenShots: a && b ? Math.round(meanAbsDiff(a.pixels, b.pixels) * 10) / 10 : null,
+    screenChangedBetweenShots:
+      a && b ? Math.round(meanAbsDiff(a.pixels, b.pixels) * 10) / 10 : null,
     cpu: cpuLive,
     logLinesPerReload: Math.round((logLines / Math.max(1, ok + bad)) * 100) / 100,
     logBytesPerHourAt15fps: Math.round((logBytes / Math.max(1, ok + bad)) * fps * 3600),
     cameraStillOpen: cameraIsOpen(await activeCameraClients()),
   });
   if (bad > 0) fail(`${bad} live reloads failed`);
-  if (ok / liveWall < fps * 0.8) fail(`live feed reached only ${(ok / liveWall).toFixed(1)} reloads per second`);
+  if (ok / liveWall < fps * 0.8)
+    fail(`live feed reached only ${(ok / liveWall).toFixed(1)} reloads per second`);
 
   // videofile: H.264 MP4.
   if (existsSync(join(frames, "blue.mp4"))) {
     await reloadEnvironment(endpoint, sceneIni(`imagefile:${join(frames, "red.jpg")}`));
     await sleep(1000);
-    const reload = await reloadEnvironment(endpoint, sceneIni(`videofile:${join(frames, "blue.mp4")}`));
+    const reload = await reloadEnvironment(
+      endpoint,
+      sceneIni(`videofile:${join(frames, "blue.mp4")}`),
+    );
     await sleep(2500);
     const shot = await screenColor("videofile");
-    record("videofile", { reload, mean: shot?.mean, dominant: shot ? dominant(shot.mean) : "no screenshot" });
+    record("videofile", {
+      reload,
+      mean: shot?.mean,
+      dominant: shot ? dominant(shot.mean) : "no screenshot",
+    });
     if (qemu) record("cpuCameraOpenVideofile", await measureCpu(qemu.pid, 20));
   }
 
@@ -482,7 +689,11 @@ async function main(): Promise<void> {
   const longReload = await reloadEnvironment(endpoint, sceneIni(`imagefile:${longPath}`));
   await sleep(1500);
   const longShot = await screenColor("long-path");
-  record("longPath", { length: longPath.length, reload: longReload, dominant: longShot ? dominant(longShot.mean) : "no screenshot" });
+  record("longPath", {
+    length: longPath.length,
+    reload: longReload,
+    dominant: longShot ? dominant(longShot.mean) : "no screenshot",
+  });
 
   // Truncated JPEG: success:true but a bad frame is the macOS result.
   const truncated = join(OUT, "truncated.jpg");
@@ -498,7 +709,11 @@ async function main(): Promise<void> {
   await shell("input keyevent 3");
   await sleep(5000);
   record("cameraClosed", !cameraIsOpen(await activeCameraClients()));
-  if (qemu) record("cpuIdleCameraClosed", { ...(await measureCpu(qemu.pid, 30)), loadavg: await loadAvg() });
+  if (qemu)
+    record("cpuIdleCameraClosed", {
+      ...(await measureCpu(qemu.pid, 30)),
+      loadavg: await loadAvg(),
+    });
 }
 
 try {
