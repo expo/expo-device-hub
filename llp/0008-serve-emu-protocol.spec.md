@@ -296,6 +296,7 @@ The standalone server upgrades only after it knows the device, so it has no earl
 - serve-emu checks only that the message is at least 4 bytes, that its first 2 bytes are `FF D8`, and that its last 2 bytes are `FF D9`. So a message with bytes after the `FF D9` marker fails. serve-emu never decodes the frame. A message that fails the check gets an `error` with the code `bad-frame`. The socket stays open, and the picture does not change.
 - serve-emu applies a frame only from the socket that owns the feed while the source is `browser` (see `start`). A frame from another socket gets an `error` with the code `not-owner`, at most once per second for each socket. serve-emu drops that frame.
 - The latest frame wins. serve-emu keeps at most one waiting frame for each emulator. A newer frame replaces the waiting frame. All reloads of an emulator share one queue with one reload in flight (see [Reload queue](#reload-queue)).
+- serve-emu applies no live frame while `camera.inUse` is `false`. It keeps the latest frame as the waiting frame and applies it when `inUse` becomes `true`. When `inUse` is `null`, serve-emu applies frames. It starts at most 15 live-frame reloads per second; an earlier frame waits. A frame that waits gets no `error`. (LLP 0030, feed engine rules 14 and 15.)
 
 The client must:
 
