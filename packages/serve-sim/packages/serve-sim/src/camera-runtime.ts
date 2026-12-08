@@ -239,6 +239,8 @@ export interface CameraRuntimeDeps {
   sendHelperCommand(udid: string, command: object): Promise<CameraHelperReply>;
   spawnHelper(args: SpawnHelperArgs): number;
   stopHelper(udid: string): void;
+  /** How long a new helper may refuse status connections before enable fails. */
+  helperStartTimeoutMs: number;
 }
 
 const defaultDeps: CameraRuntimeDeps = {
@@ -252,6 +254,7 @@ const defaultDeps: CameraRuntimeDeps = {
   sendHelperCommand,
   spawnHelper: spawnCameraHelper,
   stopHelper: stopExistingHelper,
+  helperStartTimeoutMs: 3000,
 };
 
 /** The shm header version, SIMCAM_SHM_VERSION in SimCamShared.h. The helper reports it as `protocol`. */
@@ -312,6 +315,8 @@ async function ensureHelperWithSource(
   }
   return replaceHelper(deps, opts.udid, shmName, {
     source: source ?? { kind: "placeholder" },
+    // A feed carried over from the old helper was not asked for now, so a placeholder may replace it.
+    requested: opts.source !== null,
     mirror,
     // Build before the old helper stops, so a failed build keeps the running feed.
     helperBin: (!opts.forceBuild && deps.locateHelper()) || deps.buildHelper(),
@@ -323,7 +328,7 @@ async function replaceHelper(
   deps: CameraRuntimeDeps,
   udid: string,
   shmName: string,
-  feed: { source: ResolvedSource; mirror?: string; helperBin: string },
+  feed: { source: ResolvedSource; requested: boolean; mirror?: string; helperBin: string },
 ): Promise<{ shmName: string; spawnedPid: number }> {
   // Checks the PID still runs the helper binary before any signal, and reaps stale files.
   deps.stopHelper(udid);
@@ -335,12 +340,54 @@ async function replaceHelper(
     source: feed.source.kind,
     arg: feed.source.arg,
   });
+  // @ref LLP 0007.001#the-first-source — a helper whose source failed runs the placeholder and says why.
+  let status: CameraHelperReply;
+  try {
+    status = await readNewHelperStatus(deps, udid);
+  } catch (error) {
+    stopSpawnedHelper(deps, udid, spawnedPid);
+    throw new Error(
+      `camera helper did not report its source: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (typeof status.initialError === "string") {
+    const message = `camera source ${feed.source.kind} failed: ${status.initialError}`;
+    if (feed.requested) {
+      stopSpawnedHelper(deps, udid, spawnedPid);
+      throw new Error(message);
+    }
+    console.error(`${message}; the camera shows the placeholder`);
+  }
   if (feed.mirror) {
     try {
       await deps.sendHelperCommand(udid, { action: "setMirror", mode: feed.mirror });
     } catch {} // non-fatal; the injector falls back to its env or default
   }
   return { shmName, spawnedPid };
+}
+
+/**
+ * The helper creates its socket file with bind() and accepts connections only after listen(), so a
+ * read in between is refused. Retry only that refusal: a timeout or a bad reply fails at once.
+ */
+async function readNewHelperStatus(
+  deps: CameraRuntimeDeps,
+  udid: string,
+): Promise<CameraHelperReply> {
+  const deadline = Date.now() + deps.helperStartTimeoutMs;
+  for (;;) {
+    try {
+      return await deps.sendHelperCommand(udid, { action: "status" });
+    } catch (error) {
+      const refused = (error as { code?: unknown } | null)?.code === "ECONNREFUSED";
+      if (!refused || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
+function stopSpawnedHelper(deps: CameraRuntimeDeps, udid: string, pid: number): void {
+  if (deps.readHelperPid(udid) === pid) deps.stopHelper(udid);
 }
 
 export function createCameraCapability(

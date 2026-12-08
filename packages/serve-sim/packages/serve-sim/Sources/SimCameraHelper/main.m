@@ -70,10 +70,10 @@ static NSString *MirrorName(uint8_t code);
 // Publish a fully-prepared BGRA frame (gWidth x gHeight, packed at gWidth*4
 // bytes per row) into the next free ring surface. Writers MUST go through this
 // so latestIndex/frameSeq stay coherent for the dylib's tear-detection check.
-static void PublishFrame(const uint8_t *bgra) {
-    if (!gHeader || !gSurfaceTable || !bgra) return;
+static BOOL PublishFrame(const uint8_t *bgra) {
+    if (!gHeader || !gSurfaceTable || !bgra) return NO;
     uint32_t count = gSurfaceTable->surfaceCount;
-    if (count == 0) return;
+    if (count == 0) return NO;
 
     // Render into a surface the reader isn't holding and isn't the one it last
     // published, so an in-flight frame is never overwritten mid-read.
@@ -88,7 +88,7 @@ static void PublishFrame(const uint8_t *bgra) {
             break;
         }
     }
-    if (!found) return;
+    if (!found) return NO;
     gWriteIndex = idx;
 
     IOSurfaceRef surface = gSurfaces[idx];
@@ -110,6 +110,7 @@ static void PublishFrame(const uint8_t *bgra) {
     atomic_thread_fence(memory_order_release);
     uint64_t next = atomic_fetch_add(&gFrameSeq, 1) + 1;
     atomic_store_explicit(&gHeader->frameSeq, next, memory_order_release);
+    return YES;
 }
 
 #pragma mark - Source pipeline (start / stop / switch)
@@ -121,6 +122,7 @@ typedef NS_ENUM(NSInteger, SimCamSourceKind) {
     SimCamSourceImage,
     SimCamSourceVideo,
 };
+static NSString *SourceName(SimCamSourceKind k);
 
 static SimCamSourceKind gActiveSource = SimCamSourceNone;
 static dispatch_queue_t gSourceQueue;        // serial — owns source lifecycle
@@ -129,6 +131,8 @@ static dispatch_semaphore_t gPlaceholderStopped;
 static AVCaptureSession *gWebcamSession;
 static SimCamSourceKind gPendingSource;     // for status reporting
 static NSString *gActiveArg = nil;          // selected camera name, image path
+// Why the source from the command line failed, until a later switch succeeds.
+static NSString *gInitialError = nil;
 
 @interface SimCamWebcamWriter : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @end
@@ -394,6 +398,12 @@ static BOOL StartWebcamSource(NSString *deviceArg, NSString **err) {
     if (![sess canAddOutput:out]) { if (err) *err = @"session canAddOutput=NO"; return NO; }
     [sess addOutput:out];
     [sess startRunning];
+    if (!sess.isRunning) {
+        // Like the other failure paths, do not keep the session, so that
+        // SwitchSource restores the previous source.
+        if (err) *err = @"camera session did not start";
+        return NO;
+    }
     gWebcamSession = sess;
     fprintf(stderr, "[serve-sim-camera] webcam → %s\n", device.localizedName.UTF8String);
     return YES;
@@ -408,6 +418,33 @@ static void StopWebcamSource(void) {
 
 #pragma mark Image source
 
+// Aspect-fit a decoded image into a fresh shm-sized BGRA buffer and publish it.
+static BOOL PublishCGImage(CGImageRef img, NSString **err) {
+    size_t bpr = (size_t)gWidth * 4;
+    uint8_t *buf = calloc(1, bpr * gHeight);
+    if (!buf) { if (err) *err = @"the host is out of memory for a camera frame"; return NO; }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, gWidth, gHeight, 8, bpr, cs,
+        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(buf);
+        if (err) *err = @"the camera frame could not be prepared";
+        return NO;
+    }
+    size_t iw = CGImageGetWidth(img), ih = CGImageGetHeight(img);
+    double sx = (double)gWidth / iw, sy = (double)gHeight / ih;
+    // Aspect-fit file sources so the full source frame remains visible.
+    double s = MIN(sx, sy);
+    double dw = iw * s, dh = ih * s;
+    CGContextDrawImage(ctx, CGRectMake((gWidth - dw)/2.0, (gHeight - dh)/2.0, dw, dh), img);
+    CGContextRelease(ctx);
+    BOOL published = PublishFrame(buf);
+    free(buf);
+    if (!published && err) *err = @"no writable camera frame buffer was available";
+    return published;
+}
+
 static BOOL StartImageSource(NSString *path, NSString **err) {
     if (!path.length) { if (err) *err = @"image source needs a path"; return NO; }
     CGImageSourceRef src = CGImageSourceCreateWithURL(
@@ -417,23 +454,14 @@ static BOOL StartImageSource(NSString *path, NSString **err) {
     CFRelease(src);
     if (!img) { if (err) *err = @"could not decode image"; return NO; }
 
-    size_t bpr = (size_t)gWidth * 4;
-    uint8_t *buf = calloc(1, bpr * gHeight);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(buf, gWidth, gHeight, 8, bpr, cs,
-        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
-    size_t iw = CGImageGetWidth(img), ih = CGImageGetHeight(img);
-    double sx = (double)gWidth / iw, sy = (double)gHeight / ih;
-    // Aspect-fit file sources so the full source frame remains visible.
-    double s = MIN(sx, sy);
-    double dw = iw * s, dh = ih * s;
-    CGContextDrawImage(ctx, CGRectMake((gWidth - dw)/2.0, (gHeight - dh)/2.0, dw, dh), img);
-    CGContextRelease(ctx);
+    NSString *reason = nil;
+    BOOL published = PublishCGImage(img, &reason);
     CGImageRelease(img);
-
-    PublishFrame(buf);
-    free(buf);
+    if (!published) {
+        if (err) *err = [NSString stringWithFormat:@"could not publish image: %@",
+                                                   reason ?: @"unknown error"];
+        return NO;
+    }
     fprintf(stderr, "[serve-sim-camera] image → %s\n", path.UTF8String);
     return YES;
 }
@@ -526,29 +554,27 @@ static uint8_t *RenderPixelBufferToShmSize(CVPixelBufferRef pb) {
     return out;
 }
 
-static void RunVideoLoop(NSString *path) {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    AVAsset *asset = [AVAsset assetWithURL:url];
-    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    if (tracks.count == 0) {
-        fprintf(stderr, "[serve-sim-camera] video → %s: no video tracks\n", path.UTF8String);
-        dispatch_semaphore_signal(gVideoStopped);
-        return;
-    }
-    AVAssetTrack *track = tracks.firstObject;
-
+// PrepareVideoSource has already opened `reader` and read `pending`, the first
+// sample with an image, so the first pass does not open the file again. The
+// loop owns `pending` and releases it. `asset` keeps the track's asset alive,
+// because AVAssetTrack.asset is weak and MakeVideoOutput reads it on each loop.
+static void RunVideoLoop(AVAsset *asset, AVAssetTrack *track, AVAssetReader *reader,
+                         AVAssetReaderTrackOutput *out, CMSampleBufferRef pending) {
+    (void)asset;
     while (!atomic_load(&gVideoCancelled)) {
-        NSString *err = nil;
-        AVAssetReader *reader = nil;
-        AVAssetReaderTrackOutput *out = MakeVideoOutput(&reader, track, &err);
         if (!out) {
-            fprintf(stderr, "[serve-sim-camera] video reader failed: %s\n", err.UTF8String ?: "?");
-            break;
+            NSString *err = nil;
+            out = MakeVideoOutput(&reader, track, &err);
+            if (!out) {
+                fprintf(stderr, "[serve-sim-camera] video reader failed: %s\n", err.UTF8String ?: "?");
+                break;
+            }
         }
 
         uint64_t loopStartNs = MachAbsToNs(mach_absolute_time());
         while (!atomic_load(&gVideoCancelled)) {
-            CMSampleBufferRef sb = [out copyNextSampleBuffer];
+            CMSampleBufferRef sb = pending ?: [out copyNextSampleBuffer];
+            pending = NULL;
             if (!sb) break;  // end of track or read error → loop or exit
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
             CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
@@ -592,24 +618,145 @@ static void RunVideoLoop(NSString *path) {
             break;
         }
         // Otherwise rewind by re-creating the reader on the next iteration.
+        reader = nil;
+        out = nil;
     }
+    if (pending) CFRelease(pending);
+    [reader cancelReading];
     dispatch_semaphore_signal(gVideoStopped);
 }
 
-static BOOL StartVideoSource(NSString *path, NSString **err) {
-    if (!path.length) { if (err) *err = @"video source needs a path"; return NO; }
+// The control client (sendCameraHelperCommand) gives up after 3 s. Preparation
+// must finish well before that, so a slow file fails the switch while the
+// client still waits for the reply, and the current source is never stopped.
+#define SIMCAM_VIDEO_PREPARE_TIMEOUT_NS (2 * NSEC_PER_SEC)
+
+// A video opened and read up to its first image, before the switch commits.
+@interface SimCamVideoPrep : NSObject {
+@public
+    AVAsset *asset;
+    AVAssetTrack *track;
+    AVAssetReader *reader;
+    AVAssetReaderTrackOutput *out;
+    CMSampleBufferRef first;
+    NSString *error;
+    BOOL done;
+    BOOL abandoned;
+}
+- (void)discard;
+@end
+
+@implementation SimCamVideoPrep
+- (void)discard {
+    [reader cancelReading];
+    if (first) { CFRelease(first); first = NULL; }
+    reader = nil;
+    out = nil;
+    track = nil;
+    asset = nil;
+}
+- (void)dealloc {
+    if (first) CFRelease(first);
+}
+@end
+
+static void PrepareVideoBlocking(SimCamVideoPrep *prep, NSString *path) {
+    AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:path]];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!track) { prep->error = @"video has no video track"; return; }
+    NSString *readerErr = nil;
+    AVAssetReader *reader = nil;
+    AVAssetReaderTrackOutput *out = MakeVideoOutput(&reader, track, &readerErr);
+    if (!out) {
+        prep->error = [NSString stringWithFormat:@"could not read video: %@",
+                                                 readerErr ?: @"unknown error"];
+        return;
+    }
+    CMSampleBufferRef first = NULL;
+    while ((first = [out copyNextSampleBuffer])) {
+        if (CMSampleBufferGetImageBuffer(first)) break;
+        CFRelease(first);
+    }
+    if (!first) {
+        NSString *reason = reader.status == AVAssetReaderStatusFailed
+            ? reader.error.localizedDescription : nil;
+        [reader cancelReading];
+        prep->error = [NSString stringWithFormat:@"could not read video: %@",
+                                                 reason ?: @"the video has no frames"];
+        return;
+    }
+    prep->asset = asset;
+    prep->track = track;
+    prep->reader = reader;
+    prep->out = out;
+    prep->first = first;
+}
+
+// Opens the video and reads its first image on a background queue, and waits
+// at most SIMCAM_VIDEO_PREPARE_TIMEOUT_NS. The caller has not stopped the
+// current source. On failure it returns nil, and a late result is discarded
+// when its read ends.
+// @ref LLP 0007.001#source-switches — a switch to a video commits only after the video is ready.
+static SimCamVideoPrep *PrepareVideoSource(NSString *path, NSString **err) {
+    if (!path.length) { if (err) *err = @"video source needs a path"; return nil; }
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
         if (err) *err = [NSString stringWithFormat:@"video file not found: %@", path];
-        return NO;
+        return nil;
     }
+    SimCamVideoPrep *prep = [SimCamVideoPrep new];
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            PrepareVideoBlocking(prep, path);
+            @synchronized (prep) {
+                prep->done = YES;
+                if (prep->abandoned) [prep discard];
+            }
+        }
+        dispatch_semaphore_signal(finished);
+    });
+    long timedOut = dispatch_semaphore_wait(finished,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)SIMCAM_VIDEO_PREPARE_TIMEOUT_NS));
+    @synchronized (prep) {
+        if (timedOut && !prep->done) {
+            prep->abandoned = YES;
+            if (err) *err = [NSString stringWithFormat:
+                @"could not read video: the first frame was not ready within %llu s",
+                (unsigned long long)(SIMCAM_VIDEO_PREPARE_TIMEOUT_NS / NSEC_PER_SEC)];
+            fprintf(stderr, "[serve-sim-camera] video not ready in time, kept the current source: %s\n",
+                    path.UTF8String);
+            return nil;
+        }
+    }
+    if (prep->error) {
+        if (err) *err = prep->error;
+        return nil;
+    }
+    return prep;
+}
+
+// Starts playback from a prepared video. It takes the prepared reader and
+// first sample, so the file is not opened again and this cannot fail.
+static void StartPreparedVideoSource(SimCamVideoPrep *prep, NSString *path) {
     if (!gVideoQueue) {
         gVideoQueue = dispatch_queue_create("serve-sim.cam.video", DISPATCH_QUEUE_SERIAL);
     }
+    AVAsset *asset = prep->asset;
+    AVAssetTrack *track = prep->track;
+    AVAssetReader *reader = prep->reader;
+    AVAssetReaderTrackOutput *out = prep->out;
+    CMSampleBufferRef first = prep->first;
+    prep->first = NULL;  // RunVideoLoop owns it now
     atomic_store(&gVideoCancelled, false);
     gVideoStopped = dispatch_semaphore_create(0);
-    NSString *captured = [path copy];
-    dispatch_async(gVideoQueue, ^{ RunVideoLoop(captured); });
+    dispatch_async(gVideoQueue, ^{ RunVideoLoop(asset, track, reader, out, first); });
     fprintf(stderr, "[serve-sim-camera] video → %s\n", path.UTF8String);
+}
+
+static BOOL StartVideoSource(NSString *path, NSString **err) {
+    SimCamVideoPrep *prep = PrepareVideoSource(path, err);
+    if (!prep) return NO;
+    StartPreparedVideoSource(prep, path);
     return YES;
 }
 
@@ -623,27 +770,81 @@ static void StopVideoSource(void) {
 
 #pragma mark Source switch entry point
 
+static void StopSource(SimCamSourceKind kind) {
+    switch (kind) {
+        case SimCamSourcePlaceholder: StopPlaceholderSource(); break;
+        case SimCamSourceWebcam:      StopWebcamSource(); break;
+        case SimCamSourceImage:       StopImageSource(); break;
+        case SimCamSourceVideo:       StopVideoSource(); break;
+        default: break;
+    }
+}
+
+static BOOL StartSource(SimCamSourceKind kind, NSString *arg, NSString **err) {
+    switch (kind) {
+        case SimCamSourcePlaceholder: StartPlaceholderSource(); return YES;
+        case SimCamSourceWebcam:      return StartWebcamSource(arg, err);
+        case SimCamSourceImage:       return StartImageSource(arg, err);
+        case SimCamSourceVideo:       return StartVideoSource(arg, err);
+        default: return YES;
+    }
+}
+
+static void SetActiveSource(SimCamSourceKind kind, NSString *arg, BOOL connected) {
+    gActiveSource = kind;
+    gActiveArg = [arg copy];
+    const BOOL publishing = kind != SimCamSourceNone && connected;
+    atomic_store_explicit(&gHeader->active, publishing ? 1 : 0, memory_order_release);
+}
+
 static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut) {
     __block BOOL ok = NO;
     __block NSString *err = nil;
-    dispatch_sync(gSourceQueue, ^{
-        switch (gActiveSource) {
-            case SimCamSourcePlaceholder: StopPlaceholderSource(); break;
-            case SimCamSourceWebcam:      StopWebcamSource(); break;
-            case SimCamSourceImage:       StopImageSource(); break;
-            case SimCamSourceVideo:       StopVideoSource(); break;
-            default: break;
+    // Prepare a video before the queue stops the current source, so a file that
+    // fails or is slow leaves the current feed running untouched.
+    SimCamVideoPrep *prep = nil;
+    if (kind == SimCamSourceVideo) {
+        prep = PrepareVideoSource(arg, &err);
+        if (!prep) {
+            if (errOut) *errOut = err;
+            return NO;
         }
+    }
+    dispatch_sync(gSourceQueue, ^{
+        SimCamSourceKind previousKind = gActiveSource;
+        NSString *previousArg = gActiveArg;
+        BOOL wasConnected = atomic_load_explicit(&gHeader->active, memory_order_acquire) != 0;
+        StopSource(previousKind);
+        // Leave `active` alone so an ordinary swap does not post a disconnect.
         gActiveSource = SimCamSourceNone;
         gActiveArg = nil;
-        switch (kind) {
-            case SimCamSourcePlaceholder: StartPlaceholderSource(); ok = YES; break;
-            case SimCamSourceWebcam:      ok = StartWebcamSource(arg, &err); break;
-            case SimCamSourceImage:       ok = StartImageSource(arg, &err); break;
-            case SimCamSourceVideo:       ok = StartVideoSource(arg, &err); break;
-            default: ok = YES; break;
+        if (prep) {
+            StartPreparedVideoSource(prep, arg);
+            ok = YES;
+        } else {
+            ok = StartSource(kind, arg, &err);
         }
-        if (ok) { gActiveSource = kind; gActiveArg = [arg copy]; }
+        if (ok) {
+            SetActiveSource(kind, arg, /* connected */ YES);
+            return;
+        }
+        // Restore the previous source.
+        if (previousKind == SimCamSourceNone) {
+            atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+            return;
+        }
+        NSString *restoreErr = nil;
+        // An image's frame is still in shm (StopImageSource does nothing, and a
+        // failed start publishes nothing), so keep it rather than reread the file.
+        if (previousKind == SimCamSourceImage ||
+            StartSource(previousKind, previousArg, &restoreErr)) {
+            SetActiveSource(previousKind, previousArg, wasConnected);
+            return;
+        }
+        atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+        err = [NSString stringWithFormat:@"%@ (the previous %@ source could not be restored: %@)",
+                                         err ?: @"switch failed", SourceName(previousKind),
+                                         restoreErr ?: @"unknown error"];
     });
     if (errOut) *errOut = err;
     return ok;
@@ -676,9 +877,13 @@ static NSData *EncodeReply(NSDictionary *dict) {
     NSMutableDictionary *m = dict.mutableCopy;
     // serve-sim replaces a running helper whose header the injector would reject.
     m[@"protocol"] = @(SIMCAM_SHM_VERSION);
-    if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
-    if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
-    if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
+    dispatch_sync(gSourceQueue, ^{
+        m[@"connected"] = gHeader && atomic_load_explicit(&gHeader->active, memory_order_acquire) ? @YES : @NO;
+        if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
+        if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
+        if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
+        if (gInitialError) m[@"initialError"] = gInitialError;
+    });
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
     if (!json) json = [@"{\"ok\":false}" dataUsingEncoding:NSUTF8StringEncoding];
@@ -687,8 +892,13 @@ static NSData *EncodeReply(NSDictionary *dict) {
     return out;
 }
 
-static void HandleControlLine(int fd, NSString *line) {
-    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+// A field of another JSON type reads as missing, so it gets an error reply instead of an exception.
+static NSString *StringField(NSDictionary *cmd, NSString *key) {
+    id value = cmd[key];
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+static void HandleControlLine(int fd, NSData *data) {
     NSError *e = nil;
     NSDictionary *cmd = [NSJSONSerialization JSONObjectWithData:data options:0 error:&e];
     if (![cmd isKindOfClass:[NSDictionary class]]) {
@@ -696,7 +906,7 @@ static void HandleControlLine(int fd, NSString *line) {
         write(fd, r.bytes, r.length);
         return;
     }
-    NSString *action = cmd[@"action"];
+    NSString *action = StringField(cmd, @"action");
     if ([action isEqualToString:@"status"]) {
         NSData *r = EncodeReply(@{ @"ok": @YES });
         write(fd, r.bytes, r.length);
@@ -709,14 +919,15 @@ static void HandleControlLine(int fd, NSString *line) {
         return;
     }
     if ([action isEqualToString:@"switch"]) {
-        SimCamSourceKind k = ParseSourceName(cmd[@"source"]);
+        SimCamSourceKind k = ParseSourceName(StringField(cmd, @"source"));
         if (k == (SimCamSourceKind)-1) {
             NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown source" });
             write(fd, r.bytes, r.length);
             return;
         }
         NSString *err = nil;
-        BOOL ok = SwitchSource(k, cmd[@"arg"], &err);
+        BOOL ok = SwitchSource(k, StringField(cmd, @"arg"), &err);
+        if (ok) dispatch_sync(gSourceQueue, ^{ gInitialError = nil; });
         NSData *r = EncodeReply(ok
             ? @{ @"ok": @YES }
             : @{ @"ok": @NO, @"error": err ?: @"switch failed" });
@@ -724,7 +935,7 @@ static void HandleControlLine(int fd, NSString *line) {
         return;
     }
     if ([action isEqualToString:@"setMirror"]) {
-        NSString *mode = cmd[@"mode"] ?: @"auto";
+        NSString *mode = cmd[@"mode"] ? StringField(cmd, @"mode") : @"auto";
         uint8_t code = ParseMirrorCode(mode);
         if (code == 0xFE) {
             NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown mirror mode" });
@@ -740,23 +951,31 @@ static void HandleControlLine(int fd, NSString *line) {
     write(fd, r.bytes, r.length);
 }
 
+#define SIMCAM_MAX_CONTROL_LINE_BYTES (64u * 1024u)
+
 static void HandleClient(int fd) {
+    int noSigPipe = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableData *buf = [NSMutableData new];
-        char tmp[1024];
-        while (1) {
+        BOOL broken = NO;
+        uint8_t tmp[16384];
+        while (!broken) {
             ssize_t n = read(fd, tmp, sizeof(tmp));
             if (n <= 0) break;
-            [buf appendBytes:tmp length:n];
-            while (1) {
-                NSString *all = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
-                NSRange nl = [all rangeOfString:@"\n"];
-                if (nl.location == NSNotFound) break;
-                NSString *line = [all substringToIndex:nl.location];
-                NSUInteger consumed = [[all substringToIndex:nl.location + 1]
-                    lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-                [buf replaceBytesInRange:NSMakeRange(0, consumed) withBytes:NULL length:0];
-                if (line.length > 0) HandleControlLine(fd, line);
+            [buf appendBytes:tmp length:(size_t)n];
+            while (!broken) {
+                const uint8_t *bytes = buf.bytes;
+                const uint8_t *newline = memchr(bytes, '\n', buf.length);
+                if (!newline) {
+                    if (buf.length > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
+                    break;
+                }
+                NSUInteger length = (NSUInteger)(newline - bytes);
+                if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
+                NSData *line = [buf subdataWithRange:NSMakeRange(0, length)];
+                [buf replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
+                if (length > 0) HandleControlLine(fd, line);
             }
         }
         close(fd);
@@ -859,7 +1078,7 @@ static int OpenShm(const char *name) {
     gHeader->bytesPerRow = (uint32_t)IOSurfaceGetBytesPerRow(gSurfaces[0]);
     gHeader->pixelByteSize = (uint64_t)gWidth * gHeight * 4;
     gHeader->mirrorMode = SIMCAM_MIRROR_UNSET; // dylib falls back to env
-    atomic_store_explicit(&gHeader->active, 1, memory_order_release);
+    atomic_store_explicit(&gHeader->active, 0, memory_order_release);
     return fd;
 }
 
@@ -924,19 +1143,21 @@ int main(int argc, const char *argv[]) {
                 initialSource.UTF8String);
             k = SimCamSourcePlaceholder;
         }
+        NSString *err = nil;
+        if (!SwitchSource(k, initialArg, &err)) {
+            fprintf(stderr, "[serve-sim-camera] initial source failed: %s — falling back to placeholder\n",
+                err.UTF8String ?: "?");
+            (void)SwitchSource(SimCamSourcePlaceholder, nil, NULL);
+            gInitialError = err ?: @"the source could not start";
+        }
+
+        // @ref LLP 0007.001#the-first-source — the socket appears only once the first source is known.
         if (socketPath) {
             if (OpenControlSocket(socketPath) < 0) {
                 fprintf(stderr, "[serve-sim-camera] control socket open failed: %s\n", socketPath);
             } else {
                 fprintf(stderr, "[serve-sim-camera] control socket %s\n", socketPath);
             }
-        }
-
-        NSString *err = nil;
-        if (!SwitchSource(k, initialArg, &err)) {
-            fprintf(stderr, "[serve-sim-camera] initial source failed: %s — falling back to placeholder\n",
-                err.UTF8String ?: "?");
-            (void)SwitchSource(SimCamSourcePlaceholder, nil, NULL);
         }
 
         signal(SIGINT, HandleSig);
@@ -949,10 +1170,8 @@ int main(int argc, const char *argv[]) {
         atomic_store_explicit(&gHeader->active, 0, memory_order_release);
         if (gAcceptSource) dispatch_source_cancel(gAcceptSource);
         if (gControlListenFd >= 0) { close(gControlListenFd); if (socketPath) unlink(socketPath); }
-        StopPlaceholderSource();
-        StopWebcamSource();
-        StopVideoSource();
-        ReleaseSurfaces();
+        SwitchSource(SimCamSourceNone, nil, NULL);
+        dispatch_sync(gSourceQueue, ^{ ReleaseSurfaces(); });
         if (gShmName) shm_unlink(gShmName);
         fprintf(stderr, "[serve-sim-camera] stopped\n");
         return 0;

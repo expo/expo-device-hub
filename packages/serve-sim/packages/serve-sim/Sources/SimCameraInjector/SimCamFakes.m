@@ -78,8 +78,9 @@ BOOL SimCamSessionHasFakeCamera(id session) {
 #pragma mark - AVF runtime-error notification suppression
 
 BOOL SimCamShouldSwallowAVFRuntimeError(NSNotificationName name, id object) {
-    if (!name) return NO;
-    if (![name isEqualToString:AVCaptureSessionRuntimeErrorNotification]) return NO;
+    if (!name || !SimCamCameraIsInUse()) return NO;
+    if (name != AVCaptureSessionRuntimeErrorNotification &&
+        ![name isEqualToString:AVCaptureSessionRuntimeErrorNotification]) return NO;
     return SimCamSessionHasFakeCamera(object);
 }
 
@@ -409,6 +410,11 @@ static void SimCamFakeConnectionDealloc(__unsafe_unretained id self, SEL cmd) {
 - (CGFloat)videoMaxScaleAndCropFactor { return 1.0; }
 - (CGFloat)videoScaleAndCropFactor { return 1.0; }
 - (void)setVideoScaleAndCropFactor:(CGFloat)v { (void)v; }
+
+- (BOOL)isLowLightVideoNoiseReductionSupported { return NO; }
+- (BOOL)isLowLightVideoNoiseReductionEnabled { return NO; }
+- (BOOL)automaticallyEnablesLowLightVideoNoiseReductionWhenAvailable { return NO; }
+- (void)setAutomaticallyEnablesLowLightVideoNoiseReductionWhenAvailable:(BOOL)b { (void)b; }
 
 - (AVCaptureVideoOrientation)_videoOrientation { return _orientation; }
 - (BOOL)sourcesFromExternalCamera { return NO; }
