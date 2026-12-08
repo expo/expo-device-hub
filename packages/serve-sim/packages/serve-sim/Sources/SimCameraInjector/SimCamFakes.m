@@ -5,6 +5,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -61,6 +62,7 @@ BOOL SimCamCameraIsInUse(void) {
 }
 void SimCamMarkCameraInUse(void) {
     atomic_store_explicit(&gSimCamCameraInUse, 1, memory_order_relaxed);
+    SimCamStartPoseTracking();
 }
 void SimCamMarkSessionUsingFakeCamera(id session, BOOL usingFakeCamera) {
     if (!session) return;
@@ -295,6 +297,7 @@ static AVCaptureInputPort *SimCamFakeInputPortForInput(AVCaptureInput *input, AV
 
 @implementation SimCamFakeConnection {
     __weak AVCaptureOutput *_outputRef;
+    __weak CALayer *_previewLayerRef;
     AVCaptureDevicePosition _position;
     AVCaptureVideoOrientation _orientation;
     BOOL _videoMirrored;
@@ -334,7 +337,11 @@ static void SimCamFakeConnectionDealloc(__unsafe_unretained id self, SEL cmd) {
     return port ? @[port] : @[];
 }
 - (AVCaptureInput *)input { return SimCamOutputInput(_outputRef) ?: SimCamFakeInputForPosition(_position); }
-- (AVCaptureVideoPreviewLayer *)videoPreviewLayer { return nil; }
+- (AVCaptureVideoPreviewLayer *)videoPreviewLayer {
+    CALayer *layer = _previewLayerRef;
+    return [layer isKindOfClass:[AVCaptureVideoPreviewLayer class]] ? (AVCaptureVideoPreviewLayer *)layer : nil;
+}
+- (void)simcam_setPreviewLayer:(CALayer *)layer { _previewLayerRef = layer; }
 - (BOOL)isEnabled { return _enabled; }
 - (void)setEnabled:(BOOL)e { _enabled = e; }
 - (BOOL)isActive { return YES; }
@@ -424,17 +431,20 @@ static char kSimCamOutputConnectionKey;
 
 AVCaptureConnection *SimCamFakeConnectionForOutput(AVCaptureOutput *out) {
     if (!out) return nil;
-    AVCaptureConnection *conn = objc_getAssociatedObject(out, &kSimCamOutputConnectionKey);
-    if (!conn) {
-        conn = (AVCaptureConnection *)[SimCamFakeConnection
-            connectionForOutput:out
-                       position:SimCamPositionOf(out)];
-        if (conn) {
-            objc_setAssociatedObject(out, &kSimCamOutputConnectionKey, conn,
-                OBJC_ASSOCIATION_RETAIN);
+    // The pump reads the angle while the app sets it; both must get the same connection.
+    @synchronized (out) {
+        AVCaptureConnection *conn = objc_getAssociatedObject(out, &kSimCamOutputConnectionKey);
+        if (!conn) {
+            conn = (AVCaptureConnection *)[SimCamFakeConnection
+                connectionForOutput:out
+                           position:SimCamPositionOf(out)];
+            if (conn) {
+                objc_setAssociatedObject(out, &kSimCamOutputConnectionKey, conn,
+                    OBJC_ASSOCIATION_RETAIN);
+            }
         }
+        return conn;
     }
-    return conn;
 }
 
 #pragma mark - SimCamFakeInputPort
@@ -468,6 +478,24 @@ AVCaptureConnection *SimCamFakeConnectionForOutput(AVCaptureOutput *out) {
 
 static char kSimCamOutputInputRefKey;
 static char kSimCamFakeInputPortKey;
+
+static const void *kSimCamPreviewConnectionKey = &kSimCamPreviewConnectionKey;
+
+// The preview layer's own angle, so an app that rotates its preview gets that rotation.
+AVCaptureConnection *SimCamFakeConnectionForPreviewLayer(CALayer *layer) {
+    if (!layer) return nil;
+    // The pump and the app can both ask first; one connection must win, or the app's angle is lost.
+    @synchronized (layer) {
+        AVCaptureConnection *conn = objc_getAssociatedObject(layer, &kSimCamPreviewConnectionKey);
+        if (!conn) {
+            SimCamFakeConnection *fake = [SimCamFakeConnection connectionForOutput:nil position:SimCamPositionOf(layer)];
+            [fake simcam_setPreviewLayer:layer];
+            conn = (AVCaptureConnection *)fake;
+            if (conn) objc_setAssociatedObject(layer, &kSimCamPreviewConnectionKey, conn, OBJC_ASSOCIATION_RETAIN);
+        }
+        return conn;
+    }
+}
 
 void SimCamSetOutputInput(AVCaptureOutput *out, AVCaptureInput *input) {
     if (!out) return;
@@ -592,17 +620,25 @@ AVCaptureDeviceInput *SimCamFakeInputForPosition(AVCaptureDevicePosition p) {
 }
 + (instancetype)photoFromImage:(CGImageRef)cgImage
                    jpegQuality:(CGFloat)q
-                      mirrored:(BOOL)mirrored {
+                   orientation:(CGImagePropertyOrientation)orientation {
     if (!cgImage) return nil;
     SimCamFakePhoto *p = [SimCamFakePhoto alloc];
     if (p) {
         p->_cgImage = CGImageRetain(cgImage);
-        UIImage *ui = [UIImage imageWithCGImage:cgImage];
-        p->_jpegData = UIImageJPEGRepresentation(ui, q);
-        UInt32 exifOrient = mirrored ? 2u : 1u;
         p->_metadata = @{
-            (NSString *)kCGImagePropertyOrientation: @(exifOrient),
+            (NSString *)kCGImagePropertyOrientation: @(orientation),
         };
+        // The tag goes into the file, so UIImage(data:) and other readers apply it.
+        NSMutableData *jpeg = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)jpeg, CFSTR("public.jpeg"), 1, NULL);
+        if (dest) {
+            NSMutableDictionary *props = [p->_metadata mutableCopy];
+            props[(NSString *)kCGImageDestinationLossyCompressionQuality] = @(q);
+            CGImageDestinationAddImage(dest, cgImage, (__bridge CFDictionaryRef)props);
+            if (CGImageDestinationFinalize(dest)) p->_jpegData = jpeg;
+            CFRelease(dest);
+        }
         CMVideoDimensions dims = {
             (int32_t)CGImageGetWidth(cgImage),
             (int32_t)CGImageGetHeight(cgImage),

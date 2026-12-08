@@ -21,7 +21,7 @@ import {
   claimCameraFrameStream,
 } from "../camera-frames";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
-import { useTempStateDir } from "./helpers";
+import { useTempStateDir, writeBmp } from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = join(PKG_DIR, "dist/serve-sim.js");
@@ -81,27 +81,27 @@ function springboardPid(): string {
   expect(pid).toMatch(/^\d+$/);
   return pid;
 }
-function image(name: string, red: number, blue: number): string {
-  const bmp = Buffer.alloc(54 + 48);
-  bmp.write("BM");
-  bmp.writeUInt32LE(bmp.length, 2);
-  bmp.writeUInt32LE(54, 10);
-  bmp.writeUInt32LE(40, 14);
-  bmp.writeInt32LE(4, 18);
-  bmp.writeInt32LE(4, 22);
-  bmp.writeUInt16LE(1, 26);
-  bmp.writeUInt16LE(24, 28);
-  bmp.writeUInt32LE(48, 34);
-  for (let i = 54; i < bmp.length; i += 3) {
-    bmp[i] = blue;
-    bmp[i + 2] = red;
-  }
-  const path = join(scratch, name);
-  writeFileSync(path, bmp);
-  return path;
+function image(name: string, red: number, blue: number, width = 4, height = 4): string {
+  return writeBmp(join(scratch, name), width, height, () => [red, 0, blue]);
 }
 const red = image("red.bmp", 255, 0);
 const blue = image("blue.bmp", 0, 255);
+const landscapeRed = image("landscape-red.bmp", 255, 0, 16, 9);
+// Red, green / blue, white quadrants, so a frame shows which way it is turned.
+const quad = writeBmp(join(scratch, "quadrants.bmp"), 64, 64, (x, y) =>
+  y < 32 ? (x < 32 ? [255, 0, 0] : [0, 255, 0]) : x < 32 ? [0, 0, 255] : [255, 255, 255],
+);
+// The same quadrants in a 16:9 source, so a portrait frame must crop it to fill.
+const wideQuad = writeBmp(join(scratch, "wide-quadrants.bmp"), 64, 36, (x, y) =>
+  y < 18 ? (x < 32 ? [255, 0, 0] : [0, 255, 0]) : x < 32 ? [0, 0, 255] : [255, 255, 255],
+);
+// Quadrant colors (top-left, top-right, bottom-left, bottom-right) after a clockwise turn.
+const TURNED: Record<number, string> = {
+  0: "R,G,B,W",
+  90: "B,R,W,G",
+  180: "W,B,G,R",
+  270: "G,W,R,B",
+};
 
 beforeAll(async () => {
   if (!ready) return;
@@ -602,6 +602,472 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       cli(["disable"]);
     }
   }, 60_000);
+  test("a landscape image fills the portrait frame with no padding", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", landscapeRed]);
+    try {
+      const before = lines(APP, "fit").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureLandscapeFit"]);
+      await waitFor(() => lines(APP, "fit").length > before);
+      expect(lines(APP, "size").at(-1)).toEndWith("\t720x1280");
+      expect(lines(APP, "frame").at(-1)).toEndWith("\t255,0,0");
+      expect(lines(APP, "edge").at(-1)).toEndWith("\t255,0,0,255");
+      expect(lines(APP, "fit").at(-1)).toEndWith("\t255,0,0,255|255,0,0,255");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("each connection gets the frame turned from the upright pose by its angle", async () => {
+    cli(["enable", "--file", quad]);
+    try {
+      for (const [angle, expected] of [
+        [undefined, "720x1280 R,G,B,W"],
+        [0, `1280x720 ${TURNED[270]}`],
+        [180, `1280x720 ${TURNED[90]}`],
+        [270, `720x1280 ${TURNED[180]}`],
+      ] as const) {
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = lines(APP, "quad").length;
+        const args = angle === undefined ? [] : ["-ServeSimFixtureAngle", String(angle)];
+        simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureQuad", ...args]);
+        await waitFor(() => lines(APP, "quad").length > before);
+        expect(lines(APP, "quad").at(-1)).toEndWith(`\t${expected}`);
+      }
+    } finally {
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("rotating the simulator turns the scene in a running app's frames", async () => {
+    const { NativeHid, Orientation } = await import("../native");
+    const hid = new NativeHid(udid!);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    try {
+      const quads = () => lines(APP, "quad").map((line) => line.split("\t")[2]);
+      const before = quads().length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureQuad"]);
+      await waitFor(() => quads().slice(before).includes("720x1280 R,G,B,W"));
+      // serve-sim's landscapeRight is UIDeviceOrientationLandscapeLeft, home on the right: the 0 degree
+      // pose, so the portrait connection is a quarter turn clockwise past it.
+      for (const [pose, turn] of [
+        [Orientation.landscapeRight, 90],
+        [Orientation.portraitUpsideDown, 180],
+        [Orientation.landscapeLeft, 270],
+      ] as const) {
+        expect(await hid.orientation(pose)).toBe(true);
+        await waitFor(() => quads().at(-1) === `720x1280 ${TURNED[turn]}`);
+      }
+      expect(await hid.orientation(Orientation.portrait)).toBe(true);
+      await waitFor(() => quads().at(-1) === "720x1280 R,G,B,W");
+    } finally {
+      await hid.orientation(Orientation.portrait);
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("the preview follows its own connection angle", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    try {
+      const before = lines(APP, "preview-quad").length;
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureGravityAspect",
+        "-ServeSimFixturePreviewAngle",
+        "0",
+      ]);
+      await waitFor(() => lines(APP, "preview-quad").length > before);
+      expect(lines(APP, "preview-quad").at(-1)).toEndWith(`\t1280x720 ${TURNED[270]}`);
+      expect(lines(APP, "preview-connection").at(-1)).toEndWith("\tlayer");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("AVCaptureDeviceRotationCoordinator reports portrait 90° and keeps the preview upright", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    try {
+      const beforeCoord = lines(APP, "rotation-coord").length;
+      const beforePreview = lines(APP, "preview-quad").length;
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureGravityAspect",
+        "-ServeSimFixtureRotationCoordinator",
+      ]);
+      await waitFor(
+        () =>
+          lines(APP, "rotation-coord").length > beforeCoord &&
+          lines(APP, "preview-quad").length > beforePreview,
+      );
+      expect(lines(APP, "rotation-coord").at(-1)).toEndWith("\tpreview=90 capture=90");
+      expect(lines(APP, "preview-quad").at(-1)).toEndWith("\t720x1280 R,G,B,W");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a photo follows its connection angle", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    try {
+      const before = lines(APP, "photo").length;
+      const quads = lines(APP, "photo-quad").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixturePhoto", "-ServeSimFixtureAngle", "0"]);
+      await waitFor(() => lines(APP, "photo-quad").length > quads);
+      expect(
+        lines(APP, "photo")
+          .slice(before)
+          .find((line) => line.includes("\tprocessed ")),
+      ).toEndWith("\tprocessed 1280x720");
+      expect(lines(APP, "photo-raw").at(-1)).toEndWith("\t1280x720");
+      expect(lines(APP, "photo-quad").at(-1)).toEndWith(`\t${TURNED[270]}`);
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a landscape source fills the preview and the photo the same way in each pose", async () => {
+    const { NativeHid, Orientation } = await import("../native");
+    const hid = new NativeHid(udid!);
+    cli(["enable", "--file", wideQuad]);
+    try {
+      // The fixture's interface is portrait only, like many camera apps. Its outputs use the
+      // coordinator's capture angle, so a capture is upright in every pose. The preview follows
+      // the interface, so with the device on its side it turns with the device, as on a phone.
+      for (const [pose, angle, expected] of [
+        [Orientation.portrait, 90, { size: "720x1280", box: "0,1279,0,719", preview: "R,G,B,W" }],
+        [
+          Orientation.landscapeRight,
+          0,
+          { size: "1280x720", box: "0,719,0,1279", preview: TURNED[90] },
+        ],
+      ] as const) {
+        expect(await hid.orientation(pose)).toBe(true);
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = {
+          box: lines(APP, "box").length,
+          quad: lines(APP, "quad").length,
+          preview: lines(APP, "preview-quad").length,
+          photo: lines(APP, "photo-quad").length,
+          edge: lines(APP, "photo-edge").length,
+        };
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureQuad",
+          "-ServeSimFixturePhoto",
+          "-ServeSimFixtureGravityAspect",
+          "-ServeSimFixtureRotationCoordinator",
+          "-ServeSimFixtureAngle",
+          String(angle),
+        ]);
+        await waitFor(
+          () =>
+            lines(APP, "box").length > before.box &&
+            lines(APP, "quad").length > before.quad &&
+            lines(APP, "preview-quad").length > before.preview &&
+            lines(APP, "photo-quad").length > before.photo &&
+            lines(APP, "photo-edge").length > before.edge,
+        );
+        // No black bars: the source fills the frame edge to edge.
+        expect(lines(APP, "box").at(-1)).toEndWith(`\t${expected.size} ${expected.box}`);
+        expect(lines(APP, "quad").at(-1)).toEndWith(`\t${expected.size} R,G,B,W`);
+        // Like a phone sensor, the photo stores landscape pixels and its orientation tag turns them.
+        expect(lines(APP, "photo-raw").at(-1)).toEndWith("\t1280x720");
+        expect(lines(APP, "photo-quad").at(-1)).toEndWith("\tR,G,B,W");
+        expect(lines(APP, "photo-edge").at(-1)).toEndWith(`\t${expected.size} R,R`);
+        // The preview shows the same crop as the capture, a portrait frame turned with the device.
+        expect(lines(APP, "preview-quad").at(-1)).toEndWith(`\t720x1280 ${expected.preview}`);
+      }
+    } finally {
+      await hid.orientation(Orientation.portrait);
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("a mirrored front photo stores unmirrored landscape pixels and a mirrored orientation tag", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", quad]);
+    cli(["mirror", "on"]);
+    try {
+      for (const angle of [90, 0]) {
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = {
+          raw: lines(APP, "photo-raw").length,
+          quad: lines(APP, "photo-quad").length,
+        };
+        simctl([
+          "launch",
+          udid!,
+          APP,
+          CAMERA,
+          "-ServeSimFixtureCameraFront",
+          "-ServeSimFixturePhoto",
+          "-ServeSimFixtureAngle",
+          String(angle),
+        ]);
+        await waitFor(
+          () =>
+            lines(APP, "photo-raw").length > before.raw &&
+            lines(APP, "photo-quad").length > before.quad,
+        );
+        expect(lines(APP, "photo-raw").at(-1)).toEndWith("\t1280x720");
+        // Shown, the photo is the frame at its angle, flipped left to right.
+        const turned = angle === 90 ? "R,G,B,W" : TURNED[270]!;
+        const [a, b, c, d] = turned.split(",");
+        expect(lines(APP, "photo-quad").at(-1)).toEndWith(`\t${b},${a},${d},${c}`);
+      }
+    } finally {
+      cli(["mirror", "auto"]);
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("webcam frames of changing sizes fill the frame on the GPU", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+    expect(enabled).not.toBeNull();
+    const first = Number(enabled![1] ?? enabled![2]);
+    process.kill(first, "SIGTERM");
+    await waitFor(() => {
+      try {
+        process.kill(first, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    // The synthetic source feeds generated frames through the webcam's scaler.
+    const synthetic = spawn(
+      HELPER,
+      [
+        "--shm",
+        shmNameForUdid(udid!),
+        "--socket",
+        join(scratch, "synthetic.sock"),
+        "--source",
+        "synthetic",
+        "--arg",
+        "1280x720,480x640",
+      ],
+      { stdio: "ignore" },
+    );
+    try {
+      const before = lines(APP, "box").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureQuad"]);
+      const spans = () =>
+        lines(APP, "box")
+          .slice(before)
+          .map((line) => line.split("\t")[2]!.split(" ")[1]!.split(",").map(Number));
+      // Each size shows for half a second, so two seconds of frames include both.
+      // A no-signal frame before the first source frame has no lit span.
+      const lit = () => spans().filter((span) => span[0]! >= 0);
+      await waitFor(() => lit().length > 0);
+      await Bun.sleep(2_000);
+      // 16:9 and 3:4 both crop to fill the portrait frame.
+      expect(lit()).toEqual(lit().map(() => [0, 1279, 0, 719]));
+      expect(lines(APP, "quad").at(-1)).toEndWith("\t720x1280 R,G,B,W");
+    } finally {
+      synthetic.kill("SIGKILL");
+      cli(["disable"]);
+    }
+  }, 90_000);
+  for (const keepsLate of [false, true]) {
+    test(`a slow video data delegate does not starve the preview or other outputs (alwaysDiscardsLateVideoFrames=${!keepsLate})`, async () => {
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+      const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+      expect(enabled).not.toBeNull();
+      const first = Number(enabled![1] ?? enabled![2]);
+      process.kill(first, "SIGTERM");
+      await waitFor(() => {
+        try {
+          process.kill(first, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      // The synthetic source publishes a new frame every tick, so each tick takes a new buffer
+      // from the injector's frame pool. A still image would reuse one buffer.
+      const synthetic = spawn(
+        HELPER,
+        [
+          "--shm",
+          shmNameForUdid(udid!),
+          "--socket",
+          join(scratch, `slow-${keepsLate}.sock`),
+          "--source",
+          "synthetic",
+          "--arg",
+          "1280x720",
+        ],
+        { stdio: "ignore" },
+      );
+      // Counts for the last three seconds of one launch. The first seconds include launch and
+      // the queue filling up.
+      const measure = async (delayMs: number) => {
+        try {
+          simctl(["terminate", udid!, APP]);
+        } catch {}
+        const before = lines(APP, "rate").length;
+        const args = [
+          CAMERA,
+          "-ServeSimFixtureSlowOutput",
+          "-ServeSimFixtureSlowDelayMs",
+          String(delayMs),
+        ];
+        if (keepsLate) args.push("-ServeSimFixtureSlowKeepsLate");
+        simctl(["launch", udid!, APP, ...args]);
+        const rates = () =>
+          lines(APP, "rate")
+            .slice(before)
+            .map((line) =>
+              Object.fromEntries(
+                line
+                  .split("\t")[2]!
+                  .split(" ")
+                  .map((pair) => pair.split("=") as [string, string])
+                  .map(([key, value]) => [key, Number(value)]),
+              ),
+            );
+        await waitFor(() => rates().length >= 6);
+        const last = rates().slice(-3);
+        const total = (key: string) => last.reduce((sum, rate) => sum + rate[key]!, 0);
+        return { samples: total("samples"), preview: total("preview"), slow: total("slow") };
+      };
+      try {
+        // The same outputs with a delegate that does not sleep give this host's rates. A CI
+        // simulator can deliver far fewer than the feed's 30 fps.
+        const fast = await measure(0);
+        const slow = await measure(200);
+        // Queued deliveries to the slow output that each held a pool buffer used to cut the
+        // preview and the main output to the slow output's 5 fps, a sixth of a 30 fps host.
+        expect(slow.samples).toBeGreaterThanOrEqual(fast.samples * 0.6);
+        expect(slow.preview).toBeGreaterThanOrEqual(fast.preview * 0.6);
+        // The slow output still gets frames as fast as it can take them.
+        expect(slow.slow).toBeGreaterThanOrEqual(9);
+      } finally {
+        synthetic.kill("SIGKILL");
+        cli(["disable"]);
+      }
+    }, 90_000);
+  }
+  test("sample timestamps keep increasing after the app returns from the background", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "pts").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixturePts"]);
+      const samples = () => lines(APP, "pts").slice(before);
+      await waitFor(() => samples().length >= 5);
+      const pid = samples()[0]!.split("\t")[1];
+      // Another app in front sends the fixture to the background with its session still running.
+      simctl(["launch", udid!, "com.apple.Preferences"]);
+      // A still image keeps samples coming at 5 fps, so a quiet second means the pump stopped.
+      let backgrounded = samples().length;
+      for (let quiet = false; !quiet; ) {
+        await Bun.sleep(1_000);
+        const count = samples().length;
+        quiet = count === backgrounded;
+        backgrounded = count;
+      }
+      // Launching a running app brings the same process back to the foreground.
+      simctl(["launch", udid!, APP]);
+      await waitFor(() => samples().length >= backgrounded + 5);
+      const times = samples().map((line) => {
+        const [, linePid, detail] = line.split("\t");
+        expect(linePid).toBe(pid);
+        const [value, timescale] = detail!.split("/").map(Number);
+        return value! / timescale!;
+      });
+      for (let i = 1; i < times.length; i++) expect(times[i]!).toBeGreaterThan(times[i - 1]!);
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("webcam frames of each size keep their quadrants in a landscape frame", async () => {
+    const { NativeHid, Orientation } = await import("../native");
+    const hid = new NativeHid(udid!);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+    expect(enabled).not.toBeNull();
+    const first = Number(enabled![1] ?? enabled![2]);
+    process.kill(first, "SIGTERM");
+    await waitFor(() => {
+      try {
+        process.kill(first, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    // Each size is letterboxed off the canvas origin. With the device on its side, a landscape
+    // crop keeps the whole 16:9 source and the middle of the 3:4 one, so a misplaced image shows
+    // the wrong quadrants. A portrait crop can hide the error.
+    expect(await hid.orientation(Orientation.landscapeRight)).toBe(true);
+    const synthetic = spawn(
+      HELPER,
+      [
+        "--shm",
+        shmNameForUdid(udid!),
+        "--socket",
+        join(scratch, "synthetic-landscape.sock"),
+        "--source",
+        "synthetic",
+        "--arg",
+        "1280x720,480x640",
+      ],
+      { stdio: "ignore" },
+    );
+    try {
+      const before = lines(APP, "quad").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureQuad", "-ServeSimFixtureAngle", "0"]);
+      // A no-signal frame before the first source frame is black.
+      const lit = () =>
+        lines(APP, "quad")
+          .slice(before)
+          .map((line) => line.split("\t")[2]!)
+          .filter((quad) => !quad.endsWith("K,K,K,K"));
+      await waitFor(() => lit().length > 0);
+      // Each size shows for half a second, so two seconds of frames include both.
+      await Bun.sleep(2_000);
+      expect(lit()).toEqual(["1280x720 R,G,B,W"]);
+    } finally {
+      synthetic.kill("SIGKILL");
+      await hid.orientation(Orientation.portrait);
+      cli(["disable"]);
+    }
+  }, 90_000);
+
   test("queued cached frames do not arrive after the feed stops", async () => {
     try {
       simctl(["terminate", udid!, APP]);
