@@ -34,7 +34,7 @@ macOS 27.2.1, Apple M5 Pro, emulator 37.2.13.0, system image `android-37.0;googl
 
 | Candidate                                                | Live?                                                                                                                                             | Verdict                                                                      |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| A. `environment` + `reloadEnvironment` per frame         | Yes: 15 and 30 fps, no dropped frames                                                                                                             | **Chosen**                                                                   |
+| A. `environment` + `reloadEnvironment` per frame         | Yes: 15 fps with every frame visible; 30 fps with 98–100 % of frames visible; 0 failed reloads                                                    | **Chosen**                                                                   |
 | B. `videofile:` fed live (FIFO, growing fMP4, file swap) | No. fMP4 freezes on its first fragment. Matroska over a FIFO gives about 3.2 s latency and stalls, and the emulator crashes when the FIFO stalls. | Reject for the live feed. Use `videofile:` for the looping video source.     |
 | C. `imagefile:` launch mode, file rewritten per frame    | No. The app sees a new image only after it reopens the camera.                                                                                    | Reject                                                                       |
 | D. `webcam<N>` + a host virtual camera                   | It needs a signed and notarized macOS camera extension that the user approves, or root and `v4l2loopback` on Linux.                               | Reject for browser frames. The host webcam source works through candidate A. |
@@ -71,7 +71,7 @@ A control run rewrote the file at 15 fps and sent no reload. The preview did not
 | Camera open, looping H.264 1280×960 15 fps                                                   | +7 to +10 points over static       |
 | Camera open, host webcam                                                                     | 57 %                               |
 
-- The feeder process used 1.2–1.4 % CPU and 33–65 MB RSS. [observed]
+- At 15 fps, the feeder process used 1.2–1.4 % CPU and 33–65 MB RSS. At 30 fps, it used 2.4 % CPU. [observed]
 - qemu RSS did not change between a static image and a live feed. [observed]
 - With software rendering on macOS, an open camera costs about 390 % CPU, static or live. serve-emu uses `-gpu host` by default. [observed]
 
@@ -127,21 +127,21 @@ All rules are `[observed]`.
 - **Portrait:** the stock Camera app and a second test app both show only the left 56.25 % of a 4:3 frame (u 0 to 0.56, full height). The crop is not centred. [observed by both model families]
 - **This crop happens on `main` today.** The `imagefile:` launch mode that serve-emu uses on `main` crops in the same way. `-camera-* emulated` (a synthetic camera in the guest) does not crop. [observed]
 - The guest reports `SENSOR_ORIENTATION = 90` for both cameras, `activeArraySize = 1280×960`, rotate-and-crop `NONE`, and landscape stream sizes only. So the crop does not come from the app or the guest. It follows the emulator's physical (accelerometer) orientation, not the UI rotation. [observed]
-- **Cause:** in portrait, `_convert_frame_fast` (`camera-format-converters.c`) in `qemu-system-aarch64-headless` 37.2.13 computes a 720×960 crop to keep square pixels after the rotation. It then passes `crop_x = 0` to libyuv, not the centred value 280. [observed by one agent in a disassembly; not cross-checked] The file is cross-platform C, so Linux probably behaves the same. [inferred]
+- **Cause:** in portrait, `_convert_frame_fast` (`camera-format-converters.c`) in `qemu-system-aarch64-headless` 37.2.13 computes a 720×960 crop to keep square pixels after the rotation. Then `_convert_to_i420` passes `crop_x = 0` to `libyuv::ConvertToI420`, not the centred value 280. [observed by one agent in a disassembly; not cross-checked] The file is cross-platform C, so Linux probably behaves the same. [inferred]
 - A non-4:3 source is first centre-cropped to 4:3, and then the portrait crop applies. So a portrait (3:4) or square source loses more. [observed]
 - **Workaround at no extra cost:** in portrait, the browser draws the subject into the left 720×960 region of the 1280×960 canvas before the JPEG encode. The subject then fills the portrait preview, upright and centred. In landscape, the browser draws the full 1280×960 frame. The browser must know the emulator's physical orientation. The server does not transcode. [observed for the portrait layout] [inferred: the switch between the two layouts when the orientation changes]
 - The looping video and host webcam sources cannot use this workaround without a transcode, so they keep the emulator's crop.
 
 ## Linux CI probe
 
-A probe ran on 2026-12-08 in a draft PR (#715, now closed) on the EAS `linux-medium-nested-virtualization` runner: 8-core Xeon, KVM, `system-images;android-35;google_apis;x86_64`, `-gpu swiftshader_indirect`. All results are `[observed]` from the job log.
+A probe ran on 2026-12-08 in a draft PR (#715, now closed) on the EAS `linux-medium-nested-virtualization` runner: 8-core Xeon, KVM, `system-images;android-35;google_apis;x86_64`, `-gpu swiftshader_indirect`. The probe ran four times. All results are `[observed]` from the job logs: the first run for emulator 36.1.9, and the fourth run, which passed every check, for the rest.
 
-- `eas/start_android_emulator` installs emulator 36.1.9, which is older than 36.6.11. In `environment` mode it did not boot within the probe's wait. CI must run `sdkmanager --install emulator` first.
+- `eas/start_android_emulator` installs emulator 36.1.9, which is older than 36.6.11. In `environment` mode it did not boot within 468 s (first run). CI must run `sdkmanager --install emulator` first.
 - After the update to 37.3.10, all checks passed:
   - The emulator booted in 28 s. The guest had 2 cameras (10 and 11).
   - A reload without a token returned status 16. A reload with serve-emu's token succeeded.
   - The stock Camera app showed red, blue, and green scenes with no camera reopen. On first start, the app shows a "Remember photo locations?" screen, which a test must dismiss.
-  - Live feed: 676 reloads in about 40 s, 0 failures, RPC 6.9 ms mean and 8 ms p95. The camera was still open at the end.
+  - Live feed: 676 reloads in a run planned for 40 s, 0 failures. (The probe reported 19.6 reloads per second over its measured time, which is more than its 15 fps timer allows, so only the counts are exact.) One RPC took 6.9 ms mean and 8 ms p95. The camera was still open at the end.
   - `videofile:` (H.264 MP4) and a 293-character `imagefile:` path worked. A truncated JPEG returned success and showed a damaged frame, as on macOS.
   - Logs: 3 lines per reload, about 15 MB per hour at 15 fps.
 - CPU, in % of one core, with software rendering: idle 46, still image 233, live 122, `videofile:` 92. The order is not consistent (live cost less than a still image), so these single 14–21 s samples are noisy. They show only that software rendering costs much more than the host GPU on macOS.

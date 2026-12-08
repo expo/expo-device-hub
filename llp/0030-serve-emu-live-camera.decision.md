@@ -57,30 +57,33 @@ serve-emu does not use the launch flags `-camera-back webcam0 -camera-front webc
 
 ## Sources
 
-| Source        | `scene.mode`                      | Notes                                                                                                      |
-| ------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `placeholder` | `imagefile:<placeholder>.png`     | serve-emu's existing "no image set" test card (`placeholderCameraImage` in `src/camera.ts`).               |
-| `image`       | `imagefile:<image>.png`           | The image from `POST /api/camera/image`.                                                                   |
-| `video`       | `videofile:<video>`               | A file that the emulator can play (LLP 0029, rule 10). It loops. No transcode at runtime.                  |
-| `browser`     | `imagefile:<slot>.jpg`, per frame | Frames from `/ws/camera`.                                                                                  |
-| `webcam`      | `webcam:<id>`                     | A host webcam. A reload takes about 615 ms while an app has the camera open. [observed: LLP 0029, rule 11] |
+| Source        | `scene.mode`                      | Notes                                                                                                                                                   |
+| ------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `placeholder` | `imagefile:<placeholder>.png`     | serve-emu's existing "no image set" test card (`placeholderCameraImage` in `src/camera.ts`).                                                            |
+| `image`       | `imagefile:<image-n>.png`         | The stored image from `POST /api/camera/image`. Each upload gets a new file name (see rule 3).                                                          |
+| `video`       | `videofile:<video-n>`             | A file that the emulator can play (LLP 0029, rule 10). It loops. No transcode. A new file name per upload.                                              |
+| `browser`     | `imagefile:<slot>.jpg`, per frame | Frames from `/ws/camera`.                                                                                                                               |
+| `webcam`      | `webcam:<id>`                     | A host webcam, with an ID from the host list (see rule 11). A reload takes about 615 ms while an app has the camera open. [observed: LLP 0029, rule 11] |
 
-The placeholder keeps the existing test card, so `placeholder: true` in `GET /api/camera` keeps its meaning. `color:#RRGGBB` also works [observed: LLP 0029], and a later change can use it.
+The placeholder keeps the existing test card. `feeds[]` in `GET /api/camera` describes the stored still image, not the current source, so `placeholder: true` keeps its meaning on `main`: no custom image is stored (LLP 0008, `GET /api/camera`). `color:#RRGGBB` also works [observed: LLP 0029], and a later change can use it.
 
 ## Feed engine rules
 
 serve-emu keeps one feed engine for each emulator serial. The engine follows these rules.
 
-1. **One reload in flight.** The engine sends a reload only after the previous one returned. Overlapping reloads return `success: true` but can freeze the picture or show the 3D room. [observed: LLP 0029, rule 2]
-2. **The latest frame wins.** The engine keeps at most one waiting frame. A new frame replaces the waiting frame. When a reload returns, the engine sends the waiting frame, if there is one. So each hop holds at most one frame.
-3. **A new path for every frame.** The engine rotates at least 3 slot files for each serial (for example `live-0.jpg` to `live-2.jpg`). The emulator skips a config that equals the current one. [observed: LLP 0029, rule 3] With one reload in flight, the slot that the engine writes is at least 2 reloads old.
+1. **One reload queue, one reload in flight.** Every `reloadEnvironment` call for a serial goes through one queue: live frames, source changes from the socket or HTTP, still-image uploads and deletes, Disable, and the close of the owner's socket. The engine sends a reload only after the previous one returned. Overlapping reloads return `success: true` but can freeze the picture or show the 3D room. [observed: LLP 0029, rule 2] LLP 0008 "Reload queue" gives the order of steps.
+2. **The latest frame wins.** The engine keeps at most one waiting frame. A new frame replaces the waiting frame. When a reload returns, the engine sends the waiting frame, if there is one. So each hop holds at most one frame. When the source changes away from `browser`, the engine removes the waiting frame and stops applying frames at once, before the source reload. Otherwise a waiting frame could replace the placeholder after a Disable.
+3. **A new path for every new picture.** The emulator skips a config that equals the current one. [observed: LLP 0029, rule 3] So the engine rotates at least 3 slot files for live frames (for example `live-0.jpg` to `live-2.jpg`). With one reload in flight, the slot that the engine writes is at least 2 reloads old. Each stored image and video also gets a new file name for each upload. Otherwise a second upload at the same path makes the same ini text, and the emulator keeps the first picture. The engine removes an old file after the reload that replaces it returns.
 4. **Write, then rename.** The engine writes each frame to a temporary file and renames it into its slot. [observed: LLP 0029, rule 4: 0 torn frames in 1,726 screenshots]
-5. **Check the JPEG before the reload.** A frame must start with the SOI marker (`FF D8`) and end with the EOI marker (`FF D9`). The engine refuses other frames and keeps the previous picture. Why: a JPEG that is cut after its scan starts returns `success: true` and shows a damaged frame, on macOS and on Linux. [observed: LLP 0029, rule 5 and Linux CI probe] The check reads 4 bytes. It does not decode.
+5. **Check the JPEG before the reload.** A frame must be at least 4 bytes, start with the SOI marker (`FF D8`), and end with the EOI marker (`FF D9`). Bytes after `FF D9` fail the check. The engine refuses other frames and keeps the previous picture. Why: a JPEG that is cut after its scan starts returns `success: true` and shows a damaged frame, on macOS and on Linux. [observed: LLP 0029, rule 5 and Linux CI probe] The check reads 4 bytes. It does not decode.
 6. **The extension matches the format.** A live frame is always JPEG in a `.jpg` slot. A still image is PNG in a `.png` file. [observed: LLP 0029, rule 6]
 7. **The server never decodes, encodes, scales, or transcodes a live frame.** It writes bytes and sends one gRPC call.
 8. **Drain and discard the emulator's stdout and stderr.** Each reload logs 3 INFO lines, about 15–30 MB per hour at 15 fps. [observed: LLP 0029, rule 7] The Hub already uses `stdio: "ignore"`. The serve-emu `--avd` launch inherits them today (`src/emulator.ts`), so it must change to discard them, or to keep only a bounded tail for boot errors.
 9. **Frames are 4:3, 1280×960.** The browser produces them. A 16:9 frame loses 12.5 % on each side. [observed: LLP 0029, rule 9] The engine does not check the dimensions, because that needs a decode.
-10. **A failed reload keeps the previous picture.** The emulator keeps the previous scene when a reload returns `success: false`. [observed: LLP 0029] The engine reports the failure to the socket that owns the feed and continues with the next frame.
+10. **A failed reload keeps the previous picture.** The emulator keeps the previous scene when a reload returns `success: false`. [observed: LLP 0029] The engine reports the failure to the socket that owns the feed and continues with the next frame. LLP 0008 "Reload queue" gives the rule for a failed source change.
+11. **Clients never give paths or ini text.** serve-emu writes `environment.ini` text only from fixed keys (`version = 1` and `scene.mode`). serve-emu makes every `imagefile:` and `videofile:` path under its feed root, from the sanitized serial. The engine refuses to send ini text with a control character in a path. The only client value in the text is a webcam ID. It must be non-empty, have no control characters, and equal an ID in the host webcam list. Why: a newline in a value adds a line to `environment.ini`, for example another `scene.mode` or `background.image.filename`. An empty ID opens the default webcam. [observed: LLP 0029 spike: `webcam:` with no ID showed the host webcam, and `webcam:webcam0` failed]
+12. **One gRPC client for each serial.** The engine keeps one HTTP/2 gRPC client (`EmulatorGrpcClient` in `src/emulator-grpc.ts`) for each serial and uses it for every reload. A new connection for each frame adds work at 15 fps.
+13. **Disposal.** `disposeCamera(serial)` removes the engine, its queue, its poller, its stored values, and its slot files. serve-emu calls it when it stops an emulator. The Hub calls it from `shutdownHubDevice` and `removeHubDevice`, like `disposeMicrophone` on the microphone branch. Why: serials are recycled (`emulator-<port>`), so a new emulator must not get the old engine or the old `liveSupported` value. LLP 0008 "Disposal" gives the socket behaviour.
 
 ## Portrait crop
 
@@ -92,22 +95,23 @@ The `image`, `video`, and `webcam` sources keep the emulator's crop, because a f
 
 ## Emulator version and fallback
 
-`environment` mode needs emulator 36.6.11 or later. [observed: LLP 0029, rule 13; the Linux probe: 36.1.9 did not boot in this mode] `VirtualSceneService` is an incubating API, so a future version can change it.
+`environment` mode needs emulator 36.6.11 or later. [observed: LLP 0029, rule 13; the first Linux probe run: 36.1.9 did not boot in this mode] `VirtualSceneService` is an incubating API, so a future version can change it.
 
 1. Before a launch, serve-emu and the Hub read the emulator version.
 2. Version 36.6.11 or later: launch in `environment` mode.
 3. An older version, or a version that cannot be read: launch with today's `imagefile:` flags. The still-image path works as on `main`. `GET /api/camera` reports `liveSupported: false`. A request for the `browser`, `video`, or `webcam` source fails with the error code `live-unsupported`.
-4. If a reload fails with gRPC status `UNIMPLEMENTED` (12), serve-emu treats the emulator as `liveSupported: false` until it restarts.
+4. If a reload fails with gRPC status `UNIMPLEMENTED` (12), serve-emu treats the emulator as `liveSupported: false` until it restarts. The owner gets `error` with `live-unsupported`, then `camera-stopped` with `stopped`, and every socket gets a `camera-status` (LLP 0008, "Reload queue").
 
 ## Emulators booted with the old flags
 
 serve-emu can attach to an emulator that it did not launch, or that an older serve-emu or Hub launched with `imagefile:` flags. The camera mode of a running emulator cannot change. [observed: LLP 0029, candidate C]
 
 1. serve-emu reads the camera mode from `hardware-qemu.ini` in the AVD data directory, as `readCameraWiring` in `src/camera.ts` does today.
-2. Mode `environment`: all sources work.
-3. Mode `imagefile:` with serve-emu's feed paths: the still-image path works per facing, as on `main`. If the emulator version supports `environment` mode, `GET /api/camera` reports `relaunchRequired: true`. A request for the `browser`, `video`, or `webcam` source fails with the error code `relaunch-required`.
-4. Any other mode: the camera is not wired, as on `main` (`wiredAtLaunch: false`).
-5. serve-emu never relaunches an emulator by itself. A relaunch ends the app session. The Hub UI tells the user to restart the emulator.
+2. Mode `environment`: both facings are `environment`, and the AVD directory has `environment.ini` with `version = 1`. Without that file, every reload fails. [observed: LLP 0029, rule 1] All sources work.
+3. Mode `imagefile`: both facings use serve-emu's `imagefile:` feed paths. The still-image path works per facing, as on `main`.
+4. Mode `null`: any other value, including mixed facings, or `environment` without a valid `environment.ini`. The camera is not wired, as on `main` (`wiredAtLaunch: false`).
+5. In modes `imagefile` and `null`, every socket source change and `PUT /api/camera/source` fails. The code is `relaunch-required` when the version supports `environment` mode (`relaunchRequired: true`). Otherwise it is `live-unsupported`.
+6. serve-emu never relaunches an emulator by itself. A relaunch ends the app session. The Hub UI tells the user to restart the emulator.
 
 ## Detection of an app that uses the camera
 
@@ -115,8 +119,16 @@ serve-emu polls `adb shell dumpsys media.camera` and reads the `Active Camera Cl
 
 - Why polling: gRPC `CameraNotification` fires only for 3D scenes. It does not fire for `imagefile:`, `videofile:`, or `webcam:`. [observed: LLP 0029]
 - Why it is cheap: one call takes about 20 ms. A 1 Hz poll costs about 2 % of one core in adb client processes and nothing measurable in qemu. [observed: LLP 0029]
-- serve-emu polls only while at least one `/ws/camera` socket is open. Without a socket, `GET /api/camera` reads the list once for each request.
+- serve-emu polls only while at least one `/ws/camera` socket is open. Without a socket, `GET /api/camera` reads the list once for each request. serve-emu reads the physical rotation in the same poll, and only while a socket is open. So an emulator with no camera socket costs no work.
 - The browser stops the JPEG encode while `inUse` is `false`, and starts it again when `inUse` becomes `true`. So the idle cost is zero, and the first frames after an app opens the camera arrive up to one poll interval late. The app shows the last frame until then.
+
+## Launch preparation
+
+These notes are proposals for the launch PR.
+
+- serve-emu and the Hub must find the AVD directory before the boot, to write `environment.ini`. A running emulator reports its directory with the console command `avd path` (`readEmuConsoleValue` in `src/adb.ts`), but that works only after the boot. Before the boot, the directory is the `path=` value in `<avd home>/<name>.ini`. The AVD home is `ANDROID_AVD_HOME`, else `$ANDROID_USER_HOME/avd`, else `~/.android/avd`. [inferred: the Android SDK lookup order; this repository does not resolve it today]
+- They write `environment.ini` with a temporary file and a rename, before the boot, so the emulator never reads a partial file.
+- The Hub's `EmulatorCameraFeeds` interface gets only the serial today (`packages/expo-device-hub/src/server/device-actions.ts`). It must also get the AVD name or directory.
 
 ## CI
 
@@ -126,18 +138,18 @@ A camera test with the stock Camera app must dismiss its first-run "Remember pho
 
 ## Rejected alternatives
 
-| Alternative                                                 | Why it is rejected                                                                                                                                                                                |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `imagefile:` launch mode, file rewritten for each frame (C) | The app sees a new image only after it reopens the camera. A change of path needs a relaunch. Paths of 162–184 characters remove the guest cameras. [observed: LLP 0029]                          |
-| `videofile:` fed live through a FIFO or a growing file (B)  | fMP4 freezes on its first fragment. Matroska over a FIFO has about 3.2 s latency and less than 0.5 fps on real video. The emulator crashes when the FIFO stalls. [observed: LLP 0029]             |
-| A host virtual webcam with `webcam<N>` (D)                  | macOS needs a signed, notarized camera extension that the user approves. Linux needs root and the `v4l2loopback` kernel module. This is not acceptable for a developer tool. [observed: LLP 0029] |
-| `VirtualSceneService/setPoster` (E)                         | The poster is a skewed board in a 3D room, and only the back camera shows it. [observed: LLP 0029]                                                                                                |
-| Launch flags `-camera-* webcam0` for the host webcam        | The guest gets only one camera. [observed: LLP 0029]                                                                                                                                              |
-| gRPC `CameraNotification` for detection                     | It fires only for 3D scenes. [observed: LLP 0029]                                                                                                                                                 |
-| Different feeds for front and back                          | One scene feeds both cameras in `environment` mode, and iOS shows one feed. [observed: LLP 0029] [confirmed: Eric Dauenhauer, 2026-12-07]                                                         |
-| PNG frames from the browser                                 | A reload takes 10–11 ms against 4–5 ms for JPEG, and costs 11 qemu CPU points against 4–5. [observed: LLP 0029]                                                                                   |
-| 30 fps                                                      | It costs 17 qemu CPU points over static, against 4–5 at 15 fps. iOS also uses 15 fps. [observed: LLP 0029]                                                                                        |
-| Server-side decode, scale, crop, or transcode               | It adds CPU on the host for each frame. The browser can produce the final JPEG in its existing canvas step.                                                                                       |
+| Alternative                                                 | Why it is rejected                                                                                                                                                                                                           |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `imagefile:` launch mode, file rewritten for each frame (C) | The app sees a new image only after it reopens the camera. A change of path needs a relaunch. Paths of 162–184 characters remove the guest cameras. [observed: LLP 0029]                                                     |
+| `videofile:` fed live through a FIFO or a growing file (B)  | fMP4 freezes on its first fragment. Matroska over a FIFO has about 3.2 s latency and less than 0.5 fps on real video. The emulator crashes when the FIFO stalls. [observed: LLP 0029]                                        |
+| A host virtual webcam with `webcam<N>` (D)                  | macOS needs a signed, notarized camera extension that the user approves. Linux needs root and the `v4l2loopback` kernel module. This is not acceptable for a developer tool. [observed: LLP 0029]                            |
+| `VirtualSceneService/setPoster` (E)                         | The poster is a skewed board in a 3D room, and only the back camera shows it. [observed: LLP 0029]                                                                                                                           |
+| Launch flags `-camera-* webcam0` for the host webcam        | The guest gets only one camera. [observed: LLP 0029]                                                                                                                                                                         |
+| gRPC `CameraNotification` for detection                     | It fires only for 3D scenes. [observed: LLP 0029]                                                                                                                                                                            |
+| Different feeds for front and back                          | One scene feeds both cameras in `environment` mode, and iOS shows one feed. [observed: LLP 0029] [confirmed: Eric Dauenhauer, 2026-12-07]                                                                                    |
+| PNG frames from the browser                                 | A reload takes 10–11 ms against 4–5 ms for JPEG, and costs 11 qemu CPU points against 4–5. [observed: LLP 0029]                                                                                                              |
+| 30 fps                                                      | It costs 17 qemu CPU points over static, against 4–5 at 15 fps. [observed: LLP 0029] iOS also uses 15 fps. [observed: `CAMERA_FPS = 15` in serve-sim `src/client/utils/browser-camera.ts` on the unmerged iOS camera branch] |
+| Server-side decode, scale, crop, or transcode               | It adds CPU on the host for each frame. The browser can produce the final JPEG in its existing canvas step.                                                                                                                  |
 
 ## Consequences
 
@@ -154,7 +166,8 @@ A camera test with the stock Camera app must dismiss its first-run "Remember pho
 1. The portrait crop is an emulator bug. Report it upstream?
 2. How does serve-emu read the physical rotation for `camera-status`? Candidates: the rotation in gRPC images (`ImageFormat.rotation`, LLP 0008 "Touch coordinates in gRPC mode") or the accelerometer value. PR 3 decides.
 3. Does the portrait crop also apply at physical rotation 2? Not tested. Until a test shows otherwise, rotations 0 and 2 count as portrait.
-4. The host webcam source was tested only on macOS. The Linux CI runner has no webcam.
-5. `webcam:<id>` with the built-in camera of one Mac showed a black preview. The cause is not known.
-6. Does an `environment` `videofile:` scene decode while no app has the camera open? Idle CPU suggests that it does not. This is not proven.
-7. Should `POST /api/camera/image` also accept JPEG? The emulator accepts JPEG [observed: LLP 0029], but the endpoint checks PNG only.
+4. A tablet whose natural orientation is landscape: which physical rotations crop? Not tested.
+5. The host webcam source was tested only on macOS. The Linux CI runner has no webcam.
+6. `webcam:<id>` with the built-in camera of one Mac showed a black preview. The cause is not known.
+7. Does an `environment` `videofile:` scene decode while no app has the camera open? Idle CPU suggests that it does not. This is not proven.
+8. Should `POST /api/camera/image` also accept JPEG? The emulator accepts JPEG [observed: LLP 0029], but the endpoint checks PNG only.

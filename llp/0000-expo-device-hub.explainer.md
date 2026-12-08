@@ -377,7 +377,7 @@ The packages are tightly coupled, so one corpus at the repo root covers all of t
 | serve-sim CLI startup and app readiness                    | [LLP 0011](0011-serve-sim-session-startup.explainer.md) (Draft) |
 | serve-emu scrcpy framing, control packets, `SEMU` metadata | [LLP 0008](0008-serve-emu-protocol.spec.md)                     |
 | serve-emu hardware H.264 encoder spike                     | [LLP 0009](0009-serve-emu-hardware-encoder-spike.research.md)   |
-| Android emulator live camera: research                     | [LLP 0029](0029-serve-emu-live-camera-injection.research.md)    |
+| Android emulator live camera: research (Draft)             | [LLP 0029](0029-serve-emu-live-camera-injection.research.md)    |
 | Android emulator live camera: decision                     | [LLP 0030](0030-serve-emu-live-camera.decision.md) (Draft)      |
 | serve-sim clipboard: pasteboard API, Paste, Copy           | [LLP 0010](0010-serve-sim-clipboard.explainer.md)               |
 | Hub UI rules and tokens                                    | `packages/expo-device-hub/AGENTS.md`                            |
