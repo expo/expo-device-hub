@@ -498,6 +498,7 @@ describe("MicrophoneSection", () => {
     ["streaming", "Streaming"],
     ["waiting", "Waiting for recording"],
     ["starting", "Waiting for recording"],
+    ["paused", "Paused: no app is recording"],
   ] as const)("a live browser microphone in a %s call shows %s", async (stream, detail) => {
     const stopBrowserMicrophone = mock<DeviceClient["stopBrowserMicrophone"]>(() => {});
     await mount(
