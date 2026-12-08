@@ -1212,13 +1212,13 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       ...(foldRecording ? { recording: foldRecording } : {}),
     });
 
+  // Session metadata describes the running transports. Reopen with this
+  // app's factory selection on both the settings change and its rollback.
   const replaceCapture = async (
     settings: StreamEncoderSettings,
-    mode: StreamMode,
-    nextInputSource: InputSource,
     signal: AbortSignal,
   ): Promise<void> => {
-    const candidate = await startCapture(settings, mode, nextInputSource, signal);
+    const candidate = await startCapture(settings, streamMode, inputSource, signal);
     await activateCapture(candidate, settings);
   };
 
@@ -1247,8 +1247,6 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       }
 
       const previousSession = session;
-      const previousMode = previousSession.mode;
-      const previousInputSource = previousSession.inputSource;
       const restartController = new AbortController();
       captureRestartController = restartController;
       captureRestarting = true;
@@ -1260,12 +1258,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       removeFatalListener = null;
       try {
         await previousSession.close();
-        await replaceCapture(
-          nextSettings,
-          previousMode,
-          previousInputSource,
-          restartController.signal,
-        );
+        await replaceCapture(nextSettings, restartController.signal);
         return { ...streamEncoderSettings };
       } catch (updateError) {
         if (stopRequested || status !== "streaming") {
@@ -1273,12 +1266,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
         }
 
         try {
-          await replaceCapture(
-            previousSettings,
-            previousMode,
-            previousInputSource,
-            restartController.signal,
-          );
+          await replaceCapture(previousSettings, restartController.signal);
         } catch (rollbackError) {
           if (stopRequested || status !== "streaming") {
             throw new StreamSettingsUnavailableError(`session is ${status}`);
@@ -1286,7 +1274,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
           captureRestarting = false;
           markTerminal(
             "error",
-            `scrcpy stream settings update failed (${errMsg(updateError)}); rollback failed (${errMsg(rollbackError)})`,
+            `stream settings update failed (${errMsg(updateError)}); rollback failed (${errMsg(rollbackError)})`,
           );
           throw new Error(lastError ?? errMsg(updateError));
         }
@@ -2695,16 +2683,10 @@ export function createRouter(
       ? grpcImageModeForApp(current, configuredGrpcImageMode)
       : configuredGrpcImageMode;
     const grpcImageMode = requestedGrpcImageMode ?? currentGrpcImageMode;
-    const currentMode = current
-      ? streamSessionForApp(current).mode
-      : (streamModeOverrides.get(serial) ?? defaultStreamModeFor(serial));
+    const currentMode = streamModeOverrides.get(serial) ?? defaultStreamModeFor(serial);
     const configuredInputSource =
       inputSourceOverrides.get(serial) ?? defaults.inputSource ?? DEFAULT_GRPC_INPUT_SOURCE;
-    const currentInputSource = current
-      ? inputSourceForApp(current)
-      : currentMode === "grpc-screenshot"
-        ? configuredInputSource
-        : "scrcpy";
+    const currentInputSource = currentMode === "grpc-screenshot" ? configuredInputSource : "scrcpy";
     const inputSource =
       streamMode === "scrcpy"
         ? "scrcpy"
