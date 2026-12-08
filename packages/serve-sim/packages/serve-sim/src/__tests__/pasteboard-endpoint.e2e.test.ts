@@ -180,7 +180,9 @@ describe("/api/pasteboard", () => {
       log.mockRestore();
       shims.restore();
     }
-  });
+    // The AX lookup is the suite's first native call. Right after a CI boot it outlasted 5 s, and the
+    // timed-out request then ran under the next tests' shims.
+  }, 30_000);
 
   test("refuses a copy when the device has no input session", async () => {
     const res = await middleware(
