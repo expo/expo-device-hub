@@ -12,7 +12,7 @@ Drive an Apple Simulator (iOS, iPad, Apple Watch) from an agent using the [serve
 
 - The user wants an agent to **tap, swipe, drag, pinch, or send hardware buttons** to a running Apple Simulator.
 - The user wants to **stream a simulator** to a browser (local, LAN, or tunneled) for review or remote control.
-- The user wants to **inject a synthetic camera feed** (file, webcam, or animated placeholder) into a specific app on the simulator.
+- The user wants to **inject a synthetic camera feed** (file, webcam, or animated placeholder) into the apps on the simulator.
 - The user wants to **toggle CoreAnimation debug overlays** (off-screen rendering, blended layers, slow animations) for performance work.
 - The user wants to **simulate a memory warning** or **rotate the device** programmatically.
 - The user wants to **read the simulator's accessibility tree** to find UI elements without pixel hunting.
@@ -77,7 +77,7 @@ Key invariants the agent must respect:
 | Simulate memory warning       | `npx @expo/serve-sim memory-warning`                                                    | Equivalent to Debug → Simulate Memory Warning.                                                                                                    |
 | Toggle on-screen keyboard     | `npx @expo/serve-sim software-keyboard`                                                 | Equivalent to I/O → Keyboard → Toggle Software Keyboard (⌘K).                                                                                     |
 | CoreAnimation debug           | `npx @expo/serve-sim ca-debug <option> <on\|off>`                                       | Options: `blended`, `copies`, `misaligned`, `offscreen`, `slow-animations`. See [references/ca-debug.md](references/ca-debug.md).                 |
-| Inject camera feed            | `npx @expo/serve-sim camera <bundle-id> [--file <path>\|--webcam [name]]`               | (Re)launches the app with the camera dylib attached. macOS 14+ only. See [references/camera.md](references/camera.md).                            |
+| Inject camera feed            | `npx @expo/serve-sim camera enable [--file <path>\|--webcam [name]]`                    | Device-wide: all apps on the simulator. No app relaunch. macOS 14+ only. See [references/camera.md](references/camera.md).                        |
 | Hot-swap camera source        | `npx @expo/serve-sim camera switch <placeholder\|webcam\|file> [arg]`                   | No app relaunch.                                                                                                                                  |
 | Manage app permissions        | `npx @expo/serve-sim permissions <grant\|revoke\|reset\|list> <permission> <bundle-id>` | Camera, photos, location, **push notifications**, contacts, etc. See [references/permissions.md](references/permissions.md).                      |
 | Read accessibility tree       | Derive `/ax` from the helper base in `streamUrl`                                        | Returns axe-style JSON. See [references/endpoints.md](references/endpoints.md).                                                                   |

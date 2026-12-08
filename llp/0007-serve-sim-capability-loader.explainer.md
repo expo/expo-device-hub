@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -249,7 +249,10 @@ A capability loaded after the app has already asked a question cannot retract th
 answer the app was given. An app that looks for cameras during launch and is told
 there are none will show no camera, however correctly the dylib loads afterwards.
 
-Two things mitigate this, and neither is perfect:
+For the camera, the session prevents this case: it arms the camera as a default
+capability before apps start, so apps that the session starts carry the injector
+from launch ([LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md)).
+For an app that started earlier, two things mitigate it, and neither is perfect:
 
 - The injector posts `AVCaptureDeviceWasConnectedNotification` once its swizzles
   are installed. That is AVFoundation's hot-plug signal, so an app that watches
@@ -275,6 +278,8 @@ something that reliably removes it:
 
 - The session arms the capability loader before apps launch, even with no capabilities
   enabled. Stopping the camera leaves it armed until session teardown.
+- A one-shot enable of a capability that sessions own keeps those owners, so the
+  capability still ends with its sessions.
 - Re-executed stream helpers carry `SERVE_SIM_STREAM_HELPER=1` and skip arming,
   because they can outlive the session that owns the insert.
 - The process that arms it registers the teardown first, on `exit` and on
@@ -292,26 +297,25 @@ something that reliably removes it:
   longer exists is cleaned up.
 - Live session PIDs are recorded independently of capabilities, so an idle
   session still owns the insert. State updates and teardown share a device lock.
-- Capability records carry the pid that enabled them. A record with no owner
-  (`null`) outlives the command that created it; a record owned by a session is
-  released when that session exits, including its host helper. The insert is
-  removed only when no live session or capability needs it.
+- Capability records list the session pids that own them (`ownerPids`). An empty
+  list, from a one-shot enable, outlives the command that created it. A record
+  owned by sessions is released, with its host helper, when its last owner exits.
+  The insert is removed only when no live session or capability needs it.
 
 For the CLI's boot/install/launch ordering and readiness boundary, see
 [LLP 0011](0011-serve-sim-session-startup.explainer.md) (Draft).
 
-## Not there yet
+## Camera lifecycle
 
-Recorded so the gap between this document and the code is visible rather than
-forgotten:
+The capability loader loads capability code; it does not unload swizzles or control
+camera device availability. The camera owns runtime enable/disable, frame
+liveness, and session interruptions. The cameras stay present once the injector
+loads; Disable stops the feed and, while a session owns the camera, keeps the
+capability record ([LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md)).
+See [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md).
 
-- **The per-launch path inserts the capability dylib alongside the capability loader.**
-  `childLaunchEnv` puts both in `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES`. It should
-  insert the capability loader alone and let it load the capability, so there is one
-  loading path rather than two.
-- `+[AVCaptureDevice defaultDeviceWithMediaType:]` is not swizzled, only the
-  `deviceType:mediaType:position:` form, so an app using the older API sees no
-  camera.
+Camera commands use only the capability loader loading path. They do not insert a
+camera dylib alongside it, change permissions, or restart a process.
 
 ## Startup capabilities
 

@@ -4,6 +4,7 @@
 // delegate; the app delegate never sees them.
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMotion/CoreMotion.h>
 #import <UIKit/UIKit.h>
 
 static void Record(NSString *kind, NSString *detail) {
@@ -302,8 +303,134 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
 
 @end
 
-@interface FixtureSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@interface QueuedFrameRecorder : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(atomic) NSInteger count;
+@end
+
+@implementation QueuedFrameRecorder
+- (void)captureOutput:(AVCaptureOutput *)output
+ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        fromConnection:(AVCaptureConnection *)connection {
+  self.count++;
+  dispatch_async(dispatch_get_main_queue(), ^{ Record(@"queued-sample", @""); });
+}
+@end
+
+@interface PhotoRecorder : NSObject <AVCapturePhotoCaptureDelegate>
+@end
+
+@implementation PhotoRecorder
+- (void)captureOutput:(AVCapturePhotoOutput *)output
+    didCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings *)resolvedSettings {
+  Record(@"photo", @"captured");
+}
+
+- (void)captureOutput:(AVCapturePhotoOutput *)output
+    didFinishProcessingPhoto:(AVCapturePhoto *)photo
+                       error:(NSError *)error {
+  UIImage *image = [UIImage imageWithData:photo.fileDataRepresentation];
+  Record(@"photo", error ? [NSString stringWithFormat:@"processed error=%ld", (long)error.code]
+                         : [NSString stringWithFormat:@"processed %.0fx%.0f", image.size.width, image.size.height]);
+}
+
+- (void)captureOutput:(AVCapturePhotoOutput *)output
+    didFinishCaptureForResolvedSettings:(AVCaptureResolvedPhotoSettings *)resolvedSettings
+                                  error:(NSError *)error {
+  Record(@"photo", [NSString stringWithFormat:@"finished error=%ld", (long)error.code]);
+}
+@end
+
+@interface RunningChangeCounter : NSObject
+@property(nonatomic) int changes;
+@end
+
+@implementation RunningChangeCounter
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary *)change
+                       context:(void *)context {
+  self.changes++;
+}
+@end
+
+static id CameraDeviceDetails(AVCaptureDevice *device) {
+  if (!device) return NSNull.null;
+  // Simulator placeholders can have no ID or type; retain their native metadata.
+  return @{@"id": device.uniqueID ?: NSNull.null, @"type": device.deviceType ?: NSNull.null,
+    @"position": @(device.position), @"video": @([device hasMediaType:AVMediaTypeVideo])};
+}
+
+static NSDictionary<NSString *, AVCaptureDeviceDiscoverySession *> *CameraDiscoverySessions(void) {
+  if (@available(iOS 17.0, *)) {
+    AVCaptureDeviceType wide = AVCaptureDeviceTypeBuiltInWideAngleCamera;
+    AVCaptureDeviceType external = AVCaptureDeviceTypeExternal;
+    AVCaptureDeviceType triple = AVCaptureDeviceTypeBuiltInTripleCamera;
+    NSMutableArray *copiedTypes = [NSMutableArray arrayWithObject:wide];
+    NSDictionary *sessions = @{
+      @"external": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[external] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified],
+      @"triple": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[triple] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified],
+      @"mixed": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[external, triple, wide] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified],
+      @"front": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[wide] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront],
+      @"back": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[wide] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionBack],
+      @"audio": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[wide] mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified],
+      @"microphone": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeMicrophone] mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified],
+      @"copied": [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:copiedTypes mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified],
+    };
+    [copiedTypes setArray:@[external]];
+    return sessions;
+  }
+  return @{};
+}
+
+// Keep sessions created once the cameras appear, so later feed changes show in retained sessions.
+static void RecordCameraDiscovery(void) {
+  __block NSDictionary<NSString *, AVCaptureDeviceDiscoverySession *> *retained;
+  __block NSDictionary *last;
+  [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
+    AVCaptureDevice *wide = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionBack];
+    NSDictionary<NSString *, AVCaptureDeviceDiscoverySession *> *sessions = retained ?: CameraDiscoverySessions();
+    Class fakeDevice = NSClassFromString(@"SimCamFakeDevice");
+    BOOL connected = fakeDevice != Nil && [wide isKindOfClass:fakeDevice];
+    if (connected && !retained) {
+      retained = sessions;
+      Record(@"discovery-retained", connected ? @"connected" : @"disconnected");
+    }
+    NSMutableDictionary *snapshot = [NSMutableDictionary new];
+    for (NSString *name in sessions) {
+      NSMutableArray *devices = [NSMutableArray new];
+      for (AVCaptureDevice *device in sessions[name].devices) [devices addObject:CameraDeviceDetails(device)];
+      snapshot[name] = devices;
+    }
+    snapshot[@"connected"] = @(connected);
+    snapshot[@"defaultBack"] = CameraDeviceDetails(wide);
+    snapshot[@"defaultFront"] = CameraDeviceDetails([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront]);
+    snapshot[@"defaultTriple"] = CameraDeviceDetails([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInTripleCamera mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionBack]);
+    snapshot[@"defaultAudio"] = CameraDeviceDetails([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified]);
+    if (@available(iOS 17.0, *)) snapshot[@"defaultExternal"] = CameraDeviceDetails([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeExternal mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified]);
+    if (![snapshot isEqualToDictionary:last]) {
+      NSData *json = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:NULL];
+      Record(@"discovery", [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+      last = snapshot;
+    }
+  }];
+}
+
+@interface FixtureSceneDelegate : UIResponder <UIWindowSceneDelegate, AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(nonatomic, strong) UIWindow *window;
+@property(nonatomic, strong) AVCaptureSession *session;
+@property(nonatomic, strong) AVCaptureVideoPreviewLayer *preview;
+@property(nonatomic, copy) NSString *lastPixel;
+@property(nonatomic, strong) AVCaptureVideoDataOutput *queuedOutput;
+@property(nonatomic, strong) QueuedFrameRecorder *queuedRecorder;
+@property(nonatomic, strong) dispatch_queue_t queuedFrames;
+@property(nonatomic, strong) RunningChangeCounter *runningChanges;
+@property(nonatomic, strong) AVCaptureVideoDataOutput *stopQueueOutput;
+@property(nonatomic, strong) AVCapturePhotoOutput *photoOutput;
+@property(nonatomic, strong) PhotoRecorder *photoRecorder;
+@property(nonatomic) BOOL photoTaken;
+@property(nonatomic, strong) AVCaptureDeviceInput *currentInput;
+@property(nonatomic) BOOL switchedToFront;
+@property(nonatomic, strong) NSTimer *previewWatchTimer;
 @end
 
 @implementation FixtureSceneDelegate
@@ -328,7 +455,311 @@ static void RecordScroll(NSString *kind, NSDictionary *data) {
   }
   self.window.rootViewController.view.backgroundColor = UIColor.systemGreenColor;
   [self.window makeKeyAndVisible];
+  UIView *root = self.window.rootViewController.view;
+  Record(@"permission", [NSString stringWithFormat:@"%ld", (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]]);
+  if ([arguments containsObject:@"-ServeSimFixtureCameraDiscovery"]) {
+    RecordCameraDiscovery();
+    return;
+  }
+  if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureNativeFirst"]) {
+    [self runNativeFirstSession];
+    return;
+  }
+  if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureOutputOnly"]) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      self.session = [AVCaptureSession new];
+      [self.session addOutput:[AVCaptureVideoDataOutput new]];
+      Record(@"motion-available", [NSString stringWithFormat:@"injected=%d available=%d",
+          NSClassFromString(@"SimCamFakeDevice") != nil, [CMMotionManager new].accelerometerAvailable]);
+    });
+    return;
+  }
+  // The camera is present for every app, but only an app with a camera screen opens it.
+  // Without the flag the fixture stays a plain green app, which other suites read.
+  BOOL openCamera = [arguments containsObject:@"-ServeSimFixtureCamera"];
+  if (openCamera) [self showCameraIn:root];
+  [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureDeviceWasConnectedNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *note) {
+    Record(@"connected", ((AVCaptureDevice *)note.object).uniqueID);
+    if (openCamera && self.session == nil) [self showCameraIn:root];
+  }];
+  // A phone's built-in cameras never disconnect, so a test can assert this stays silent.
+  [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureDeviceWasDisconnectedNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *note) {
+    Record(@"disconnected", ((AVCaptureDevice *)note.object).uniqueID);
+  }];
+  [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureSessionWasInterruptedNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *note) {
+    AVCaptureSession *interrupted = note.object;
+    // An app keeps its session through an interruption and can still ask for a photo.
+    if (self.photoOutput) {
+      [self.photoOutput capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self.photoRecorder];
+      self.photoOutput = nil;
+    }
+    AVCaptureDevice *device = self.currentInput.device;
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureRetainedInputAfterInterruption"]) {
+      NSError *inputErr = nil;
+      AVCaptureDeviceInput *retryInput = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputErr];
+      Record(@"interrupted-input", [NSString stringWithFormat:@"input=%d code=%ld",
+          retryInput != nil, (long)inputErr.code]);
+    }
+    Class fakeDevice = NSClassFromString(@"SimCamFakeDevice");
+    NSUInteger fakes = 0;
+    for (AVCaptureDevice *candidate in [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified].devices)
+      if (fakeDevice && [candidate isKindOfClass:fakeDevice]) fakes++;
+    AVCaptureDevice *legacy = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    Record(@"interrupted", [NSString stringWithFormat:@"reason=%ld running=%d interrupted=%d connected=%d legacy=%d fakes=%lu permission=%ld",
+        (long)[note.userInfo[AVCaptureSessionInterruptionReasonKey] integerValue], interrupted.running,
+        interrupted.interrupted, device.isConnected, fakeDevice && [legacy isKindOfClass:fakeDevice],
+        (unsigned long)fakes, (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]]);
+    self.lastPixel = nil;
+    if (self.queuedFrames) {
+      dispatch_queue_t queue = self.queuedFrames;
+      self.queuedFrames = nil;
+      dispatch_resume(queue);
+      dispatch_async(queue, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{ Record(@"queue-drained", @""); });
+      });
+    }
+  }];
+  [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureSessionInterruptionEndedNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *note) {
+    Record(@"interruption-ended", [NSString stringWithFormat:@"interrupted=%d",
+        ((AVCaptureSession *)note.object).interrupted]);
+  }];
+  // Opening the camera later than the capability loader's load delay, to tell a
+  // capability that arrived late from one that never arrived.
+  if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureCameraLate"]) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self showCameraIn:root]; });
+  }
   RecordURLContexts(connectionOptions.URLContexts);
+}
+
+// Starts the session before the fake camera connects, then counts what observers hear once it joins.
+- (void)runNativeFirstSession {
+  AVCaptureSession *session = [[AVCaptureSession alloc] init];
+  __block int starts = 0;
+  __block int stops = 0;
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  [center addObserverForName:AVCaptureSessionDidStartRunningNotification
+                      object:session
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(__unused NSNotification *note) { starts++; }];
+  [center addObserverForName:AVCaptureSessionDidStopRunningNotification
+                      object:session
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(__unused NSNotification *note) { stops++; }];
+  [center addObserverForName:AVCaptureSessionWasInterruptedNotification
+                      object:session
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(NSNotification *note) {
+    Record(@"native-first-interrupted", [NSString stringWithFormat:@"reason=%ld running=%d interrupted=%d",
+        (long)[note.userInfo[AVCaptureSessionInterruptionReasonKey] integerValue], session.running,
+        session.interrupted]);
+  }];
+  self.runningChanges = [RunningChangeCounter new];
+  [session addObserver:self.runningChanges forKeyPath:@"running" options:0 context:NULL];
+  self.session = session;
+  BOOL earlyOutput = [NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixtureEarlyOutput"];
+  if (earlyOutput) {
+    AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
+    [output setSampleBufferDelegate:self queue:dispatch_get_main_queue()];
+    [session addOutput:output];
+  }
+  [session startRunning];
+  Record(@"native-first-started", @"");
+
+  BOOL (^join)(NSString *) = ^BOOL(NSString *via) {
+    AVCaptureDevice *device =
+        [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                           mediaType:AVMediaTypeVideo
+                                            position:AVCaptureDevicePositionBack];
+    AVCaptureDeviceInput *input = device ? [AVCaptureDeviceInput deviceInputWithDevice:device error:NULL] : nil;
+    if (input == nil) return NO;
+    int startsBefore = starts;
+    int stopsBefore = stops;
+    int changesBefore = self.runningChanges.changes;
+    [session addInput:input];
+    if (!earlyOutput) {
+      [session startRunning];
+      [session stopRunning];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      Record(@"native-first", [NSString stringWithFormat:@"via=%@ starts=%d stops=%d kvo=%d running=%d",
+          via, starts - startsBefore, stops - stopsBefore, self.runningChanges.changes - changesBefore, session.running]);
+    });
+    return YES;
+  };
+  __block BOOL joined = join(@"launch");
+  if (joined) return;
+  [center addObserverForName:AVCaptureDeviceWasConnectedNotification
+                      object:nil
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(__unused NSNotification *note) {
+    if (!joined) joined = join(@"connect");
+  }];
+}
+
+// Records what it saw either way, so a test can assert the feed without
+// looking at a screenshot.
+- (void)showCameraIn:(UIView *)view {
+  NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+  AVCaptureDevicePosition initialPos = [arguments containsObject:@"-ServeSimFixtureCameraFront"]
+      ? AVCaptureDevicePositionFront
+      : AVCaptureDevicePositionBack;
+  AVCaptureDevice *device =
+      [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                         mediaType:AVMediaTypeVideo
+                                          position:initialPos];
+  if (device == nil) {
+    Record(@"camera", @"no device");
+    return;
+  }
+
+  NSError *error = nil;
+  AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
+  AVCaptureSession *session = [[AVCaptureSession alloc] init];
+  if (input == nil || ![session canAddInput:input]) {
+    Record(@"camera", error.localizedDescription ?: @"input refused");
+    return;
+  }
+  [session addInput:input];
+  self.currentInput = input;
+  AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
+  [output setSampleBufferDelegate:self queue:dispatch_get_main_queue()];
+  [session addOutput:output];
+  if ([NSProcessInfo.processInfo.arguments containsObject:@"-ServeSimFixturePhoto"]) {
+    self.photoOutput = [AVCapturePhotoOutput new];
+    self.photoRecorder = [PhotoRecorder new];
+    [session addOutput:self.photoOutput];
+  }
+
+  // Assigning the session goes through setSession:, which is where serve-sim
+  // hooks the preview. layerWithSession: sets it without that.
+  AVCaptureVideoPreviewLayer *preview = [[AVCaptureVideoPreviewLayer alloc] init];
+  preview.session = session;
+  preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
+  preview.frame = view.bounds;
+  [view.layer addSublayer:preview];
+  self.session = session;
+  self.preview = preview;
+  self.lastPixel = nil;
+
+  BOOL keepPreview = [arguments containsObject:@"-ServeSimFixtureKeepPreview"];
+  BOOL watchMirror = [arguments containsObject:@"-ServeSimFixtureMirrorWatch"];
+  if ((keepPreview || watchMirror) && !self.previewWatchTimer) {
+    __block NSString *lastPreviewState = nil;
+    __block NSString *lastMirrorState = nil;
+    __weak FixtureSceneDelegate *weakSelf = self;
+    self.previewWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(__unused NSTimer *timer) {
+      FixtureSceneDelegate *strongSelf = weakSelf;
+      if (!strongSelf || !strongSelf.preview) return;
+      if (keepPreview) {
+        NSString *state = strongSelf.preview.contents ? @"set" : @"nil";
+        if (![state isEqualToString:lastPreviewState]) {
+          lastPreviewState = state;
+          Record(@"preview-state", state);
+        }
+      }
+      if (watchMirror) {
+        BOOL mirrored = strongSelf.preview.transform.m11 < 0.0;
+        NSString *mState = [NSString stringWithFormat:@"mirrored=%d", mirrored ? 1 : 0];
+        if (![mState isEqualToString:lastMirrorState]) {
+          lastMirrorState = mState;
+          Record(@"mirror-state", mState);
+        }
+      }
+    }];
+  }
+
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    [session startRunning];
+  });
+  Record(@"camera", device.localizedName);
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        fromConnection:(AVCaptureConnection *)connection {
+  CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+  CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+  const unsigned char *pixel = (const unsigned char *)CVPixelBufferGetBaseAddress(pixelBuffer)
+      + (CVPixelBufferGetHeight(pixelBuffer) / 2) * CVPixelBufferGetBytesPerRow(pixelBuffer)
+      + (CVPixelBufferGetWidth(pixelBuffer) / 2) * 4;
+  Record(@"sample", @"");
+  NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+  if (self.photoOutput && !self.photoTaken) {
+    self.photoTaken = YES;
+    [self.photoOutput capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self.photoRecorder];
+  }
+  if (!self.queuedOutput && [arguments containsObject:@"-ServeSimFixtureQueuedFrames"]) {
+    self.queuedOutput = [AVCaptureVideoDataOutput new];
+    self.queuedRecorder = [QueuedFrameRecorder new];
+    self.queuedFrames = dispatch_queue_create("fixture.queued-frames", DISPATCH_QUEUE_SERIAL);
+    dispatch_suspend(self.queuedFrames);
+    [self.queuedOutput setSampleBufferDelegate:self.queuedRecorder queue:self.queuedFrames];
+    Record(@"queue-suspended", @"");
+  }
+  if (self.preview.session && [arguments containsObject:@"-ServeSimFixtureMovePreview"]) {
+    AVCaptureVideoPreviewLayer *preview = self.preview;
+    preview.session = nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      Record(@"preview-contents", preview.contents ? @"set" : @"nil");
+    });
+  }
+  if (!self.stopQueueOutput && [arguments containsObject:@"-ServeSimFixtureStopWithQueuedSamples"]) {
+    self.stopQueueOutput = [AVCaptureVideoDataOutput new];
+    QueuedFrameRecorder *recorder = [QueuedFrameRecorder new];
+    dispatch_queue_t queue = dispatch_queue_create("fixture.stop-queue", DISPATCH_QUEUE_SERIAL);
+    dispatch_suspend(queue);
+    [self.stopQueueOutput setSampleBufferDelegate:recorder queue:queue];
+    [self.session addOutput:self.stopQueueOutput];
+    AVCaptureSession *session = self.session;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+      [session stopRunning];
+      dispatch_resume(queue);
+      dispatch_async(queue, ^{
+        NSInteger delivered = recorder.count;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          Record(@"stop-drained", [NSString stringWithFormat:@"%ld", (long)delivered]);
+        });
+      });
+    });
+  }
+  NSString *value = [NSString stringWithFormat:@"%u,%u,%u", pixel[2], pixel[1], pixel[0]];
+  if (![value isEqualToString:self.lastPixel]) {
+    Record(@"frame", value);
+    self.lastPixel = value;
+  }
+  if (!self.switchedToFront && [arguments containsObject:@"-ServeSimFixtureSwitchToFront"] && self.session && self.currentInput) {
+    AVCaptureDevice *front =
+        [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                           mediaType:AVMediaTypeVideo
+                                            position:AVCaptureDevicePositionFront];
+    NSError *switchErr = nil;
+    AVCaptureDeviceInput *frontInput = front ? [AVCaptureDeviceInput deviceInputWithDevice:front error:&switchErr] : nil;
+    if (frontInput) {
+      self.switchedToFront = YES;
+      [self.session beginConfiguration];
+      [self.session removeInput:self.currentInput];
+      [self.session addInput:frontInput];
+      [self.session commitConfiguration];
+      self.currentInput = frontInput;
+      AVCaptureDeviceInput *active = (AVCaptureDeviceInput *)self.session.inputs.firstObject;
+      Record(@"switched-input", [NSString stringWithFormat:@"pos=%ld count=%lu",
+          (long)active.device.position, (unsigned long)self.session.inputs.count]);
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {

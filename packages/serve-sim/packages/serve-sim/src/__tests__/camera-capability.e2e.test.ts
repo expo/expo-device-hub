@@ -1,0 +1,759 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync, spawn } from "child_process";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+
+import { readCameraStatus } from "../camera-helper";
+import { cameraCapability, shmNameForUdid } from "../camera-runtime";
+import {
+  applyDefaultCapabilities,
+  clearLaunchState,
+  armCapabilityLoader,
+  isCapabilityEnabled,
+  releaseCapabilityOwnership,
+  removeCapabilityLoaderSync,
+} from "../capabilities/runtime/manager";
+import { clearRegisteredCapabilities, registerCapability } from "../capabilities";
+import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
+import { useTempStateDir } from "./helpers";
+
+const PKG_DIR = join(import.meta.dir, "../..");
+const CLI = join(PKG_DIR, "dist/serve-sim.js");
+const FIXTURE = join(PKG_DIR, "dist/capability-loader/ServeSimLaunchFixture.app");
+const HELPER = join(PKG_DIR, "dist/simcam/serve-sim-camera-helper");
+const APP = "dev.expo.serve-sim.launch-fixture";
+const SECOND_APP = "dev.expo.serve-sim.camera-second";
+// The fixture opens a camera session only when asked, as an app with a camera screen does.
+const CAMERA = "-ServeSimFixtureCamera";
+const udid = e2eDevice();
+const ready = udid !== null && existsSync(CLI) && existsSync(FIXTURE);
+const scratch = mkdtempSync(join(tmpdir(), "serve-sim-camera-lifecycle-"));
+// The loader env and the helper's shm name are still per simulator: pin a free device.
+const stateDir = useTempStateDir();
+requireE2E("camera lifecycle", ready);
+
+function simctl(args: string[]): string {
+  return execFileSync("xcrun", ["simctl", ...args], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000,
+  });
+}
+function cli(args: string[]): string {
+  // Bun's execFileSync ignores later process.env changes.
+  return execFileSync("node", [CLI, "camera", ...args, "-d", udid!, "--quiet"], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 60_000,
+    env: process.env,
+  });
+}
+// get_app_container blocks for ~0.5s, and waitFor calls lines() twice per poll.
+const containers = new Map<string, string>();
+function lines(app: string, kind: string): string[] {
+  let container = containers.get(app);
+  if (!container) {
+    container = simctl(["get_app_container", udid!, app, "data"]).trim();
+    containers.set(app, container);
+  }
+  const path = join(container, "Documents/launches.tsv");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf-8")
+    .split("\n")
+    .filter((line) => line.startsWith(`${kind}\t`));
+}
+async function waitFor(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (!check() && Date.now() < deadline) await Bun.sleep(100);
+  expect(check()).toBe(true);
+}
+function springboardPid(): string {
+  const entry = simctl(["spawn", udid!, "launchctl", "list"])
+    .split("\n")
+    .find((line) => line.endsWith("\tcom.apple.SpringBoard"));
+  const pid = entry?.split("\t")[0] ?? "";
+  expect(pid).toMatch(/^\d+$/);
+  return pid;
+}
+function image(name: string, red: number, blue: number): string {
+  const bmp = Buffer.alloc(54 + 48);
+  bmp.write("BM");
+  bmp.writeUInt32LE(bmp.length, 2);
+  bmp.writeUInt32LE(54, 10);
+  bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(4, 18);
+  bmp.writeInt32LE(4, 22);
+  bmp.writeUInt16LE(1, 26);
+  bmp.writeUInt16LE(24, 28);
+  bmp.writeUInt32LE(48, 34);
+  for (let i = 54; i < bmp.length; i += 3) {
+    bmp[i] = blue;
+    bmp[i + 2] = red;
+  }
+  const path = join(scratch, name);
+  writeFileSync(path, bmp);
+  return path;
+}
+const red = image("red.bmp", 255, 0);
+const blue = image("blue.bmp", 0, 255);
+
+beforeAll(async () => {
+  if (!ready) return;
+  cli(["disable"]);
+  removeCapabilityLoaderSync(udid!);
+  clearLaunchState(udid!);
+  const second = join(scratch, "Second.app");
+  cpSync(FIXTURE, second, { recursive: true });
+  execFileSync("plutil", [
+    "-replace",
+    "CFBundleIdentifier",
+    "-string",
+    SECOND_APP,
+    join(second, "Info.plist"),
+  ]);
+  execFileSync("codesign", ["--force", "--sign", "-", second], { stdio: "ignore" });
+  for (const [app, bundle] of [
+    [APP, FIXTURE],
+    [SECOND_APP, second],
+  ]) {
+    try {
+      simctl(["uninstall", udid!, app!]);
+    } catch {}
+    simctl(["install", udid!, bundle!]);
+  }
+  await armCapabilityLoader(udid!);
+}, 120_000);
+
+afterAll(() => {
+  try {
+    if (ready) {
+      try {
+        cli(["disable"]);
+      } finally {
+        removeCapabilityLoaderSync(udid!);
+        clearLaunchState(udid!);
+      }
+      for (const app of [APP, SECOND_APP]) {
+        try {
+          simctl(["uninstall", udid!, app]);
+        } catch {}
+      }
+      expect(readInsert(udid!)).toBe("");
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    stateDir.restore();
+  }
+}, 120_000);
+
+describe.skipIf(!ready)("device-wide camera lifecycle", () => {
+  test("enable from the home screen leaves SpringBoard and permissions alone", async () => {
+    const pid = springboardPid();
+    cli(["enable", "--file", red]);
+    await Bun.sleep(1000);
+    expect(springboardPid()).toBe(pid);
+    expect(isCapabilityEnabled(udid!, "camera")).toBe(true);
+    cli(["disable"]);
+    expect(readInsert(udid!)).toContain("libServeSimCapabilityLoader.dylib");
+  }, 30_000);
+
+  test("discovery keeps the cameras through disable and enable, and honors filters", async () => {
+    type Device = { id: string | null; type: string | null; position: number; video: boolean };
+    type Snapshot = { connected: boolean } & Record<string, Device[] | Device | boolean | null>;
+    const wide = "AVCaptureDeviceTypeBuiltInWideAngleCamera";
+    const snapshots = () =>
+      lines(APP, "discovery")
+        .slice(before)
+        .map((line) => JSON.parse(line.split("\t")[2]!) as Snapshot);
+    cli(["disable"]);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const before = lines(APP, "discovery").length;
+    try {
+      simctl(["launch", udid!, APP, "-ServeSimFixtureCameraDiscovery"]);
+      await waitFor(() => snapshots().length > 0);
+      // No session armed the camera before this launch, so the app starts with the stock simulator's devices.
+      const native = snapshots().at(-1)!;
+      expect(native.connected).toBe(false);
+      const starts = lines(APP, "start");
+      cli(["enable", "--file", red]);
+      await waitFor(() => snapshots().at(-1)?.connected === true);
+      const present = snapshots().at(-1)!;
+      for (const name of [
+        "external",
+        "triple",
+        "audio",
+        "microphone",
+        "defaultExternal",
+        "defaultTriple",
+        "defaultAudio",
+      ]) {
+        expect(present[name]).toEqual(native[name]);
+      }
+      for (const [name, positions] of [
+        ["mixed", [1, 2]],
+        ["copied", [1, 2]],
+        ["front", [2]],
+        ["back", [1]],
+      ] as const) {
+        const original = native[name] as Device[];
+        const devices = present[name] as Device[];
+        for (const device of original) expect(devices).toContainEqual(device);
+        const added = devices.filter((device) => !original.some(({ id }) => device.id === id));
+        expect(added.map(({ position }) => position).sort()).toEqual([...positions]);
+        for (const device of added) expect(device).toMatchObject({ type: wide, video: true });
+      }
+      expect(present.defaultBack).toMatchObject({ type: wide, position: 1, video: true });
+      expect(present.defaultFront).toMatchObject({ type: wide, position: 2, video: true });
+      expect(lines(APP, "discovery-retained").at(-1)).toEndWith("\tconnected");
+      // A phone's cameras stay listed while no feed is available.
+      const count = snapshots().length;
+      cli(["disable"]);
+      await Bun.sleep(1000);
+      expect(snapshots().length).toBe(count);
+      cli(["enable", "--file", blue]);
+      await Bun.sleep(1000);
+      expect(snapshots().at(-1)).toEqual(present);
+      expect(lines(APP, "start")).toEqual(starts);
+    } finally {
+      cli(["disable"]);
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+    }
+  }, 90_000);
+
+  test("a session arms the camera, so an app that opens it at launch follows a later enable", async () => {
+    cli(["disable"]);
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    registerCapability(cameraCapability);
+    try {
+      expect(await applyDefaultCapabilities(udid!, null)).toContain("camera");
+      const frames = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, CAMERA]);
+      // The placeholder feed reaches the camera the app opened at launch.
+      await waitFor(() => lines(APP, "frame").length > frames);
+      expect(lines(APP, "camera").at(-1)).toEndWith("Simulated Camera Back (serve-sim)");
+      const starts = lines(APP, "start");
+      const red0 = lines(APP, "frame").length;
+      cli(["enable", "--file", red]);
+      await waitFor(
+        () => lines(APP, "frame").length > red0 && lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      // The session keeps the camera, so disable only stops the feed.
+      const interrupted = lines(APP, "interrupted").length;
+      cli(["disable"]);
+      expect(isCapabilityEnabled(udid!, "camera")).toBe(true);
+      await waitFor(() => lines(APP, "interrupted").length > interrupted);
+      const blue0 = lines(APP, "frame").length;
+      cli(["enable", "--file", blue]);
+      await waitFor(
+        () => lines(APP, "frame").length > blue0 && lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+      expect(lines(APP, "start")).toEqual(starts);
+    } finally {
+      await releaseCapabilityOwnership(udid!, "camera", process.pid);
+      clearRegisteredCapabilities();
+      cli(["disable"]);
+      try {
+        simctl(["terminate", udid!, APP]);
+      } catch {}
+    }
+  }, 90_000);
+
+  test("two running apps keep their cameras through disable and follow a new image without relaunching", async () => {
+    for (const app of [APP, SECOND_APP]) {
+      simctl(["launch", udid!, app, CAMERA]);
+      await waitFor(() => lines(app, "camera").some((line) => line.endsWith("no device")));
+    }
+    const starts = [APP, SECOND_APP].map((app) => lines(app, "start"));
+    const permissions = [APP, SECOND_APP].map((app) => lines(app, "permission")[0]!.split("\t")[2]);
+    const springboard = springboardPid();
+    const ended = [APP, SECOND_APP].map((app) => lines(app, "interruption-ended").length);
+    for (const [source, expected] of [
+      [red, "255,0,0"],
+      [blue, "0,0,255"],
+      [red, "255,0,0"],
+    ]) {
+      const before = [APP, SECOND_APP].map((app) => lines(app, "frame").length);
+      cli(["enable", "--file", source!]);
+      for (const [i, app] of [APP, SECOND_APP].entries()) {
+        simctl(["launch", udid!, app, CAMERA]);
+        await waitFor(
+          () =>
+            lines(app, "frame").length > before[i]! &&
+            lines(app, "frame").at(-1)!.endsWith(expected!),
+        );
+        expect(lines(app, "frame").at(-1)).toEndWith(expected!);
+        expect(lines(app, "start")).toEqual(starts[i]!);
+      }
+      const interrupted = [APP, SECOND_APP].map((app) => lines(app, "interrupted").length);
+      cli(["disable"]);
+      for (const [i, app] of [APP, SECOND_APP].entries()) {
+        simctl(["launch", udid!, app, CAMERA]);
+        await waitFor(() => lines(app, "interrupted").length > interrupted[i]!);
+        // Reason 3 is AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient.
+        expect(lines(app, "interrupted").at(-1)).toEndWith(
+          `reason=3 running=1 interrupted=1 connected=1 legacy=1 fakes=2 permission=${permissions[i]}`,
+        );
+        expect(lines(app, "disconnected")).toEqual([]);
+        expect(lines(app, "start")).toEqual(starts[i]!);
+        const samples = lines(app, "sample").length;
+        await Bun.sleep(400);
+        expect(lines(app, "sample").length).toBe(samples);
+      }
+      expect(springboardPid()).toBe(springboard);
+      expect(readInsert(udid!)).toContain("libServeSimCapabilityLoader.dylib");
+    }
+    // The second and third enables end the interruptions that the first two disables started.
+    for (const [i, app] of [APP, SECOND_APP].entries()) {
+      expect(lines(app, "interruption-ended").length).toBe(ended[i]! + 2);
+    }
+  }, 180_000);
+  test("a session started before the fake camera connects announces one start and one stop once it joins", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["disable"]);
+    const started = lines(APP, "native-first-started").length;
+    const before = lines(APP, "native-first").length;
+    simctl(["launch", udid!, APP, "-ServeSimFixtureNativeFirst"]);
+    await waitFor(() => lines(APP, "native-first-started").length > started);
+    cli(["enable", "--file", red]);
+    await waitFor(() => lines(APP, "native-first").length > before);
+    expect(lines(APP, "native-first").at(-1)).toEndWith(
+      "via=connect starts=1 stops=1 kvo=2 running=0",
+    );
+    cli(["disable"]);
+  }, 60_000);
+  test("an app leaves a helper that died unreaped and follows its replacement", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    const enabled = cli(["enable", "--file", red]).match(/helper pid: (\d+)|"helperPid":(\d+)/);
+    expect(enabled).not.toBeNull();
+    simctl(["launch", udid!, APP, CAMERA]);
+    await waitFor(() => lines(APP, "frame").at(-1)?.endsWith("255,0,0") ?? false);
+    const first = Number(enabled![1] ?? enabled![2]);
+    process.kill(first, "SIGTERM");
+    // A helper that exits after its replacement starts unlinks the replacement's shm name.
+    await waitFor(() => {
+      try {
+        process.kill(first, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    // sleep never reaps, so the helper it inherits stays a zombie after it dies.
+    const parent = spawn(
+      "/bin/sh",
+      [
+        "-c",
+        '"$0" --shm "$1" --socket "$2" --source image --arg "$3" >/dev/null 2>&1 & echo $!; exec sleep 120',
+        HELPER,
+        shmNameForUdid(udid!),
+        join(scratch, "unreaped.sock"),
+        blue,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    let pid = 0;
+    try {
+      pid = Number(
+        await new Promise<string>((resolve) =>
+          parent.stdout!.once("data", (d) => resolve(String(d).split("\n")[0]!)),
+        ),
+      );
+      await waitFor(() => lines(APP, "frame").at(-1)!.endsWith("0,0,255"));
+      const interrupted = lines(APP, "interrupted").length;
+      process.kill(pid, "SIGKILL");
+      await waitFor(() => lines(APP, "interrupted").length > interrupted);
+      cli(["enable", "--file", red]);
+      await waitFor(() => lines(APP, "frame").at(-1)!.endsWith("255,0,0"));
+    } finally {
+      // SIGKILL, so a helper left running by a failed run cannot unlink another helper's shm.
+      if (pid)
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      parent.kill();
+      cli(["disable"]);
+    }
+  }, 90_000);
+  test("an output added before the camera connects gets frames and interruptions once the camera joins", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["disable"]);
+    try {
+      const started = lines(APP, "native-first-started").length;
+      const frames = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureNativeFirst", "-ServeSimFixtureEarlyOutput"]);
+      await waitFor(() => lines(APP, "native-first-started").length > started);
+      cli(["enable", "--file", red]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > frames && lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      // The session never called startRunning after the camera joined, but it still hears the feed stop.
+      const interrupted = lines(APP, "native-first-interrupted").length;
+      cli(["disable"]);
+      await waitFor(() => lines(APP, "native-first-interrupted").length > interrupted);
+      // Reason 3 is AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient.
+      expect(lines(APP, "native-first-interrupted").at(-1)).toEndWith(
+        "reason=3 running=1 interrupted=1",
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a preview layer moved off the camera session stops showing its frames", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "preview-contents").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureMovePreview"]);
+      await waitFor(() => lines(APP, "preview-contents").length > before);
+      expect(lines(APP, "preview-contents").at(-1)).toEndWith("\tnil");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("samples queued before a session stops are not delivered after it", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "stop-drained").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureStopWithQueuedSamples"]);
+      await waitFor(() => lines(APP, "stop-drained").length > before);
+      expect(lines(APP, "stop-drained").at(-1)).toEndWith("\t0");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a session without an input does not get fake motion", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "motion-available").length;
+      simctl(["launch", udid!, APP, "-ServeSimFixtureOutputOnly"]);
+      await waitFor(() => lines(APP, "motion-available").length > before);
+      expect(lines(APP, "motion-available").at(-1)).toEndWith("\tinjected=1 available=0");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a session enabling the camera without a source keeps the current feed", async () => {
+    try {
+      cli(["enable", "--file", red]);
+      await cameraCapability.setEnabled({
+        udid: udid!,
+        bundleId: null,
+        options: {},
+        enabled: true,
+      });
+      expect((await readCameraStatus(udid!)).source).toBe("image");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a session enabling the camera without a source restores a feed a failed switch emptied", async () => {
+    try {
+      cli(["enable", "--file", red]);
+      expect(() => cli(["switch", "webcam", "serve-sim-missing-camera"])).toThrow();
+      expect((await readCameraStatus(udid!)).source).toBe("none");
+      await cameraCapability.setEnabled({
+        udid: udid!,
+        bundleId: null,
+        options: {},
+        enabled: true,
+      });
+      expect((await readCameraStatus(udid!)).source).toBe("placeholder");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a legacy bundle-id argument enables the camera", () => {
+    try {
+      cli(["dev.example.legacy", "--file", red]);
+      expect(isCapabilityEnabled(udid!, "camera")).toBe(true);
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+  test("a legacy bundle-id argument with --webcam fails and enables nothing", () => {
+    cli(["disable"]);
+    expect(() => cli(["dev.example.legacy", "--webcam"])).toThrow();
+    expect(isCapabilityEnabled(udid!, "camera")).toBe(false);
+  }, 60_000);
+  test("an unknown word or a bare file name does not enable the camera", () => {
+    cli(["disable"]);
+    expect(() => cli(["enabel", "--file", red])).toThrow();
+    expect(() => cli(["red.png"])).toThrow();
+    expect(isCapabilityEnabled(udid!, "camera")).toBe(false);
+  }, 60_000);
+  test("queued cached frames do not arrive after the feed stops", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const suspended = lines(APP, "queue-suspended").length;
+    const drained = lines(APP, "queue-drained").length;
+    const samples = lines(APP, "queued-sample").length;
+    simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureQueuedFrames"]);
+    await waitFor(() => lines(APP, "queue-suspended").length > suspended);
+    cli(["disable"]);
+    await waitFor(() => lines(APP, "queue-drained").length > drained);
+    expect(lines(APP, "queued-sample").length).toBe(samples);
+  }, 60_000);
+  test("a photo is delivered with a feed and reports an interruption after disable", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    const before = lines(APP, "photo").length;
+    const steps = () =>
+      lines(APP, "photo")
+        .slice(before)
+        .map((line) => line.split("\t")[2]);
+    try {
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixturePhoto"]);
+      await waitFor(() => steps().length >= 3);
+      const [captured, processed, finished] = steps();
+      expect([captured, finished]).toEqual(["captured", "finished error=0"]);
+      expect(processed).toMatch(/^processed \d+x\d+$/);
+      expect(processed).not.toBe("processed 1x1");
+    } finally {
+      cli(["disable"]);
+    }
+    await waitFor(() => steps().length >= 6);
+    expect(steps().slice(3)).toEqual([
+      "captured",
+      "processed error=-11818",
+      "finished error=-11818",
+    ]);
+  }, 60_000);
+
+  test("a retained fake device still creates an AVCaptureDeviceInput after disable", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const before = lines(APP, "interrupted-input").length;
+      const framesBefore = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureRetainedInputAfterInterruption"]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > framesBefore &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      cli(["disable"]);
+      await waitFor(() => lines(APP, "interrupted-input").length > before);
+      expect(lines(APP, "interrupted-input").at(-1)).toEndWith("\tinput=1 code=0");
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+
+  test("camera switch hot-swaps the feed without disconnecting or restarting the app", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const framesBefore = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, CAMERA]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > framesBefore &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+      const starts = lines(APP, "start");
+      const disconnectedCount = lines(APP, "disconnected").length;
+      const connectedCount = lines(APP, "connected").length;
+      const interruptedCount = lines(APP, "interrupted").length;
+
+      const beforeBlue = lines(APP, "frame").length;
+      cli(["switch", "file", blue]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > beforeBlue &&
+          lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+
+      const beforeRed = lines(APP, "frame").length;
+      cli(["switch", "file", red]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > beforeRed && lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+
+      expect(lines(APP, "disconnected").length).toBe(disconnectedCount);
+      expect(lines(APP, "connected").length).toBe(connectedCount);
+      expect(lines(APP, "interrupted").length).toBe(interruptedCount);
+      expect(lines(APP, "start")).toEqual(starts);
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+
+  test("an active preview layer clears its contents on disable and resumes frames on enable", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const stateBefore = lines(APP, "preview-state").length;
+      const framesBefore = lines(APP, "frame").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureKeepPreview"]);
+      await waitFor(
+        () =>
+          lines(APP, "preview-state").length > stateBefore &&
+          lines(APP, "preview-state").at(-1)!.endsWith("\tset") &&
+          lines(APP, "frame").length > framesBefore &&
+          lines(APP, "frame").at(-1)!.endsWith("255,0,0"),
+      );
+
+      const beforeDisable = lines(APP, "preview-state").length;
+      cli(["disable"]);
+      await waitFor(
+        () =>
+          lines(APP, "preview-state").length > beforeDisable &&
+          lines(APP, "preview-state").at(-1)!.endsWith("\tnil"),
+      );
+
+      const beforeReconnect = lines(APP, "preview-state").length;
+      const framesBeforeReconnect = lines(APP, "frame").length;
+      cli(["enable", "--file", blue]);
+      await waitFor(
+        () =>
+          lines(APP, "preview-state").length > beforeReconnect &&
+          lines(APP, "preview-state").at(-1)!.endsWith("\tset") &&
+          lines(APP, "frame").length > framesBeforeReconnect &&
+          lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+
+  test("camera mirror updates preview mirroring live for back and front cameras", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red, "--mirror", "auto"]);
+    try {
+      // Back camera under auto: not mirrored (0), then on (1), off (0), on (1), auto (0).
+      let before = lines(APP, "mirror-state").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureMirrorWatch"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "on"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "off"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "on"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "auto"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      // Front camera under auto: mirrored (1), then off (0), then auto (1).
+      simctl(["terminate", udid!, APP]);
+      before = lines(APP, "mirror-state").length;
+      simctl([
+        "launch",
+        udid!,
+        APP,
+        CAMERA,
+        "-ServeSimFixtureCameraFront",
+        "-ServeSimFixtureMirrorWatch",
+      ]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "off"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=0"),
+      );
+
+      before = lines(APP, "mirror-state").length;
+      cli(["mirror", "auto"]);
+      await waitFor(
+        () =>
+          lines(APP, "mirror-state").length > before &&
+          lines(APP, "mirror-state").at(-1)!.endsWith("\tmirrored=1"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 90_000);
+
+  test("switching a running session from back to front camera keeps delivering frames", async () => {
+    try {
+      simctl(["terminate", udid!, APP]);
+    } catch {}
+    cli(["enable", "--file", red]);
+    try {
+      const switchedBefore = lines(APP, "switched-input").length;
+      simctl(["launch", udid!, APP, CAMERA, "-ServeSimFixtureSwitchToFront"]);
+      await waitFor(() => lines(APP, "switched-input").length > switchedBefore);
+      // 2 == AVCaptureDevicePositionFront
+      expect(lines(APP, "switched-input").at(-1)).toEndWith("\tpos=2 count=1");
+
+      const framesBeforeBlue = lines(APP, "frame").length;
+      cli(["switch", "file", blue]);
+      await waitFor(
+        () =>
+          lines(APP, "frame").length > framesBeforeBlue &&
+          lines(APP, "frame").at(-1)!.endsWith("0,0,255"),
+      );
+    } finally {
+      cli(["disable"]);
+    }
+  }, 60_000);
+});
