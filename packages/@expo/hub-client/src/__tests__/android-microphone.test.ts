@@ -68,6 +68,14 @@ describe("Android microphone status contract", () => {
     expect(parsed?.status.stream).toBe("waiting");
   });
 
+  test("keeps a paused call", () => {
+    const parsed = parseAndroidMicrophoneStatus({
+      ok: true,
+      microphone: { ...silence, stream: "paused" },
+    });
+    expect(parsed?.status.stream).toBe("paused");
+  });
+
   test("reports a physical device as unsupported", () => {
     const parsed = parseAndroidMicrophoneStatus({
       ok: true,
@@ -86,7 +94,7 @@ describe("Android microphone status contract", () => {
     reject({ ok: true });
     reject({ ok: true, microphone: [] });
     reject({ ok: true, microphone: { ...silence, supported: "yes" } });
-    reject({ ok: true, microphone: { ...silence, stream: "paused" } });
+    reject({ ok: true, microphone: { ...silence, stream: "recording" } });
     reject({ ok: true, microphone: { ...silence, source: null } });
     reject({ ok: true, microphone: { ...silence, source: { kind: "host" } } });
     reject({

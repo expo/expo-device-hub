@@ -18,6 +18,7 @@ const STREAM_STATES: readonly DeviceMicrophoneStreamState[] = [
   "waiting",
   "starting",
   "streaming",
+  "paused",
 ];
 
 function parseSource(payload: unknown): DeviceMicrophoneSource | null {

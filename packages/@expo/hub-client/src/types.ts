@@ -352,9 +352,10 @@ export interface DeviceCameraStatus {
 
 /**
  * The state of the backend's audio call into the emulator. `waiting` means no app records yet,
- * `starting` means the call opens, and `streaming` means the app receives the source.
+ * `starting` means the call opens, `streaming` means the app receives the source, and `paused`
+ * means the call stays open but the app stopped recording, so no audio flows.
  */
-export type DeviceMicrophoneStreamState = "idle" | "waiting" | "starting" | "streaming";
+export type DeviceMicrophoneStreamState = "idle" | "waiting" | "starting" | "streaming" | "paused";
 
 /** What an Android emulator's microphone plays. */
 export type DeviceMicrophoneSource =
