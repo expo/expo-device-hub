@@ -52,8 +52,9 @@ export function isSupportedAppleDevice(device: Pick<AppleDevice, "deviceTypeIden
 }
 
 /**
- * Hub supports Pixel phones (including foldables), Pixel Tablet, and the SDK's
- * Small/Medium Phone and Small/Medium Tablet profiles.
+ * Hub supports Pixel phones (including foldables), Pixel Tablet, the SDK's
+ * Small/Medium Phone and Small/Medium Tablet profiles, and user-made Samsung
+ * Galaxy Z Fold profiles.
  */
 export function isSupportedAndroidDeviceProfile(
   profile: Pick<AndroidDeviceProfile, "id" | "name" | "tag">,
@@ -86,7 +87,10 @@ function isSupportedAndroidProfile(...candidates: Array<string | undefined>): bo
     const genericPhoneOrTablet = /^(?:small|medium) (?:phone|tablet)(?: \(generic\))?$/.test(
       normalized,
     );
-    return pixelPhone || pixelTablet || genericPhoneOrTablet;
+    // Samsung ships Galaxy Z Fold skins but no profiles, so the user names the profile and
+    // its manufacturer: match the model name and any OEM suffix.
+    const galaxyZFold = /^(?:samsung )?galaxy z fold ?\d+(?: \([^)]*\))?$/.test(normalized);
+    return pixelPhone || pixelTablet || genericPhoneOrTablet || galaxyZFold;
   });
 }
 

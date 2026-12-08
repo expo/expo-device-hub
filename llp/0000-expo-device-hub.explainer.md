@@ -6,7 +6,7 @@
 **Role:** Root
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-10-02
-**Revised:** 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
+**Revised:** 2026-12-07 (Samsung Galaxy Z Fold profiles, Claude Code); 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
 
 ## Summary
 
@@ -246,9 +246,10 @@ The same predicate classifies existing AVDs and new-device choices. It
 supports Pixel phones, including the original Pixel Fold and Pixel Pro Fold
 generations, Pixel Tablet (`pixel_tablet`), and the generic SDK `small_phone`
 (Small Phone), `medium_phone` (Medium Phone), `small_tablet` (Small Tablet) and
-`medium_tablet` (Medium Tablet) profiles. Pixel C, other tablets (Nexus tablets,
-`7in WSVGA (Tablet)`, `10.1in WXGA (Tablet)`), desktop, resizable, watches, TVs,
-automotive, generic foldables and other unrelated profiles stay outside the
+`medium_tablet` (Medium Tablet) profiles, and Samsung Galaxy Z Fold profiles
+(see below). Pixel C, other tablets (Nexus tablets, `7in WSVGA (Tablet)`,
+`10.1in WXGA (Tablet)`), desktop, resizable, watches, TVs, automotive, generic
+foldables, other Samsung profiles and other unrelated profiles stay outside the
 supported set. Physical Android devices remain allowed. Existing AVDs use
 `hw.device.name`, then avdmanager's `Device` metadata (including its OEM
 suffix); only an AVD without either falls back to its name. [observed: Hub
@@ -284,6 +285,30 @@ Tools 20.0 it is not offered. An existing `small_tablet` AVD (for example one
 made in Android Studio) is classified as supported either way. The tests pass
 the profiles in directly: they cover classification, not SDK discovery.
 [observed: Hub `src/server/sim-options.ts` `listNewDeviceOptions`]
+
+Samsung publishes Galaxy Z Fold emulator skins, not hardware profiles, so a
+Galaxy Z Fold AVD always uses a profile that its user made, in
+`~/.android/devices.xml` or with Android Studio's New Hardware Profile. The user
+picks the id, the name and the manufacturer, so the predicate matches the model
+name (`galaxy z fold` and a generation number, with an optional `samsung`
+prefix) with any OEM suffix. Galaxy Z Flip, Galaxy Z TriFold and other Samsung
+profiles stay outside the set. [observed: Samsung Developer
+`galaxy-emulator-skin/guide.html`, 2026-12-07]
+
+A `galaxy_z_fold8` profile was run in Hub on 2026-12-07: a 2448 × 1848 inner
+display, a 1248 × 1972 cover region and one hinge, from Samsung's published
+Galaxy Z Fold8 sizes, on Android Emulator 37.3.10 with the Android 37
+`google_apis` image. The stream, the Fold pose and Hinge angle controls, and the
+switch to the cover stream when folded worked as on `pixel_10_pro_fold`. The
+emulator ships fold device states (CLOSED, HALF_OPENED, OPENED) only for
+`pixel_10_pro_fold`, so the Galaxy profile first booted with one `DEFAULT`
+state: at 0° Android kept the inner display, while serve-emu reported the closed
+pose from the angle. For the fold test, the emulator's `pixel_10_pro_fold`
+`device_state_configuration.xml` and `display_layout_configuration.xml` were
+copied into the guest's `/data/system/devicestate/` and
+`/data/system/displayconfig/`, which needs a rootable image. [observed: local
+run; emulator `resources/skins/android-36/data/misc/pixel_10_pro_fold/`;
+ServeEmu `src/fold.ts` `readFoldState`]
 
 ### Hub toolbar
 

@@ -22,6 +22,8 @@ const phones = [
   ["pixel_tablet", "Pixel Tablet"],
   ["small_tablet", "Small Tablet"],
   ["medium_tablet", "Medium Tablet"],
+  // Not an SDK profile: Samsung ships only a skin, so this is a profile from ~/.android/devices.xml.
+  ["galaxy_z_fold8", "Galaxy Z Fold8"],
 ] as const;
 const profiles: AndroidDeviceProfile[] = [
   ...phones.map(([id, name]) => ({ id, name, index: null, oem: null, tag: null })),
