@@ -379,11 +379,13 @@ export class MicInjector {
       if (!isRecording()) {
         // LLP 0026 (Android) — realtime packets that nothing reads corrupt the next recording.
         paused = true;
+        this.#state = "paused";
         await waitForResume(signal);
         continue;
       }
       if (paused) {
         paused = false;
+        this.#state = "streaming";
         startedAt = this.#now();
         sentMs = 0;
       }
