@@ -1209,7 +1209,7 @@ test("a confirmed dead boot can be enrolled again without deleting unrelated fil
       dylib: "/unrelated/clipboard.dylib",
       scope: "allApps",
       loadPhase: "deferred",
-      ownerPid: null,
+      ownerPids: [],
       bundleId: null,
     };
     writeLaunchState(udid, old);

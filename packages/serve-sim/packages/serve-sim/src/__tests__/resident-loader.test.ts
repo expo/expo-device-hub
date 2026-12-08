@@ -41,7 +41,7 @@ function enrollment(): RecordedCapability {
     scope: "allProcesses",
     loadPhase: "startup",
     bundleId: null,
-    ownerPid: null,
+    ownerPids: [],
     resident: { boot: { pid: 123, startedAt: "1720000000:123456" }, warmupPolicy: "passthrough" },
   };
 }
@@ -121,7 +121,7 @@ test("session release retains enrollment and its startup config record for later
         name: "camera",
         scope: "userApps",
         resident: undefined,
-        ownerPid: process.pid,
+        ownerPids: [process.pid],
       },
     },
   });
@@ -199,7 +199,7 @@ test("ordinary config publication preserves the resident record unchanged", () =
     scope: "userApps",
     dylib: "/camera.dylib",
     bundleId: null,
-    ownerPid: process.pid,
+    ownerPids: [process.pid],
   };
   writeLaunchState(udid, { ...current, capabilities: { ...current.capabilities, camera } });
   const contents = formatCapabilityConfig(readLaunchState(udid)!.capabilities);
@@ -296,7 +296,7 @@ test("capability health accepts the boot's pinned resident loader", async () => 
     scope: "userApps",
     loadPhase: "startup",
     dylib: "/capture.dylib",
-    ownerPid: process.pid,
+    ownerPids: [process.pid],
     bundleId: null,
   };
   writeLaunchState(udid, {

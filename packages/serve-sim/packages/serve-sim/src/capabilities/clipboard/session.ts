@@ -4,6 +4,7 @@ import {
   isCapabilityEnabled,
   readLaunchState,
   rearmCapabilityLoader,
+  releaseCapabilityOwnership,
   releaseSession,
   releaseSessionSync,
 } from "../runtime/manager";
@@ -22,7 +23,7 @@ function ownedByThisProcess(udid: string): boolean {
   const state = readLaunchState(udid);
   return (
     !!state &&
-    (Object.values(state.capabilities).some(({ ownerPid }) => ownerPid === process.pid) ||
+    (Object.values(state.capabilities).some(({ ownerPids }) => ownerPids.includes(process.pid)) ||
       (state.sessionPids ?? []).includes(process.pid))
   );
 }
@@ -64,6 +65,7 @@ const backend: CapabilitySessionBackend = {
   ownerPid: process.pid,
   configure: (udid, definition, enabled) =>
     configureCapability(udid, definition, { enabled, relaunch: false }),
+  releaseOwnership: (udid, name) => releaseCapabilityOwnership(udid, name, process.pid),
   isEnabled: isCapabilityEnabled,
   isArmed: isCapabilityArmed,
   readState: readLaunchState,

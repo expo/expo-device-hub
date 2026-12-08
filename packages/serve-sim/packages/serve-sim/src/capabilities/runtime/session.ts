@@ -3,10 +3,12 @@ import type { CapabilityDefinition } from "./capability";
 export interface CapabilitySessionBackend {
   readonly ownerPid: number;
   configure(udid: string, definition: CapabilityDefinition, enabled: boolean): Promise<void>;
+  /** Drop this owner's share; the capability stays while another session still owns it. */
+  releaseOwnership(udid: string, name: string): Promise<void>;
   isEnabled(udid: string, name: string): boolean;
   isArmed(udid: string, name: string): Promise<boolean>;
   readState(udid: string): {
-    capabilities: Record<string, { ownerPid: number | null }>;
+    capabilities: Record<string, { ownerPids: number[] }>;
   } | null;
   rearm(udid: string): Promise<void>;
   release(udid: string): Promise<void>;
@@ -91,12 +93,9 @@ export function createCapabilitySession(
       await Promise.allSettled([...devices.values()].map(({ work }) => work));
       const results = await Promise.allSettled(
         [...initializedHere].map(async (udid) => {
-          const record = backend.readState(udid)?.capabilities[definition.name];
-          if (record?.ownerPid === backend.ownerPid) {
-            await backend.configure(udid, definition, false);
-          }
+          await backend.releaseOwnership(udid, definition.name);
           const remaining = Object.values(backend.readState(udid)?.capabilities ?? {});
-          if (!remaining.some(({ ownerPid }) => ownerPid === backend.ownerPid)) {
+          if (!remaining.some(({ ownerPids }) => ownerPids.includes(backend.ownerPid))) {
             await backend.release(udid);
           }
           initializedHere.delete(udid);
