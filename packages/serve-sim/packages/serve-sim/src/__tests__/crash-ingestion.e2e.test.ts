@@ -19,7 +19,7 @@ import { parseCrashReport } from "../crash/report";
 import type { CrashMeta } from "../crash/runtime";
 import type { CrashSummary } from "../crash/store";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
-import { freePortAsync } from "./helpers";
+import { freePortAsync, stopServer } from "./helpers";
 
 const APP_NAME = "ServeSimCrashFixture";
 const BUNDLE_ID = "dev.expo.serve-sim.crash-fixture";
@@ -117,8 +117,8 @@ describe.skipIf(!ready)("crash ingestion (real app, OS report, and seeded recurr
     );
   }, 120_000);
 
-  afterAll(() => {
-    server?.kill("SIGKILL");
+  afterAll(async () => {
+    await stopServer(server);
     spawnSync("xcrun", ["simctl", "uninstall", udid!, BUNDLE_ID], { stdio: "ignore" });
     for (const path of seededReports) rmSync(path, { force: true });
     for (const dir of [REPORTS_DIR, join(REPORTS_DIR, "Retired")]) {
@@ -137,7 +137,7 @@ describe.skipIf(!ready)("crash ingestion (real app, OS report, and seeded recurr
       }
     }
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-  });
+  }, 60_000);
 
   test("ingests an OS-written crash and groups a seeded recurrence", async () => {
     // Reading once starts the real DiagnosticReports watcher before the app exits.

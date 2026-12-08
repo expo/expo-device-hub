@@ -6,7 +6,7 @@ import { connect } from "net";
 import { join } from "path";
 import WebSocket from "ws";
 
-import { freePortAsync } from "./helpers";
+import { freePortAsync, stopServer } from "./helpers";
 
 /**
  * The gate, against the shipped artifact.
@@ -95,9 +95,7 @@ describeIfSim("serve-sim --require-token (built CLI)", () => {
     if (!ready) throw new Error(`serve-sim never became ready\n${output.slice(0, 800)}`);
   }, 120_000);
 
-  afterAll(() => {
-    server?.kill("SIGKILL");
-  });
+  afterAll(() => stopServer(server), 60_000);
 
   test("liveness stays open so a probe without the token still works", async () => {
     expect((await fetch(`${baseUrl}/healthz`)).status).toBe(200);
