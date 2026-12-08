@@ -10,6 +10,39 @@ runs:
     - name: Install Chrome for Testing
       run: bunx @puppeteer/browsers@3.2.3 install chrome@154.0.8037.57 --path "$HOME/.cache/chrome-for-testing" --format '{{path}}' > /tmp/chrome-path
 
+    # On the Xcode 27 runtime jobs, the first Chrome launch in a job (preview-drop, two 15 s
+    # attempts) and the first mitmdump start in a job (network-request-fixture, 30 s, right after a
+    # Simulator reboot) stalled, although mitmdump writes its CA in under 1 s on a warm Mac and a
+    # later Chrome launch in the same job passed. Launch each one here, before the Simulator boots,
+    # and log the time it took. A failure here is only a warning: the suites still check the launch.
+    - name: Warm the first launch of Chrome and mitmdump
+      run: |
+        chrome="$(cat /tmp/chrome-path)"
+        start=$SECONDS
+        if perl -e 'alarm 180; exec @ARGV' "$chrome" --headless=new --no-first-run \
+          --user-data-dir="$(mktemp -d)" --dump-dom about:blank >/dev/null 2>&1; then
+          echo "Chrome first launch took $((SECONDS - start)) s"
+        else
+          echo "warning: Chrome first launch failed or took more than 180 s"
+        fi
+
+        confdir="$(mktemp -d)"
+        start=$SECONDS
+        mitmdump -q --listen-host 127.0.0.1 --listen-port 0 --set confdir="$confdir" >/dev/null 2>&1 &
+        pid=$!
+        while [ ! -f "$confdir/mitmproxy-ca-cert.pem" ] && kill -0 "$pid" 2>/dev/null \
+          && [ $((SECONDS - start)) -lt 180 ]; do
+          sleep 0.2
+        done
+        if [ -f "$confdir/mitmproxy-ca-cert.pem" ]; then
+          echo "mitmdump first start took $((SECONDS - start)) s"
+        else
+          echo "warning: mitmdump did not start within 180 s"
+        fi
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        rm -rf "$confdir"
+
     - name: Start iOS Simulator
       uses: eas/start_ios_simulator
 
