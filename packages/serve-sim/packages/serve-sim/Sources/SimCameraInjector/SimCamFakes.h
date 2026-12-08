@@ -25,8 +25,10 @@ void SimCamSetPosition(id obj, AVCaptureDevicePosition p);
 #pragma mark - Camera-in-use sticky flag
 
 BOOL SimCamCameraIsInUse(void);
+void SimCamInstallMotionSwizzlesOnce(void);
 void SimCamMarkCameraInUse(void);
 void SimCamMarkSessionUsingFakeCamera(id session, BOOL usingFakeCamera);
+BOOL SimCamSessionHasFakeCamera(id session);
 
 #pragma mark - AVF runtime-error notification suppression
 
@@ -49,9 +51,11 @@ void SimCamLogSwallowedRuntimeError(NSString *via, id object, NSDictionary *user
 @end
 
 @interface SimCamFakePhoto : AVCapturePhoto
+// `cgImage` is the sensor's landscape frame. Like a real photo output, the connection's angle and
+// mirroring go into the orientation tag, and the pixels are not turned.
 + (instancetype)photoFromImage:(CGImageRef)cgImage
                    jpegQuality:(CGFloat)q
-                      mirrored:(BOOL)mirrored;
+                   orientation:(CGImagePropertyOrientation)orientation;
 @end
 
 @interface SimCamAttitude : CMAttitude
@@ -72,6 +76,7 @@ AVCaptureDevice *SimCamFakeDeviceForPosition(AVCaptureDevicePosition p);
 AVCaptureDeviceInput *SimCamFakeInputForPosition(AVCaptureDevicePosition p);
 
 AVCaptureConnection *SimCamFakeConnectionForOutput(AVCaptureOutput *out);
+AVCaptureConnection *SimCamFakeConnectionForPreviewLayer(CALayer *layer);
 void SimCamSetOutputInput(AVCaptureOutput *out, AVCaptureInput *input);
 AVCaptureInput *SimCamOutputInput(AVCaptureOutput *out);
 

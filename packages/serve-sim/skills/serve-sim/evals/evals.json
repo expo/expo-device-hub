@@ -19,7 +19,7 @@
       "prompt": "Test the camera flow of my app com.acme.MyApp. Inject this image as the camera feed (~/Pictures/test.png), force mirror off so any text in the image reads correctly, then rotate to landscape_left.",
       "expected_behavior": [
         "Checks macOS major version is 14+ before attempting camera injection.",
-        "Runs `npx @expo/serve-sim camera com.acme.MyApp --file ~/Pictures/test.png --mirror off` (or `--no-mirror`).",
+        "Runs `npx @expo/serve-sim camera enable --file ~/Pictures/test.png --mirror off` (or `--no-mirror`).",
         "Runs `npx @expo/serve-sim rotate landscape_left`.",
         "Verifies helper state via `npx @expo/serve-sim camera status -q`.",
         "Tears down with `npx @expo/serve-sim camera --stop-webcam` when finished."

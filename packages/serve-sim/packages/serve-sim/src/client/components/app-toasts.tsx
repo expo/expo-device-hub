@@ -3,6 +3,7 @@ import { Toaster, toast } from "sonner";
 import type { ClipboardToast } from "../hooks/use-clipboard-toast";
 import { useCoarsePointer } from "../hooks/use-coarse-pointer";
 import type { UploadToast } from "../hooks/use-upload-toasts";
+import { browserMayAllow, takeFramePermissionGrant } from "../utils/frame-permission";
 import { installToastHoverGuard } from "../utils/toast-hover";
 
 const INPUT_SOCKET_ERROR_TOAST_ID = "simulator-input-error";
@@ -46,6 +47,28 @@ export function dismissInputSocketError(): void {
   toast.dismiss(INPUT_SOCKET_ERROR_TOAST_ID);
 }
 
+const CAMERA_GRANT_TOAST_ID = "camera-allowed";
+
+/**
+ * After the embedding page reloads this frame for a camera request: a success message only when the
+ * frame policy shows the grant, a neutral one when the browser has no policy API to check it, and
+ * nothing when the browser has recorded a camera denial for this page. Same rules as clipboard-read.
+ */
+export async function cameraFrameGrantToast(): Promise<ClipboardToast | null> {
+  const grant = takeFramePermissionGrant("camera");
+  if (!grant || !(await browserMayAllow("camera"))) return null;
+  return grant === "allowed"
+    ? { status: "success", message: "Camera allowed. Pick Browser camera again" }
+    : { status: "info", message: "Pick Browser camera again" };
+}
+
+export function showCameraFrameGrant(): void {
+  void cameraFrameGrantToast().then((content) => {
+    if (content)
+      toast.custom(() => <ClipboardToastContent toast={content} />, { id: CAMERA_GRANT_TOAST_ID });
+  });
+}
+
 export function UploadToastContent({ toast }: { toast: UploadToast }) {
   const isError = toast.status === "error";
   const isUploading = toast.status === "uploading";
@@ -72,9 +95,9 @@ export function UploadToastContent({ toast }: { toast: UploadToast }) {
           {isUploading && transferring && `Uploading ${toast.name}… ${pct}%`}
           {isUploading &&
             !transferring &&
-            (toast.kind === "ipa" ? `Installing ${toast.name}…` : `Adding ${toast.name}…`)}
+            (toast.kind === "app" ? `Installing ${toast.name}…` : `Adding ${toast.name}…`)}
           {toast.status === "success" &&
-            (toast.kind === "ipa" ? `Installed ${toast.name}` : `Added ${toast.name} to Photos`)}
+            (toast.kind === "app" ? `Installed ${toast.name}` : `Added ${toast.name} to Photos`)}
           {isError && `${toast.name}: ${toast.message ?? "Upload failed"}`}
         </span>
       </div>

@@ -1,8 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { promises as fs, readFileSync } from "fs";
 import { join } from "path";
-import { readLaunchState, writeLaunchState } from "../launch-state";
-import { PasteboardUnavailableError, readSimPasteboardResult } from "../sim-pasteboard-reader";
+import { readLaunchState, writeLaunchState } from "../capabilities/runtime/state";
+import { PasteboardUnavailableError, readSimPasteboardResult } from "../capabilities/clipboard";
 import { useTempStateDir, withShimsAsync } from "./helpers";
 
 const BUNDLE = "dev.expo.App";
@@ -38,7 +38,7 @@ async function withReader(
               scope: "allApps",
               dylib: "/reader.dylib",
               bundleId: null,
-              ownerPid: process.pid,
+              ownerPids: [process.pid],
             },
           },
   });

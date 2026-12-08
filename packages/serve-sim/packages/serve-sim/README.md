@@ -100,16 +100,16 @@ serve-sim event-log [-d udid]         Show recent simulator events
 serve-sim capture har -o <path> [-d udid]
                                       Follow a live capture into HAR + JSON files
 
-serve-sim camera <bundle-id> [-d udid] [source-options]
-                                      Inject a synthetic camera feed and (re)launch the app
+serve-sim camera enable [-d udid] [source-options]
+                                      Enable the camera for all apps without restarting them
 serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]
                                       Hot-swap the running helper's source (no relaunch)
 serve-sim camera mirror <auto|on|off> [-d udid]
                                       Hot-swap preview-layer mirror mode
 serve-sim camera status [-d udid]     Print helper state as JSON ({alive, source, ...})
 serve-sim camera --list-webcams       List host camera devices
-serve-sim camera --stop-webcam [-d udid]
-                                      Stop the camera helper for a device
+serve-sim camera disable [-d udid]
+                                      Stop the feed; apps keep the camera and see an interrupted session
 
 Options:
   -p, --port <port>   Starting port (preview default: 3200; helper default: 3100)
@@ -165,7 +165,7 @@ Options:
       --list [device] List running streams
       --kill [device] Kill running stream(s)
 
-Camera options (used with `serve-sim camera <bundle-id>`):
+Camera options (used with `serve-sim camera enable`):
   -f, --file <path>          Image or video file (kind auto-detected from
                              extension/magic bytes; videos loop at native FPS)
       --webcam [name]        Live host webcam (defaults to the built-in
@@ -233,11 +233,11 @@ echo "from stdin" | serve-sim type --stdin
 serve-sim type --file ./snippet.txt
 
 # Camera injection
-serve-sim camera com.acme.MyApp                            # animated placeholder
-serve-sim camera com.acme.MyApp --webcam                   # default webcam
-serve-sim camera com.acme.MyApp --webcam "MacBook Pro Camera"
-serve-sim camera com.acme.MyApp --file ~/Pictures/face.png # static image
-serve-sim camera com.acme.MyApp --file ~/Movies/loop.mp4   # looping video
+serve-sim camera enable                            # animated placeholder
+serve-sim camera enable --webcam                   # default webcam
+serve-sim camera enable --webcam "MacBook Pro Camera"
+serve-sim camera enable --file ~/Pictures/face.png # static image
+serve-sim camera enable --file ~/Movies/loop.mp4   # looping video
 
 # Hot-swap source on a running helper (no app relaunch)
 serve-sim camera switch placeholder
@@ -248,7 +248,7 @@ serve-sim camera switch ~/Movies/loop.mp4                  # auto-detects file k
 serve-sim camera mirror on
 serve-sim camera status                                    # JSON: alive, source, mirror
 serve-sim camera --list-webcams
-serve-sim camera --stop-webcam
+serve-sim camera disable
 ```
 
 Multiple booted simulators are supported by passing several device names. With no device argument, serve-sim selects an existing stream, a booted simulator, or a default simulator to boot.
@@ -304,15 +304,22 @@ for the startup order, readiness boundary, and teardown ownership.
 
 ### Camera
 
-`serve-sim camera <bundle-id>` replaces the simulator's camera feed for a single app. A small host-side helper writes BGRA frames into a POSIX shared-memory region; an injected dylib (`DYLD_INSERT_LIBRARIES`) swizzles AVFoundation inside the simulator process so the app reads from that region instead of the simulator's stub camera.
+`serve-sim camera enable` provides a single camera feed to all eligible apps on the simulator. Start a serve-sim session before opening the apps: its lightweight capability loader loads the camera implementation safely inside each app. Enable and Disable never launch or terminate apps and never modify camera permissions.
 
-The helper is one-per-device and outlives any single app launch, so multiple apps on the same simulator can share the feed — just run `serve-sim camera <other-bundle-id>` again to relaunch the next app with the dylib attached. Source changes (`camera switch`) and mirror changes (`camera mirror`) flow through the helper's control socket and don't relaunch the app.
+`serve-sim camera disable` stops the feed. Apps keep their cameras, as on a phone, and each running capture session is interrupted (`AVCaptureSessionWasInterruptedNotification` with reason `AVCaptureSessionInterruptionReasonVideoDeviceInUseByAnotherClient`). Enabling again ends the interruption, and frames resume in the same session. Apps get no device connection or disconnection notifications. Without a serve-sim session, Disable also removes the camera. The capability loader stays armed until the serve-sim session ends.
+
+Source changes (`camera switch`) and mirror changes (`camera mirror`) update the same device-wide feed. A legacy bundle-id argument is accepted for compatibility but does not target or restart that app. `--restart` is rejected. Camera permission APIs retain their real values.
+
+Select **Browser camera** in the preview to use the camera attached to the viewing device, including when serve-sim runs on a remote Mac. Click Enable and allow the browser camera prompt. Disable releases the browser camera and stops the simulator feed, so apps see an interrupted capture session. Closing the tab or losing its connection also stops the feed. Browser capture requires HTTPS or localhost. The host webcam source continues to use a camera attached to the Mac running serve-sim.
+
+The native lifecycle and its validation are described in [the camera design](https://github.com/expo/expo-device-hub/blob/main/llp/0007.001-serve-sim-camera-lifecycle.explainer.md).
 
 Sources:
 
 - **placeholder** — animated programmatic frames (default).
 - **file** — image (PNG/JPEG/HEIC/…) or video (mp4/mov/m4v/webm/…). The CLI sniffs the kind from the extension and falls back to magic bytes for files without an extension.
-- **webcam** — live `AVCaptureDevice` (built-in, Continuity, external).
+- **webcam** — live `AVCaptureDevice` on the host Mac (built-in, Continuity, external).
+- **stream** — JPEG frames from the viewing browser over the authenticated control connection.
 
 ## Network capture
 
@@ -414,8 +421,8 @@ reject other device targets, including `all` and `booted`. The same simulator
 can reboot or reconnect without changing the session's device. This option
 requires the preview server and cannot be combined with `--detach`, `--orphan`,
 `--no-preview`, `--list`, or `--kill`. It can accompany `--adopt` when its UDID
-matches the prepared server's startup device. The private handoff applies the
-restriction before reporting success; it does not boot another Simulator.
+matches the requested job device. The private handoff can select another device
+or boot it inside the same server, then applies the restriction before success.
 
 Embedded hosts can set `simMiddleware({ singleDevice: udid })`. This also enables
 same-origin helper proxies; forward WebSocket upgrades as described below.
@@ -425,6 +432,37 @@ it does not prevent host tools or separately running servers from using devices.
 Path-based `file.readBase64` and `app.infoPlist` actions remain host-scoped within
 their existing allowed roots. They can read files belonging to another Simulator;
 single-device mode is not a filesystem sandbox.
+
+## Warm a server before a job
+
+```sh
+npx @expo/serve-sim <default-udid> <optional-second-udid> --orphan --port 3200 --require-token --transport webrtc
+npx @expo/serve-sim <device-udid> --adopt --port 3200 --single-device <device-udid> --require-token --transport webrtc
+```
+
+The first device becomes ready before additional devices warm in the background.
+Until adoption succeeds, an orphan accepts only health, readiness and authenticated
+state probes; preview actions, input and subscriptions wait for its private owner.
+Adoption keeps the server PID and port, selects or boots the exact job device, and
+waits for its native stream and requested capture/recording setup. A claim stops
+future background warmup. A device this process already prepared is handed over after
+a bootstatus check; adoption of the first device does not wait for warmup of the others.
+Unused devices are unpublished before the handoff and shut down in the background after
+their warmup drains, using the same internal device lifecycle as the UI; the session stop
+waits for them. A failed claim is consumed and requires stopping that server
+before a cold start.
+
+## Control egress for one Simulator
+
+Pass an exact Simulator UDID with `--enable egressGuard` for block mode or
+`--disable egressGuard` for pass-through. Both flags enroll the guard for the
+life of the boot. Block mode refuses covered new remote connections and
+addressed datagrams. Loopback and existing connections stay available.
+
+To adopt a prepared resident session, select that same UDID with `--adopt`
+and pass the job's egress flag explicitly. Ending serve-sim leaves enrollment
+intact. Shut down the Simulator with its host controls; serve-sim can reclaim
+the pinned enrollment after it confirms the boot has ended.
 
 ## Embed in your dev server
 

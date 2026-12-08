@@ -1,6 +1,6 @@
 {
   "name": "@expo/serve-sim",
-  "version": "0.12.0",
+  "version": "0.14.7",
   "homepage": "https://github.com/expo/expo-device-hub/tree/main/packages/serve-sim/packages/serve-sim",
   "bugs": {
     "url": "https://github.com/expo/expo-device-hub/issues"
@@ -27,6 +27,13 @@
     "dist/middleware.cjs",
     "dist/state.js",
     "dist/capability-loader/libServeSimCapabilityLoader.dylib",
+    "dist/egress-guard/libServeSimEgressGuard.dylib",
+    "dist/egress-guard/serve-sim-egress-control",
+    "dist/egress-guard/serve-sim-egress-check",
+    "dist/egress-guard/serve-sim-egress-boot-identity",
+    "Sources/ServeSimEgressGuard/*.c",
+    "Sources/ServeSimEgressGuard/*.h",
+    "Sources/ServeSimEgressGuard/build.sh",
     "dist/capture/mitm-addon/**",
     "Sources/ServeSimCapabilityLoader/serve-sim-capability-loader.c",
     "Sources/ServeSimCapabilityLoader/build.sh",
@@ -41,11 +48,13 @@
     "src/ax-shared.ts",
     "src/ax.ts",
     "src/camera-helper.ts",
+    "src/process-utils.ts",
     "src/connect-to-fetch.ts",
     "src/middleware.ts",
     "src/single-device.ts",
     "src/native.ts",
     "src/state.ts",
+    "src/state-paths.ts",
     "src/stream-settings.ts",
     "Sources/SimCameraInjector/SimCameraInjector.m",
     "Sources/SimCameraInjector/SimCam*.h",
@@ -65,7 +74,8 @@
     "Sources/SimPasteboardReader/sim-pasteboard-reader.m",
     "Sources/SimPasteboardReader/build.sh",
     "dist/native/serve-sim-native.node",
-    "dist/bin/LiveKitWebRTC.framework"
+    "dist/bin/LiveKitWebRTC.framework",
+    "dist/simperm/serve-sim-permissions"
   ],
   "cpu": [
     "arm64"
@@ -92,13 +102,14 @@
     "lint": "cd ../.. && oxlint",
     "typecheck": "tsc --noEmit -p ../../tsconfig.json",
     "test:capability-loader": "Sources/ServeSimCapabilityLoader/tests/run.sh",
-    "test:middleware-startup": "bash scripts/test/middleware-startup.sh",
+    "test:middleware-startup": "bun test src/__tests__/middleware-startup.test.ts",
     "tart": "bun scripts/tart/cli.ts",
     "tart-test": "bun scripts/tart/cli.ts test",
     "tart-dev": "bun scripts/tart/cli.ts dev"
   },
   "dependencies": {
     "inspect-webkit": "^0.0.5",
+    "multitars": "^1.0.2",
     "sonner": "^2.0.7",
     "ws": "^8.21.0"
   },
@@ -121,6 +132,7 @@
     "react-dom": "^19.0.0",
     "react-test-renderer": "19.2.3",
     "tailwindcss": "^4.1.7",
+    "tar": "7.5.19",
     "three": "^0.186.0",
     "typescript": "^5.7.0",
     "werift": "^0.24.4",

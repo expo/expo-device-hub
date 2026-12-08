@@ -5,7 +5,6 @@ import {
   constants,
   fstatSync,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -25,9 +24,13 @@ import {
   stateFileForDevice,
   type ServeSimDeviceState,
 } from "./state";
+import { ensureStateDir } from "./state-paths";
 import { isLoopbackHost } from "./middleware-utils";
+import { checkResidentEgressBoot, preflightEgressAdoption, requiredEgressAdoption } from "./egress";
 
 const MAX_MESSAGE_BYTES = 64 * 1024;
+// Adoption may drain a background boot and then boot the selected device.
+const CONFIGURATION_TIMEOUT_MS = 360_000;
 // Kept outside HTTP host-action roots, even when TMPDIR or SERVE_SIM_STATE_DIR is overridden.
 // A short canonical path also stays below Darwin's Unix socket path limit.
 const OWNER_ROOT = realpathSync("/tmp");
@@ -69,8 +72,8 @@ export function bootSession(): string {
   return value;
 }
 
-export function sessionOwnerFile(device: string): string {
-  return join(stateDir(), `owner-${device}.json`);
+export function sessionOwnerFile(port: number): string {
+  return join(stateDir(), `owner-port-${port}.json`);
 }
 
 function readOwnerFile(file: string): string {
@@ -106,30 +109,40 @@ function identityMatches(identity: unknown, expected: SessionIdentity): boolean 
 export async function startSessionOwner(
   device: string,
   identity: () => SessionIdentity,
-  configure: (configuration: SessionConfiguration, signal: AbortSignal) => Promise<void>,
-): Promise<{ close(): void }> {
+  configure: (
+    configuration: SessionConfiguration,
+    signal: AbortSignal,
+    verifyBoot?: () => Promise<void>,
+  ) => Promise<void | (() => void)>,
+  onClaim?: () => void,
+): Promise<{ close(): Promise<void> }> {
   const directory = mkdtempSync(join(OWNER_ROOT, "serve-sim-owner-"));
   // mkdtemp uses 0700; do not use a directory under the configurable upload/state roots.
   const socketPath = join(directory, "control.sock");
   const secret = randomBytes(32).toString("hex");
-  const metadata = JSON.stringify({ pid: process.pid, directory });
-  const file = sessionOwnerFile(device);
+  const metadata = JSON.stringify({ pid: process.pid, directory, device });
+  const file = sessionOwnerFile(identity().port);
   const sockets = new Set<Socket>();
   let claimed = false;
   let closed = false;
+  let configurationTask: Promise<void> | undefined;
   const removeAuthority = () => {
     try {
       if (readOwnerFile(file) === metadata) unlinkSync(file);
     } catch {}
     rmSync(directory, { recursive: true, force: true });
   };
-  const close = () => {
-    if (closed) return;
+  const close = async () => {
+    if (closed) {
+      await configurationTask?.catch(() => {});
+      return;
+    }
     closed = true;
     server.close();
     for (const socket of sockets) socket.destroy();
     removeAuthority();
     process.off("exit", close);
+    await configurationTask?.catch(() => {});
   };
   const server = createServer((socket) => {
     if (claimed || closed) {
@@ -174,18 +187,51 @@ export async function startSessionOwner(
           respond({ ok: false, error: "session_already_configured" });
           return;
         }
+        // Compatibility may wait for the device lock/native probes; it is configuration work.
+        socket.setTimeout(CONFIGURATION_TIMEOUT_MS, () => socket.destroy());
+        const requestedDevice = sessionConfigurationSchema.shape.device.safeParse(
+          request.configuration?.device,
+        );
+        await preflightEgressAdoption(
+          requestedDevice.success ? (requestedDevice.data ?? device) : device,
+          request.configuration?.egressPolicy,
+          process.pid,
+          device,
+        );
+        // Preflight may await native identity reads. A competing claim or disconnect must win.
+        if (claimed || closed || socket.destroyed) return;
         // Reserve before parsing or awaiting native setup. Failure requires a new process.
         claimed = true;
         server.close();
         for (const other of sockets) if (other !== socket) other.destroy();
         removeAuthority();
-        socket.setTimeout(120_000, () => socket.destroy());
+        onClaim?.();
+        socket.setTimeout(CONFIGURATION_TIMEOUT_MS, () => socket.destroy());
         const configuration = sessionConfigurationSchema.parse(request.configuration);
         const cancellation = new AbortController();
         const cancel = () => cancellation.abort();
         socket.once("close", cancel);
         try {
-          await configure(configuration, cancellation.signal);
+          configurationTask = (async () => {
+            const selectedDevice = configuration.device ?? device;
+            const boot = await requiredEgressAdoption(
+              selectedDevice,
+              configuration.egressPolicy,
+              cancellation.signal,
+            );
+            cancellation.signal.throwIfAborted();
+            const verifyBoot =
+              boot &&
+              (async () => {
+                await checkResidentEgressBoot(selectedDevice, boot);
+                cancellation.signal.throwIfAborted();
+              });
+            const finish = await configure(configuration, cancellation.signal, verifyBoot);
+            if (verifyBoot) await verifyBoot();
+            cancellation.signal.throwIfAborted();
+            finish?.();
+          })();
+          await configurationTask;
           cancellation.signal.throwIfAborted();
           if (!closed)
             respond({
@@ -216,7 +262,7 @@ export async function startSessionOwner(
     const { chmodSync } = await import("fs");
     chmodSync(socketPath, 0o600);
     server.on("error", close);
-    mkdirSync(stateDir(), { recursive: true });
+    ensureStateDir();
     const temporary = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     writeFileSync(temporary, metadata, { mode: 0o600, flag: "wx" });
     renameSync(temporary, file);
@@ -245,7 +291,10 @@ function localOwnerRequest(
       if (error) reject(error);
       else resolve(result!);
     };
-    const timer = setTimeout(() => finish(new Error("Local session owner timed out")), 120_000);
+    const timer = setTimeout(
+      () => finish(new Error("Local session owner timed out")),
+      CONFIGURATION_TIMEOUT_MS,
+    );
     socket.on("error", (error) => finish(error));
     socket.on("close", () => finish(new Error("Local session owner closed before confirmation")));
     socket.once("connect", () => socket.write(JSON.stringify({ ...request, secret }) + "\n"));
@@ -280,12 +329,35 @@ export async function adoptSession(
     throw new Error("--adopt requires exactly one Simulator UDID");
   }
   device = device.toUpperCase();
-  const state = JSON.parse(readFileSync(stateFileForDevice(device), "utf8")) as ServeSimDeviceState;
+  const serverPort =
+    port ??
+    (JSON.parse(readFileSync(stateFileForDevice(device), "utf8")) as ServeSimDeviceState).port;
+  if (!Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535)
+    throw new Error("--adopt requires a valid server port");
+  let owner;
+  try {
+    owner = JSON.parse(readOwnerFile(sessionOwnerFile(serverPort)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      throw new Error(
+        `No adoptable serve-sim on port ${serverPort}: start it with --orphan, or it was already claimed.`,
+        { cause: error },
+      );
+    throw error;
+  }
+  if (
+    typeof owner.device !== "string" ||
+    !/^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(owner.device)
+  )
+    throw new Error("Prepared serve-sim has no compatible startup device");
+  const state = JSON.parse(
+    readFileSync(stateFileForDevice(owner.device), "utf8"),
+  ) as ServeSimDeviceState;
   const url = new URL(state.url);
   if (
     !Number.isSafeInteger(state.pid) ||
     state.pid <= 0 ||
-    state.device !== device ||
+    state.device !== owner.device ||
     !state.token ||
     !isLoopbackHost(url.hostname) ||
     url.protocol !== "http:" ||
@@ -295,22 +367,11 @@ export async function adoptSession(
     url.search ||
     url.hash ||
     Number(url.port || 80) !== state.port ||
-    (port !== undefined && port !== state.port)
+    serverPort !== state.port
   ) {
     throw new Error("Prepared serve-sim state does not match the requested device or port");
   }
   process.kill(state.pid, 0);
-  let owner;
-  try {
-    owner = JSON.parse(readOwnerFile(sessionOwnerFile(device)));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
-      throw new Error(
-        `No adoptable serve-sim for ${device}: start it with --orphan, or it was already claimed.`,
-        { cause: error },
-      );
-    throw error;
-  }
   if (
     owner.pid !== state.pid ||
     typeof owner.directory !== "string" ||
@@ -336,7 +397,7 @@ export async function adoptSession(
   const expected: SessionIdentity = {
     version,
     pid: state.pid,
-    device,
+    device: owner.device,
     bootSession: bootSession(),
     host,
     port: state.port,
@@ -350,16 +411,28 @@ export async function adoptSession(
       "Prepared serve-sim identity or startup environment is incompatible; use a cold start",
     );
   }
+  await preflightEgressAdoption(device, configuration.egressPolicy, state.pid, expected.device);
   const result = await localOwnerRequest(socketPath, secret, {
     method: "configure",
     identity: expected,
-    configuration: sessionConfigurationSchema.parse(configuration),
+    configuration: sessionConfigurationSchema.parse({ ...configuration, device }),
   });
   if (result.version !== version) throw new Error("Prepared serve-sim did not confirm adoption");
   if (JSON.stringify(result.recording) !== JSON.stringify(configuration.videoRecording))
     throw new Error("Prepared serve-sim did not confirm requested recording");
+  const selected = JSON.parse(
+    readFileSync(stateFileForDevice(device), "utf8"),
+  ) as ServeSimDeviceState;
+  if (
+    selected.device !== device ||
+    selected.pid !== state.pid ||
+    selected.port !== state.port ||
+    selected.token !== state.token ||
+    selected.url !== state.url
+  )
+    throw new Error("Prepared serve-sim did not confirm the selected Simulator on the same server");
   return {
-    ...previewStartupPayload([state], state.token),
+    ...previewStartupPayload([selected], selected.token),
     ...(configuration.videoRecording ? { recording: configuration.videoRecording } : {}),
   };
 }

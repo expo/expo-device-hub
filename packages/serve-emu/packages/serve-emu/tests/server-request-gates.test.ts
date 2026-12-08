@@ -1,11 +1,14 @@
+import * as executor from "../src/exec.ts";
+import { runPermissionRequest } from "../src/permission-requests.ts";
 import { EventEmitter } from "node:events";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { RecoveryWatchdogClock } from "../src/session-recovery-watchdog.ts";
 import { parseFramePacket } from "../src/shared/frame-meta.ts";
 import { ScrcpyStreamError, type ScrcpySession, type VideoPacket } from "../src/scrcpy.ts";
 import { startServer, type ServerDependencies, type ServerOpts } from "../src/server.ts";
+import { readNoOrientation } from "./fixtures/orientation.ts";
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -157,6 +160,7 @@ type CapturedServer = {
   upgrades: UpgradeData[];
   stopArguments: boolean[];
   upgrade(request: Request, options: { data: UpgradeData }): boolean;
+  timeout(request: Request, seconds: number): void;
   stop(closeActiveConnections?: boolean): void;
 };
 
@@ -234,6 +238,7 @@ async function createHarness(
       this.upgrades.push(upgradeOptions.data);
       return this.upgradeResult;
     },
+    timeout() {},
     stop(closeActiveConnections = false) {
       this.stopArguments.push(closeActiveConnections);
     },
@@ -248,8 +253,10 @@ async function createHarness(
       port: options.port ?? server.port,
       host: options.host,
       token: options.token,
+      streamSettings: options.streamSettings,
     },
     {
+      readOrientation: readNoOrientation,
       openScrcpy: async () => session,
       recoveryClock: INERT_RECOVERY_CLOCK,
       serve,
@@ -756,6 +763,25 @@ describe("server HTTP and WebSocket boundaries", () => {
     });
   });
 
+  // As serve-sim's `--transport webrtc` refuses its HTTP streams.
+  test("with a WebRTC transport, refuses a video socket and upgrades an input socket", async () => {
+    const harness = await createHarness({
+      streamSettings: {
+        transport: "webrtc",
+        codec: "h264",
+        iceServers: [],
+        iceTransportPolicy: "all",
+      },
+    });
+    const headers = { origin: "http://127.0.0.1:33040" };
+
+    const refused = await response(harness.request("/ws", { headers }));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: "stream_transport_locked", transport: "webrtc" });
+    expect(await harness.request("/ws?video=0", { headers })).toBeUndefined();
+    expect(harness.server.upgrades).toEqual([expect.objectContaining({ video: false })]);
+  });
+
   test("broadcasts session changes, cached config, and framed keyframes", async () => {
     const harness = await createHarness();
     await harness.request("/ws");
@@ -901,6 +927,7 @@ describe("server shutdown and errors", () => {
       startServer(
         { serial: session.serial, port: 33_041 },
         {
+          readOrientation: readNoOrientation,
           openScrcpy: async () => session,
           createInputQueue: () => {
             throw new Error("input queue construction failed");
@@ -935,4 +962,98 @@ describe("server shutdown and errors", () => {
       lastErrorMeta: { expected: 128, received: 64 },
     });
   });
+});
+
+describe("permission queue HTTP errors", () => {
+  test("returns overload from the real grant route without dispatching ADB", async () => {
+    const serial = "http-queue-test";
+    const harness = await createHarness({ serial });
+    const blocked = deferred<void>();
+    const requests = Array.from({ length: 32 }, () =>
+      runPermissionRequest(serial, "com.example.test", () => blocked.promise),
+    );
+    try {
+      const res = await response(
+        harness.request("/api/apps/grant", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            packageName: "com.example.test",
+            permission: "android.permission.CAMERA",
+          }),
+        }),
+      );
+      expect(res.status).toBe(429);
+      expect(await res.json()).toMatchObject({ ok: false, code: "queue-full" });
+    } finally {
+      blocked.resolve();
+      await Promise.all(requests);
+    }
+  });
+
+  test("ordered permission replies survive the Bun socket idle timeout", async () => {
+    const serial = "permission-idle-test";
+    const packageName = "com.example.test";
+    const permission = "android.permission.CAMERA";
+    const session = fakeScrcpy(serial);
+    const started = await startServer(
+      { serial, port: 0 },
+      {
+        readOrientation: readNoOrientation,
+        openScrcpy: async () => session,
+        recoveryClock: INERT_RECOVERY_CLOCK,
+        serve: (options) => Bun.serve(Object.assign(options, { idleTimeout: 1 })),
+      },
+    );
+    let granted = false;
+    const adb = spyOn(executor, "execText").mockImplementation(async () => ({
+      status: 0,
+      signal: null,
+      stdout: `runtime permissions:\n  ${permission}: granted=${granted}`,
+      stderr: "",
+      timedOut: false,
+      error: null,
+    }));
+    const blocked = deferred<void>();
+    const active = runPermissionRequest(serial, packageName, async () => {
+      await blocked.promise;
+      granted = true;
+    });
+    try {
+      const signal = AbortSignal.timeout(18_000);
+      const writes = Promise.allSettled(
+        ["grant", "revoke", "reset-permissions"].map((action) =>
+          fetch(new URL(`/api/apps/${action}`, started.server.url), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ packageName, permission }),
+            signal,
+          }),
+        ),
+      ).finally(() => blocked.resolve());
+      const [expired, read] = await Promise.all([
+        writes,
+        fetch(new URL(`/api/apps/permissions?packageName=${packageName}`, started.server.url), {
+          signal,
+        }),
+      ]);
+      for (const result of expired) {
+        if (result.status === "rejected") throw result.reason;
+        expect(result.value.status).toBe(504);
+        expect(await result.value.json()).toMatchObject({ ok: false, code: "deadline-exceeded" });
+      }
+      expect(read.status).toBe(200);
+      expect(await read.json()).toMatchObject({
+        permissions: [{ name: permission, granted: true }],
+      });
+      expect(adb.mock.calls.map(([, args]) => args)).toEqual([
+        ["-s", serial, "shell", "dumpsys", "package", packageName],
+      ]);
+    } finally {
+      blocked.resolve();
+      await active;
+      await started.stop();
+      adb.mockRestore();
+    }
+  }, 20_000);
 });

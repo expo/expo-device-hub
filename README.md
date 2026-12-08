@@ -21,10 +21,21 @@ with it, and manage which devices are running from one place.
 - Interact directly — tap, swipe, scroll, and type into the device.
 - Boot, shut down, and add devices without opening Xcode or Android Studio.
 - Follows your system light/dark theme, and can flip the device's appearance too.
+- Folds the iPhone Duo: pick a pose or drag the hinge on a live 3D model of the device, or
+  watch its active display flat in 2D.
+- Folds Android emulators whose hinge moves from 0 to 180 degrees, such as the Pixel Fold:
+  pick Fully folded, Partially open, or Fully open, or set any angle in between.
 - Feed an Android emulator's camera a PNG from the inspector's Camera section.
 
 > iOS simulators require macOS with Xcode. Android emulators require the Android SDK
 > (`emulator`, `adb`).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/expo-device-hub-dashboard-dark-2x.png">
+    <img alt="The Expo Device Hub dashboard with the device lists, the current app, and an iPhone Duo that is partially open in the 3D preview" src="assets/expo-device-hub-dashboard-light-2x.png" width="838">
+  </picture>
+</p>
 
 ## Use in an Expo app
 
@@ -51,14 +62,14 @@ terminal when the dev server starts:
 
 ## Use standalone
 
-### Physical devices (experimental fork)
+### Physical devices (experimental)
 
 Connected Android phones need Android SDK platform-tools and authorized USB or
 wireless debugging. Emulator command-line tools are optional for physical phones.
 The Hub uses scrcpy for physical Android video and input.
 
 Physical iPhones and iPads need an Apple Silicon Mac, Xcode 27 or later, Developer
-Mode, and a trusted USB or Wi-Fi connection. Build this fork's optional native
+Mode, and a trusted USB or Wi-Fi connection. Build the optional native
 capture addon with Rust installed:
 
 ```sh
@@ -89,7 +100,7 @@ inspection, recording and device settings are unavailable on physical iOS.
 The capture adapter uses private CoreDevice services and is experimental.
 
 Implementation, attribution and open review questions are in
-[LLP 0015](llp/0015-physical-device-preview.explainer.md).
+[LLP 0031](llp/0031-physical-device-preview.explainer.md).
 
 ### Start the server
 

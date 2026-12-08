@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawn, type ChildProcess } from "child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
@@ -110,7 +110,9 @@ describeOrSkip("capture recovery after a device reboot", () => {
   let frame = async (): Promise<Uint8Array> => new Uint8Array(0);
   const frames = (c: CaptureCounts) => c.screenFrames + c.idleFrames;
 
-  beforeAll(async () => {
+  // A failed reboot leaves capture suspended; retries need a fresh server.
+  beforeEach(async () => {
+    output = "";
     tempState = useTempStateDir();
     killHelpersForDevice(udid!);
     const port = await freePortAsync();
@@ -163,7 +165,7 @@ describeOrSkip("capture recovery after a device reboot", () => {
     };
   }, 120_000);
 
-  afterAll(async () => {
+  afterEach(async () => {
     if (server?.exitCode === null) {
       server.kill("SIGTERM");
       await new Promise<void>((done) => {
@@ -345,7 +347,7 @@ describeOrSkip("capture recovery after a device reboot", () => {
           if (reply.id !== 1) return;
           clearTimeout(timer);
           if (reply.exitCode === 0) resolve();
-          else reject(new Error(reply.stderr ?? "capture reboot failed"));
+          else reject(new Error(`${reply.stderr ?? "capture reboot failed"}\n${output}`));
           ws.close();
         });
         ws.on("error", (error) => {
@@ -401,7 +403,8 @@ describeOrSkip("capture recovery after a device reboot", () => {
       ).toBe(false);
       // Require new pixels rather than accepting a cached frame or frame counter.
       simctl("install", udid!, FIXTURE);
-      simctl("launch", udid!, APP, "--input-test");
+      // Discovery looks for the camera without opening it, so the screen stays green.
+      simctl("launch", udid!, APP, "--input-test", "-ServeSimFixtureCameraDiscovery");
       expect(
         await waitForAsync(
           async () => (isGreen(centerPixel(await frame())) ? true : undefined),
@@ -411,6 +414,23 @@ describeOrSkip("capture recovery after a device reboot", () => {
       ).toBe(true);
       const appData = simctl("get_app_container", udid!, APP, "data").trim();
       const touches = () => readFileSync(join(appData, "Documents/launches.tsv"), "utf8");
+      // launchctl values end with the boot, so the camera is back only if the reboot re-armed
+      // the capability loader that the session armed at startup.
+      expect(
+        await waitForAsync(
+          async () =>
+            touches()
+              .split("\n")
+              .some(
+                (line) =>
+                  line.startsWith("discovery\t") && JSON.parse(line.split("\t")[2]!).connected,
+              )
+              ? true
+              : undefined,
+          15_000,
+        ),
+        `the fake camera is missing after the capture reboot:\n${touches()}`,
+      ).toBe(true);
       const priorTouches = touches();
       execFileSync("node", [CLI, "tap", "0.5", "0.5", "-d", udid!], {
         timeout: 30_000,

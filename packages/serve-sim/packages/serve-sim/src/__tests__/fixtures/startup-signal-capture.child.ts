@@ -30,14 +30,18 @@ const simctlModule = await import("../../simctl");
 mock.module("../../simctl", () => ({
   ...simctlModule,
   simctl: async (args: string[]) => {
+    if (args.join(" ") === `boot ${device}`)
+      throw new Error("Unable to boot device in current state: Booted");
+    if (args.join(" ") === "list devices -j")
+      return JSON.stringify({ devices: { iOS: [{ udid: device, state: "Booted" }] } });
     if (args.join(" ") === `bootstatus ${device} -b`) return "";
     throw new Error(`Unexpected host command: ${args.join(" ")}`);
   },
 }));
 const simulatorHost = await import("../../simulator-host");
 mock.module("../../simulator-host", () => ({ ...simulatorHost, openSimulatorHost: () => {} }));
-const launchManager = await import("../../launch-manager");
-mock.module("../../launch-manager", () => ({
+const launchManager = await import("../../capabilities/runtime/manager");
+mock.module("../../capabilities/runtime/manager", () => ({
   ...launchManager,
   applyDefaultCapabilities: async () => {},
   disarmStaleCapabilityLoader: async () => {},
@@ -56,8 +60,8 @@ mock.module("../../launch-manager", () => ({
     armed = false;
   },
 }));
-const { captureReapersForTest } = await import("../../capture/mitm-engine");
-const { captureRuntime } = await import("../../capture/runtime");
+const { captureReapersForTest } = await import("../../capabilities/network-capture/mitm-engine");
+const { captureRuntime } = await import("../../capabilities/network-capture/runtime");
 const captureMetaForOriginal = captureRuntime.metaFor;
 spyOn(captureRuntime, "metaFor").mockImplementation(
   (udid: string) =>

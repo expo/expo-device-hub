@@ -1,19 +1,23 @@
+import { ScreenshotImageOptions } from "./screenshot-options";
+import { screenshotMetadata } from "./screenshot-metadata";
 import { timeStartup } from "./startup-timing";
 import { rm, stat } from "fs/promises";
-import { join } from "path";
+import { join, parse, resolve } from "path";
 import { z } from "zod";
+import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
 
-import { CAPTURE_FIELDS } from "./capture/fields";
+import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
 
 import {
   type HostActionResult,
   HostActionTimeoutError,
   type Invocation,
-  installAppInvocation,
   ok,
   runInvocation,
+  serveSimInvocation,
   redactHostPaths,
+  actionTimeoutMs,
 } from "./host-actions-utils";
 import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
 import {
@@ -22,20 +26,23 @@ import {
   captureScreenshotAsync,
   newScreenshotName,
 } from "./screenshot-store";
-import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-manager";
+import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-app";
 import { isSimctlTimeout } from "./simctl";
+import { stateDir } from "./state";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
 import { UI_OPTIONS } from "./ui-settings";
 import { TouchCoordinate, TouchGesture } from "./touch-gesture";
-import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./sim-pasteboard";
-import { cleanupWarningOf } from "./sim-pasteboard-copy";
+import { cleanupWarningOf } from "./capabilities/clipboard/copy";
+import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./capabilities/clipboard/pasteboard";
 import type { StreamSettings } from "./stream-settings";
 import {
   UploadChunk,
   UploadId,
   appendUploadChunkAsync,
   removeUploadAsync,
+  withStagedUploadSnapshotAsync,
+  getStagedUploadId,
   stagedUploadPath,
   reserveThumbnailPathAsync,
 } from "./upload-store";
@@ -56,6 +63,7 @@ export class InvalidHostActionError extends Error {}
 const APPEARANCES = ["light", "dark"] as const;
 const PERMISSION_ACTIONS = ["grant", "revoke", "reset"] as const;
 const TOGGLE_VALUES = ["on", "off"] as const;
+const CAMERA_MIRROR_VALUES = ["auto", "on", "off"] as const;
 
 const Device = z
   .string()
@@ -69,6 +77,17 @@ const DeviceUdid = z
     /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i,
     "must be a simulator udid",
   );
+
+export const ScreenshotParams = z.object({
+  udid: Device,
+  fileName: ScreenshotName.optional(),
+  display: ScreenshotDisplay.optional(),
+  // Binary replies are followed by a `{id, screenshotMetadata}` frame; clients check this flag.
+  output: z.enum(["path", "binary"]).default("path").meta({ binaryMetadataFrame: true }),
+  // The CLI infers positional arguments from catalog property order. Append new options.
+  ...ScreenshotImageOptions.shape,
+  automation: z.boolean().default(false),
+});
 const CaptureRequestId = z
   .string()
   .max(64)
@@ -123,6 +142,13 @@ const CaptureFieldList = z
   .refine((fields) => new Set(fields).size === fields.length, "list each capture field once");
 
 const ACTION_SCHEMAS = {
+  // @ref LLP 0003#egress-policy-controls — policy actions cannot enroll or claim a session
+  "egress.status": z
+    .object({ udid: DeviceUdid })
+    .meta({ description: "Read egress policy for this device." }),
+  "egress.set": z
+    .object({ udid: DeviceUdid, enabled: z.boolean() })
+    .meta({ description: "Block or allow new external connection attempts." }),
   "clipboard.read": z
     .object({ udid: ClipboardDevice })
     .meta({ description: "Read simulator clipboard text." }),
@@ -253,9 +279,10 @@ const ACTION_SCHEMAS = {
       z.object({ udid: Device, source: z.literal("file"), target: ConfinedPath }),
       z.object({ udid: Device, source: z.literal("webcam"), target: Argument.optional() }),
       z.object({ udid: Device, source: z.literal("placeholder") }),
+      z.object({ udid: Device, source: z.literal("stream") }),
     ])
     .meta({
-      description: "Change the camera feed of an app with a simulated camera.",
+      description: "Change the simulated camera feed for the device.",
       args: ["source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
@@ -265,34 +292,36 @@ const ACTION_SCHEMAS = {
     .discriminatedUnion("source", [
       z.object({
         udid: Device,
-        bundleId: BundleId,
-        mirror: z.enum(TOGGLE_VALUES),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("file"),
         target: ConfinedPath,
       }),
       z.object({
         udid: Device,
-        bundleId: BundleId,
-        mirror: z.enum(TOGGLE_VALUES),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("webcam"),
         target: Argument.optional(),
       }),
       z.object({
         udid: Device,
-        bundleId: BundleId,
-        mirror: z.enum(TOGGLE_VALUES),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("placeholder"),
+      }),
+      z.object({
+        udid: Device,
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
+        source: z.literal("stream"),
       }),
     ])
     .meta({
-      description: "Relaunch an app with a simulated camera feed.",
-      args: ["bundleId", "mirror", "source", "target"],
+      description: "Enable a simulated camera feed for the device.",
+      args: ["mirror", "source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
       keepUpload: true,
     }),
   "camera.mirror": z
-    .object({ udid: Device, value: z.enum(TOGGLE_VALUES) })
+    .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
   "permissions.set": z
@@ -370,7 +399,12 @@ const ACTION_SCHEMAS = {
   "app.install": z
     .object({ udid: Device })
     .and(FileSource)
-    .meta({ description: "Install an app from an .ipa file.", args: ["path"], upload: "path" }),
+    .meta({
+      description: "Install a simulator .app bundle or a .tar.gz/.tgz app archive.",
+      args: ["path"],
+      upload: "path",
+      uploadArchive: "tar.gz",
+    }),
   "app.launch": z
     .object({
       // Launch state and locks use simctl's canonical uppercase UDID.
@@ -420,16 +454,10 @@ const ACTION_SCHEMAS = {
   "file.readBase64": z
     .object({ path: ConfinedPath })
     .meta({ description: "Download a file from the simulator host.", output: "base64" }),
-  "screenshot.capture": z
-    .object({
-      udid: Device,
-      fileName: ScreenshotName.optional(),
-      display: ScreenshotDisplay.optional(),
-    })
-    .meta({
-      description: "Take a screenshot of the active display, or the specified simctl display ID.",
-      output: "path",
-    }),
+  "screenshot.capture": ScreenshotParams.meta({
+    description: "Take a screenshot of the active display, or the specified simctl display ID.",
+    output: "path",
+  }),
   "screenshot.thumbnail": z.object({ fileName: ScreenshotName }).meta({ hidden: true }),
   "upload.append": z
     .object({
@@ -467,6 +495,8 @@ type HostActionName = keyof typeof ACTION_SCHEMAS;
  * here instead.
  */
 const PROCEDURE_ACTIONS = [
+  "egress.status",
+  "egress.set",
   "actions.describe",
   "clipboard.read",
   "clipboard.write",
@@ -480,6 +510,7 @@ const PROCEDURE_ACTIONS = [
   "app.openUrl",
   "app.approveUrlScheme",
   "app.launch",
+  "app.install",
   "upload.append",
   "upload.remove",
   "app.iconPath",
@@ -493,7 +524,9 @@ const PROCEDURE_ACTIONS = [
 ] as const satisfies readonly HostActionName[];
 
 type ProcedureAction = (typeof PROCEDURE_ACTIONS)[number];
-type InvocationAction = Exclude<HostActionName, ProcedureAction | "app.install">;
+type PermissionRequestAction = "permissions.set" | "permissions.resetAll" | "permissions.list";
+type UnqueuedAction = Exclude<HostActionName, PermissionRequestAction>;
+type InvocationAction = Exclude<UnqueuedAction, ProcedureAction | "app.install">;
 
 function isProcedureAction(action: HostActionName): action is ProcedureAction {
   return PROCEDURE_ACTIONS.some((procedure) => procedure === action);
@@ -526,10 +559,24 @@ function parseParams<A extends HostActionName>(action: A, raw: unknown): ParamsF
   return result.data as ParamsFor<A>;
 }
 
-function serveSimInvocation(binPath: string, args: string[]): Invocation {
-  if (binPath.endsWith(".ts")) return { file: "bun", args: [binPath, ...args] };
-  if (binPath.endsWith(".js")) return { file: "node", args: [binPath, ...args] };
-  return { file: binPath, args };
+function parsePermissionRequest(
+  action: PermissionRequestAction,
+  raw: unknown,
+): { udid: string; bundleId?: string; args: string[] } {
+  switch (action) {
+    case "permissions.list": {
+      const p = parseParams(action, raw);
+      return { ...p, args: ["permissions", "list", ...(p.bundleId ? [p.bundleId] : [])] };
+    }
+    case "permissions.set": {
+      const p = parseParams(action, raw);
+      return { ...p, args: ["permissions", p.action, p.service, p.bundleId] };
+    }
+    case "permissions.resetAll": {
+      const p = parseParams(action, raw);
+      return { ...p, args: ["permissions", "reset", "all", p.bundleId] };
+    }
+  }
 }
 
 function buildInvocation(action: InvocationAction, raw: unknown, binPath: string): Invocation {
@@ -621,10 +668,6 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       const p = parseParams(action, raw);
       return serveSim(["hinge", String(p.value), "-d", p.udid]);
     }
-    case "permissions.list": {
-      const p = parseParams(action, raw);
-      return serveSim(["permissions", "list", ...(p.bundleId ? [p.bundleId] : []), "-d", p.udid]);
-    }
     case "location.set": {
       const p = parseParams(action, raw);
       return simctl(["location", p.udid, "set", `${p.lat.toFixed(7)},${p.lng.toFixed(7)}`]);
@@ -698,9 +741,10 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
     }
     case "camera.inject": {
       const p = parseParams(action, raw);
-      const args = ["camera", p.bundleId, "-d", p.udid, "--quiet"];
+      const args = ["camera", "enable", "-d", p.udid, "--quiet"];
       if (p.source === "file") args.push("--file", p.target);
       else if (p.source === "webcam") args.push("--webcam", ...(p.target ? [p.target] : []));
+      else if (p.source === "stream") args.push("--stream");
       args.push("--mirror", p.mirror);
       return serveSim(args);
     }
@@ -711,14 +755,6 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
     case "camera.stopWebcam": {
       const p = parseParams(action, raw);
       return serveSim(["camera", "--stop-webcam", "-d", p.udid]);
-    }
-    case "permissions.set": {
-      const p = parseParams(action, raw);
-      return serveSim(["permissions", p.action, p.service, p.bundleId, "-d", p.udid]);
-    }
-    case "permissions.resetAll": {
-      const p = parseParams(action, raw);
-      return serveSim(["permissions", "reset", "all", p.bundleId, "-d", p.udid]);
     }
     case "app.container": {
       const p = parseParams(action, raw);
@@ -755,10 +791,36 @@ function fileSourcePath(p: { uploadId: string } | { path: string }): string {
 async function runProcedureAsync(
   action: ProcedureAction,
   raw: unknown,
-  streamSettings?: StreamSettings,
+  streamSettings: StreamSettings | undefined,
+  serveSimBinPath: string,
   deviceName?: (udid: string) => string | undefined,
 ): Promise<HostActionResult> {
   switch (action) {
+    case "egress.status":
+    case "egress.set": {
+      const p = parseParams(action, raw);
+      const { egressControlStatus, setEgressControl } = await import("./egress");
+      try {
+        const status =
+          "enabled" in p
+            ? await setEgressControl(p.udid, p.enabled)
+            : await egressControlStatus(p.udid);
+        return ok(JSON.stringify(status));
+      } catch (error) {
+        console.error(`[serve-sim] ${action} failed`, error);
+        const directory = resolve(stateDir());
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          stdout: "",
+          stderr: redactHostPaths(
+            directory === parse(directory).root
+              ? message
+              : message.replaceAll(directory, "<state>"),
+          ),
+          exitCode: 1,
+        };
+      }
+    }
     case "clipboard.read":
     case "clipboard.write":
     case "clipboard.copy":
@@ -766,7 +828,7 @@ async function runProcedureAsync(
       const p = parseParams(action, raw);
       try {
         if (action === "clipboard.read") {
-          const { readSimPasteboardResult } = await import("./sim-pasteboard-reader");
+          const { readSimPasteboardResult } = await import("./capabilities/clipboard/reader");
           return ok(JSON.stringify(await readSimPasteboardResult(p.udid)));
         }
         if (action === "clipboard.write") {
@@ -806,6 +868,27 @@ async function runProcedureAsync(
         else if ("scheme" in p) await approveUrlScheme(p.udid, p.bundleId, p.scheme);
         else await stopApp(p.udid, p.bundleId);
         return ok();
+      } catch (error) {
+        return {
+          stdout: "",
+          stderr: redactHostPaths(error instanceof Error ? error.message : String(error)),
+          exitCode: 1,
+        };
+      }
+    }
+    case "app.install": {
+      const p = parseParams(action, raw);
+      const path = fileSourcePath(p);
+      const uploadId = "uploadId" in p ? p.uploadId : getStagedUploadId(path);
+      const deadline = Date.now() + actionTimeoutMs();
+      try {
+        return uploadId === undefined
+          ? await installAppAsync(p.udid, path, deadline, serveSimBinPath)
+          : await withStagedUploadSnapshotAsync(
+              uploadId,
+              (source) => installAppAsync(p.udid, source, deadline, serveSimBinPath),
+              deadline,
+            );
       } catch (error) {
         return {
           stdout: "",
@@ -854,7 +937,7 @@ async function runProcedureAsync(
     }
     case "capture.reboot": {
       const p = parseParams(action, raw);
-      const { rebootWithCapture } = await import("./capture");
+      const { rebootWithCapture } = await import("./capabilities/network-capture");
       try {
         const meta = p.fields
           ? await rebootWithCapture(p.udid, p.enabled, {}, p.fields)
@@ -871,16 +954,14 @@ async function runProcedureAsync(
       } catch (error) {
         return {
           stdout: "",
-          stderr:
-            `Could not reboot the device: ${error instanceof Error ? error.message : String(error)}. ` +
-            "The device may now be shut down, so boot it from the sidebar and try again.",
+          stderr: `Could not reboot the device: ${error instanceof Error ? error.message : String(error)}`,
           exitCode: 1,
         };
       }
     }
     case "capture.enable": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       try {
         const meta = await captureRuntime.enableForDevice(p.udid, p.fields);
         captureRuntime.setDeviceCaptureEnabled(p.udid, true);
@@ -895,7 +976,7 @@ async function runProcedureAsync(
     }
     case "capture.fields": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       const meta = captureRuntime.setFieldsForDevice(p.udid, p.fields);
       if (!meta) {
         // The device's meta tells a caller that capture is off, not that the change failed.
@@ -909,7 +990,7 @@ async function runProcedureAsync(
     }
     case "capture.clear": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       if (!captureRuntime.clearForDevice(p.udid)) {
         return { stdout: "", stderr: "No capture session for this device.", exitCode: 1 };
       }
@@ -917,7 +998,7 @@ async function runProcedureAsync(
     }
     case "capture.body": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       const store = captureRuntime.storeFor(p.udid);
       const body = store?.body(p.id);
       if (body) return ok(JSON.stringify(body));
@@ -936,16 +1017,33 @@ async function runProcedureAsync(
     }
     case "screenshot.capture": {
       const p = parseParams(action, raw);
+      if (p.output === "binary")
+        throw new InvalidHostActionError("Binary screenshot output requires exec-ws.");
+      if (p.maxWidth !== undefined || p.format !== undefined || p.quality !== undefined)
+        throw new InvalidHostActionError("Screenshot image options require binary output.");
       let failure = "Could not resolve that simulator. Specify a booted simulator UDID.";
       try {
         const { resolveBootedDeviceAsync } = await import("./device");
         const { getScreenshotDisplayIdsAsync } = await import("./screenshot-display");
         p.udid = await resolveBootedDeviceAsync(p.udid);
-        const capture = (display: number, read?: () => Promise<number>) =>
-          captureScreenshotAsync(
-            { udid: p.udid, fileName: p.fileName ?? newScreenshotName(), display },
+        const capture = async (
+          display: number,
+          read?: () => Promise<number>,
+          native?: (display: number, timeoutMs?: number) => Promise<Uint8Array>,
+        ) => {
+          const result = await captureScreenshotAsync(
+            {
+              udid: p.udid,
+              fileName: p.fileName ?? newScreenshotName(),
+              display,
+              automation: p.automation,
+            },
             read,
+            native,
           );
+          if (result.exitCode !== 0) return result;
+          return { ...result, metadata: screenshotMetadata() };
+        };
         failure = "Could not capture the screenshot. Check the host logs for details.";
         if (p.display !== undefined) {
           const ids = await getScreenshotDisplayIdsAsync(p.udid);
@@ -972,7 +1070,13 @@ async function runProcedureAsync(
             };
             const display = await read();
             selected = true;
-            return await capture(display, read);
+            let metadata = screenshotMetadata();
+            const result = await capture(display, read, async (id, timeoutMs) => {
+              const shot = await session.screenshotWithMetadata(id, timeoutMs);
+              metadata = shot.metadata;
+              return shot.data;
+            });
+            return result.exitCode === 0 ? { ...result, metadata } : result;
           });
         } catch (error) {
           // @ref LLP 0003#action-catalog — only a proven sole screen can bypass native election
@@ -1018,6 +1122,38 @@ async function runProcedureAsync(
   }
 }
 
+async function runHostActionUnqueuedAsync(
+  action: UnqueuedAction,
+  params: unknown,
+  binPath: string,
+  streamSettings?: StreamSettings,
+  deviceName?: (udid: string) => string | undefined,
+): Promise<HostActionResult> {
+  if (action === "app.install") {
+    const p = parseParams(action, params);
+    return timeStartup(
+      action,
+      () => runProcedureAsync(action, params, streamSettings, binPath, deviceName),
+      p.udid,
+      { deviceName: deviceName?.(p.udid), isSuccessful: (value) => value.exitCode === 0 },
+    );
+  }
+  return isProcedureAction(action)
+    ? runProcedureAsync(action, params, streamSettings, binPath, deviceName)
+    : runInvocation(buildInvocation(action, params, binPath));
+}
+
+function publicActionResult(result: HostActionResult): HostActionResult {
+  // exec-ws spreads this into its reply. Keep the explicit public result fields;
+  // `timedOut` stays internal, while screenshot metadata accompanies the path.
+  const { stdout, stderr, exitCode, metadata } = result;
+  return metadata ? { stdout, stderr, exitCode, metadata } : { stdout, stderr, exitCode };
+}
+
+// @ref LLP 0003.000#ordered-requests-and-authoritative-browser-state — reconnect reads wait for native writes that outlive their socket
+const permissionRequests = new Map<string, Map<string | undefined, Promise<unknown>>>();
+let permissionAdmission = Promise.resolve();
+const PERMISSION_WRITE_WAIT_MS = 10_000;
 export async function runHostActionAsync(
   msg: HostActionRequest,
   binPath: string,
@@ -1028,22 +1164,80 @@ export async function runHostActionAsync(
   if (typeof action !== "string" || !isHostActionName(action)) {
     throw new InvalidHostActionError(`unknown action ${String(action)}`);
   }
-  let result: HostActionResult;
-  if (action === "app.install") {
-    const p = parseParams(action, params);
-    result = await timeStartup(
-      action,
-      () => runInvocation(installAppInvocation(p.udid, fileSourcePath(p))),
-      p.udid,
-      { deviceName: deviceName?.(p.udid), isSuccessful: (value) => value.exitCode === 0 },
+  if (
+    action !== "permissions.set" &&
+    action !== "permissions.resetAll" &&
+    action !== "permissions.list"
+  )
+    return publicActionResult(
+      await runHostActionUnqueuedAsync(action, params, binPath, streamSettings, deviceName),
     );
-  } else {
-    result = await (isProcedureAction(action)
-      ? runProcedureAsync(action, params, streamSettings, deviceName)
-      : runInvocation(buildInvocation(action, params, binPath)));
-  }
-  // exec-ws spreads this straight into the reply, so only the three fields the page reads leave
-  // the process. `timedOut` steers the message a handler composes; the page has no use for it.
-  const { stdout, stderr, exitCode } = result;
-  return { stdout, stderr, exitCode };
+  const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);
+  let expired = false;
+  let waitingTimer: ReturnType<typeof setTimeout> | undefined;
+  const waitingDeadline = performance.now() + PERMISSION_WRITE_WAIT_MS;
+  const waitingError = () =>
+    new InvalidHostActionError(
+      `Permission write timed out waiting after ${PERMISSION_WRITE_WAIT_MS}ms; it was not started.`,
+    );
+  const expiry =
+    action === "permissions.list"
+      ? undefined
+      : new Promise<never>((_, reject) => {
+          waitingTimer = setTimeout(() => {
+            expired = true;
+            reject(waitingError());
+          }, PERMISSION_WRITE_WAIT_MS);
+        });
+  const admission = permissionAdmission.then(async () => {
+    if (expiry && (expired || performance.now() >= waitingDeadline)) throw waitingError();
+    // Resolve aliases in arrival order; a fast UUID lookup must not overtake an
+    // earlier name lookup. Only admission is global, execution stays per app.
+    const device = await import("./device");
+    // An unscoped list reads persisted TCC state and also works for shutdown devices.
+    const udid = await device
+      .resolveDeviceAsync(requestedDevice, {
+        bootedOnly: action !== "permissions.list" || key !== undefined,
+        // @ref LLP 0003.000#ordered-requests-and-authoritative-browser-state — preserve literal device names for permissions
+        preferLiteralBootedName: true,
+      })
+      .catch((error: unknown) => {
+        if (error instanceof device.DeviceResolutionError)
+          throw new InvalidHostActionError(error.message);
+        console.error("Permission device lookup failed:", error);
+        throw new InvalidHostActionError(
+          "Could not resolve the Simulator device. Check the host logs.",
+        );
+      });
+    const requests =
+      permissionRequests.get(udid) ?? new Map<string | undefined, Promise<unknown>>();
+    // Device-wide reads form a barrier across apps; otherwise unrelated apps stay concurrent.
+    const previous =
+      key === undefined ? [...requests.values()] : [requests.get(key), requests.get(undefined)];
+    const current = Promise.all(previous.map((request) => request?.catch(() => {}))).then(() => {
+      clearTimeout(waitingTimer);
+      if (expiry && (expired || performance.now() >= waitingDeadline)) throw waitingError();
+      return runInvocation(serveSimInvocation(binPath, [...args, "-d", udid]));
+    });
+    requests.set(key, current);
+    permissionRequests.set(udid, requests);
+    return { udid, requests, key, current };
+  });
+  permissionAdmission = admission.then(
+    () => {},
+    () => {},
+  );
+  const completion = admission
+    .then(async ({ udid, requests, key, current }) => {
+      try {
+        return await current;
+      } finally {
+        if (requests.get(key) === current) requests.delete(key);
+        if (requests.size === 0 && permissionRequests.get(udid) === requests)
+          permissionRequests.delete(udid);
+      }
+    })
+    .finally(() => clearTimeout(waitingTimer));
+  // Expiry answers the caller immediately; the queue retains its slot until earlier work ends.
+  return publicActionResult(await (expiry ? Promise.race([completion, expiry]) : completion));
 }

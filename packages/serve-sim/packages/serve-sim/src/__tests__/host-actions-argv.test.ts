@@ -9,10 +9,12 @@ import {
   rmSync,
   writeFileSync,
 } from "fs";
+import { fileURLToPath } from "node:url";
 import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
 
 import { runHostActionAsync } from "../host-actions";
+import { stagedUploadPath } from "../upload-store";
 import { UDID, installShims, withActionTimeoutAsync, withShimsAsync } from "./helpers";
 
 // Every CLI-backed action builds an argument vector by hand, and a wrong flag or a swapped
@@ -90,7 +92,9 @@ function loggedArgv(): string[][] {
 async function argv(action: string, params?: Record<string, unknown>): Promise<string[]> {
   const result = await runHostActionAsync(
     params === undefined ? { action } : { action, params },
-    serveSimBin,
+    action === "app.install"
+      ? fileURLToPath(new URL("../../dist/serve-sim.js", import.meta.url))
+      : serveSimBin,
   );
   expect(result.exitCode).toBe(0);
   return result.stdout.trimEnd().split("\n");
@@ -196,10 +200,28 @@ describe("simctl-backed actions", () => {
     ]);
   });
 
-  it("resolves a staged upload into the install path", async () => {
-    const out = await argv("app.install", { udid: UDID, uploadId: "staged.ipa" });
-    expect(out.slice(0, 4)).toEqual(["xcrun", "simctl", "install", UDID]);
-    expect(out[4]).toMatch(/serve-sim-uploads\/\d+-[0-9a-f]{8}\/staged\.ipa$/);
+  it("installs from a private staged-source snapshot and removes it afterward", async () => {
+    const uploadId = "staged-build";
+    await runHostActionAsync(
+      {
+        action: "upload.append",
+        params: {
+          uploadId,
+          first: true,
+          data: Buffer.from("argv fixture").toString("base64"),
+        },
+      },
+      "unused",
+    );
+    try {
+      const out = await argv("app.install", { udid: UDID, uploadId });
+      expect(out.slice(0, 4)).toEqual(["xcrun", "simctl", "install", UDID]);
+      expect(out[4]).toMatch(/install-snapshot-[^/]+\/source$/);
+      expect(existsSync(dirname(out[4]!))).toBe(false);
+      expect(existsSync(stagedUploadPath(uploadId))).toBe(true);
+    } finally {
+      await runHostActionAsync({ action: "upload.remove", params: { uploadId } }, "unused");
+    }
   });
 });
 
@@ -566,6 +588,15 @@ describe("serve-sim-backed actions", () => {
       UDID,
       "--quiet",
     ]);
+    expect(await argv("camera.mirror", { udid: UDID, value: "auto" })).toEqual([
+      "serve-sim",
+      "camera",
+      "mirror",
+      "auto",
+      "-d",
+      UDID,
+      "--quiet",
+    ]);
     expect(await argv("camera.stopWebcam", { udid: UDID })).toEqual([
       "serve-sim",
       "camera",
@@ -576,6 +607,15 @@ describe("serve-sim-backed actions", () => {
   });
 
   it("builds camera switch for each source", async () => {
+    expect(await argv("camera.switch", { udid: UDID, source: "stream" })).toEqual([
+      "serve-sim",
+      "camera",
+      "switch",
+      "stream",
+      "-d",
+      UDID,
+      "--quiet",
+    ]);
     expect(await argv("camera.switch", { udid: UDID, source: "placeholder" })).toEqual([
       "serve-sim",
       "camera",
@@ -614,6 +654,17 @@ describe("serve-sim-backed actions", () => {
   });
 
   it("builds camera inject for each source", async () => {
+    expect(await argv("camera.inject", { udid: UDID, mirror: "off", source: "stream" })).toEqual([
+      "serve-sim",
+      "camera",
+      "enable",
+      "-d",
+      UDID,
+      "--quiet",
+      "--stream",
+      "--mirror",
+      "off",
+    ]);
     expect(
       await argv("camera.inject", {
         udid: UDID,
@@ -625,7 +676,7 @@ describe("serve-sim-backed actions", () => {
     ).toEqual([
       "serve-sim",
       "camera",
-      BUNDLE,
+      "enable",
       "-d",
       UDID,
       "--quiet",
@@ -642,7 +693,17 @@ describe("serve-sim-backed actions", () => {
         mirror: "on",
         source: "webcam",
       }),
-    ).toEqual(["serve-sim", "camera", BUNDLE, "-d", UDID, "--quiet", "--webcam", "--mirror", "on"]);
+    ).toEqual([
+      "serve-sim",
+      "camera",
+      "enable",
+      "-d",
+      UDID,
+      "--quiet",
+      "--webcam",
+      "--mirror",
+      "on",
+    ]);
     expect(
       await argv("camera.inject", {
         udid: UDID,
@@ -650,7 +711,14 @@ describe("serve-sim-backed actions", () => {
         mirror: "on",
         source: "placeholder",
       }),
-    ).toEqual(["serve-sim", "camera", BUNDLE, "-d", UDID, "--quiet", "--mirror", "on"]);
+    ).toEqual(["serve-sim", "camera", "enable", "-d", UDID, "--quiet", "--mirror", "on"]);
+    expect(
+      await argv("camera.inject", {
+        udid: UDID,
+        mirror: "auto",
+        source: "placeholder",
+      }),
+    ).toEqual(["serve-sim", "camera", "enable", "-d", UDID, "--quiet", "--mirror", "auto"]);
   });
 
   it("builds the permission actions", async () => {

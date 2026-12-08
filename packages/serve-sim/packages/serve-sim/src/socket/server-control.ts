@@ -1,8 +1,14 @@
-import { messageToString, requestHost, type SseRequestHandler } from "./control-utils";
+import {
+  MAX_CAMERA_WS_FRAME_BYTES,
+  messageToString,
+  requestHost,
+  type SseRequestHandler,
+} from "./control-utils";
 import { isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
 import type { StreamSettings } from "../stream-settings";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
+import { screenshotMetadataFromHeaders } from "../screenshot-metadata";
 import {
   TOKEN_SUBPROTOCOL_PREFIX,
   acceptedTokenSubprotocol,
@@ -24,23 +30,78 @@ import {
 // runtime does that with `ws`, while other web runtimes can provide their own
 // socket object with the same small shape.
 //
-// Wire protocol (all JSON text frames):
+// Wire protocol (JSON text frames, except opt-in binary results):
 //   client → {token}                  first frame, when no token subprotocol was offered
 //   server → {ready:true}             auth accepted
 //   client → {id, action, params}      run one typed simulator action
 //   server → {id, stdout, stderr, exitCode}
+//   client → {id, action:"screenshot.capture",
+//             params:{udid?,display?,maxWidth?,format?,quality?,automation?,output:"binary"}}
+//   server → binary: uint32 BE id, then PNG or JPEG bytes; errors use {id, error}
+//   server → {id, screenshotMetadata}  directly after each binary frame
 //   client → {id, ui:{…}}             simulator-settings request (in-process,
 //   server → {id, …} | {id, error}     no shell round-trip)
 //   client → {sub, path}              subscribe to a same-origin SSE route
 //   server → {sub, data}              raw SSE bytes for that subscription
 //   server → {sub, end:true}          upstream closed
 //   client → {unsub: sub}             cancel a subscription
+//
+// Binary camera frames: opcode 1, one-byte UDID length, UTF-8 UDID, encoded JPEG.
+// Opcode 2 uses the same header without a payload to stop this socket’s feed.
+// Frames are dropped when the helper cannot keep up; they have no replies.
 
 const AUTH_TIMEOUT_MS = 10_000;
 // A shareable link must not spawn unbounded work: a subscription holds a stream or watcher and an
 // action spawns a process, so both are capped per socket.
 const MAX_SUBSCRIPTIONS_PER_SOCKET = 16;
 const MAX_ACTIONS_IN_FLIGHT_PER_SOCKET = 8;
+
+const MAX_STOPPED_CAMERAS_PER_SOCKET = 64;
+const BINARY_CAMERA_FRAME = 1;
+const BINARY_CAMERA_STOP = 2;
+const BINARY_DEVICE_BYTES = 36;
+
+export interface BinaryCameraFrame {
+  udid: string;
+  frame: Buffer;
+}
+
+function binaryCameraDevice(data: Buffer): string | null {
+  if (data.length < 2 + BINARY_DEVICE_BYTES || data[1] !== BINARY_DEVICE_BYTES) return null;
+  const udid = data.toString("utf8", 2, 2 + BINARY_DEVICE_BYTES);
+  // Claims use the uppercase UDID that camera actions resolve to.
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(udid) ? udid.toUpperCase() : null;
+}
+
+const QUEUED_CAMERA_ACTIONS = new Set(["camera.inject", "camera.switch", "camera.stopWebcam"]);
+
+/**
+ * Resolves a camera action's device name or UDID to the canonical UDID. The feed claim, the frame
+ * header, the helper socket path, and the action queue all key on that one spelling.
+ */
+async function resolveCameraTarget(
+  action: string,
+  params: Record<string, unknown> | undefined,
+): Promise<Record<string, unknown> | undefined> {
+  if (!QUEUED_CAMERA_ACTIONS.has(action) || typeof params?.udid !== "string") return params;
+  const device = await import("../device");
+  try {
+    return { ...params, udid: await device.resolveBootedDeviceAsync(params.udid) };
+  } catch (error) {
+    if (error instanceof device.DeviceResolutionError)
+      throw new InvalidHostActionError(error.message);
+    throw error;
+  }
+}
+
+export function parseBinaryCameraFrame(data: Buffer): BinaryCameraFrame | null {
+  if (data[0] !== BINARY_CAMERA_FRAME) return null;
+  const frameStart = 2 + BINARY_DEVICE_BYTES;
+  if (data.length <= frameStart || data.length - frameStart > MAX_CAMERA_WS_FRAME_BYTES)
+    return null;
+  const udid = binaryCameraDevice(data);
+  return udid ? { udid, frame: data.subarray(frameStart) } : null;
+}
 
 interface ExecMessage {
   token?: string;
@@ -59,6 +120,8 @@ export type ActionResultHandler = (
   action: string,
   params: Record<string, unknown> | undefined,
   result: { stdout: string; stderr: string; exitCode: number },
+  // Null once the socket closed: it can no longer send frames, so it must not claim the feed.
+  owner: symbol | null,
 ) => void;
 
 interface ExecChannelOptions {
@@ -70,21 +133,40 @@ interface ExecChannelOptions {
   ssePrefixes?: string[];
   /** In-process handler for `{id, ui}` simulator-settings requests. */
   onUiRequest?: UiRequestHandler;
+  /** Reuses the authenticated HTTP screenshot route and its device policy. */
+  onScreenshotRequest?: (payload: unknown, request: Request) => Promise<Response>;
   onActionResult?: ActionResultHandler;
+  /** False means ownership was lost; temporary delivery drops still return true. */
+  onCameraFrame?: (udid: string, frame: Buffer, owner: symbol) => boolean;
+  /** May run again after an in-flight action finishes; releasing ownership must be idempotent. */
+  onCameraClose?: (owner: symbol) => void;
+  onCameraStop?: (udid: string, owner: symbol) => void;
   /** Routes an authenticated subscription back through the owning middleware. */
   onSseRequest?: SseRequestHandler;
   serveSimBinPath?: string;
   singleDevicePolicy?: import("../single-device").SingleDevicePolicy;
+  unavailable?: boolean;
+  pendingActions?: Set<Promise<unknown>>;
   deviceName?: (udid: string) => string | undefined;
   /** Trusted initial settings from the owning middleware, never from action parameters. */
   streamSettings?: StreamSettings;
 }
 
+/** Runs a host action; `isCancelled` reports that the sending socket has closed. */
+type ExecRunAction = (
+  ...args: [...Parameters<typeof runHostActionAsync>, isCancelled?: () => boolean]
+) => ReturnType<typeof runHostActionAsync>;
+
 function wireExecSocket(
   ws: UpgradeHandlerWebSocket,
   request: Request,
   opts: ExecChannelOptions,
+  runAction: ExecRunAction,
+  resolveTarget: typeof resolveCameraTarget,
 ): void {
+  let closed = false;
+  const cameraOwner = Symbol("camera socket");
+  const stoppedCameras = new Set<string>();
   const subscriptions = new Map<number, { destroy: () => void }>();
   let actionsInFlight = 0;
   // A ui request spawns simctl or ax just as an action does, so both draw on the same ceiling.
@@ -210,7 +292,31 @@ function wireExecSocket(
     })();
   };
 
-  ws.on("message", (data) => {
+  ws.on("message", (data, isBinary) => {
+    if (closed) return;
+    if (isBinary) {
+      if (!authed) return;
+      const packet = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      if (packet[0] === BINARY_CAMERA_STOP && packet.length === 2 + BINARY_DEVICE_BYTES) {
+        const udid = binaryCameraDevice(packet);
+        if (udid) opts.onCameraStop?.(udid, cameraOwner);
+        return;
+      }
+      const parsed = parseBinaryCameraFrame(packet);
+      if (
+        parsed &&
+        opts.onCameraFrame?.(parsed.udid, parsed.frame, cameraOwner) === false &&
+        !stoppedCameras.has(parsed.udid)
+      ) {
+        if (stoppedCameras.size === MAX_STOPPED_CAMERAS_PER_SOCKET) {
+          ws.close();
+          return;
+        }
+        stoppedCameras.add(parsed.udid);
+        send({ cameraStopped: parsed.udid });
+      }
+      return;
+    }
     let msg: ExecMessage;
     try {
       msg = JSON.parse(messageToString(data)) as ExecMessage;
@@ -232,8 +338,56 @@ function wireExecSocket(
       subscriptions.delete(msg.unsub);
       return;
     }
+    if (opts.unavailable) {
+      send({
+        ...(typeof msg.id === "number" ? { id: msg.id } : { sub: msg.sub, end: true }),
+        error: "The Simulator session is being configured",
+      });
+      return;
+    }
     if (typeof msg.sub === "number" && typeof msg.path === "string") {
       subscribe(msg.sub, msg.path);
+      return;
+    }
+    if (
+      msg.action === "screenshot.capture" &&
+      msg.params !== null &&
+      typeof msg.params === "object" &&
+      (msg.params as { output?: unknown }).output === "binary"
+    ) {
+      const { id } = msg;
+      if (typeof id !== "number" || !Number.isInteger(id) || id < 0 || id > 0xffff_ffff) {
+        send({ id, error: "Screenshot id must be an unsigned 32-bit integer" });
+        return;
+      }
+      if (!opts.onScreenshotRequest) {
+        send({ id, error: "screenshot requests not supported" });
+        return;
+      }
+      if (!reserveAction(id)) return;
+      const task = opts
+        .onScreenshotRequest(msg.params ?? {}, request)
+        .then(async (response) => {
+          if (!response.ok) {
+            const body = (await response.json()) as { error?: string };
+            send({ id, error: body.error ?? "Screenshot failed" });
+            return;
+          }
+          const image = Buffer.from(await response.arrayBuffer());
+          if (ws.readyState !== ws.OPEN) return;
+          const frame = Buffer.allocUnsafe(4 + image.length);
+          frame.writeUInt32BE(id);
+          image.copy(frame, 4);
+          ws.send(frame);
+          // A binary frame has no room for metadata. Send it next, before any other reply for this id.
+          send({ id, screenshotMetadata: screenshotMetadataFromHeaders(response.headers) });
+        })
+        .catch(() => send({ id, error: "Screenshot failed" }))
+        .finally(() => {
+          actionsInFlight -= 1;
+          opts.pendingActions?.delete(task);
+        });
+      opts.pendingActions?.add(task);
       return;
     }
     if (typeof msg.id === "number" && msg.ui !== undefined) {
@@ -243,13 +397,15 @@ function wireExecSocket(
         return;
       }
       if (!reserveAction(id)) return;
-      opts
+      const task = opts
         .onUiRequest(msg.ui)
         .then((reply) => send({ id, ...reply }))
         .catch((e: unknown) => send({ id, error: e instanceof Error ? e.message : String(e) }))
         .finally(() => {
           actionsInFlight -= 1;
+          opts.pendingActions?.delete(task);
         });
+      opts.pendingActions?.add(task);
       return;
     }
     if (typeof msg.id !== "number") {
@@ -274,17 +430,30 @@ function wireExecSocket(
       send({ id, error: error instanceof Error ? error.message : "Invalid device" });
       return;
     }
-    runHostActionAsync(
-      { ...msg, params },
-      opts.serveSimBinPath ?? "serve-sim",
-      opts.streamSettings,
-      opts.deviceName,
-    )
+    const task = resolveTarget(action, params)
+      .then((target) => {
+        params = target;
+        return runAction(
+          { ...msg, params },
+          opts.serveSimBinPath ?? "serve-sim",
+          opts.streamSettings,
+          opts.deviceName,
+          () => closed,
+        );
+      })
       .then((result) => {
         try {
-          opts.onActionResult?.(action, params, result);
-        } catch {
-          // Diagnostic side-channel; a failure here must not break the reply.
+          opts.onActionResult?.(action, params, result, closed ? null : cameraOwner);
+          if (
+            result.exitCode === 0 &&
+            params?.source === "stream" &&
+            typeof params.udid === "string" &&
+            (action === "camera.inject" || action === "camera.switch")
+          ) {
+            stoppedCameras.delete(params.udid);
+          }
+        } catch (e) {
+          console.error("serve-sim action result hook failed:", e);
         }
         send({ id, ...result });
       })
@@ -296,15 +465,24 @@ function wireExecSocket(
       })
       .finally(() => {
         actionsInFlight -= 1;
+        opts.pendingActions?.delete(task);
       });
+    opts.pendingActions?.add(task);
   });
 
-  ws.on("error", () => ws.close());
-  ws.on("close", () => {
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    opts.onCameraClose?.(cameraOwner);
     clearTimeout(authTimer);
     for (const sub of subscriptions.values()) sub.destroy();
     subscriptions.clear();
+  };
+  ws.on("error", () => {
+    cleanup();
+    ws.close();
   });
+  ws.on("close", cleanup);
 }
 
 function isAllowedExecOrigin(
@@ -328,6 +506,50 @@ function isAllowedExecOrigin(
  * for the exec channel, false when the caller should close or route it.
  */
 export function createExecWebSocketHandler(opts: ExecChannelOptions) {
+  const cameraActions = new Map<string, Promise<void>>();
+  const runAction: ExecRunAction = (msg, binPath, streamSettings, deviceName, isCancelled) => {
+    const { action, params } = msg;
+    const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
+    if (
+      (action !== "camera.inject" &&
+        action !== "camera.switch" &&
+        action !== "camera.stopWebcam") ||
+      typeof udid !== "string"
+    ) {
+      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+    }
+    const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
+      // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
+      // the frames of the socket that holds the feed. Checked here, when the action reaches the
+      // front of the queue. A queued stop still runs.
+      const source = (params as { source?: unknown }).source;
+      if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
+        throw new InvalidHostActionError("connection closed before the camera action ran");
+      }
+      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+    });
+    const settled = result.then(
+      () => {},
+      () => {},
+    );
+    cameraActions.set(udid, settled);
+    void settled.then(() => {
+      if (cameraActions.get(udid) === settled) cameraActions.delete(udid);
+    });
+    return result;
+  };
+  // A name lookup runs simctl, so a later action by UDID could otherwise join a device's queue first.
+  // Lookups run one at a time, in arrival order; each action joins its queue before the next lookup starts.
+  let cameraAdmission: Promise<unknown> = Promise.resolve();
+  const resolveTarget: typeof resolveCameraTarget = (action, params) => {
+    if (!QUEUED_CAMERA_ACTIONS.has(action) || typeof params?.udid !== "string") {
+      return Promise.resolve(params);
+    }
+    const target = cameraAdmission.then(() => resolveCameraTarget(action, params));
+    // The caller queues the action as `target` settles; the next lookup starts a microtask later.
+    cameraAdmission = target.catch(() => {});
+    return target;
+  };
   return function handleWebSocket(request: Request, websocket: UpgradeHandlerWebSocket): boolean {
     const url = new URL(request.url);
     if (url.pathname !== opts.path && url.pathname !== `${opts.path}/`) return false;
@@ -339,7 +561,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
       return true;
     }
 
-    wireExecSocket(websocket, request, opts);
+    wireExecSocket(websocket, request, opts, runAction, resolveTarget);
     return true;
   };
 }

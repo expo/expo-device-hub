@@ -15,19 +15,27 @@ if (process.platform !== "darwin" || process.arch !== "arm64") {
   throw new Error("Physical iOS capture builds require an Apple Silicon Mac.");
 }
 const root = resolve(import.meta.dir, "../native/ios-device");
-// @ref LLP 0015#physical-ios-transport — reuse the pinned adapter instead of maintaining a copy.
+// @ref LLP 0031#physical-ios-transport — reuse the pinned adapter instead of maintaining a copy.
 const revision = "7ea9a42c713117464a36c2f4ebde424b13059bb7";
-const checksum = "d30b64b1863a0613fabd6974eddf1fb39dfb26107b4bc59f1073df0ed1ccbd58";
+// GitHub includes the repository name in every tar entry. The rename changed
+// the archive digest while preserving the pinned commit and native source.
+const archiveRoots = new Map([
+  ["969aa520526bac1128a2161fa605364c223c9e0a8f0e63262351a415e96e8aa7", "mobile-dev"],
+  ["d30b64b1863a0613fabd6974eddf1fb39dfb26107b4bc59f1073df0ed1ccbd58", "codex-mobile-dev-plugin"],
+]);
 const archive = resolve(root, "source.tar.gz");
 const source = resolve(root, "source");
 if (!existsSync(archive)) {
   const response = await fetch(
-    `https://codeload.github.com/callstackincubator/codex-mobile-dev-plugin/tar.gz/${revision}`,
+    `https://codeload.github.com/callstackincubator/mobile-dev/tar.gz/${revision}`,
   );
   if (!response.ok) throw new Error(`Cannot download iOS adapter: HTTP ${response.status}`);
   writeFileSync(archive, new Uint8Array(await response.arrayBuffer()));
 }
-if (createHash("sha256").update(readFileSync(archive)).digest("hex") !== checksum) {
+const archiveRoot = archiveRoots.get(
+  createHash("sha256").update(readFileSync(archive)).digest("hex"),
+);
+if (!archiveRoot) {
   throw new Error(`iOS adapter checksum mismatch. Remove ${archive} and retry.`);
 }
 rmSync(source, { recursive: true, force: true });
@@ -38,7 +46,7 @@ execFileSync("tar", [
   "--strip-components=4",
   "-C",
   source,
-  `codex-mobile-dev-plugin-${revision}/packages/native/ios-mirror`,
+  `${archiveRoot}-${revision}/packages/native/ios-mirror`,
 ]);
 execFileSync("patch", ["-p1", "-F0", "-i", resolve(import.meta.dir, "ios-device.patch")], {
   cwd: source,

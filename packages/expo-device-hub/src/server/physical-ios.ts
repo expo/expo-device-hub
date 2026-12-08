@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { listPhysicalDevices } from "@expo/hub-apple-utils";
 import { SERVER_PLATFORM_FILTER } from "./platform-filter";
@@ -35,7 +36,7 @@ function openCapture(udid: string): Promise<PhysicalCapture> {
   let addon;
   try {
     addon = createRequire(import.meta.url)(
-      new URL("../../native/ios-device/ios-device.node", import.meta.url).pathname,
+      fileURLToPath(new URL("../../native/ios-device/ios-device.node", import.meta.url)),
     );
   } catch {
     throw new Error(
@@ -58,7 +59,7 @@ type Session = {
 const MAX_BODY = 32 * 1024;
 
 /** Every viewer owns its capture; closing it stops only the stream IDs it opened. */
-// @ref LLP 0015#session-ownership — isolate viewers and release abandoned captures.
+// @ref LLP 0031#session-ownership — isolate viewers and release abandoned captures.
 export function createPhysicalIosHandler(open = openCapture, discover = listPhysicalDevices) {
   const sessions = new Map<string, Session>();
   let opening = 0;

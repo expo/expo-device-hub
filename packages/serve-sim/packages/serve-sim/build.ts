@@ -116,6 +116,7 @@ const pkgVersion = JSON.parse(readFileSync(resolve(root, "package.json"), "utf-8
 const PREVIEW_DEFINE = {
   __PREVIEW_HTML_B64__: JSON.stringify(htmlB64),
   __SERVE_SIM_VERSION__: JSON.stringify(pkgVersion),
+  __SERVE_SIM_COMPILED__: "false",
 };
 
 // ─── 3. Middleware ESM (@expo/serve-sim/middleware) ─────────────────────────────
@@ -234,7 +235,7 @@ try {
     minify: true,
     outdir: compileDir,
     naming: "serve-sim.js",
-    define: PREVIEW_DEFINE,
+    define: { ...PREVIEW_DEFINE, __SERVE_SIM_COMPILED__: "true" },
     external: ["ws"],
   });
   if (!staged.success) {
@@ -281,6 +282,16 @@ console.log("dist/serve-sim      (compiled binary)");
   console.log("dist/capability-loader/libServeSimCapabilityLoader.dylib");
 }
 
+// Resident egress artifacts are built here but are enrolled only by an explicit request.
+{
+  const result = spawnSync(
+    "bash",
+    [resolve(root, "Sources/ServeSimEgressGuard/build.sh"), resolve(distDir, "egress-guard")],
+    { stdio: "inherit" },
+  );
+  if (result.status !== 0) throw new Error("ServeSimEgressGuard build failed.");
+}
+
 // ─── 6. SimCameraInjector dylib + SimCameraHelper host CLI ───────────────
 // Both ship in dist/simcam/ so they tarball alongside the JS bin. The CLI's
 // `camera` verb resolves them via locateCameraDylib / locateCameraHelper.
@@ -319,6 +330,17 @@ if (axSettingsBuild.status !== 0) {
   process.exit(axSettingsBuild.status ?? 1);
 }
 console.log("dist/simax/serve-sim-ax-settings");
+
+const permissionsBuild = spawnSync(
+  "bash",
+  [resolve(root, "Sources/SimPermissions/build.sh"), resolve(distDir, "simperm")],
+  { stdio: "inherit" },
+);
+if (permissionsBuild.status !== 0) {
+  console.error("SimPermissions build failed.");
+  process.exit(permissionsBuild.status ?? 1);
+}
+console.log("dist/simperm/serve-sim-permissions");
 
 // ─── 8. simulator pasteboard tools ────────────────────────────────────────
 
@@ -368,11 +390,15 @@ console.log("dist/simnet/libSimNetProxy.dylib");
 
 // mitmproxy loads the Python add-on from disk.
 
-cpSync(resolve(root, "src/capture/mitm-addon"), resolve(distDir, "capture/mitm-addon"), {
-  recursive: true,
-  // Exclude interpreter-specific bytecode.
-  filter: (source) => !source.includes("__pycache__"),
-});
+cpSync(
+  resolve(root, "src/capabilities/network-capture/mitm-addon"),
+  resolve(distDir, "capture/mitm-addon"),
+  {
+    recursive: true,
+    // Exclude interpreter-specific bytecode.
+    filter: (source) => !source.includes("__pycache__"),
+  },
+);
 console.log("dist/capture/mitm-addon/");
 
 console.log("Done.");

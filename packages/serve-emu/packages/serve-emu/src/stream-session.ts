@@ -1,8 +1,15 @@
 import { ControlInputQueue } from "./control-input-queue.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
+import type { GrpcRecordingOutput } from "./grpc-recording-encoder.ts";
 import { startGrpcSession } from "./grpc-session.ts";
 import { H264StartupGate } from "./h264-readiness.ts";
-import { startScrcpy, type ScrcpySession, type StartOpts, type VideoPacket } from "./scrcpy.ts";
+import {
+  startScrcpy,
+  waitForDeviceBoot,
+  type ScrcpySession,
+  type StartOpts,
+  type VideoPacket,
+} from "./scrcpy.ts";
 import type {
   GrpcCaptureDiagnostics,
   GrpcEncoder,
@@ -47,6 +54,11 @@ export type EmuSession = {
   readonly diagnostics?: () => EmuSessionDiagnostics;
   /** Present only on the scrcpy adapter during the server migration. */
   readonly rawScrcpy?: ScrcpySession;
+  /**
+   * True when the session encodes the screen recording itself, from `recording`. Its
+   * `readFrame` packets are then for viewers only.
+   */
+  readonly feedsRecording?: boolean;
   readFrame(): Promise<VideoPacket | null>;
   /** Emits only the first terminal failure and immediately replays it to late subscribers. */
   onFatal(listener: (failure: StreamFailure) => void): () => void;
@@ -62,15 +74,25 @@ export type StartEmuSessionOptions = StartOpts & {
   encoder?: GrpcEncoder;
   /** Exact input source. scrcpy capture always requires scrcpy input. */
   inputSource: InputSource;
+  /**
+   * A foldable's recording on a fixed canvas. Only gRPC capture encodes it; scrcpy capture
+   * ignores it, and the recording then takes the viewers' packets.
+   */
+  recording?: GrpcRecordingOutput;
 };
 
-export async function startEmuSession(options: StartEmuSessionOptions): Promise<EmuSession> {
+export async function startEmuSession(
+  options: StartEmuSessionOptions,
+  dependencies: { waitForBoot?: typeof waitForDeviceBoot } = {},
+): Promise<EmuSession> {
+  const waitForBoot = dependencies.waitForBoot ?? waitForDeviceBoot;
   if (options.mode === "grpc-screenshot") {
     if (!isEmulatorSerial(options.serial)) {
       throw new Error(
         `grpc-screenshot requires an Android Emulator serial; received ${options.serial}`,
       );
     }
+    await waitForBoot({ serial: options.serial, signal: options.signal });
     return startGrpcSession(options);
   }
   if (options.mode !== "scrcpy") {
@@ -80,7 +102,8 @@ export async function startEmuSession(options: StartEmuSessionOptions): Promise<
   if (options.inputSource !== "scrcpy") {
     throw new Error("scrcpy streaming requires scrcpy input");
   }
-  const { encoder: _encoder, ...scrcpyOptions } = options;
+  await waitForBoot({ serial: options.serial, signal: options.signal });
+  const { encoder: _encoder, recording: _recording, ...scrcpyOptions } = options;
   return prepareDecodableScrcpySession(await startScrcpy(scrcpyOptions), options.signal);
 }
 

@@ -199,9 +199,9 @@ export function deviceListFingerprint(list: HubDeviceList): string {
           booted,
           physical,
           transport,
-          model,
           supported,
-          deviceFrame,
+          model,
+          deviceModel,
           lastUsedAt,
         }) => ({
           id,
@@ -211,9 +211,9 @@ export function deviceListFingerprint(list: HubDeviceList): string {
           booted,
           physical,
           transport,
-          model,
           supported,
-          deviceFrame,
+          model,
+          deviceModel,
           lastUsedAt,
         }),
       )

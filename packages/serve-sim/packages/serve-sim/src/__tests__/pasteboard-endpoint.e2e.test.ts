@@ -4,12 +4,12 @@ import { join } from "path";
 import * as deviceSessions from "../device-session";
 import { simMiddleware } from "../middleware";
 import { servePreview } from "../runtime";
-import { MAX_PASTEBOARD_TEXT_BYTES, PasteboardBusyError } from "../sim-pasteboard";
+import { MAX_PASTEBOARD_TEXT_BYTES, PasteboardBusyError } from "../capabilities/clipboard";
 import {
   PasteboardCopyTimeoutError,
   copyFromSim,
   withCleanupWarning,
-} from "../sim-pasteboard-copy";
+} from "../capabilities/clipboard";
 import {
   ensureFixtureInstalled,
   FIXTURE_BUNDLE,
@@ -22,7 +22,7 @@ import {
   withSkipPbpaste,
   writeTestPasteboard,
 } from "./pasteboard-sim";
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { installShims, useTempStateDir } from "./helpers";
 
 const TEST_TOKEN = "test-token";
@@ -446,7 +446,7 @@ for (const app of PASTEBOARD_TEST_APPS) {
 
     afterAll(() => {
       session?.unsubscribe();
-    }, 60_000);
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     test("returns JSON text for an explicit device", async () => {
       const probe = `serve-sim-pasteboard-probe-${app.label.replace(/\s+/g, "-")}`;

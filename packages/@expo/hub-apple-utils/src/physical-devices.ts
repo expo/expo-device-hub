@@ -9,7 +9,7 @@ export interface PhysicalAppleDevice {
   kind: "iPhone" | "iPad";
   osVersion: string;
   connected: boolean;
-  transport: string | null;
+  transport: "usb" | "wifi" | null;
 }
 
 /** xcdevice reports USB availability even before CoreDevice establishes its tunnel. */

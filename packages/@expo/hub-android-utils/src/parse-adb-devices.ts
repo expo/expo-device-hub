@@ -37,6 +37,29 @@ export function isOnline(device: AdbDevice): boolean {
   return device.state === "device";
 }
 
+/** A loopback serial can be a forwarded device or a local Android runtime. */
+export function adbTransport({ serial, fields }: AdbDevice): "usb" | "wifi" | undefined {
+  if (fields.usb) return "usb";
+  if (/\._adb-tls-connect\._tcp\.?$/i.test(serial)) return "wifi";
+  if (!/^(?:\[[^\]]+\]|[^:/\s]+):\d+$/.test(serial)) return undefined;
+
+  let host: string;
+  try {
+    host = new URL(`http://${serial}`).hostname;
+  } catch {
+    return undefined;
+  }
+  if (
+    host === "localhost" ||
+    host === "localhost." ||
+    host === "[::1]" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host)
+  ) {
+    return undefined;
+  }
+  return "wifi";
+}
+
 function parseFields(tokens: string[]): Record<string, string> {
   const fields: Record<string, string> = {};
 

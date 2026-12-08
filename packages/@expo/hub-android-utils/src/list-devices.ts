@@ -10,7 +10,7 @@ import {
   toEmulatorDevice,
   toPhysicalDevice,
 } from "./device-mapping";
-import { isOnline, parseAdbDevices } from "./parse-adb-devices";
+import { adbTransport, isOnline, parseAdbDevices } from "./parse-adb-devices";
 import { parseAvdList } from "./parse-avd-list";
 import { parseEmuAvdName } from "./parse-emu-avd-name";
 import { isEmulatorProps, parseGetprop } from "./parse-getprop";
@@ -69,14 +69,10 @@ async function inspectConnectedDevices(
   for (const device of online) {
     const inspected = await inspectDevice(adb, device.serial, tools);
     error ??= inspected.error;
-    if (inspected.error) continue;
-    if (!inspected.value.isEmulator) {
-      inspected.value.transport = device.fields.usb
-        ? "usb"
-        : /:\d+$|\._adb-tls-connect\._tcp\.?$/.test(device.serial)
-          ? "wifi"
-          : undefined;
-    }
+    // A getprop failure leaves the device unknown. A failed console lookup still
+    // identifies an emulator, which can be listed by its ADB serial.
+    if (inspected.error && !inspected.value.isEmulator) continue;
+    if (!inspected.value.isEmulator) inspected.value.transport = adbTransport(device);
     connected.push(inspected.value);
   }
   return result(connected, error);

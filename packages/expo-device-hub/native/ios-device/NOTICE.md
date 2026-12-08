@@ -1,6 +1,6 @@
 # Physical iOS capture dependency
 
-The optional build fetches Callstack's MIT-licensed `codex-mobile-dev-plugin` at commit
+The optional build fetches Callstack's MIT-licensed [mobile-dev](https://github.com/callstackincubator/mobile-dev) (formerly `codex-mobile-dev-plugin`) at commit
 `7ea9a42c713117464a36c2f4ebde424b13059bb7`, directory `packages/native/ios-mirror`.
 The archive is SHA-256 verified before extraction. See CALLSTACK-LICENSE.txt.
 The small `scripts/ios-device.patch` removes telemetry, renames the crate, and

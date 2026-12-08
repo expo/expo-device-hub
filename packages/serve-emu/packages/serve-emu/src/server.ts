@@ -9,9 +9,10 @@ import {
   handleCameraRequest,
   readCameraWiring,
 } from "./camera.ts";
-import { screenshotResponse } from "./screenshot-response.ts";
+import { captureScreenshot, screenshotResponse } from "./screenshot-response.ts";
 import { getExecSnapshot } from "./exec.ts";
-import { getFoldStatus, setFoldPosture } from "./fold.ts";
+import { permissionQueueErrorResponse } from "./permission-requests.ts";
+import { applyFoldRequest, getFoldStatus } from "./fold.ts";
 import { getHardwareEncoderError } from "./h264-encoder.ts";
 import {
   getFontWeight,
@@ -33,9 +34,9 @@ import {
   setNightMode,
   setReduceMotion,
   setSoftwareKeyboard,
+  getDisplayOrientation,
   setUserRotation,
   type NightMode,
-  type OrientationMode,
 } from "./adb.ts";
 import {
   findAccessibilityNode,
@@ -56,7 +57,7 @@ import {
 } from "./app-management.ts";
 import { listPermissions, resetPermissions } from "./app-permissions.ts";
 import { getForegroundApp } from "./app-info.ts";
-import { readAppIcon } from "./apk-icon.ts";
+import { readAppDetails } from "./apk-icon.ts";
 import { terminalTransitionAllowed, type SessionStatus } from "./session-status.ts";
 import { FRAME_META_HEADER_BYTES, epochNowMs, writeFrameMetaHeader } from "./shared/frame-meta.ts";
 import {
@@ -96,7 +97,7 @@ import {
   DeviceSessionManager,
   SessionChangedError,
 } from "./device-session-context.ts";
-import type { DeviceSessionState } from "./device-session-state.ts";
+import type { DeviceSessionState, DeviceSessionStateOptions } from "./device-session-state.ts";
 import { routePlaybackErrorResponse } from "./route-playback-api.ts";
 import { JsonResponseTracker } from "./json-response.ts";
 import { parseSessionPageQuery } from "./session-api.ts";
@@ -124,6 +125,8 @@ import {
   streamEncoderSettingsEqual,
   StreamSettingsUnavailableError,
   viewerTransportsFor,
+  webSocketVideoAllowed,
+  STREAM_TRANSPORT_LOCKED,
   type StreamEncoderSettings,
   type StreamEncoderSettingsPatch,
   type StreamSettings,
@@ -151,7 +154,10 @@ import {
   isGrpcImageMode,
   isInputSource,
   isStreamMode,
+  isOrientationMode,
+  ORIENTATION_MODE_ERROR,
   parseDisplayDensityScale,
+  parseFoldRequest,
   parseFontScale,
   parseStreamModeRequest,
   STREAM_MODES,
@@ -321,6 +327,10 @@ export type ServerDependencies = {
   readCameraWiring?: typeof readCameraWiring;
   loadAccessibility?: (serial: string, signal: AbortSignal) => Promise<AccessibilitySnapshot>;
   setLocation?: (serial: string, fix: GeoFix, signal: AbortSignal) => Promise<void>;
+  /** Read the display pose, like `setLocation`, for each device's state; adb by default. */
+  readOrientation?: DeviceSessionStateOptions["readOrientation"];
+  /** Lock or free the rotation for each device's state; adb by default. */
+  applyRotation?: DeviceSessionStateOptions["applyRotation"];
   createInputQueue?: (session: ScrcpySession) => ControlInputQueue;
   recoveryClock?: RecoveryWatchdogClock;
   createUploadManager?: (options: UploadManagerOptions) => UploadManager;
@@ -551,8 +561,15 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       serial,
       generation,
       stream,
-      applyLocation: setLocation,
-      deviceState,
+      ...(deviceState
+        ? { deviceState }
+        : {
+            applyLocation: setLocation,
+            readOrientation:
+              dependencies.readOrientation ?? ((serial) => getDisplayOrientation(serial)),
+            applyRotation:
+              dependencies.applyRotation ?? ((serial, mode) => setUserRotation(serial, mode)),
+          }),
     });
     context.registerCleanup(() =>
       uploads.cancelGeneration(
@@ -631,6 +648,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       inputSource: context.stream.inputSource,
       grpcCapture: context.stream.diagnostics?.().grpcCapture ?? null,
       size: { width: context.screen.width, height: context.screen.height },
+      pose: context.deviceState.orientation.current(),
       clients: context.clients.size,
       videoClients: Array.from(context.clients).filter((client) => client.video).length,
       stream: redactedStreamSettings(streamSettings),
@@ -848,6 +866,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   };
 
   const errorResponse = (err: unknown, fallbackStatus = 400) => {
+    const permissionError = permissionQueueErrorResponse(err);
+    if (permissionError) return permissionError;
     const error = err instanceof Error ? err.message : String(err);
     if (err instanceof SessionChangedError) {
       return Response.json({ ok: false, code: err.code, error }, { status: 409 });
@@ -1829,6 +1849,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
               width: requestContext.screen.width,
               height: requestContext.screen.height,
             },
+            pose: await requestContext.deviceState.orientation.fresh(),
             status: requestContext.status,
             clients: requestContext.clients.size,
             stream: streamSettings,
@@ -2152,17 +2173,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
               throw new Error("orientation payload must be an object");
             }
             const orientation = (payload as Record<string, unknown>).orientation;
-            if (
-              orientation !== "auto" &&
-              orientation !== "portrait" &&
-              orientation !== "landscape"
-            ) {
-              throw new Error("orientation must be auto, portrait, or landscape");
-            }
+            if (!isOrientationMode(orientation)) throw new Error(ORIENTATION_MODE_ERROR);
             return Response.json({
               ok: true,
               orientation: await runForContext(requestContext, (context) =>
-                setUserRotation(context.serial, orientation as OrientationMode),
+                context.deviceState.setOrientation(orientation),
               ),
             });
           } catch (err) {
@@ -2189,14 +2204,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
             if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
               throw new Error("fold payload must be an object");
             }
-            const posture = (payload as Record<string, unknown>).posture;
-            if (posture !== "closed" && posture !== "opened") {
-              throw new Error("posture must be closed or opened");
-            }
+            const fold = parseFoldRequest(payload as Record<string, unknown>);
             return Response.json({
               ok: true,
               fold: await runForContext(requestContext, (context) =>
-                setFoldPosture(context.serial, posture),
+                applyFoldRequest(context.serial, fold),
               ),
             });
           } catch (err) {
@@ -2521,10 +2533,16 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           return new Response("method not allowed", { status: 405 });
         }
         try {
-          const png = await runForContext(requestContext, (context) =>
-            screencapPng(context.serial),
+          return await screenshotResponse(
+            () =>
+              runForContext(requestContext, (context) =>
+                captureScreenshot(
+                  () => screencapPng(context.serial),
+                  context.deviceState.orientation,
+                ),
+              ),
+            url,
           );
-          return await screenshotResponse(png, url);
         } catch (err) {
           return errorResponse(err);
         }
@@ -2684,18 +2702,21 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
 
       if (url.pathname === "/api/apps/grant") {
         if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-        return appJsonEndpoint(requestContext, req, (payload) =>
-          grantPermission(
+        return appJsonEndpoint(requestContext, req, (payload) => {
+          // @ref LLP 0013#app-permissions — keep the socket open for the queue and ADB after parsing
+          srv.timeout(req, 0);
+          return grantPermission(
             requestContext.serial,
             String(payload.packageName ?? ""),
             String(payload.permission ?? ""),
-          ),
-        );
+          );
+        });
       }
 
       if (url.pathname === "/api/apps/permissions") {
         if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
         try {
+          srv.timeout(req, 0);
           return Response.json(
             await runForContext(requestContext, (context) =>
               listPermissions(context.serial, url.searchParams.get("packageName") ?? ""),
@@ -2708,20 +2729,22 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
 
       if (url.pathname === "/api/apps/revoke") {
         if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-        return appJsonEndpoint(requestContext, req, (payload) =>
-          revokePermission(
+        return appJsonEndpoint(requestContext, req, (payload) => {
+          srv.timeout(req, 0);
+          return revokePermission(
             requestContext.serial,
             String(payload.packageName ?? ""),
             String(payload.permission ?? ""),
-          ),
-        );
+          );
+        });
       }
 
       if (url.pathname === "/api/apps/reset-permissions") {
         if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-        return appJsonEndpoint(requestContext, req, (payload) =>
-          resetPermissions(requestContext.serial, String(payload.packageName ?? "")),
-        );
+        return appJsonEndpoint(requestContext, req, (payload) => {
+          srv.timeout(req, 0);
+          return resetPermissions(requestContext.serial, String(payload.packageName ?? ""));
+        });
       }
 
       if (url.pathname === "/api/apps/icon") {
@@ -2731,9 +2754,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           return Response.json({
             ok: true,
             packageName: pkg,
-            icon: await runForContext(requestContext, (context) =>
-              readAppIcon(context.serial, pkg),
-            ),
+            ...(await runForContext(requestContext, (context) =>
+              readAppDetails(context.serial, pkg),
+            )),
           });
         } catch (err) {
           return errorResponse(err);
@@ -2846,6 +2869,12 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
         const frameMeta = url.searchParams.get("frame-meta") === "1";
         const video = url.searchParams.get("video") !== "0";
+        if (video && !webSocketVideoAllowed(streamSettings, requestContext.stream.meta.codecId)) {
+          return new Response(
+            JSON.stringify({ error: STREAM_TRANSPORT_LOCKED, transport: streamSettings.transport }),
+            { status: 409, headers: { "Content-Type": "application/json; charset=utf-8" } },
+          );
+        }
         const ok = srv.upgrade(req, {
           data: {
             id: nextId++,

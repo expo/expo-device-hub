@@ -1,6 +1,7 @@
 import { createHash } from "crypto";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
+import { isProcessAlive } from "./process-utils";
 import { stateDir } from "./state";
 
 export function cameraStateDir(): string {
@@ -16,10 +17,15 @@ interface InjectedBundlesState {
 export interface CameraHelperReply {
   [key: string]: unknown;
   ok?: boolean;
+  connected?: boolean;
   source?: string;
   arg?: string;
   mirror?: string;
   error?: string;
+  /** The shm header version. */
+  protocol?: number;
+  /** The control protocol and source set; absent from helpers of earlier releases. */
+  helperRevision?: number;
 }
 
 export interface CameraStatusReply extends CameraHelperReply {
@@ -43,16 +49,7 @@ export function cameraHelperSocketFile(udid: string): string {
   return `/tmp/serve-sim-cam-${short}.sock`;
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function readCameraHelperPid(udid: string): number | null {
+export function readCameraHelperPid(udid: string): number | null {
   try {
     const pid = Number(readFileSync(cameraHelperPidFile(udid), "utf-8").trim());
     return Number.isInteger(pid) && pid > 0 ? pid : null;

@@ -1,22 +1,17 @@
-import { tmpdir } from "os";
 import { join } from "path";
-import { readdirSync, mkdirSync, writeFileSync, renameSync, readFileSync, unlinkSync } from "fs";
+import { readdirSync, writeFileSync, renameSync, readFileSync, unlinkSync } from "fs";
 import type { StreamSettings } from "./stream-settings";
+import { ownerIsGone, readLaunchState } from "./capabilities/runtime/state";
+import { LOCK_POLL_MS, withLaunchStateLockSync } from "./capabilities/runtime/lock";
+import { stateDir, stateFileForDevice } from "./state-paths";
+
+export { stateDir, stateFileForDevice } from "./state-paths";
 export type {
   HttpStreamCodec,
   StreamSettings,
   WebRtcIceServer,
   WebRtcStreamCodec,
 } from "./stream-settings";
-
-/** Directory where serve-sim stores runtime state. Override with `SERVE_SIM_STATE_DIR`. */
-export function stateDir(): string {
-  return process.env.SERVE_SIM_STATE_DIR || join(tmpdir(), "serve-sim");
-}
-
-export function stateFileForDevice(udid: string): string {
-  return join(stateDir(), `server-${udid}.json`);
-}
 
 /** Written only when a helper's recording fails during shutdown. */
 export function recordingShutdownFailureFile(pid: number): string {
@@ -104,12 +99,23 @@ export function serverBaseUrl(
  *  Writes atomically (temp file + rename) so a concurrent reader never observes
  *  a truncated or partially-written file. */
 export function writeServeSimState(state: ServeSimDeviceState): void {
-  mkdirSync(stateDir(), { recursive: true });
-  const file = stateFileForDevice(state.device);
-  const tmp = `${file}.${process.pid}.tmp`;
-  // Holds TURN credentials and, when gated, the session token.
-  writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  renameSync(tmp, file);
+  // One poll reclaims stale locks without waiting on another process's native work.
+  withLaunchStateLockSync(
+    state.device,
+    () => {
+      const owner = readLaunchState(state.device)?.exclusivePid;
+      if (owner !== undefined && (!Number.isInteger(owner) || owner <= 1))
+        throw new Error(`Cannot read ownership for Simulator ${state.device}.`);
+      if (owner !== undefined && owner !== state.pid && !ownerIsGone(owner))
+        throw new Error(`Cannot publish Simulator ${state.device}: another session still owns it.`);
+      const file = stateFileForDevice(state.device);
+      const tmp = `${file}.${process.pid}.tmp`;
+      // Holds TURN credentials and, when gated, the session token.
+      writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+    },
+    LOCK_POLL_MS,
+  );
 }
 
 export function clearServeSimState(udid: string, ownerPid: number): void {
@@ -136,4 +142,16 @@ export function listStateFiles(): string[] {
   } catch {
     return [];
   }
+}
+
+/** Carries the session token like the primary device's does, or its readers start failing. */
+export function gridDeviceState(
+  udid: string,
+  port: number,
+  base: string,
+  streamSettings?: StreamSettings,
+  sessionToken?: string,
+): ServeSimDeviceState {
+  const state = inProcessServeSimState(udid, port, base, "127.0.0.1", streamSettings);
+  return sessionToken ? { ...state, token: sessionToken } : state;
 }

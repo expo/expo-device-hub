@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  SCREEN_LOAD_TIMEOUT_MS,
+  useScreenPresentation,
+  useSessionStatus,
+} from "./screen-presentation";
+import { RECONNECT_BASE_DELAY_MS, RECONNECT_MAX_DELAY_MS } from "./stream-reconnect";
 import { sessionTokenFetch } from "./session-token";
 import type { DeviceClient, DeviceConnectionOptions, ScreenSize, TouchSample } from "./types";
 import { NOOP_DEVICE_CLIENT } from "./useNoopDeviceClient";
+
+class PhysicalStreamInterrupted extends Error {}
 
 type Sample = { phase: number; x: number; y: number; width: number; height: number };
 const bytes = (value: string) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
@@ -15,8 +23,14 @@ export function usePhysicalIosDeviceClient({
 }: DeviceConnectionOptions): DeviceClient {
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const input = useRef<((sample: TouchSample) => void) | null>(null);
-  const [status, setStatus] = useState<DeviceClient["status"]>("idle");
-  const [error, setError] = useState<string | null>(null);
+  const screenSessionKey =
+    enabled && baseUrl && device ? JSON.stringify([baseUrl, device, token]) : null;
+  const { status, setStatus, error, setError } = useSessionStatus(screenSessionKey);
+  const presentation = useScreenPresentation(screenSessionKey, status, error, {
+    dropTimeoutMs: SCREEN_LOAD_TIMEOUT_MS,
+  });
+  const [attempt, setAttempt] = useState(0);
+  const retryDelay = useRef(RECONNECT_BASE_DELAY_MS);
   const [inputError, setInputError] = useState<string | null>(null);
   const [screen, setScreen] = useState<ScreenSize | null>(null);
   const attachVideo = useCallback(
@@ -28,8 +42,17 @@ export function usePhysicalIosDeviceClient({
   const sendTouch = useCallback((sample: TouchSample) => input.current?.(sample), []);
 
   useEffect(() => {
+    retryDelay.current = RECONNECT_BASE_DELAY_MS;
+    setScreen(null);
+    setInputError(null);
+    const target = canvas.current;
+    target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
+  }, [screenSessionKey]);
+
+  useEffect(() => {
     if (!enabled || !baseUrl || !device) return;
     let stopped = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let session: string | null = null;
     let decoder: VideoDecoder | null = null;
     let generation: number | undefined;
@@ -54,11 +77,26 @@ export function usePhysicalIosDeviceClient({
               ? AbortSignal.timeout(5_000)
               : controller.signal,
         keepalive: cleanup && operation !== "open",
+      }).catch((cause) => {
+        if (operation === "read" || operation === "open")
+          throw new PhysicalStreamInterrupted(String(cause));
+        throw cause;
       });
+      // A lost read or expired session needs a new capture. Setup, permission,
+      // and decoder failures still show their actionable errors.
+      if (operation === "read" && (response.status === 410 || response.status >= 500)) {
+        throw new PhysicalStreamInterrupted();
+      }
       const value = await response.json();
       if (!response.ok)
         throw new Error(value.error ?? `Device request failed (${response.status})`);
       return value;
+    };
+    const closeSession = () => {
+      if (!session) return;
+      const id = session;
+      session = null;
+      void request("close", { session: id }, true).catch(() => {});
     };
     const flushInput = async () => {
       if (inputting || stopped || !session || generation === undefined || !pending.length) return;
@@ -113,12 +151,6 @@ export function usePhysicalIosDeviceClient({
       void flushInput();
     };
     input.current = handleInput;
-    setStatus("connecting");
-    setError(null);
-    setInputError(null);
-    setScreen(null);
-    const target = canvas.current;
-    target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
     void (async () => {
       try {
         if (typeof VideoDecoder === "undefined")
@@ -128,10 +160,7 @@ export function usePhysicalIosDeviceClient({
         // Do not abort the open response: cleanup must learn its ID to close the capture.
         const opened = await request("open", { device }, true);
         session = opened.session;
-        if (stopped) {
-          await request("close", {}, true);
-          return;
-        }
+        if (stopped) return;
         decoder = new VideoDecoder({
           output(frame) {
             try {
@@ -141,7 +170,10 @@ export function usePhysicalIosDeviceClient({
                 target.width = width;
                 target.height = height;
               }
-              target.getContext("2d")?.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
+              const context = target.getContext("2d");
+              if (!context) return;
+              context.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
+              retryDelay.current = RECONNECT_BASE_DELAY_MS;
               setStatus("streaming");
             } finally {
               frame.close();
@@ -209,29 +241,38 @@ export function usePhysicalIosDeviceClient({
         }
       } catch (error) {
         if (!stopped && !controller.signal.aborted) {
-          setError(error instanceof Error ? error.message : String(error));
-          setStatus("error");
+          if (error instanceof PhysicalStreamInterrupted) {
+            setStatus("reconnecting");
+            retryTimer = setTimeout(
+              () => setAttempt((previous) => previous + 1),
+              retryDelay.current,
+            );
+            retryDelay.current = Math.min(retryDelay.current * 2, RECONNECT_MAX_DELAY_MS);
+          } else {
+            setError(error instanceof Error ? error.message : String(error));
+            setStatus("error");
+          }
         }
       } finally {
         if (input.current === handleInput) input.current = null;
         if (decoder && decoder.state !== "closed") decoder.close();
-        if (session) void request("close", {}, true).catch(() => {});
+        closeSession();
       }
     })();
     return () => {
       stopped = true;
+      clearTimeout(retryTimer);
       controller.abort();
       input.current = null;
       pending = [];
       if (decoder && decoder.state !== "closed") decoder.close();
-      if (session) void request("close", {}, true).catch(() => {});
+      closeSession();
     };
-  }, [enabled, baseUrl, device, token]);
+  }, [enabled, baseUrl, device, token, attempt, setStatus, setError]);
 
   return {
     ...NOOP_DEVICE_CLIENT,
-    status,
-    error,
+    ...presentation,
     inputError,
     screen,
     videoKind: "canvas",

@@ -59,11 +59,15 @@ const simctlModule = await import("../../simctl");
 mock.module("../../simctl", () => ({
   ...simctlModule,
   simctl: async (args: string[]) => {
+    if (args.join(" ") === `boot ${device}`)
+      throw new Error("Unable to boot device in current state: Booted");
+    if (args.join(" ") === "list devices -j")
+      return JSON.stringify({ devices: { iOS: [{ udid: device, state: "Booted" }] } });
     if (args.join(" ") === `bootstatus ${device} -b`) return "";
     throw new Error(`Unexpected host command: ${args.join(" ")}`);
   },
 }));
-mock.module("../../clipboard-session", () => ({
+mock.module("../../capabilities/clipboard/session", () => ({
   createClipboardSession: () => ({
     initialize: async () => {},
     dispose: async () => {
@@ -93,9 +97,9 @@ mock.module("../../native", () => ({
     }
   },
 }));
-const launchManager = await import("../../launch-manager");
+const launchManager = await import("../../capabilities/runtime/manager");
 let armed = false;
-mock.module("../../launch-manager", () => ({
+mock.module("../../capabilities/runtime/manager", () => ({
   ...launchManager,
   applyDefaultCapabilities: async (
     ...args: Parameters<typeof launchManager.applyDefaultCapabilities>
@@ -118,7 +122,7 @@ mock.module("../../launch-manager", () => ({
     armed = false;
   },
 }));
-const { captureRuntime } = await import("../../capture/runtime");
+const { captureRuntime } = await import("../../capabilities/network-capture/runtime");
 spyOn(captureRuntime, "disableAll").mockImplementation(async () => {
   event("capture-disable");
 });

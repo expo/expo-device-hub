@@ -17,12 +17,13 @@
 import { type AndroidDevice, listDevices as listAndroidDevices } from "@expo/hub-android-utils";
 import { listDevices as listAppleDevices, listPhysicalDevices } from "@expo/hub-apple-utils";
 
-import { type DeviceFrameProfileId } from "@expo/hub-components";
+import { type DeviceModelId } from "@expo/hub-client/models/catalog";
 
 import { type PlatformFilter } from "../platform-filter";
+import { androidDeviceModel, createAppleDeviceTypeNames } from "./device-models";
 import {
-  androidDeviceFrame,
-  appleDeviceFrame,
+  androidDevice3DModel,
+  appleDevice3DModel,
   isSupportedAndroidDevice,
   isSupportedAppleDevice,
 } from "./device-support";
@@ -46,11 +47,16 @@ export interface HubDevice {
    */
   physical: boolean;
   transport?: "usb" | "wifi";
-  model?: string;
   /** Whether this device type is in the set currently supported and tested by Hub. */
   supported: boolean;
-  /** Frame artwork available for this exact device model, or null when none is available. */
-  deviceFrame: DeviceFrameProfileId | null;
+  /**
+   * The exact hardware model, which picks the screen shape: the simulator device
+   * type name on iOS, such as "iPhone 17 Pro", or the AVD hardware profile id on
+   * Android, such as "pixel_9". Physical iOS reports its Xcode model name. Null when unknown.
+   */
+  model: string | null;
+  /** The 3D preview's model of this exact device model, or null when it has none. */
+  deviceModel: DeviceModelId | null;
   /**
    * Epoch ms the device was last used — drives the "Recents" relative time
    * ("18m ago", "2 days ago") in the add-device picker. For iOS this is the
@@ -73,13 +79,22 @@ interface PlatformDeviceList {
   error: SerializableError | null;
 }
 
+const appleDeviceTypeNames = createAppleDeviceTypeNames();
+
 /** Available iOS simulators with plist usage history, via `@expo/hub-apple-utils` → `simctl`. */
 export async function listIosSimulators(): Promise<PlatformDeviceList> {
   const listed = await listAppleDevices();
+  const available = listed.value.filter(
+    (device) => device.platform === "iOS" && device.isAvailable,
+  );
+  // Only listed simulators ask for a name: an unavailable one, whose runtime is gone, would
+  // never find its device type and would read the runtimes again every refresh interval.
+  const deviceTypeNames = await appleDeviceTypeNames(
+    available.map((device) => device.deviceTypeIdentifier),
+  );
 
   return {
-    devices: listed.value
-      .filter((device) => device.platform === "iOS" && device.isAvailable)
+    devices: available
       .map((device) => {
         const platform = device.platform ?? "iOS";
 
@@ -91,7 +106,10 @@ export async function listIosSimulators(): Promise<PlatformDeviceList> {
           booted: device.state.toLowerCase() === "booted",
           physical: false,
           supported: isSupportedAppleDevice(device),
-          deviceFrame: appleDeviceFrame(device),
+          model: device.deviceTypeIdentifier
+            ? (deviceTypeNames.get(device.deviceTypeIdentifier) ?? null)
+            : null,
+          deviceModel: appleDevice3DModel(device),
           lastUsedAt: latestTimestamp(device.lastUsedAt, device.lastBootedAt),
         };
       })
@@ -118,7 +136,8 @@ export async function listAndroidEmulators(): Promise<PlatformDeviceList> {
         physical: device.type === "device",
         transport: device.transport,
         supported: isSupportedAndroidDevice(device),
-        deviceFrame: androidDeviceFrame(device),
+        model: androidDeviceModel(device),
+        deviceModel: androidDevice3DModel(device),
         lastUsedAt: latestTimestamp(device.lastBootedAt),
       }))
       .filter((device) => device.booted || device.lastUsedAt !== undefined),
@@ -165,12 +184,9 @@ export async function listDevices(platform?: PlatformFilter): Promise<HubDeviceL
             booted: true,
             physical: true,
             model: device.model,
-            transport:
-              device.transport === "usb" || device.transport === "wifi"
-                ? device.transport
-                : undefined,
+            transport: device.transport ?? undefined,
             supported: true,
-            deviceFrame: null,
+            deviceModel: null,
           }),
         ),
     ],
