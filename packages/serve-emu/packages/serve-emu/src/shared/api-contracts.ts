@@ -472,9 +472,10 @@ export type CameraStatusResponse = ApiSuccess<{ camera: CameraStatus }>;
  * - `idle`: no audio was ever played, so no call is open.
  * - `waiting`: waiting for an app to record.
  * - `starting`: an app records, and the call is opening.
- * - `streaming`: the call is open. Audio flows while an app records.
+ * - `streaming`: the call is open, an app records, and audio flows.
+ * - `paused`: the call stays open, but no app records, so no audio flows.
  */
-const MICROPHONE_STREAM_STATES = ["idle", "waiting", "starting", "streaming"] as const;
+const MICROPHONE_STREAM_STATES = ["idle", "waiting", "starting", "streaming", "paused"] as const;
 export type MicrophoneStreamState = (typeof MICROPHONE_STREAM_STATES)[number];
 export type MicrophoneSourceStatus =
   | { kind: "silence" }

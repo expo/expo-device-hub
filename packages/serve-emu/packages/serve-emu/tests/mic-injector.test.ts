@@ -256,9 +256,12 @@ describe("MicInjector", () => {
     injector.play(constantPcm(60_000, 100), { label: "tone" });
     await clock.advance(1_000);
     const stream = streams[0]!;
+    expect(injector.status().stream).toBe("streaming");
 
     setRecording(false);
     await clock.advance(500);
+    // The call stays open, but no audio flows.
+    expect(injector.status().stream).toBe("paused");
     const paused = stream.packets.length;
     const position = injector.status().source;
     await clock.advance(5_000);
@@ -270,6 +273,7 @@ describe("MicInjector", () => {
     // Resumes on the very next poll instead of waiting a second RECORDING_POLL_MS.
     await clock.advance(RECORDING_POLL_MS);
     expect(stream.packets.length).toBeGreaterThan(paused);
+    expect(injector.status().stream).toBe("streaming");
     await clock.advance(1_000);
     expect(stream.packets.length).toBeGreaterThan(paused + 30);
     expect(streams.length).toBe(1);
