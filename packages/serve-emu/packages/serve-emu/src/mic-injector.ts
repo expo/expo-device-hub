@@ -176,10 +176,16 @@ export class MicInjector {
   async dispose(): Promise<void> {
     if (this.#abort.signal.aborted) return;
     this.#abort.abort(new Error("microphone injector disposed"));
-    await this.#run?.catch(() => {});
+    const run = this.#run?.catch(() => {});
+    if (run && !(await this.#settlesWithin(run, END_TIMEOUT_MS))) {
+      // A write that waits for an HTTP/2 drain wakes only when the call settles. An emulator
+      // that runs but stops reading would otherwise hold dispose, and server shutdown, forever.
+      this.#streamAbort.abort(new Error("microphone injector disposed"));
+      await run;
+    }
     const stream = this.#stream;
     this.#stream = null;
-    if (stream) {
+    if (stream && !this.#streamAbort.signal.aborted) {
       // End the call cleanly when possible, then cancel it.
       const ended = stream.end().catch(() => {});
       await Promise.race([ended, sleep(END_TIMEOUT_MS)]);
@@ -187,6 +193,20 @@ export class MicInjector {
     this.#streamAbort.abort(new Error("microphone injector disposed"));
     this.#resetStream();
     this.#state = "idle";
+  }
+
+  /** True when `promise` settles within `ms`. */
+  async #settlesWithin(promise: Promise<void>, ms: number): Promise<boolean> {
+    const timer = new AbortController();
+    const timedOut = this.#wait(ms, timer.signal).then(
+      () => false,
+      () => false,
+    );
+    try {
+      return await Promise.race([promise.then(() => true), timedOut]);
+    } finally {
+      timer.abort();
+    }
   }
 
   #start(): void {
