@@ -371,6 +371,38 @@ async function main(): Promise<void> {
     record(`staleLock:${lock}`, true);
   }
 
+  // The first run found emulator 36.1.9 on CI. `environment` mode needs 36.6.11 or later,
+  // so update the emulator package after the CI emulator stops.
+  if (process.env.PROBE_UPDATE_EMULATOR !== "0") {
+    const sdkmanager = [
+      join(SDK, "cmdline-tools", "latest", "bin", "sdkmanager"),
+      join(SDK, "cmdline-tools", "tools", "bin", "sdkmanager"),
+    ].find((p) => existsSync(p));
+    if (!sdkmanager) {
+      fail("sdkmanager not found; cannot update the emulator");
+    } else {
+      const update = await new Promise<RunResult>((resolve) => {
+        const child = spawn(sdkmanager, ["--install", "emulator", "--channel=0"], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d));
+        child.stderr.on("data", (d) => (stderr += d));
+        child.stdin.end("y\n".repeat(20));
+        child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+      });
+      const updated = readFileSync(join(SDK, "emulator", "source.properties"), "utf8").match(
+        /Pkg\.Revision=(.*)/,
+      )?.[1];
+      record("emulatorUpdate", {
+        code: update.code,
+        revision: updated,
+        stderrTail: update.stderr.split("\n").slice(-5),
+      });
+    }
+  }
+
   // environment.ini must exist before launch.
   writeFileSync(join(avdDir, "environment.ini"), sceneIni("color:#ff0000"));
 
@@ -466,14 +498,21 @@ async function main(): Promise<void> {
   record("launchArgs", args);
   const bootStart = performance.now();
   emulator = spawn(EMULATOR, args, { stdio: ["ignore", log, log], detached: true });
-  await adb(["wait-for-device"], 300_000);
+  let exited: { code: number | null; signal: string | null; afterSeconds: number } | null = null;
+  emulator.on("exit", (code, signal) => {
+    exited = { code, signal, afterSeconds: Math.round((performance.now() - bootStart) / 1000) };
+    record("emulatorExit", exited);
+  });
   let booted = false;
-  for (let i = 0; i < 300 && !booted; i++) {
-    booted = (await shell("getprop sys.boot_completed")) === "1";
+  for (let i = 0; i < 480 && !booted && !exited; i++) {
+    booted = (await shell("getprop sys.boot_completed", 10_000)) === "1";
     if (!booted) await sleep(1000);
   }
   record("bootSeconds", Math.round((performance.now() - bootStart) / 1000));
-  if (!booted) throw new Error("emulator did not boot in environment mode");
+  if (!booted) {
+    record("emulatorLogTail", readFileSync(logPath, "utf8").split("\n").slice(-80));
+    throw new Error("emulator did not boot in environment mode");
+  }
   await shell("input keyevent 82"); // dismiss keyguard
   const qemu = (await qemuProcesses())[0];
   record("qemu", { pid: qemu?.pid, args: qemu?.args });
