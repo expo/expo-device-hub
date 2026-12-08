@@ -45,9 +45,14 @@ function formatClock(ms: number) {
   return `${minutes}:${String(rem).padStart(2, "0")}`;
 }
 
-/** The app receives the source only while the audio call streams. Before that, no app records. */
+/**
+ * The app receives the source only while the audio call streams. Before that, no app records.
+ * `paused`: the call stays open, but the app stopped recording, so no audio flows.
+ */
 function callHint(stream: DeviceMicrophoneStreamState) {
-  return stream === "streaming" ? "Streaming" : "Waiting for recording";
+  if (stream === "streaming") return "Streaming";
+  if (stream === "paused") return "Paused: no app is recording";
+  return "Waiting for recording";
 }
 
 type MicrophoneSummary = {
