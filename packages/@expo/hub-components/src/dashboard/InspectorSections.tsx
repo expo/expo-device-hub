@@ -163,17 +163,21 @@ export function InspectorSections({
           onRemove={onRemoveDevice}
         />
       )}
-      {client && (device || client.streamCapabilities) && (
-        <StreamOptionsSection
-          client={client}
-          stale={stale}
-          streamMode={streamMode}
-          httpCodec={httpCodec}
-          streamModeAvailability={streamModeAvailability}
-          onStreamModeChange={onStreamModeChange}
-          onHttpCodecChange={onHttpCodecChange}
-        />
-      )}
+      {client &&
+        (device || client.streamCapabilities) &&
+        (device?.platform === "ios" && device.physical ? (
+          <UnavailableSection title="Stream options" />
+        ) : (
+          <StreamOptionsSection
+            client={client}
+            stale={stale}
+            streamMode={streamMode}
+            httpCodec={httpCodec}
+            streamModeAvailability={streamModeAvailability}
+            onStreamModeChange={onStreamModeChange}
+            onHttpCodecChange={onHttpCodecChange}
+          />
+        ))}
       {section("camera", (client) => (
         <CameraSection client={client} />
       ))}

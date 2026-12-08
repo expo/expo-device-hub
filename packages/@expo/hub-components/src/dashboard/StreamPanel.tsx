@@ -186,9 +186,11 @@ export function StreamPanel({
   };
   // Android has its own navigation buttons; iOS has only Home.
   const android = client.platform === "android";
+  const physicalIos = device.platform === "ios" && device.physical;
 
   const controls = (
     <StreamControls
+      deviceControlsDisabled={physicalIos}
       orientationUnavailable={client.orientationUnavailable}
       onBack={android ? () => client.pressButton("back") : undefined}
       onHome={() => client.pressButton("home")}

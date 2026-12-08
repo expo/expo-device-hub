@@ -212,6 +212,46 @@ describe("StreamControls", () => {
 });
 
 describe("StreamPanel", () => {
+  test.each([
+    ["ios", true, true],
+    ["ios", false, false],
+    ["android", true, false],
+    ["android", false, false],
+  ] as const)("Navigation availability for %s (physical: %s)", (platform, physical, disabled) => {
+    const markup = renderToStaticMarkup(
+      <StreamPanel
+        device={{
+          id: "device",
+          name: "Device",
+          version: "27",
+          platform,
+          physical,
+          booted: true,
+          supported: true,
+        }}
+        client={
+          {
+            platform,
+            status: "streaming",
+            orientationUnavailable: null,
+            capabilities: { clipboard: false },
+          } as DeviceClient
+        }
+        DeviceScreen={() => null}
+        displayScreen={() => null}
+      />,
+    );
+    const buttons = buttonTags(markup);
+    for (const label of ["Go to home screen", "Reload app", "Rotate device"]) {
+      const button = buttons.find((tag) => tag.includes(`aria-label="${label}"`));
+      expect(button).toBeDefined();
+      expect(button!.includes('disabled=""')).toBe(disabled);
+    }
+    expect(buttons.find((tag) => tag.includes('aria-label="Take screenshot"'))).not.toContain(
+      "disabled",
+    );
+  });
+
   test("locks Rotate from the client's orientationUnavailable, not from its status or recording", () => {
     const device: Device = {
       id: "android",

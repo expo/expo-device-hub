@@ -214,6 +214,27 @@ test("deviceListFingerprint includes a model that the server learns later", () =
   expect(deviceListFingerprint(unknown)).not.toBe(deviceListFingerprint(LIST));
 });
 
+test("deviceListFingerprint broadcasts physical connection and model changes", () => {
+  const connected: HubDeviceList = {
+    simulators: [{ ...IOS, physical: true, transport: "usb", model: "iPad Pro" }],
+    emulators: [],
+  };
+  const wireless: HubDeviceList = {
+    simulators: [{ ...connected.simulators[0], transport: "wifi" }],
+    emulators: [],
+  };
+  expect(deviceListFingerprint(connected)).not.toBe(deviceListFingerprint(wireless));
+  expect(deviceListFingerprint(wireless)).not.toBe(
+    deviceListFingerprint({ simulators: [], emulators: [] }),
+  );
+  expect(deviceListFingerprint(connected)).not.toBe(
+    deviceListFingerprint({
+      simulators: [{ ...connected.simulators[0], model: "iPad Air" }],
+      emulators: [],
+    }),
+  );
+});
+
 test("deviceListFingerprint includes 3D model changes", () => {
   const changed = { ...LIST, simulators: [{ ...IOS, deviceModel: "ios:iphone-18-pro" as const }] };
 

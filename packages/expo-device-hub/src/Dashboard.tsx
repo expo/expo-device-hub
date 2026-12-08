@@ -231,7 +231,12 @@ export default function Dashboard(_props: { dom?: import("expo/dom").DOMProps })
   // model is shown and attaches them; the flat screen streams otherwise.
   const client = useActiveDeviceClient(
     connectionStatus === "connected" && selected
-      ? { platform: selected.platform, device: selected.id, streamMode }
+      ? {
+          platform: selected.platform,
+          device: selected.id,
+          physical: selected.physical,
+          streamMode,
+        }
       : null,
     basePath(),
   );
@@ -273,7 +278,9 @@ export default function Dashboard(_props: { dom?: import("expo/dom").DOMProps })
       streamModeAvailability={selectedStreamModeAvailability}
       onStreamModeChange={handleStreamModeChange}
       onHttpCodecChange={setHttpCodec}
-      onShutdown={!singleDevice && selected ? () => shutdown(selected) : undefined}
+      onShutdown={
+        !singleDevice && selected && !selected.physical ? () => shutdown(selected) : undefined
+      }
       onRemove={!singleDevice && selected ? () => remove(selected) : undefined}
       clipboardRequest={clipboardRequest}
       onClipboardRequestHandled={() => setClipboardFallback(null)}

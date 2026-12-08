@@ -15,7 +15,7 @@
  */
 
 import { type AndroidDevice, listDevices as listAndroidDevices } from "@expo/hub-android-utils";
-import { listDevices as listAppleDevices } from "@expo/hub-apple-utils";
+import { listDevices as listAppleDevices, listPhysicalDevices } from "@expo/hub-apple-utils";
 
 import { type DeviceModelId } from "@expo/hub-client/models/catalog";
 
@@ -46,12 +46,13 @@ export interface HubDevice {
    * Physical devices can't be removed from Hub, so the UI hides that action.
    */
   physical: boolean;
+  transport?: "usb" | "wifi";
   /** Whether this device type is in the set currently supported and tested by Hub. */
   supported: boolean;
   /**
    * The exact hardware model, which picks the screen shape: the simulator device
    * type name on iOS, such as "iPhone 17 Pro", or the AVD hardware profile id on
-   * Android, such as "pixel_9". Null when unknown, such as for a physical device.
+   * Android, such as "pixel_9". Physical iOS reports its Xcode model name. Null when unknown.
    */
   model: string | null;
   /** The 3D preview's model of this exact device model, or null when it has none. */
@@ -133,6 +134,7 @@ export async function listAndroidEmulators(): Promise<PlatformDeviceList> {
         platform: "android" as const,
         booted: device.booted,
         physical: device.type === "device",
+        transport: device.transport,
         supported: isSupportedAndroidDevice(device),
         model: androidDeviceModel(device),
         deviceModel: androidDevice3DModel(device),
@@ -162,15 +164,34 @@ function latestTimestamp(...timestamps: Array<number | null>): number | undefine
 /** Every requested simulator and emulator/device, each tagged with its `booted` state. */
 export async function listDevices(platform?: PlatformFilter): Promise<HubDeviceList> {
   const empty = (): PlatformDeviceList => ({ devices: [], error: null });
-  const [simulators, emulators] = await Promise.all([
+  const [simulators, emulators, physical] = await Promise.all([
     platform === "android" ? empty() : listIosSimulators(),
     platform === "ios" ? empty() : listAndroidEmulators(),
+    platform === "android" ? { value: [], error: null } : listPhysicalDevices(),
   ]);
 
   return filterSessionDevices({
-    simulators: simulators.devices,
+    simulators: [
+      ...simulators.devices,
+      ...physical.value
+        .filter((device) => device.connected)
+        .map(
+          (device): HubDevice => ({
+            id: device.udid,
+            name: device.name,
+            version: `${device.kind === "iPad" ? "iPadOS" : "iOS"} ${device.osVersion}`,
+            platform: "ios",
+            booted: true,
+            physical: true,
+            model: device.model,
+            transport: device.transport ?? undefined,
+            supported: true,
+            deviceModel: null,
+          }),
+        ),
+    ],
     emulators: emulators.devices,
-    errors: [simulators.error, emulators.error].filter(
+    errors: [simulators.error, emulators.error, toSerializableError(physical.error)].filter(
       (error): error is SerializableError => error !== null,
     ),
   });

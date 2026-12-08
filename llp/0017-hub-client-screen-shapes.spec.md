@@ -66,7 +66,7 @@ A shape is a CSS `clip-path` polygon in percentages of the element: 19 samples o
 
 ## Hub dashboard
 
-- The Hub server sends each device's `model`: the device type name from `simctl list runtimes` for a simulator, and `hw.device.name` for an emulator. A physical device has none [observed: `expo-device-hub/src/server/device-models.ts`].
+- The Hub server sends each device's `model`: the device type name from `simctl list runtimes` for a simulator, and `hw.device.name` for an emulator. A physical iOS device supplies its Xcode model name. A physical Android device has no AVD profile [observed: `expo-device-hub/src/server/devices.ts`, `expo-device-hub/src/server/device-models.ts`].
 - The device list is polled every 500 ms, so the server reads the device type names once and again only for an unknown device type, at most once a minute [observed: `POLL_INTERVAL_MS` in `device-list-websocket.ts`].
 - `PhoneFrame` takes `DeviceShape` as an injected prop, like `DeviceScreen` and the three.js `DeviceModelScreen` of `@expo/hub-client/models` (LLP 0019), so a hub-components consumer that does not pass it does not bundle the shape table. A known shape clips the screen. A device without a known shape shows the whole stream rectangle, with no generic corners [confirmed] (Krystof Woldrich, 2026-11-10). The iPhone Duo's DeviceKit corners count as a known shape when its model is not in the table [observed: `hub-components/src/dashboard/PhoneFrame.tsx`].
 - The dashboard shows the screen shape and no device artwork. The frame PNGs of the iPhone 17 Pro, the Pixel 9, and the Pixel 10 Pro, and the "Show device frame" option, are gone. Shapes take their place: the Pixel 10 family has its own shapes in the table [confirmed] (Krystof Woldrich, 2026-11-10).

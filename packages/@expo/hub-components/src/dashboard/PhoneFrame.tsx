@@ -76,7 +76,8 @@ export type PhoneFrameFoldPreview = { mode: FoldPreviewMode } & Pick<
 >;
 
 /** The screen's aspect ratio before the stream reports its size. */
-const PLACEHOLDER_RATIO: Record<Device["platform"], number> = {
+const PLACEHOLDER_RATIO = {
+  ipad: 430 / 605,
   ios: 320 / 695,
   android: 320 / 711,
 };
@@ -156,7 +157,10 @@ export function PhoneFrame({
   // The device whose 3D model is loaded or unavailable; the 3D preview loads until it has one.
   const [modelSettledDevice, setModelSettledDevice] = useState<string | null>(null);
   const [dismissedInteractionId, setDismissedInteractionId] = useState<string | null>(null);
-  const fallbackRatio = PLACEHOLDER_RATIO[device.platform];
+  const fallbackRatio =
+    device.physical && device.model?.startsWith("iPad")
+      ? PLACEHOLDER_RATIO.ipad
+      : PLACEHOLDER_RATIO[device.platform];
 
   // Prefer the live screen's aspect ratio once known, so the stream fills the
   // frame 1:1 instead of being stretched to the placeholder's body ratio. Uses

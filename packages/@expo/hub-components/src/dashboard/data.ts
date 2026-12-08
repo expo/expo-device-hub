@@ -26,13 +26,14 @@ export type Device = {
    * Physical devices can't be removed, so the "Remove" control is hidden for them.
    */
   physical: boolean;
+  transport?: "usb" | "wifi";
   /** Whether this device type is in the set currently supported and tested by Hub. */
   supported: boolean;
   /**
    * The exact hardware model, which picks the screen shape: the simulator
    * device type name on iOS, such as `"iPhone 17 Pro"`, or the AVD hardware
-   * profile id on Android, such as `"pixel_9"`. Null or absent when unknown,
-   * such as for a physical device.
+   * profile id on Android, such as `"pixel_9"`, or the Xcode model name for
+   * physical iOS. Null or absent when unknown.
    */
   model?: string | null;
   /**

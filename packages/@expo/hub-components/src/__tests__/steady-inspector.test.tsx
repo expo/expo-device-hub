@@ -264,6 +264,18 @@ describe("useSteadyClient", () => {
 });
 
 describe("InspectorSections", () => {
+  test("a physical iOS device with fixed HEVC capture has no transport selector", async () => {
+    await act(async () => {
+      renderer = create(
+        <InspectorSections client={CONNECTING} device={{ ...IPHONE, physical: true }} />,
+      );
+    });
+    expect(renderer!.root.findAllByType(StreamOptionsSection)).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByType(CollapsibleSection).map((section) => section.props.title),
+    ).toContain("Stream options");
+  });
+
   test("shows the same sections while a device connects as once it streams", () => {
     const connecting = sectionTitles(
       renderToStaticMarkup(<InspectorSections client={CONNECTING} device={IPHONE} />),

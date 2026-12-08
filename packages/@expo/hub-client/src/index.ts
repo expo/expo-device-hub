@@ -46,6 +46,7 @@ export {
   streamGeometry,
 } from "./orientation";
 export { useIosDeviceClient } from "./useIosDevice";
+export { usePhysicalIosDeviceClient } from "./usePhysicalIosDevice";
 export { useAndroidDeviceClient } from "./useAndroidDevice";
 export {
   useActiveDeviceClient,

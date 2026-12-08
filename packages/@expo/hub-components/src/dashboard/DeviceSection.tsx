@@ -130,6 +130,8 @@ export function DeviceSection({
               name={device.name}
               version={device.version}
               platform={device.platform}
+              model={device.physical ? device.model : undefined}
+              transport={device.transport}
               unsupported={!device.supported}
               usedByAgent={agentDeviceIds.includes(device.id)}
               selected={device.id === selectedId}

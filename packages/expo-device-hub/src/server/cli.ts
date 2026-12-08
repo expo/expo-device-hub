@@ -119,7 +119,7 @@ async function main(): Promise<void> {
     let request: Request | undefined;
     try {
       request = toFetchRequest(req);
-      const response = await handler(request);
+      const response = await handler(request, { remoteAddress: req.socket.remoteAddress });
       if (response) {
         writeFetchResponse(response, res);
         return;
@@ -187,6 +187,7 @@ async function main(): Promise<void> {
       shutdownTask = Promise.allSettled([
         hubServer.shutdownAndroid(),
         hubServer.shutdownServeSim(),
+        hubServer.shutdownPhysicalIos(),
       ]).then(([android, serveSim]) => {
         if (android.status === "rejected")
           console.error("Android recording shutdown failed:", android.reason);

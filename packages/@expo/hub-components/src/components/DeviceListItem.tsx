@@ -1,10 +1,11 @@
 import { type CSSProperties, useRef } from "react";
 
-import { AndroidIcon, AppleIcon } from "./icons";
+import { AndroidIcon, AppleIcon, UsbIcon, WifiIcon } from "./icons";
 import { bg, radius, selection, text, textSize, truncate } from "../theme/tokens";
 import { AgentDeviceStatus } from "./AgentDeviceStatus";
 import { PRESSABLE_CLASS, pressableStyle } from "./pressable";
 import { BUTTON_HEIGHTS } from "./Button";
+import { Tooltip } from "./Tooltip";
 import { UnsupportedDeviceWarning } from "./UnsupportedDeviceWarning";
 import { useCompactAgentDeviceStatus } from "./useCompactAgentDeviceStatus";
 
@@ -20,6 +21,8 @@ export const DEVICE_LIST_ITEM_HEIGHT = 36;
 export type DeviceListItemProps = {
   name: string;
   version: string;
+  model?: string | null;
+  transport?: "usb" | "wifi";
   /** Picks the mark before the name: the Apple logo or the Android head. */
   platform: "ios" | "android";
   /** Shows an accessible warning for a device type that Hub does not support or test. */
@@ -32,6 +35,8 @@ export type DeviceListItemProps = {
 export function DeviceListItem({
   name,
   version,
+  model,
+  transport,
   platform,
   unsupported = false,
   usedByAgent = false,
@@ -48,6 +53,7 @@ export function DeviceListItem({
     statusLabelRef,
     versionRef,
   });
+  const connectionLabel = transport === "usb" ? "USB" : transport === "wifi" ? "Wi-Fi" : null;
   const PlatformIcon = platform === "ios" ? AppleIcon : AndroidIcon;
 
   const style: CSSProperties = {
@@ -83,7 +89,7 @@ export function DeviceListItem({
       style={style}
       onClick={onClick}
       aria-pressed={selected}
-      aria-label={`${name}, ${version}${usedByAgent ? ", used by agent" : ""}`}
+      aria-label={`${name}, ${version}${connectionLabel ? `, ${connectionLabel}` : ""}${usedByAgent ? ", used by agent" : ""}`}
     >
       <span
         style={{
@@ -109,20 +115,22 @@ export function DeviceListItem({
             style={{ width: BUTTON_HEIGHTS["2xs"], flex: "0 0 auto" }}
           />
         )}
-        <span
-          ref={nameRef}
-          title={name}
-          style={{
-            ...textSize.sm,
-            ...truncate,
-            minWidth: 0,
-            flex: "1 1 auto",
-            fontWeight: 500,
-            color: text.default,
-          }}
-        >
-          {name}
-        </span>
+        <Tooltip content={model && model !== name ? `${name} (${model})` : undefined}>
+          <span
+            ref={nameRef}
+            title={model && model !== name ? undefined : name}
+            style={{
+              ...textSize.sm,
+              ...truncate,
+              minWidth: 0,
+              flex: "1 1 auto",
+              fontWeight: 500,
+              color: text.default,
+            }}
+          >
+            {name}
+          </span>
+        </Tooltip>
         <AgentDeviceStatus
           active={usedByAgent}
           compact={compactAgentStatus}
@@ -135,10 +143,20 @@ export function DeviceListItem({
           ...textSize.sm,
           color: text.secondary,
           whiteSpace: "nowrap",
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
           flexShrink: 0,
         }}
       >
         {version}
+        {connectionLabel && (
+          <Tooltip content={`Connected via ${connectionLabel}`}>
+            <span role="img" aria-label={connectionLabel} style={{ display: "flex" }}>
+              {transport === "usb" ? <UsbIcon size={16} /> : <WifiIcon size={16} />}
+            </span>
+          </Tooltip>
+        )}
       </span>
     </button>
   );

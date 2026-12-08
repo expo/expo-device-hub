@@ -32,6 +32,8 @@ import {
   READY_ROUTE,
 } from "./eas-endpoints";
 import { MOUNT_PATH } from "./mount";
+import { physicalIos } from "./physical-ios";
+export const shutdownPhysicalIos = () => physicalIos.dispose();
 import { SERVER_PLATFORM_FILTER } from "./platform-filter";
 import {
   EMU_PREFIX,
@@ -202,13 +204,16 @@ function withFramePolicy(response: Response | null): Response | null {
   return framed;
 }
 
-export default async function handler(request: Request): Promise<Response | null> {
+export default async function handler(
+  request: Request,
+  connection?: { remoteAddress?: string },
+): Promise<Response | null> {
   const gated = gateRequest(request, new URL(request.url).pathname);
   if (gated instanceof Response) return gated;
-  return withFramePolicy(await routeRequest(gated));
+  return withFramePolicy(await routeRequest(gated, connection?.remoteAddress));
 }
 
-async function routeRequest(request: Request): Promise<Response | null> {
+async function routeRequest(request: Request, remoteAddress?: string): Promise<Response | null> {
   const { pathname, searchParams } = new URL(request.url);
 
   const easResponse = await handleEasEndpoint(request, {
@@ -229,6 +234,9 @@ async function routeRequest(request: Request): Promise<Response | null> {
   if (isEmuPath(pathname)) {
     return handleEmuRequest(request);
   }
+
+  if (pathname.startsWith("/api/ios-device/"))
+    return physicalIos.handle(request, { authenticated: !!SESSION_TOKEN, remoteAddress });
 
   if (pathname === DEVICES_ROUTE) {
     const devices = await listDevices(SERVER_PLATFORM_FILTER);

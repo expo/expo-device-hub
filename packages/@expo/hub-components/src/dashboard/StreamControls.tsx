@@ -58,6 +58,7 @@ export function StreamControls({
   onReload,
   onRotate,
   onSave,
+  deviceControlsDisabled = false,
   saving = false,
   orientationUnavailable,
   clipboard = false,
@@ -82,6 +83,8 @@ export function StreamControls({
   onSave?: () => void;
   /** A screenshot is in flight. The Screenshot control shows a spinner. */
   saving?: boolean;
+  /** Physical iOS supports screenshots and touch, but exposes no navigation commands. */
+  deviceControlsDisabled?: boolean;
   /** The client's `orientationUnavailable`. Locks Rotate and picks the explanation while set. */
   orientationUnavailable: DeviceOrientationUnavailableReason | null;
   /** The clipboard actions the device offers. Each one shows only when the device has it. */
@@ -126,6 +129,7 @@ export function StreamControls({
       <ControlButton
         label="Go to home screen"
         icon={<HomeIcon size={iconSize} />}
+        disabled={deviceControlsDisabled}
         onClick={onHome}
       />
       {onRecents && (
@@ -148,7 +152,12 @@ export function StreamControls({
         loading={saving}
         onClick={onSave}
       />
-      <ControlButton label="Reload app" icon={<ReloadIcon size={iconSize} />} onClick={onReload} />
+      <ControlButton
+        label="Reload app"
+        disabled={deviceControlsDisabled}
+        icon={<ReloadIcon size={iconSize} />}
+        onClick={onReload}
+      />
       {showClipboard && (
         <Dropdown
           side="top"
@@ -191,6 +200,7 @@ export function StreamControls({
       )}
       <ControlButton
         label="Rotate device"
+        disabled={deviceControlsDisabled}
         tooltip={rotateUnavailable}
         unavailable={rotateUnavailable !== undefined}
         icon={<RotateIcon size={iconSize} strokeWidth={ICON_STROKE} />}

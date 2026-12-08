@@ -10,12 +10,14 @@ import {
   toEmulatorDevice,
   toPhysicalDevice,
 } from "./device-mapping";
-import { isOnline, parseAdbDevices } from "./parse-adb-devices";
+import { adbTransport, isOnline, parseAdbDevices } from "./parse-adb-devices";
 import { parseAvdList } from "./parse-avd-list";
 import { parseEmuAvdName } from "./parse-emu-avd-name";
 import { isEmulatorProps, parseGetprop } from "./parse-getprop";
 import { resolveAdbPath, resolveAvdmanagerPath } from "./sdk-paths";
 import type { AndroidDevice } from "./types";
+
+const discoveryTools = { runAvdmanagerListAvd, runAdbDevices, runAdbGetprop, runAdbEmuAvdName };
 
 /**
  * List the Android devices known to the SDK.
@@ -26,25 +28,28 @@ import type { AndroidDevice } from "./types";
  * described from `getprop`. The result's `value` contains every device it could
  * read, with the first invocation-specific failure in `error`.
  */
-export async function listDevices(): Promise<AndroidUtilsResult<AndroidDevice[]>> {
+export async function listDevices(
+  overrides: Partial<typeof discoveryTools> = {},
+): Promise<AndroidUtilsResult<AndroidDevice[]>> {
   try {
     const env = process.env;
     const home = homedir();
     const avdmanager = resolveAvdmanagerPath(env, home);
     const adb = resolveAdbPath(env, home);
 
-    const avdList = await runAvdmanagerListAvd(avdmanager);
-    if (avdList.error) return result([], avdList.error);
-
-    const adbList = await runAdbDevices(adb);
-    if (adbList.error) return result([], adbList.error);
+    const tools = { ...discoveryTools, ...overrides };
+    // A physical phone only needs platform-tools. Missing Java/cmdline-tools
+    // must not hide it, and a failed adb must not hide known AVDs.
+    const [avdList, adbList] = await Promise.all([
+      tools.runAvdmanagerListAvd(avdmanager),
+      tools.runAdbDevices(adb),
+    ]);
 
     const avdBlocks = avdList.value ? parseAvdList(avdList.value) : [];
-    const connected = await inspectConnectedDevices(adb, adbList.value);
-    const devices = await buildDevices(avdBlocks, connected.value);
-    // An empty list with an error means buildDevices failed; report that cause.
-    if (devices.error && devices.value.length === 0) return devices;
-    return result(devices.value, connected.error ?? devices.error);
+    const connected = await inspectConnectedDevices(adb, adbList.value, tools);
+
+    const built = await buildDevices(avdBlocks, connected.value);
+    return result(built.value, avdList.error ?? adbList.error ?? connected.error ?? built.error);
   } catch (error) {
     return result([], reportError("[android-utils] Failed to list devices:", error));
   }
@@ -54,28 +59,31 @@ export async function listDevices(): Promise<AndroidUtilsResult<AndroidDevice[]>
 async function inspectConnectedDevices(
   adb: string,
   adbStdout: string | null,
+  tools: typeof discoveryTools,
 ): Promise<AndroidUtilsResult<ConnectedDevice[]>> {
   if (!adbStdout) return result([]);
 
   const online = parseAdbDevices(adbStdout).filter(isOnline);
   const connected: ConnectedDevice[] = [];
-  let firstError: AndroidUtilsError | null = null;
+  let error: AndroidUtilsError | null = null;
   for (const device of online) {
-    const inspected = await inspectDevice(adb, device.serial);
-    firstError ??= inspected.error;
-    // Skip a device whose getprop failed. Keep an emulator whose `emu avd name`
-    // failed (for example one reached over the network); it lists by serial.
+    const inspected = await inspectDevice(adb, device.serial, tools);
+    error ??= inspected.error;
+    // A getprop failure leaves the device unknown. A failed console lookup still
+    // identifies an emulator, which can be listed by its ADB serial.
     if (inspected.error && !inspected.value.isEmulator) continue;
+    if (!inspected.value.isEmulator) inspected.value.transport = adbTransport(device);
     connected.push(inspected.value);
   }
-  return result(connected, firstError);
+  return result(connected, error);
 }
 
 async function inspectDevice(
   adb: string,
   serial: string,
+  tools: typeof discoveryTools,
 ): Promise<AndroidUtilsResult<ConnectedDevice>> {
-  const getprop = await runAdbGetprop(adb, serial);
+  const getprop = await tools.runAdbGetprop(adb, serial);
   if (getprop.error) {
     return result({ serial, isEmulator: false, avdName: null, properties: {} }, getprop.error);
   }
@@ -84,7 +92,7 @@ async function inspectDevice(
   const isEmulator = isEmulatorProps(properties);
   let avdName: string | null = null;
   if (isEmulator) {
-    const named = await runAdbEmuAvdName(adb, serial);
+    const named = await tools.runAdbEmuAvdName(adb, serial);
     if (named.error) {
       return result({ serial, isEmulator, avdName, properties }, named.error);
     }
@@ -109,7 +117,7 @@ async function buildDevices(
       readAvdConfig(path),
       readAvdLastBootedAt(path),
     ]);
-    if (config.error) return result([], config.error);
+    usageError ??= config.error;
     usageError ??= lastBootedAt.error;
     const serial = properties.Name ? (bootedByName.get(properties.Name) ?? null) : null;
     emulators.push(toEmulatorDevice(properties, config.value, serial, lastBootedAt.value));
