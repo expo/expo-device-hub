@@ -119,7 +119,7 @@ async function main(): Promise<void> {
     let request: Request | undefined;
     try {
       request = toFetchRequest(req);
-      const response = await handler(request);
+      const response = await handler(request, { remoteAddress: req.socket.remoteAddress });
       if (response) {
         writeFetchResponse(response, res);
         return;

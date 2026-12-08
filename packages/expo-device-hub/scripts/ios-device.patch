@@ -65,6 +65,9 @@
 +use idevice::springboardservices::{InterfaceOrientation, SpringBoardServicesClient};
 @@ -23,0 +20 @@
 +    display_size: Mutex<Option<(f64, f64)>>,
+@@ -29 +26 @@
+-    RequestKeyframe,
++    RequestKeyframe(Option<tokio::sync::oneshot::Sender<()>>),
 @@ -38,0 +36,2 @@
 +    pub display_width: u32,
 +    pub display_height: u32,
@@ -78,16 +81,29 @@
 @@ -82 +84 @@
 -            })
 +            }})
-@@ -96 +97,0 @@
+@@ -92 +94,11 @@
+-    pub fn request_keyframe(&self) { let _ = self.commands.send(Command::RequestKeyframe); }
++    pub fn request_keyframe(&self) { let _ = self.commands.send(Command::RequestKeyframe(None)); }
++
++    #[napi]
++    pub async fn reset_decoder(&self) -> Result<()> {
++        let (ready, reset) = tokio::sync::oneshot::channel();
++        self.commands.send(Command::RequestKeyframe(Some(ready)))
++            .map_err(|_| Error::from_reason("The physical iOS capture closed."))?;
++        tokio::time::timeout(Duration::from_secs(4), reset).await
++            .map_err(|_| Error::from_reason("The physical iOS decoder reset timed out."))?
++            .map_err(|_| Error::from_reason("The physical iOS capture closed during decoder reset."))
++    }
+@@ -96 +107,0 @@
 -        let _timing = mobile_dev_telemetry::Timer::start(mobile_dev_telemetry::Timing::Input);
-@@ -123,2 +124 @@
+@@ -123,2 +134 @@
 -    let _timing = mobile_dev_telemetry::Timer::start(mobile_dev_telemetry::Timing::Connect);
 -    let shared = Arc::new(Shared { queue: Mutex::new(Queue::default()), changed: Notify::new(), stopped: Notify::new() });
 +    let shared = Arc::new(Shared { queue: Mutex::new(Queue::default()), display_size: Mutex::new(None), changed: Notify::new(), stopped: Notify::new() });
-@@ -176 +176 @@
+@@ -176 +186 @@
 -        .ok_or("The iPhone is no longer connected. Check USB or Wi-Fi pairing in Xcode.")?;
 +        .ok_or("Preview needs a USB connection or Wi-Fi access enabled in Finder. Connect by USB and enable 'Show this device when on Wi-Fi' in Finder.")?;
-@@ -189 +189,11 @@
+@@ -189 +199,11 @@
 -        let port = handshake.services.get("com.apple.coredevice.displayservice").ok_or("The iPhone does not expose its display service. Enable Developer Mode.")?.port;
 +        if let Some(service) = handshake.services.get("com.apple.coredevice.deviceinfo") {
 +            let geometry = async {
@@ -100,24 +116,34 @@
 +            }
 +        }
 +        let port = handshake.services.get("com.apple.coredevice.displayservice").ok_or("The device does not expose its display service. Enable Developer Mode.")?.port;
-@@ -221 +231 @@
+@@ -221 +241 @@
 -                .ok_or("The iPhone does not expose its touch-input service. Prepare it with Xcode 27 and enable Developer Mode.")?.port;
 +                .ok_or("The device does not expose its touch-input service. Prepare it with Xcode 27 and enable Developer Mode.")?.port;
-@@ -243,0 +254 @@
+@@ -243,0 +264 @@
 +            let mut touch_orientation = InterfaceOrientation::Portrait;
-@@ -252,0 +264,4 @@
+@@ -252,0 +274,4 @@
 +                            if available == false {
 +                                let _ = reply.send(Err("Wait for a fresh physical iOS screen before sending input.".to_string()));
 +                                continue;
 +                            }
-@@ -254 +269,5 @@
+@@ -254 +279,5 @@
 -                                if available == false { return Err("Wait for a fresh physical iOS screen before sending input.".to_string()); }
 +                                if samples.iter().any(|sample| sample.phase == 0) {
 +                                    let mut springboard = SpringBoardServicesClient::connect(&provider).await.map_err(|e| e.to_string())?;
 +                                    touch_orientation = springboard.get_interface_orientation().await.map_err(|e| e.to_string())?;
 +                                }
 +                                let samples = samples.into_iter().map(|sample| sample.oriented(touch_orientation)).collect::<std::result::Result<Vec<_>, _>>()?;
-@@ -308 +326,0 @@
+@@ -264 +293 @@
+-                        Some(Command::RequestKeyframe) => {
++                        Some(Command::RequestKeyframe(reset)) => {
+@@ -269,0 +299,6 @@
++                            if let Some(ready) = reset {
++                                if let Some(touch) = input.as_mut() { touch.release().await?; }
++                                shared.queue.lock().unwrap().invalidate();
++                                assembler.mark_stream_discontinuity();
++                                let _ = ready.send(());
++                            }
+@@ -308 +342,0 @@
 -                        let _timing = mobile_dev_telemetry::Timer::start(mobile_dev_telemetry::Timing::FrameProcess);
 --- a/src/codec.rs
 +++ b/src/codec.rs

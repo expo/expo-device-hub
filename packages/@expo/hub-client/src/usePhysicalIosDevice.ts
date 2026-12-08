@@ -66,6 +66,12 @@ export function usePhysicalIosDeviceClient({
     const controller = new AbortController();
     const fetchImpl = sessionTokenFetch(token);
     const request = async (operation: string, body: object, cleanup = false) => {
+      const needsCapture = operation === "read" || operation === "reset";
+      const transportFailure = (cause: unknown): never => {
+        if (needsCapture || operation === "open")
+          throw new PhysicalStreamInterrupted(String(cause));
+        throw cause;
+      };
       const response = await fetchImpl(`${baseUrl}/${operation}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -77,20 +83,17 @@ export function usePhysicalIosDeviceClient({
               ? AbortSignal.timeout(5_000)
               : controller.signal,
         keepalive: cleanup && operation !== "open",
-      }).catch((cause) => {
-        if (operation === "read" || operation === "open")
-          throw new PhysicalStreamInterrupted(String(cause));
-        throw cause;
-      });
-      // A lost read or expired session needs a new capture. Setup, permission,
-      // and decoder failures still show their actionable errors.
-      if (operation === "read" && (response.status === 410 || response.status >= 500)) {
+      }).catch(transportFailure);
+      if (needsCapture && (response.status === 410 || response.status >= 500)) {
         throw new PhysicalStreamInterrupted();
       }
-      const value = await response.json();
-      if (!response.ok)
-        throw new Error(value.error ?? `Device request failed (${response.status})`);
-      return value;
+      if (!response.ok) {
+        const detail = await response.json().catch(() => null);
+        throw new Error(detail?.error ?? `Device request failed (${response.status})`);
+      }
+      // Fetch may resolve at the headers and lose the connection while downloading a batch.
+      // Parse only after the body arrives so a malformed payload keeps its own error.
+      return JSON.parse(await response.text().catch(transportFailure));
     };
     const closeSession = () => {
       if (!session) return;
@@ -203,6 +206,7 @@ export function usePhysicalIosDeviceClient({
               hardwareAcceleration: "prefer-hardware",
             };
             const supported = await VideoDecoder.isConfigSupported(configuration);
+            if (stopped || controller.signal.aborted) break;
             if (!supported.supported)
               throw new Error(
                 "HEVC decoding is unavailable in this browser. Open Hub in Chrome or Safari on your Mac.",
@@ -220,6 +224,8 @@ export function usePhysicalIosDeviceClient({
           if (decoder.decodeQueueSize > 8) {
             decoder.reset();
             awaitingKey = true;
+            touchGeneration = undefined;
+            pending = [];
             await request("reset", {});
             continue;
           }

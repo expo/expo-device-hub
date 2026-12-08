@@ -90,7 +90,10 @@ If the Finder option is already enabled but preview fails, reconnect by USB once
 and retry after disconnecting it.
 
 Open `http://localhost:3344`, then select a device under **iOS Devices** or
-**Android Devices**. Simulators and Emulators keep their own groups. Physical
+**Android Devices**. To preview a physical iOS device remotely, start the standalone Hub
+with `--require-token` and use the link it prints. A host embedding Hub must supply
+the socket's peer address to support tokenless local physical iOS preview.
+Simulators and Emulators keep their own groups. Physical
 iOS devices are identified from their hardware model; iPads show iPadOS. USB and
 Wi-Fi icons show the discovered connection, with a label on hover. The existing
 discovery loop automatically updates arrivals, departures, and connection changes.

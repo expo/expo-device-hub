@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { isIPv4 } from "node:net";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { listPhysicalDevices } from "@expo/hub-apple-utils";
@@ -26,6 +27,7 @@ export interface PhysicalCapture {
   read(): Promise<Batch>;
   touch(samples: Touch[], generation: number): Promise<void>;
   requestKeyframe(): void;
+  resetDecoder(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -43,6 +45,10 @@ function openCapture(udid: string): Promise<PhysicalCapture> {
       "Build physical iOS support first: bun run --filter expo-device-hub build:ios-device",
     );
   }
+  if (typeof addon.Capture?.prototype?.resetDecoder !== "function")
+    throw new Error(
+      "Rebuild physical iOS support: bun run --filter expo-device-hub build:ios-device",
+    );
   return addon.openDevice(udid);
 }
 
@@ -53,23 +59,48 @@ type Session = {
   expires: number;
   reading: boolean;
   inputting: boolean;
+  resetting?: Promise<void>;
   generation?: number;
   closed: boolean;
 };
 const MAX_BODY = 32 * 1024;
 
+function isLoopbackPeer(remoteAddress?: string): boolean {
+  const ip = remoteAddress?.replace(/^::ffff:/i, "");
+  return ip === "::1" || (ip !== undefined && isIPv4(ip) && ip.startsWith("127."));
+}
+
+async function track<T>(pending: Set<Promise<T>>, work: Promise<T>): Promise<T> {
+  pending.add(work);
+  try {
+    return await work;
+  } finally {
+    pending.delete(work);
+  }
+}
+
+function resetDecoder(session: Session): Promise<void> {
+  if (session.resetting) return session.resetting;
+  session.generation = undefined;
+  session.resetting = session.capture.resetDecoder().finally(() => {
+    session.resetting = undefined;
+  });
+  return session.resetting;
+}
+
 /** Every viewer owns its capture; closing it stops only the stream IDs it opened. */
 // @ref LLP 0031#session-ownership — isolate viewers and release abandoned captures.
 export function createPhysicalIosHandler(open = openCapture, discover = listPhysicalDevices) {
   const sessions = new Map<string, Session>();
-  let opening = 0;
+  const opening = new Set<Promise<Response>>();
+  const closing = new Set<Promise<void>>();
   let disposed = false;
   const close = async (id: string) => {
     const session = sessions.get(id);
     if (!session) return;
     sessions.delete(id);
     session.closed = true;
-    await session.capture.close();
+    await track(closing, session.capture.close());
   };
   const expiry = setInterval(() => {
     for (const [id, session] of sessions) {
@@ -80,23 +111,63 @@ export function createPhysicalIosHandler(open = openCapture, discover = listPhys
   const json = (value: unknown, status = 200) =>
     Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 
+  async function openSession(udid: string, signal: AbortSignal): Promise<Response> {
+    const listed = await discover();
+    if (disposed || signal.aborted) return json({ error: "Preview closed." }, 409);
+    const device = listed.value.find((device) => device.udid === udid && device.connected);
+    if (!device)
+      return json(
+        { error: "Device disconnected. Unlock it, enable Developer Mode, and pair it in Xcode." },
+        409,
+      );
+    let capture: PhysicalCapture;
+    try {
+      capture = await open(udid);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return json({ error: `${device.model}: ${message}` }, 503);
+    }
+    if (disposed || signal.aborted) {
+      await capture.close();
+      return json({ error: "Preview closed." }, 409);
+    }
+    const id = randomUUID();
+    sessions.set(id, {
+      capture,
+      udid,
+      model: device.model,
+      expires: Date.now() + 30_000,
+      reading: false,
+      inputting: false,
+      closed: false,
+    });
+    return json({ session: id });
+  }
+
   return {
     async dispose() {
       disposed = true;
       clearInterval(expiry);
-      await Promise.allSettled([...sessions.keys()].map(close));
+      await Promise.allSettled([...opening, ...closing, ...Array.from(sessions.keys(), close)]);
     },
     // The caller sets authenticated only after the Hub session-token gate succeeds.
-    async handle(request: Request, authenticated = false): Promise<Response> {
+    async handle(
+      request: Request,
+      {
+        authenticated = false,
+        remoteAddress,
+      }: { authenticated?: boolean; remoteAddress?: string } = {},
+    ): Promise<Response> {
       const url = new URL(request.url);
       if (SERVER_PLATFORM_FILTER === "android" || SERVER_SINGLE_DEVICE?.platform === "android")
         return json({ error: "Device is outside this session." }, 403);
       if (request.method !== "POST") return json({ error: "Method Not Allowed" }, 405);
-      // Host supplies url.origin, so matching Origin alone does not stop DNS rebinding.
-      // Reuse the existing loopback allowlist; other hosts require the Hub token gate.
-      if (!authenticated && !serveSimAllowsOrigin([], url))
+      if (!authenticated && (!isLoopbackPeer(remoteAddress) || !serveSimAllowsOrigin([], url)))
         return json(
-          { error: "Physical iOS preview requires a localhost URL or --require-token." },
+          {
+            error:
+              "Use the standalone Hub on localhost or enable --require-token for physical iOS preview.",
+          },
           403,
         );
       const origin = request.headers.get("origin");
@@ -135,42 +206,9 @@ export function createPhysicalIosHandler(open = openCapture, discover = listPhys
             !isSessionDevice(SERVER_SINGLE_DEVICE, "ios", body.device)
           )
             return json({ error: "Invalid device." }, 400);
-          if (sessions.size + opening >= 4)
+          if (sessions.size + opening.size + closing.size >= 4)
             return json({ error: "Close another physical iOS preview first." }, 429);
-          opening++;
-          try {
-            const listed = await discover();
-            const device = listed.value.find(
-              (device) => device.udid === body.device && device.connected,
-            );
-            if (!device)
-              return json(
-                {
-                  error:
-                    "Device disconnected. Unlock it, enable Developer Mode, and pair it in Xcode.",
-                },
-                409,
-              );
-            model = device.model;
-            const capture = await open(body.device);
-            if (disposed || request.signal.aborted) {
-              await capture.close();
-              return json({ error: "Preview closed." }, 409);
-            }
-            const id = randomUUID();
-            sessions.set(id, {
-              capture,
-              udid: body.device,
-              model,
-              expires: Date.now() + 30_000,
-              reading: false,
-              inputting: false,
-              closed: false,
-            });
-            return json({ session: id });
-          } finally {
-            opening--;
-          }
+          return await track(opening, openSession(body.device, request.signal));
         }
         const session = sessions.get(body.session);
         if (!session || session.expires < Date.now())
@@ -185,10 +223,12 @@ export function createPhysicalIosHandler(open = openCapture, discover = listPhys
           if (session.reading) return json({ error: "A video read is already pending." }, 409);
           session.reading = true;
           try {
+            if (session.resetting) await session.resetting;
             const batch = await session.capture.read();
             if (session.closed) return json({ error: "Preview closed." }, 410);
             if (batch.generation !== session.generation) session.generation = undefined;
-            if (batch.frames.some((frame) => frame.key)) session.generation = batch.generation;
+            if (!session.resetting && batch.frames.some((frame) => frame.key))
+              session.generation = batch.generation;
             return json({
               ...batch,
               configuration: batch.configuration && {
@@ -205,12 +245,15 @@ export function createPhysicalIosHandler(open = openCapture, discover = listPhys
           }
         }
         if (url.pathname.endsWith("/reset")) {
-          session.generation = undefined;
-          session.capture.requestKeyframe();
+          await resetDecoder(session);
           return json({ ok: true });
         }
         if (url.pathname.endsWith("/input")) {
-          if (!Number.isInteger(body.generation) || body.generation !== session.generation)
+          if (
+            session.resetting ||
+            !Number.isInteger(body.generation) ||
+            body.generation !== session.generation
+          )
             return json({ error: "Wait for a fresh device frame." }, 409);
           if (!validTouches(body.samples)) return json({ error: "Invalid touch samples." }, 400);
           if (session.inputting) return json({ error: "Input is already pending." }, 409);

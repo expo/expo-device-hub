@@ -29,7 +29,7 @@ The hardware model code distinguishes iPhones from iPads even after a user renam
 Remembered unavailable phones, simulators, and watches are excluded;
 failure does not remove simulator results [observed: `hub-apple-utils/src/physical-devices.ts`,
 `expo-device-hub/src/server/devices.ts`]. Physical devices have no Hub shutdown or
-delete control [observed: `Dashboard.tsx`].
+delete control [observed: `Dashboard.tsx`, `InspectorSections.tsx`].
 
 `xcdevice` replaces the initial `devicectl` state filter because a connected USB
 iPhone was available to `xcdevice` and usbmuxd while CoreDevice reported it as
@@ -79,28 +79,36 @@ honors platform/session restrictions, limits concurrent captures and request
 bodies, and expires abandoned sessions. Only a generation with a keyframe can
 accept input. Normalized Hub coordinates are converted to the native backend's
 pixel coordinates before dispatch. Closing one viewer stops only that viewer's
-native stream [observed: `src/server/physical-ios.ts`].
+native stream. During shutdown the Hub stops accepting opens, closes active
+captures, and waits for opens and closes already in progress, including the
+release of any capture that finishes opening during shutdown
+[observed: `src/server/physical-ios.ts`, `physical-ios.test.ts`].
 
-Without a session token, physical iOS requests must use the existing serve-sim
-loopback host allowlist (`localhost`, `127.0.0.1`, or `::1`). Matching `Origin` to
-the request URL alone is insufficient because its host comes from the request.
-Other hosts require the Hub's session-token gate before entering the adapter;
-same-origin checks still apply [observed: `physical-ios.ts`, `index.ts`,
-`serve-sim-options.ts`; Devin review of PR #507 on 2026-10-28].
+Tokenless physical iOS preview requires a loopback TCP peer and a URL on the
+serve-sim loopback host allowlist (`localhost`, `127.0.0.1`, or `::1`). The
+standalone CLI supplies the peer address from the accepted socket. A remote
+connection or a host that supplies only a Fetch Request requires a Hub session
+token. The adapter checks browser origins in either case [observed: `cli.ts`,
+`physical-ios.ts`, `index.ts`, `serve-sim-options.ts`].
 
 The native patch reads SpringBoard's interface orientation at the beginning of
 each gesture and maps displayed coordinates to the portrait digitizer. This is
 needed for landscape iPads; the display stream is already rotated, while
-UniversalHID coordinates are not. Video recovery releases native contacts, so the
-browser drops remaining move/up events from the old generation [observed:
+UniversalHID coordinates are not. Both native video recovery and a browser
+decoder reset release the active native contact. The adapter acknowledges a
+decoder reset after the release and generation change. The browser drops queued
+events from the previous gesture and waits for the next keyframe [observed:
 `scripts/ios-device.patch`, `hub-client/src/usePhysicalIosDevice.ts`].
 
 Native recovery can also advance the generation after the browser's last read.
 Hub rejects an input generation that differs from its last read with HTTP 409. If native recovery advances the generation between the check and delivery, Hub also requests a fresh keyframe and keeps the capture open. This was reproduced during the iPhone Wi-Fi touch check
 [observed: `scripts/ios-device.patch`, `physical-ios.test.ts`].
 
-The browser long-polls compressed HEVC batches and decodes them with WebCodecs. An interrupted read or expired session reopens the selected device with backoff and keeps the last painted frame during recovery.
-It serializes touch writes, coalesces unsent moves, bounds decoder backlog, closes
+The browser long-polls compressed HEVC batches and decodes them with WebCodecs.
+A connection loss, including an interrupted response body, or an expired session
+reopens the selected device with backoff and keeps the last painted frame during recovery.
+An invalid completed payload or a permission error is reported to the viewer.
+The browser serializes touch writes, coalesces unsent moves, bounds decoder backlog, closes
 VideoFrames after drawing, and closes its session when the selection changes.
 Starting a new physical iOS connection clears the previous canvas so a failed
 connection cannot display another device's screen [observed: `usePhysicalIosDevice.ts`].
