@@ -45,6 +45,7 @@ The back camera (ID 10) and the front camera (ID 11) show the same feed. [confir
 Android follows the rules of LLP 0020. [confirmed: Eric Dauenhauer, 2026-12-07]
 
 - An emulator that the Hub or `serve-emu --avd --camera` launches always has both cameras, from boot.
+- To enable or change a camera source never requires a relaunch of the app. [confirmed: Eric Dauenhauer, 2026-12-08] An emulator that the Hub or serve-emu launched never reports `emulatorRestartRequired: true`. Only an emulator that started with other camera flags needs a restart; see [Emulators booted with the old flags](#emulators-booted-with-the-old-flags).
 - Disable stops the feed. The cameras stay. The source changes to the placeholder, so an app that has the camera open shows the placeholder. serve-emu has no way to send the app an equivalent of the iOS session interruption, so the placeholder is the "no feed" state. [inferred: no host-side API for this was found in Phase 0]
 
 Why this costs nothing: the emulator opens a camera source only while an app has the camera open. Idle CPU in `environment` mode equals idle CPU in `imagefile:` mode within noise. A `webcam:` scene opens the host webcam only while an app uses the camera. [observed: LLP 0029, "Cost of cameras that are always present"]
@@ -110,8 +111,8 @@ serve-emu can attach to an emulator that it did not launch, or that an older ser
 2. Mode `environment`: both facings are `environment`, and the AVD directory has `environment.ini` with `version = 1`. Without that file, every reload fails. [observed: LLP 0029, rule 1] All sources work.
 3. Mode `imagefile`: both facings use serve-emu's `imagefile:` feed paths. The still-image path works per facing, as on `main`.
 4. Mode `null`: any other value, including mixed facings, or `environment` without a valid `environment.ini`. The camera is not wired, as on `main` (`wiredAtLaunch: false`).
-5. In modes `imagefile` and `null`, every socket source change and `PUT /api/camera/source` fails. The code is `relaunch-required` when the version supports `environment` mode (`relaunchRequired: true`). Otherwise it is `live-unsupported`.
-6. serve-emu never relaunches an emulator by itself. A relaunch ends the app session. The Hub UI tells the user to restart the emulator.
+5. In modes `imagefile` and `null`, every socket source change and `PUT /api/camera/source` fails. The code is `emulator-restart-required` when the version supports `environment` mode (`emulatorRestartRequired: true`). Otherwise it is `live-unsupported`.
+6. serve-emu never restarts an emulator by itself. An emulator restart ends the app session. The Hub UI tells the user to restart the emulator.
 
 ## Detection of an app that uses the camera
 
