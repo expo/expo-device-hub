@@ -6,7 +6,7 @@
 **Role:** Root
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-10-02
-**Revised:** 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
+**Revised:** 2026-12-08 (planned Android live camera, Claude Code directed by Eric Dauenhauer); 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
 
 ## Summary
 
@@ -62,6 +62,10 @@ The dashboard (`src/Dashboard.tsx`) renders Expo DOM components with inline styl
 serve-sim and serve-emu speak different wire protocols. serve-sim streams MJPEG or H.264 and takes binary touch packets. serve-emu streams H.264 for WebCodecs and takes JSON gestures. `@expo/hub-client` hides this difference behind one client contract [observed: `README.md` "hub-client"].
 
 The two protocols differ mainly because the servers started as separate projects [confirmed] (Krystof Woldrich, 2026-10-02).
+
+### Android emulator camera
+
+On `main`, serve-emu feeds both emulator cameras from still PNG files, with the `imagefile:` launch flags. An app sees a new image only after it reopens the camera [observed: `packages/serve-emu/packages/serve-emu/src/camera.ts`]. A live feed is planned: the emulator launches in `environment` mode, and serve-emu changes the picture at runtime with the gRPC call `reloadEnvironment`, one call for each browser frame. One feed shows on the front and back cameras, as on iOS. The decision is in [LLP 0030](0030-serve-emu-live-camera.decision.md) (Draft), the research in [LLP 0029](0029-serve-emu-live-camera-injection.research.md) (Draft), and the planned `/ws/camera` contract in [LLP 0008](0008-serve-emu-protocol.spec.md#live-camera-socket-wscamera).
 
 ### Mobile serve-sim layout
 
@@ -373,6 +377,8 @@ The packages are tightly coupled, so one corpus at the repo root covers all of t
 | serve-sim CLI startup and app readiness                    | [LLP 0011](0011-serve-sim-session-startup.explainer.md) (Draft) |
 | serve-emu scrcpy framing, control packets, `SEMU` metadata | [LLP 0008](0008-serve-emu-protocol.spec.md)                     |
 | serve-emu hardware H.264 encoder spike                     | [LLP 0009](0009-serve-emu-hardware-encoder-spike.research.md)   |
+| Android emulator live camera: research                     | [LLP 0029](0029-serve-emu-live-camera-injection.research.md)    |
+| Android emulator live camera: decision                     | [LLP 0030](0030-serve-emu-live-camera.decision.md) (Draft)      |
 | serve-sim clipboard: pasteboard API, Paste, Copy           | [LLP 0010](0010-serve-sim-clipboard.explainer.md)               |
 | Hub UI rules and tokens                                    | `packages/expo-device-hub/AGENTS.md`                            |
 | serve-sim commands, tests, definition of done              | `packages/serve-sim/AGENTS.md`, `packages/serve-sim/REVIEW.md`  |
