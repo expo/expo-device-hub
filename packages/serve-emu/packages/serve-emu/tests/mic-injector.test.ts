@@ -284,6 +284,54 @@ describe("MicInjector", () => {
     expect(() => injector.play(constantPcm(100, 1), { label: "late" })).toThrow("disposed");
   });
 
+  test("dispose cancels a call whose write waits for a drain that never comes", async () => {
+    const clock = new FakeClock();
+    let writes = 0;
+    let cancelled = false;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      isRecording: async () => true,
+      // An emulator that accepts the call but stops reading: the second write never drains.
+      openStream: async (_format, signal) => {
+        const aborted = new Promise<never>((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              cancelled = true;
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        });
+        aborted.catch(() => {});
+        return {
+          done: aborted,
+          write: async () => {
+            writes++;
+            if (writes > 1) await aborted;
+          },
+          end: () => aborted,
+        };
+      },
+      log: () => {},
+    });
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(100);
+    expect(writes).toBe(2);
+    let disposed = false;
+    const disposing = injector.dispose().then(() => {
+      disposed = true;
+    });
+    await clock.advance(999);
+    expect(disposed).toBe(false);
+    expect(cancelled).toBe(false);
+    await clock.advance(1);
+    await disposing;
+    expect(cancelled).toBe(true);
+    expect(injector.status().stream).toBe("idle");
+  });
+
   test("rejects empty or sub-frame audio", () => {
     const { injector } = setup();
     expect(() => injector.play(Buffer.alloc(0), { label: "empty" })).toThrow("no samples");
