@@ -4,7 +4,9 @@ import { tmpdir } from "os";
 import { join } from "path";
 
 import { camera } from "../camera-command";
+import * as cameraHelper from "../camera-helper";
 import * as device from "../device";
+import * as launchManager from "../capabilities/runtime/manager";
 import { UDID, installShims, useTempStateDir } from "./helpers";
 
 class ExitError extends Error {
@@ -134,11 +136,43 @@ describe("camera CLI argument validation", () => {
     }
   });
 
-  test("rejects --file and --webcam together", async () => {
+  test("rejects more than one camera source", async () => {
     const img = join(scratch, "red.png");
     writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-    expect(await runCamera(["enable", "--file", img, "--webcam"])).toBe(1);
-    expect(stderr.join("\n")).toContain("Pick one source: --file or --webcam, not both.");
+    for (const args of [
+      ["enable", "--file", img, "--webcam"],
+      ["enable", "--stream", "--file", img],
+      ["enable", "--webcam", "--stream"],
+    ]) {
+      expect(await runCamera(args)).toBe(1);
+      expect(stderr).toEqual(["Choose one camera source: --file, --webcam, or --stream."]);
+    }
+  });
+
+  test("enable --stream configures the stream source", async () => {
+    const enable = spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined);
+    const mirror = spyOn(cameraHelper, "sendCameraHelperCommand").mockResolvedValue({ ok: true });
+    try {
+      expect(await runCamera(["enable", "--stream"], true)).toBe(0);
+      expect(enable).toHaveBeenCalledTimes(1);
+      expect(enable.mock.calls[0]![0]).toBe(UDID);
+      expect(enable.mock.calls[0]![1]).toBe("camera");
+      expect(enable.mock.calls[0]![2]).toMatchObject({
+        enabled: true,
+        relaunch: false,
+        options: { kind: "stream", mirror: "auto" },
+      });
+      expect(enable.mock.calls[0]![2].options).not.toHaveProperty("arg");
+      expect(JSON.parse(stdout.at(-1)!)).toMatchObject({
+        udid: UDID,
+        enabled: true,
+        source: "stream",
+        arg: null,
+      });
+    } finally {
+      enable.mockRestore();
+      mirror.mockRestore();
+    }
   });
 
   test("rejects missing --file path and unrecognized media", async () => {

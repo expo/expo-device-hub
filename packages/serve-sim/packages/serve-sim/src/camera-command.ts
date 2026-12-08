@@ -23,6 +23,7 @@ export async function camera(args: string[], globalQuiet = false) {
   let deviceArg: string | undefined;
   let filePath: string | undefined;
   let webcam: string | true | undefined;
+  let stream = false;
   let stopWebcam = false;
   let listWebcams = false;
   let forceBuild = false;
@@ -63,6 +64,10 @@ export async function camera(args: string[], globalQuiet = false) {
       forceBuild = true;
       continue;
     }
+    if (a === "--stream") {
+      stream = true;
+      continue;
+    }
     if (a === "--restart") {
       console.error(
         "Camera controls no longer restart apps. Open the app normally after starting the serve-sim session.",
@@ -89,7 +94,7 @@ export async function camera(args: string[], globalQuiet = false) {
     }
     if (a === "--help" || a === "-h") {
       console.log(`Usage: serve-sim camera enable [-d udid] [source-options] [--build]
-       serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]
+       serve-sim camera switch <placeholder|webcam|file|stream> [arg] [-d udid]
        serve-sim camera mirror <auto|on|off> [-d udid]
        serve-sim camera --list-webcams
        serve-sim camera disable [-d udid]
@@ -106,6 +111,7 @@ The old form \`camera <bundle-id>\` is deprecated: it ignores the bundle id and
 enables the camera for all apps. With --webcam it fails; use \`camera enable --webcam\`.
 
 Source options (pick one; default is placeholder):
+      --stream               Receive frames from the preview browser
   -f, --file <path>          Image or video file (kind auto-detected)
       --webcam [name]        Live host webcam (default: built-in front camera)
 
@@ -206,7 +212,8 @@ Examples:
       wanted !== "webcam" &&
       wanted !== "image" &&
       wanted !== "video" &&
-      wanted !== "file"
+      wanted !== "file" &&
+      wanted !== "stream"
     ) {
       const candidate = resolve(wanted);
       if (existsSync(candidate)) {
@@ -229,9 +236,15 @@ Examples:
     }
     if (
       !wanted ||
-      (wanted !== "placeholder" && wanted !== "webcam" && wanted !== "image" && wanted !== "video")
+      (wanted !== "placeholder" &&
+        wanted !== "webcam" &&
+        wanted !== "image" &&
+        wanted !== "video" &&
+        wanted !== "stream")
     ) {
-      console.error("Usage: serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]");
+      console.error(
+        "Usage: serve-sim camera switch <placeholder|webcam|file|stream> [arg] [-d udid]",
+      );
       process.exit(1);
     }
     if ((wanted === "image" || wanted === "video") && arg) arg = resolve(arg);
@@ -312,8 +325,8 @@ Examples:
     process.exit(1);
   }
 
-  if (filePath && webcam) {
-    console.error("Pick one source: --file or --webcam, not both.");
+  if ([!!filePath, !!webcam, stream].filter(Boolean).length > 1) {
+    console.error("Choose one camera source: --file, --webcam, or --stream.");
     process.exit(1);
   }
 
@@ -329,7 +342,7 @@ Examples:
   // the dylib reads from a single shm wire format regardless of source.
   let source: ResolvedSource;
   try {
-    source = resolveSourceArg({ file: filePath, webcam });
+    source = resolveSourceArg({ file: filePath, webcam, stream });
   } catch (e: any) {
     console.error(e?.message ?? String(e));
     process.exit(1);
@@ -363,8 +376,10 @@ Examples:
 
   // Mirror lives in the shm header so it can hot-swap. Push every time: a fresh helper
   // starts at UNSET, which keeps whatever mode the injector had before.
+  // The reply also carries the stream selection, which the preview relay sends with its frames.
+  let streamSelection: unknown;
   try {
-    await sendHelperCommand(udid, { action: "setMirror", mode: mirror });
+    ({ streamSelection } = await sendHelperCommand(udid, { action: "setMirror", mode: mirror }));
   } catch {} // non-fatal; dylib falls back to env or default
 
   const result = {
@@ -377,6 +392,7 @@ Examples:
     mirror,
     hotSwapped: false,
     helperRelaunched: !wasStreaming,
+    ...(streamSelection !== undefined ? { streamSelection } : {}),
   };
   if (quiet) {
     console.log(JSON.stringify(result));

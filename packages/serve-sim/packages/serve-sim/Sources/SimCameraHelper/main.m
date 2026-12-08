@@ -1,27 +1,6 @@
-// SimCameraHelper — host-side source manager for serve-sim's simulator
-// camera feed. Owns a POSIX shared-memory region the injected dylib mmaps,
-// and writes BGRA frames into it from one of several swappable sources:
-//
-//   - placeholder : programmatically rendered moving frames (default)
-//   - webcam      : live AVCaptureDevice (front Mac camera, Continuity, …)
-//   - image       : a single PNG/JPEG, written once
-//
-// A UNIX-domain control socket lets the CLI (and the in-page Camera tool)
-// switch sources at runtime without relaunching the simulator app — the
-// dylib just keeps reading whatever frames the helper writes.
-//
-// Command line:
-//   serve-sim-camera-helper --shm <name> [--socket <path>]
-//                           [--source placeholder|webcam|image]
-//                           [--arg <value>]   # webcam name / image path
-//                           [--width 1280] [--height 720]
-//   serve-sim-camera-helper --list
-//
-// Control protocol (line-delimited JSON over AF_UNIX, each line one command):
-//   {"action":"switch","source":"webcam","arg":"MacBook Pro Camera"}
-//   {"action":"switch","source":"placeholder"}
-//   {"action":"status"}            -> server replies one JSON line
-//   {"action":"shutdown"}
+// Host camera source manager. The control socket accepts newline-delimited JSON.
+// {"action":"frames","selection":N} claims the selected stream source; subsequent messages
+// are a big-endian uint32 length followed by encoded image bytes.
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
@@ -32,6 +11,7 @@
 #import <IOSurface/IOSurface.h>
 
 #include <fcntl.h>
+#include <errno.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -121,6 +101,7 @@ typedef NS_ENUM(NSInteger, SimCamSourceKind) {
     SimCamSourceWebcam,
     SimCamSourceImage,
     SimCamSourceVideo,
+    SimCamSourceStream,
 };
 static NSString *SourceName(SimCamSourceKind k);
 
@@ -130,6 +111,13 @@ static dispatch_source_t gPlaceholderTimer;
 static dispatch_semaphore_t gPlaceholderStopped;
 static AVCaptureSession *gWebcamSession;
 static SimCamSourceKind gPendingSource;     // for status reporting
+static uint64_t gStreamGeneration = 0;
+static uint64_t gStreamOwner = 0;
+// Changes on each selection of the stream source. A frames handshake that names an older one is
+// refused, so a viewer cannot take back a stream selected after its claim.
+static uint64_t gStreamSelection = 0;
+static uint64_t gLastStreamFrameNs = 0;
+static dispatch_source_t gStreamIdleTimer;
 static NSString *gActiveArg = nil;          // selected camera name, image path
 // Why the source from the command line failed, until a later switch succeeds.
 static NSString *gInitialError = nil;
@@ -470,6 +458,55 @@ static void StopImageSource(void) {
     // Nothing live; the published frame stays in shm until next source overwrites.
 }
 
+#pragma mark Stream source (encoded frames pushed in over the control socket)
+
+#define SIMCAM_STREAM_IDLE_NS (2ull * NSEC_PER_SEC)
+#define SIMCAM_MAX_PUSHED_IMAGE_DIMENSION 4096u
+#define SIMCAM_MAX_PUSHED_IMAGE_PIXELS (4096ull * 2160ull)
+
+static BOOL StartStreamSource(NSString **_err) {
+    atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+    // A random start, so a claim from an earlier helper process does not match.
+    gStreamSelection = gStreamSelection ? gStreamSelection + 1 : 1 + arc4random_uniform(1u << 30);
+    if (!gStreamIdleTimer) {
+        gStreamIdleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gSourceQueue);
+        dispatch_source_set_timer(gStreamIdleTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
+        dispatch_source_set_event_handler(gStreamIdleTimer, ^{
+            if (gActiveSource == SimCamSourceStream && gStreamOwner &&
+                MachAbsToNs(mach_absolute_time()) - gLastStreamFrameNs >= SIMCAM_STREAM_IDLE_NS) {
+                atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+            }
+        });
+        dispatch_resume(gStreamIdleTimer);
+    }
+    return YES;
+}
+
+static void StopStreamSource(void) {
+    gStreamOwner = 0;
+    gStreamGeneration++;
+}
+
+static BOOL PublishEncodedFrame(NSData *encoded) {
+    NSDictionary *options = @{ (id)kCGImageSourceShouldCache: @NO };
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)encoded, (__bridge CFDictionaryRef)options);
+    if (!src) return NO;
+    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    uint64_t width = [properties[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+    uint64_t height = [properties[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+    if (!width || !height || width > SIMCAM_MAX_PUSHED_IMAGE_DIMENSION ||
+        height > SIMCAM_MAX_PUSHED_IMAGE_DIMENSION || width * height > SIMCAM_MAX_PUSHED_IMAGE_PIXELS) {
+        CFRelease(src);
+        return NO;
+    }
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(src);
+    if (!img) return NO;
+    BOOL published = PublishCGImage(img, NULL);
+    CGImageRelease(img);
+    return published;
+}
+
 #pragma mark Video source (looping playback via AVAssetReader)
 
 // Looping AVAsset playback at native FPS. Frames are decoded as BGRA on a
@@ -776,6 +813,7 @@ static void StopSource(SimCamSourceKind kind) {
         case SimCamSourceWebcam:      StopWebcamSource(); break;
         case SimCamSourceImage:       StopImageSource(); break;
         case SimCamSourceVideo:       StopVideoSource(); break;
+        case SimCamSourceStream:      StopStreamSource(); break;
         default: break;
     }
 }
@@ -786,6 +824,7 @@ static BOOL StartSource(SimCamSourceKind kind, NSString *arg, NSString **err) {
         case SimCamSourceWebcam:      return StartWebcamSource(arg, err);
         case SimCamSourceImage:       return StartImageSource(arg, err);
         case SimCamSourceVideo:       return StartVideoSource(arg, err);
+        case SimCamSourceStream:      return StartStreamSource(err);
         default: return YES;
     }
 }
@@ -793,6 +832,8 @@ static BOOL StartSource(SimCamSourceKind kind, NSString *arg, NSString **err) {
 static void SetActiveSource(SimCamSourceKind kind, NSString *arg, BOOL connected) {
     gActiveSource = kind;
     gActiveArg = [arg copy];
+    // A stream stays disconnected until its first pushed frame.
+    if (kind == SimCamSourceStream) return;
     const BOOL publishing = kind != SimCamSourceNone && connected;
     atomic_store_explicit(&gHeader->active, publishing ? 1 : 0, memory_order_release);
 }
@@ -828,8 +869,8 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
             SetActiveSource(kind, arg, /* connected */ YES);
             return;
         }
-        // Restore the previous source.
-        if (previousKind == SimCamSourceNone) {
+        // Restore the previous source. A stream cannot be: its pushing client was dropped.
+        if (previousKind == SimCamSourceNone || previousKind == SimCamSourceStream) {
             atomic_store_explicit(&gHeader->active, 0, memory_order_release);
             return;
         }
@@ -855,6 +896,7 @@ static SimCamSourceKind ParseSourceName(NSString *name) {
     if ([name isEqualToString:@"webcam"])      return SimCamSourceWebcam;
     if ([name isEqualToString:@"image"])       return SimCamSourceImage;
     if ([name isEqualToString:@"video"])       return SimCamSourceVideo;
+    if ([name isEqualToString:@"stream"])      return SimCamSourceStream;
     if ([name isEqualToString:@"none"])        return SimCamSourceNone;
     return -1;
 }
@@ -864,6 +906,7 @@ static NSString *SourceName(SimCamSourceKind k) {
         case SimCamSourceWebcam:      return @"webcam";
         case SimCamSourceImage:       return @"image";
         case SimCamSourceVideo:       return @"video";
+        case SimCamSourceStream:      return @"stream";
         default:                      return @"none";
     }
 }
@@ -873,16 +916,23 @@ static NSString *SourceName(SimCamSourceKind k) {
 static int gControlListenFd = -1;
 static dispatch_source_t gAcceptSource;
 
+// The control protocol and set of sources, separate from SIMCAM_SHM_VERSION, the shm header
+// layout. Increase it with CAMERA_HELPER_REVISION in src/camera-runtime.ts when either changes.
+#define SIMCAM_HELPER_REVISION 1
+
 static NSData *EncodeReply(NSDictionary *dict) {
     NSMutableDictionary *m = dict.mutableCopy;
-    // serve-sim replaces a running helper whose header the injector would reject.
+    // serve-sim replaces a running helper whose header the injector would reject, or that lacks a
+    // command or source this release uses.
     m[@"protocol"] = @(SIMCAM_SHM_VERSION);
+    m[@"helperRevision"] = @(SIMCAM_HELPER_REVISION);
     dispatch_sync(gSourceQueue, ^{
         m[@"connected"] = gHeader && atomic_load_explicit(&gHeader->active, memory_order_acquire) ? @YES : @NO;
         if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
         if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
         if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
         if (gInitialError) m[@"initialError"] = gInitialError;
+        if (gActiveSource == SimCamSourceStream) m[@"streamSelection"] = @(gStreamSelection);
     });
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
@@ -898,32 +948,32 @@ static NSString *StringField(NSDictionary *cmd, NSString *key) {
     return [value isKindOfClass:[NSString class]] ? value : nil;
 }
 
-static void HandleControlLine(int fd, NSData *data) {
+static BOOL HandleControlLine(int fd, NSData *data, uint64_t *owner) {
     NSError *e = nil;
     NSDictionary *cmd = [NSJSONSerialization JSONObjectWithData:data options:0 error:&e];
     if (![cmd isKindOfClass:[NSDictionary class]]) {
         NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"invalid json" });
         write(fd, r.bytes, r.length);
-        return;
+        return NO;
     }
     NSString *action = StringField(cmd, @"action");
     if ([action isEqualToString:@"status"]) {
         NSData *r = EncodeReply(@{ @"ok": @YES });
         write(fd, r.bytes, r.length);
-        return;
+        return NO;
     }
     if ([action isEqualToString:@"shutdown"]) {
         NSData *r = EncodeReply(@{ @"ok": @YES, @"shutdown": @YES });
         write(fd, r.bytes, r.length);
         gShouldExit = 1;
-        return;
+        return NO;
     }
     if ([action isEqualToString:@"switch"]) {
         SimCamSourceKind k = ParseSourceName(StringField(cmd, @"source"));
         if (k == (SimCamSourceKind)-1) {
             NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown source" });
             write(fd, r.bytes, r.length);
-            return;
+            return NO;
         }
         NSString *err = nil;
         BOOL ok = SwitchSource(k, StringField(cmd, @"arg"), &err);
@@ -932,7 +982,31 @@ static void HandleControlLine(int fd, NSData *data) {
             ? @{ @"ok": @YES }
             : @{ @"ok": @NO, @"error": err ?: @"switch failed" });
         write(fd, r.bytes, r.length);
-        return;
+        return NO;
+    }
+    if ([action isEqualToString:@"frames"]) {
+        __block BOOL ok = NO;
+        __block BOOL stale = NO;
+        id selection = cmd[@"selection"];
+        dispatch_sync(gSourceQueue, ^{
+            if (gActiveSource != SimCamSourceStream) return;
+            if (selection && (![selection isKindOfClass:[NSNumber class]] ||
+                              [selection unsignedLongLongValue] != gStreamSelection)) {
+                stale = YES;
+                return;
+            }
+            gStreamOwner = ++gStreamGeneration;
+            *owner = gStreamOwner;
+            gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
+            atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+            ok = YES;
+        });
+        NSData *r = EncodeReply(ok
+            ? @{ @"ok": @YES, @"frames": @YES }
+            : @{ @"ok": @NO, @"error": stale ? @"The stream source was selected again after this claim."
+                                              : @"Select the stream source before sending frames." });
+        write(fd, r.bytes, r.length);
+        return ok;
     }
     if ([action isEqualToString:@"setMirror"]) {
         NSString *mode = cmd[@"mode"] ? StringField(cmd, @"mode") : @"auto";
@@ -940,17 +1014,19 @@ static void HandleControlLine(int fd, NSData *data) {
         if (code == 0xFE) {
             NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown mirror mode" });
             write(fd, r.bytes, r.length);
-            return;
+            return NO;
         }
         if (gHeader) gHeader->mirrorMode = code;
         NSData *r = EncodeReply(@{ @"ok": @YES, @"mirror": MirrorName(code) });
         write(fd, r.bytes, r.length);
-        return;
+        return NO;
     }
     NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown action" });
     write(fd, r.bytes, r.length);
+    return NO;
 }
 
+#define SIMCAM_MAX_PUSHED_FRAME_BYTES (8u * 1024u * 1024u)
 #define SIMCAM_MAX_CONTROL_LINE_BYTES (64u * 1024u)
 
 static void HandleClient(int fd) {
@@ -958,27 +1034,78 @@ static void HandleClient(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableData *buf = [NSMutableData new];
+        NSUInteger readPos = 0;
+        BOOL frameMode = NO;
+        uint64_t owner = 0;
         BOOL broken = NO;
-        uint8_t tmp[16384];
+        uint8_t tmp[65536];
         while (!broken) {
             ssize_t n = read(fd, tmp, sizeof(tmp));
             if (n <= 0) break;
             [buf appendBytes:tmp length:(size_t)n];
             while (!broken) {
-                const uint8_t *bytes = buf.bytes;
-                const uint8_t *newline = memchr(bytes, '\n', buf.length);
-                if (!newline) {
-                    if (buf.length > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
-                    break;
+                NSUInteger avail = buf.length - readPos;
+                if (!frameMode) {
+                    const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
+                    const uint8_t *newline = memchr(bytes, '\n', avail);
+                    if (!newline) {
+                        if (avail > SIMCAM_MAX_CONTROL_LINE_BYTES) broken = YES;
+                        break;
+                    }
+                    NSUInteger length = (NSUInteger)(newline - bytes);
+                    if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
+                    NSData *line = [NSData dataWithBytes:bytes length:length];
+                    readPos += length + 1;
+                    if (length > 0 && HandleControlLine(fd, line, &owner)) frameMode = YES;
+                    continue;
                 }
-                NSUInteger length = (NSUInteger)(newline - bytes);
-                if (length > SIMCAM_MAX_CONTROL_LINE_BYTES) { broken = YES; break; }
-                NSData *line = [buf subdataWithRange:NSMakeRange(0, length)];
-                [buf replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
-                if (length > 0) HandleControlLine(fd, line);
+                // Drain all complete frames currently buffered and decode only the latest one.
+                NSData *latestFrame = nil;
+                while (buf.length - readPos >= 4) {
+                    const uint8_t *bytes = (const uint8_t *)buf.bytes + readPos;
+                    uint32_t size = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
+                                  | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+                    if (size == 0 || size > SIMCAM_MAX_PUSHED_FRAME_BYTES) {
+                        fprintf(stderr, "[serve-sim-camera] frame stream out of sync (%u bytes) — closing\n", size);
+                        broken = YES;
+                        break;
+                    }
+                    if (buf.length - readPos < (NSUInteger)size + 4) break;
+                    latestFrame = [NSData dataWithBytes:bytes + 4 length:size];
+                    readPos += (NSUInteger)size + 4;
+                }
+                if (readPos == buf.length) {
+                    buf.length = 0;
+                    readPos = 0;
+                } else if (readPos >= 65536) {
+                    [buf replaceBytesInRange:NSMakeRange(0, readPos) withBytes:NULL length:0];
+                    readPos = 0;
+                }
+                if (broken || !latestFrame) break;
+                __block BOOL stale = NO;
+                @autoreleasepool {
+                    dispatch_sync(gSourceQueue, ^{
+                        if (gActiveSource != SimCamSourceStream || gStreamOwner != owner || gShouldExit) {
+                            stale = YES;
+                            return;
+                        }
+                        if (PublishEncodedFrame(latestFrame)) {
+                            gLastStreamFrameNs = MachAbsToNs(mach_absolute_time());
+                            atomic_store_explicit(&gHeader->active, 1, memory_order_release);
+                        }
+                    });
+                }
+                // Close a stale connection so the server reconnects instead of sending dropped frames.
+                if (stale) { broken = YES; break; }
             }
         }
         close(fd);
+        if (frameMode) dispatch_sync(gSourceQueue, ^{
+            if (gActiveSource == SimCamSourceStream && gStreamOwner == owner) {
+                gStreamOwner = 0;
+                atomic_store_explicit(&gHeader->active, 0, memory_order_release);
+            }
+        });
     });
 }
 

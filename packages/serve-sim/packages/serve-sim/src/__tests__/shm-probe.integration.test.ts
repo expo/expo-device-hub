@@ -384,8 +384,9 @@ describeIf("SimCameraHelper shm probe", () => {
     const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
     expect(status.ok).toBe(true);
     expect(typeof status.source).toBe("string");
-    // serve-sim replaces a running helper that reports another protocol.
+    // serve-sim replaces a running helper that reports another protocol or helper revision.
     expect(status.protocol).toBe(3);
+    expect(status.helperRevision).toBe(1);
 
     const swapped = await sendHelperCommand(SOCKET_PATH, {
       action: "switch",
