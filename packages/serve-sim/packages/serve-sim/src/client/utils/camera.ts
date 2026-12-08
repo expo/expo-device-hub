@@ -1,4 +1,4 @@
-export type CamSource = "placeholder" | "image" | "video" | "webcam";
+export type CamSource = "placeholder" | "image" | "video" | "webcam" | "browser";
 export interface CamWebcam {
   id: string;
   name: string;
@@ -38,6 +38,14 @@ export async function requestCameraStatus(
   }
 }
 
+/**
+ * A read lands when the helper is gone or reports its source. The status route answers a live
+ * helper whose own status read failed, such as a timeout, with HTTP 200, an error and no source.
+ */
+export function cameraStatusLanded(reply: CameraStatusResponse | null): boolean {
+  return reply !== null && (reply.alive === false || typeof reply.source === "string");
+}
+
 export function cameraStatusConnected(reply: CameraStatusResponse | null): boolean {
   return reply?.alive === true && reply.source !== "none" && (reply.connected ?? true);
 }
@@ -46,8 +54,36 @@ export const CAMERA_LARGE_VIDEO_BYTES = 200 * 1024 * 1024;
 export const CAMERA_LARGE_VIDEO_WARNING = "Large video (>200 MB) — may stutter on shared memory";
 export const CAMERA_HEIC_ERROR = "HEIC decode failed — export as JPEG or PNG and retry";
 
-export function nextCameraPillState(current: CameraPillState, pollAlive: boolean): CameraPillState {
-  if (pollAlive) return "active";
+export function cameraSourceKey(source: CamSource, webcamId: string, filePath: string): string {
+  const webcam = source === "webcam" ? webcamId : "";
+  const path = source === "image" || source === "video" ? filePath : "";
+  return `${source}::${webcam}::${path}`;
+}
+
+export function cameraStatusSourceKey(reply: { source?: string; arg?: string }): string | null {
+  const source = reply.source === "stream" ? "browser" : reply.source;
+  if (
+    source !== "placeholder" &&
+    source !== "webcam" &&
+    source !== "image" &&
+    source !== "video" &&
+    source !== "browser"
+  ) {
+    return null;
+  }
+  return cameraSourceKey(
+    source,
+    source === "webcam" ? (reply.arg ?? "") : "",
+    source === "image" || source === "video" ? (reply.arg ?? "") : "",
+  );
+}
+
+export function nextCameraPillState(
+  current: CameraPillState,
+  pollAlive: boolean,
+  pollConnected: boolean,
+): CameraPillState {
+  if (pollAlive) return pollConnected ? "active" : "disconnected";
   if (current === "active") return "disconnected";
   if (current === "disconnected") return "ready";
   return current;
