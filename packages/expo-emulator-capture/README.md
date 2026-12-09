@@ -80,10 +80,10 @@ EAS Linux VM (22 vCPUs, no GPU), Pixel 6, Emulator 37.1.11, `-gpu lavapipe`,
 2026-11-05–06. Three runs per size, using the earlier synchronous read; these predate
 the capture-worker and tail fixes. [Newer timing matrix](../../llp/0021-emulator-capture-linux.explainer.md#frame-path).
 
-![Linux frame rates range from 54.4–55.5 FPS at 576×1280 and 53.4–54.1 FPS at native size.](https://raw.githubusercontent.com/expo/expo-device-hub/105afe3e6cec1eb4c1deaacfff0e9a9a569c28d9/packages/expo-emulator-capture/docs/linux-frame-rate.png)
+![Linux frame rates range from 54.4–55.5 FPS at 576×1280 and 53.4–54.1 FPS at native size.](https://raw.githubusercontent.com/expo/expo-device-hub/229a2bcb0968c91a9b84485a292a8ba68e60bc17/packages/expo-emulator-capture/docs/linux-frame-rate.png)
 
 Every decoded animation frame was checked; none was torn. Readback took 5.9–6.9 ms;
-conversion and encoding took 9.5–9.8 ms at 576×1280. [Data and methods](https://raw.githubusercontent.com/expo/expo-device-hub/105afe3e6cec1eb4c1deaacfff0e9a9a569c28d9/packages/expo-emulator-capture/docs/linux-measurements.json).
+conversion and encoding took 9.5–9.8 ms at 576×1280. [Data and methods](https://raw.githubusercontent.com/expo/expo-device-hub/229a2bcb0968c91a9b84485a292a8ba68e60bc17/packages/expo-emulator-capture/docs/linux-measurements.json).
 
 ## How it works
 
@@ -111,6 +111,11 @@ then:  Unix socket → serve-emu → Device Hub (WebCodecs or WebRTC)
   the first record says so, and a later connection tries again.
 - A consumer connects to the agent's socket, sets the stream size, frame rate and bit
   rate, and receives H.264. Consumers can disconnect and reconnect at any time.
+- The agent serves two consumers at once, each with its own encoder and settings: the live
+  stream and the recording. The agent copies each frame once for both. The recording keeps
+  the panel orientation and one canvas size, places each frame on it with black borders, and
+  has a keyframe at least once a second. Expo Device Hub records Android this way, so stream
+  changes, rotations and folds do not end its recording.
 - When a foldable folds or unfolds, the display size changes. The agent reconfigures
   the encoder and tells the consumer the new size.
 - When Android turns the display, the consumer sends the display rotation, and the agent
@@ -176,7 +181,9 @@ npx expo-emulator-capture record --socket "$(npx expo-emulator-capture socket-pa
 ```
 
 `--rotation 1` (0 to 3, Android's display rotation) asks the agent to turn the picture
-upright for a rotated display. Set `EXPO_EMULATOR_CAPTURE_LOG=/path/to/file` to write the
+upright for a rotated display. `--role recording` takes the recording consumer instead of
+the stream, so a Hub that streams the same emulator does not replace it; `--canvas
+1200x2424` sets its fixed canvas. Set `EXPO_EMULATOR_CAPTURE_LOG=/path/to/file` to write the
 agent's log to a file. It logs to the emulator's standard error otherwise.
 
 ## Build and test
@@ -206,8 +213,8 @@ job, and fails without either.
   missing.
 - The agent loads only when the emulator starts with it. Attaching to an emulator that is
   already running is not implemented.
-- Only the main display is captured. One consumer at a time: the first keeps capture;
-  another Hub falls back to gRPC. Multiple-consumer fan-out is a separate follow-up.
+- Only the main display is captured. One consumer per role (stream and recording):
+  the first keeps ownership; a second Hub falls back to gRPC. Fan-out is a follow-up.
 - The EAS macOS VMs cannot run the Android Emulator (Hypervisor.framework reports
   `HV_UNSUPPORTED` there), so the macOS agent was tested only on a physical Mac.
 - The Linux agent was tested only on EAS Linux VMs without a GPU. It reads every frame
