@@ -95,7 +95,7 @@ Each record is a 32-byte big-endian header (`GPC1`, payload length u32, pts u64 
 | 2     | Hello             | Native display size                                | JSON: `protocol`, `version`, `platform`, `gpuAvailable`, `renderer`, `posts`, `clockUs`                             |
 | 3     | Configured        | Output size; valid canvas/native fallback on error | JSON: `role`, `framePath`, `hardwareEncoder`, `encoder`, `rotation`; the recording adds `contentRect` and `fromPts` |
 | 4     | Resized           | New native display size                            | Empty                                                                                                               |
-| 5     | Replaced          | 0                                                  | Empty; every consumer slot is in use (or, in protocol 3, the role), and the socket closes                                                       |
+| 5     | Replaced          | 0                                                  | Empty; every consumer slot is in use (or, in protocol 3, the role), and the socket closes                           |
 
 Identical NVIDIA encoder-configuration errors are sent once per connection or settings attempt; retries retain the error until it changes, and a new connection generation or settings change starts a fresh attempt [observed: `Agent::encoderLoop`, `tests/agent-configure-errors.test.cpp`].
 

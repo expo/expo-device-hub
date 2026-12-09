@@ -885,7 +885,7 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
         state.settingsChanged = true; // Wake the encoder to release its session.
         // Configured records are sized even on failure. Keep the recording's
         // canvas (when known), and valid fallback dimensions before its first copy.
-        const bool recording = role == kRoleRecording;
+        const bool recording = state.role == kRoleRecording;
         failed.push_back({state.generation,
           uint32_t(std::clamp(recording ? state.canvasWidth : state.announcedWidth, 2, kMaxEdge)),
           uint32_t(std::clamp(recording ? state.canvasHeight : state.announcedHeight, 2, kMaxEdge)),

@@ -559,8 +559,10 @@ describe("capture recording source", () => {
       agent.peers[0]!.write(
         record(GPU_RECORD.configured, json({ encoderError: message }), 0n, 2, 2),
       );
-      await expect(recorder.ready).rejects.toThrow(message);
-      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureEncoderError);
+      await expect(source.accepted).rejects.toThrow(message);
+      expect(recorder.active).toBe(true);
+      expect(recorder.snapshot().status).toBe("waiting");
     } finally {
       source.close();
       await agent.close();

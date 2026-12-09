@@ -98,7 +98,11 @@ int main() {
   fail->succeed = false;
   for (int n = 0; n < 30; n++) post();
   assert(!a.slots_[0].active && !a.slots_[1].active);
-  for (const auto& connection : a.connections_) verifyError(*connection);
+  for (const auto& connection : a.connections_) {
+    verifyError(*connection);
+    const uint32_t expectedWidth = connection->requestedRole == kRoleRecording ? 2076 : 720;
+    assert(readU32(connection->output.front().bytes.data() + 20) == expectedWidth);
+  }
   assert(readU32(a.connections_[0]->output.front().bytes.data() + 20) == 720);
   assert(readU32(a.connections_[1]->output.front().bytes.data() + 20) == 2076);
   const int stoppedAt = fail->calls;
@@ -131,7 +135,7 @@ int main() {
       bool take[kMaxConsumers] = {}; take[0] = true;
       b.deliverTail(10, 0, take, b.generations(), 1);
     } else {
-      b.roles_[0].announcedWidth = b.roles_[0].announcedHeight = 0;
+      b.slots_[0].announcedWidth = b.slots_[0].announcedHeight = 0;
       PendingFrame frame;
       assert(!b.captureNow(frame));
     }
