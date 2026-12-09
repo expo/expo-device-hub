@@ -22,6 +22,7 @@ import {
   shutdownHubDevice,
 } from "./device-actions";
 import { configureClientShell } from "./client-shell";
+import { ANDROID_GPU_ROUTE, handleAndroidGpuRequest } from "./android-gpu";
 import { argentInteractionWebSocketHandler } from "./argent-interaction-websocket";
 import { deviceListWebSocketHandler, refreshDeviceList } from "./device-list-websocket";
 import { type HubDeviceList, listDevices } from "./devices";
@@ -235,6 +236,13 @@ async function routeRequest(request: Request): Promise<Response | null> {
     const devices = await listDevices(SERVER_PLATFORM_FILTER);
     const bootedOnly = searchParams.get("booted") === "true" || searchParams.get("booted") === "1";
     return jsonResponse(bootedOnly ? filterBooted(devices) : devices);
+  }
+
+  if (pathname === ANDROID_GPU_ROUTE) {
+    return handleAndroidGpuRequest(request, {
+      platform: SERVER_PLATFORM_FILTER,
+      singleDevice: SERVER_SINGLE_DEVICE,
+    });
   }
 
   const actionKind =
