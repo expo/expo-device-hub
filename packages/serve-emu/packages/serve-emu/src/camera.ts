@@ -28,17 +28,30 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { readEmuConsoleValue } from "./adb.ts";
 import {
+  CameraEngineRegistry,
+  type CameraEngineRegistryOptions,
+} from "./camera-engine-registry.ts";
+import {
   cameraPlaceholderPath,
-  removeEngineFiles,
   writeEnvironmentIni,
   writeFileAtomic,
 } from "./camera-feed-files.ts";
 import {
   CameraEngineError,
   hasControlCharacters,
+  parseIniValues,
+  type CameraCapability,
   type CameraMode,
+  type CameraModeReadResult,
+  type DisposeCameraOptions,
 } from "./camera-feed-validation.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
+import { findEmulatorAvdDir } from "./emulator-grpc.ts";
+import {
+  emulatorVersionSupportsEnvironment,
+  readEmulatorVersion,
+  type EmulatorVersion,
+} from "./emulator.ts";
 import { execText } from "./exec.ts";
 import { HttpBodyError, readBodyLimited } from "./request-body.ts";
 import {
@@ -48,7 +61,7 @@ import {
   type CameraStatus,
 } from "./shared/api-contracts.ts";
 
-export type { CameraFacing, CameraFeedStatus, CameraMode, CameraStatus };
+export type { CameraCapability, CameraFacing, CameraFeedStatus, CameraMode, CameraStatus };
 export {
   CameraEngineError,
   CAMERA_STREAMING_STALE_MS,
@@ -62,7 +75,6 @@ export {
   isValidWebcamIdSyntax,
   parseEmulatorWebcamList,
   parseIniValues,
-  type CameraCapability,
   type CameraEngineClock,
   type CameraEngineListeners,
   type CameraEngineState,
@@ -87,6 +99,10 @@ export {
   writeEnvironmentIni,
 } from "./camera-feed-files.ts";
 export { CameraFeedEngine, type CameraFeedEngineOptions } from "./camera-feed-engine.ts";
+export {
+  CameraEngineRegistry,
+  type CameraEngineRegistryOptions,
+} from "./camera-engine-registry.ts";
 
 export const MAX_CAMERA_IMAGE_BYTES = 32 * 1024 * 1024;
 
@@ -330,11 +346,16 @@ function digestOf(bytes: Uint8Array): string {
  * partial write. The staging name is unique per write, not per process, so two
  * concurrent writes to one facing cannot interleave into the same file.
  */
-async function writeFeedFile(path: string, png: Uint8Array): Promise<void> {
+async function writeFeedFile(
+  path: string,
+  png: Uint8Array,
+  beforeCommit?: () => void,
+): Promise<void> {
   await mkdir(cameraFeedRoot(), { recursive: true });
   const staging = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(staging, png);
+    beforeCommit?.();
     await rename(staging, path);
   } catch (error) {
     await unlink(staging).catch(() => {});
@@ -342,11 +363,7 @@ async function writeFeedFile(path: string, png: Uint8Array): Promise<void> {
   }
 }
 
-export async function readCameraFeed(
-  serial: string,
-  facing: CameraFacing,
-): Promise<CameraFeedStatus> {
-  const path = cameraFeedPath(serial, facing);
+async function readCameraFeedAtPath(facing: CameraFacing, path: string): Promise<CameraFeedStatus> {
   let bytes: Buffer;
   let stats: Awaited<ReturnType<typeof stat>>;
   try {
@@ -384,15 +401,88 @@ export async function readCameraFeed(
   };
 }
 
-/** Minimal `key = value` reader. The emulator writes one pair per line. */
-function iniValues(text: string): Map<string, string> {
-  const values = new Map<string, string>();
-  for (const line of text.split(/\r?\n/)) {
-    const separator = line.indexOf("=");
-    if (separator === -1) continue;
-    values.set(line.slice(0, separator).trim(), line.slice(separator + 1).trim());
+export async function readCameraFeed(
+  serial: string,
+  facing: CameraFacing,
+): Promise<CameraFeedStatus> {
+  return readCameraFeedAtPath(facing, cameraFeedPath(serial, facing));
+}
+
+/**
+ * Resolve the running emulator's AVD directory from its local `pid_<PID>.ini`
+ * discovery file when available (zero adb calls), falling back to
+ * `adb emu avd path`.
+ */
+export async function readEmulatorAvdDir(
+  serial: string,
+  runExec: typeof execText = execText,
+): Promise<string | null> {
+  if (!isEmulatorSerial(serial)) return null;
+  if (runExec === execText) {
+    const fromDiscovery = findEmulatorAvdDir(serial);
+    if (fromDiscovery) return fromDiscovery;
   }
-  return values;
+  return readEmuConsoleValue(serial, ["avd", "path"], runExec);
+}
+
+/**
+ * Inspect `hardware-qemu.ini` (and `environment.ini` for `environment` mode)
+ * in the running emulator's AVD directory, distinguishing an authoritative read
+ * from a transient console/I/O failure so callers can cache the running mode
+ * and AVD directory safely until disposal.
+ * @ref LLP 0030#emulators-booted-with-the-old-flags — mode detection for attached emulators
+ */
+export async function readCameraModeDetailed(
+  serial: string,
+  runExec: typeof execText = execText,
+): Promise<CameraModeReadResult> {
+  if (!isEmulatorSerial(serial)) return { mode: null, authoritative: true, avdDir: null };
+  const avdPath = await readEmulatorAvdDir(serial, runExec);
+  if (!avdPath) return { mode: null, authoritative: false, avdDir: null };
+  let config: string;
+  try {
+    config = await readFile(join(avdPath, "hardware-qemu.ini"), "utf8");
+  } catch {
+    return { mode: null, authoritative: false, avdDir: avdPath };
+  }
+  const values = parseIniValues(config);
+  if (CAMERA_FACINGS.every((facing) => values.get(`hw.camera.${facing}`) === "environment")) {
+    let envIni: string;
+    try {
+      envIni = await readFile(join(avdPath, "environment.ini"), "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const authoritative = code === "ENOENT" || code === "ENOTDIR";
+      return { mode: null, authoritative, avdDir: avdPath };
+    }
+    return {
+      mode: parseIniValues(envIni).get("version") === "1" ? "environment" : null,
+      authoritative: true,
+      avdDir: avdPath,
+    };
+  }
+  if (
+    CAMERA_FACINGS.every(
+      (facing) =>
+        values.get(`hw.camera.${facing}`) === `imagefile:${cameraFeedPath(serial, facing)}`,
+    )
+  ) {
+    return { mode: "imagefile", authoritative: true, avdDir: avdPath };
+  }
+  return { mode: null, authoritative: true, avdDir: avdPath };
+}
+
+/**
+ * Inspect `hardware-qemu.ini` (and `environment.ini` for `environment` mode)
+ * in the running emulator's AVD directory to determine how its cameras were
+ * wired at launch.
+ * @ref LLP 0030#emulators-booted-with-the-old-flags — mode detection for attached emulators
+ */
+export async function readCameraMode(
+  serial: string,
+  runExec: typeof execText = execText,
+): Promise<CameraMode> {
+  return (await readCameraModeDetailed(serial, runExec)).mode;
 }
 
 /**
@@ -409,19 +499,88 @@ export async function readCameraWiring(
   serial: string,
   runExec: typeof execText = execText,
 ): Promise<boolean> {
-  if (!isEmulatorSerial(serial)) return false;
-  const avdPath = await readEmuConsoleValue(serial, ["avd", "path"], runExec);
-  if (!avdPath) return false;
-  let config: string;
-  try {
-    config = await readFile(join(avdPath, "hardware-qemu.ini"), "utf8");
-  } catch {
-    return false;
+  return (await readCameraMode(serial, runExec)) !== null;
+}
+
+/** Create a `CameraEngineRegistry` wired to serve-emu's feed root and mode/version checks. */
+export function createCameraEngineRegistry(
+  overrides: Partial<CameraEngineRegistryOptions> & {
+    readVersion?: () => Promise<EmulatorVersion | null>;
+  } = {},
+): CameraEngineRegistry {
+  const { readVersion, ...registryOverrides } = overrides;
+  const versionReader = readVersion ?? (() => readEmulatorVersion());
+  return new CameraEngineRegistry({
+    feedRoot: cameraFeedRoot,
+    placeholderPng: () => placeholderCameraImage().png,
+    readModeDetailed: (serial) => readCameraModeDetailed(serial),
+    isVersionSupported: async (mode) => {
+      if (mode === "environment") return true;
+      const version = await versionReader();
+      return version !== null && emulatorVersionSupportsEnvironment(version);
+    },
+    ...registryOverrides,
+  });
+}
+
+export const defaultCameraRegistry = createCameraEngineRegistry();
+
+/** Dispose the live camera feed engine, stored state, and slot files for `serial`. */
+export function disposeCamera(
+  serial: string,
+  registry: CameraEngineRegistry = defaultCameraRegistry,
+  options?: DisposeCameraOptions,
+): Promise<void> {
+  return registry.dispose(serial, options);
+}
+
+/** Dispose every active camera feed engine in `registry`. */
+export function disposeAllCameras(
+  registry: CameraEngineRegistry = defaultCameraRegistry,
+): Promise<void> {
+  return registry.disposeAll();
+}
+
+/**
+ * Determine camera mode, live support, restart requirement, and launch args
+ * for a device serial.
+ * @ref LLP 0030#emulator-version-and-fallback — liveSupported and emulatorRestartRequired
+ */
+export async function readCameraCapability(
+  serial: string,
+  options: {
+    readMode?: (serial: string) => Promise<CameraMode>;
+    readVersion?: () => Promise<readonly [number, number, number] | null>;
+    registry?: CameraEngineRegistry;
+  } = {},
+): Promise<CameraCapability> {
+  const supported = isEmulatorSerial(serial);
+  if (!supported) {
+    return {
+      serial,
+      supported: false,
+      mode: null,
+      wiredAtLaunch: false,
+      liveSupported: false,
+      emulatorRestartRequired: false,
+      launchArgs: cameraLaunchArgs(serial, "imagefile"),
+    };
   }
-  const values = iniValues(config);
-  return CAMERA_FACINGS.every(
-    (facing) => values.get(`hw.camera.${facing}`) === `imagefile:${cameraFeedPath(serial, facing)}`,
-  );
+  const registry = options.registry ?? defaultCameraRegistry;
+  const mode = await (options.readMode ?? ((target) => registry.readMode(target)))(serial);
+  const unimplemented = registry.isUnimplemented(serial);
+  const versionSupported = await registry.isVersionSupported(mode, serial, options.readVersion);
+  const liveSupported = versionSupported && !unimplemented;
+  const emulatorRestartRequired = liveSupported && mode !== "environment";
+  return {
+    serial,
+    supported: true,
+    mode,
+    wiredAtLaunch: mode !== null,
+    liveSupported,
+    emulatorRestartRequired,
+    launchArgs: cameraLaunchArgs(serial, liveSupported ? "environment" : "imagefile"),
+  };
 }
 
 /**
@@ -443,16 +602,55 @@ export async function cameraLaunchIsWired(
 export async function readCameraStatus(
   serial: string,
   readWiring: typeof readCameraWiring = readCameraWiring,
+  options: {
+    readMode?: (serial: string) => Promise<CameraMode>;
+    readVersion?: () => Promise<EmulatorVersion | null>;
+    registry?: CameraEngineRegistry;
+  } = {},
 ): Promise<CameraStatus> {
-  const [wiredAtLaunch, feeds] = await Promise.all([
-    readWiring(serial),
-    Promise.all(CAMERA_FACINGS.map((facing) => readCameraFeed(serial, facing))),
-  ]);
+  const supported = isEmulatorSerial(serial);
+  if (!supported) {
+    return {
+      serial,
+      supported: false,
+      wiredAtLaunch: false,
+      launchArgs: cameraLaunchArgs(serial, "imagefile"),
+      feeds: CAMERA_FACINGS.map((facing) => ({
+        facing,
+        path: cameraFeedPath(serial, facing),
+        present: false,
+        placeholder: false,
+        width: null,
+        height: null,
+        bytes: null,
+        digest: null,
+        updatedAt: null,
+      })),
+    };
+  }
+  const registry = options.registry ?? defaultCameraRegistry;
+  const modeReader =
+    options.readMode ??
+    (readWiring === readCameraWiring ? (target: string) => registry.readMode(target) : undefined);
+  const mode = modeReader ? await modeReader(serial) : null;
+  const wiredAtLaunch = modeReader ? mode !== null : await readWiring(serial);
+  const liveSupported =
+    !registry.isUnimplemented(serial) &&
+    (await registry.isVersionSupported(mode, serial, options.readVersion));
+  const feeds =
+    mode === "environment"
+      ? await (async () => {
+          const path = await registry.resolveStoredOrPlaceholderPath(serial);
+          const shared = await readCameraFeedAtPath("back", path);
+          return CAMERA_FACINGS.map((facing) => ({ ...shared, facing }));
+        })()
+      : await Promise.all(CAMERA_FACINGS.map((facing) => readCameraFeed(serial, facing)));
   return {
     serial,
-    supported: isEmulatorSerial(serial),
+    supported,
     wiredAtLaunch,
-    launchArgs: cameraLaunchArgs(serial),
+    // @ref LLP 0008#get-apicamera — launchArgs follows liveSupported, not the running emulator's mode
+    launchArgs: cameraLaunchArgs(serial, liveSupported ? "environment" : "imagefile"),
     feeds,
   };
 }
@@ -461,19 +659,48 @@ export async function setCameraImage(
   serial: string,
   facing: CameraFacing,
   png: Uint8Array,
+  options: {
+    mode?: CameraMode;
+    registry?: CameraEngineRegistry;
+    beforeMutation?: () => void;
+  } = {},
 ): Promise<CameraFeedStatus> {
   assertCameraSupported(serial);
   assertCameraImage(png);
-  await writeFeedFile(cameraFeedPath(serial, facing), png);
+  options.beforeMutation?.();
+  if (options.mode === "environment") {
+    const registry = options.registry ?? defaultCameraRegistry;
+    const { path } = await registry
+      .getOrCreate(serial)
+      .setStillImage(png, { beforeCommit: options.beforeMutation });
+    return readCameraFeedAtPath(facing, path);
+  }
+  await writeFeedFile(cameraFeedPath(serial, facing), png, options.beforeMutation);
   return readCameraFeed(serial, facing);
 }
 
 export async function clearCameraImage(
   serial: string,
   facing: CameraFacing,
+  options: {
+    mode?: CameraMode;
+    registry?: CameraEngineRegistry;
+    beforeMutation?: () => void;
+  } = {},
 ): Promise<CameraFeedStatus> {
   assertCameraSupported(serial);
-  await writeFeedFile(cameraFeedPath(serial, facing), placeholderCameraImage().png);
+  options.beforeMutation?.();
+  if (options.mode === "environment") {
+    const registry = options.registry ?? defaultCameraRegistry;
+    const engine = registry.getOrCreate(serial);
+    await engine.clearStillImage({ beforeCommit: options.beforeMutation });
+    return readCameraFeedAtPath(facing, engine.storedOrPlaceholderPath());
+  }
+  await writeFeedFile(
+    cameraFeedPath(serial, facing),
+    placeholderCameraImage().png,
+    options.beforeMutation,
+  );
   return readCameraFeed(serial, facing);
 }
 
@@ -528,6 +755,7 @@ async function removeLegacyCameraFeeds(serial: string): Promise<void> {
 export async function prepareEnvironmentCameraLaunch(
   serial: string,
   avdDir: string,
+  registry: CameraEngineRegistry = defaultCameraRegistry,
 ): Promise<string[]> {
   const root = cameraFeedRoot();
   const placeholderPath = cameraPlaceholderPath(serial, root);
@@ -546,7 +774,7 @@ export async function prepareEnvironmentCameraLaunch(
     throw new Error(`AVD path is not a directory: ${avdDir}`);
   }
   await access(avdDir, fsConstants.W_OK);
-  await removeEngineFiles(serial, root);
+  await registry.dispose(serial);
   await removeLegacyCameraFeeds(serial);
   await writeFileAtomic(placeholderPath, root, placeholderCameraImage().png);
   await writeEnvironmentIni(avdDir, `imagefile:${placeholderPath}`);
@@ -556,7 +784,22 @@ export async function prepareEnvironmentCameraLaunch(
 export async function readCameraImage(
   serial: string,
   facing: CameraFacing,
+  options: {
+    mode?: CameraMode;
+    registry?: CameraEngineRegistry;
+  } = {},
 ): Promise<Buffer | null> {
+  if (options.mode === "environment") {
+    const registry = options.registry ?? defaultCameraRegistry;
+    const path = await registry.resolveStoredOrPlaceholderPath(serial);
+    const engine = registry.get(serial);
+    if (engine) return engine.readStoredImage();
+    try {
+      return await readFile(path);
+    } catch {
+      return null;
+    }
+  }
   try {
     return await readFile(cameraFeedPath(serial, facing));
   } catch {
@@ -582,6 +825,12 @@ export type CameraRequestContext = {
   serial: string;
   /** Injectable so a host's tests need no live emulator console. */
   readWiring?: typeof readCameraWiring;
+  /** Injectable mode reader; takes precedence over `readWiring` when supplied. */
+  readMode?: (serial: string) => Promise<CameraMode>;
+  /** Injectable emulator version reader for deterministic `launchArgs` in tests. */
+  readVersion?: () => Promise<EmulatorVersion | null>;
+  /** Engine registry for `environment` mode; defaults to `defaultCameraRegistry`. */
+  registry?: CameraEngineRegistry;
   /**
    * Runs after the body is read and before the feed file changes, so a host can
    * refuse a mutation whose device session moved on while the body streamed in.
@@ -598,6 +847,12 @@ export type CameraRequestContext = {
  */
 function defaultCameraErrorResponse(error: unknown): Response {
   if (error instanceof HttpBodyError) {
+    return Response.json(
+      { ok: false, code: error.code, error: error.message },
+      { status: error.status },
+    );
+  }
+  if (error instanceof CameraEngineError) {
     return Response.json(
       { ok: false, code: error.code, error: error.message },
       { status: error.status },
@@ -633,10 +888,31 @@ export async function handleCameraRequest(
   const isStatusPath = url.pathname === "/api/camera";
 
   const { serial } = context;
-  const readWiring = context.readWiring ?? readCameraWiring;
+  const registry = context.registry ?? defaultCameraRegistry;
+  const hasLegacyWiringOverride =
+    context.readWiring !== undefined && context.readWiring !== readCameraWiring;
+  const readMode: (target: string) => Promise<CameraMode> = context.readMode
+    ? context.registry
+      ? (target) => registry.readMode(target, context.readMode)
+      : context.readMode
+    : hasLegacyWiringOverride
+      ? async (target) => ((await context.readWiring!(target)) ? "imagefile" : null)
+      : (target) => registry.readMode(target);
+  const readWiring = hasLegacyWiringOverride
+    ? context.readWiring!
+    : async (target: string) => (await readMode(target)) !== null;
   const errorResponse = context.errorResponse ?? defaultCameraErrorResponse;
-  const statusResponse = async () =>
-    Response.json({ ok: true, camera: await readCameraStatus(serial, readWiring) });
+  const statusResponse = async (knownMode?: CameraMode) => {
+    const modeReader = knownMode !== undefined ? async () => knownMode : readMode;
+    return Response.json({
+      ok: true,
+      camera: await readCameraStatus(serial, readWiring, {
+        readMode: modeReader,
+        readVersion: context.readVersion,
+        registry: context.registry,
+      }),
+    });
+  };
 
   if (isStatusPath) {
     if (request.method !== "GET") return methodNotAllowed();
@@ -654,7 +930,8 @@ export async function handleCameraRequest(
   try {
     const facing = parseCameraFacing(url.searchParams.get("facing"));
     if (request.method === "GET") {
-      const png = await readCameraImage(serial, facing);
+      const mode = await readMode(serial);
+      const png = await readCameraImage(serial, facing, { mode, registry });
       if (!png) {
         return Response.json(
           {
@@ -670,12 +947,27 @@ export async function handleCameraRequest(
     if (request.method === "POST") {
       const png = await readBodyLimited(request, MAX_CAMERA_IMAGE_BYTES);
       context.beforeMutation?.();
-      await setCameraImage(serial, facing, png);
-    } else {
+      assertCameraSupported(serial);
+      assertCameraImage(png);
+      const mode = await readMode(serial);
       context.beforeMutation?.();
-      await clearCameraImage(serial, facing);
+      await setCameraImage(serial, facing, png, {
+        mode,
+        registry,
+        beforeMutation: context.beforeMutation,
+      });
+      return await statusResponse(mode);
     }
-    return await statusResponse();
+    context.beforeMutation?.();
+    assertCameraSupported(serial);
+    const mode = await readMode(serial);
+    context.beforeMutation?.();
+    await clearCameraImage(serial, facing, {
+      mode,
+      registry,
+      beforeMutation: context.beforeMutation,
+    });
+    return await statusResponse(mode);
   } catch (error) {
     return errorResponse(error);
   }

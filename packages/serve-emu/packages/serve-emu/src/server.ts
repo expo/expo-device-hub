@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { ServerWebSocket } from "bun";
 import { DEFAULT_IDLE_REPEAT_MS } from "./grpc-session.ts";
 import {
+  CameraEngineError,
   CameraInputError,
   cameraLaunchIsWired,
   handleCameraRequest,
@@ -78,7 +79,13 @@ import {
   streamModeRequestErrorResponse,
   streamModeUnavailableResponse,
 } from "./stream-mode-api.ts";
-import { listAvds, listRunningAvds, startEmulator, stopEmulator } from "./emulator.ts";
+import {
+  listAvds,
+  listRunningAvds,
+  startEmulator,
+  stopEmulator,
+  type EmulatorVersion,
+} from "./emulator.ts";
 import { parseGesture, type Gesture } from "./input.ts";
 import { ClientTouchState, replayTouchInput } from "./client-touch-state.ts";
 import { ControlInputError, ControlInputQueue } from "./control-input-queue.ts";
@@ -325,6 +332,7 @@ export type ServerDependencies = {
   listRunningAvds?: typeof listRunningAvds;
   listAvds?: typeof listAvds;
   readCameraWiring?: typeof readCameraWiring;
+  readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
   loadAccessibility?: (serial: string, signal: AbortSignal) => Promise<AccessibilitySnapshot>;
   setLocation?: (serial: string, fix: GeoFix, signal: AbortSignal) => Promise<void>;
   /** Read the display pose, like `setLocation`, for each device's state; adb by default. */
@@ -882,6 +890,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       code = err.code;
     } else if (err instanceof CameraInputError) {
       status = err.status;
+    } else if (err instanceof CameraEngineError) {
+      status = err.status;
+      code = err.code;
     } else if (err instanceof WebRtcSignalingError) {
       status = err.status;
       code = err.code;
@@ -2859,6 +2870,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       const cameraResponse = await handleCameraRequest(req, url, {
         serial: requestContext.serial,
         readWiring,
+        readVersion: dependencies.readEmulatorVersion,
         beforeMutation: () => sessions.assertCurrent(requestContext),
         // A camera failure this router cannot classify is a host failure, not
         // the 400 the other routes fall back to.

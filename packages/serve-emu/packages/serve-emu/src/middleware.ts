@@ -106,6 +106,7 @@ import {
   resolveRunningAvds,
   startEmulator,
   stopEmulator,
+  type EmulatorVersion,
 } from "./emulator.ts";
 import { DeviceSessionState, type DeviceSessionStateOptions } from "./device-session-state.ts";
 import {
@@ -2464,6 +2465,7 @@ export type RouterDependencies = {
   startEmulator?: typeof startEmulator;
   stopEmulator?: typeof stopEmulator;
   readCameraWiring?: typeof readCameraWiring;
+  readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
   createApp?: (opts: AppOptions) => Promise<EmuApp>;
   getHardwareEncoderError?: typeof getHardwareEncoderError;
   /** The emulator capture agent's recording consumer, for an independent recording. */
@@ -3546,7 +3548,11 @@ export function createRouter(
       } catch (err) {
         return Response.json({ ok: false, error: errMsg(err) }, { status: 503 });
       }
-      const response = await handleCameraRequest(req, url, { serial, readWiring });
+      const response = await handleCameraRequest(req, url, {
+        serial,
+        readWiring,
+        readVersion: dependencies.readEmulatorVersion,
+      });
       if (response) return response;
     }
 
