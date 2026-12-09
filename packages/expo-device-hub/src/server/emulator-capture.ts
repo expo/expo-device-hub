@@ -162,7 +162,7 @@ export function readEmulatorCapture(
   }
   const nvidia = nvidiaRequested(env);
   if (nvidia && host !== "linux") {
-    // @ref LLP 0020#integration — shared environment files must not stop an unsupported Hub
+    // @ref LLP 0031#integration — shared environment files must not stop an unsupported Hub
     console.warn(`[emulator capture] ${emulatorCaptureOffReason(platform, arch, env)}`);
     return null;
   }
