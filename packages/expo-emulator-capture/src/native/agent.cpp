@@ -565,7 +565,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     return;
   }
   const bool lag = mode == ReadMode::Lag || mode == ReadMode::LagAsync;
-  // @ref LLP 0020#socket-protocol — retain paced-out final posts without resending served roles
+  // @ref LLP 0031#socket-protocol — retain paced-out final posts without resending served roles
   // Serialize immediate posts with their idle retry through delivery, so an older
   // tail cannot overtake a new post or copy a frame an accepted role already got.
   std::unique_lock<std::mutex> immediatePacer(pacerMutex_, std::defer_lock);
@@ -1621,7 +1621,7 @@ void Agent::flushOutput(Connection& connection) {
   }
 }
 
-// @ref LLP 0020#socket-protocol — a rejected consumer learns why it closes
+// @ref LLP 0031#socket-protocol — a rejected consumer learns why it closes
 // Tells a consumer that its requested role is already owned, so that it does not take the agent
 // back at once: two consumers would otherwise replace each other in a loop. Best effort on the
 // non-blocking socket: it finishes a partly sent record first, and a consumer that stopped
