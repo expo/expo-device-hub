@@ -6,6 +6,7 @@ import {
   MAX_AHEAD_MS,
   MicInjector,
   MicInjectors,
+  OPEN_AFTER_RECORDING_MS,
   PACKET_MS,
   RECORDING_POLL_MS,
 } from "../src/mic-injector.ts";
@@ -91,7 +92,11 @@ function fakeStream(): FakeStream {
   return stream;
 }
 
-function setup() {
+/**
+ * A fake injector. The open delay is 0 by default, so that each test can focus on its own rule;
+ * the open-delay tests pass the real value.
+ */
+function setup({ openAfterRecordingMs = 0 }: { openAfterRecordingMs?: number } = {}) {
   const clock = new FakeClock();
   let recording = false;
   const streams: FakeStream[] = [];
@@ -112,6 +117,7 @@ function setup() {
       resets++;
     },
     log: (message) => logs.push(message),
+    openAfterRecordingMs,
   });
   return {
     clock,
@@ -144,18 +150,47 @@ describe("MicInjector", () => {
     expect(injector.status()).toMatchObject({ stream: "idle", source: { kind: "silence" } });
   });
 
-  test("opens the call as soon as an app records", async () => {
-    const { clock, injector, streams, formats, setRecording } = setup();
+  test("opens the call after an app has recorded for the open delay", async () => {
+    const { clock, injector, streams, formats, setRecording } = setup({
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+    });
     injector.play(constantPcm(1_000, 100), { label: "tone" });
     await clock.advance(5_000);
     expect(injector.status().stream).toBe("waiting");
     expect(streams).toEqual([]);
 
     setRecording(true);
+    // The first read that sees the recording starts the delay.
+    await clock.advance(RECORDING_POLL_MS);
+    await clock.advance(OPEN_AFTER_RECORDING_MS - RECORDING_POLL_MS);
+    expect(streams).toEqual([]);
+    expect(injector.status().stream).toBe("waiting");
+
     await clock.advance(RECORDING_POLL_MS);
     expect(streams.length).toBe(1);
     expect(formats).toEqual([MIC_FORMAT]);
     expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("a read with no recording restarts the open delay", async () => {
+    const { clock, injector, streams, setRecording } = setup({
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+    });
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(RECORDING_POLL_MS);
+
+    // A recording that stops before the delay ends never opens the call.
+    setRecording(true);
+    await clock.advance(OPEN_AFTER_RECORDING_MS - RECORDING_POLL_MS);
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS);
+    setRecording(true);
+    await clock.advance(OPEN_AFTER_RECORDING_MS);
+    expect(streams).toEqual([]);
+
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams.length).toBe(1);
     await injector.dispose();
   });
 
@@ -292,6 +327,7 @@ describe("MicInjector", () => {
       now: () => clock.now,
       wait: clock.wait,
       isRecording: async () => true,
+      openAfterRecordingMs: 0,
       // An emulator that accepts the call but stops reading: the second write never drains.
       openStream: async (_format, signal) => {
         const aborted = new Promise<never>((_resolve, reject) => {
