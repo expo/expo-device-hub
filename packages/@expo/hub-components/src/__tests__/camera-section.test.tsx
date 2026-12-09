@@ -138,6 +138,15 @@ function cameraStatus(wiredAtLaunch: boolean): DeviceCameraStatus {
         imageUrl: "/camera/front.png",
       },
     ],
+    mode: wiredAtLaunch ? "imagefile" : null,
+    liveSupported: false,
+    emulatorRestartRequired: false,
+    source: "image",
+    webcamId: null,
+    streaming: false,
+    inUse: null,
+    activeCameras: [],
+    physicalRotation: null,
   };
 }
 
