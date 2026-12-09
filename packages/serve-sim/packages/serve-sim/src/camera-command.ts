@@ -6,14 +6,16 @@ import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { ensureStateDir } from "./state-paths";
 import { cameraCapability, shmNameForUdid } from "./camera-runtime";
-import { detectMediaKind, resolveSourceArg, type ResolvedSource } from "./camera-media";
 import {
   buildCameraHelper,
+  detectMediaKind,
   isCameraHelperAlive as isHelperAlive,
   locateCameraHelper,
   readCameraStatus,
   readCameraHelperPid,
+  resolveSourceArg,
   sendCameraHelperCommand as sendHelperCommand,
+  type ResolvedSource,
 } from "./capabilities/camera";
 
 export async function camera(args: string[], globalQuiet = false) {

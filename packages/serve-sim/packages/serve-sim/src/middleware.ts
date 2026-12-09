@@ -40,15 +40,15 @@ import {
   type ScreenshotOutcome,
 } from "./screenshot-artifacts";
 import { createAxStreamerCache } from "./ax";
-import { readCameraStatus } from "./capabilities/camera";
 import {
   applyCameraActionResult,
   cameraFrameStreamLost,
   closeCameraFrameStream,
   closeCameraFrameStreams,
   ownsCameraFrameStream,
+  readCameraStatus,
   writeCameraFrame,
-} from "./camera-frames";
+} from "./capabilities/camera";
 import {
   captureRuntime,
   rebootedWithCaptureSince,

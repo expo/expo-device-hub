@@ -6,7 +6,7 @@ import { sleepSync } from "./runtime";
 import { hasProcessExited, isProcessAlive } from "./process-utils";
 import { ensureStateDir } from "./state-paths";
 import type { CapabilityDefinition } from "./capabilities";
-import type { CamSourceKind, ResolvedSource } from "./camera-media";
+import type { CamSourceKind, ResolvedSource } from "./capabilities/camera/media";
 import { assertCapabilityLoaderBuilt } from "./capabilities/runtime/config";
 import {
   type CameraHelperReply,

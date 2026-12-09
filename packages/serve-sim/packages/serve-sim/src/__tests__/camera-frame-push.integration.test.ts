@@ -4,7 +4,7 @@ import { existsSync, statSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import net from "net";
 import { tmpdir } from "os";
 import { join } from "path";
-import * as relay from "../camera-frames";
+import * as relay from "../capabilities/camera/frames";
 import { cameraHelperSocketFile } from "../capabilities/camera/helper";
 
 type Relay = typeof relay;
@@ -330,7 +330,7 @@ describeIf("SimCameraHelper pushed frames", () => {
 
   test("a relay in another server cannot take back a newer claim", async () => {
     // A second module instance stands in for a second preview server with its own claims.
-    const other = (await import(`../camera-frames.ts?relay=${tag}`)) as Relay;
+    const other = (await import(`../capabilities/camera/frames.ts?relay=${tag}`)) as Relay;
     const first = Symbol("first viewer");
     const second = Symbol("second viewer");
     relay.claimCameraFrameStream(
