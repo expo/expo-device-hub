@@ -6,7 +6,7 @@
 
 namespace expo_capture {
 
-// @ref LLP 0020#socket-protocol — bounded work per poll, even if a peer never stops writing
+// @ref LLP 0031#socket-protocol — bounded work per poll, even if a peer never stops writing
 inline ssize_t readCommandBatch(int socket, std::vector<uint8_t>& pending) {
   // Parsing the preceding batch leaves at most one incomplete command.
   if (pending.size() >= kSettingsCommandBytes)

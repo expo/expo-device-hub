@@ -84,7 +84,7 @@ std::string resolveGfxstream(GumModule* module, Gfxstream& g) {
       return std::string("unsupported emulator renderer: missing ") + entry.name + " in " + g.path;
   }
 
-  // @ref LLP 0020#hook-point — resolve lazy GLES dispatch only after FrameBuffer initialization
+  // @ref LLP 0031#hook-point — resolve lazy GLES dispatch only after FrameBuffer initialization
   // glGetGlobalTexName comes from s_gles2, not directly from a module export.
   // FrameBuffer initialization fills that table before publishing getFB(). Looking
   // it up at module discovery can cache a null pointer for this emulator's lifetime.

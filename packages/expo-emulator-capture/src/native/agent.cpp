@@ -254,7 +254,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   posts_++;
   if (!active_.load(std::memory_order_relaxed)) return;
   if (!needLockAndBind) {
-    // @ref LLP 0020#hook-point — the caller already holds the non-recursive FrameBuffer lock
+    // @ref LLP 0031#hook-point — the caller already holds the non-recursive FrameBuffer lock
     skippedLocked_++;
     return;
   }
@@ -299,7 +299,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   encodeWake_.notify_one();
 }
 
-// @ref LLP 0020#socket-protocol — a skipped final post uses the same pacing budget
+// @ref LLP 0031#socket-protocol — a skipped final post uses the same pacing budget
 bool Agent::captureFinalPost(PendingFrame& out) {
   std::unique_lock<std::mutex> postLock(postMutex_, std::try_to_lock);
   if (!postLock.owns_lock()) return false;
@@ -576,7 +576,7 @@ bool Agent::listen(const std::string& path, std::string& error) {
   snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
   std::string directory = path.substr(0, path.rfind('/'));
   if (!directory.empty()) {
-    // @ref LLP 0020#loading — the socket directory must belong to this user alone
+    // @ref LLP 0031#loading — the socket directory must belong to this user alone
     // On a shared /tmp, another user could otherwise create the directory first and replace
     // the socket.
     mkdir(directory.c_str(), 0700);
@@ -914,7 +914,7 @@ void runAgent(std::string socketPath) {
 }  // namespace
 }  // namespace expo_capture
 
-// @ref LLP 0020#loading — preloaded at launch; only QEMU runs the agent, and its children do not inherit it
+// @ref LLP 0031#loading — preloaded at launch; only QEMU runs the agent, and its children do not inherit it
 __attribute__((constructor)) static void expoEmulatorCaptureInit() {
   expo_capture::guardCallback("capture disabled during startup", [] {
     const char* name = expo_capture::programName();

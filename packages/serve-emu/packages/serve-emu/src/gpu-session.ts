@@ -20,7 +20,7 @@ import type { EmuSession, StartEmuSessionOptions, StreamFailure } from "./stream
 
 const STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_BIT_RATE = 12_000_000;
-// @ref LLP 0020#rotation — serve-emu reads the display rotation and passes it to the agent
+// @ref LLP 0031#rotation — serve-emu reads the display rotation and passes it to the agent
 /** How often a session reads Android's display rotation, for turns that apps start. */
 const ROTATION_POLL_MS = 1_000;
 const ROTATION_READ_TIMEOUT_MS = 3_000;
@@ -64,7 +64,7 @@ export class GpuCaptureBusyError extends GpuCaptureUnavailableError {
 /** Legacy agents only: a session that another consumer replaced. */
 export const GPU_CAPTURE_REPLACED_CODE = "gpu-capture-replaced";
 
-// @ref LLP 0020#integration — a replaced session does not take the agent back
+// @ref LLP 0031#integration — a replaced session does not take the agent back
 /**
  * Legacy agents only: another consumer connected to the agent, which closed this
  * one. A default capture then uses gRPC, so the two do not replace each other in a loop.

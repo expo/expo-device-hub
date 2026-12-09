@@ -1,4 +1,4 @@
-# LLP 0020: Emulator capture on macOS (Apple silicon)
+# LLP 0031: Emulator capture on macOS (Apple silicon)
 
 **Type:** Explainer
 **Status:** Draft
@@ -9,6 +9,8 @@
 **Related:** LLP 0000, LLP 0008, LLP 0009, LLP 0016
 
 > File paths in `src/` are relative to `packages/expo-emulator-capture` unless the text names a package.
+
+The unpublished capture document was reassigned from 0020 to 0031 during the 2026-12-09 rebase because main now uses 0020 for the simulated camera decision. The camera document and its references retain 0020 [observed: main commit `c1012a952`, capture stack rebase by Codex].
 
 ## Summary
 

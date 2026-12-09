@@ -1,6 +1,6 @@
 import { freeEmulatorPort } from "@expo/hub-android-utils";
 
-// @ref LLP 0020#integration — reserve through spawn and ADB discovery, including awaited probes
+// @ref LLP 0031#integration — reserve through spawn and ADB discovery, including awaited probes
 const reservedPorts = new Set<number>();
 let allocation = Promise.resolve();
 

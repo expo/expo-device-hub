@@ -9,7 +9,7 @@ experimental emulator capture.
 
 This package is separate from the Hub, not a dependency of it. The Hub installs it when
 you turn the capture on. The design is in
-[LLP 0020](../../llp/0020-emulator-capture-macos.explainer.md).
+[LLP 0031](../../llp/0031-emulator-capture-macos.explainer.md).
 
 ## Use with Expo Device Hub
 

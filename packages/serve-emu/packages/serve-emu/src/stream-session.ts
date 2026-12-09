@@ -107,7 +107,7 @@ export async function startEmuSession(
   dependencies: { waitForBoot?: typeof waitForDeviceBoot } = {},
 ): Promise<EmuSession> {
   const waitForBoot = dependencies.waitForBoot ?? waitForDeviceBoot;
-  // @ref LLP 0020#integration — only the middleware passes the socket; the agent serves one consumer
+  // @ref LLP 0031#integration — only the middleware passes the socket; the agent serves one consumer
   if (options.mode === "emulator-capture") {
     if (!options.emulatorCaptureSocket) {
       throw new Error(`emulator capture has no agent socket for ${options.serial}`);
