@@ -235,7 +235,7 @@ test("NVIDIA selection repairs a cache missing only its selected library", () =>
     const nvidia = join(software, "..", "libexpo_emulator_capture_nvidia.so");
     await rm(nvidia);
     const capture = readEmulatorCapture(
-      { [EMULATOR_CAPTURE_ENV]: "1", [EMULATOR_CAPTURE_BACKEND_ENV]: "nvidia" },
+      { NODE_ENV: "test", [EMULATOR_CAPTURE_ENV]: "1", [EMULATOR_CAPTURE_BACKEND_ENV]: "nvidia" },
       "linux",
       "x64",
       (selected) => installEmulatorCapture({ ...options, ...selected, run }),
