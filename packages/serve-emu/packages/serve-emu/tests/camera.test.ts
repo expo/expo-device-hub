@@ -532,146 +532,157 @@ describe("readCameraMode and readCameraCapability", () => {
   });
 
   test("computes liveSupported, emulatorRestartRequired, and launchArgs per mode and emulator version", async () => {
-    const registry = createCameraEngineRegistry({ feedRoot: () => root });
-
-    // Modern emulator launched in environment mode
-    expect(
-      await readCameraCapability(serial, {
-        readMode: async () => "environment",
-        readVersion: async () => [37, 2, 13],
-        registry,
-      }),
-    ).toEqual({
-      serial,
-      supported: true,
-      mode: "environment",
-      wiredAtLaunch: true,
-      liveSupported: true,
-      emulatorRestartRequired: false,
-      launchArgs: ["-camera-back", "environment", "-camera-front", "environment"],
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => null,
     });
+    try {
+      // Modern emulator launched in environment mode
+      expect(
+        await readCameraCapability(serial, {
+          readMode: async () => "environment",
+          readVersion: async () => [37, 2, 13],
+          registry,
+        }),
+      ).toEqual({
+        serial,
+        supported: true,
+        mode: "environment",
+        wiredAtLaunch: true,
+        liveSupported: true,
+        emulatorRestartRequired: false,
+        launchArgs: ["-camera-back", "environment", "-camera-front", "environment"],
+      });
 
-    // Modern emulator launched with old imagefile flags -> restart required
-    expect(
-      await readCameraCapability(serial, {
-        readMode: async () => "imagefile",
-        readVersion: async () => [36, 6, 11],
-        registry,
-      }),
-    ).toMatchObject({
-      mode: "imagefile",
-      wiredAtLaunch: true,
-      liveSupported: true,
-      emulatorRestartRequired: true,
-      launchArgs: ["-camera-back", "environment", "-camera-front", "environment"],
-    });
+      // Modern emulator launched with old imagefile flags -> restart required
+      expect(
+        await readCameraCapability(serial, {
+          readMode: async () => "imagefile",
+          readVersion: async () => [36, 6, 11],
+          registry,
+        }),
+      ).toMatchObject({
+        mode: "imagefile",
+        wiredAtLaunch: true,
+        liveSupported: true,
+        emulatorRestartRequired: true,
+        launchArgs: ["-camera-back", "environment", "-camera-front", "environment"],
+      });
 
-    // Modern emulator launched without camera flags -> restart required
-    expect(
-      await readCameraCapability(serial, {
-        readMode: async () => null,
-        readVersion: async () => [37, 0, 0],
-        registry,
-      }),
-    ).toMatchObject({
-      mode: null,
-      wiredAtLaunch: false,
-      liveSupported: true,
-      emulatorRestartRequired: true,
-    });
+      // Modern emulator launched without camera flags -> restart required
+      expect(
+        await readCameraCapability(serial, {
+          readMode: async () => null,
+          readVersion: async () => [37, 0, 0],
+          registry,
+        }),
+      ).toMatchObject({
+        mode: null,
+        wiredAtLaunch: false,
+        liveSupported: true,
+        emulatorRestartRequired: true,
+      });
 
-    // Old emulator (< 36.6.11) -> liveSupported false, no restart prompt, imagefile launchArgs
-    expect(
-      await readCameraCapability(serial, {
-        readMode: async () => "imagefile",
-        readVersion: async () => [36, 6, 10],
-        registry,
-      }),
-    ).toEqual({
-      serial,
-      supported: true,
-      mode: "imagefile",
-      wiredAtLaunch: true,
-      liveSupported: false,
-      emulatorRestartRequired: false,
-      launchArgs: cameraLaunchArgs(serial, "imagefile"),
-    });
+      // Old emulator (< 36.6.11) -> liveSupported false, no restart prompt, imagefile launchArgs
+      expect(
+        await readCameraCapability(serial, {
+          readMode: async () => "imagefile",
+          readVersion: async () => [36, 6, 10],
+          registry,
+        }),
+      ).toEqual({
+        serial,
+        supported: true,
+        mode: "imagefile",
+        wiredAtLaunch: true,
+        liveSupported: false,
+        emulatorRestartRequired: false,
+        launchArgs: cameraLaunchArgs(serial, "imagefile"),
+      });
 
-    // Unreadable version in non-environment mode -> liveSupported false
-    expect(
-      await readCameraCapability(serial, {
-        readMode: async () => null,
-        readVersion: async () => null,
-        registry,
-      }),
-    ).toMatchObject({
-      liveSupported: false,
-      emulatorRestartRequired: false,
-    });
+      // Unreadable version in non-environment mode -> liveSupported false
+      expect(
+        await readCameraCapability(serial, {
+          readMode: async () => null,
+          readVersion: async () => null,
+          registry,
+        }),
+      ).toMatchObject({
+        liveSupported: false,
+        emulatorRestartRequired: false,
+      });
 
-    // Physical device -> all unsupported
-    expect(
-      await readCameraCapability("R3CN90ABCDE", {
-        readMode: async () => "environment",
-        readVersion: async () => [37, 2, 13],
-        registry,
-      }),
-    ).toMatchObject({
-      supported: false,
-      mode: null,
-      wiredAtLaunch: false,
-      liveSupported: false,
-      emulatorRestartRequired: false,
-    });
+      // Physical device -> all unsupported
+      expect(
+        await readCameraCapability("R3CN90ABCDE", {
+          readMode: async () => "environment",
+          readVersion: async () => [37, 2, 13],
+          registry,
+        }),
+      ).toMatchObject({
+        supported: false,
+        mode: null,
+        wiredAtLaunch: false,
+        liveSupported: false,
+        emulatorRestartRequired: false,
+      });
+    } finally {
+      await registry.disposeAll();
+    }
   });
 
   test("readCameraStatus derives launchArgs from liveSupported rather than the running mode", async () => {
-    const registry = createCameraEngineRegistry({ feedRoot: () => root });
-
-    // Unwired emulator on >= 36.6.11 -> environment launchArgs so clients show the restart flags.
-    const unwiredModern = await readCameraStatus(serial, unwired, {
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
       readMode: async () => null,
-      readVersion: async () => [37, 2, 13],
-      registry,
     });
-    expect(unwiredModern.wiredAtLaunch).toBe(false);
-    expect(unwiredModern.launchArgs).toEqual([
-      "-camera-back",
-      "environment",
-      "-camera-front",
-      "environment",
-    ]);
+    try {
+      // Unwired emulator on >= 36.6.11 -> environment launchArgs so clients show the restart flags.
+      const unwiredModern = await readCameraStatus(serial, unwired, {
+        readMode: async () => null,
+        readVersion: async () => [37, 2, 13],
+        registry,
+      });
+      expect(unwiredModern.wiredAtLaunch).toBe(false);
+      expect(unwiredModern.launchArgs).toEqual([
+        "-camera-back",
+        "environment",
+        "-camera-front",
+        "environment",
+      ]);
 
-    // Legacy imagefile-wired emulator on >= 36.6.11 -> environment launchArgs.
-    const imagefileModern = await readCameraStatus(serial, unwired, {
-      readMode: async () => "imagefile",
-      readVersion: async () => [36, 6, 11],
-      registry,
-    });
-    expect(imagefileModern.launchArgs).toEqual([
-      "-camera-back",
-      "environment",
-      "-camera-front",
-      "environment",
-    ]);
+      // Legacy imagefile-wired emulator on >= 36.6.11 -> environment launchArgs.
+      const imagefileModern = await readCameraStatus(serial, unwired, {
+        readMode: async () => "imagefile",
+        readVersion: async () => [36, 6, 11],
+        registry,
+      });
+      expect(imagefileModern.launchArgs).toEqual([
+        "-camera-back",
+        "environment",
+        "-camera-front",
+        "environment",
+      ]);
 
-    // Old emulator (< 36.6.11) -> imagefile launchArgs.
-    const oldEmu = await readCameraStatus(serial, unwired, {
-      readMode: async () => "imagefile",
-      readVersion: async () => [36, 6, 10],
-      registry,
-    });
-    expect(oldEmu.launchArgs).toEqual(cameraLaunchArgs(serial, "imagefile"));
+      // Old emulator (< 36.6.11) -> imagefile launchArgs.
+      const oldEmu = await readCameraStatus(serial, unwired, {
+        readMode: async () => "imagefile",
+        readVersion: async () => [36, 6, 10],
+        registry,
+      });
+      expect(oldEmu.launchArgs).toEqual(cameraLaunchArgs(serial, "imagefile"));
 
-    // UNIMPLEMENTED observed on serial -> imagefile launchArgs.
-    registry.markUnimplemented(serial);
-    const downgraded = await readCameraStatus(serial, unwired, {
-      readMode: async () => "environment",
-      readVersion: async () => [37, 2, 13],
-      registry,
-    });
-    expect(downgraded.launchArgs).toEqual(cameraLaunchArgs(serial, "imagefile"));
-    await registry.disposeAll();
+      // UNIMPLEMENTED observed on serial -> imagefile launchArgs.
+      registry.markUnimplemented(serial);
+      const downgraded = await readCameraStatus(serial, unwired, {
+        readMode: async () => "environment",
+        readVersion: async () => [37, 2, 13],
+        registry,
+      });
+      expect(downgraded.launchArgs).toEqual(cameraLaunchArgs(serial, "imagefile"));
+    } finally {
+      await registry.disposeAll();
+    }
   });
 
   test("caches camera mode per serial until disposal so GET /api/camera/image does not re-query adb or fall back on console hiccup", async () => {
@@ -1009,6 +1020,29 @@ describe("readCameraMode and readCameraCapability", () => {
       expect(resolveCount).toBe(2);
       expect(status.feeds[0]?.present).toBe(true);
       expect(status.feeds[0]?.path).toBe(second.path);
+
+      // readCameraImage retries once when a concurrently rotated environment-mode image path disappears.
+      const retryRegistry = createCameraEngineRegistry({
+        feedRoot: () => root,
+        readMode: async () => "environment",
+      });
+      let imgResolveCount = 0;
+      retryRegistry.resolveStoredOrPlaceholderPath = async () => {
+        imgResolveCount += 1;
+        return imgResolveCount === 1 ? first.path : second.path;
+      };
+      try {
+        const imgRes = await handleCameraRequest(
+          new Request("http://localhost/api/camera/image?facing=back"),
+          new URL("http://localhost/api/camera/image?facing=back"),
+          { serial, registry: retryRegistry, readMode: async () => "environment" },
+        );
+        expect(imgRes?.status).toBe(200);
+        expect(imgResolveCount).toBe(2);
+        expect(new Uint8Array(await imgRes!.arrayBuffer())).toEqual(Uint8Array.from(png2));
+      } finally {
+        await retryRegistry.disposeAll();
+      }
     } finally {
       await registry.disposeAll();
     }

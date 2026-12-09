@@ -96,6 +96,7 @@ export { listHostWebcams } from "./emulator.ts";
 export {
   cameraLiveSlotPath,
   cameraPlaceholderPath,
+  readStoredCameraImage,
   removeEngineFiles,
   sanitizeCameraSerial,
   writeEnvironmentIni,
@@ -596,9 +597,30 @@ export async function readCameraWiring(
 }
 
 /**
+ * Read the Android guest kernel's per-boot UUID (`/proc/sys/kernel/random/boot_id`).
+ * Used as a fallback instance identity only when no local `pid_<PID>.ini`
+ * discovery file exists yet (for example before `adb emu grpc` activates gRPC,
+ * in `imagefile` mode, or for remote/containerized emulators).
+ */
+async function readEmulatorBootId(
+  serial: string,
+  runExec: typeof execText = execText,
+): Promise<string | null> {
+  if (!isEmulatorSerial(serial)) return null;
+  const result = await runExec(
+    "adb",
+    ["-s", serial, "shell", "cat", "/proc/sys/kernel/random/boot_id"],
+    { timeout: 2_000, maxBuffer: 4 * 1024, lane: "interactive" },
+  );
+  if (result.status !== 0 || result.error !== null) return null;
+  const bootId = result.stdout.trim();
+  return bootId ? `boot:${bootId}` : null;
+}
+
+/**
  * Record camera mode and launched emulator binary version into `registry` for
  * a newly spawned emulator process, leaving other serials independent.
- * @ref LLP 0030#emulators-booted-with-the-old-flags — prime mode and version support for newly spawned emulators
+ * @ref LLP 0030#emulator-version-and-fallback — prime mode and version support for newly spawned emulators
  */
 export function recordEmulatorLaunchCameraState(
   registry: CameraEngineRegistry,
@@ -612,7 +634,7 @@ export function recordEmulatorLaunchCameraState(
 ): void {
   if (!launch.ownsProcess) return;
   if (launch.cameraMode !== undefined && launch.cameraMode !== null) {
-    registry.setMode(launch.serial, launch.cameraMode);
+    registry.setMode(launch.serial, launch.cameraMode, undefined, launch.avdDir);
   }
   if (launch.emulatorVersion !== undefined) {
     registry.setVersionSupported(
@@ -632,10 +654,26 @@ export function createCameraEngineRegistry(
 ): CameraEngineRegistry {
   const { readVersion, ...registryOverrides } = overrides;
   const versionReader = readVersion ?? (() => readEmulatorVersion());
+  const useDefaultInstanceTracking =
+    overrides.readInstanceId === undefined &&
+    overrides.readFallbackInstanceId === undefined &&
+    overrides.readMode === undefined &&
+    overrides.readModeDetailed === undefined;
+  const useDefaultAvdDir =
+    overrides.readAvdDir === undefined &&
+    overrides.readMode === undefined &&
+    overrides.readModeDetailed === undefined;
   return new CameraEngineRegistry({
     feedRoot: cameraFeedRoot,
     placeholderPng: () => placeholderCameraImage().png,
     readModeDetailed: (serial) => readCameraModeDetailed(serial),
+    ...(useDefaultInstanceTracking
+      ? {
+          readInstanceId: (serial: string) => findEmulatorInstanceId(serial),
+          readFallbackInstanceId: (serial: string) => readEmulatorBootId(serial),
+        }
+      : {}),
+    ...(useDefaultAvdDir ? { readAvdDir: (serial: string) => readEmulatorAvdDir(serial) } : {}),
     isVersionSupported: async (mode) => {
       if (mode === "environment") return true;
       const version = await versionReader();
@@ -802,9 +840,8 @@ export async function setCameraImage(
   // @ref LLP 0008#still-image-routes — environment mode routes still images through the feed engine
   if (options.mode === "environment") {
     const registry = options.registry ?? defaultCameraRegistry;
-    const { path } = await registry
-      .getOrCreate(serial)
-      .setStillImage(png, { beforeCommit: options.beforeMutation });
+    const engine = await registry.getOrCreateSynced(serial, {}, options.beforeMutation);
+    const { path } = await engine.setStillImage(png, { beforeCommit: options.beforeMutation });
     return readEnvironmentFeedStatus(serial, registry, facing, path);
   }
   await writeFeedFile(cameraFeedPath(serial, facing), png, options.beforeMutation);
@@ -824,9 +861,9 @@ export async function clearCameraImage(
   options.beforeMutation?.();
   if (options.mode === "environment") {
     const registry = options.registry ?? defaultCameraRegistry;
-    const engine = registry.getOrCreate(serial);
+    const engine = await registry.getOrCreateSynced(serial, {}, options.beforeMutation);
     await engine.clearStillImage({ beforeCommit: options.beforeMutation });
-    return readCameraFeedAtPath(facing, engine.storedOrPlaceholderPath());
+    return readEnvironmentFeedStatus(serial, registry, facing, engine.storedOrPlaceholderPath());
   }
   await writeFeedFile(
     cameraFeedPath(serial, facing),
@@ -952,6 +989,16 @@ export async function readCameraImage(
     try {
       return await readFile(path);
     } catch {
+      const nextEngine = registry.get(serial);
+      if (nextEngine) return nextEngine.readStoredImage();
+      const nextPath = await registry.resolveStoredOrPlaceholderPath(serial);
+      if (nextPath !== path) {
+        try {
+          return await readFile(nextPath);
+        } catch {
+          return null;
+        }
+      }
       return null;
     }
   }

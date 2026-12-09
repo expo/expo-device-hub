@@ -458,7 +458,8 @@ async function main() {
     if (emulatorLaunch?.ownsProcess) {
       await cameraRegistry.dispose(emulatorLaunch.serial).catch(() => {});
     }
-    await cameraRegistry.disposeAll().catch(() => {});
+    // @ref LLP 0008#disposal — close runtime resources without deleting active files on host shutdown
+    await cameraRegistry.closeAll().catch(() => {});
   };
   if (emulatorLaunch) {
     recordEmulatorLaunchCameraState(cameraRegistry, emulatorLaunch);
