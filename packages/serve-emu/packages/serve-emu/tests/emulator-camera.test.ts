@@ -25,6 +25,7 @@ import {
   cameraFeedRoot,
   cameraLaunchArgs,
   cameraPlaceholderPath,
+  createCameraEngineRegistry,
   ENVIRONMENT_CAMERA_LAUNCH_ARGS,
   prepareEnvironmentCameraLaunch,
   readCameraImage,
@@ -571,6 +572,24 @@ describe("startEmulator camera wiring", () => {
     );
     expect(restarted.serial).toBe("emulator-5554");
     expect(events).toEqual(["kill:emulator-5554", "dispose:emulator-5554"]);
+  });
+
+  test("defaults disposeCamera to cameraRegistry.dispose when cameraRegistry is provided without disposeCamera", async () => {
+    const registry = createCameraEngineRegistry({ feedRoot: () => root });
+    registry.setMode("emulator-5568", "environment");
+    expect(registry.hasState("emulator-5568")).toBe(true);
+
+    await startEmulator(
+      { avd: "Pixel_8", emulatorPath: "/sdk/emulator", port: 5568, camera: false },
+      {
+        execText: bootingExec(),
+        listAllDevices: async () => [],
+        spawn: fakeSpawn([]),
+        cameraRegistry: registry,
+      },
+    );
+    expect(registry.hasState("emulator-5568")).toBe(false);
+    await registry.disposeAll();
   });
 });
 

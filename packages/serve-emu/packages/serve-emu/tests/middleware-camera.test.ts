@@ -130,6 +130,7 @@ function routerDependencies(state: FakeState): RouterDependencies {
       state.running = state.running.filter((running) => running.serial !== serial);
     },
     readCameraWiring: async () => state.cameraWired,
+    readEmulatorVersion: async () => null,
   };
 }
 

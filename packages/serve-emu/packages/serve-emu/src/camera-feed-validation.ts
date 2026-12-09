@@ -5,6 +5,24 @@
  * @ref LLP 0008#webcam-ids — host webcam ID syntax validation
  */
 
+export type EmulatorVersion = readonly [number, number, number];
+
+/**
+ * First Android Emulator release that supports `-camera-* environment` and
+ * `VirtualSceneService/reloadEnvironment`.
+ * @ref LLP 0030#emulator-version-and-fallback — environment mode requires 36.6.11 or later
+ */
+export const MIN_ENVIRONMENT_CAMERA_VERSION: EmulatorVersion = [36, 6, 11];
+
+export function emulatorVersionSupportsEnvironment(version: EmulatorVersion | null): boolean {
+  if (!version) return false;
+  const [major, minor, patch] = version;
+  const [minMajor, minMinor, minPatch] = MIN_ENVIRONMENT_CAMERA_VERSION;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
+
 export type CameraMode = "environment" | "imagefile" | null;
 
 export type CameraSourceKind = "placeholder" | "image" | "video" | "browser" | "webcam";
