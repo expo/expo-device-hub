@@ -7,8 +7,12 @@ import {
   CameraEngineError,
   CameraInputError,
   cameraLaunchIsWired,
+  createCameraEngineRegistry,
   handleCameraRequest,
   readCameraWiring,
+  recordEmulatorLaunchCameraState,
+  type CameraEngineRegistry,
+  type CameraMode,
 } from "./camera.ts";
 import {
   captureScreenshot,
@@ -378,7 +382,9 @@ export type ServerDependencies = {
   listRunningAvds?: typeof listRunningAvds;
   listAvds?: typeof listAvds;
   readCameraWiring?: typeof readCameraWiring;
+  readCameraMode?: (serial: string) => Promise<CameraMode>;
   readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
+  cameraRegistry?: CameraEngineRegistry;
   loadAccessibility?: (serial: string, signal: AbortSignal) => Promise<AccessibilitySnapshot>;
   setLocation?: (serial: string, fix: GeoFix, signal: AbortSignal) => Promise<void>;
   /** Read the display pose, like `setLocation`, for each device's state; adb by default. */
@@ -441,11 +447,49 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const serve = dependencies.serve ?? Bun.serve;
   const hardwareEncoderError = dependencies.getHardwareEncoderError ?? getHardwareEncoderError;
   const listDevices = dependencies.listDevices ?? dependencies.listAllDevices ?? listAllDevices;
-  const launchEmulator = dependencies.startEmulator ?? startEmulator;
   const killEmulator = dependencies.stopEmulator ?? stopEmulator;
   const listActiveAvds = dependencies.listRunningAvds ?? listRunningAvds;
   const availableAvds = dependencies.listAvds ?? listAvds;
-  const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
+  const rawReadMode =
+    dependencies.readCameraMode ??
+    (dependencies.readCameraWiring
+      ? async (serial: string): Promise<CameraMode> =>
+          (await dependencies.readCameraWiring!(serial)) ? "imagefile" : null
+      : undefined);
+  const cameraRegistry =
+    dependencies.cameraRegistry ??
+    createCameraEngineRegistry({
+      ...(rawReadMode ? { readMode: rawReadMode } : {}),
+      ...(dependencies.readEmulatorVersion
+        ? { readVersion: dependencies.readEmulatorVersion }
+        : {}),
+    });
+  const readMode = (serial: string) =>
+    dependencies.cameraRegistry && dependencies.readCameraMode
+      ? cameraRegistry.readMode(serial, dependencies.readCameraMode)
+      : cameraRegistry.readMode(serial);
+  const readWiring = dependencies.readCameraMode
+    ? async (serial: string) => (await readMode(serial)) !== null
+    : (dependencies.readCameraWiring ??
+      (async (serial: string) => (await readMode(serial)) !== null));
+  const activeCameraStops = new Map<string, Set<{ superseded: boolean }>>();
+  const supersedePendingCameraStops = (serial: string) => {
+    const tokens = activeCameraStops.get(serial);
+    if (!tokens) return;
+    for (const token of tokens) {
+      token.superseded = true;
+    }
+  };
+  const launchEmulator =
+    dependencies.startEmulator ??
+    ((launchOpts: Parameters<typeof startEmulator>[0]) =>
+      startEmulator(launchOpts, {
+        disposeCamera: (serial: string) => {
+          supersedePendingCameraStops(serial);
+          return cameraRegistry.dispose(serial);
+        },
+        cameraRegistry,
+      }));
   const micInjectors = dependencies.micInjectors ?? new MicInjectors();
   const stoppedEmulatorSerials = new Set<string>();
   const loadAccessibility =
@@ -2188,6 +2232,15 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           const camera = requestedCamera === true;
           const launch = await launchEmulator({ avd: avd.trim(), camera });
           stoppedEmulatorSerials.delete(launch.serial);
+          if (launch.ownsProcess) {
+            supersedePendingCameraStops(launch.serial);
+            // Default startEmulator already disposed stale state before spawning; only run
+            // post-launch disposal fallback when a custom startEmulator dependency was injected.
+            if (dependencies.startEmulator && cameraRegistry.hasState(launch.serial)) {
+              await cameraRegistry.dispose(launch.serial, { keepPlaceholder: launch.cameraFeed });
+            }
+            recordEmulatorLaunchCameraState(cameraRegistry, launch);
+          }
           if (camera && !(await cameraLaunchIsWired(launch, readWiring))) {
             throw new Error(
               `AVD "${avd.trim()}" is already running, so its camera source cannot be changed; ` +
@@ -2198,6 +2251,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
             sessions.assertPublished(requestContext);
           } catch (err) {
             launch.stop();
+            if (launch.ownsProcess) {
+              await cameraRegistry.dispose(launch.serial).catch(() => {});
+            }
             throw err;
           }
           const select = (payload as Record<string, unknown>).select !== false;
@@ -2207,6 +2263,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
               return Response.json({ ...switched, avd: avd.trim() });
             } catch (err) {
               launch.stop();
+              if (launch.ownsProcess) {
+                await cameraRegistry.dispose(launch.serial).catch(() => {});
+              }
               throw err;
             }
           }
@@ -2237,17 +2296,36 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           if (!serial) throw new Error("serial or running avd is required");
           if (!isEmulatorSerial(serial)) throw new Error(`${serial} is not an emulator`);
           stoppedEmulatorSerials.add(serial);
-          if (serial === requestContext.serial) {
-            await stopCurrentSession(requestContext, "current emulator stopped");
+          const stopCameraToken = { superseded: false };
+          let activeStops = activeCameraStops.get(serial);
+          if (!activeStops) {
+            activeStops = new Set();
+            activeCameraStops.set(serial, activeStops);
           }
+          activeStops.add(stopCameraToken);
           try {
-            await killEmulator(serial);
-          } catch (err) {
-            stoppedEmulatorSerials.delete(serial);
-            throw err;
+            if (serial === requestContext.serial) {
+              await stopCurrentSession(requestContext, "current emulator stopped");
+            }
+            try {
+              await killEmulator(serial);
+            } catch (err) {
+              stoppedEmulatorSerials.delete(serial);
+              throw err;
+            }
+            // Start camera disposal alongside microphone teardown so slow mic cleanup cannot delay
+            // camera file removal past a replacement emulator reusing the same serial.
+            // @ref LLP 0008#disposal — dispose camera engine and files on emulator stop
+            await Promise.all([
+              micInjectors.delete(serial),
+              stopCameraToken.superseded ? Promise.resolve() : cameraRegistry.dispose(serial),
+            ]);
+          } finally {
+            activeStops.delete(stopCameraToken);
+            if (activeStops.size === 0 && activeCameraStops.get(serial) === activeStops) {
+              activeCameraStops.delete(serial);
+            }
           }
-          // A new boot can get the same serial. It must not record this emulator's audio.
-          await micInjectors.delete(serial);
           sessions.assertPublished(requestContext);
           return Response.json({ ok: true, serial });
         } catch (err) {
@@ -2956,8 +3034,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
 
       const cameraResponse = await handleCameraRequest(req, url, {
         serial: requestContext.serial,
-        readWiring,
+        ...(dependencies.cameraRegistry && dependencies.readCameraMode
+          ? { readMode: dependencies.readCameraMode }
+          : {}),
         readVersion: dependencies.readEmulatorVersion,
+        registry: cameraRegistry,
         beforeMutation: () => sessions.assertCurrent(requestContext),
         // A camera failure this router cannot classify is a host failure, not
         // the 400 the other routes fall back to.
@@ -3213,6 +3294,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         generation: sessions.current.generation,
       }),
     );
+    await cameraRegistry.disposeAll().catch(() => {});
     throw err;
   }
 
@@ -3232,6 +3314,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       sessions.close("server stopping"),
       uploads.close(error),
       micDisposal,
+      cameraRegistry.disposeAll().catch(() => {}),
     ]).then(() => {});
     return stopTask;
   };

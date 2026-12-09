@@ -39,4 +39,17 @@ describe("CLI --token", () => {
     expect(result.stderr).toContain("--max-size");
     expect(result.stderr).not.toContain("--token must be");
   });
+
+  test("validates numeric CLI flags before attempting to launch --avd", async () => {
+    const result = await runCli(
+      "--avd",
+      "Nonexistent_Avd",
+      "--emulator",
+      "/nonexistent/emulator",
+      "--max-size",
+      "invalid",
+    );
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("--max-size");
+  });
 });

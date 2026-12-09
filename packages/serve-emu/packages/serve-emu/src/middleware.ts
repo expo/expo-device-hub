@@ -73,10 +73,15 @@ import {
   type RecordingScreen,
 } from "./recording-canvas.ts";
 import {
+  CameraEngineError,
   cameraLaunchIsWired,
+  createCameraEngineRegistry,
   handleCameraRequest,
   isCameraPath,
   readCameraWiring,
+  recordEmulatorLaunchCameraState,
+  type CameraEngineRegistry,
+  type CameraMode,
 } from "./camera.ts";
 import { MicInjectors } from "./mic-injector.ts";
 import {
@@ -259,7 +264,13 @@ export type {
 } from "./stream-settings.ts";
 export { STREAM_TRANSPORTS } from "./stream-settings.ts";
 export type { StreamTransport } from "./stream-settings.ts";
-export { cameraLaunchArgs, handleCameraRequest, seedCameraFeeds } from "./camera.ts";
+export {
+  cameraLaunchArgs,
+  disposeCamera,
+  handleCameraRequest,
+  prepareEnvironmentCameraLaunch,
+  seedCameraFeeds,
+} from "./camera.ts";
 export { SESSION_TOKEN_SUBPROTOCOL_PREFIX } from "./session-token.ts";
 export { CAMERA_FACINGS } from "./shared/api-contracts.ts";
 export type { CameraFacing, CameraFeedStatus, CameraStatus } from "./shared/api-contracts.ts";
@@ -2511,7 +2522,9 @@ export type RouterDependencies = {
   startEmulator?: typeof startEmulator;
   stopEmulator?: typeof stopEmulator;
   readCameraWiring?: typeof readCameraWiring;
+  readCameraMode?: (serial: string) => Promise<CameraMode>;
   readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
+  cameraRegistry?: CameraEngineRegistry;
   createApp?: (opts: AppOptions) => Promise<EmuApp>;
   getHardwareEncoderError?: typeof getHardwareEncoderError;
   /** The emulator capture agent's recording consumer, for an independent recording. */
@@ -2557,9 +2570,59 @@ export function createRouter(
   const readAvds = dependencies.listAvds ?? listAvds;
   const readRunningAvds = dependencies.listRunningAvds ?? listRunningAvds;
   const resolveAvds = dependencies.resolveRunningAvds ?? resolveRunningAvds;
-  const launchEmulator = dependencies.startEmulator ?? startEmulator;
   const killEmulator = dependencies.stopEmulator ?? stopEmulator;
-  const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
+  const rawReadMode =
+    dependencies.readCameraMode ??
+    (dependencies.readCameraWiring
+      ? async (serial: string): Promise<CameraMode> =>
+          (await dependencies.readCameraWiring!(serial)) ? "imagefile" : null
+      : undefined);
+  const cameraRegistry =
+    dependencies.cameraRegistry ??
+    createCameraEngineRegistry({
+      ...(rawReadMode ? { readMode: rawReadMode } : {}),
+      ...(dependencies.readEmulatorVersion
+        ? { readVersion: dependencies.readEmulatorVersion }
+        : {}),
+    });
+  const readMode = (serial: string) =>
+    dependencies.cameraRegistry && dependencies.readCameraMode
+      ? cameraRegistry.readMode(serial, dependencies.readCameraMode)
+      : cameraRegistry.readMode(serial);
+  const readWiring = dependencies.readCameraMode
+    ? async (serial: string) => (await readMode(serial)) !== null
+    : (dependencies.readCameraWiring ??
+      (async (serial: string) => (await readMode(serial)) !== null));
+  const activeCameraMutations = new Map<string, Set<{ invalidated: boolean }>>();
+  const invalidateCameraMutations = (serial: string) => {
+    const tokens = activeCameraMutations.get(serial);
+    if (!tokens) return;
+    for (const token of tokens) {
+      token.invalidated = true;
+    }
+  };
+  const activeCameraStops = new Map<string, Set<{ superseded: boolean }>>();
+  const supersedePendingCameraStops = (serial: string) => {
+    const tokens = activeCameraStops.get(serial);
+    if (!tokens) return;
+    for (const token of tokens) {
+      token.superseded = true;
+    }
+  };
+  const disposeCameraForSerial = (serial: string) => {
+    invalidateCameraMutations(serial);
+    return cameraRegistry.dispose(serial);
+  };
+  const launchEmulator =
+    dependencies.startEmulator ??
+    ((launchOpts: Parameters<typeof startEmulator>[0]) =>
+      startEmulator(launchOpts, {
+        disposeCamera: (serial: string) => {
+          supersedePendingCameraStops(serial);
+          return disposeCameraForSerial(serial);
+        },
+        cameraRegistry,
+      }));
   const micInjectors =
     dependencies.micInjectors ?? new MicInjectors({ readBootId: dependencies.readBootId });
   const pruneOfflineMicrophones = async (devices: Device[]): Promise<void> => {
@@ -3579,6 +3642,12 @@ export function createRouter(
       if (req.method !== "POST") {
         return new Response("method not allowed", { status: 405 });
       }
+      if (stopped) {
+        return Response.json(
+          { ok: false, code: "unavailable", error: "serve-emu router is stopped" },
+          { status: 503 },
+        );
+      }
       try {
         const payload = await readRouterPayload(req);
         const avd = typeof payload.avd === "string" ? payload.avd.trim() : "";
@@ -3589,7 +3658,27 @@ export function createRouter(
         }
         const camera = requestedCamera === true;
         const launch = await launchEmulator({ avd, camera });
+        if (stopped) {
+          if (launch.ownsProcess) {
+            launch.stop();
+            await disposeCameraForSerial(launch.serial).catch(() => {});
+          }
+          return Response.json(
+            { ok: false, code: "unavailable", error: "serve-emu router is stopped" },
+            { status: 503 },
+          );
+        }
         stoppingSerials.delete(launch.serial);
+        if (launch.ownsProcess) {
+          supersedePendingCameraStops(launch.serial);
+          invalidateCameraMutations(launch.serial);
+          // Default startEmulator already disposed stale state before spawning; only run
+          // post-launch disposal fallback when a custom startEmulator dependency was injected.
+          if (dependencies.startEmulator && cameraRegistry.hasState(launch.serial)) {
+            await cameraRegistry.dispose(launch.serial, { keepPlaceholder: launch.cameraFeed });
+          }
+          recordEmulatorLaunchCameraState(cameraRegistry, launch);
+        }
         if (camera && !(await cameraLaunchIsWired(launch, readWiring))) {
           throw new Error(
             `AVD "${avd}" is already running, so its camera source cannot be changed; ` +
@@ -3610,9 +3699,18 @@ export function createRouter(
           });
         } catch (err) {
           launch.stop();
+          if (launch.ownsProcess) {
+            await cameraRegistry.dispose(launch.serial).catch(() => {});
+          }
           throw err;
         }
       } catch (err) {
+        if (err instanceof CameraEngineError) {
+          return Response.json(
+            { ok: false, code: err.code, error: err.message },
+            { status: err.status },
+          );
+        }
         return Response.json({ ok: false, error: errMsg(err) }, { status: 400 });
       }
     }
@@ -3633,16 +3731,36 @@ export function createRouter(
         if (!isEmulatorSerial(serial)) {
           throw new Error(`${serial} is not an emulator`);
         }
-        stoppingSerials.add(serial);
-        await stopApp(serial);
-        try {
-          await killEmulator(serial);
-        } catch (err) {
-          stoppingSerials.delete(serial);
-          throw err;
+        const stopCameraToken = { superseded: false };
+        let activeStops = activeCameraStops.get(serial);
+        if (!activeStops) {
+          activeStops = new Set();
+          activeCameraStops.set(serial, activeStops);
         }
-        // A new boot can get the same serial. It must not record this emulator's audio.
-        await micInjectors.delete(serial);
+        activeStops.add(stopCameraToken);
+        try {
+          stoppingSerials.add(serial);
+          invalidateCameraMutations(serial);
+          await stopApp(serial);
+          try {
+            await killEmulator(serial);
+          } catch (err) {
+            stoppingSerials.delete(serial);
+            throw err;
+          }
+          // Start camera disposal alongside microphone teardown so slow mic cleanup cannot delay
+          // camera file removal past a replacement emulator reusing the same serial.
+          // @ref LLP 0008#disposal — dispose camera engine and files on emulator stop
+          await Promise.all([
+            micInjectors.delete(serial),
+            stopCameraToken.superseded ? Promise.resolve() : disposeCameraForSerial(serial),
+          ]);
+        } finally {
+          activeStops.delete(stopCameraToken);
+          if (activeStops.size === 0 && activeCameraStops.get(serial) === activeStops) {
+            activeCameraStops.delete(serial);
+          }
+        }
         if (selectedSerial === serial) {
           selectionRevision++;
           selectedSerial = null;
@@ -3656,17 +3774,61 @@ export function createRouter(
     // Camera feeds are files on the host, not device state, so these routes
     // must never start a stream session the way `ensure` would.
     if (isCameraPath(url.pathname)) {
+      if (stopped) {
+        return Response.json(
+          { ok: false, code: "unavailable", error: "serve-emu router is stopped" },
+          { status: 503 },
+        );
+      }
       let serial: string;
       try {
         serial = await resolveSerial(url.searchParams.get("device"));
       } catch (err) {
         return Response.json({ ok: false, error: errMsg(err) }, { status: 503 });
       }
-      const response = await handleCameraRequest(req, url, {
-        serial,
-        readWiring,
-        readVersion: dependencies.readEmulatorVersion,
-      });
+      if (stopped) {
+        return Response.json(
+          { ok: false, code: "unavailable", error: "serve-emu router is stopped" },
+          { status: 503 },
+        );
+      }
+      if (stoppingSerials.has(serial)) {
+        return Response.json(
+          { ok: false, code: "unavailable", error: `device ${serial} is stopping` },
+          { status: 409 },
+        );
+      }
+      const mutationToken = { invalidated: false };
+      let activeMutations = activeCameraMutations.get(serial);
+      if (!activeMutations) {
+        activeMutations = new Set();
+        activeCameraMutations.set(serial, activeMutations);
+      }
+      activeMutations.add(mutationToken);
+      let response: Response | null;
+      try {
+        response = await handleCameraRequest(req, url, {
+          serial,
+          ...(dependencies.cameraRegistry && dependencies.readCameraMode
+            ? { readMode: dependencies.readCameraMode }
+            : {}),
+          readVersion: dependencies.readEmulatorVersion,
+          registry: cameraRegistry,
+          beforeMutation: () => {
+            if (stopped) {
+              throw new CameraEngineError("unavailable", "serve-emu router is stopped", 503);
+            }
+            if (stoppingSerials.has(serial) || mutationToken.invalidated) {
+              throw new CameraEngineError("unavailable", `device ${serial} is stopping`, 409);
+            }
+          },
+        });
+      } finally {
+        activeMutations.delete(mutationToken);
+        if (activeMutations.size === 0 && activeCameraMutations.get(serial) === activeMutations) {
+          activeCameraMutations.delete(serial);
+        }
+      }
       if (response) return response;
     }
 
@@ -3907,6 +4069,7 @@ export function createRouter(
     const liveApps = Array.from(new Set(apps.values()));
     apps.clear();
     const liveStops = liveApps.map(initiateAppStop);
+    const cameraDispose = cameraRegistry.disposeAll().catch(() => {});
     const startupTasks = [...pending.values()];
     const sourceTasks = [...streamModeQueues.values()];
     stopAllTask = (async () => {
@@ -3914,6 +4077,7 @@ export function createRouter(
         recordingFinish,
         recordingStartTask,
         micInjectors.disposeAll(),
+        cameraDispose,
         ...liveStops,
         ...startupTasks,
         ...sourceTasks,
@@ -3947,6 +4111,7 @@ export function createRouter(
     attachMicrophoneWebSocket,
     disposeMicrophone: (serial: string) => micInjectors.delete(serial),
     disposeAllMicrophones: () => micInjectors.disposeAll(),
+    disposeCamera: disposeCameraForSerial,
     stopAll,
   };
 }

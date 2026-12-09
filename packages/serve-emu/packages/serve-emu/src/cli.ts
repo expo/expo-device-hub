@@ -4,7 +4,13 @@ import { parseArgs } from "node:util";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { pickDevice } from "./adb.ts";
-import { assertCameraImage, cameraLaunchIsWired, setCameraImage } from "./camera.ts";
+import {
+  assertCameraImage,
+  cameraLaunchIsWired,
+  createCameraEngineRegistry,
+  recordEmulatorLaunchCameraState,
+  setCameraImage,
+} from "./camera.ts";
 import { listAvds, listRunningAvds, startEmulator } from "./emulator.ts";
 import { SCRCPY_DEFAULTS } from "./scrcpy.ts";
 import { isUsableSessionToken } from "./session-token.ts";
@@ -386,32 +392,6 @@ async function main() {
     );
   }
   const encoder = requestedEncoder;
-
-  let emulatorLaunch: Awaited<ReturnType<typeof startEmulator>> | null = null;
-  const serial = values.avd
-    ? (emulatorLaunch = await startEmulator({
-        avd: values.avd,
-        emulatorPath: values.emulator,
-        port: values["emulator-port"] ? Number(values["emulator-port"]) : undefined,
-        restartAvd: values["restart-avd"],
-        gpu: values.gpu,
-        camera,
-      })).serial
-    : await pickDevice(values.serial);
-  if (camera && emulatorLaunch && !(await cameraLaunchIsWired(emulatorLaunch))) {
-    throw new Error(
-      `AVD "${avdName(values.avd)}" is already running, so its camera source cannot be changed; ` +
-        "the emulator only reads that flag at startup. Pass --restart-avd to relaunch it with camera feeds attached.",
-    );
-  }
-  if (cameraImage) {
-    try {
-      await setCameraImage(serial, "back", cameraImage);
-    } catch (err) {
-      emulatorLaunch?.stop();
-      throw err;
-    }
-  }
   const port = Number(values.port);
   const maxFps = numberOption("max-fps", SCRCPY_DEFAULTS.maxFps);
   const bitRate = numberOption("bit-rate", SCRCPY_DEFAULTS.bitRate);
@@ -449,6 +429,50 @@ async function main() {
     }
   }
 
+  const cameraRegistry = createCameraEngineRegistry();
+  let emulatorLaunch: Awaited<ReturnType<typeof startEmulator>> | null = null;
+  const serial = values.avd
+    ? (emulatorLaunch = await startEmulator(
+        {
+          avd: values.avd,
+          emulatorPath: values.emulator,
+          port: values["emulator-port"] ? Number(values["emulator-port"]) : undefined,
+          restartAvd: values["restart-avd"],
+          gpu: values.gpu,
+          camera,
+        },
+        {
+          disposeCamera: (targetSerial: string) => cameraRegistry.dispose(targetSerial),
+          cameraRegistry,
+        },
+      )).serial
+    : await pickDevice(values.serial);
+  if (camera && emulatorLaunch && !(await cameraLaunchIsWired(emulatorLaunch))) {
+    throw new Error(
+      `AVD "${avdName(values.avd)}" is already running, so its camera source cannot be changed; ` +
+        "the emulator only reads that flag at startup. Pass --restart-avd to relaunch it with camera feeds attached.",
+    );
+  }
+  const cleanupCameraAndEmulator = async () => {
+    emulatorLaunch?.stop();
+    if (emulatorLaunch?.ownsProcess) {
+      await cameraRegistry.dispose(emulatorLaunch.serial).catch(() => {});
+    }
+    await cameraRegistry.disposeAll().catch(() => {});
+  };
+  if (emulatorLaunch) {
+    recordEmulatorLaunchCameraState(cameraRegistry, emulatorLaunch);
+  }
+  if (cameraImage) {
+    try {
+      const mode = emulatorLaunch?.cameraMode ?? (await cameraRegistry.readMode(serial));
+      await setCameraImage(serial, "back", cameraImage, { mode, registry: cameraRegistry });
+    } catch (err) {
+      await cleanupCameraAndEmulator();
+      throw err;
+    }
+  }
+
   type ActiveServer = Awaited<ReturnType<typeof startServer>>;
   const lifecycleController = new AbortController();
   let activeServer: ActiveServer | null = null;
@@ -462,7 +486,7 @@ async function main() {
         const started = activeServer ?? (await startupTask?.catch(() => null)) ?? null;
         await started?.stop();
       } finally {
-        emulatorLaunch?.stop();
+        await cleanupCameraAndEmulator();
       }
     })();
     return stopping;
@@ -478,33 +502,36 @@ async function main() {
       .finally(() => process.exit(0));
   });
 
-  startupTask = startServer({
-    serial,
-    port,
-    host,
-    token,
-    signal: lifecycleController.signal,
-    maxFps,
-    bitRate,
-    maxSize,
-    keyFrameInterval,
-    repeatFrameMs,
-    streamMode,
-    ...(aimVideoSocket ? { aimVideo: { serial, socketPath: aimVideoSocket } } : {}),
-    grpcImageMode,
-    encoder,
-    inputSource,
-    streamSettings,
-    maxApkUploadBytes,
-    maxMediaUploadBytes,
-    maxActiveUploads,
-    maxQueuedUploads,
-    uploadQueueTimeoutMs,
-  });
+  startupTask = startServer(
+    {
+      serial,
+      port,
+      host,
+      token,
+      signal: lifecycleController.signal,
+      maxFps,
+      bitRate,
+      maxSize,
+      keyFrameInterval,
+      repeatFrameMs,
+      streamMode,
+      ...(aimVideoSocket ? { aimVideo: { serial, socketPath: aimVideoSocket } } : {}),
+      grpcImageMode,
+      encoder,
+      inputSource,
+      streamSettings,
+      maxApkUploadBytes,
+      maxMediaUploadBytes,
+      maxActiveUploads,
+      maxQueuedUploads,
+      uploadQueueTimeoutMs,
+    },
+    { cameraRegistry },
+  );
   try {
     activeServer = await startupTask;
   } catch (err) {
-    emulatorLaunch?.stop();
+    await cleanupCameraAndEmulator();
     if (lifecycleController.signal.aborted) {
       await stop();
       return;
