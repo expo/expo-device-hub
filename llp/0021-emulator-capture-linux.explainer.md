@@ -6,13 +6,13 @@
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-11-04
 **Revised:** 2026-11-06 (x264 build 165 from the system instead of OpenH264; rotation; `-gpu lavapipe`; the EAS emulator step; the release job; fixes from a deep review; the frame rate compared with the gRPC stream); 2026-11-14 (the frame of the post before, read on a capture thread; the read with lavapipe, from a timing matrix); all by Claude Code, directed by Krystof Woldrich; 2026-11-14 (capture-worker tail deadlines and retry ownership; shared tail pacing; loader-cache preflight), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-12-02 (generation-safe asynchronous reads, post timestamps, cached preflight, loader paths and build coverage), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
-**Related:** LLP 0000, LLP 0020
+**Related:** LLP 0000, LLP 0031
 
 > File paths in `src/` are relative to `packages/expo-emulator-capture` unless the text names a package.
 
 ## Summary
 
-`expo-emulator-capture` also runs on Linux x86-64. The agent is the one that [LLP 0020](0020-emulator-capture-macos.explainer.md) describes for macOS: it hooks gfxstream's display post, serves the GPC1 socket protocol with the same records and commands, keeps one consumer, follows folds, and turns the picture upright for the display rotation. On Linux, the agent reads each frame back into memory and encodes it with the x264 library of the host system, build 165. While the capture is on, the Hub boots emulators with `-gpu lavapipe`.
+`expo-emulator-capture` also runs on Linux x86-64. The agent is the one that [LLP 0031](0031-emulator-capture-macos.explainer.md) describes for macOS: it hooks gfxstream's display post, serves the GPC1 socket protocol with the same records and commands, keeps one consumer, follows folds, and turns the picture upright for the display rotation. On Linux, the agent reads each frame back into memory and encodes it with the x264 library of the host system, build 165. While the capture is on, the Hub boots emulators with `-gpu lavapipe`.
 
 Krystof Woldrich asked for the Linux work in a branch on top of the macOS work. He decided that the agent uses the x264 that the host has installed, as the macOS agent uses VideoToolbox, that it supports only the x264 build that EAS has, and that it fails with the install command elsewhere. He also decided on `-gpu lavapipe`, confirmed with a frame check [confirmed: Krystof Woldrich, 2026-11-05].
 
@@ -20,7 +20,7 @@ Krystof Woldrich asked for the Linux work in a branch on top of the macOS work. 
 
 The agent core is portable C++: hook, encoder thread, socket server and protocol [observed: `src/native/agent.cpp`, `src/native/protocol.h`]. Each platform supplies a frame source and an H.264 encoder behind two interfaces [observed: `src/native/frame-source.h`, `src/native/encoder.h`]:
 
-| Part         | macOS (LLP 0020)                                | Linux                                                     |
+| Part         | macOS (LLP 0031)                                | Linux                                                     |
 | ------------ | ----------------------------------------------- | --------------------------------------------------------- |
 | Preload      | `DYLD_INSERT_LIBRARIES`                         | `LD_PRELOAD`                                              |
 | Frame source | GPU copy into IOSurfaces; CPU readback fallback | CPU readback (`frame-source-linux.cpp`)                   |
@@ -51,7 +51,7 @@ A post reserves its pending pixels before gfxstream publishes its last-posted ha
 
 Until 2026-11-14, the read of this post's frame ran inside the post, as on macOS, so the guest waited for the renderer to finish the frame and for the copy. With `-gpu lavapipe`, that read took 5.9 to 6.9 ms [observed: agent `stats` lines, EAS runs, 2026-11-05 and 2026-11-06]. With the SwiftShader translator, a 1×1 read of the frame of the post before took 0.27–0.28 ms, against about 15 ms of wait for the frame of this post [observed: EAS VM, 2026-11-04]. On 2026-11-13, with an experiment build on EAS Linux VMs (22 vCPUs), through the Hub with a WebRTC viewer and the Hub recording at 1080×2424, on a page that changes color every frame, SwiftShader went from 50.2–51.7 to 60.0 FPS, and lavapipe from 54.5–55.0 to 56.0–56.9 FPS [observed: EAS runs, 2026-11-13].
 
-Krystof Woldrich decided that only the Linux read changes [confirmed: Krystof Woldrich, 2026-11-14]. On the Mac mini M2 with SwANGLE, the 1×1 read of the frame of the post before still waited 22.5–24 ms, and the emulator posted 28.5 instead of 28.0 frames per second [observed: Mac mini M2, 2026-11-13]. So on macOS, the CPU read and the GPU copy stay in the post ([LLP 0020](0020-emulator-capture-macos.explainer.md#frame-paths)).
+Krystof Woldrich decided that only the Linux read changes [confirmed: Krystof Woldrich, 2026-11-14]. On the Mac mini M2 with SwANGLE, the 1×1 read of the frame of the post before still waited 22.5–24 ms, and the emulator posted 28.5 instead of 28.0 frames per second [observed: Mac mini M2, 2026-11-13]. So on macOS, the CPU read and the GPU copy stay in the post ([LLP 0031](0031-emulator-capture-macos.explainer.md#frame-paths)).
 
 For diagnosis and measurements, the agent reads two options at each `S`. A file next to the socket wins over the emulator's environment [observed: `sessionOption` and `chooseCaptureModes` in `src/native/agent.cpp`]:
 
@@ -91,7 +91,7 @@ This keeps `g++`, which the EAS image and most Linux hosts have, as the only com
 
 ## Rotation
 
-At Android's display rotation N, the panel-sized color buffer holds the picture N quarter turns clockwise ([LLP 0020](0020-emulator-capture-macos.explainer.md#rotation)). The x264 encoder scales the RGBA frame into I420 planes in the panel's orientation, then turns the planes N quarter turns counter-clockwise into the upright stream size, in 32×32 tiles [observed: `encode` in `src/native/encoder-x264.cpp`, `rotateI420` in `src/native/yuv.h`]. Turning after scaling moves 1.5 bytes for each stream pixel, not 4 bytes for each native pixel.
+At Android's display rotation N, the panel-sized color buffer holds the picture N quarter turns clockwise ([LLP 0031](0031-emulator-capture-macos.explainer.md#rotation)). The x264 encoder scales the RGBA frame into I420 planes in the panel's orientation, then turns the planes N quarter turns counter-clockwise into the upright stream size, in 32×32 tiles [observed: `encode` in `src/native/encoder-x264.cpp`, `rotateI420` in `src/native/yuv.h`]. Turning after scaling moves 1.5 bytes for each stream pixel, not 4 bytes for each native pixel.
 
 - A unit test turns a picture clockwise for each rotation, as the panel holds it, and checks that the turn brings it back upright, also for sizes that are not a multiple of the tile and with padded rows [observed: `tests/yuv.test.cpp`].
 - On EAS, for each display rotation set with `adb shell settings put system user_rotation`, the last decoded frame of a capture with that rotation matched `screencap`: a mean difference of 0.9 to 1.2 (of 255) on a 96×43 grayscale thumbnail, and 8.7 to 13.3 for the same frame turned half a turn [observed: EAS runs, 2026-11-05 and 2026-11-06].
@@ -147,7 +147,7 @@ Without the capture, the Hub streams an emulator from the emulator's gRPC screen
 
 - Each value is the mean of the three busiest seconds, in changed frames per second. A frame that equals the frame before does not count (ffmpeg `mpdecimate` on copies scaled to 570 pixels wide). The gRPC recordings come from the Hub's serve-emu with the Hub's default `rgb888` image mode. The capture recordings come from the agent's socket, with the time of each frame.
 - On the EAS VM, at full size, the gRPC stream reached 41.0 with `-gpu auto` and 49.7 with `-gpu lavapipe`, and the capture reached 59.7. At the Hub's default size, all three Linux setups reached 56.7 to 60.0.
-- With `-gpu auto`, the EAS VM used the SwiftShader translator for GLES, and the Mac used SwANGLE ([LLP 0020](0020-emulator-capture-macos.explainer.md#frame-paths)). Both are software renderers [observed: emulator logs of these recordings, 2026-11-05 and 2026-11-06].
+- With `-gpu auto`, the EAS VM used the SwiftShader translator for GLES, and the Mac used SwANGLE ([LLP 0031](0031-emulator-capture-macos.explainer.md#frame-paths)). Both are software renderers [observed: emulator logs of these recordings, 2026-11-05 and 2026-11-06].
 - Each setup ran once. The Linux and the Mac rows used different emulator versions and system images: 37.1.11 with API 36 on Linux, 37.2.7 with Android 37.0 on the Mac.
 
 ## Integration
@@ -164,13 +164,13 @@ Without the capture, the Hub streams an emulator from the emulator's gRPC screen
 ## Known limitations
 
 - Each frame reaches the consumer one post later, and the last frame before a still screen 50 ms later ([Frame path](#frame-path)).
-- The read still copies every frame on the CPU, and the renderer's read takes the FrameBuffer lock, which the post also takes. So a post that comes during a read can wait for it [inferred: from the shared lock on macOS ([LLP 0020](0020-emulator-capture-macos.explainer.md#locking))]. On the Pixel 10 with lavapipe, the whole post took 1.0 to 1.2 ms with the read on the capture thread, and 0.1 ms on the Medium Phone, whose read is shorter [observed: EAS runs, 2026-11-14].
+- The read still copies every frame on the CPU, and the renderer's read takes the FrameBuffer lock, which the post also takes. So a post that comes during a read can wait for it [inferred: from the shared lock on macOS ([LLP 0031](0031-emulator-capture-macos.explainer.md#locking))]. On the Pixel 10 with lavapipe, the whole post took 1.0 to 1.2 ms with the read on the capture thread, and 0.1 ms on the Medium Phone, whose read is shorter [observed: EAS runs, 2026-11-14].
 - With lavapipe at 1080×2424, reading every frame costs the guest about 4 of its 60 frames per second ([The read with lavapipe](#the-read-with-lavapipe)).
 - Tested only on EAS Linux VMs (Ubuntu 26.04, Intel, 22 vCPUs, no GPU) with emulator 37.1.11. A Linux host with a GPU and `-gpu host` is not tested.
 - Only x264 build 165. Hosts with another build fail with the install command.
 - No hardware encoder: VAAPI and NVENC are not used.
 - One socket path serves one emulator. `eas/start_android_emulator` with `count` above 1 starts every emulator with the same environment, so only one of them can serve the socket [inferred: from `listen` in `src/native/agent.cpp`, which refuses a socket that another agent serves; not tested].
-- Where `TMPDIR` is not set, all users of a host share `/tmp/expo-emulator-capture`. The agent and the Hub refuse a socket directory that another user owns or can write ([LLP 0020](0020-emulator-capture-macos.explainer.md#loading)), so the first user's directory blocks the others; each user then needs a private `TMPDIR` [observed: `listen` in `src/native/agent.cpp`; README].
+- Where `TMPDIR` is not set, all users of a host share `/tmp/expo-emulator-capture`. The agent and the Hub refuse a socket directory that another user owns or can write ([LLP 0031](0031-emulator-capture-macos.explainer.md#loading)), so the first user's directory blocks the others; each user then needs a private `TMPDIR` [observed: `listen` in `src/native/agent.cpp`; README].
 
 ## Open questions for the maintainer
 
