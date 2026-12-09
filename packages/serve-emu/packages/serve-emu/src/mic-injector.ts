@@ -14,8 +14,10 @@ import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
  * The emulator's `injectAudio` call is fragile, so the injector follows the stream rules of
  * LLP 0026 (Android rules 2 to 5):
  *
- * - It opens the call only while an app records. A call that opens with no recording can crash
- *   the emulator.
+ * - It opens the call only after an app has recorded for {@link OPEN_AFTER_RECORDING_MS}. A call
+ *   that opens while the guest has no capture stream crashes the emulator. `dumpsys` can show a
+ *   recording before the stream exists, or while the app tears down a recording that failed at
+ *   its start. The wait skips both, but it cannot remove all of the risk.
  * - It keeps one call open for the life of the emulator, and sends silence when there is no
  *   source. A call that ends while nothing records breaks later calls until the emulator
  *   restarts. So the injector never ends the call on its own, except in {@link dispose}.
@@ -31,6 +33,12 @@ import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
  * of the first recording, until the next poll sees it, is silent.
  */
 export const RECORDING_POLL_MS = 250;
+/**
+ * How long reads must show a recording, without a gap, before the call opens. The start of the
+ * first recording after the call is needed is silent for about this long.
+ */
+// LLP 0026 (Android) — after a cold boot, a call opened at the first Active read crashed the emulator.
+export const OPEN_AFTER_RECORDING_MS = 1_000;
 /** Audio in one packet. */
 export const PACKET_MS = 20;
 /** LLP 0026 (Android) — realtime packets that run further ahead overwrite each other. */
@@ -83,6 +91,8 @@ export type MicInjectorDependencies = {
   now?(): number;
   wait?(ms: number, signal: AbortSignal): Promise<void>;
   log?(message: string): void;
+  /** Overrides {@link OPEN_AFTER_RECORDING_MS}. */
+  openAfterRecordingMs?: number;
 };
 
 type Source = {
@@ -104,6 +114,7 @@ export class MicInjector {
   readonly #now: () => number;
   readonly #wait: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly #log: (message: string) => void;
+  readonly #openAfterRecordingMs: number;
   /** Stops the loop. */
   readonly #abort = new AbortController();
   /** Cancels the call. Separate, so that dispose can end the call cleanly after the loop. */
@@ -125,6 +136,7 @@ export class MicInjector {
     this.#now = dependencies.now ?? (() => performance.now());
     this.#wait = dependencies.wait ?? ((ms, signal) => sleep(ms, undefined, { signal }));
     this.#log = dependencies.log ?? ((message) => console.warn(`serve-emu mic: ${message}`));
+    this.#openAfterRecordingMs = dependencies.openAfterRecordingMs ?? OPEN_AFTER_RECORDING_MS;
   }
 
   /**
@@ -239,13 +251,21 @@ export class MicInjector {
     }
   }
 
-  /** Resolves when an app records. */
-  // LLP 0026 (Android) — a call opened with no recording crashed the emulator.
+  /** Resolves when reads have shown a recording, without a gap, for the open delay. */
+  // LLP 0026 (Android) — a call opened while the guest had no capture stream crashed the emulator.
   async #waitForRecording(signal: AbortSignal): Promise<void> {
+    // When the first read of the current run of recording reads started.
+    let recordingSince: number | null = null;
     while (true) {
+      const readAt = this.#now();
       if (await this.#isRecording(signal)) {
-        this.#state = "starting";
-        return;
+        recordingSince ??= readAt;
+        if (readAt - recordingSince >= this.#openAfterRecordingMs) {
+          this.#state = "starting";
+          return;
+        }
+      } else {
+        recordingSince = null;
       }
       this.#state = "waiting";
       await this.#wait(RECORDING_POLL_MS, signal);
