@@ -4,7 +4,7 @@ import type { UpgradeHandlerWebSocket } from "../socket/types";
 import { runHostActionAsync } from "../host-actions";
 
 function channel(handler: (payload: unknown) => Promise<Response>, authenticated = true) {
-  let receive!: (data: Buffer) => void;
+  let receive!: (data: Buffer, isBinary: boolean) => void;
   const sent: Array<string | Buffer> = [];
   const pending = new Set<Promise<unknown>>();
   const ws = {
@@ -27,7 +27,12 @@ function channel(handler: (payload: unknown) => Promise<Response>, authenticated
     }),
     ws,
   );
-  return { sent, pending, ws, send: (body: unknown) => receive(Buffer.from(JSON.stringify(body))) };
+  return {
+    sent,
+    pending,
+    ws,
+    send: (body: unknown) => receive(Buffer.from(JSON.stringify(body)), false),
+  };
 }
 
 test("binary capture enforces authentication, bounded admission and safe request IDs", async () => {

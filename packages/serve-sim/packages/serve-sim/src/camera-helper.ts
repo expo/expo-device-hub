@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
-import { existsSync, readFileSync, unlinkSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { sleepSync } from "./runtime";
+import { isProcessAlive } from "./process-utils";
 import { stateDir } from "./state";
 
 export function cameraStateDir(): string {
@@ -17,10 +17,15 @@ interface InjectedBundlesState {
 export interface CameraHelperReply {
   [key: string]: unknown;
   ok?: boolean;
+  connected?: boolean;
   source?: string;
   arg?: string;
   mirror?: string;
   error?: string;
+  /** The shm header version. */
+  protocol?: number;
+  /** The control protocol and source set; absent from helpers of earlier releases. */
+  helperRevision?: number;
 }
 
 export interface CameraStatusReply extends CameraHelperReply {
@@ -44,16 +49,7 @@ export function cameraHelperSocketFile(udid: string): string {
   return `/tmp/serve-sim-cam-${short}.sock`;
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function readCameraHelperPid(udid: string): number | null {
+export function readCameraHelperPid(udid: string): number | null {
   try {
     const pid = Number(readFileSync(cameraHelperPidFile(udid), "utf-8").trim());
     return Number.isInteger(pid) && pid > 0 ? pid : null;
@@ -150,24 +146,4 @@ export async function readCameraStatus(udid: string): Promise<CameraStatusReply>
       error: error instanceof Error ? error.message : String(error),
     };
   }
-}
-
-export function stopCameraHelper(udid: string) {
-  const pf = cameraHelperPidFile(udid);
-  if (!existsSync(pf)) return;
-  const pid = Number(readFileSync(pf, "utf-8").trim());
-  if (Number.isFinite(pid) && isProcessAlive(pid)) {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {}
-    // Give it a moment to clean up the shm region.
-    const start = Date.now();
-    while (isProcessAlive(pid) && Date.now() - start < 1500) sleepSync(50);
-  }
-  try {
-    unlinkSync(pf);
-  } catch {}
-  try {
-    unlinkSync(cameraHelperBundlesFile(udid));
-  } catch {}
 }

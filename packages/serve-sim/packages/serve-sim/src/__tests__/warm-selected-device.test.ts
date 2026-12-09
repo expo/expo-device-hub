@@ -72,7 +72,7 @@ test.each([
       expect(warmed).toMatchObject({ pid: child.pid, port: initial.port, token: initial.token });
       for (const udid of [first, extra]) {
         expect(read("launch", udid).capabilities.clipboard).toMatchObject({
-          ownerPid: child.pid,
+          ownerPids: [child.pid],
           scope: "allApps",
           loadDelayMs: 0,
         });
@@ -103,7 +103,7 @@ test.each([
       expect(read("launch", selected)).toMatchObject({
         exclusivePid: child.pid,
         sessionPids: [child.pid],
-        capabilities: { clipboard: { ownerPid: child.pid, scope: "allApps" } },
+        capabilities: { clipboard: { ownerPids: [child.pid], scope: "allApps" } },
       });
       const config = readFileSync(file("capabilities", selected, "conf"), "utf8");
       expect(config).toContain("libSimPasteboardReader.dylib");

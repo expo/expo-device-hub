@@ -31,7 +31,10 @@ describe("device title", () => {
         status="streaming"
       />,
     );
-    const buttonContent = markup.slice(markup.indexOf(">") + 1, markup.lastIndexOf("</button>"));
+    const buttonContent = markup.slice(
+      markup.indexOf(">", markup.indexOf("<button")) + 1,
+      markup.lastIndexOf("</button>"),
+    );
 
     expect(buttonContent).toStartWith(`<span title="${name}"`);
     expect(markup).toContain("max-width:min(100%, 320px)");

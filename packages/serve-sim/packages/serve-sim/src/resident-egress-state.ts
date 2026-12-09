@@ -36,8 +36,11 @@ const enrollmentSchema = z
     message: "requires ownerPid: null or ownerPids: []",
   });
 
-export type ResidentEgressRecord = z.infer<typeof enrollmentSchema> & {
-  ownerPid: null;
+export type ResidentEgressRecord = Omit<
+  z.infer<typeof enrollmentSchema>,
+  "ownerPid" | "ownerPids"
+> & {
+  ownerPids: number[];
   bundleId: string | null;
 };
 
@@ -56,5 +59,7 @@ export function parseResidentEgressRecord(
       `Invalid resident egress enrollment in ${file}: ${issue.path.join(".")} (${issue.message}); preserve its files before repair.`,
     );
   }
-  return { ...result.data, ownerPid: null, bundleId: result.data.bundleId ?? null };
+  // Legacy enrollments carry ownerPid: null; both forms mean no session owns the guard.
+  const { ownerPid: _legacyOwner, ownerPids: _owners, ...enrollment } = result.data;
+  return { ...enrollment, ownerPids: [], bundleId: result.data.bundleId ?? null };
 }

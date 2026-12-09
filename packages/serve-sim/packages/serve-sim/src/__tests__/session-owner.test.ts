@@ -332,7 +332,7 @@ test("resident compatibility follows the selected device before consuming adopti
             env: { SERVE_SIM_EGRESS_POLICY_FILE: "/resident/policy" },
             scope: "allProcesses",
             loadPhase: "startup",
-            ownerPid: null,
+            ownerPids: [],
             bundleId: null,
             resident: {
               boot: { pid: 123, startedAt: "1720000000:42" },
@@ -380,7 +380,7 @@ test("an enrolled owner refuses a device switch before consuming the claim", asy
             env: { SERVE_SIM_EGRESS_POLICY_FILE: "/resident/policy" },
             scope: "allProcesses",
             loadPhase: "startup",
-            ownerPid: null,
+            ownerPids: [],
             bundleId: null,
             resident: {
               boot: { pid: 123, startedAt: "1720000000:42" },

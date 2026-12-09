@@ -34,7 +34,7 @@ test("resident grid shutdown rejects before closing capture or running a command
           env: { SERVE_SIM_EGRESS_POLICY_FILE: "/resident/policy" },
           scope: "allProcesses",
           loadPhase: "startup",
-          ownerPid: null,
+          ownerPids: [],
           bundleId: null,
           resident: { boot: { pid: 123, startedAt: "1720000000:42" }, warmupPolicy: "block" },
         },

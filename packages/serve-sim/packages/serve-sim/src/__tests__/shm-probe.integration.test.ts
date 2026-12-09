@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawn, type ChildProcessByStdio } from "child_process";
-import { existsSync, statSync } from "fs";
-import { join } from "path";
+import { execFileSync, spawn, type ChildProcessByStdio } from "child_process";
+import { closeSync, constants, existsSync, openSync, rmSync, statSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
 import net from "net";
+
+import { writeBmp } from "./helpers";
 
 const HELPER_PATH = join(import.meta.dir, "../../dist/simcam/serve-sim-camera-helper");
 
@@ -13,8 +15,33 @@ const SURFACE_RING = 4;
 // SimCamSurfaceTable: surfaceCount + latestIndex + ids[SURFACE_RING].
 const TABLE_BYTES = 4 + 4 + SURFACE_RING * 4;
 const CONTROL_BYTES = HEADER_BYTES + TABLE_BYTES;
-const DEFAULT_WIDTH = 1280;
-const DEFAULT_HEIGHT = 720;
+// SimCamContentRect per ring slot: x, y, width, height as uint16.
+const CONTENT_BYTES = SURFACE_RING * 8;
+const CANVAS_SIZE = 1280;
+const ONE_PIXEL_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+// A 0.1 s mono 16-bit silent WAV: a media file that AVFoundation opens but
+// that has an audio track and no video track.
+function silentWav(): Buffer {
+  const sampleRate = 8000;
+  const dataBytes = (sampleRate / 10) * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  return buf;
+}
 
 function helperReady(): boolean {
   try {
@@ -84,7 +111,7 @@ async function openExistingShm(name: string): Promise<ShmHandle | null> {
   const sys = await loadFfi();
   const fd = sys.shm_open(Buffer.from(`${name}\0`), 0, 0);
   if (fd < 0) return null;
-  const size = CONTROL_BYTES;
+  const size = CONTROL_BYTES + CONTENT_BYTES;
   const ptr = sys.mmap(null, BigInt(size), 1, 1, fd, 0n);
   if (!ptr) {
     sys.close(fd);
@@ -142,6 +169,18 @@ function readSurfaceTable(buffer: ArrayBuffer): {
   return { surfaceCount, latestIndex, ids };
 }
 
+/** Where the upright source sits in the newest surface. */
+function readContent(buffer: ArrayBuffer): { x: number; y: number; width: number; height: number } {
+  const view = new DataView(buffer);
+  const offset = CONTROL_BYTES + readSurfaceTable(buffer).latestIndex * 8;
+  return {
+    x: view.getUint16(offset, true),
+    y: view.getUint16(offset + 2, true),
+    width: view.getUint16(offset + 4, true),
+    height: view.getUint16(offset + 6, true),
+  };
+}
+
 let iosurface:
   | undefined
   | {
@@ -149,6 +188,8 @@ let iosurface:
       width: (surface: unknown) => number;
       height: (surface: unknown) => number;
       release: (surface: unknown) => void;
+      incrementUse: (surface: unknown) => void;
+      decrementUse: (surface: unknown) => void;
     };
 
 async function loadIOSurface(): Promise<NonNullable<typeof iosurface>> {
@@ -158,6 +199,8 @@ async function loadIOSurface(): Promise<NonNullable<typeof iosurface>> {
     IOSurfaceLookup: { args: [FFIType.u32], returns: FFIType.ptr },
     IOSurfaceGetWidth: { args: [FFIType.ptr], returns: FFIType.u64 },
     IOSurfaceGetHeight: { args: [FFIType.ptr], returns: FFIType.u64 },
+    IOSurfaceIncrementUseCount: { args: [FFIType.ptr], returns: FFIType.void },
+    IOSurfaceDecrementUseCount: { args: [FFIType.ptr], returns: FFIType.void },
   });
   const cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", {
     CFRelease: { args: [FFIType.ptr], returns: FFIType.void },
@@ -168,6 +211,12 @@ async function loadIOSurface(): Promise<NonNullable<typeof iosurface>> {
     height: (s) => Number(io.symbols.IOSurfaceGetHeight(s as never) as bigint),
     release: (s) => {
       cf.symbols.CFRelease(s as never);
+    },
+    incrementUse: (s) => {
+      io.symbols.IOSurfaceIncrementUseCount(s as never);
+    },
+    decrementUse: (s) => {
+      io.symbols.IOSurfaceDecrementUseCount(s as never);
     },
   };
   return iosurface;
@@ -274,12 +323,12 @@ describeIf("SimCameraHelper shm probe", () => {
     try {
       const header = readHeader(handle.buffer);
       expect(header.magic).toBe(SIMCAM_MAGIC);
-      expect(header.version).toBeGreaterThanOrEqual(1);
-      expect(header.width).toBe(DEFAULT_WIDTH);
-      expect(header.height).toBe(DEFAULT_HEIGHT);
+      expect(header.version).toBe(3);
+      expect(header.width).toBe(CANVAS_SIZE);
+      expect(header.height).toBe(CANVAS_SIZE);
       expect(header.pixelFormat).toBe(SIMCAM_PIXEL_BGRA);
-      expect(header.bytesPerRow).toBeGreaterThanOrEqual(DEFAULT_WIDTH * 4);
-      expect(header.pixelByteSize).toBe(BigInt(DEFAULT_WIDTH * DEFAULT_HEIGHT * 4));
+      expect(header.bytesPerRow).toBeGreaterThanOrEqual(CANVAS_SIZE * 4);
+      expect(header.pixelByteSize).toBe(BigInt(CANVAS_SIZE * CANVAS_SIZE * 4));
     } finally {
       await closeShm(handle);
     }
@@ -320,8 +369,8 @@ describeIf("SimCameraHelper shm probe", () => {
       const surface = io.lookup(latestSurfaceId);
       expect(surface).toBeTruthy();
       if (surface) {
-        expect(io.width(surface)).toBe(DEFAULT_WIDTH);
-        expect(io.height(surface)).toBe(DEFAULT_HEIGHT);
+        expect(io.width(surface)).toBe(CANVAS_SIZE);
+        expect(io.height(surface)).toBe(CANVAS_SIZE);
         io.release(surface);
       }
     } finally {
@@ -350,6 +399,9 @@ describeIf("SimCameraHelper shm probe", () => {
     const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
     expect(status.ok).toBe(true);
     expect(typeof status.source).toBe("string");
+    // serve-sim replaces a running helper that reports another protocol or helper revision.
+    expect(status.protocol).toBe(3);
+    expect(status.helperRevision).toBe(1);
 
     const swapped = await sendHelperCommand(SOCKET_PATH, {
       action: "switch",
@@ -373,12 +425,266 @@ describeIf("SimCameraHelper shm probe", () => {
     if (!handle) return;
     try {
       const header = readHeader(handle.buffer);
-      expect(header.width).toBe(DEFAULT_WIDTH);
-      expect(header.height).toBe(DEFAULT_HEIGHT);
+      expect(header.width).toBe(CANVAS_SIZE);
+      expect(header.height).toBe(CANVAS_SIZE);
       expect(header.bytesPerRow).toBeGreaterThanOrEqual(header.width * 4);
+      expect(readContent(handle.buffer)).toEqual({
+        x: 0,
+        y: 0,
+        width: CANVAS_SIZE,
+        height: CANVAS_SIZE,
+      });
     } finally {
       await closeShm(handle);
     }
+  });
+
+  test("a field of the wrong type gets an error reply and the helper keeps running", async () => {
+    const reply = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: 5 });
+    expect(reply.ok).toBe(false);
+    expect(reply.error).toBe("unknown source");
+    const mirror = await sendHelperCommand(SOCKET_PATH, { action: "setMirror", mode: ["on"] });
+    expect(mirror.ok).toBe(false);
+    expect((await sendHelperCommand(SOCKET_PATH, { action: "status" })).ok).toBe(true);
+  });
+
+  test("an image records where its fitted source sits in the canvas", async () => {
+    const bmp = join(dirname(SOCKET_PATH), `sscam-wide-${TAG}.bmp`);
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      writeBmp(bmp, 16, 9, () => [0, 0, 0]);
+      const switched = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "image",
+        arg: bmp,
+      });
+      expect(switched.ok).toBe(true);
+      expect(readContent(handle.buffer)).toEqual({ x: 0, y: 280, width: 1280, height: 720 });
+    } finally {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+      await closeShm(handle);
+      rmSync(bmp, { force: true });
+    }
+  });
+
+  test("a failed switch keeps the previous source connected", async () => {
+    const restored = await sendHelperCommand(SOCKET_PATH, {
+      action: "switch",
+      source: "placeholder",
+    });
+    expect(restored.ok).toBe(true);
+    expect(restored.connected).toBe(true);
+
+    const failed = await sendHelperCommand(SOCKET_PATH, {
+      action: "switch",
+      source: "image",
+      arg: join(SOCKET_PATH, "..", "serve-sim-no-such-image.png"),
+    });
+    expect(failed.ok).toBe(false);
+    expect(String(failed.error)).toContain("image");
+
+    const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+    expect(after.source).toBe("placeholder");
+    expect(after.connected).toBe(true);
+  });
+
+  test("an image that cannot be published fails the switch and keeps the previous source", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    const io = await loadIOSurface();
+    const png = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}.png`);
+    const holds: unknown[] = [];
+    let inUse = false;
+    try {
+      writeFileSync(png, Buffer.from(ONE_PIXEL_PNG_BASE64, "base64"));
+      for (const id of readSurfaceTable(handle.buffer).ids) {
+        const surface = id === 0 ? null : io.lookup(id);
+        if (surface) holds.push(surface);
+      }
+      expect(holds.length).toBeGreaterThan(0);
+      // Holding every surface in use leaves PublishFrame no ring slot to write into.
+      for (const surface of holds) io.incrementUse(surface);
+      inUse = true;
+
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "image",
+        arg: png,
+      });
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("no writable camera frame buffer");
+      expect(failed.source).toBe("placeholder");
+    } finally {
+      for (const surface of holds) {
+        if (inUse) io.decrementUse(surface);
+        io.release(surface);
+      }
+      rmSync(png, { force: true });
+      await closeShm(handle);
+    }
+    const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+    expect(after.source).toBe("placeholder");
+  });
+
+  test("a failed switch keeps the published image frame without reading its file again", async () => {
+    const png = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-kept.png`);
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      writeFileSync(png, Buffer.from(ONE_PIXEL_PNG_BASE64, "base64"));
+      const image = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "image",
+        arg: png,
+      });
+      expect(image.ok).toBe(true);
+      expect(image.source).toBe("image");
+      rmSync(png, { force: true });
+      const seqBefore = readHeader(handle.buffer).frameSeq;
+
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "image",
+        arg: join(dirname(SOCKET_PATH), "serve-sim-no-such-image.png"),
+      });
+      expect(failed.ok).toBe(false);
+
+      const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(after.source).toBe("image");
+      expect(after.connected).toBe(true);
+      expect(readHeader(handle.buffer).frameSeq).toBe(seqBefore);
+    } finally {
+      rmSync(png, { force: true });
+      await closeShm(handle);
+    }
+  });
+
+  test("a video file with no video track fails the switch and keeps the previous source", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const wav = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-audio.wav`);
+    try {
+      writeFileSync(wav, silentWav());
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "video",
+        arg: wav,
+      });
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("no video track");
+      expect(failed.source).toBe("placeholder");
+      expect(failed.connected).toBe(true);
+    } finally {
+      rmSync(wav, { force: true });
+    }
+    const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+    expect(after.source).toBe("placeholder");
+    expect(after.connected).toBe(true);
+  });
+
+  // Samples frameSeq while `pending` runs, so a stopped source shows up as a gap.
+  async function frameSeqsDuring<T>(
+    buffer: ArrayBuffer,
+    pending: Promise<T>,
+  ): Promise<{ result: T; seqs: bigint[] }> {
+    const seqs: bigint[] = [readHeader(buffer).frameSeq];
+    let finished = false;
+    const sampler = (async () => {
+      while (!finished) {
+        await new Promise((r) => setTimeout(r, 100));
+        seqs.push(readHeader(buffer).frameSeq);
+      }
+    })();
+    try {
+      return { result: await pending, seqs };
+    } finally {
+      finished = true;
+      await sampler;
+    }
+  }
+
+  test("a failed video switch never stops the current source", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    const wav = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-audio-only.wav`);
+    const starts = () => helperStderr.split("placeholder source running").length;
+    try {
+      writeFileSync(wav, silentWav());
+      const startsBefore = starts();
+      const { result: failed, seqs } = await frameSeqsDuring(
+        handle.buffer,
+        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: wav }),
+      );
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("no video track");
+      // A restarted placeholder logs again; the kept one does not.
+      await new Promise((r) => setTimeout(r, 200));
+      expect(starts()).toBe(startsBefore);
+      const seqAfter = readHeader(handle.buffer).frameSeq;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
+      expect(seqs.at(-1)!).toBeGreaterThan(seqs[0]!);
+    } finally {
+      rmSync(wav, { force: true });
+      await closeShm(handle);
+    }
+  });
+
+  test("a video whose first frame is not ready in time fails before the client gives up", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    // Reading a FIFO blocks until a writer opens it, so this "video" never becomes ready.
+    const fifo = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-slow.mov`);
+    const starts = () => helperStderr.split("placeholder source running").length;
+    try {
+      execFileSync("mkfifo", [fifo]);
+      const startsBefore = starts();
+      const started = Date.now();
+      const { result: failed, seqs } = await frameSeqsDuring(
+        handle.buffer,
+        // The CLI's client gives up after 3 s; the helper must reply first.
+        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: fifo }, 2900),
+      );
+      expect(Date.now() - started).toBeLessThan(2900);
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error)).toContain("not ready");
+      expect(failed.source).toBe("placeholder");
+      expect(failed.connected).toBe(true);
+      expect(starts()).toBe(startsBefore);
+      // Frames kept arriving while the switch waited: every 300 ms window advanced.
+      expect(seqs.length).toBeGreaterThan(10);
+      for (let i = 3; i < seqs.length; i++) expect(seqs[i]!).toBeGreaterThan(seqs[i - 3]!);
+      const seqAfter = readHeader(handle.buffer).frameSeq;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
+      const after = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(after.source).toBe("placeholder");
+    } finally {
+      // Let the abandoned read see end of file, so it ends and releases what it opened.
+      try {
+        const fd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+        closeSync(fd);
+      } catch {}
+      rmSync(fifo, { force: true });
+      await closeShm(handle);
+    }
+  });
+
+  test("switching to no source reports the camera as disconnected", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const none = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "none" });
+    expect(none.ok).toBe(true);
+    expect(none.source).toBe("none");
+    expect(none.connected).toBe(false);
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
   });
 
   test("shutdown unmaps shm so a fresh shm_open returns -1 (ENOENT)", async () => {
@@ -412,4 +718,42 @@ describeIf("SimCameraHelper shm probe", () => {
     }
     expect(fd).toBeLessThan(0);
   });
+});
+
+describeIf("SimCameraHelper first source", () => {
+  test("a helper whose first source fails reports why in its first status reply", async () => {
+    const tag = `${process.pid.toString(36)}${Date.now().toString(36)}`.slice(-10);
+    const shmName = `/sscam-tsf-${tag}`;
+    const socketPath = `/tmp/sscam-tsf-${tag}.sock`;
+    const wav = `/tmp/sscam-tsf-${tag}-audio.wav`;
+    writeFileSync(wav, silentWav());
+    const helper = spawn(
+      HELPER_PATH,
+      ["--shm", shmName, "--socket", socketPath, "--source", "video", "--arg", wav],
+      { stdio: "ignore" },
+    );
+    try {
+      expect(await waitFor(() => existsSync(socketPath), 5000)).toBe(true);
+      // The socket appears only after the first source is known, so the first reply has it.
+      const status = await sendHelperCommand(socketPath, { action: "status" });
+      expect(status.source).toBe("placeholder");
+      expect(status.connected).toBe(true);
+      expect(String(status.initialError)).toContain("no video track");
+
+      // A later switch that succeeds clears it.
+      const switched = await sendHelperCommand(socketPath, {
+        action: "switch",
+        source: "placeholder",
+      });
+      expect(switched.ok).toBe(true);
+      expect(switched.initialError).toBeUndefined();
+    } finally {
+      helper.kill("SIGTERM");
+      await new Promise((r) => helper.once("exit", r));
+      rmSync(wav, { force: true });
+      try {
+        (await loadFfi()).shm_unlink(Buffer.from(`${shmName}\0`));
+      } catch {}
+    }
+  }, 15_000);
 });

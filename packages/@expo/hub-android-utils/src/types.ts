@@ -106,8 +106,21 @@ export interface BootDeviceOptions {
   name: string;
   /** Console port → `emulator -port <port>`; the serial becomes `emulator-<port>`. */
   port: number;
+  /**
+   * GPU mode → `emulator -gpu <mode>`. `null` omits the flag. When undefined,
+   * {@link bootDevice} preserves saved AVD GPU settings (including Auto) and
+   * only selects a host default for a readable AVD without GPU settings.
+   * `buildEmulatorArgs` alone defaults to `auto`. A `-gpu` in
+   * `extraArgs` or `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` comes later and wins.
+   */
+  gpu?: string | null;
   /** Extra `emulator` flags appended after `-port <port>`, passed through verbatim. */
   extraArgs?: readonly string[];
+  /**
+   * Variables added to the emulator's environment. `DYLD_*` variables survive
+   * because the emulator is spawned directly, never through a shell.
+   */
+  env?: Readonly<Record<string, string>>;
 }
 
 /** How a spawned emulator process ended (see {@link BootedDevice.exited}). */

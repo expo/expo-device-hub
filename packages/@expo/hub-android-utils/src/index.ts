@@ -1,9 +1,12 @@
 export { bootDevice } from "./boot-device";
 export { createDevice } from "./create-device";
 export { emulatorSerial } from "./emulator";
+export { readAndroidRenderer, type AndroidRenderer } from "./android-renderer";
 export { freeEmulatorPort } from "./free-emulator-port";
+export { defaultEmulatorGpu, detectBareMetalAppleSilicon } from "./host-gpu";
 export { listDeviceProfiles } from "./list-device-profiles";
 export { listDevices } from "./list-devices";
+export { listOnlineDeviceSerials } from "./list-online-device-serials";
 export { listSystemImages } from "./list-system-images";
 export { removeDevice } from "./remove-device";
 export { shutdownDevice } from "./shutdown-device";

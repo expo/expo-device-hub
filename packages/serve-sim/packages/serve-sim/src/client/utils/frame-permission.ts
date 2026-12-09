@@ -1,4 +1,4 @@
-type FramePermission = "clipboard-read";
+export type FramePermission = "camera" | "clipboard-read";
 
 type PermissionsPolicy = { allowsFeature(feature: string): boolean };
 type PolicyDocument = Document & {
@@ -11,6 +11,13 @@ function framePolicy(): PermissionsPolicy | undefined {
   return doc.permissionsPolicy ?? doc.featurePolicy;
 }
 
+/** True when this page is framed and the embedding page has not granted the permission. */
+export function framePolicyBlocks(permission: FramePermission): boolean {
+  if (window.parent === window) return false;
+  const policy = framePolicy();
+  return policy ? !policy.allowsFeature(permission) : false;
+}
+
 /**
  * After a failed clipboard read in a frame, true when the browser has `readText` and the frame
  * policy lacks clipboard-read, or the browser has no policy API to check it. Without `readText`,
@@ -21,6 +28,16 @@ export function shouldAskFrameForClipboardRead(): boolean {
   if (typeof navigator.clipboard?.readText !== "function") return false;
   const policy = framePolicy();
   return !policy || !policy.allowsFeature("clipboard-read");
+}
+
+/**
+ * After a refused camera request in a frame, true when the frame policy lacks camera, or the browser
+ * has no policy API to check it. Then the refusal can come from the embedding page, not site settings.
+ */
+export function shouldAskFrameForCamera(): boolean {
+  if (window.parent === window) return false;
+  const policy = framePolicy();
+  return !policy || !policy.allowsFeature("camera");
 }
 
 const REQUESTED_KEY = "serve-sim:frame-permission-requested:";

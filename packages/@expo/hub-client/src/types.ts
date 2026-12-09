@@ -395,8 +395,11 @@ export interface DeviceStreamEncoderSettings {
   h264Fps: number;
 }
 
-/** Android capture implementations exposed by serve-emu. */
-export type DeviceStreamSource = "scrcpy" | "grpc-screenshot";
+/**
+ * Android capture implementations exposed by serve-emu. `emulator-capture` is the experimental
+ * expo-emulator-capture agent inside an emulator.
+ */
+export type DeviceStreamSource = "scrcpy" | "grpc-screenshot" | "emulator-capture";
 
 /** Pixel delivery selected for the emulator gRPC screenshot source. */
 export type DeviceGrpcImageMode = "png" | "mmap" | "rgb888";
@@ -411,7 +414,8 @@ export type DeviceInputSource = "scrcpy" | "grpc";
 export interface DeviceStreamSourceStatus {
   /** Effective idle frame repeat interval; omitted by older Android servers. Zero disables repeats. */
   repeatFrameMs?: number;
-  mode: DeviceStreamSource;
+  /** An unrecognized future source stays switchable to known available sources. */
+  mode: DeviceStreamSource | "unknown";
   grpcImageMode: DeviceGrpcImageMode;
   encoder: DeviceGrpcEncoder;
   /** Active ffmpeg encoder; null before capture starts or when using scrcpy. */
@@ -421,6 +425,8 @@ export interface DeviceStreamSourceStatus {
   inputSource: DeviceInputSource;
   availableInputSources: readonly DeviceInputSource[];
   availableModes: readonly DeviceStreamSource[];
+  /** Why a source is not available for this device, for display; omitted by older servers. */
+  unavailableModes?: Readonly<Partial<Record<DeviceStreamSource, string>>>;
   sessionGeneration: number;
 }
 
@@ -916,13 +922,15 @@ export interface DeviceClient {
    * lock started is dropped the same way: it is cleared from `orientation`, without an
    * `orientationError`. Only Android reports recordings today.
    *
-   * Temporary: Android's recording restarts with the encoder. Once recordings survive rotation
-   * and stream changes, it is always null.
+   * A recording whose status reports `independent: true` has its own encode, apart from the live
+   * stream, so nothing can break it, and the lock stays null. Only an Android recording that
+   * takes the stream's packets sets it: one without the emulator capture agent, or from an older
+   * server.
    */
   recordingLock: DeviceRecordingLockReason | null;
   /**
-   * True while {@link recordingLock} is set. Once recordings survive rotation and stream
-   * changes, it is always false and then deprecated.
+   * True while {@link recordingLock} is set. Once every recording is independent, it is always
+   * false and then deprecated.
    */
   recordingControlsLocked: boolean;
   /** Screen size once known; null while connecting. */

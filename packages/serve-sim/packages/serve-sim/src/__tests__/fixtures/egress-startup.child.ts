@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { useTempStateDir, withShimsAsync } from "../helpers";
-import { writeLaunchState } from "../../capabilities/runtime/state";
+import { readLaunchState, writeLaunchState } from "../../capabilities/runtime/state";
 
 const work = mkdtempSync(join(tmpdir(), "serve-sim-egress-cli-"));
 const udid = "11111111-1111-4111-8111-111111111111";
@@ -64,7 +64,8 @@ test("the resident support query is device-free", async () => {
   }
 });
 
-test("camera refuses resident enrollment before obtaining artifacts or touching the device", async () => {
+// The camera loads through the capability loader, so it shares the enrolled boot instead of replacing it.
+test("camera checks the enrolled loader before obtaining artifacts or touching the device", async () => {
   const state = useTempStateDir(),
     log = join(state.dir, "native-calls");
   try {
@@ -77,20 +78,22 @@ test("camera refuses resident enrollment before obtaining artifacts or touching 
           env: { SERVE_SIM_EGRESS_POLICY_FILE: "/resident/policy" },
           scope: "allProcesses",
           loadPhase: "startup",
-          ownerPid: null,
+          ownerPids: [],
           bundleId: null,
           resident: { boot: { pid: 123, startedAt: "1720000000:42" }, warmupPolicy: "block" },
         },
       },
     });
+    const enrolled = readLaunchState(udid)!.capabilities;
     await withShimsAsync({ xcrun: refuseNative(log) }, async () => {
-      const result = await runCli(["com.test.app", "-d", udid], {}, "camera");
+      const result = await runCli(["enable", "-d", udid], {}, "camera");
       expect(result.code).toBe(1);
-      expect(JSON.parse(result.stdout).error).toBe(
-        "Camera app launch is unavailable while resident egress is enrolled; preserve its boot and guard.",
+      expect(result.stderr).toContain(
+        "Capability loader not built: /resident/libServeSimCapabilityLoader.dylib is missing.",
       );
       expect(existsSync(log)).toBe(false);
     });
+    expect(readLaunchState(udid)?.capabilities).toEqual(enrolled);
   } finally {
     state.restore();
   }
