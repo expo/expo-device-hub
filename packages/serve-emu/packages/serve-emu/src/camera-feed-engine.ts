@@ -3,13 +3,15 @@
  *
  * Composes `CameraReloadQueue` and `LiveSlotWriter` to manage one serialized
  * `VirtualSceneService/reloadEnvironment` queue and one persistent HTTP/2 gRPC
- * client per emulator serial.
+ * client per emulator serial, supporting placeholder, still-image, video, live
+ * browser JPEG frames, and host webcam sources.
  * @ref LLP 0030#feed-engine-rules — rules 1–16 governing reload serialization, slots, and caps
  * @ref LLP 0008#reload-queue — queue ordering, owner eviction, failure fallback, and UNIMPLEMENTED
  */
-import { access } from "node:fs/promises";
+import { access, readFile, unlink } from "node:fs/promises";
 import {
   cameraPlaceholderPath,
+  cameraStoredImagePath,
   LiveSlotWriter,
   removeEngineFiles,
   writeFileAtomic,
@@ -23,6 +25,7 @@ import {
   DEFAULT_LIVE_SLOT_COUNT,
   hasControlCharacters,
   isValidJpegFrame,
+  isValidWebcamIdSyntax,
   MAX_CAMERA_WS_FRAME_BYTES,
   SYSTEM_ENGINE_CLOCK,
   type CameraEngineClock,
@@ -47,6 +50,7 @@ import {
   type SourceOperation,
 } from "./camera-reload-queue.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
+import { listHostWebcams } from "./emulator.ts";
 
 export type CameraFeedEngineOptions = {
   serial: string;
@@ -57,7 +61,7 @@ export type CameraFeedEngineOptions = {
   /** Whether a guest app currently has camera 10 or 11 open (`null` = unknown). */
   getInUse?: () => boolean | null;
   /** Host webcam list provider for rule 11 validation. */
-  listWebcams?: () => Promise<readonly HostWebcam[]>;
+  listWebcams?: (signal?: AbortSignal) => Promise<readonly HostWebcam[]>;
   /** Open the persistent gRPC client for this serial (rule 12). */
   openGrpcClient?: (serial: string, signal?: AbortSignal) => Promise<ReloadEnvironmentClient>;
   /** Injectable clock for rate limiting (rule 15) and 2s streaming status. */
@@ -89,6 +93,7 @@ export class CameraFeedEngine {
   readonly #feedRoot: () => string;
   readonly #placeholderPng: () => Uint8Array;
   readonly #getInUseOverride: (() => boolean | null) | undefined;
+  readonly #listWebcams: (signal?: AbortSignal) => Promise<readonly HostWebcam[]>;
   readonly #clock: CameraEngineClock;
   readonly #readMode: (serial: string) => Promise<CameraMode>;
   readonly #isVersionSupported: (mode: CameraMode) => Promise<boolean>;
@@ -112,7 +117,10 @@ export class CameraFeedEngine {
   #streamingTimer: unknown = null;
   #inUse: boolean | null = null;
   #storedImagePath: string | null = null;
+  #activeSceneImagePath: string | null = null;
+  readonly #retiredImagePaths = new Set<string>();
   #storedVideoPath: string | null = null;
+  #imageSeq = 0;
 
   constructor(options: CameraFeedEngineOptions) {
     const slotCount = options.slotCount ?? DEFAULT_LIVE_SLOT_COUNT;
@@ -128,6 +136,7 @@ export class CameraFeedEngine {
     this.#feedRoot = options.feedRoot;
     this.#placeholderPng = options.placeholderPng;
     this.#getInUseOverride = options.getInUse;
+    this.#listWebcams = options.listWebcams ?? ((signal) => listHostWebcams(undefined, { signal }));
     this.#clock = options.clock ?? SYSTEM_ENGINE_CLOCK;
     this.#readMode = options.readMode ?? (async () => "environment");
     this.#isVersionSupported = options.isVersionSupported ?? (async () => true);
@@ -170,6 +179,34 @@ export class CameraFeedEngine {
       this.#lastFrameAppliedAt !== null &&
       this.#clock.now() - this.#lastFrameAppliedAt < CAMERA_STREAMING_STALE_MS
     );
+  }
+
+  getStoredImagePath(): string | null {
+    return this.#storedImagePath;
+  }
+
+  getStoredVideoPath(): string | null {
+    return this.#storedVideoPath;
+  }
+
+  /** Set or clear the stored video path used by `selectSource({ kind: "video" })`. */
+  setVideoPath(path: string | null): void {
+    if (this.#disposed) {
+      throw new CameraEngineError("unavailable", "camera feed engine is disposed");
+    }
+    if (path !== null) {
+      if (path.length === 0 || hasControlCharacters(path)) {
+        throw new CameraEngineError(
+          "unavailable",
+          "video path must be non-empty and contain no control characters",
+        );
+      }
+    }
+    const previous = this.#storedVideoPath;
+    this.#storedVideoPath = path;
+    if (previous !== path) {
+      this.#emitStateChange();
+    }
   }
 
   /**
@@ -333,7 +370,7 @@ export class CameraFeedEngine {
     }
   }
 
-  /** Switch to `placeholder` through the reload queue. */
+  /** Switch to `placeholder`, `image`, `video`, or `webcam` through the reload queue. */
   async selectSource(
     spec: CameraSourceSpec,
     options: CameraMutationOptions = {},
@@ -351,12 +388,64 @@ export class CameraFeedEngine {
       await this.#assertEnvironmentReady();
       options.beforeCommit?.();
 
-      if (spec.kind !== "placeholder") {
+      let sceneMode: string | null = null;
+      let webcamId: string | null = null;
+
+      if (spec.kind === "placeholder") {
+        const placeholderPath = cameraPlaceholderPath(this.serial, this.#feedRoot());
+        if (hasControlCharacters(placeholderPath)) {
+          throw new CameraEngineError(
+            "unavailable",
+            "camera feed path contains a control character",
+          );
+        }
+      } else if (spec.kind === "image") {
+        if (!this.#storedImagePath) {
+          throw new CameraEngineError("no-image", "no custom still image is stored");
+        }
+        if (hasControlCharacters(this.#storedImagePath)) {
+          throw new CameraEngineError(
+            "unavailable",
+            "stored camera image path contains a control character",
+          );
+        }
+        sceneMode = `imagefile:${this.#storedImagePath}`;
+      } else if (spec.kind === "video") {
+        if (!this.#storedVideoPath) {
+          throw new CameraEngineError("no-video", "no camera video is stored");
+        }
+        if (hasControlCharacters(this.#storedVideoPath)) {
+          throw new CameraEngineError(
+            "unavailable",
+            "stored camera video path contains a control character",
+          );
+        }
+        sceneMode = `videofile:${this.#storedVideoPath}`;
+      } else if (spec.kind === "webcam") {
+        if (!isValidWebcamIdSyntax(spec.id)) {
+          throw new CameraEngineError("unknown-webcam", "webcam id is invalid");
+        }
+        let webcams: readonly HostWebcam[];
+        try {
+          webcams = await this.#listWebcams(this.#queue.disposeSignal);
+        } catch (error) {
+          if (this.#disposed) {
+            throw new CameraEngineError("unavailable", "camera feed engine was disposed");
+          }
+          throw new CameraEngineError(
+            "unavailable",
+            `failed to list host webcams: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        options.beforeCommit?.();
+        this.#assertActive();
+        if (!webcams.some((webcam) => webcam.id === spec.id)) {
+          throw new CameraEngineError("unknown-webcam", `unknown host webcam id: ${spec.id}`);
+        }
+        webcamId = spec.id;
+        sceneMode = `webcam:${spec.id}`;
+      } else {
         throw new CameraEngineError("bad-message", "unknown camera source kind");
-      }
-      const placeholderPath = cameraPlaceholderPath(this.serial, this.#feedRoot());
-      if (hasControlCharacters(placeholderPath)) {
-        throw new CameraEngineError("unavailable", "camera feed path contains a control character");
       }
 
       this.#assertActive();
@@ -365,23 +454,304 @@ export class CameraFeedEngine {
       }
 
       const evictedOwner = this.#ownerId !== null;
-      this.#evictBrowserOwner("stopped");
+      this.#evictBrowserOwner(spec.kind === "placeholder" ? "stopped" : "replaced");
 
+      // Enqueue before releasing the acceptance gate, but await the reload outside the gate.
       return {
         reload: this.#enqueueSourceReload({
-          targetSource: "placeholder",
-          webcamId: null,
+          targetSource: spec.kind,
+          webcamId,
           evictedOwner,
           bypassCapacity,
           beforeCommit: options.beforeCommit,
           prepareSceneMode: async () => {
-            const path = await this.#ensurePlaceholderFile();
-            return `imagefile:${path}`;
+            if (spec.kind === "placeholder") {
+              const path = await this.#ensurePlaceholderFile();
+              return `imagefile:${path}`;
+            }
+            if (spec.kind === "image") {
+              if (!this.#storedImagePath) {
+                throw new CameraEngineError("no-image", "no custom still image is stored");
+              }
+              return `imagefile:${this.#storedImagePath}`;
+            }
+            if (spec.kind === "video") {
+              if (!this.#storedVideoPath) {
+                throw new CameraEngineError("no-video", "no camera video is stored");
+              }
+              return `videofile:${this.#storedVideoPath}`;
+            }
+            return sceneMode!;
           },
         }),
       };
     });
     return queued.reload;
+  }
+
+  /**
+   * Store a new PNG still image at a unique filename (rule 3), select the
+   * `image` source through the reload queue, and remove the previous stored
+   * image file once the reload returns.
+   */
+  async setStillImage(
+    png: Uint8Array,
+    options: CameraMutationOptions = {},
+  ): Promise<{ path: string; state: CameraEngineState }> {
+    const queued = await this.#queue.serializeAcceptance(async () => {
+      options.beforeCommit?.();
+      await this.#assertEnvironmentReady();
+      options.beforeCommit?.();
+      this.#assertActive();
+      if (!this.#queue.hasSourceQueueCapacity()) {
+        throw new CameraEngineError("unavailable", "camera reload queue is full");
+      }
+      const root = this.#feedRoot();
+      const newPath = cameraStoredImagePath(this.serial, ++this.#imageSeq, root);
+      if (hasControlCharacters(newPath)) {
+        throw new CameraEngineError("unavailable", "camera feed path contains a control character");
+      }
+      await writeFileAtomic(newPath, root, png);
+      try {
+        options.beforeCommit?.();
+        this.#assertActive();
+        if (!this.#queue.hasSourceQueueCapacity()) {
+          throw new CameraEngineError("unavailable", "camera reload queue is full");
+        }
+        const evictedOwner = this.#ownerId !== null;
+        this.#evictBrowserOwner("replaced");
+        const reload = this.#enqueueSourceReload({
+          targetSource: "image",
+          webcamId: null,
+          evictedOwner,
+          beforeCommit: options.beforeCommit,
+          prepareSceneMode: async () => `imagefile:${newPath}`,
+          onSuccess: async () => {
+            const previousPath = this.#storedImagePath;
+            this.#storedImagePath = newPath;
+            this.#activeSceneImagePath = newPath;
+            if (previousPath && previousPath !== newPath) {
+              this.#retiredImagePaths.add(previousPath);
+            }
+            await this.#flushRetiredImages(newPath);
+          },
+        });
+        return { newPath, reload };
+      } catch (error) {
+        await unlink(newPath).catch(() => {});
+        throw error;
+      }
+    });
+
+    try {
+      const state = await queued.reload;
+      return { path: queued.newPath, state };
+    } catch (error) {
+      await unlink(queued.newPath).catch(() => {});
+      throw error;
+    }
+  }
+
+  /**
+   * Clear the stored custom PNG still image. If the active source is `image`,
+   * reloads to `placeholder` before removing the old file; otherwise leaves the
+   * active source untouched.
+   */
+  async clearStillImage(options: CameraMutationOptions = {}): Promise<CameraEngineState> {
+    const queued = await this.#queue.serializeAcceptance(async () => {
+      options.beforeCommit?.();
+      await this.#assertEnvironmentReady();
+      options.beforeCommit?.();
+      this.#assertActive();
+      if (!this.#queue.hasSourceQueueCapacity()) {
+        throw new CameraEngineError("unavailable", "camera reload queue is full");
+      }
+      const reload = new Promise<CameraEngineState>((resolve, reject) => {
+        const op: SourceOperation = {
+          rejectOnDispose: reject,
+          run: async () => {
+            if (this.#disposed) {
+              reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+              return;
+            }
+            try {
+              options.beforeCommit?.();
+            } catch (error) {
+              reject(error);
+              return;
+            }
+            if (this.#disposed) {
+              reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+              return;
+            }
+            const previousPath = this.#storedImagePath;
+            if (this.#source !== "image") {
+              this.#storedImagePath = null;
+              if (previousPath) {
+                // @ref LLP 0030#feed-engine-rules — rule 3: keep an old file until the reload that replaces it returns
+                if (this.#activeSceneImagePath === previousPath) {
+                  this.#retiredImagePaths.add(previousPath);
+                } else {
+                  await unlink(previousPath).catch(() => {});
+                }
+                if (this.#disposed) {
+                  reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+                  return;
+                }
+                this.#emitStateChange();
+              }
+              resolve(this.getState());
+              return;
+            }
+
+            let placeholderPath: string;
+            try {
+              placeholderPath = await this.#ensurePlaceholderFile();
+            } catch (error) {
+              reject(
+                error instanceof CameraEngineError
+                  ? error
+                  : new CameraEngineError(
+                      "unavailable",
+                      error instanceof Error ? error.message : String(error),
+                    ),
+              );
+              return;
+            }
+            if (this.#disposed) {
+              reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+              return;
+            }
+            try {
+              options.beforeCommit?.();
+            } catch (error) {
+              reject(error);
+              return;
+            }
+            if (this.#disposed) {
+              reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+              return;
+            }
+            let iniText: string;
+            try {
+              iniText = buildEnvironmentIni(`imagefile:${placeholderPath}`);
+            } catch (error) {
+              reject(
+                error instanceof CameraEngineError
+                  ? error
+                  : new CameraEngineError(
+                      "unavailable",
+                      error instanceof Error ? error.message : String(error),
+                    ),
+              );
+              return;
+            }
+            try {
+              const ok = await this.#queue.sendReload(iniText);
+              if (this.#disposed) {
+                reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+                return;
+              }
+              if (!ok) {
+                throw new CameraEngineError("reload-failed", "emulator refused placeholder reload");
+              }
+            } catch (error) {
+              if (this.#disposed) {
+                reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+                return;
+              }
+              if (isUnimplementedGrpcError(error)) {
+                this.#handleUnimplemented();
+                reject(
+                  new CameraEngineError(
+                    "live-unsupported",
+                    "emulator does not implement VirtualSceneService/reloadEnvironment",
+                  ),
+                );
+                return;
+              }
+              reject(
+                error instanceof CameraEngineError
+                  ? error
+                  : new CameraEngineError(
+                      "reload-failed",
+                      `camera reload failed: ${error instanceof Error ? error.message : String(error)}`,
+                    ),
+              );
+              return;
+            }
+
+            this.#slotWriter.clearActive();
+            this.#storedImagePath = null;
+            this.#activeSceneImagePath = null;
+            if (this.#ownerId === null) {
+              this.#source = "placeholder";
+              this.#webcamId = null;
+              this.#clearStreamingTimer();
+            }
+            if (previousPath) {
+              this.#retiredImagePaths.add(previousPath);
+            }
+            await this.#flushRetiredImages();
+            if (this.#disposed) {
+              reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+              return;
+            }
+            this.#emitStateChange();
+            resolve(this.getState());
+          },
+        };
+        this.#queue.enqueueSource(op);
+      });
+      return { reload };
+    });
+    return queued.reload;
+  }
+
+  /** Return the active stored still-image path (custom image if set, else placeholder). */
+  storedOrPlaceholderPath(): string {
+    return this.#storedImagePath ?? cameraPlaceholderPath(this.serial, this.#feedRoot());
+  }
+
+  /** Wait for any pending prior disposal before returning the active stored or placeholder path. */
+  async resolveStoredOrPlaceholderPath(): Promise<string> {
+    if (this.#queue.hasPriorDispose()) await this.#queue.waitBeforeIo();
+    return this.storedOrPlaceholderPath();
+  }
+
+  /** Read the stored still image bytes (custom PNG if set, else placeholder PNG). */
+  async readStoredImage(): Promise<Buffer | null> {
+    if (this.#disposed) return null;
+    if (this.#queue.hasPriorDispose()) await this.#queue.waitBeforeIo();
+    if (this.#disposed) return null;
+    const path = this.storedOrPlaceholderPath();
+    try {
+      const bytes = await readFile(path);
+      return this.#disposed ? null : bytes;
+    } catch (error) {
+      if (this.#disposed) return null;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        const currentPath = this.storedOrPlaceholderPath();
+        if (currentPath !== path) {
+          try {
+            const bytes = await readFile(currentPath);
+            return this.#disposed ? null : bytes;
+          } catch {}
+        }
+      }
+      if (this.#disposed) return null;
+      if (this.#storedImagePath === null) {
+        try {
+          const ensured = await this.#ensurePlaceholderFile();
+          if (this.#disposed) return null;
+          const bytes = await readFile(ensured);
+          return this.#disposed ? null : bytes;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
   }
 
   /**
@@ -409,6 +779,8 @@ export class CameraFeedEngine {
           this.#queue.clearWaitingFrame();
           this.#clearStreamingTimer();
           this.#storedImagePath = null;
+          this.#activeSceneImagePath = null;
+          this.#retiredImagePaths.clear();
           this.#slotWriter.reset();
 
           const owner = this.#ownerId;
@@ -435,6 +807,20 @@ export class CameraFeedEngine {
       }
     })();
     return disposePromise;
+  }
+
+  async #flushRetiredImages(keepPath: string | null = null): Promise<void> {
+    if (this.#retiredImagePaths.size === 0) return;
+    const toRemove: string[] = [];
+    for (const path of this.#retiredImagePaths) {
+      if (path !== keepPath) {
+        toRemove.push(path);
+        this.#retiredImagePaths.delete(path);
+      }
+    }
+    if (toRemove.length > 0) {
+      await Promise.all(toRemove.map((path) => unlink(path).catch(() => {})));
+    }
   }
 
   #currentInUse(): boolean | null {
@@ -488,8 +874,7 @@ export class CameraFeedEngine {
     }
   }
 
-  #evictBrowserOwner(reason: Exclude<CameraStoppedReason, "shutdown">): boolean {
-    const wasBrowser = this.#source === "browser" || this.#ownerId !== null;
+  #evictBrowserOwner(reason: Exclude<CameraStoppedReason, "shutdown">): void {
     if (this.#ownerId !== null) {
       const oldOwner = this.#ownerId;
       this.#ownerId = null;
@@ -501,7 +886,6 @@ export class CameraFeedEngine {
       this.#clearStreamingTimer();
       this.#queue.clearWaitingFrame();
     }
-    return wasBrowser;
   }
 
   #scheduleStreamingStaleCheck(delayMs: number): void {
@@ -534,7 +918,13 @@ export class CameraFeedEngine {
   }
 
   async #ensurePlaceholderFile(): Promise<string> {
+    if (this.#disposed) {
+      throw new CameraEngineError("unavailable", "camera feed engine was disposed");
+    }
     if (this.#queue.hasPriorDispose()) await this.#queue.waitBeforeIo();
+    if (this.#disposed) {
+      throw new CameraEngineError("unavailable", "camera feed engine was disposed");
+    }
     const root = this.#feedRoot();
     const path = cameraPlaceholderPath(this.serial, root);
     if (hasControlCharacters(path)) {
@@ -543,6 +933,9 @@ export class CameraFeedEngine {
     try {
       await access(path);
     } catch {
+      if (this.#disposed) {
+        throw new CameraEngineError("unavailable", "camera feed engine was disposed");
+      }
       await writeFileAtomic(path, root, this.#placeholderPng());
     }
     return path;
@@ -555,6 +948,7 @@ export class CameraFeedEngine {
     bypassCapacity?: boolean;
     beforeCommit?: () => void;
     prepareSceneMode: () => Promise<string>;
+    onSuccess?: () => Promise<void>;
   }): Promise<CameraEngineState> {
     return new Promise<CameraEngineState>((resolve, reject) => {
       const rejectAndSync = (error: unknown) => {
@@ -566,10 +960,29 @@ export class CameraFeedEngine {
       const op: SourceOperation = {
         rejectOnDispose: rejectAndSync,
         run: async () => {
+          const precedingWasBrowser = this.#source === "browser";
+          const failAndMaybeFallback = async (failure: unknown) => {
+            let emitted = false;
+            // @ref LLP 0008#reload-queue — after a failed source change from browser, send one placeholder reload so the app does not keep a frozen frame
+            if (
+              precedingWasBrowser &&
+              params.targetSource !== "placeholder" &&
+              !this.#disposed &&
+              !this.#unimplemented &&
+              this.#ownerId === null
+            ) {
+              emitted = await this.#sendBrowserFallbackPlaceholder();
+            }
+            if (!emitted && params.evictedOwner && !this.#disposed && !this.#unimplemented) {
+              this.#emitStateChange();
+            }
+            reject(failure);
+          };
+
           try {
             params.beforeCommit?.();
           } catch (error) {
-            rejectAndSync(error);
+            await failAndMaybeFallback(error);
             return;
           }
 
@@ -577,7 +990,7 @@ export class CameraFeedEngine {
           try {
             sceneMode = await params.prepareSceneMode();
           } catch (error) {
-            rejectAndSync(
+            await failAndMaybeFallback(
               error instanceof CameraEngineError
                 ? error
                 : new CameraEngineError(
@@ -591,7 +1004,7 @@ export class CameraFeedEngine {
           try {
             params.beforeCommit?.();
           } catch (error) {
-            rejectAndSync(error);
+            await failAndMaybeFallback(error);
             return;
           }
 
@@ -599,7 +1012,7 @@ export class CameraFeedEngine {
           try {
             iniText = buildEnvironmentIni(sceneMode);
           } catch (error) {
-            rejectAndSync(error);
+            await failAndMaybeFallback(error);
             return;
           }
 
@@ -630,18 +1043,29 @@ export class CameraFeedEngine {
               );
               return;
             }
-            rejectAndSync(
+            const failure =
               error instanceof CameraEngineError
                 ? error
                 : new CameraEngineError(
                     "reload-failed",
                     `camera reload failed: ${error instanceof Error ? error.message : String(error)}`,
-                  ),
-            );
+                  );
+            await failAndMaybeFallback(failure);
             return;
           }
 
           this.#slotWriter.clearActive();
+          if (params.onSuccess) {
+            await params.onSuccess();
+          } else {
+            this.#activeSceneImagePath =
+              params.targetSource === "image" ? this.#storedImagePath : null;
+            await this.#flushRetiredImages(this.#activeSceneImagePath);
+          }
+          if (this.#disposed) {
+            reject(new CameraEngineError("unavailable", "camera feed engine was disposed"));
+            return;
+          }
           if (this.#ownerId === null) {
             this.#source = params.targetSource;
             this.#webcamId = params.webcamId;
@@ -654,6 +1078,32 @@ export class CameraFeedEngine {
       };
       this.#queue.enqueueSource(op, { bypassCapacity: params.bypassCapacity });
     });
+  }
+
+  async #sendBrowserFallbackPlaceholder(): Promise<boolean> {
+    try {
+      const placeholderPath = await this.#ensurePlaceholderFile();
+      const ok = await this.#queue.sendReload(buildEnvironmentIni(`imagefile:${placeholderPath}`));
+      if (ok && !this.#disposed) {
+        this.#slotWriter.clearActive();
+        this.#activeSceneImagePath = null;
+        await this.#flushRetiredImages();
+        if (!this.#disposed && this.#ownerId === null) {
+          this.#source = "placeholder";
+          this.#webcamId = null;
+          this.#lastFrameAppliedAt = null;
+          this.#clearStreamingTimer();
+          this.#emitStateChange();
+          return true;
+        }
+      }
+    } catch (error) {
+      if (isUnimplementedGrpcError(error)) {
+        this.#handleUnimplemented();
+        return true;
+      }
+    }
+    return false;
   }
 
   async #runLiveFrameReload(frame: LiveFrame): Promise<void> {
@@ -695,7 +1145,11 @@ export class CameraFeedEngine {
         return;
       }
       this.#slotWriter.markActive(written.slotIndex);
-      if (this.#source === "browser" && this.#ownerId === frame.ownerId) {
+      this.#activeSceneImagePath = null;
+      if (this.#retiredImagePaths.size > 0) {
+        await this.#flushRetiredImages();
+      }
+      if (!this.#disposed && this.#source === "browser" && this.#ownerId === frame.ownerId) {
         const wasStreaming = this.isStreaming() || this.#streamingTimer !== null;
         this.#lastFrameAppliedAt = this.#clock.now();
         this.#scheduleStreamingStaleCheck(CAMERA_STREAMING_STALE_MS);

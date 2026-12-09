@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import http2, { type Http2Server, type ServerHttp2Stream } from "node:http2";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,20 +8,28 @@ import {
   CameraEngineError,
   CameraFeedEngine,
   cameraLiveSlotPath,
+  cameraPlaceholderPath,
   isValidJpegFrame,
   isValidWebcamIdSyntax,
   MAX_CAMERA_WS_FRAME_BYTES,
   parseEmulatorWebcamList,
   parseIniValues,
   placeholderCameraImage,
+  removeEngineFiles,
   type CameraEngineClock,
   type CameraEngineState,
   type CameraErrorCode,
   type CameraStoppedReason,
+  type HostWebcam,
 } from "../src/camera.ts";
 import { LiveSlotWriter } from "../src/camera-feed-files.ts";
 import { CameraReloadQueue, MAX_PENDING_SOURCE_OPS } from "../src/camera-reload-queue.ts";
-import { EmulatorGrpcClient, GRPC_STATUS_UNIMPLEMENTED } from "../src/emulator-grpc.ts";
+import {
+  EmulatorGrpcClient,
+  EmulatorGrpcError,
+  GRPC_STATUS_UNIMPLEMENTED,
+} from "../src/emulator-grpc.ts";
+import { solidPng } from "./fixtures/png.ts";
 
 const SERIAL = "emulator-5554";
 const TEST_TOKEN = "test-grpc-token";
@@ -498,6 +506,71 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
     }
   });
 
+  test("source changes run in FIFO order, evict browser owner immediately, drop waiting frames, and are not rate-limited", async () => {
+    const clock = new FakeClock();
+    const stopped: Array<{ ownerId: string; reason: CameraStoppedReason }> = [];
+    const firstFrameStarted = deferred<void>();
+    const releaseFirstFrame = deferred<void>();
+
+    grpcServer.setHandler(async (_req, index) => {
+      if (index === 0) {
+        firstFrameStarted.resolve();
+        await releaseFirstFrame.promise;
+      }
+      return { kind: "ok", success: true };
+    });
+
+    const { engine } = createEngine({
+      clock,
+      listeners: {
+        onOwnerStopped: (ownerId, reason) => stopped.push({ ownerId, reason }),
+      },
+    });
+    try {
+      const videoPath = join(feedDir, "sample.mp4");
+      engine.setVideoPath(videoPath);
+
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("in-flight"));
+      await firstFrameStarted.promise;
+
+      // Queue a waiting frame while frame 0 is in flight.
+      engine.submitFrame("sock-1", fakeJpeg("dropped-waiting"));
+
+      // Queue three source changes back-to-back at t=0 (well within 1/15s of frame 0).
+      const toVideo = engine.selectSource({ kind: "video" });
+      const toWebcam = engine.selectSource({ kind: "webcam", id: "0x124000046d08e5" });
+      const toPlaceholder = engine.stop();
+
+      // Let acceptance microtasks run while frame 0 is STILL held in flight.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Owner is evicted immediately BEFORE the reload finishes!
+      expect(stopped).toEqual([{ ownerId: "sock-1", reason: "replaced" }]);
+      // Any late frame from sock-1 is immediately rejected as not-owner.
+      expect(() => engine.submitFrame("sock-1", fakeJpeg("late"))).toThrow(CameraEngineError);
+
+      releaseFirstFrame.resolve();
+      await Promise.all([toVideo, toWebcam, toPlaceholder]);
+
+      // Order: in-flight frame -> video -> webcam -> placeholder (waiting frame dropped, no rate delay!).
+      expect(clock.now()).toBe(0);
+      expect(grpcServer.maxConcurrent).toBe(1);
+      expect(grpcServer.reloads.map((r) => r.config)).toEqual([
+        `version = 1\nscene.mode = imagefile:${cameraLiveSlotPath(SERIAL, 0, feedDir)}\n`,
+        `version = 1\nscene.mode = videofile:${videoPath}\n`,
+        "version = 1\nscene.mode = webcam:0x124000046d08e5\n",
+        `version = 1\nscene.mode = imagefile:${cameraPlaceholderPath(SERIAL, feedDir)}\n`,
+      ]);
+      expect(engine.getState()).toMatchObject({
+        source: "placeholder",
+        webcamId: null,
+        ownerId: null,
+      });
+    } finally {
+      await engine.dispose();
+    }
+  });
+
   test("caps live-frame reloads at 15 per second with injectable clock while letting latest frame win", async () => {
     const clock = new FakeClock();
     const { engine } = createEngine({ clock, maxLiveFps: 15 });
@@ -543,9 +616,11 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
       expect(grpcServer.reloads).toHaveLength(0);
 
       // Source changes STILL run while inUse === false!
-      await engine.selectSource({ kind: "placeholder" });
+      await engine.selectSource({ kind: "webcam", id: "0x124000046d08e5" });
       expect(grpcServer.reloads).toHaveLength(1);
-      expect(grpcServer.reloads[0]!.config).toContain("placeholder.png");
+      expect(grpcServer.reloads[0]!.config).toBe(
+        "version = 1\nscene.mode = webcam:0x124000046d08e5\n",
+      );
 
       // Start browser again while inUse === false, submit two frames -> latest held.
       await engine.start("sock-1");
@@ -572,6 +647,65 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
       expect(Uint8Array.from(grpcServer.reloads[2]!.fileBytesAtReload!)).toEqual(
         fakeJpeg("null-ok"),
       );
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("failed live-frame reload reports reload-failed to owner and continues; failed source reload from browser sends placeholder fallback", async () => {
+    const clock = new FakeClock();
+    const errors: Array<{ ownerId: string; code: CameraErrorCode; message: string }> = [];
+    const stopped: Array<{ ownerId: string; reason: CameraStoppedReason }> = [];
+
+    grpcServer.setHandler(async (_req, index) => {
+      // 0: frame-1 succeeds, 1: frame-2 fails, 2: frame-3 succeeds, 3: video fails, 4: placeholder fallback succeeds
+      if (index === 1 || index === 3) return { kind: "ok", success: false };
+      return { kind: "ok", success: true };
+    });
+
+    const { engine } = createEngine({
+      clock,
+      listeners: {
+        onOwnerError: (ownerId, code, message) => errors.push({ ownerId, code, message }),
+        onOwnerStopped: (ownerId, reason) => stopped.push({ ownerId, reason }),
+      },
+    });
+    try {
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("frame-1"));
+      await engine.whenIdle();
+
+      clock.advance(70);
+      engine.submitFrame("sock-1", fakeJpeg("frame-2-fails"));
+      await engine.whenIdle();
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ ownerId: "sock-1", code: "reload-failed" });
+      expect(engine.getState().ownerId).toBe("sock-1");
+
+      // Engine continues with next frame after a failed live reload.
+      clock.advance(70);
+      engine.submitFrame("sock-1", fakeJpeg("frame-3-recovers"));
+      await engine.whenIdle();
+      expect(grpcServer.reloads).toHaveLength(3);
+      expect(engine.getState().ownerId).toBe("sock-1");
+
+      // Source reload from browser fails -> requester gets reload-failed, owner stays evicted,
+      // and engine sends one placeholder fallback reload so no frozen browser frame remains.
+      engine.setVideoPath(join(feedDir, "bad.mp4"));
+      await expect(engine.selectSource({ kind: "video" })).rejects.toMatchObject({
+        code: "reload-failed",
+        status: 502,
+      });
+      expect(stopped).toEqual([{ ownerId: "sock-1", reason: "replaced" }]);
+      expect(grpcServer.reloads).toHaveLength(5);
+      expect(grpcServer.reloads[4]!.config).toBe(
+        `version = 1\nscene.mode = imagefile:${cameraPlaceholderPath(SERIAL, feedDir)}\n`,
+      );
+      expect(engine.getState()).toMatchObject({
+        source: "placeholder",
+        ownerId: null,
+        streaming: false,
+      });
     } finally {
       await engine.dispose();
     }
@@ -782,7 +916,6 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
     const { engine } = createEngine({
       openGrpcClient: async () => ({
         reloadEnvironment: async () => {
-          const { EmulatorGrpcError } = await import("../src/emulator-grpc.ts");
           throw new EmulatorGrpcError("reloadEnvironment", String(GRPC_STATUS_UNIMPLEMENTED), "no");
         },
         close: () => {
@@ -868,6 +1001,819 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
       }
       expect(caught).toBeInstanceOf(CameraEngineError);
       expect((caught as CameraEngineError).code).toBe("bad-frame");
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("validates webcam IDs against host list and rejects webcam0 alias, empty, newline injection, and discovery failure", async () => {
+    let webcams: HostWebcam[] = [{ id: "0x124000046d08e5", name: "USB Cam" }];
+    let shouldFailDiscovery = false;
+    const { engine } = createEngine({
+      listWebcams: async () => {
+        if (shouldFailDiscovery) throw new Error("emulator binary missing");
+        return webcams;
+      },
+    });
+    try {
+      await expect(engine.selectSource({ kind: "webcam", id: "" })).rejects.toMatchObject({
+        code: "unknown-webcam",
+      });
+      await expect(engine.selectSource({ kind: "webcam", id: "webcam0" })).rejects.toMatchObject({
+        code: "unknown-webcam",
+      });
+      await expect(
+        engine.selectSource({ kind: "webcam", id: "0x124000046d08e5\nscene.mode = color:#ff0000" }),
+      ).rejects.toMatchObject({ code: "unknown-webcam" });
+      await expect(
+        engine.selectSource({ kind: "webcam", id: "not-in-list" }),
+      ).rejects.toMatchObject({ code: "unknown-webcam" });
+
+      // Valid host ID succeeds.
+      const state = await engine.selectSource({ kind: "webcam", id: "0x124000046d08e5" });
+      expect(state).toMatchObject({ source: "webcam", webcamId: "0x124000046d08e5" });
+      expect(grpcServer.reloads.at(-1)?.config).toBe(
+        "version = 1\nscene.mode = webcam:0x124000046d08e5\n",
+      );
+
+      // Discovery failure returns unavailable (502).
+      shouldFailDiscovery = true;
+      await expect(
+        engine.selectSource({ kind: "webcam", id: "0x124000046d08e5" }),
+      ).rejects.toMatchObject({ code: "unavailable", status: 502 });
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("supports video source (no-video when unset, videofile reload when set, refuses control chars)", async () => {
+    const { engine } = createEngine();
+    try {
+      await expect(engine.selectSource({ kind: "video" })).rejects.toMatchObject({
+        code: "no-video",
+        status: 409,
+      });
+
+      expect(() => engine.setVideoPath("/tmp/bad\nline.mp4")).toThrow(CameraEngineError);
+
+      const videoPath = join(feedDir, "clip-1.mp4");
+      engine.setVideoPath(videoPath);
+      const state = await engine.selectSource({ kind: "video" });
+      expect(state).toMatchObject({ source: "video", storedVideoPath: videoPath });
+      expect(grpcServer.reloads.at(-1)?.config).toBe(
+        `version = 1\nscene.mode = videofile:${videoPath}\n`,
+      );
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("environment-mode still-image path gives each upload a unique path, deletes old image after reload, and handles DELETE per source", async () => {
+    const { engine } = createEngine();
+    try {
+      await expect(engine.selectSource({ kind: "image" })).rejects.toMatchObject({
+        code: "no-image",
+      });
+
+      const png1 = solidPng(32, 24, [255, 0, 0]);
+      const png2 = solidPng(32, 24, [0, 0, 255]);
+
+      const first = await engine.setStillImage(png1);
+      expect(first.state.source).toBe("image");
+      expect(await stat(first.path)).toBeDefined();
+
+      // Second upload gets a different path so emulator does not treat it as a no-op (rule 3).
+      const second = await engine.setStillImage(png2);
+      expect(second.path).not.toBe(first.path);
+      expect(await stat(second.path)).toBeDefined();
+      // First file was cleaned up after the replacement reload returned.
+      await expect(stat(first.path)).rejects.toThrow();
+
+      // DELETE while source is webcam clears stored image WITHOUT changing webcam source.
+      await engine.selectSource({ kind: "webcam", id: "0x124000046d08e5" });
+      const reloadsBeforeClear = grpcServer.reloads.length;
+      const clearedOnWebcam = await engine.clearStillImage();
+      expect(clearedOnWebcam.source).toBe("webcam");
+      expect(clearedOnWebcam.storedImagePath).toBeNull();
+      expect(grpcServer.reloads.length).toBe(reloadsBeforeClear);
+      await expect(stat(second.path)).rejects.toThrow();
+
+      // Upload again, then DELETE while source is image -> reloads to placeholder.
+      const third = await engine.setStillImage(png1);
+      const clearedOnImage = await engine.clearStillImage();
+      expect(clearedOnImage.source).toBe("placeholder");
+      expect(clearedOnImage.storedImagePath).toBeNull();
+      expect(grpcServer.reloads.at(-1)?.config).toBe(
+        `version = 1\nscene.mode = imagefile:${cameraPlaceholderPath(SERIAL, feedDir)}\n`,
+      );
+      await expect(stat(third.path)).rejects.toThrow();
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("reports emulator-restart-required vs live-unsupported when emulator is not in environment mode", async () => {
+    const restartEngine = new CameraFeedEngine({
+      serial: SERIAL,
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      readMode: async () => "imagefile",
+      isVersionSupported: async () => true,
+    });
+    await expect(restartEngine.start("sock-1")).rejects.toMatchObject({
+      code: "emulator-restart-required",
+      status: 409,
+    });
+    await expect(restartEngine.selectSource({ kind: "placeholder" })).rejects.toMatchObject({
+      code: "emulator-restart-required",
+      status: 409,
+    });
+    await restartEngine.dispose();
+
+    const oldEngine = new CameraFeedEngine({
+      serial: SERIAL,
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      readMode: async () => "imagefile",
+      isVersionSupported: async () => false,
+    });
+    await expect(oldEngine.start("sock-1")).rejects.toMatchObject({
+      code: "live-unsupported",
+      status: 409,
+    });
+    await oldEngine.dispose();
+  });
+});
+
+describe("CameraFeedEngine adversarial cases", () => {
+  test("a source change accepted mid-burst lets the in-flight frame finish, then no frame reload follows the source reload", async () => {
+    const clock = new FakeClock();
+    const stopped: Array<{ ownerId: string; reason: CameraStoppedReason }> = [];
+    const frameEntered = deferred<void>();
+    const releaseFrame = deferred<void>();
+    grpcServer.setHandler(async (_req, index) => {
+      if (index === 0) {
+        frameEntered.resolve();
+        await releaseFrame.promise;
+      }
+      return { kind: "ok", success: true };
+    });
+    const { engine } = createEngine({
+      clock,
+      listeners: { onOwnerStopped: (ownerId, reason) => stopped.push({ ownerId, reason }) },
+    });
+    try {
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("burst-0"));
+      await frameEntered.promise;
+      for (let i = 1; i <= 20; i++) engine.submitFrame("sock-1", fakeJpeg(`burst-${i}`));
+
+      const switched = engine.selectSource({ kind: "placeholder" });
+      // Acceptance is async (mode/version checks); wait until the owner is evicted.
+      while (stopped.length === 0) await Bun.sleep(1);
+      expect(stopped).toEqual([{ ownerId: "sock-1", reason: "stopped" }]);
+
+      // The evicted owner can no longer queue frames, even before the source reload runs.
+      expect(() => engine.submitFrame("sock-1", fakeJpeg("late"))).toThrow(
+        expect.objectContaining({ code: "not-owner" }),
+      );
+
+      releaseFrame.resolve();
+      const state = await switched;
+      clock.advance(1_000);
+      await engine.whenIdle();
+
+      expect(state.source).toBe("placeholder");
+      expect(grpcServer.maxConcurrent).toBe(1);
+      expect(grpcServer.reloads).toHaveLength(2);
+      expect(Uint8Array.from(grpcServer.reloads[0]!.fileBytesAtReload!)).toEqual(
+        fakeJpeg("burst-0"),
+      );
+      expect(grpcServer.reloads[1]!.config).toBe(
+        `version = 1\nscene.mode = imagefile:${cameraPlaceholderPath(SERIAL, feedDir)}\n`,
+      );
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("a burst of 100 frames at 60 fps starts at most 15 live reloads per second, spaced at least 1/15 s apart, latest frame each time", async () => {
+    const clock = new FakeClock();
+    // whenIdle() resolves only after a started reload returns, and the clock moves only
+    // between whenIdle() calls. The step is 1/4 of the 1/15 s interval, so the rate timer
+    // fires on a step boundary and a new reload started at the clock value of that step.
+    // The extra 1e-9 ms keeps float rounding from moving a timer to the next step.
+    const step = 1_000 / 60 + 1e-9;
+    const startedAt: number[] = [];
+    const recordStarts = () => {
+      while (startedAt.length < grpcServer.reloads.length) startedAt.push(clock.now());
+    };
+    const { engine } = createEngine({ clock });
+    try {
+      await engine.start("sock-1");
+      for (let i = 0; i < 100; i++) {
+        engine.submitFrame("sock-1", fakeJpeg(`b-${i}`));
+        await engine.whenIdle();
+        recordStarts();
+        clock.advance(step);
+        await engine.whenIdle();
+        recordStarts();
+      }
+      // At most 15 starts fit in any 1 s window.
+      const inFirstSecond = startedAt.filter((at) => at < 1_000);
+      expect(inFirstSecond.length).toBeLessThanOrEqual(15);
+      expect(inFirstSecond.length).toBeGreaterThanOrEqual(14);
+      for (let i = 1; i < startedAt.length; i++) {
+        expect(startedAt[i]! - startedAt[i - 1]!).toBeGreaterThanOrEqual(1_000 / 15 - 1e-3);
+      }
+      for (let i = 15; i < startedAt.length; i++) {
+        expect(startedAt[i]! - startedAt[i - 15]!).toBeGreaterThanOrEqual(1_000 - 1e-3);
+      }
+      // Each reload carried the newest frame available at its start, so the frames strictly increase.
+      const tags = grpcServer.reloads.map((r) =>
+        Number(Buffer.from(r.fileBytesAtReload!.subarray(4, -2)).toString("utf8").slice(2)),
+      );
+      expect(tags).toEqual([...tags].sort((a, b) => a - b));
+      expect(new Set(tags).size).toBe(tags.length);
+      expect(tags.at(-1)).toBe(99);
+
+      // A source change during the same burst is not rate-limited.
+      engine.submitFrame("sock-1", fakeJpeg("b-100"));
+      const before = grpcServer.reloads.length;
+      await engine.selectSource({ kind: "placeholder" });
+      expect(grpcServer.reloads.length).toBe(before + 1);
+      expect(grpcServer.reloads.at(-1)!.config).toContain("placeholder.png");
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("reload failures mid-burst (success:false, then INTERNAL) report reload-failed, keep one session, and later frames still apply", async () => {
+    const clock = new FakeClock();
+    const errors: CameraErrorCode[] = [];
+    grpcServer.setHandler((_req, index) => {
+      if (index === 1) return { kind: "ok", success: false };
+      if (index === 2) return { kind: "grpc-status", status: 13, message: "internal" };
+      return { kind: "ok", success: true };
+    });
+    const { engine, getOpenClientCalls } = createEngine({
+      clock,
+      listeners: { onOwnerError: (_ownerId, code) => errors.push(code) },
+    });
+    try {
+      await engine.start("sock-1");
+      for (let i = 0; i < 5; i++) {
+        engine.submitFrame("sock-1", fakeJpeg(`m-${i}`));
+        await engine.whenIdle();
+        clock.advance(70);
+        await engine.whenIdle();
+      }
+      expect(errors).toEqual(["reload-failed", "reload-failed"]);
+      expect(grpcServer.reloads).toHaveLength(5);
+      expect(engine.getState()).toMatchObject({
+        source: "browser",
+        ownerId: "sock-1",
+        liveSupported: true,
+      });
+      // gRPC status errors are not transport errors, so the client and session stay.
+      expect(getOpenClientCalls()).toBe(1);
+      expect(grpcServer.sessionCount).toBe(1);
+      expect(Uint8Array.from(grpcServer.reloads[4]!.fileBytesAtReload!)).toEqual(fakeJpeg("m-4"));
+      // Five reloads rotate through three slots, so no two consecutive reloads share a path.
+      const configs = grpcServer.reloads.map((r) => r.config);
+      for (let i = 1; i < configs.length; i++) expect(configs[i]).not.toBe(configs[i - 1]);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("inUse flapping: false holds only the latest frame, true sends it once, false again pauses, null applies", async () => {
+    const clock = new FakeClock();
+    let inUse: boolean | null = true;
+    const { engine } = createEngine({ clock, getInUse: () => inUse });
+    try {
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("t-0"));
+      await engine.whenIdle();
+      expect(grpcServer.reloads).toHaveLength(1);
+
+      for (let round = 0; round < 5; round++) {
+        inUse = false;
+        engine.notifyInUseChange();
+        clock.advance(100);
+        engine.submitFrame("sock-1", fakeJpeg(`f-${round}-a`));
+        engine.submitFrame("sock-1", fakeJpeg(`f-${round}-b`));
+        await engine.whenIdle();
+        clock.advance(500);
+        await engine.whenIdle();
+        expect(grpcServer.reloads).toHaveLength(1 + round);
+
+        inUse = true;
+        engine.notifyInUseChange();
+        engine.notifyInUseChange();
+        await engine.whenIdle();
+        expect(grpcServer.reloads).toHaveLength(2 + round);
+        expect(Uint8Array.from(grpcServer.reloads.at(-1)!.fileBytesAtReload!)).toEqual(
+          fakeJpeg(`f-${round}-b`),
+        );
+      }
+
+      // No duplicate send when inUse stays true and no new frame arrives.
+      clock.advance(1_000);
+      engine.notifyInUseChange();
+      await engine.whenIdle();
+      expect(grpcServer.reloads).toHaveLength(6);
+
+      inUse = null;
+      clock.advance(100);
+      engine.submitFrame("sock-1", fakeJpeg("unknown"));
+      await engine.whenIdle();
+      expect(grpcServer.reloads).toHaveLength(7);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("a bad frame (bytes after EOI) is refused and does not replace the valid waiting frame", async () => {
+    const clock = new FakeClock();
+    const { engine } = createEngine({ clock });
+    try {
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("first"));
+      await engine.whenIdle();
+      // The next frame waits on the 1/15 s cap.
+      engine.submitFrame("sock-1", fakeJpeg("good-waiting"));
+      const trailing = Uint8Array.from([...fakeJpeg("trailing"), 0x00]);
+      expect(() => engine.submitFrame("sock-1", trailing)).toThrow(
+        expect.objectContaining({ code: "bad-frame" }),
+      );
+      const cutAfterEoiMarkerByte = Uint8Array.from([0xff, 0xd8, 0x01, 0xff]);
+      expect(() => engine.submitFrame("sock-1", cutAfterEoiMarkerByte)).toThrow(
+        expect.objectContaining({ code: "bad-frame" }),
+      );
+      clock.advance(100);
+      await engine.whenIdle();
+      expect(grpcServer.reloads).toHaveLength(2);
+      expect(Uint8Array.from(grpcServer.reloads[1]!.fileBytesAtReload!)).toEqual(
+        fakeJpeg("good-waiting"),
+      );
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("a webcam ID with a newline or control character is refused before discovery, even if the host list contains it", async () => {
+    const injected = "cam\nscene.mode = imagefile:/etc/passwd";
+    let listCalls = 0;
+    const { engine } = createEngine({
+      listWebcams: async () => {
+        listCalls++;
+        return [
+          { id: injected, name: "evil" },
+          { id: "cam\u0000x", name: "nul" },
+          { id: "real-cam", name: "Real" },
+        ];
+      },
+    });
+    try {
+      for (const id of [injected, "cam\u0000x", "cam\rx", "real-cam\n", "", "webcam0", "real"]) {
+        await expect(engine.selectSource({ kind: "webcam", id })).rejects.toMatchObject({
+          code: "unknown-webcam",
+        });
+      }
+      expect(grpcServer.reloads).toHaveLength(0);
+      // Only the syntactically valid IDs ("webcam0", "real") reached the host list check.
+      expect(listCalls).toBe(2);
+      const state = await engine.selectSource({ kind: "webcam", id: "real-cam" });
+      expect(state).toMatchObject({ source: "webcam", webcamId: "real-cam" });
+      expect(grpcServer.reloads.map((r) => r.config)).toEqual([
+        "version = 1\nscene.mode = webcam:real-cam\n",
+      ]);
+    } finally {
+      await engine.dispose();
+    }
+  });
+});
+
+describe("CameraFeedEngine review regression tests", () => {
+  test("clearStillImage after start() keeps the stored image on disk until the next successful reload replaces it (rule 3)", async () => {
+    const clock = new FakeClock();
+    let inUse: boolean | null = false;
+    let failNextReload = false;
+    grpcServer.setHandler(() =>
+      failNextReload ? { kind: "ok", success: false } : { kind: "ok", success: true },
+    );
+    const { engine } = createEngine({ clock, getInUse: () => inUse });
+    try {
+      const uploaded = await engine.setStillImage(solidPng(8, 8, [200, 10, 10]));
+      expect(await Bun.file(uploaded.path).exists()).toBe(true);
+
+      // Browser claims feed, but sends no reload yet; emulator still shows uploaded.path.
+      await engine.start("sock-1");
+      await engine.clearStillImage();
+      expect(engine.getStoredImagePath()).toBeNull();
+      // File must stay on disk while no replacement reload has succeeded.
+      expect(await Bun.file(uploaded.path).exists()).toBe(true);
+
+      // Frame queued while inUse === false does not reload, so file must still stay.
+      engine.submitFrame("sock-1", fakeJpeg("paused-frame"));
+      await engine.whenIdle();
+      expect(await Bun.file(uploaded.path).exists()).toBe(true);
+
+      // A failed reload keeps the previous scene on the emulator, so file must still stay.
+      failNextReload = true;
+      inUse = true;
+      engine.notifyInUseChange();
+      await engine.whenIdle();
+      expect(await Bun.file(uploaded.path).exists()).toBe(true);
+
+      // Once a live frame reload succeeds, the retired image file is removed.
+      failNextReload = false;
+      clock.advance(100);
+      engine.submitFrame("sock-1", fakeJpeg("applied-frame"));
+      await engine.whenIdle();
+      expect(await Bun.file(uploaded.path).exists()).toBe(false);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("clearStillImage after start() removes the retired image when stop() placeholder reload succeeds", async () => {
+    const { engine } = createEngine();
+    try {
+      const uploaded = await engine.setStillImage(solidPng(8, 8, [10, 200, 10]));
+      await engine.start("sock-1");
+      await engine.clearStillImage();
+      expect(await Bun.file(uploaded.path).exists()).toBe(true);
+
+      await engine.stop();
+      expect(await Bun.file(uploaded.path).exists()).toBe(false);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("live slots use fixed temp names cleaned by removeEngineFiles and recover if feedDir is deleted", async () => {
+    const fixedTmp = `${cameraLiveSlotPath(SERIAL, 0, feedDir)}.tmp`;
+    await writeFile(fixedTmp, "stale");
+    await removeEngineFiles(SERIAL, feedDir);
+    expect(await Bun.file(fixedTmp).exists()).toBe(false);
+
+    const clock = new FakeClock();
+    const { engine } = createEngine({ clock });
+    try {
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("frame-a"));
+      await engine.whenIdle();
+      expect((await readdir(feedDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+      // Removing feedDir between frames still recovers cleanly on the next live frame.
+      await rm(feedDir, { recursive: true, force: true });
+      clock.advance(100);
+      engine.submitFrame("sock-1", fakeJpeg("frame-b"));
+      await engine.whenIdle();
+      expect(Uint8Array.from(grpcServer.reloads.at(-1)!.fileBytesAtReload!)).toEqual(
+        fakeJpeg("frame-b"),
+      );
+      expect((await readdir(feedDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("rejects webcam discovery and cleans up staged upload when UNIMPLEMENTED arrives mid-operation", async () => {
+    // Part 1: UNIMPLEMENTED during async webcam discovery rejects promptly without hanging.
+    let releaseReload1: (() => void) | null = null;
+    let releaseWebcams: (() => void) | null = null;
+    grpcServer.setHandler(
+      () =>
+        new Promise((resolve) => {
+          releaseReload1 = () =>
+            resolve({
+              kind: "grpc-status",
+              status: GRPC_STATUS_UNIMPLEMENTED,
+              message: "VirtualSceneService not implemented",
+            });
+        }),
+    );
+    const { engine: engine1 } = createEngine({
+      listWebcams: async () => {
+        await new Promise<void>((resolve) => {
+          releaseWebcams = resolve;
+        });
+        return [{ id: "0x124000046d08e5", name: "USB Cam" }];
+      },
+    });
+    try {
+      await engine1.start("sock-1");
+      engine1.submitFrame("sock-1", fakeJpeg("unimpl-during-webcam"));
+      for (let i = 0; i < 50 && !releaseReload1; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(releaseReload1).not.toBeNull();
+
+      const webcamPromise = engine1.selectSource({ kind: "webcam", id: "0x124000046d08e5" });
+      for (let i = 0; i < 50 && !releaseWebcams; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(releaseWebcams).not.toBeNull();
+
+      releaseReload1!();
+      await engine1.whenIdle();
+      expect(engine1.isUnimplemented()).toBe(true);
+
+      releaseWebcams!();
+      const outcome = await Promise.race([
+        webcamPromise.then(
+          () => "resolved" as const,
+          (error) => error,
+        ),
+        new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 500)),
+      ]);
+      expect(outcome).toBeInstanceOf(CameraEngineError);
+      expect((outcome as CameraEngineError).code).toBe("live-unsupported");
+    } finally {
+      await engine1.dispose();
+    }
+
+    // Part 2: UNIMPLEMENTED during setStillImage file write rejects promptly and removes staged PNG.
+    let releaseReload2: (() => void) | null = null;
+    let triggerOnFeedRoot = false;
+    const engine2 = new CameraFeedEngine({
+      serial: SERIAL,
+      feedRoot: () => {
+        if (triggerOnFeedRoot && releaseReload2) {
+          triggerOnFeedRoot = false;
+          releaseReload2();
+        }
+        return feedDir;
+      },
+      placeholderPng: () => placeholderCameraImage().png,
+      openGrpcClient: async () => ({
+        reloadEnvironment: () =>
+          new Promise<boolean>((_resolve, reject) => {
+            releaseReload2 = () =>
+              reject(
+                new EmulatorGrpcError(
+                  "reloadEnvironment",
+                  String(GRPC_STATUS_UNIMPLEMENTED),
+                  "VirtualSceneService not implemented",
+                ),
+              );
+          }),
+        close: () => {},
+      }),
+    });
+    try {
+      await engine2.start("sock-1");
+      engine2.submitFrame("sock-1", fakeJpeg("unimpl-during-upload"));
+      for (let i = 0; i < 50 && !releaseReload2; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(releaseReload2).not.toBeNull();
+
+      triggerOnFeedRoot = true;
+      const uploadPromise = engine2.setStillImage(solidPng(16, 16, [1, 2, 3]));
+      const outcome = await Promise.race([
+        uploadPromise.then(
+          () => "resolved" as const,
+          (error) => error,
+        ),
+        new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 500)),
+      ]);
+      expect(outcome).toBeInstanceOf(CameraEngineError);
+      expect((outcome as CameraEngineError).code).toBe("live-unsupported");
+      expect(engine2.getStoredImagePath()).toBeNull();
+      const leftovers = (await readdir(feedDir)).filter((name) => name.includes("-image-"));
+      expect(leftovers).toEqual([]);
+    } finally {
+      await engine2.dispose();
+    }
+  });
+
+  test("failed second switch queued behind a browser frame keeps the working first source instead of falling back to placeholder", async () => {
+    let releaseFrame: (() => void) | null = null;
+    grpcServer.setHandler(async (_req, index) => {
+      if (index === 0) {
+        await new Promise<void>((resolve) => {
+          releaseFrame = resolve;
+        });
+        return { kind: "ok", success: true };
+      }
+      // 1: still-image upload succeeds, 2: webcam reload fails
+      if (index === 1) return { kind: "ok", success: true };
+      return { kind: "ok", success: false };
+    });
+
+    const { engine } = createEngine();
+    try {
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("in-flight-browser"));
+      for (let i = 0; i < 50 && !releaseFrame; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(releaseFrame).not.toBeNull();
+
+      // Queue two source switches while the browser frame reload is in flight.
+      const uploadPromise = engine.setStillImage(solidPng(32, 24, [10, 200, 30]));
+      const webcamPromise = engine.selectSource({ kind: "webcam", id: "0x124000046d08e5" });
+
+      releaseFrame!();
+
+      const uploaded = await uploadPromise;
+      await expect(webcamPromise).rejects.toMatchObject({ code: "reload-failed" });
+
+      // Only 3 reloads must have been sent (browser frame, image upload, failed webcam) — NO placeholder fallback!
+      expect(grpcServer.reloads).toHaveLength(3);
+      expect(engine.getState()).toMatchObject({
+        source: "image",
+        ownerId: null,
+        storedImagePath: uploaded.path,
+      });
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("clearStillImage rejects promptly instead of hanging when placeholder preparation fails", async () => {
+    let failPlaceholder = false;
+    const { engine } = createEngine({
+      placeholderPng: () => {
+        if (failPlaceholder) throw new Error("placeholder generation failed");
+        return placeholderCameraImage().png;
+      },
+    });
+    try {
+      await engine.setStillImage(solidPng(16, 16, [50, 60, 70]));
+      expect(engine.getState().source).toBe("image");
+
+      // Remove any existing placeholder file and make regeneration throw.
+      await rm(cameraPlaceholderPath(SERIAL, feedDir), { force: true });
+      failPlaceholder = true;
+
+      const clearPromise = engine.clearStillImage();
+      const outcome = await Promise.race([
+        clearPromise.then(
+          () => "resolved" as const,
+          (error) => error,
+        ),
+        new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 500)),
+      ]);
+      expect(outcome).toBeInstanceOf(CameraEngineError);
+      expect((outcome as CameraEngineError).code).toBe("unavailable");
+      expect((outcome as CameraEngineError).message).toContain("placeholder generation failed");
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("triggers browser placeholder fallback when prepareSceneMode or beforeCommit fails after owner eviction", async () => {
+    const states: CameraEngineState[] = [];
+    const { engine } = createEngine({
+      listeners: { onStateChange: (s) => states.push(s) },
+    });
+    try {
+      const uploaded = await engine.setStillImage(solidPng(16, 16, [1, 2, 3]));
+      expect(uploaded.state.source).toBe("image");
+
+      await engine.start("sock-1");
+      const frameBlock = deferred<void>();
+      const frameReady = deferred<void>();
+      grpcServer.setHandler(async (req) => {
+        if (req.config.includes("live-0.jpg")) {
+          frameReady.resolve();
+          await frameBlock.promise;
+        }
+        return { kind: "ok", success: true };
+      });
+      engine.submitFrame("sock-1", fakeJpeg("live-before-fail"));
+      await frameReady.promise;
+
+      // Queue clearStillImage (no reload because source is browser) followed by selectSource(image):
+      // selectSource(image) passes acceptance (storedImagePath is still set), evicts owner, then clearStillImage clears storedImagePath before selectSource runs -> prepareSceneMode throws no-image!
+      const clearPromise = engine.clearStillImage();
+      const selectImagePromise = engine.selectSource({ kind: "image" });
+      frameBlock.resolve();
+
+      await clearPromise;
+      await expect(selectImagePromise).rejects.toMatchObject({ code: "no-image" });
+
+      // Engine must have fallen back to placeholder so no frozen browser frame remains.
+      expect(engine.getState().source).toBe("placeholder");
+      expect(engine.getState().ownerId).toBeNull();
+      expect(grpcServer.reloads.at(-1)?.config).toContain("placeholder.png");
+
+      // Also verify beforeCommit failure after owner eviction triggers placeholder fallback.
+      await engine.start("sock-2");
+      let commitCalls = 0;
+      await expect(
+        engine.selectSource(
+          { kind: "webcam", id: "0x124000046d08e5" },
+          {
+            beforeCommit: () => {
+              commitCalls++;
+              // 1st..3rd calls happen during acceptance; 4th happens inside op.run after eviction.
+              if (commitCalls >= 4) throw new Error("session changed mid-queue");
+            },
+          },
+        ),
+      ).rejects.toThrow("session changed mid-queue");
+      expect(engine.getState().source).toBe("placeholder");
+      expect(engine.getState().ownerId).toBeNull();
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test("dispose() aborts listWebcams via AbortSignal and clearStillImage checks disposed post-await", async () => {
+    let observedSignal: AbortSignal | undefined;
+    const listStarted = deferred<void>();
+    const { engine } = createEngine({
+      listWebcams: async (signal) => {
+        observedSignal = signal;
+        listStarted.resolve();
+        await new Promise<void>((_, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+        return [];
+      },
+    });
+
+    const webcamOutcome = engine
+      .selectSource({ kind: "webcam", id: "0x124000046d08e5" })
+      .catch((error) => error);
+    await listStarted.promise;
+    expect(observedSignal?.aborted).toBe(false);
+
+    await engine.dispose();
+    expect(observedSignal?.aborted).toBe(true);
+    const webcamError = await webcamOutcome;
+    expect(webcamError).toBeInstanceOf(CameraEngineError);
+    expect((webcamError as CameraEngineError).code).toBe("unavailable");
+  });
+
+  test("clearStillImage does not emit spurious onStateChange when no image was stored, and setVideoPath guards disposed and emits onStateChange", async () => {
+    const states: CameraEngineState[] = [];
+    const { engine } = createEngine({
+      listeners: { onStateChange: (s) => states.push(s) },
+    });
+
+    await engine.clearStillImage();
+    expect(states).toHaveLength(0);
+
+    engine.setVideoPath("/tmp/clip.mp4");
+    expect(states).toHaveLength(1);
+    expect(states[0]?.storedVideoPath).toBe("/tmp/clip.mp4");
+
+    // Same value does not emit again.
+    engine.setVideoPath("/tmp/clip.mp4");
+    expect(states).toHaveLength(1);
+
+    await engine.dispose();
+    expect(() => engine.setVideoPath("/tmp/other.mp4")).toThrow(CameraEngineError);
+  });
+
+  test("readStoredImage retries once on ENOENT during concurrent replacement, and setStillImage rejects before staging when queue is full", async () => {
+    const reloadEntered = deferred<void>();
+    const releaseReload = deferred<void>();
+    let blockFirst = true;
+    grpcServer.setHandler(async () => {
+      if (blockFirst) {
+        blockFirst = false;
+        reloadEntered.resolve();
+        await releaseReload.promise;
+      }
+      return { kind: "ok", success: true };
+    });
+
+    const { engine } = createEngine();
+    try {
+      // Fill the reload queue (1 in-flight + MAX_PENDING_SOURCE_OPS queued).
+      const inflight = engine.selectSource({ kind: "placeholder" });
+      await reloadEntered.promise;
+      const queued: Promise<unknown>[] = [];
+      for (let i = 0; i < MAX_PENDING_SOURCE_OPS; i++) {
+        queued.push(engine.selectSource({ kind: "placeholder" }));
+      }
+      const filesBefore = await readdir(feedDir);
+      await expect(engine.setStillImage(solidPng(8, 8, [1, 2, 3]))).rejects.toMatchObject({
+        code: "unavailable",
+        message: "camera reload queue is full",
+      });
+      // No PNG staged on disk for the rejected upload.
+      const filesAfter = await readdir(feedDir);
+      expect(filesAfter).toEqual(filesBefore);
+
+      releaseReload.resolve();
+      await Promise.all([inflight, ...queued]);
+
+      // Upload image 1, then replace it with image 2 after deleting image 1 out from under a stale path.
+      const png1 = solidPng(8, 8, [10, 20, 30]);
+      const png2 = solidPng(8, 8, [40, 50, 60]);
+      await engine.setStillImage(png1);
+      await engine.setStillImage(png2);
+      const bytes = await engine.readStoredImage();
+      expect(bytes).toEqual(Buffer.from(png2));
     } finally {
       await engine.dispose();
     }
@@ -1095,5 +2041,24 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
 
     expect(engine.isDisposed()).toBe(true);
     expect(clock.pendingTimers()).toBe(0);
+  });
+
+  test("readStoredImage() racing with dispose() returns null and never recreates placeholder.png", async () => {
+    const priorGate = deferred<void>();
+    const { engine } = createEngine({ priorDispose: priorGate.promise });
+
+    // Start readStoredImage while waiting on priorDispose, then dispose before priorDispose settles.
+    const racingRead = engine.readStoredImage();
+    const disposePromise = engine.dispose();
+    priorGate.resolve();
+
+    const [bytes] = await Promise.all([racingRead, disposePromise]);
+    expect(bytes).toBeNull();
+
+    // Calling readStoredImage after dispose also returns null without creating placeholder.png.
+    expect(await engine.readStoredImage()).toBeNull();
+    const placeholderPath = cameraPlaceholderPath(SERIAL, feedDir);
+    await expect(stat(placeholderPath)).rejects.toThrow();
+    expect(await readdir(feedDir)).toEqual([]);
   });
 });
