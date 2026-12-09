@@ -3,7 +3,13 @@ import { parseArgs } from "node:util";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { pickDevice } from "./adb.ts";
-import { assertCameraImage, cameraLaunchIsWired, setCameraImage } from "./camera.ts";
+import {
+  assertCameraImage,
+  cameraLaunchIsWired,
+  createCameraEngineRegistry,
+  recordEmulatorLaunchCameraState,
+  setCameraImage,
+} from "./camera.ts";
 import { listAvds, listRunningAvds, startEmulator } from "./emulator.ts";
 import { SCRCPY_DEFAULTS } from "./scrcpy.ts";
 import { isUsableSessionToken } from "./session-token.ts";
@@ -377,16 +383,23 @@ async function main() {
   }
   const encoder = requestedEncoder;
 
+  const cameraRegistry = createCameraEngineRegistry();
   let emulatorLaunch: Awaited<ReturnType<typeof startEmulator>> | null = null;
   const serial = values.avd
-    ? (emulatorLaunch = await startEmulator({
-        avd: values.avd,
-        emulatorPath: values.emulator,
-        port: values["emulator-port"] ? Number(values["emulator-port"]) : undefined,
-        restartAvd: values["restart-avd"],
-        gpu: values.gpu,
-        camera,
-      })).serial
+    ? (emulatorLaunch = await startEmulator(
+        {
+          avd: values.avd,
+          emulatorPath: values.emulator,
+          port: values["emulator-port"] ? Number(values["emulator-port"]) : undefined,
+          restartAvd: values["restart-avd"],
+          gpu: values.gpu,
+          camera,
+        },
+        {
+          disposeCamera: (targetSerial: string) => cameraRegistry.dispose(targetSerial),
+          cameraRegistry,
+        },
+      )).serial
     : await pickDevice(values.serial);
   if (camera && emulatorLaunch && !(await cameraLaunchIsWired(emulatorLaunch))) {
     throw new Error(
@@ -394,10 +407,21 @@ async function main() {
         "the emulator only reads that flag at startup. Pass --restart-avd to relaunch it with camera feeds attached.",
     );
   }
+  const cleanupCameraRegistry = async () => {
+    if (emulatorLaunch?.ownsProcess) {
+      await cameraRegistry.dispose(emulatorLaunch.serial).catch(() => {});
+    }
+    await cameraRegistry.disposeAll().catch(() => {});
+  };
+  if (emulatorLaunch) {
+    recordEmulatorLaunchCameraState(cameraRegistry, emulatorLaunch);
+  }
   if (cameraImage) {
     try {
-      await setCameraImage(serial, "back", cameraImage);
+      const mode = emulatorLaunch?.cameraMode ?? (await cameraRegistry.readMode(serial));
+      await setCameraImage(serial, "back", cameraImage, { mode, registry: cameraRegistry });
     } catch (err) {
+      await cleanupCameraRegistry();
       emulatorLaunch?.stop();
       throw err;
     }
@@ -452,6 +476,7 @@ async function main() {
         const started = activeServer ?? (await startupTask?.catch(() => null)) ?? null;
         await started?.stop();
       } finally {
+        await cleanupCameraRegistry();
         emulatorLaunch?.stop();
       }
     })();
@@ -468,31 +493,35 @@ async function main() {
       .finally(() => process.exit(0));
   });
 
-  startupTask = startServer({
-    serial,
-    port,
-    host,
-    token,
-    signal: lifecycleController.signal,
-    maxFps,
-    bitRate,
-    maxSize,
-    keyFrameInterval,
-    repeatFrameMs,
-    streamMode,
-    grpcImageMode,
-    encoder,
-    inputSource,
-    streamSettings,
-    maxApkUploadBytes,
-    maxMediaUploadBytes,
-    maxActiveUploads,
-    maxQueuedUploads,
-    uploadQueueTimeoutMs,
-  });
+  startupTask = startServer(
+    {
+      serial,
+      port,
+      host,
+      token,
+      signal: lifecycleController.signal,
+      maxFps,
+      bitRate,
+      maxSize,
+      keyFrameInterval,
+      repeatFrameMs,
+      streamMode,
+      grpcImageMode,
+      encoder,
+      inputSource,
+      streamSettings,
+      maxApkUploadBytes,
+      maxMediaUploadBytes,
+      maxActiveUploads,
+      maxQueuedUploads,
+      uploadQueueTimeoutMs,
+    },
+    { cameraRegistry },
+  );
   try {
     activeServer = await startupTask;
   } catch (err) {
+    await cleanupCameraRegistry();
     emulatorLaunch?.stop();
     if (lifecycleController.signal.aborted) {
       await stop();

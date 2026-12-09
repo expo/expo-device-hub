@@ -23,13 +23,20 @@ import {
 import {
   cameraFeedPath,
   cameraLaunchArgs,
+  cameraLaunchIsWired,
   cameraPlaceholderPath,
+  createCameraEngineRegistry,
   ENVIRONMENT_CAMERA_LAUNCH_ARGS,
+  readCameraCapability,
   readCameraImage,
   readCameraStatus,
+  recordEmulatorLaunchCameraState,
   seedCameraFeeds,
+  setCameraImage,
 } from "../src/camera.ts";
+import { EmulatorGrpcError, GRPC_STATUS_UNIMPLEMENTED } from "../src/emulator-grpc.ts";
 import type { execText } from "../src/exec.ts";
+import { solidPng } from "./fixtures/png.ts";
 
 const unwired = async () => false;
 
@@ -472,6 +479,322 @@ describe("startEmulator camera wiring", () => {
         },
       ),
     ).rejects.toThrow("control character");
+  });
+
+  test("shares the explicit --emulator binary version with the registry for that serial while keeping other serials independent", async () => {
+    const avdHome = await mkdtemp(join(tmpdir(), "serve-emu-avd-explicit-bin-"));
+    const avdDir = join(avdHome, "Pixel_8.avd");
+    await mkdir(avdDir, { recursive: true });
+    await writeFile(join(avdHome, "Pixel_8.ini"), `path=${avdDir}\n`, "utf8");
+
+    const makeExec = (binary: string, versionOutput: string): typeof execText =>
+      (async (command, args) => {
+        if (command === binary) {
+          if ((args as string[]).includes("-version")) return result(versionOutput);
+          return result("Pixel_8\n");
+        }
+        const adbCommand = (args as string[]).slice(2).join(" ");
+        if (adbCommand === "get-state") return result("device\n");
+        if (adbCommand === "shell getprop sys.boot_completed") return result("1\n");
+        if (adbCommand === "emu kill") return result("");
+        throw new Error(`unexpected adb command: ${adbCommand}`);
+      }) as typeof execText;
+
+    try {
+      // Direction 1: default binary on PATH is old (36.1.9), explicit --emulator is supported (37.2.13).
+      const reloads: string[] = [];
+      const registryOldDefault = createCameraEngineRegistry({
+        feedRoot: () => root,
+        readVersion: async () => [36, 1, 9],
+        readModeDetailed: async () => ({ mode: "imagefile", authoritative: true }),
+        openGrpcClient: async () => ({
+          reloadEnvironment: async (config) => {
+            reloads.push(config);
+            return true;
+          },
+          close: () => {},
+        }),
+      });
+      try {
+        const launch = await startEmulator(
+          {
+            avd: "Pixel_8",
+            emulatorPath: "/opt/emulator-37/emulator",
+            port: 5568,
+            camera: true,
+          },
+          {
+            execText: makeExec(
+              "/opt/emulator-37/emulator",
+              "INFO | Android emulator version 37.2.13.0 (build_id 16740729)\n",
+            ),
+            listAllDevices: async () => [],
+            spawn: fakeSpawn([]),
+            env: { ANDROID_AVD_HOME: avdHome } as NodeJS.ProcessEnv,
+            cameraRegistry: registryOldDefault,
+          },
+        );
+        expect(launch.cameraMode).toBe("environment");
+        expect(launch.emulatorVersion).toEqual([37, 2, 13]);
+        recordEmulatorLaunchCameraState(registryOldDefault, launch);
+
+        // Preloading --camera-image succeeds instead of failing with live-unsupported.
+        const preloadPng = solidPng(32, 24, [10, 20, 30]);
+        const feed = await setCameraImage(launch.serial, "back", preloadPng, {
+          mode: launch.cameraMode,
+          registry: registryOldDefault,
+        });
+        expect(feed.placeholder).toBe(false);
+        expect(reloads).toHaveLength(1);
+
+        // Capability on the launched serial uses the detected 37.2.13 version...
+        const launchedCap = await readCameraCapability(launch.serial, {
+          registry: registryOldDefault,
+        });
+        expect(launchedCap.liveSupported).toBe(true);
+        expect(launchedCap.launchArgs).toEqual([...ENVIRONMENT_CAMERA_LAUNCH_ARGS]);
+
+        // ...while another serial on the same registry still probes the default 36.1.9 binary.
+        const otherCap = await readCameraCapability("emulator-5590", {
+          registry: registryOldDefault,
+        });
+        expect(otherCap.liveSupported).toBe(false);
+        expect(otherCap.launchArgs).toEqual(cameraLaunchArgs("emulator-5590", "imagefile"));
+
+        // Disposing clears the per-serial version override.
+        await registryOldDefault.dispose(launch.serial);
+        const afterDisposeCap = await readCameraCapability(launch.serial, {
+          registry: registryOldDefault,
+        });
+        expect(afterDisposeCap.liveSupported).toBe(false);
+      } finally {
+        await registryOldDefault.disposeAll();
+      }
+
+      // Direction 2: default binary on PATH is supported (37.2.13), explicit --emulator is old (36.1.9).
+      const registryNewDefault = createCameraEngineRegistry({
+        feedRoot: () => root,
+        readVersion: async () => [37, 2, 13],
+        readModeDetailed: async () => ({ mode: "imagefile", authoritative: true }),
+      });
+      try {
+        const launch = await startEmulator(
+          {
+            avd: "Pixel_8",
+            emulatorPath: "/opt/emulator-36/emulator",
+            port: 5570,
+            camera: true,
+          },
+          {
+            execText: makeExec(
+              "/opt/emulator-36/emulator",
+              "INFO | Android emulator version 36.1.9.0 (build_id 12345)\n",
+            ),
+            listAllDevices: async () => [],
+            spawn: fakeSpawn([]),
+            env: { ANDROID_AVD_HOME: avdHome } as NodeJS.ProcessEnv,
+            cameraRegistry: registryNewDefault,
+          },
+        );
+        expect(launch.cameraMode).toBe("imagefile");
+        expect(launch.emulatorVersion).toEqual([36, 1, 9]);
+        recordEmulatorLaunchCameraState(registryNewDefault, launch);
+
+        const launchedCap = await readCameraCapability(launch.serial, {
+          registry: registryNewDefault,
+        });
+        expect(launchedCap.liveSupported).toBe(false);
+        expect(launchedCap.emulatorRestartRequired).toBe(false);
+        expect(launchedCap.launchArgs).toEqual(cameraLaunchArgs(launch.serial, "imagefile"));
+
+        const otherCap = await readCameraCapability("emulator-5592", {
+          registry: registryNewDefault,
+        });
+        expect(otherCap.liveSupported).toBe(true);
+        expect(otherCap.emulatorRestartRequired).toBe(true);
+        expect(otherCap.launchArgs).toEqual([...ENVIRONMENT_CAMERA_LAUNCH_ARGS]);
+      } finally {
+        await registryNewDefault.disposeAll();
+      }
+    } finally {
+      await rm(avdHome, { recursive: true, force: true });
+    }
+  });
+
+  test("reattaching to a running environment-mode AVD with --camera-image succeeds even when default emulator binary is < 36.6.11, and downgrades on UNIMPLEMENTED", async () => {
+    const runningSerial = "emulator-5572";
+    const reattachExec = (async (command, args) => {
+      if (command === "/opt/emulator-37/emulator") return result("Pixel_8\n");
+      const adbCommand = (args as string[]).slice(2).join(" ");
+      if (adbCommand === "emu avd name") return result("Pixel_8\nOK\n");
+      throw new Error(`unexpected adb command: ${adbCommand}`);
+    }) as typeof execText;
+
+    const launch = await startEmulator(
+      { avd: "Pixel_8", emulatorPath: "/opt/emulator-37/emulator", camera: true },
+      {
+        execText: reattachExec,
+        listAllDevices: async () => [{ serial: runningSerial, state: "device" }],
+      },
+    );
+    expect(launch.ownsProcess).toBe(false);
+    expect(launch.cameraMode).toBeUndefined();
+
+    // Case 1: running emulator supports reloadEnvironment even though default PATH binary is 36.1.9.
+    const reloads: string[] = [];
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readVersion: async () => [36, 1, 9],
+      readModeDetailed: async (target) => ({
+        mode: target === runningSerial ? "environment" : "imagefile",
+        authoritative: true,
+      }),
+      openGrpcClient: async () => ({
+        reloadEnvironment: async (config) => {
+          reloads.push(config);
+          return true;
+        },
+        close: () => {},
+      }),
+    });
+    try {
+      recordEmulatorLaunchCameraState(registry, launch);
+      const mode = launch.cameraMode ?? (await registry.readMode(launch.serial));
+      expect(mode).toBe("environment");
+      const feed = await setCameraImage(launch.serial, "back", solidPng(32, 24, [10, 20, 30]), {
+        mode,
+        registry,
+      });
+      expect(feed.placeholder).toBe(false);
+      expect(reloads).toHaveLength(1);
+    } finally {
+      await registry.disposeAll();
+    }
+
+    // Case 2: running emulator returns UNIMPLEMENTED -> preload fails with live-unsupported and downgrades.
+    const unimplementedRegistry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readVersion: async () => [36, 1, 9],
+      readModeDetailed: async () => ({ mode: "environment", authoritative: true }),
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => {
+          throw new EmulatorGrpcError(
+            "reloadEnvironment",
+            String(GRPC_STATUS_UNIMPLEMENTED),
+            "VirtualSceneService not implemented",
+          );
+        },
+        close: () => {},
+      }),
+    });
+    try {
+      const mode = launch.cameraMode ?? (await unimplementedRegistry.readMode(launch.serial));
+      await expect(
+        setCameraImage(launch.serial, "back", solidPng(32, 24, [10, 20, 30]), {
+          mode,
+          registry: unimplementedRegistry,
+        }),
+      ).rejects.toMatchObject({ code: "live-unsupported" });
+      expect(unimplementedRegistry.isUnimplemented(launch.serial)).toBe(true);
+    } finally {
+      await unimplementedRegistry.disposeAll();
+    }
+  });
+
+  test("launching without --camera does not cache an unwired mode so a later camera-enabled reattach reads effective hardware config", async () => {
+    const serial = "emulator-5574";
+    let modeReads = 0;
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: async () => {
+        modeReads += 1;
+        return { mode: "imagefile", authoritative: true };
+      },
+    });
+    try {
+      const initialLaunch = await startEmulator(
+        { avd: "Pixel_8", emulatorPath: "/sdk/emulator", port: 5574, camera: false },
+        {
+          execText: bootingExec(),
+          listAllDevices: async () => [],
+          spawn: fakeSpawn([]),
+        },
+      );
+      expect(initialLaunch.ownsProcess).toBe(true);
+      expect(initialLaunch.cameraMode).toBeNull();
+      recordEmulatorLaunchCameraState(registry, initialLaunch);
+
+      // A later camera-enabled reattach (cameraFeed: false) must read the AVD's effective hardware config.
+      const wired = await cameraLaunchIsWired(
+        { serial, cameraFeed: false },
+        async (target) => (await registry.readMode(target)) !== null,
+      );
+      expect(wired).toBe(true);
+      expect(modeReads).toBe(1);
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("preserves registry-managed environment camera image on disk when restartAvd fails to stop the running AVD", async () => {
+    const serial = "emulator-5576";
+    const uploadedPng = solidPng(32, 24, [40, 80, 120]);
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readVersion: async () => [37, 2, 13],
+      readModeDetailed: async () => ({ mode: "environment", authoritative: true }),
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => true,
+        close: () => {},
+      }),
+    });
+
+    try {
+      const feed = await setCameraImage(serial, "back", uploadedPng, {
+        mode: "environment",
+        registry,
+      });
+      expect(feed.placeholder).toBe(false);
+      expect(await readCameraImage(serial, "back", { mode: "environment", registry })).toEqual(
+        uploadedPng,
+      );
+
+      const failingStopExec = (async (command, args) => {
+        if (command === "/sdk/emulator") return result("Pixel_8\n");
+        const adbCommand = (args as string[]).slice(2).join(" ");
+        if (adbCommand === "emu avd name") return result("Pixel_8\n");
+        if (adbCommand === "emu kill") {
+          return {
+            status: 1,
+            signal: null,
+            stdout: "",
+            stderr: "adb emu kill failed",
+            timedOut: false,
+            error: null,
+          };
+        }
+        throw new Error(`unexpected adb command: ${adbCommand}`);
+      }) as typeof execText;
+
+      await expect(
+        startEmulator(
+          { avd: "Pixel_8", emulatorPath: "/sdk/emulator", restartAvd: true, camera: true },
+          {
+            execText: failingStopExec,
+            listAllDevices: async () => [{ serial, state: "device" }],
+            spawn: fakeSpawn([]),
+            disposeCamera: (targetSerial: string) => registry.dispose(targetSerial),
+            cameraRegistry: registry,
+          },
+        ),
+      ).rejects.toThrow("Failed to stop emulator-5576");
+
+      expect(await readCameraImage(serial, "back", { mode: "environment", registry })).toEqual(
+        uploadedPng,
+      );
+    } finally {
+      await registry.disposeAll();
+    }
   });
 });
 

@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Device } from "../src/adb.ts";
-import { cameraFeedPath, placeholderCameraImage } from "../src/camera.ts";
+import {
+  CameraEngineError,
+  cameraFeedPath,
+  cameraPlaceholderPath,
+  createCameraEngineRegistry,
+  placeholderCameraImage,
+  prepareEnvironmentCameraLaunch,
+} from "../src/camera.ts";
 import type { RunningAvd } from "../src/emulator.ts";
 import { createRouter, type EmuApp, type RouterDependencies } from "../src/middleware.ts";
 import {
@@ -386,5 +393,248 @@ describe("createRouter camera routes", () => {
 
     const status = await cameraStatus(await router.handleRequest(get("/api/camera")));
     expect(feed(status, "back").present).toBe(false);
+  });
+
+  test("disposes the camera engine via router.disposeCamera, POST /api/avds/stop, and stopAll", async () => {
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => true,
+        close: () => {},
+      }),
+    });
+    const state = onlineState();
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(state),
+        readCameraMode: async () => "environment",
+        cameraRegistry: registry,
+      },
+    );
+
+    const engine = registry.getOrCreate(SERIAL);
+    await engine.start("owner-a");
+    expect(registry.get(SERIAL)).toBe(engine);
+
+    await router.disposeCamera(SERIAL);
+    expect(engine.isDisposed()).toBe(true);
+    expect(registry.get(SERIAL)).toBeUndefined();
+
+    // POST /api/avds/stop disposes the stopped emulator's engine.
+    const engine2 = registry.getOrCreate(SERIAL);
+    await engine2.start("owner-b");
+    const stopRes = await router.handleRequest(post("/api/avds/stop", { serial: SERIAL }));
+    expect(stopRes.status).toBe(200);
+    expect(engine2.isDisposed()).toBe(true);
+
+    // stopAll() disposes all remaining engines.
+    const engine3 = registry.getOrCreate(LAUNCHED);
+    await engine3.start("owner-c");
+    await router.stopAll();
+    expect(engine3.isDisposed()).toBe(true);
+  });
+
+  test("reports environment launchArgs for an unwired emulator when emulator version supports live mode", async () => {
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(onlineState()),
+        readEmulatorVersion: async () => [37, 2, 13],
+      },
+    );
+    const status = await cameraStatus(await router.handleRequest(get("/api/camera")));
+    expect(status.wiredAtLaunch).toBe(false);
+    expect(status.launchArgs).toEqual([
+      "-camera-back",
+      "environment",
+      "-camera-front",
+      "environment",
+    ]);
+  });
+
+  test("POST /api/avds/start disposes a stale engine on serial reuse after crash while preserving an existing engine on reattach", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-restart-avd-"));
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => true,
+        close: () => {},
+      }),
+    });
+    const state = onlineState({ avds: ["Pixel_9"], cameraFeed: true, cameraWired: true });
+    let ownsNextLaunch = true;
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(state),
+        readCameraMode: async () => "environment",
+        readEmulatorVersion: async () => [37, 2, 13],
+        cameraRegistry: registry,
+        startEmulator: async ({ avd, camera }) => {
+          state.launches += 1;
+          if (!ownsNextLaunch) {
+            return {
+              serial: SERIAL,
+              proc: null,
+              ownsProcess: false,
+              cameraFeed: false,
+              stop: () => {},
+            };
+          }
+          if (camera) {
+            // Simulate startEmulator preparing a fresh environment-mode boot on the same serial
+            // without going through a registry-aware hook (e.g. external crash + restart).
+            await prepareEnvironmentCameraLaunch(SERIAL, avdDir);
+          }
+          state.devices = [{ serial: SERIAL, state: "device" }];
+          state.running = [{ serial: SERIAL, avd, state: "device" }];
+          return {
+            serial: SERIAL,
+            proc: null,
+            ownsProcess: true,
+            cameraFeed: Boolean(camera),
+            cameraMode: camera ? "environment" : null,
+            stop: () => {},
+          };
+        },
+      },
+    );
+
+    try {
+      // Upload a custom still image and mark UNIMPLEMENTED to simulate prior emulator state.
+      const customPng = solidPng(32, 24, [12, 34, 56]);
+      const uploadRes = await router.handleRequest(
+        postImage("/api/camera/image?facing=back", customPng),
+      );
+      expect(uploadRes.status).toBe(200);
+      const oldEngine = registry.get(SERIAL)!;
+      expect(oldEngine).toBeDefined();
+      expect(oldEngine.getStoredImagePath()).not.toBeNull();
+      registry.markUnimplemented(SERIAL);
+
+      // Reattach (ownsProcess: false) must NOT dispose the running emulator's engine.
+      ownsNextLaunch = false;
+      const reattachRes = await router.handleRequest(
+        post("/api/avds/start", { avd: "Pixel_9", camera: true, select: false }),
+      );
+      expect(reattachRes.status).toBe(200);
+      expect(oldEngine.isDisposed()).toBe(false);
+      expect(registry.get(SERIAL)).toBe(oldEngine);
+
+      // Emulator crashes (no /api/avds/stop) and is restarted on the same serial (ownsProcess: true).
+      ownsNextLaunch = true;
+      const restartRes = await router.handleRequest(
+        post("/api/avds/start", { avd: "Pixel_9", camera: true, select: false }),
+      );
+      expect(restartRes.status).toBe(200);
+      expect(oldEngine.isDisposed()).toBe(true);
+      expect(registry.get(SERIAL)).toBeUndefined();
+      expect(registry.isUnimplemented(SERIAL)).toBe(false);
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+
+      // GET /api/camera/image must return 200 with the fresh placeholder PNG, not 404.
+      const imgRes = await router.handleRequest(get("/api/camera/image?facing=back"));
+      expect(imgRes.status).toBe(200);
+      expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(
+        Uint8Array.from(placeholderCameraImage().png),
+      );
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects camera routes when stopped, maps CameraEngineError on /api/avds/start, cleans up owned launch on selectSerial failure, and preserves files if killEmulator rejects", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-mw-guard-avd-"));
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => true,
+        close: () => {},
+      }),
+    });
+    let launchBehavior: "camera-error" | "select-fail" = "camera-error";
+    let stopCalled = 0;
+    const state = onlineState({ avds: ["Pixel_9"] });
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(state),
+        readCameraMode: async () => "environment",
+        readEmulatorVersion: async () => [37, 2, 13],
+        cameraRegistry: registry,
+        createApp: async () => {
+          throw new Error("cannot open stream");
+        },
+        startEmulator: async ({ camera }) => {
+          if (launchBehavior === "camera-error") {
+            throw new CameraEngineError("unavailable", "control char in camera dir");
+          }
+          if (camera) {
+            await prepareEnvironmentCameraLaunch("emulator-5558", avdDir, registry);
+          }
+          return {
+            serial: "emulator-5558",
+            proc: null,
+            ownsProcess: true,
+            cameraFeed: Boolean(camera),
+            cameraMode: camera ? "environment" : null,
+            stop: () => {
+              stopCalled++;
+            },
+          };
+        },
+        stopEmulator: async () => {
+          throw new Error("adb emu kill failed");
+        },
+      },
+    );
+
+    try {
+      // 1. /api/avds/start preserves CameraEngineError status + code (502, unavailable) instead of 400.
+      const errRes = await router.handleRequest(
+        post("/api/avds/start", { avd: "Pixel_9", camera: true, select: false }),
+      );
+      expect(errRes.status).toBe(502);
+      expect(await responseJson(errRes)).toMatchObject({ ok: false, code: "unavailable" });
+
+      // 2. /api/avds/start cleans up owned launch camera files when selectSerial fails.
+      launchBehavior = "select-fail";
+      const failSelectRes = await router.handleRequest(
+        post("/api/avds/start", { avd: "Pixel_9", camera: true, select: true }),
+      );
+      expect(failSelectRes.status).toBe(400);
+      expect(stopCalled).toBe(1);
+      expect(registry.hasState("emulator-5558")).toBe(false);
+      expect(await Bun.file(cameraPlaceholderPath("emulator-5558", root)).exists()).toBe(false);
+
+      // 3. /api/avds/stop does NOT delete feed files if killEmulator rejects.
+      const uploadRes = await router.handleRequest(
+        postImage("/api/camera/image?facing=back", solidPng(16, 16, [4, 5, 6])),
+      );
+      expect(uploadRes.status).toBe(200);
+      const storedPath = registry.get(SERIAL)!.getStoredImagePath()!;
+      expect(await Bun.file(storedPath).exists()).toBe(true);
+
+      const stopRes = await router.handleRequest(post("/api/avds/stop", { serial: SERIAL }));
+      expect(stopRes.status).toBe(400);
+      expect(await Bun.file(storedPath).exists()).toBe(true);
+
+      // 4. Camera routes return 503 after router.stopAll().
+      await router.stopAll();
+      const stoppedRes = await router.handleRequest(get("/api/camera"));
+      expect(stoppedRes.status).toBe(503);
+      expect(await responseJson(stoppedRes)).toMatchObject({ ok: false, code: "unavailable" });
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
   });
 });
