@@ -5,8 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 
-import { cameraHelperPidFile, cameraHelperSocketFile } from "../camera-helper";
-import type { CameraHelperReply } from "../camera-helper";
+import { cameraHelperPidFile, cameraHelperSocketFile } from "../capabilities/camera/helper";
+import type { CameraHelperReply } from "../capabilities/camera/helper";
 import {
   type CameraRuntimeDeps,
   createCameraCapability,

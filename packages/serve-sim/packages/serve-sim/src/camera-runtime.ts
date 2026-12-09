@@ -1,8 +1,8 @@
 import { execFileSync, spawn as nodeSpawn } from "child_process";
 import { existsSync, mkdirSync, openSync, closeSync, unlinkSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
-import { basename, join, resolve } from "path";
-import { dirnameOf, sleepSync } from "./runtime";
+import { basename, join } from "path";
+import { sleepSync } from "./runtime";
 import { hasProcessExited, isProcessAlive } from "./process-utils";
 import { ensureStateDir } from "./state-paths";
 import type { CapabilityDefinition } from "./capabilities";
@@ -17,60 +17,13 @@ import {
   isCameraHelperAlive as isHelperAlive,
   readCameraHelperPid,
   sendCameraHelperCommand as sendHelperCommand,
-} from "./camera-helper";
-
-const __dirname = dirnameOf(import.meta.url);
-
-function locateCameraDylib(): string | null {
-  const candidates = [
-    join(__dirname, "..", "dist", "simcam", "libSimCameraInjector.dylib"),
-    join(__dirname, "simcam", "libSimCameraInjector.dylib"),
-    join(__dirname, "..", "Sources", "SimCameraInjector", "build", "libSimCameraInjector.dylib"),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return resolve(p);
-  }
-  return null;
-}
-
-function buildCameraDylib(): string {
-  const buildScript = join(__dirname, "..", "Sources", "SimCameraInjector", "build.sh");
-  if (!existsSync(buildScript)) {
-    throw new Error(
-      "SimCameraInjector source not found — this build of serve-sim does not " +
-        "include camera support sources. Reinstall from a recent release.",
-    );
-  }
-  console.error("[serve-sim] building libSimCameraInjector.dylib (one-time)…");
-  execFileSync("bash", [buildScript], { stdio: "inherit" });
-  const out = locateCameraDylib();
-  if (!out) throw new Error("Build succeeded but dylib not found.");
-  return out;
-}
-
-export function locateCameraHelper(): string | null {
-  const candidates = [
-    join(__dirname, "..", "dist", "simcam", "serve-sim-camera-helper"),
-    join(__dirname, "simcam", "serve-sim-camera-helper"),
-  ];
-  for (const p of candidates) if (existsSync(p)) return resolve(p);
-  return null;
-}
-
-export function buildCameraHelper(): string {
-  const buildScript = join(__dirname, "..", "Sources", "SimCameraHelper", "build.sh");
-  if (!existsSync(buildScript)) {
-    throw new Error(
-      "SimCameraHelper source not found — webcam support requires building " +
-        "from a checkout that includes Sources/SimCameraHelper.",
-    );
-  }
-  console.error("[serve-sim] building serve-sim-camera-helper (one-time)…");
-  execFileSync("bash", [buildScript], { stdio: "inherit" });
-  const out = locateCameraHelper();
-  if (!out) throw new Error("Build succeeded but helper binary not found.");
-  return out;
-}
+} from "./capabilities/camera/helper";
+import {
+  buildCameraDylib,
+  buildCameraHelper,
+  locateCameraDylib,
+  locateCameraHelper,
+} from "./capabilities/camera/assets";
 
 export function shmNameForUdid(udid: string): string {
   // POSIX shm names on macOS have a 31-char limit. Hash the UDID short.

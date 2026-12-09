@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
-import { cameraHelperPidFile } from "../camera-helper";
+import { cameraHelperPidFile } from "../capabilities/camera/helper";
 import { removeCapabilityLoaderSync } from "../capabilities/runtime/manager";
 import { readLaunchState } from "../capabilities/runtime/state";
 import { launchApp } from "../launch-app";

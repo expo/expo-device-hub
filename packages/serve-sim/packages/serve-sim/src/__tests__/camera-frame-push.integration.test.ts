@@ -5,7 +5,7 @@ import net from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 import * as relay from "../camera-frames";
-import { cameraHelperSocketFile } from "../camera-helper";
+import { cameraHelperSocketFile } from "../capabilities/camera/helper";
 
 type Relay = typeof relay;
 

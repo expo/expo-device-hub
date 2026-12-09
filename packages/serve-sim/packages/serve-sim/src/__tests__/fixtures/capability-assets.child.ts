@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { locateCameraDylib, locateCameraHelper } from "../../capabilities/camera/assets";
 import { locatePasteboardTool } from "../../capabilities/clipboard/pasteboard";
 import { locatePasteboardReaderDylib } from "../../capabilities/clipboard/definition";
 import { locateAddon, locateProxyDylib } from "../../capabilities/network-capture/assets";
@@ -19,6 +20,8 @@ console.log(
     pasteboardReader: locatePasteboardReaderDylib(),
     networkDylib: locateProxyDylib(),
     networkAddon: locateAddon(),
+    cameraDylib: locateCameraDylib(),
+    cameraHelper: locateCameraHelper(),
     version: serveSimVersion(),
   }),
 );

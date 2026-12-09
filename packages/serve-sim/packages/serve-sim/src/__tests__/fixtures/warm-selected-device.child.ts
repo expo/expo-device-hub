@@ -122,6 +122,9 @@ process.argv = [
   "--require-token",
   "--transport",
   "webrtc",
+  // This Clipboard fixture uses fake devices and must not start a host Camera helper.
+  "--disable",
+  "camera",
   "--orphan",
 ];
 await import("../../index");

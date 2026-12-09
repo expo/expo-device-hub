@@ -4,7 +4,7 @@ import { spawn } from "child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import net from "net";
 import { dirname } from "path";
-import { cameraHelperSocketFile } from "../camera-helper";
+import { cameraHelperSocketFile } from "../capabilities/camera/helper";
 import {
   cameraFrameStreamLost,
   claimCameraFrameStream,

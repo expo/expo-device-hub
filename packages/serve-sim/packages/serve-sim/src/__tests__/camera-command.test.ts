@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 
 import { camera } from "../camera-command";
-import * as cameraHelper from "../camera-helper";
+import * as cameraHelper from "../capabilities/camera/helper";
 import * as device from "../device";
 import * as launchManager from "../capabilities/runtime/manager";
 import { UDID, installShims, useTempStateDir } from "./helpers";
