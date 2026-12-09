@@ -1,4 +1,11 @@
-import { type DeviceCameraFacing, type DeviceCameraFeed, type DeviceCameraStatus } from "./types";
+import {
+  type DeviceActiveCamera,
+  type DeviceCameraFacing,
+  type DeviceCameraFeed,
+  type DeviceCameraMode,
+  type DeviceCameraSourceKind,
+  type DeviceCameraStatus,
+} from "./types";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -35,15 +42,47 @@ function parseFeed(
 export interface AndroidCameraRead {
   supported: boolean;
   status: DeviceCameraStatus;
+  /** The payload has no live fields, so it came from a serve-emu older than the live camera. */
+  olderServer: boolean;
 }
 
-export function parseAndroidCameraStatus(
+const CAMERA_MODES: readonly DeviceCameraMode[] = ["environment", "imagefile"];
+const CAMERA_SOURCE_KINDS: readonly DeviceCameraSourceKind[] = [
+  "placeholder",
+  "image",
+  "video",
+  "browser",
+  "webcam",
+];
+
+function parseActiveCameras(value: unknown): DeviceActiveCamera[] {
+  if (!Array.isArray(value)) return [];
+  const cameras: DeviceActiveCamera[] = [];
+  for (const entry of value) {
+    const data = asRecord(entry);
+    if (!data || typeof data.cameraId !== "string") continue;
+    if (data.facing !== "back" && data.facing !== "front") continue;
+    cameras.push({ cameraId: data.cameraId, facing: data.facing });
+  }
+  return cameras;
+}
+
+function parseRotation(value: unknown): DeviceCameraStatus["physicalRotation"] {
+  return value === 0 || value === 1 || value === 2 || value === 3 ? value : null;
+}
+
+/**
+ * The `camera` object of `GET /api/camera` and of a `camera-status` message.
+ *
+ * An older serve-emu sends only `serial`, `supported`, `wiredAtLaunch`, `launchArgs`, and
+ * `feeds`. Each missing live field takes the value that the contract gives for that case.
+ * @ref LLP 0008#get-apicamera — the fallback values for a response from an older serve-emu
+ */
+export function parseAndroidCameraObject(
   payload: unknown,
   imageUrl: (facing: DeviceCameraFacing, digest: string | null) => string,
 ): AndroidCameraRead | null {
-  const data = asRecord(payload);
-  if (!data || data.ok !== true) return null;
-  const camera = asRecord(data.camera);
+  const camera = asRecord(payload);
   if (!camera) return null;
   const supported = camera.supported;
   const wiredAtLaunch = camera.wiredAtLaunch;
@@ -54,7 +93,41 @@ export function parseAndroidCameraStatus(
     .map((feed) => parseFeed(feed, imageUrl))
     .filter((feed): feed is DeviceCameraFeed => feed !== null);
 
-  return { supported, status: { wiredAtLaunch, feeds } };
+  const hasMode = Object.hasOwn(camera, "mode") && camera.mode !== undefined;
+  const mode = CAMERA_MODES.find((value) => value === camera.mode) ?? null;
+  const source =
+    CAMERA_SOURCE_KINDS.find((value) => value === camera.source) ??
+    (feeds.some((feed) => feed.imageUrl !== null && !feed.placeholder) ? "image" : "placeholder");
+  const liveSupported = camera.liveSupported === true;
+  return {
+    supported,
+    olderServer: !hasMode,
+    status: {
+      wiredAtLaunch,
+      feeds,
+      mode: hasMode ? mode : wiredAtLaunch ? "imagefile" : null,
+      liveSupported,
+      emulatorRestartRequired: camera.emulatorRestartRequired === true,
+      source,
+      webcamId:
+        source === "webcam" && typeof camera.webcamId === "string" && camera.webcamId.length > 0
+          ? camera.webcamId
+          : null,
+      streaming: camera.streaming === true,
+      inUse: typeof camera.inUse === "boolean" ? camera.inUse : null,
+      activeCameras: parseActiveCameras(camera.activeCameras),
+      physicalRotation: parseRotation(camera.physicalRotation),
+    },
+  };
+}
+
+export function parseAndroidCameraStatus(
+  payload: unknown,
+  imageUrl: (facing: DeviceCameraFacing, digest: string | null) => string,
+): AndroidCameraRead | null {
+  const data = asRecord(payload);
+  if (!data || data.ok !== true) return null;
+  return parseAndroidCameraObject(data.camera, imageUrl);
 }
 
 export function androidCameraImagePath(facing: DeviceCameraFacing, digest: string | null): string {
@@ -112,9 +185,14 @@ export function staleCameraFacings(
 export interface AndroidCameraState {
   status: DeviceCameraStatus | null;
   supported: boolean;
+  olderServer: boolean;
 }
 
-export const NO_ANDROID_CAMERA: AndroidCameraState = { status: null, supported: false };
+export const NO_ANDROID_CAMERA: AndroidCameraState = {
+  status: null,
+  supported: false,
+  olderServer: false,
+};
 
 /**
  * Fold one `/api/camera` read into the held state.
@@ -131,5 +209,6 @@ export function applyCameraRead(
   return {
     status: keepPendingCameraFeeds(state.status, read.status, pendingFacings),
     supported: read.supported,
+    olderServer: read.olderServer,
   };
 }

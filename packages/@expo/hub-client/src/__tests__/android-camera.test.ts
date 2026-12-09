@@ -6,10 +6,22 @@ import {
   applyCameraRead,
   keepPendingCameraFeeds,
   NO_ANDROID_CAMERA,
+  parseAndroidCameraObject,
   parseAndroidCameraStatus,
   staleCameraFacings,
 } from "../android-camera";
 import { type DeviceCameraFacing } from "../types";
+
+/** The live fields that a client derives for a still-image response from an older serve-emu. */
+const LEGACY_LIVE = {
+  liveSupported: false,
+  emulatorRestartRequired: false,
+  webcamId: null,
+  streaming: false,
+  inUse: null,
+  activeCameras: [],
+  physicalRotation: null,
+} as const;
 
 const stubImageUrl = (facing: DeviceCameraFacing, digest: string | null) =>
   `image:${facing}:${digest ?? "none"}`;
@@ -54,6 +66,7 @@ describe("Android camera status contract", () => {
 
     expect(parsed).toEqual({
       supported: true,
+      olderServer: true,
       status: {
         wiredAtLaunch: true,
         feeds: [
@@ -74,6 +87,9 @@ describe("Android camera status contract", () => {
             imageUrl: null,
           },
         ],
+        mode: "imagefile",
+        source: "placeholder",
+        ...LEGACY_LIVE,
       },
     });
   });
@@ -122,6 +138,141 @@ describe("Android camera status contract", () => {
   });
 });
 
+describe("parseAndroidCameraObject", () => {
+  test("reads every live field of a new serve-emu", () => {
+    const read = parseAndroidCameraObject(
+      {
+        serial: "emulator-5554",
+        supported: true,
+        wiredAtLaunch: false,
+        launchArgs: [],
+        feeds: [],
+        mode: "environment",
+        liveSupported: true,
+        emulatorRestartRequired: false,
+        source: "webcam",
+        webcamId: "host-cam-1",
+        streaming: false,
+        inUse: true,
+        activeCameras: [
+          { cameraId: "11", facing: "front" },
+          { cameraId: 12, facing: "front" },
+          { cameraId: "13", facing: "side" },
+        ],
+        physicalRotation: 2,
+      },
+      stubImageUrl,
+    );
+    expect(read?.olderServer).toBe(false);
+    expect(read?.status).toMatchObject({
+      mode: "environment",
+      liveSupported: true,
+      source: "webcam",
+      webcamId: "host-cam-1",
+      inUse: true,
+      activeCameras: [{ cameraId: "11", facing: "front" }],
+      physicalRotation: 2,
+    });
+  });
+
+  test("an older serve-emu gets the contract's fallback values", () => {
+    const base = { supported: true, wiredAtLaunch: true, launchArgs: [] };
+    const custom = parseAndroidCameraObject(
+      {
+        ...base,
+        feeds: [
+          { facing: "back", present: true, placeholder: false, digest: "d" },
+          { facing: "front", present: true, placeholder: true, digest: "p" },
+        ],
+      },
+      stubImageUrl,
+    );
+    expect(custom?.olderServer).toBe(true);
+    expect(custom?.status).toMatchObject({
+      mode: "imagefile",
+      liveSupported: false,
+      emulatorRestartRequired: false,
+      source: "image",
+      webcamId: null,
+      streaming: false,
+      inUse: null,
+      activeCameras: [],
+      physicalRotation: null,
+    });
+    const placeholder = parseAndroidCameraObject(
+      {
+        ...base,
+        wiredAtLaunch: false,
+        feeds: [{ facing: "back", present: false, placeholder: false }],
+      },
+      stubImageUrl,
+    );
+    expect(placeholder?.olderServer).toBe(true);
+    expect(placeholder?.status).toMatchObject({ mode: null, source: "placeholder" });
+  });
+
+  test("an explicit null mode and odd values stay safe", () => {
+    const read = parseAndroidCameraObject(
+      {
+        supported: false,
+        wiredAtLaunch: true,
+        feeds: [],
+        mode: null,
+        source: "laser",
+        webcamId: "stale",
+        inUse: "yes",
+        physicalRotation: 4,
+      },
+      stubImageUrl,
+    );
+    expect(read?.olderServer).toBe(false);
+    expect(read?.status).toMatchObject({
+      mode: null,
+      source: "placeholder",
+      webcamId: null,
+      inUse: null,
+      physicalRotation: null,
+    });
+  });
+
+  test("treats undefined or inherited mode as an older server and rejects empty webcamId", () => {
+    const withUndefinedMode = parseAndroidCameraObject(
+      {
+        supported: true,
+        wiredAtLaunch: true,
+        feeds: [],
+        mode: undefined,
+      },
+      stubImageUrl,
+    );
+    expect(withUndefinedMode?.olderServer).toBe(true);
+    expect(withUndefinedMode?.status.mode).toBe("imagefile");
+
+    const withProtoMode = Object.assign(Object.create({ mode: "environment" }), {
+      supported: true,
+      wiredAtLaunch: true,
+      feeds: [],
+    });
+    const parsedProto = parseAndroidCameraObject(withProtoMode, stubImageUrl);
+    expect(parsedProto?.olderServer).toBe(true);
+    expect(parsedProto?.status.mode).toBe("imagefile");
+
+    const withEmptyWebcam = parseAndroidCameraObject(
+      {
+        supported: true,
+        wiredAtLaunch: true,
+        feeds: [],
+        mode: "environment",
+        source: "webcam",
+        webcamId: "",
+      },
+      stubImageUrl,
+    );
+    expect(withEmptyWebcam?.olderServer).toBe(false);
+    expect(withEmptyWebcam?.status.webcamId).toBeNull();
+  });
+});
+
 describe("Android camera image path", () => {
   test("adds the digest so a replaced image refetches", () => {
     expect(androidCameraImagePath("back", "a b/c")).toBe(
@@ -149,8 +300,9 @@ describe("keepPendingCameraFeeds", () => {
     bytes,
     imageUrl: `/img/${facing}/${bytes}`,
   });
-  const current = { wiredAtLaunch: true, feeds: [feed("back", 1), feed("front", 1)] };
-  const next = { wiredAtLaunch: true, feeds: [feed("back", 2), feed("front", 2)] };
+  const live = { mode: "imagefile", source: "image", ...LEGACY_LIVE } as const;
+  const current = { wiredAtLaunch: true, feeds: [feed("back", 1), feed("front", 1)], ...live };
+  const next = { wiredAtLaunch: true, feeds: [feed("back", 2), feed("front", 2)], ...live };
 
   test("keeps the held feed for a pending facing and takes the rest from the new read", () => {
     const merged = keepPendingCameraFeeds(current, next, new Set(["front"]));
@@ -199,8 +351,15 @@ describe("applyCameraRead", () => {
     imageUrl: "/img/back",
   };
   const held = {
-    status: { wiredAtLaunch: true, feeds: [feed] },
+    status: {
+      wiredAtLaunch: true,
+      feeds: [feed],
+      mode: "imagefile",
+      source: "image",
+      ...LEGACY_LIVE,
+    } as const,
     supported: true,
+    olderServer: false,
   };
 
   test("keeps the last good state when the read failed or could not be parsed", () => {
@@ -209,16 +368,31 @@ describe("applyCameraRead", () => {
   });
 
   test("turns support off only from a payload that says so", () => {
-    const read = { supported: false, status: { wiredAtLaunch: false, feeds: [] } };
+    const read = {
+      supported: false,
+      olderServer: false,
+      status: {
+        wiredAtLaunch: false,
+        feeds: [],
+        mode: null,
+        source: "placeholder",
+        ...LEGACY_LIVE,
+      },
+    } as const;
     expect(applyCameraRead(held, read, new Set())).toEqual({
       status: read.status,
       supported: false,
+      olderServer: false,
     });
   });
 
   test("holds the feed of a facing with a write in flight", () => {
     const replaced = { ...feed, bytes: 1, imageUrl: "/img/back/old" };
-    const read = { supported: true, status: { wiredAtLaunch: true, feeds: [replaced] } };
+    const read = {
+      supported: true,
+      olderServer: false,
+      status: { ...held.status, feeds: [replaced] },
+    };
     expect(applyCameraRead(held, read, new Set(["back"])).status?.feeds).toEqual([feed]);
   });
 });
