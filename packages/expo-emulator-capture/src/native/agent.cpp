@@ -935,8 +935,8 @@ bool Agent::captureNow(PendingFrame& out, int slot) {
   }
   if (!handle) return false;
   CaptureError error;
-  bool take[kRoleCount] = {};
-  take[role] = true; // An on-demand copy belongs only to the requesting encoder.
+  bool take[kMaxConsumers] = {};
+  take[slot] = true; // An on-demand copy belongs only to the requesting encoder.
   if (!readFrame(handle, out.frame, error, out.generations, take)) {
     if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.message.c_str());
     return false;

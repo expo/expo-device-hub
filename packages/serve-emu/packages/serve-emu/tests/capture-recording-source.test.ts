@@ -959,7 +959,7 @@ describe("capture recording source", () => {
     },
   );
 
-  test("a frame-source error before a decodable frame remains an explicit failure", async () => {
+  test("a frame-source error before any footage refuses capture and keeps fallback available", async () => {
     const { agent, start, recorder } = await setup();
     const message = "NVIDIA frame capture failed: incompatible renderer texture";
     agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
@@ -974,8 +974,10 @@ describe("capture recording source", () => {
           2,
         ),
       );
-      await expect(recorder.ready).rejects.toThrow(message);
-      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureEncoderError);
+      await expect(source.accepted).rejects.toThrow(message);
+      expect(recorder.active).toBe(true);
+      expect(recorder.snapshot().status).toBe("waiting");
     } finally {
       source.close();
       await agent.close();

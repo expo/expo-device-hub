@@ -151,15 +151,15 @@ int main() {
     mixed.readMode_ = ReadMode::Post;
     connect(mixed, 0, 1000);
     connect(mixed, 1, 1001);
-    mixed.roles_[1].fps = 1;
-    mixed.roles_[1].pacer.previousFps = 1;
-    mixed.roles_[1].pacer.nextUs = double(mixed.clockUs() + 10'000'000);
-    mixed.roles_[1].captureFailures = 7;
+    mixed.slots_[1].fps = 1;
+    mixed.slots_[1].pacer.previousFps = 1;
+    mixed.slots_[1].pacer.nextUs = double(mixed.clockUs() + 10'000'000);
+    mixed.slots_[1].captureFailures = 7;
     const auto read = [&] {
-      mixed.roles_[0].pacer.nextUs = 0;
+      mixed.slots_[0].pacer.nextUs = 0;
       if (path == 0) mixed.onPost(10, true);
       else if (path == 1) {
-        bool take[kRoleCount] = {}; take[0] = true;
+        bool take[kMaxConsumers] = {}; take[0] = true;
         mixed.deliverTail(10, 0, take, mixed.generations(), mixed.nextPts());
       } else {
         PendingFrame frame;
@@ -168,12 +168,12 @@ int main() {
     };
     source->succeed = true;
     read();
-    assert(mixed.roles_[1].captureFailures == 7 && "another role's success must not reset the budget");
-    mixed.roles_[0].pending.clear();
+    assert(mixed.slots_[1].captureFailures == 7 && "another role's success must not reset the budget");
+    mixed.slots_[0].pending.clear();
     source->succeed = false;
     for (int n = 0; n < 30; n++) read();
-    assert(!mixed.roles_[0].active);
-    assert(mixed.roles_[1].active && mixed.roles_[1].captureFailures == 7);
+    assert(!mixed.slots_[0].active);
+    assert(mixed.slots_[1].active && mixed.slots_[1].captureFailures == 7);
     assert(mixed.connections_[1]->output.empty());
   }
 
