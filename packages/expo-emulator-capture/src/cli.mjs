@@ -125,12 +125,11 @@ function record(argv) {
     bitRate: integer("bit-rate", values["bit-rate"], 12_000_000),
   };
   const command = settingsCommand(settings);
-  const output = createWriteStream(values.output);
-  output.on("error", (error) => fail(`recording output: ${error.message}`));
+  // @ref LLP 0031#socket-protocol — failed startup must preserve an existing recording
+  let output = null;
   const stats = { frames: 0, keyFrames: 0, bytes: 0, resizes: 0, firstPts: null, lastPts: null };
   const socket = createConnection(values.socket);
   let finishing = false;
-  output.on("drain", () => socket.resume());
   const reader = new RecordReader((entry) => {
     if (entry.flags === FLAGS.hello) {
       console.log(`hello: native ${entry.width}x${entry.height}@${entry.fps} ${entry.payload}`);
@@ -159,6 +158,11 @@ function record(argv) {
       stats.bytes += entry.payload.length;
       stats.firstPts ??= entry.pts;
       stats.lastPts = entry.pts;
+      if (output === null) {
+        output = createWriteStream(values.output);
+        output.on("error", (error) => fail(`recording output: ${error.message}`));
+        output.on("drain", () => socket.resume());
+      }
       // A slow disk must backpressure the socket instead of growing the Node write queue.
       if (!output.write(entry.payload)) socket.pause();
     } else {
@@ -182,6 +186,7 @@ function record(argv) {
     finishing = true;
     clearInterval(keyTimer);
     socket.destroy();
+    if (output === null) fail("capture produced no video frames");
     output.end(() => {
       if (!stats.frames) fail("capture produced no video frames");
       const spanUs = stats.lastPts !== null ? Number(stats.lastPts - stats.firstPts) : 0;

@@ -1,7 +1,15 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+} from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { EMULATOR_CAPTURE_PACKAGE, installEmulatorCapture } from "./emulator-capture-install";
 
 /** Turns the experimental emulator capture on: `1`. The CLI flag sets it too. */
@@ -131,16 +139,28 @@ export function emulatorCaptureLogPath(socketDirectory: string, serial: string):
 
 const MAX_LOG_TAIL_BYTES = 64 * 1024;
 
-/** The end of a file, or an empty string when it cannot be read. */
+// @ref LLP 0031#loading — diagnostics trust only private regular logs, never links or pipes
+/** The end of a trusted regular file, or an empty string when it cannot be read. */
 function readTail(path: string): string {
   let descriptor: number | null = null;
   try {
-    descriptor = openSync(path, "r");
-    const size = fstatSync(descriptor).size;
+    const directory = lstatSync(dirname(path));
+    const uid = process.getuid?.();
+    if (
+      !directory.isDirectory() ||
+      (uid !== undefined && directory.uid !== uid) ||
+      (directory.mode & 0o077) !== 0
+    )
+      return "";
+    // O_NONBLOCK prevents a hostile FIFO from hanging before fstat can reject it.
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const info = fstatSync(descriptor);
+    if (!info.isFile() || (uid !== undefined && info.uid !== uid)) return "";
+    const size = info.size;
     const length = Math.min(size, MAX_LOG_TAIL_BYTES);
     const buffer = Buffer.alloc(length);
-    readSync(descriptor, buffer, 0, length, size - length);
-    return buffer.toString("utf8");
+    const read = readSync(descriptor, buffer, 0, length, size - length);
+    return buffer.subarray(0, read).toString("utf8");
   } catch {
     return "";
   } finally {
