@@ -18,6 +18,10 @@ The serve-sim Simulator tests run on every push to a PR that is ready for review
 
 Write PR descriptions for reviewers, not as chat transcripts. Summarize meaningful rounds in order: who set or changed the direction, what the LLM made, what review found, and what changed next. Skip minor wording exchanges and distinguish review of an earlier draft from review of the final diff.
 
+## Changesets
+
+When writing or reviewing a changeset, keep its release-note body to 2–3 sentences and at most 50 words total, including any CLI example. Explain what changes for users and how to use it; include a short CLI example when applicable.
+
 # Linked Literate Programming (LLP)
 
 This repo uses [LLP v0.5.2](https://github.com/ccheever/llp/tree/v0.5.2). One corpus at the repo root covers all packages, because the packages are tightly coupled. The spec is [LLP 0000](https://github.com/ccheever/llp/blob/v0.5.2/llp/0000-linked-literate-programming.explainer.md).
