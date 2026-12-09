@@ -684,15 +684,14 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     [setDeviceSetting],
   );
 
-  const { camera, cameraSupported, cameraPending, cameraError, setCameraImage, clearCameraImage } =
-    useAndroidCamera({
-      active,
-      baseUrl: baseUrl ?? null,
-      device: targetDevice,
-      scope: deviceScope,
-      scopeRef: deviceScopeRef,
-      token,
-    });
+  const { cameraSupported, ...cameraState } = useAndroidCamera({
+    active,
+    baseUrl: baseUrl ?? null,
+    device: targetDevice,
+    scope: deviceScope,
+    scopeRef: deviceScopeRef,
+    token,
+  });
 
   const accessibilityLoader = useMemo<AccessibilityLoader | null>(
     () =>
@@ -2370,11 +2369,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     deviceSettingsPending,
     setDeviceSetting,
     displayWidthDp,
-    camera,
-    cameraPending,
-    cameraError,
-    setCameraImage,
-    clearCameraImage,
+    ...cameraState,
     ...accessibilityState,
     location,
     locationPending,

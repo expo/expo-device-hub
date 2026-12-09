@@ -390,6 +390,14 @@ export interface DeviceCameraStatus {
   physicalRotation: 0 | 1 | 2 | 3 | null;
 }
 
+/**
+ * This page's camera feed into the emulator:
+ * - `requesting`: from the permission prompt until the backend gives this page the feed.
+ * - `waiting`: this page owns the feed, but no app has a camera open, so it encodes nothing.
+ * - `streaming`: this page owns the feed and sends frames.
+ */
+export type DeviceBrowserCameraState = "idle" | "requesting" | "waiting" | "streaming";
+
 /** One live CPU, memory, and network sample for the foreground iOS app. */
 export interface DeviceActivitySample {
   /** Milliseconds since the backend sampler started. */
@@ -1064,6 +1072,17 @@ export interface DeviceClient {
   setCameraImage: (facing: DeviceCameraFacing, png: Blob) => void;
   /** Restore the backend's "no image set" card for one facing. */
   clearCameraImage: (facing: DeviceCameraFacing) => void;
+  /** This page's camera feed into the emulator. */
+  browserCameraState: DeviceBrowserCameraState;
+  /**
+   * Ask for this browser's camera and feed it to both emulator cameras. It takes the feed from
+   * any other source or tab. Failures go to `cameraError`.
+   */
+  startBrowserCamera: () => void;
+  /** Stop this page's feed and release the browser's camera. The emulator shows the placeholder. */
+  stopBrowserCamera: () => void;
+  /** Show another source on both emulator cameras. It stops a browser feed. */
+  setCameraSource: (source: DeviceCameraSourceSpec) => void;
 
   /** Last accessibility snapshot, or null before the first successful read. */
   accessibility: AccessibilitySnapshot | null;
