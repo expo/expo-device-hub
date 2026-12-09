@@ -1204,14 +1204,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
       expect(enabled).not.toBeNull();
       const first = Number(enabled![1] ?? enabled![2]);
       process.kill(first, "SIGTERM");
-      await waitFor(() => {
-        try {
-          process.kill(first, 0);
-          return false;
-        } catch {
-          return true;
-        }
-      });
+      await waitFor(() => !isProcessAlive(first));
       // The synthetic source publishes a new frame every tick, so each tick takes a new buffer
       // from the injector's frame pool. A still image would reuse one buffer.
       const synthetic = spawn(
@@ -1287,14 +1280,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     expect(enabled).not.toBeNull();
     const first = Number(enabled![1] ?? enabled![2]);
     process.kill(first, "SIGTERM");
-    await waitFor(() => {
-      try {
-        process.kill(first, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitFor(() => !isProcessAlive(first));
     // The synthetic source publishes a new 30 fps frame every tick, so the writer renders each one.
     const synthetic = spawn(
       HELPER,
@@ -1387,14 +1373,7 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
     expect(enabled).not.toBeNull();
     const first = Number(enabled![1] ?? enabled![2]);
     process.kill(first, "SIGTERM");
-    await waitFor(() => {
-      try {
-        process.kill(first, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitFor(() => !isProcessAlive(first));
     // Each size is letterboxed off the canvas origin. With the device on its side, a landscape
     // crop keeps the whole 16:9 source and the middle of the 3:4 one, so a misplaced image shows
     // the wrong quadrants. A portrait crop can hide the error.
