@@ -17,7 +17,10 @@ export function observeVideoPlayback(
     if (disposed || !source) return;
     const id = ++attempt;
     // Keep this call synchronous: Safari requires play() in the click's gesture.
-    void video.play().then(
+    const playback = video.play();
+    // An accepted play can wait for frames from a folded-away Duo panel.
+    if (owns(id, source) && !video.paused) onIssue(null);
+    void playback.then(
       () => {
         if (owns(id, source)) onIssue(video.paused ? "blocked" : null);
       },

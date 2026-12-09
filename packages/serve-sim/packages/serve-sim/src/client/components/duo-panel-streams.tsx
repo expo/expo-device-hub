@@ -77,6 +77,7 @@ const ignoreSourceTouch = () => {};
 
 function DuoPanelStream({
   screenId,
+  playbackGroup,
   streamUrl,
   mode,
   activeScreenId,
@@ -90,6 +91,7 @@ function DuoPanelStream({
   onPeerChange,
 }: Omit<DuoPanelStreamsProps, "onStreamingChange" | "onWebRtcPeerChange" | "onStreamError"> & {
   screenId: 1 | 3;
+  playbackGroup: Set<() => void>;
   onStatusChange: (screenId: 1 | 3, status: PanelStatus) => void;
   onPeerChange: (screenId: 1 | 3, peer: DuoPanelPeer | null) => void;
 }) {
@@ -178,6 +180,7 @@ function DuoPanelStream({
         onStreamingChange={setStreaming}
         onStreamTouch={ignoreSourceTouch}
         hideControls
+        playbackGroup={playbackGroup}
         playbackOverlayTarget={activeScreenId === screenId ? playbackOverlayTarget : null}
       />
     </div>
@@ -186,6 +189,7 @@ function DuoPanelStream({
 
 /** Both decoders stay mounted while the hinge moves; only the 3D scene handles input. */
 export function DuoPanelStreams(props: DuoPanelStreamsProps) {
+  const [playbackGroup] = useState(() => new Set<() => void>());
   const [statuses, setStatuses] = useState<Record<1 | 3, PanelStatus>>({
     1: EMPTY_STATUS,
     3: EMPTY_STATUS,
@@ -229,6 +233,7 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
           key={screenId}
           {...props}
           screenId={screenId}
+          playbackGroup={playbackGroup}
           onStatusChange={onStatusChange}
           onPeerChange={onPeerChange}
         />

@@ -33,6 +33,7 @@ const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2
 // the surface's overflow:hidden clip (see canvasStyle below). ~0.4% covers a
 // 1px seam at any window size while cropping only a sub-pixel of content.
 const CANVAS_SEAM_OVERSHOOT = 1.004;
+const DUO_PLAYBACK_CARD_PADDING = "clamp(8px, 5%, 24px)";
 
 const WS_MSG_TOUCH = 0x03;
 const WS_MSG_BUTTON = 0x04;
@@ -43,6 +44,8 @@ const WS_MSG_SCROLL = 0x0b;
 export interface SimulatorViewProps {
   /** Undefined renders inline; null suppresses recovery for an inactive Duo panel. */
   playbackOverlayTarget?: HTMLElement | null;
+  /** Retry both Duo videos within the same recovery click. */
+  playbackGroup?: Set<() => void>;
   /** Base URL of the serve-sim server, e.g. "http://localhost:3100" */
   url: string;
   /** Explicit WebSocket URL. If omitted, derived from `url` by replacing http→ws + "/ws". */
@@ -122,6 +125,7 @@ export interface SimulatorViewProps {
  */
 export function SimulatorView({
   playbackOverlayTarget,
+  playbackGroup,
   url,
   wsUrl: wsUrlProp,
   style,
@@ -299,7 +303,9 @@ export function SimulatorView({
         video.addEventListener("timeupdate", onTimeUpdate);
       }
       // @ref LLP 0002#browser-playback-permission — a blocked autoplay needs a viewer click, not a codec retry
-      playbackRef.current = observeVideoPlayback(video, setPlaybackIssue);
+      const playback = observeVideoPlayback(video, setPlaybackIssue);
+      playbackRef.current = playback;
+      playbackGroup?.add(playback.play);
     } else {
       setConnected(false);
     }
@@ -318,11 +324,15 @@ export function SimulatorView({
       ) {
         video.cancelVideoFrameCallback(videoFrameCallback);
       }
-      playbackRef.current?.dispose();
+      const playback = playbackRef.current;
+      if (playback) {
+        playbackGroup?.delete(playback.play);
+        playback.dispose();
+      }
       playbackRef.current = null;
       video.srcObject = null;
     };
-  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig]);
+  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup]);
 
   useEffect(() => {
     hasAuthoritativeScreenConfigRef.current = false;
@@ -998,23 +1008,50 @@ export function SimulatorView({
         style={{
           ...overlayStyle,
           zIndex: 3,
-          flexDirection: "column",
-          gap: 12,
+          background: playbackOverlayTarget ? "transparent" : overlayStyle.background,
+          padding: playbackOverlayTarget ? DUO_PLAYBACK_CARD_PADDING : undefined,
+          boxSizing: "border-box",
           pointerEvents: "auto",
         }}
       >
-        <span style={{ color: "#fff", fontSize: 14 }}>
-          {playbackIssue === "blocked"
-            ? "Playback is paused in this browser."
-            : "Live video could not start."}
-        </span>
-        <button
-          type="button"
-          className="rounded-md bg-white px-4 py-2 text-sm font-medium text-black hover:bg-gray-200"
-          onClick={() => playbackRef.current?.play()}
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 12,
+            ...(playbackOverlayTarget && {
+              maxWidth: 320,
+              maxHeight: "100%",
+              overflowY: "auto",
+              boxSizing: "border-box",
+              padding: DUO_PLAYBACK_CARD_PADDING,
+              borderRadius: 16,
+              background: "rgba(0,0,0,0.72)",
+              boxShadow: "0 8px 32px rgba(0,0,0,0.3)",
+              textAlign: "center",
+            }),
+          }}
         >
-          {playbackIssue === "blocked" ? "Start live view" : "Retry live view"}
-        </button>
+          <span style={{ color: "#fff", fontSize: 14 }}>
+            {playbackIssue === "blocked"
+              ? "Playback is paused in this browser."
+              : "Live video could not start."}
+          </span>
+          <button
+            type="button"
+            className="rounded-md bg-white px-4 py-2 text-sm font-medium text-black hover:bg-gray-200"
+            onClick={() => {
+              if (playbackGroup) {
+                for (const play of playbackGroup) play();
+              } else {
+                playbackRef.current?.play();
+              }
+            }}
+          >
+            {playbackIssue === "blocked" ? "Start live view" : "Retry live view"}
+          </button>
+        </div>
       </div>
     ) : null;
 
