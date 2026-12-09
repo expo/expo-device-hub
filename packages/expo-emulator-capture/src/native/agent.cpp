@@ -873,7 +873,7 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kMaxConsumers; role++) {
-      ConsumerSlot& state = roles_[role];
+      ConsumerSlot& state = slots_[role];
       if (!take[role] || !state.active || state.generation != selectedGenerations[role]) continue;
       if (captured) state.captureFailures = 0;
       else if (error.kind != CaptureFailure::Transient &&
