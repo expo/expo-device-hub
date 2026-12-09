@@ -112,6 +112,8 @@ int main() {
   auto active = [&] {return agent->active_.load();};
 #endif
 
+  // initialize() starts both workers in production, including lag-async on Linux.
+  std::thread([agent] { agent->captureLoop(); }).detach();
   int first = startConsumer(path);
   if (first < 0 || !waitFor([&] { return active(); }, 1000)) return 2;
   agent->onPost(20, true);  // Render thread posts handle 20 while session 1 streams.

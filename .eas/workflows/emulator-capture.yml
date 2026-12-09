@@ -31,3 +31,24 @@ jobs:
       - name: Native and JavaScript regressions
         working_directory: packages/expo-emulator-capture
         run: bun run test
+
+  linux-native:
+    name: Linux capture build on release image
+    runs_on: linux-medium
+    image: ubuntu-26.04-jdk-17-ndk-r27b-sdk-58
+    env:
+      TURBO_CACHE: local:rw,remote:r
+    steps:
+      - uses: eas/checkout
+      - name: LLP references
+        run: python3 .llp/ref-check --root .
+      - name: Install x264 build headers
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libx264-dev
+      - uses: eas/install_node_modules
+      - name: Build Linux agent
+        run: bunx turbo run build:linux-x64 --filter=expo-emulator-capture
+      - name: Portable native and JavaScript checks
+        working_directory: packages/expo-emulator-capture
+        run: bun run test
