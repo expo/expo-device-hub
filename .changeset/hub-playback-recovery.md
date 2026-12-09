@@ -1,5 +1,5 @@
 ---
-"@expo/hub-client": patch
+"@expo/hub-client": minor
 "expo-device-hub": patch
 ---
 
