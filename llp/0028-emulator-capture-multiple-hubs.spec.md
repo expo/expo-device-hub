@@ -5,7 +5,7 @@
 **Systems:** EmulatorCapture, ServeEmu
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-12-02
-**Related:** LLP 0020, LLP 0021, LLP 0023
+**Related:** LLP 0031, LLP 0021, LLP 0023
 
 > File paths in `src/` are relative to the package that the text names. serve-emu is `packages/serve-emu/packages/serve-emu`, and the agent is `packages/expo-emulator-capture`.
 
@@ -39,7 +39,7 @@ The limit of four is Claude Code's choice: two Hubs that each stream and record.
 
 ## serve-emu
 
-- **The stream** is unchanged. A refused stream consumer gets `replaced` after hello, so the session fails with `GpuCaptureReplacedError`, and the router keeps the emulator on `grpc-screenshot` until the user selects emulator capture again ([LLP 0020](0020-emulator-capture-macos.explainer.md#integration)). Its log line now names both causes [observed: `noteCaptureTakenOver` in `src/middleware.ts`].
+- **The stream** is unchanged. A refused stream consumer gets `replaced` after hello, so the session fails with `GpuCaptureReplacedError`, and the router keeps the emulator on `grpc-screenshot` until the user selects emulator capture again ([LLP 0031](0031-emulator-capture-macos.explainer.md#integration)). Its log line now names both causes [observed: `noteCaptureTakenOver` in `src/middleware.ts`].
 - **The recording source** has an `accepted` promise. It resolves on the agent's first `configured` record for the recording. It rejects with `GpuCaptureBusyError` when `replaced` comes first, with `GpuCaptureEncoderError` for a configured record with `encoderError`, and with `GpuCaptureUnavailableError` when no configured record comes within 10 seconds or the source closes first. A refused source closes and does not connect again [observed: `accepted`, `refuse` and `onRecord` in `src/capture-recording-source.ts`].
 - **The router** waits for `accepted` before it marks the recording independent. A rejection closes the source and records the stream's packets, as for any other failed start ([LLP 0023](0023-android-recording-independent-of-stream.rfc.md#decision-2-a-recording-without-the-agent)) [observed: `startIndependentRecording` in `src/middleware.ts`].
 - Before this change, an encoder error in the first configured record failed the recording. It now falls back to the stream's packets too, which matches Decision 2 of LLP 0023 for an agent that "cannot encode" [observed: the test "a rejected recording canvas reports the encoder's reason and leaves the recording to the stream" in `tests/capture-recording-source.test.ts`].

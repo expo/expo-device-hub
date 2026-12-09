@@ -8,7 +8,6 @@
 **Revised:** 2026-11-13 (decisions confirmed; the implementation in [As built](#as-built); device test results); 2026-11-14 (on Linux, one read on the capture thread for both roles; the Linux timing matrix in [Test plan and results](#test-plan-and-results)); by Claude Code, directed by Krystof Woldrich; 2026-11-14 (restack preserves inherited native failure guards, bounded socket reads and tail retry ownership; tail delivery shares each role's FPS budget), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-11-14 (the timeline's orientation follows the pose that the screen shows; run 6 in [Test plan and results](#test-plan-and-results)), by Claude Code (Claude Opus 5.5), after an agent found the fault in the media run; 2026-11-16 (stack inherits the merged fold-recording implementation from main), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-12-02 (protocol 4 serves several consumers of each role, [LLP 0028](0028-emulator-capture-multiple-hubs.spec.md); Claude Code, directed by Krystof Woldrich); 2026-12-09 (save valid footage after unexpected capture interruptions), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
 **Related:** LLP 0001, LLP 0013, LLP 0018, LLP 0031, LLP 0021, LLP 0028, LLP 0022 (attach to a running emulator, in a later PR of the stack)
 
-
 > File paths in `src/` are relative to the package that the text names. serve-emu is `packages/serve-emu/packages/serve-emu`, the agent is `packages/expo-emulator-capture`, and the Hub is `packages/expo-device-hub`.
 
 ## Summary
