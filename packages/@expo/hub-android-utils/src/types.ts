@@ -100,6 +100,34 @@ export interface CreateDeviceOptions {
   force?: boolean;
 }
 
+/** Major, minor, and patch numbers from `emulator -version`. */
+export type EmulatorVersion = readonly [number, number, number];
+
+/** Camera mode selected by {@link prepareEmulatorCameraLaunch}. */
+export type EmulatorCameraMode = "environment" | "imagefile";
+
+/** Result of preparing camera launch flags and `environment.ini` before boot. */
+export interface CameraLaunchPreparation {
+  mode: EmulatorCameraMode;
+  args: string[];
+}
+
+/** Camera preparation options for {@link bootDevice}. */
+export interface BootCameraOptions {
+  /**
+   * Required absolute path to the placeholder PNG used as the initial
+   * `environment.ini` `scene.mode = imagefile:<path>` when the emulator
+   * supports `environment` mode.
+   */
+  placeholderImagePath: string;
+  /**
+   * Fallback launch flags (such as `-camera-back imagefile:...`) used when the
+   * emulator is older than 36.6.11, its version cannot be read, or the AVD
+   * directory cannot be resolved.
+   */
+  fallbackArgs?: readonly string[];
+}
+
 /** Options for {@link bootDevice} → `emulator -avd <name> -port <port>`. */
 export interface BootDeviceOptions {
   /** AVD name to boot → `emulator -avd <name>`. */
@@ -121,6 +149,8 @@ export interface BootDeviceOptions {
    * because the emulator is spawned directly, never through a shell.
    */
   env?: Readonly<Record<string, string>>;
+  /** Optional camera launch preparation (version check, `environment.ini`, and camera flags). */
+  camera?: BootCameraOptions;
 }
 
 /** How a spawned emulator process ended (see {@link BootedDevice.exited}). */

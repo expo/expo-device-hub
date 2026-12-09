@@ -1,6 +1,11 @@
 import { homedir } from "node:os";
 import { defaultAvdGpu } from "./avd-gpu";
-import { emulatorSerial, formatEmulatorCommand, spawnEmulator } from "./emulator";
+import {
+  emulatorSerial,
+  formatEmulatorCommand,
+  prepareEmulatorCameraLaunch,
+  spawnEmulator,
+} from "./emulator";
 import { type AndroidUtilsResult, reportError, result } from "./errors";
 import { resolveEmulatorPath } from "./sdk-paths";
 import type { BootDeviceOptions, BootedDevice, EmulatorExit } from "./types";
@@ -25,17 +30,32 @@ export async function bootDevice(
   bootOptions: BootDeviceOptions,
 ): Promise<AndroidUtilsResult<BootedDevice | null>> {
   try {
+    const mergedEnv = { ...process.env, ...bootOptions.env };
     const options = {
       ...bootOptions,
       gpu:
         bootOptions.gpu !== undefined
           ? bootOptions.gpu
           : await defaultAvdGpu(bootOptions.name, {
-              env: { ...process.env, ...bootOptions.env },
+              env: mergedEnv,
             }),
     };
-    const emulator = resolveEmulatorPath(process.env, homedir());
-    const spawned = await spawnEmulator(emulator, options);
+    const emulator = resolveEmulatorPath(mergedEnv, homedir());
+    let effectiveOptions = options;
+    if (options.camera) {
+      const prepared = await prepareEmulatorCameraLaunch({
+        emulatorPath: emulator,
+        avdName: options.name,
+        placeholderImagePath: options.camera.placeholderImagePath,
+        fallbackArgs: options.camera.fallbackArgs,
+        env: mergedEnv,
+      });
+      effectiveOptions = {
+        ...options,
+        extraArgs: [...prepared.args, ...(options.extraArgs ?? [])],
+      };
+    }
+    const spawned = await spawnEmulator(emulator, effectiveOptions);
     if (spawned.error || !spawned.value) return result(null, spawned.error);
     const child = spawned.value;
 
@@ -51,9 +71,9 @@ export async function bootDevice(
     });
 
     return result({
-      serial: emulatorSerial(options.port),
+      serial: emulatorSerial(effectiveOptions.port),
       pid: child.pid ?? null,
-      command: formatEmulatorCommand(emulator, options),
+      command: formatEmulatorCommand(emulator, effectiveOptions),
       exited,
     });
   } catch (error) {

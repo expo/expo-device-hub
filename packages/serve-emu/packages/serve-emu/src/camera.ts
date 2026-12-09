@@ -12,11 +12,32 @@
  * @ref LLP 0030#mechanism — the planned live feed; this path stays the fallback
  */
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import {
+  access,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { readEmuConsoleValue } from "./adb.ts";
+import {
+  cameraPlaceholderPath,
+  removeEngineFiles,
+  writeEnvironmentIni,
+  writeFileAtomic,
+} from "./camera-feed-files.ts";
+import {
+  CameraEngineError,
+  hasControlCharacters,
+  type CameraMode,
+} from "./camera-feed-validation.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import { execText } from "./exec.ts";
 import { HttpBodyError, readBodyLimited } from "./request-body.ts";
@@ -27,7 +48,44 @@ import {
   type CameraStatus,
 } from "./shared/api-contracts.ts";
 
-export type { CameraFacing, CameraFeedStatus, CameraStatus };
+export type { CameraFacing, CameraFeedStatus, CameraMode, CameraStatus };
+export {
+  CameraEngineError,
+  CAMERA_STREAMING_STALE_MS,
+  DEFAULT_LIVE_CAMERA_MAX_FPS,
+  DEFAULT_LIVE_SLOT_COUNT,
+  MAX_CAMERA_WS_FRAME_BYTES,
+  MAX_WEBCAM_ID_LENGTH,
+  buildEnvironmentIni,
+  hasControlCharacters,
+  isValidJpegFrame,
+  isValidWebcamIdSyntax,
+  parseEmulatorWebcamList,
+  parseIniValues,
+  type CameraCapability,
+  type CameraEngineClock,
+  type CameraEngineListeners,
+  type CameraEngineState,
+  type CameraErrorCode,
+  type CameraModeReadResult,
+  type CameraMutationOptions,
+  type CameraSourceKind,
+  type CameraSourceSpec,
+  type CameraStoppedReason,
+  type DisposeCameraOptions,
+  type HostWebcam,
+  type ReloadEnvironmentClient,
+  type RemoveEngineFilesOptions,
+  type StoredCameraImage,
+} from "./camera-feed-validation.ts";
+export { listHostWebcams } from "./emulator.ts";
+export {
+  cameraLiveSlotPath,
+  cameraPlaceholderPath,
+  removeEngineFiles,
+  sanitizeCameraSerial,
+  writeEnvironmentIni,
+} from "./camera-feed-files.ts";
 
 export const MAX_CAMERA_IMAGE_BYTES = 32 * 1024 * 1024;
 
@@ -82,7 +140,20 @@ export function cameraFeedPath(serial: string, facing: CameraFacing): string {
   return join(cameraFeedRoot(), feedFileName(serial, facing));
 }
 
-export function cameraLaunchArgs(serial: string): string[] {
+export const ENVIRONMENT_CAMERA_LAUNCH_ARGS = [
+  "-camera-back",
+  "environment",
+  "-camera-front",
+  "environment",
+] as const;
+
+export function cameraLaunchArgs(
+  serial: string,
+  mode: "imagefile" | "environment" = "imagefile",
+): string[] {
+  if (mode === "environment") {
+    return [...ENVIRONMENT_CAMERA_LAUNCH_ARGS];
+  }
   return CAMERA_FACINGS.flatMap((facing) => [
     `-camera-${facing}`,
     `imagefile:${cameraFeedPath(serial, facing)}`,
@@ -436,6 +507,49 @@ export async function seedCameraFeeds(serial: string): Promise<void> {
   await Promise.all(
     CAMERA_FACINGS.map((facing) => writeFeedFile(cameraFeedPath(serial, facing), png)),
   );
+}
+
+/** Remove stale per-facing `imagefile:` PNGs and staging temps left by an earlier run on this serial. */
+async function removeLegacyCameraFeeds(serial: string): Promise<void> {
+  await sweepStagingFiles(serial);
+  await Promise.all(
+    CAMERA_FACINGS.map((facing) => unlink(cameraFeedPath(serial, facing)).catch(() => {})),
+  );
+}
+
+/**
+ * Prepare an emulator launch in `environment` mode: clean any stale engine
+ * and legacy `imagefile:` files for the recycled serial, write the placeholder
+ * PNG, write `<avdDir>/environment.ini` atomically with `version = 1` and the
+ * placeholder `scene.mode`, and return the `-camera-* environment` launch flags.
+ * @ref LLP 0030#mechanism — write environment.ini and placeholder before boot
+ */
+export async function prepareEnvironmentCameraLaunch(
+  serial: string,
+  avdDir: string,
+): Promise<string[]> {
+  const root = cameraFeedRoot();
+  const placeholderPath = cameraPlaceholderPath(serial, root);
+  if (
+    !placeholderPath ||
+    placeholderPath.trim() !== placeholderPath ||
+    hasControlCharacters(placeholderPath)
+  ) {
+    throw new CameraEngineError("unavailable", "camera feed path contains a control character");
+  }
+  if (!avdDir || avdDir.trim() !== avdDir || hasControlCharacters(avdDir)) {
+    throw new CameraEngineError("unavailable", "AVD directory path contains a control character");
+  }
+  const avdStats = await stat(avdDir);
+  if (!avdStats.isDirectory()) {
+    throw new Error(`AVD path is not a directory: ${avdDir}`);
+  }
+  await access(avdDir, fsConstants.W_OK);
+  await removeEngineFiles(serial, root);
+  await removeLegacyCameraFeeds(serial);
+  await writeFileAtomic(placeholderPath, root, placeholderCameraImage().png);
+  await writeEnvironmentIni(avdDir, `imagefile:${placeholderPath}`);
+  return [...ENVIRONMENT_CAMERA_LAUNCH_ARGS];
 }
 
 export async function readCameraImage(
