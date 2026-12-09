@@ -14,3 +14,4 @@ export {
   sendCameraHelperCommand,
 } from "./helper";
 export { detectMediaKind, resolveSourceArg, type ResolvedSource } from "./media";
+export { cameraCapability, shmNameForUdid, stopCameraHelperDuringShutdown } from "./runtime";

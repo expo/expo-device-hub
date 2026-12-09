@@ -32,7 +32,11 @@ mock.module("../../capabilities/runtime/manager", () => ({
     calls.push(`shutdown ${udid}`);
   },
 }));
-mock.module("../../camera-runtime", () => ({ stopCameraHelperDuringShutdown: () => {} }));
+const cameraModule = await import("../../capabilities/camera");
+mock.module("../../capabilities/camera", () => ({
+  ...cameraModule,
+  stopCameraHelperDuringShutdown: () => {},
+}));
 mock.module("../../state", () => ({
   clearServeSimState: (udid: string) => calls.push(`unpublish ${udid}`),
   gridDeviceState: () => ({}),

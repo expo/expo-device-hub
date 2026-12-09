@@ -1,6 +1,6 @@
 import { execSync } from "child_process";
 import { readFileSync } from "fs";
-import { sleepSync } from "./runtime";
+import { sleepSync } from "./process-utils";
 import { listStateFiles, type ServeSimDeviceState } from "./state";
 
 /**

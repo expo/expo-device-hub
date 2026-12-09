@@ -42,7 +42,11 @@ mock.module("../../capabilities/runtime/manager", () => ({
     events.push("owner-released");
   },
 }));
-mock.module("../../camera-runtime", () => ({ stopCameraHelperDuringShutdown: () => {} }));
+const cameraModule = await import("../../capabilities/camera");
+mock.module("../../capabilities/camera", () => ({
+  ...cameraModule,
+  stopCameraHelperDuringShutdown: () => {},
+}));
 mock.module("../../state", () => ({
   clearServeSimState: (_udid: string, owner: number) => {
     expect(owner).toBe(4242);

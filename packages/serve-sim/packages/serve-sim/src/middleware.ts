@@ -46,9 +46,9 @@ import {
   closeCameraFrameStream,
   closeCameraFrameStreams,
   ownsCameraFrameStream,
-  readCameraStatus,
   writeCameraFrame,
-} from "./capabilities/camera";
+} from "./capabilities/camera/frames";
+import { readCameraStatus } from "./capabilities/camera/helper";
 import {
   captureRuntime,
   rebootedWithCaptureSince,

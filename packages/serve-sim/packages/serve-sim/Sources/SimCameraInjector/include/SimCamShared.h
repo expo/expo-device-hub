@@ -28,7 +28,7 @@
 
 #define SIMCAM_SHM_MAGIC      0x53434D31u  // 'SCM1'
 // Bumps on layout change. The helper also reports it as `protocol` in its status
-// reply, and CAMERA_HELPER_PROTOCOL in src/camera-runtime.ts must match it.
+// reply, and CAMERA_HELPER_PROTOCOL in src/capabilities/camera/runtime.ts must match it.
 #define SIMCAM_SHM_VERSION    3u
 #define SIMCAM_PIXEL_BGRA     0u
 // The helper publishes the upright source into a canvas, square unless --width/--height say

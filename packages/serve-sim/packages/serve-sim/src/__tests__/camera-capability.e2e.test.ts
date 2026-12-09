@@ -5,7 +5,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 
 import { readCameraStatus } from "../capabilities/camera/helper";
-import { cameraCapability, shmNameForUdid } from "../camera-runtime";
+import { cameraCapability, shmNameForUdid } from "../capabilities/camera";
 import {
   applyDefaultCapabilities,
   clearLaunchState,

@@ -4,7 +4,7 @@ import { bootDevice, confirmDeviceBooted, shutdownDevice } from "./device";
 import { retireDeviceSession } from "./device-session";
 import { captureRuntime } from "./capabilities/network-capture";
 import { releaseSession } from "./capabilities/runtime/manager";
-import { stopCameraHelperDuringShutdown } from "./camera-runtime";
+import { stopCameraHelperDuringShutdown } from "./capabilities/camera";
 import {
   clearServeSimState,
   gridDeviceState,

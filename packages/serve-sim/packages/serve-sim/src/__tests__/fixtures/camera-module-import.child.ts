@@ -18,6 +18,7 @@ const helper = await import("../../capabilities/camera/helper");
 const assets = await import("../../capabilities/camera/assets");
 const frames = await import("../../capabilities/camera/frames");
 const media = await import("../../capabilities/camera/media");
+const runtime = await import("../../capabilities/camera/runtime");
 const capabilities = await import("../../capabilities");
 
 assert.equal(camera.readCameraStatus, helper.readCameraStatus);
@@ -26,6 +27,8 @@ assert.equal(camera.locateCameraHelper, assets.locateCameraHelper);
 assert.equal(camera.buildCameraHelper, assets.buildCameraHelper);
 assert.equal(camera.writeCameraFrame, frames.writeCameraFrame);
 assert.equal(camera.resolveSourceArg, media.resolveSourceArg);
+assert.equal(camera.cameraCapability, runtime.cameraCapability);
+assert.equal(camera.stopCameraHelperDuringShutdown, runtime.stopCameraHelperDuringShutdown);
 assert.deepEqual(capabilities.registeredCapabilities(), []);
 assert.deepEqual(
   events.map((event) => process.rawListeners(event)),
