@@ -537,6 +537,25 @@ describe("capture recording source", () => {
     }
   });
 
+  test("preserves a source failure before validating success-only canvas metadata", async () => {
+    const { agent, start, recorder } = await setup();
+    const message = "NVIDIA frame capture failed: renderer CUDA registration failed";
+    agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
+    const source = await start();
+    try {
+      // The agent may only know a safe fallback size when the first copy fails.
+      // A sized error record is valid even when it cannot acknowledge this canvas.
+      agent.peers[0]!.write(
+        record(GPU_RECORD.configured, json({ encoderError: message }), 0n, 2, 2),
+      );
+      await expect(recorder.ready).rejects.toThrow(message);
+      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
+    } finally {
+      source.close();
+      await agent.close();
+    }
+  });
+
   test("a delayed frame keeps its old geometry after the next fold is configured", async () => {
     const { agent, start, recorder, manifest, advance } = await setup();
     agent.onConnect((socket) =>

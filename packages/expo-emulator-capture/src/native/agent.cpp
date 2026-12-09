@@ -856,12 +856,16 @@ uint64_t Agent::nextPts() {
 bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
                       const std::array<uint64_t, kRoleCount>& selectedGenerations) {
 #if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
-  std::lock_guard<std::mutex> captureGuard(captureMutex_);
+  std::unique_lock<std::mutex> captureGuard(captureMutex_);
 #endif
   const bool captured = frames_->capture(handle, out, error);
 #if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
   // @ref LLP 0021#nvidia-integration — persistent source failures reach each affected consumer
-  std::vector<uint64_t> failed;
+  struct FailedCapture {
+    uint64_t generation;
+    uint32_t width, height, fps;
+  };
+  std::vector<FailedCapture> failed;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kRoleCount; role++) {
@@ -875,15 +879,22 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
         state.keyRequested = false;
         state.keyNeededByOutput = false;
         state.settingsChanged = true; // Wake the encoder to release its session.
-        failed.push_back(state.generation);
+        // Configured records are sized even on failure. Keep the recording's
+        // canvas (when known), and valid fallback dimensions before its first copy.
+        const bool recording = role == kRoleRecording;
+        failed.push_back({state.generation,
+          uint32_t(std::clamp(recording ? state.canvasWidth : state.announcedWidth, 2, kMaxEdge)),
+          uint32_t(std::clamp(recording ? state.canvasHeight : state.announcedHeight, 2, kMaxEdge)),
+          uint32_t(std::clamp(state.settings.fps, 1, kMaxFps))});
         state.wake.notify_one();
       }
     }
   }
-  for (uint64_t generation : failed) {
+  captureGuard.unlock();
+  for (const auto& failure : failed) {
     const std::string details = "{\"encoderError\":\"NVIDIA frame capture failed: " +
                                 jsonEscape(error.message) + "\"}";
-    sendRecord(generation, kConfigured, 0, 0, 0,
+    sendRecord(failure.generation, kConfigured, failure.width, failure.height, failure.fps,
                reinterpret_cast<const uint8_t*>(details.data()), details.size());
   }
 #else

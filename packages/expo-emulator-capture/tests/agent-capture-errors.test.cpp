@@ -19,12 +19,7 @@ std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullpt
 std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink) {
   return nullptr;
 }
-Clock::time_point probeFinished;
-std::string h264EncoderProblem() {
-  std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  probeFinished = Clock::now();
-  return "no encoder in this test";
-}
+std::string h264EncoderProblem() { return "no encoder in this test"; }
 }
 
 class FailingSource final : public expo_capture::FrameSource {
@@ -54,6 +49,10 @@ void connect(expo_capture::Agent& a, int role, uint64_t generation) {
   state.active = true;
   state.generation = generation;
   state.captureFailures = 0;
+  state.announcedWidth = 720;
+  state.announcedHeight = 1280;
+  state.canvasWidth = 2076;
+  state.canvasHeight = 2424;
 }
 
 void verifyError(const expo_capture::Connection& connection) {
@@ -61,6 +60,9 @@ void verifyError(const expo_capture::Connection& connection) {
   assert(connection.output.size() == 1);
   const auto& bytes = connection.output.front().bytes;
   assert(readU32(bytes.data() + 16) == kConfigured);
+  assert(readU32(bytes.data() + 20) >= 1 && readU32(bytes.data() + 20) <= 4096);
+  assert(readU32(bytes.data() + 24) >= 1 && readU32(bytes.data() + 24) <= 4096);
+  assert(readU32(bytes.data() + 28) >= 1 && readU32(bytes.data() + 28) <= 120);
   std::string json(bytes.begin() + kHeaderBytes, bytes.end());
   assert(json.find("encoderError") != std::string::npos);
   assert(json.find("renderer CUDA registration failed") != std::string::npos);
@@ -95,6 +97,8 @@ int main() {
   for (int n = 0; n < 30; n++) post();
   assert(!a.roles_[0].active && !a.roles_[1].active);
   for (const auto& connection : a.connections_) verifyError(*connection);
+  assert(readU32(a.connections_[0]->output.front().bytes.data() + 20) == 720);
+  assert(readU32(a.connections_[1]->output.front().bytes.data() + 20) == 2076);
   const int stoppedAt = fail->calls;
   post();
   assert(fail->calls == stoppedAt);
@@ -125,6 +129,7 @@ int main() {
       bool take[kRoleCount] = {}; take[0] = true;
       b.deliverTail(10, 0, take, b.generations(), 1);
     } else {
+      b.roles_[0].announcedWidth = b.roles_[0].announcedHeight = 0;
       PendingFrame frame;
       assert(!b.captureNow(frame));
     }

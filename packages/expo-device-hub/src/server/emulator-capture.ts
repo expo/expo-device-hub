@@ -11,7 +11,11 @@ import {
 import { lstat, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { EMULATOR_CAPTURE_PACKAGE, installEmulatorCapture } from "./emulator-capture-install";
+import {
+  EMULATOR_CAPTURE_PACKAGE,
+  installEmulatorCapture,
+  type EmulatorCaptureBackend,
+} from "./emulator-capture-install";
 
 /** Turns the experimental emulator capture on: `1`. The CLI flag sets it too. */
 export const EMULATOR_CAPTURE_ENV = "EXPO_DEVICE_HUB_EXPERIMENTAL_EMULATOR_CAPTURE";
@@ -149,7 +153,7 @@ export function readEmulatorCapture(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-  install: (options: { backend: "default" | "nvidia" }) => Promise<string> = (options) =>
+  install: (options: { backend: EmulatorCaptureBackend }) => Promise<string> = (options) =>
     installEmulatorCapture({ platform, ...options }),
   encoderProblem: (host: EmulatorCapture["platform"]) => string | null = (host) =>
     emulatorCaptureEncoderProblem(host, env),

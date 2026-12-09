@@ -152,6 +152,10 @@ bun scripts/compile-nvidia.mjs
 bun scripts/build.mjs --target linux-x64 --nvidia
 ```
 
+Run the preparation and extraction once, before modifying sources. For later
+rebuilds, repeat only the final three build commands; setup verifies the official
+checkout and is not part of rebuilding modified sources.
+
 The rebuilt library is `dist/linux-x64/libexpo_emulator_capture_nvidia.so`.
 The FFmpeg build recipe accepts an extracted or modified source tree without a
 Git database. Official release builds separately run `scripts/package-ffmpeg-source.mjs`

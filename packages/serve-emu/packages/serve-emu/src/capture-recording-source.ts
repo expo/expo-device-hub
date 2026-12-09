@@ -235,12 +235,14 @@ export async function startCaptureRecordingSource(
       native = { width: record.width, height: record.height };
       return;
     }
+    // A sized failure may precede the first copy and a known output canvas.
+    // Preserve its reason before checking geometry used only by successful records.
+    const details = record.flags === GPU_RECORD.configured ? parseGpuDetails(record.data) : null;
+    if (typeof details?.encoderError === "string" && details.encoderError)
+      throw new GpuCaptureEncoderError(details.encoderError);
     if (record.width !== canvas.width || record.height !== canvas.height)
       throw new Error("The capture agent changed the recording canvas");
-    if (record.flags === GPU_RECORD.configured) {
-      const details = parseGpuDetails(record.data);
-      if (typeof details.encoderError === "string" && details.encoderError)
-        throw new GpuCaptureEncoderError(details.encoderError);
+    if (details) {
       const contentRect = contentRectFrom(details.contentRect, canvas);
       const fromPts = details.fromPts;
       if (details.role !== "recording" || !contentRect || !Number.isSafeInteger(fromPts))
