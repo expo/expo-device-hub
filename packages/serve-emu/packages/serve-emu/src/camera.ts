@@ -9,15 +9,39 @@
  * emulator exposes no console or gRPC command that re-points a camera started
  * in `imagefile:` mode. A camera started in `environment` mode is different:
  * gRPC `reloadEnvironment` changes its source at runtime, with no camera reopen.
- * @ref LLP 0030#mechanism — the planned live feed; this path stays the fallback
+ * @ref LLP 0030#mechanism — environment mode uses gRPC reloadEnvironment; imagefile stays the fallback
  */
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import {
+  access,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { deflateSync } from "node:zlib";
 import { readEmuConsoleValue } from "./adb.ts";
+import {
+  cameraPlaceholderPath,
+  removeEngineFiles,
+  writeEnvironmentIni,
+  writeFileAtomic,
+} from "./camera-feed-files.ts";
+import {
+  CameraEngineError,
+  hasControlCharacters,
+  type CameraMode,
+} from "./camera-feed-validation.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
+import { findEmulatorInstanceId } from "./emulator-grpc.ts";
 import { execText } from "./exec.ts";
 import { HttpBodyError, readBodyLimited } from "./request-body.ts";
 import {
@@ -27,7 +51,44 @@ import {
   type CameraStatus,
 } from "./shared/api-contracts.ts";
 
-export type { CameraFacing, CameraFeedStatus, CameraStatus };
+export type { CameraFacing, CameraFeedStatus, CameraMode, CameraStatus };
+export {
+  CameraEngineError,
+  CAMERA_STREAMING_STALE_MS,
+  DEFAULT_LIVE_CAMERA_MAX_FPS,
+  DEFAULT_LIVE_SLOT_COUNT,
+  MAX_CAMERA_WS_FRAME_BYTES,
+  MAX_WEBCAM_ID_LENGTH,
+  buildEnvironmentIni,
+  hasControlCharacters,
+  isValidJpegFrame,
+  isValidWebcamIdSyntax,
+  parseEmulatorWebcamList,
+  parseIniValues,
+  type CameraCapability,
+  type CameraEngineClock,
+  type CameraEngineListeners,
+  type CameraEngineState,
+  type CameraErrorCode,
+  type CameraModeReadResult,
+  type CameraMutationOptions,
+  type CameraSourceKind,
+  type CameraSourceSpec,
+  type CameraStoppedReason,
+  type DisposeCameraOptions,
+  type HostWebcam,
+  type ReloadEnvironmentClient,
+  type RemoveEngineFilesOptions,
+  type StoredCameraImage,
+} from "./camera-feed-validation.ts";
+export { listHostWebcams } from "./emulator.ts";
+export {
+  cameraLiveSlotPath,
+  cameraPlaceholderPath,
+  removeEngineFiles,
+  sanitizeCameraSerial,
+  writeEnvironmentIni,
+} from "./camera-feed-files.ts";
 
 export const MAX_CAMERA_IMAGE_BYTES = 32 * 1024 * 1024;
 
@@ -35,7 +96,12 @@ const DEFAULT_FEED_ROOT = join(homedir(), ".cache", "serve-emu", "camera");
 
 /** Read per call so tests and read-only home directories can redirect it. */
 export function cameraFeedRoot(): string {
-  return process.env.SERVE_EMU_CAMERA_DIR ?? DEFAULT_FEED_ROOT;
+  const configured = process.env.SERVE_EMU_CAMERA_DIR;
+  if (!configured || !configured.trim()) return DEFAULT_FEED_ROOT;
+  if (configured.trim() !== configured || hasControlCharacters(configured)) {
+    return configured;
+  }
+  return resolve(configured);
 }
 const PLACEHOLDER_SIZE = { width: 1280, height: 960 };
 const PLACEHOLDER_CELL = 64;
@@ -82,7 +148,20 @@ export function cameraFeedPath(serial: string, facing: CameraFacing): string {
   return join(cameraFeedRoot(), feedFileName(serial, facing));
 }
 
-export function cameraLaunchArgs(serial: string): string[] {
+export const ENVIRONMENT_CAMERA_LAUNCH_ARGS = [
+  "-camera-back",
+  "environment",
+  "-camera-front",
+  "environment",
+] as const;
+
+export function cameraLaunchArgs(
+  serial: string,
+  mode: "imagefile" | "environment" = "imagefile",
+): string[] {
+  if (mode === "environment") {
+    return [...ENVIRONMENT_CAMERA_LAUNCH_ARGS];
+  }
   return CAMERA_FACINGS.flatMap((facing) => [
     `-camera-${facing}`,
     `imagefile:${cameraFeedPath(serial, facing)}`,
@@ -323,6 +402,70 @@ function iniValues(text: string): Map<string, string> {
   return values;
 }
 
+async function readEmulatorProcessCwd(
+  serial: string,
+  runExec: typeof execText = execText,
+): Promise<string | null> {
+  const instanceId = findEmulatorInstanceId(serial);
+  const pidMatch = instanceId?.match(/^pid:(\d+):/);
+  if (!pidMatch) return null;
+  const pid = pidMatch[1]!;
+  if (process.platform === "linux") {
+    try {
+      const cwd = await readlink(`/proc/${pid}/cwd`);
+      return isAbsolute(cwd) ? cwd : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "darwin") {
+    const res = await runExec("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], {
+      timeout: 2_000,
+      maxBuffer: 4 * 1024,
+      lane: "interactive",
+    });
+    if (res.status !== 0 || res.error !== null) return null;
+    const lines = res.stdout.split(/\r?\n/);
+    const cwdIndex = lines.indexOf("fcwd");
+    const pathLine = cwdIndex !== -1 ? lines[cwdIndex + 1] : undefined;
+    const cwd = pathLine?.startsWith("n") ? pathLine.slice(1) : "";
+    return isAbsolute(cwd) ? cwd : null;
+  }
+  return null;
+}
+
+async function sameTargetPath(a: string, b: string): Promise<boolean> {
+  const resolvedA = resolve(a);
+  const resolvedB = resolve(b);
+  if (resolvedA === resolvedB) return true;
+  try {
+    const [realDirA, realDirB] = await Promise.all([
+      realpath(dirname(resolvedA)),
+      realpath(dirname(resolvedB)),
+    ]);
+    return realDirA === realDirB && basename(resolvedA) === basename(resolvedB);
+  } catch {
+    return false;
+  }
+}
+
+async function matchesImagefileFeed(
+  configured: string | undefined,
+  expectedPath: string,
+  getEmulatorCwd: () => Promise<string | null>,
+): Promise<boolean> {
+  if (!configured || !configured.startsWith("imagefile:")) return false;
+  const rawPath = configured.slice("imagefile:".length);
+  if (!rawPath) return false;
+  if (configured === `imagefile:${expectedPath}`) return true;
+  if (isAbsolute(rawPath)) {
+    return sameTargetPath(rawPath, expectedPath);
+  }
+  const emulatorCwd = await getEmulatorCwd();
+  if (!emulatorCwd || !isAbsolute(emulatorCwd)) return false;
+  return sameTargetPath(resolve(emulatorCwd, rawPath), expectedPath);
+}
+
 /**
  * Ask the running emulator whether serve-emu's feeds are its camera source.
  *
@@ -336,6 +479,7 @@ function iniValues(text: string): Map<string, string> {
 export async function readCameraWiring(
   serial: string,
   runExec: typeof execText = execText,
+  readEmulatorCwd?: (serial: string) => Promise<string | null> | string | null,
 ): Promise<boolean> {
   if (!isEmulatorSerial(serial)) return false;
   const avdPath = await readEmuConsoleValue(serial, ["avd", "path"], runExec);
@@ -347,9 +491,28 @@ export async function readCameraWiring(
     return false;
   }
   const values = iniValues(config);
-  return CAMERA_FACINGS.every(
-    (facing) => values.get(`hw.camera.${facing}`) === `imagefile:${cameraFeedPath(serial, facing)}`,
-  );
+  const cwdReader =
+    readEmulatorCwd ??
+    (runExec === execText ? (target: string) => readEmulatorProcessCwd(target, runExec) : null);
+  let emulatorCwdPromise: Promise<string | null> | null = null;
+  const getEmulatorCwd = () => {
+    if (!emulatorCwdPromise) {
+      emulatorCwdPromise = cwdReader ? Promise.resolve(cwdReader(serial)) : Promise.resolve(null);
+    }
+    return emulatorCwdPromise;
+  };
+  for (const facing of CAMERA_FACINGS) {
+    if (
+      !(await matchesImagefileFeed(
+        values.get(`hw.camera.${facing}`),
+        cameraFeedPath(serial, facing),
+        getEmulatorCwd,
+      ))
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -436,6 +599,72 @@ export async function seedCameraFeeds(serial: string): Promise<void> {
   await Promise.all(
     CAMERA_FACINGS.map((facing) => writeFeedFile(cameraFeedPath(serial, facing), png)),
   );
+}
+
+/** Remove stale per-facing `imagefile:` PNGs and staging temps left by an earlier run on this serial. */
+async function removeLegacyCameraFeeds(serial: string): Promise<void> {
+  await sweepStagingFiles(serial);
+  await Promise.all(
+    CAMERA_FACINGS.map((facing) => unlink(cameraFeedPath(serial, facing)).catch(() => {})),
+  );
+}
+
+/**
+ * Prepare an emulator launch in `environment` mode: clean any stale engine
+ * and legacy `imagefile:` files for the recycled serial, write the placeholder
+ * PNG, write `<avdDir>/environment.ini` atomically with `version = 1` and the
+ * placeholder `scene.mode`, and return the `-camera-* environment` launch flags.
+ * @ref LLP 0030#mechanism — write environment.ini and placeholder before boot
+ */
+export async function prepareEnvironmentCameraLaunch(
+  serial: string,
+  avdDir: string,
+): Promise<string[]> {
+  const root = cameraFeedRoot();
+  if (!root || hasControlCharacters(root)) {
+    throw new CameraEngineError("unavailable", "camera feed path contains a control character");
+  }
+  if (root.trim() !== root) {
+    throw new CameraEngineError(
+      "unavailable",
+      "camera feed path must not have leading or trailing whitespace",
+    );
+  }
+  const placeholderPath = cameraPlaceholderPath(serial, root);
+  if (!placeholderPath || hasControlCharacters(placeholderPath)) {
+    throw new CameraEngineError("unavailable", "camera feed path contains a control character");
+  }
+  if (placeholderPath.trim() !== placeholderPath) {
+    throw new CameraEngineError(
+      "unavailable",
+      "camera feed path must not have leading or trailing whitespace",
+    );
+  }
+  if (!isAbsolute(placeholderPath)) {
+    throw new CameraEngineError("unavailable", "camera feed path must be an absolute path");
+  }
+  if (!avdDir || hasControlCharacters(avdDir)) {
+    throw new CameraEngineError("unavailable", "AVD directory path contains a control character");
+  }
+  if (avdDir.trim() !== avdDir) {
+    throw new CameraEngineError(
+      "unavailable",
+      "AVD directory path must not have leading or trailing whitespace",
+    );
+  }
+  if (!isAbsolute(avdDir)) {
+    throw new CameraEngineError("unavailable", "AVD directory path must be an absolute path");
+  }
+  const avdStats = await stat(avdDir);
+  if (!avdStats.isDirectory()) {
+    throw new Error(`AVD path is not a directory: ${avdDir}`);
+  }
+  await access(avdDir, fsConstants.W_OK);
+  await removeEngineFiles(serial, root);
+  await removeLegacyCameraFeeds(serial);
+  await writeFileAtomic(placeholderPath, root, placeholderCameraImage().png);
+  await writeEnvironmentIni(avdDir, `imagefile:${placeholderPath}`);
+  return [...ENVIRONMENT_CAMERA_LAUNCH_ARGS];
 }
 
 export async function readCameraImage(
