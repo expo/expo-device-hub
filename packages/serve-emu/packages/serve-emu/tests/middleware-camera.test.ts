@@ -11,8 +11,10 @@ import {
   createCameraEngineRegistry,
   placeholderCameraImage,
   prepareEnvironmentCameraLaunch,
+  readCameraModeDetailed,
 } from "../src/camera.ts";
 import type { RunningAvd } from "../src/emulator.ts";
+import type { execText } from "../src/exec.ts";
 import { createRouter, type EmuApp, type RouterDependencies } from "../src/middleware.ts";
 import {
   parseCameraStatusResponse,
@@ -615,16 +617,18 @@ describe("createRouter camera routes", () => {
       expect(registry.hasState("emulator-5558")).toBe(false);
       expect(await Bun.file(cameraPlaceholderPath("emulator-5558", root)).exists()).toBe(false);
 
-      // 3. /api/avds/stop does NOT delete feed files if killEmulator rejects.
+      // 3. /api/avds/stop closes runtime resources before killEmulator, and preserves files on disk if killEmulator rejects.
       const uploadRes = await router.handleRequest(
         postImage("/api/camera/image?facing=back", solidPng(16, 16, [4, 5, 6])),
       );
       expect(uploadRes.status).toBe(200);
-      const storedPath = registry.get(SERIAL)!.getStoredImagePath()!;
+      const engineBeforeStop = registry.get(SERIAL)!;
+      const storedPath = engineBeforeStop.getStoredImagePath()!;
       expect(await Bun.file(storedPath).exists()).toBe(true);
 
       const stopRes = await router.handleRequest(post("/api/avds/stop", { serial: SERIAL }));
       expect(stopRes.status).toBe(400);
+      expect(engineBeforeStop.isDisposed()).toBe(true);
       expect(await Bun.file(storedPath).exists()).toBe(true);
 
       // 4. Camera routes return 503 after router.stopAll().
@@ -635,6 +639,688 @@ describe("createRouter camera routes", () => {
     } finally {
       await registry.disposeAll();
       await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("router stopAll closes runtime camera resources without deleting active files and reattach recovers the upload, while POST /api/avds/stop deletes them", async () => {
+    let grpcClosed = 0;
+    const reloads: string[] = [];
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-router-shutdown-avd-"));
+    const makeRegistry = () =>
+      createCameraEngineRegistry({
+        feedRoot: () => root,
+        readMode: async () => "environment",
+        readAvdDir: async () => avdDir,
+        isVersionSupported: async () => true,
+        openGrpcClient: async () => ({
+          reloadEnvironment: async (config) => {
+            reloads.push(config);
+            await writeFile(join(avdDir, "environment.ini"), config, "utf8");
+            return true;
+          },
+          close: () => {
+            grpcClosed += 1;
+          },
+        }),
+      });
+
+    try {
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDir);
+      const registry1 = makeRegistry();
+      const router1 = createRouter(
+        {},
+        {
+          ...routerDependencies(onlineState()),
+          readCameraMode: async () => "environment",
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry1,
+        },
+      );
+
+      const customPng = solidPng(48, 36, [21, 42, 63]);
+      const uploadRes = await router1.handleRequest(
+        postImage("/api/camera/image?facing=back", customPng),
+      );
+      expect(uploadRes.status).toBe(200);
+      const engine1 = registry1.get(SERIAL)!;
+      const uploadedPath = engine1.getStoredImagePath()!;
+      expect(uploadedPath).not.toBeNull();
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+
+      // Stopping the router closes runtime resources without deleting the running emulator's active files.
+      await router1.stopAll();
+      expect(engine1.isDisposed()).toBe(true);
+      expect(grpcClosed).toBe(1);
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+
+      // A new router reattaching to the same still-running emulator recovers the uploaded PNG.
+      const registry2 = makeRegistry();
+      const router2 = createRouter(
+        {},
+        {
+          ...routerDependencies(onlineState()),
+          readCameraMode: async () => "environment",
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry2,
+        },
+      );
+      try {
+        const status = await cameraStatus(await router2.handleRequest(get("/api/camera")));
+        expect(feed(status, "back")).toMatchObject({
+          present: true,
+          placeholder: false,
+          width: 48,
+          height: 36,
+          digest: digestOf(customPng),
+        });
+        const imgRes = await router2.handleRequest(get("/api/camera/image?facing=front"));
+        expect(imgRes.status).toBe(200);
+        expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(Uint8Array.from(customPng));
+
+        // Explicitly stopping the emulator DOES delete its feed files.
+        const stopRes = await router2.handleRequest(post("/api/avds/stop", { serial: SERIAL }));
+        expect(stopRes.status).toBe(200);
+        expect(await Bun.file(uploadedPath).exists()).toBe(false);
+        expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(false);
+      } finally {
+        await registry2.disposeAll();
+      }
+    } finally {
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("externally restarting an emulator on the same serial while offline invalidates cached mode, engine, and gRPC client", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-ext-restart-avd-"));
+    let currentInstanceId = "pid:1001:/avds/Old.avd";
+    let currentMode: "imagefile" | "environment" | null = "imagefile";
+    let modeReads = 0;
+    const reloads: Array<{ clientId: number; config: string }> = [];
+    const closedClients: number[] = [];
+    let nextClientId = 0;
+
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: async () => {
+        modeReads += 1;
+        return {
+          mode: currentMode,
+          authoritative: true,
+          avdDir: currentMode === "environment" ? avdDir : null,
+        };
+      },
+      readInstanceId: () => currentInstanceId,
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => {
+        const clientId = ++nextClientId;
+        return {
+          reloadEnvironment: async (config) => {
+            reloads.push({ clientId, config });
+            await writeFile(join(avdDir, "environment.ini"), config, "utf8");
+            return true;
+          },
+          close: () => {
+            closedClients.push(clientId);
+          },
+        };
+      },
+    });
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(onlineState()),
+        readEmulatorVersion: async () => [37, 2, 13],
+        cameraRegistry: registry,
+      },
+    );
+
+    try {
+      // Boot 1: imagefile mode cached by GET /api/camera.
+      const status1 = await cameraStatus(await router.handleRequest(get("/api/camera")));
+      expect(status1.wiredAtLaunch).toBe(true);
+      expect(modeReads).toBe(1);
+
+      // External restart on port 5554 while offline (no intervening camera request) -> Boot 2 in environment mode.
+      currentInstanceId = `pid:2002:${avdDir}`;
+      currentMode = "environment";
+      await Bun.write(cameraPlaceholderPath(SERIAL, root), placeholderCameraImage().png);
+
+      const png2 = solidPng(32, 24, [10, 120, 200]);
+      const upload2 = await router.handleRequest(postImage("/api/camera/image?facing=back", png2));
+      expect(upload2.status).toBe(200);
+      // Must have re-read mode as environment and reloaded via gRPC instead of writing the old imagefile path.
+      expect(modeReads).toBe(2);
+      expect(reloads).toHaveLength(1);
+      expect(reloads[0]!.clientId).toBe(1);
+      expect(await Bun.file(cameraFeedPath(SERIAL, "back")).exists()).toBe(false);
+
+      const engine2 = registry.get(SERIAL)!;
+      const boot2ImagePath = engine2.getStoredImagePath()!;
+      expect(await Bun.file(boot2ImagePath).exists()).toBe(true);
+      registry.markUnimplemented(SERIAL);
+
+      // Second external restart on the same port while offline -> Boot 3 in environment mode.
+      currentInstanceId = `pid:3003:${avdDir}`;
+      const png3 = solidPng(40, 30, [200, 40, 40]);
+      const upload3 = await router.handleRequest(postImage("/api/camera/image?facing=back", png3));
+      expect(upload3.status).toBe(200);
+      expect(modeReads).toBe(3);
+      expect(engine2.isDisposed()).toBe(true);
+      expect(closedClients).toEqual([1]);
+      expect(registry.isUnimplemented(SERIAL)).toBe(false);
+      // Boot 2's saved image was hydrated from environment.ini and cleaned up after Boot 3's replacement reload returned.
+      expect(await Bun.file(boot2ImagePath).exists()).toBe(false);
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+      expect(reloads).toHaveLength(2);
+      expect(reloads[1]!.clientId).toBe(2);
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("upgrades fallback boot_id identity to pid_<PID>.ini on the same boot without disposing the engine, then avoids fallback calls", async () => {
+    const identity = { primary: null as string | null, boot: "boot:aaa-111" };
+    let fallbackCalls = 0;
+    let modeReads = 0;
+    const reloads: string[] = [];
+
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: async () => {
+        modeReads += 1;
+        return { mode: "environment", authoritative: true };
+      },
+      readInstanceId: () => identity.primary,
+      readFallbackInstanceId: async () => {
+        fallbackCalls += 1;
+        return identity.boot;
+      },
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => {
+        // Simulates adb emu grpc creating pid_<PID>.ini on the same running emulator.
+        identity.primary = "pid:4242:/avds/Pixel.avd";
+        return {
+          reloadEnvironment: async (config) => {
+            reloads.push(config);
+            return true;
+          },
+          close: () => {},
+        };
+      },
+    });
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(onlineState()),
+        readEmulatorVersion: async () => [37, 2, 13],
+        cameraRegistry: registry,
+      },
+    );
+
+    try {
+      await Bun.write(cameraPlaceholderPath(SERIAL, root), placeholderCameraImage().png);
+
+      // 1. First request before gRPC activation caches mode with fallback boot_id.
+      const res1 = await router.handleRequest(
+        postImage("/api/camera/image?facing=back", solidPng(16, 16, [1, 2, 3])),
+      );
+      expect(res1.status).toBe(200);
+      const engine = registry.get(SERIAL)!;
+      expect(engine).toBeDefined();
+      expect(modeReads).toBe(1);
+      // openGrpcClient now populated primary = "pid:4242:...".
+      expect(identity.primary).toBe("pid:4242:/avds/Pixel.avd");
+
+      // 2. Next request sees same boot_id and upgrades to primary without disposing the engine.
+      const res2 = await router.handleRequest(
+        postImage("/api/camera/image?facing=back", solidPng(20, 20, [4, 5, 6])),
+      );
+      expect(res2.status).toBe(200);
+      expect(engine.isDisposed()).toBe(false);
+      expect(registry.get(SERIAL)).toBe(engine);
+      expect(modeReads).toBe(1);
+
+      // 3. Subsequent requests use the local primary fast path with zero fallback adb calls.
+      const fallbackBefore = fallbackCalls;
+      expect((await router.handleRequest(get("/api/camera"))).status).toBe(200);
+      expect((await router.handleRequest(get("/api/camera/image?facing=back"))).status).toBe(200);
+      expect(fallbackCalls).toBe(fallbackBefore);
+      expect(modeReads).toBe(1);
+
+      // 4. External restart to a new emulator without gRPC yet invalidates via primary change.
+      identity.primary = null;
+      identity.boot = "boot:bbb-222";
+      expect((await router.handleRequest(get("/api/camera"))).status).toBe(200);
+      expect(engine.isDisposed()).toBe(true);
+      expect(modeReads).toBe(2);
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("same AVD restarting externally on the same port preserves its saved PNG for status and image reads", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-same-avd-restart-"));
+    let currentInstanceId = `pid:1001:${avdDir}`;
+    let avdPathCalls = 0;
+    const fakeExec = (async (_cmd: string, args: string[]) => {
+      if (args.join(" ") === `-s ${SERIAL} emu avd path`) {
+        avdPathCalls += 1;
+        return { status: 0, stdout: `${avdDir}\nOK\n`, stderr: "", error: null };
+      }
+      return { status: 1, stdout: "", stderr: "unexpected command", error: null };
+    }) as typeof execText;
+
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: (serial) => readCameraModeDetailed(serial, fakeExec),
+      readInstanceId: () => currentInstanceId,
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async (config) => {
+          // Real emulator rewrites <avdDir>/environment.ini on every reloadEnvironment.
+          await writeFile(join(avdDir, "environment.ini"), config, "utf8");
+          return true;
+        },
+        close: () => {},
+      }),
+    });
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(onlineState()),
+        readEmulatorVersion: async () => [37, 2, 13],
+        cameraRegistry: registry,
+      },
+    );
+
+    try {
+      await writeFile(
+        join(avdDir, "hardware-qemu.ini"),
+        "hw.camera.back = environment\nhw.camera.front = environment\n",
+        "utf8",
+      );
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDir, registry);
+
+      const uploadedPng = solidPng(40, 30, [15, 180, 90]);
+      const uploadRes = await router.handleRequest(
+        postImage("/api/camera/image?facing=back", uploadedPng),
+      );
+      expect(uploadRes.status).toBe(200);
+      const oldEngine = registry.get(SERIAL)!;
+      const uploadedPath = oldEngine.getStoredImagePath()!;
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+
+      // Same AVD restarts externally on the same port with its saved environment.ini intact.
+      currentInstanceId = `pid:2002:${avdDir}`;
+
+      const status = await cameraStatus(await router.handleRequest(get("/api/camera")));
+      expect(oldEngine.isDisposed()).toBe(true);
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+      expect(feed(status, "back")).toMatchObject({
+        present: true,
+        placeholder: false,
+        width: 40,
+        height: 30,
+        digest: digestOf(uploadedPng),
+      });
+
+      const imgRes = await router.handleRequest(get("/api/camera/image?facing=front"));
+      expect(imgRes.status).toBe(200);
+      expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(Uint8Array.from(uploadedPng));
+
+      // AVD path was cached with the new instance identity: status + image read did not repeat adb.
+      const callsAfterRestart = avdPathCalls;
+      expect((await router.handleRequest(get("/api/camera"))).status).toBe(200);
+      expect((await router.handleRequest(get("/api/camera/image?facing=back"))).status).toBe(200);
+      expect(avdPathCalls).toBe(callsAfterRestart);
+
+      // A subsequent replacement upload cleans up the recovered file after its reload returns.
+      const replacementPng = solidPng(24, 24, [200, 40, 40]);
+      expect(
+        (await router.handleRequest(postImage("/api/camera/image?facing=back", replacementPng)))
+          .status,
+      ).toBe(200);
+      expect(await Bun.file(uploadedPath).exists()).toBe(false);
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("different AVD inheriting the port after detach returns placeholder without returning or deleting the old AVD upload", async () => {
+    const avdDirA = await mkdtemp(join(tmpdir(), "serve-emu-avd-a-"));
+    const avdDirB = await mkdtemp(join(tmpdir(), "serve-emu-avd-b-"));
+    let activeAvdDir = avdDirA;
+    const fakeExec = (async (_cmd: string, args: string[]) => {
+      if (args.join(" ") === `-s ${SERIAL} emu avd path`) {
+        return { status: 0, stdout: `${activeAvdDir}\nOK\n`, stderr: "", error: null };
+      }
+      return { status: 1, stdout: "", stderr: "unexpected command", error: null };
+    }) as typeof execText;
+
+    const makeRegistry = () =>
+      createCameraEngineRegistry({
+        feedRoot: () => root,
+        readModeDetailed: (serial) => readCameraModeDetailed(serial, fakeExec),
+        isVersionSupported: async () => true,
+        openGrpcClient: async () => ({
+          reloadEnvironment: async (config) => {
+            await writeFile(join(activeAvdDir, "environment.ini"), config, "utf8");
+            return true;
+          },
+          close: () => {},
+        }),
+      });
+
+    try {
+      for (const dir of [avdDirA, avdDirB]) {
+        await writeFile(
+          join(dir, "hardware-qemu.ini"),
+          "hw.camera.back = environment\nhw.camera.front = environment\n",
+          "utf8",
+        );
+      }
+      // Boot AVD B with placeholder first so its environment.ini points to placeholder.png.
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDirB);
+      // Boot AVD A with placeholder and upload a custom PNG.
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDirA);
+
+      const registry1 = makeRegistry();
+      const router1 = createRouter(
+        {},
+        {
+          ...routerDependencies(onlineState()),
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry1,
+        },
+      );
+      const avdAPng = solidPng(32, 24, [10, 40, 220]);
+      expect(
+        (await router1.handleRequest(postImage("/api/camera/image?facing=back", avdAPng))).status,
+      ).toBe(200);
+      const avdAImagePath = registry1.get(SERIAL)!.getStoredImagePath()!;
+      expect(await Bun.file(avdAImagePath).exists()).toBe(true);
+
+      // Detach serve-emu; AVD B now inherits port 5554 with its own environment.ini (placeholder).
+      await router1.stopAll();
+      activeAvdDir = avdDirB;
+
+      const registry2 = makeRegistry();
+      const router2 = createRouter(
+        {},
+        {
+          ...routerDependencies(onlineState()),
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry2,
+        },
+      );
+      try {
+        const status = await cameraStatus(await router2.handleRequest(get("/api/camera")));
+        expect(feed(status, "back")).toMatchObject({
+          present: true,
+          placeholder: true,
+          digest: placeholderCameraImage().digest,
+        });
+
+        const imgRes = await router2.handleRequest(get("/api/camera/image?facing=back"));
+        expect(imgRes.status).toBe(200);
+        expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(
+          Uint8Array.from(placeholderCameraImage().png),
+        );
+
+        // Engine hydration on AVD B also sees no stored custom image.
+        const engineB = registry2.getOrCreate(SERIAL);
+        await expect(engineB.selectSource({ kind: "image" })).rejects.toMatchObject({
+          code: "no-image",
+        });
+
+        // Old AVD A's uploaded file is still untouched while AVD A's environment.ini references it.
+        expect(await Bun.file(avdAImagePath).exists()).toBe(true);
+      } finally {
+        await registry2.disposeAll();
+      }
+    } finally {
+      await rm(avdDirA, { recursive: true, force: true });
+      await rm(avdDirB, { recursive: true, force: true });
+    }
+  });
+
+  test("reattaching to the original still-running emulator after a serve-emu restart recovers the upload from environment.ini", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-reattach-orig-"));
+    const fakeExec = (async (_cmd: string, args: string[]) => {
+      if (args.join(" ") === `-s ${SERIAL} emu avd path`) {
+        return { status: 0, stdout: `${avdDir}\nOK\n`, stderr: "", error: null };
+      }
+      return { status: 1, stdout: "", stderr: "unexpected command", error: null };
+    }) as typeof execText;
+
+    const makeRegistry = () =>
+      createCameraEngineRegistry({
+        feedRoot: () => root,
+        readModeDetailed: (serial) => readCameraModeDetailed(serial, fakeExec),
+        isVersionSupported: async () => true,
+        openGrpcClient: async () => ({
+          reloadEnvironment: async (config) => {
+            await writeFile(join(avdDir, "environment.ini"), config, "utf8");
+            return true;
+          },
+          close: () => {},
+        }),
+      });
+
+    try {
+      await writeFile(
+        join(avdDir, "hardware-qemu.ini"),
+        "hw.camera.back = environment\nhw.camera.front = environment\n",
+        "utf8",
+      );
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDir);
+
+      const registry1 = makeRegistry();
+      const router1 = createRouter(
+        {},
+        {
+          ...routerDependencies(onlineState()),
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry1,
+        },
+      );
+      const uploadedPng = solidPng(48, 36, [90, 20, 180]);
+      expect(
+        (await router1.handleRequest(postImage("/api/camera/image?facing=back", uploadedPng)))
+          .status,
+      ).toBe(200);
+      await router1.stopAll();
+
+      // Even if a newer file for the same serial prefix exists in root, recovery follows environment.ini.
+      const decoyPath = join(root, `${SERIAL}-image-99-otheravd.png`);
+      await Bun.write(decoyPath, solidPng(16, 16, [1, 1, 1]));
+
+      const registry2 = makeRegistry();
+      const router2 = createRouter(
+        {},
+        {
+          ...routerDependencies(onlineState()),
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry2,
+        },
+      );
+      try {
+        const status = await cameraStatus(await router2.handleRequest(get("/api/camera")));
+        expect(feed(status, "back")).toMatchObject({
+          present: true,
+          placeholder: false,
+          width: 48,
+          height: 36,
+          digest: digestOf(uploadedPng),
+        });
+        const imgRes = await router2.handleRequest(get("/api/camera/image?facing=back"));
+        expect(imgRes.status).toBe(200);
+        expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(Uint8Array.from(uploadedPng));
+      } finally {
+        await registry2.disposeAll();
+      }
+    } finally {
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("unreadable AVD environment.ini on external instance change deletes nothing", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-unreadable-ini-"));
+    let currentInstanceId = `pid:1001:${avdDir}`;
+    let avdReadable = true;
+    const fakeExec = (async (_cmd: string, args: string[]) => {
+      if (args.join(" ") === `-s ${SERIAL} emu avd path`) {
+        if (!avdReadable) {
+          return { status: 1, stdout: "", stderr: "KO: unreachable", error: null };
+        }
+        return { status: 0, stdout: `${avdDir}\nOK\n`, stderr: "", error: null };
+      }
+      return { status: 1, stdout: "", stderr: "unexpected command", error: null };
+    }) as typeof execText;
+
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: (serial) => readCameraModeDetailed(serial, fakeExec),
+      readInstanceId: () => currentInstanceId,
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async (config) => {
+          await writeFile(join(avdDir, "environment.ini"), config, "utf8");
+          return true;
+        },
+        close: () => {},
+      }),
+    });
+    const router = createRouter(
+      {},
+      {
+        ...routerDependencies(onlineState()),
+        readEmulatorVersion: async () => [37, 2, 13],
+        cameraRegistry: registry,
+      },
+    );
+
+    try {
+      await writeFile(
+        join(avdDir, "hardware-qemu.ini"),
+        "hw.camera.back = environment\nhw.camera.front = environment\n",
+        "utf8",
+      );
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDir, registry);
+
+      const uploadedPng = solidPng(28, 28, [220, 140, 10]);
+      expect(
+        (await router.handleRequest(postImage("/api/camera/image?facing=back", uploadedPng)))
+          .status,
+      ).toBe(200);
+      const uploadedPath = registry.get(SERIAL)!.getStoredImagePath()!;
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+
+      // External restart occurs, and the AVD directory / environment.ini cannot be read.
+      avdReadable = false;
+      currentInstanceId = `pid:2002:${avdDir}`;
+      await rm(join(avdDir, "environment.ini"), { force: true });
+
+      expect((await router.handleRequest(get("/api/camera"))).status).toBe(200);
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("syncInstance refuses unconfirmed fallback-to-primary upgrade, guards concurrent dispose+setMode, and invalidates setVersionSupported on restart", async () => {
+    // 1. cached.primary === null, currentPrimary !== null, fallback === null -> must NOT inherit Boot 1's state.
+    let primary: string | null = null;
+    let fallback: string | null = "boot:1";
+    let modeReads = 0;
+    const registry1 = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: async () => {
+        modeReads++;
+        return { mode: modeReads === 1 ? "imagefile" : "environment", authoritative: true };
+      },
+      readInstanceId: () => primary,
+      readFallbackInstanceId: async () => fallback,
+    });
+    try {
+      expect(await registry1.readMode(SERIAL)).toBe("imagefile");
+      expect(modeReads).toBe(1);
+
+      // Boot 2 appears with primary PID, but fallback boot_id read transiently returns null.
+      primary = "pid:2002:/avds/New.avd";
+      fallback = null;
+      expect(await registry1.readMode(SERIAL)).toBe("environment");
+      expect(modeReads).toBe(2);
+    } finally {
+      await registry1.disposeAll();
+    }
+
+    // 2. syncInstance concurrent with dispose() + setMode() -> stale async fallback read must not wipe Boot 2!
+    let releaseFallback!: (value: string | null) => void;
+    let fallbackEntered!: () => void;
+    const fallbackEnteredPromise = new Promise<void>((resolve) => {
+      fallbackEntered = resolve;
+    });
+    let slowFallback = false;
+    let boot2Primary: string | null = null;
+    const registry2 = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: async () => ({ mode: "imagefile", authoritative: true }),
+      readInstanceId: () => boot2Primary,
+      readFallbackInstanceId: async () => {
+        if (slowFallback) {
+          fallbackEntered();
+          return new Promise<string | null>((resolve) => {
+            releaseFallback = resolve;
+          });
+        }
+        return "boot:old";
+      },
+    });
+    try {
+      expect(await registry2.readMode(SERIAL)).toBe("imagefile");
+      // Start a syncInstance that blocks in readFallbackInstanceId.
+      slowFallback = true;
+      const staleSync = registry2.syncInstance(SERIAL);
+      await fallbackEnteredPromise;
+
+      // Meanwhile Boot 1 is disposed and Boot 2 is registered with setMode.
+      await registry2.dispose(SERIAL);
+      boot2Primary = "pid:3003:/avds/Boot2.avd";
+      registry2.setMode(SERIAL, "environment", boot2Primary);
+
+      // Stale fallback finishes with a different boot_id -> must NOT wipe Boot 2's state!
+      releaseFallback("boot:different");
+      await staleSync;
+      expect(await registry2.readMode(SERIAL)).toBe("environment");
+    } finally {
+      await registry2.disposeAll();
+    }
+
+    // 3. setVersionSupported without setMode still captures instance ID and invalidates on external restart.
+    let instance3 = "pid:4001:/avds/Old.avd";
+    const registry3 = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readModeDetailed: async () => ({ mode: "imagefile", authoritative: true }),
+      readInstanceId: () => instance3,
+      readVersion: async () => [36, 1, 9],
+    });
+    try {
+      registry3.setVersionSupported(SERIAL, true);
+      expect(await registry3.isVersionSupported("imagefile", SERIAL)).toBe(true);
+
+      // External restart -> syncInstance invalidates the old per-serial version override.
+      instance3 = "pid:4002:/avds/New.avd";
+      await registry3.syncInstance(SERIAL);
+      expect(await registry3.isVersionSupported("imagefile", SERIAL)).toBe(false);
+    } finally {
+      await registry3.disposeAll();
     }
   });
 });

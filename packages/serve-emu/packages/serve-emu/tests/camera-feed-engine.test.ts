@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import http2, { type Http2Server, type ServerHttp2Stream } from "node:http2";
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -20,6 +20,7 @@ import {
   placeholderCameraImage,
   prepareEnvironmentCameraLaunch,
   readCameraCapability,
+  readStoredCameraImage,
   removeEngineFiles,
   type CameraEngineClock,
   type CameraEngineState,
@@ -2415,5 +2416,373 @@ describe("CameraFeedEngine review regression tests", () => {
     const placeholderPath = cameraPlaceholderPath(SERIAL, feedDir);
     await expect(stat(placeholderPath)).rejects.toThrow();
     expect(await readdir(feedDir)).toEqual([]);
+  });
+
+  test("readStoredCameraImage recovers only existing serial-scoped still images under feedRoot referenced by environment.ini and rejects unsafe sequence numbers", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-stored-ini-avd-"));
+    const otherDir = await mkdtemp(join(tmpdir(), "serve-emu-stored-ini-other-"));
+    try {
+      const validPath = join(feedDir, `${SERIAL}-image-7-abcd1234.png`);
+      const overflowPath = join(feedDir, `${SERIAL}-image-99999999999999999999-abcd1234.png`);
+      const otherSerialPath = join(feedDir, "emulator-5556-image-2-11112222.png");
+      const outsidePath = join(otherDir, `${SERIAL}-image-3-33334444.png`);
+      const placeholderPath = cameraPlaceholderPath(SERIAL, feedDir);
+      const liveSlotPath = cameraLiveSlotPath(SERIAL, 0, feedDir);
+      const escapeLinkPath = join(feedDir, `${SERIAL}-image-4-55556666.png`);
+      await Promise.all([
+        writeFile(validPath, solidPng(16, 16, [1, 2, 3])),
+        writeFile(overflowPath, solidPng(16, 16, [1, 2, 3])),
+        writeFile(otherSerialPath, solidPng(16, 16, [4, 5, 6])),
+        writeFile(outsidePath, solidPng(16, 16, [7, 8, 9])),
+        writeFile(placeholderPath, placeholderCameraImage().png),
+        writeFile(liveSlotPath, fakeJpeg("slot")),
+      ]);
+      await symlink(outsidePath, escapeLinkPath);
+
+      // Valid stored still image inside feedDir for this serial.
+      await writeFile(
+        join(avdDir, "environment.ini"),
+        `version = 1\nscene.mode = imagefile:${validPath}\n`,
+      );
+      expect(await readStoredCameraImage(SERIAL, feedDir, avdDir)).toEqual({
+        path: validPath,
+        seq: 7,
+      });
+
+      // Placeholder, live slot, wrong serial, outside feedDir, symlink escape, missing file, bad version, unsafe seq -> null.
+      for (const content of [
+        `version = 1\nscene.mode = imagefile:${placeholderPath}\n`,
+        `version = 1\nscene.mode = imagefile:${liveSlotPath}\n`,
+        `version = 1\nscene.mode = imagefile:${otherSerialPath}\n`,
+        `version = 1\nscene.mode = imagefile:${outsidePath}\n`,
+        `version = 1\nscene.mode = imagefile:${escapeLinkPath}\n`,
+        `version = 1\nscene.mode = imagefile:${overflowPath}\n`,
+        `version = 1\nscene.mode = imagefile:${join(feedDir, `${SERIAL}-image-8-missing0.png`)}\n`,
+        `version = 2\nscene.mode = imagefile:${validPath}\n`,
+        `version = 1\nscene.mode = webcam:cam-0\n`,
+      ]) {
+        await writeFile(join(avdDir, "environment.ini"), content);
+        expect(await readStoredCameraImage(SERIAL, feedDir, avdDir)).toBeNull();
+      }
+
+      // Missing AVD dir or unreadable environment.ini -> null.
+      await rm(join(avdDir, "environment.ini"));
+      expect(await readStoredCameraImage(SERIAL, feedDir, avdDir)).toBeNull();
+      expect(await readStoredCameraImage(SERIAL, feedDir, null)).toBeNull();
+    } finally {
+      await rm(avdDir, { recursive: true, force: true });
+      await rm(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  test("deduplicates concurrent hydration across read/select/clear and retries after a transient null AVD dir", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-hydrate-race-avd-"));
+    try {
+      const persistedPath = join(feedDir, `${SERIAL}-image-5-abcd1234.png`);
+      const persistedPng = solidPng(20, 20, [99, 88, 77]);
+      await writeFile(persistedPath, persistedPng);
+      await writeFile(
+        join(avdDir, "environment.ini"),
+        `version = 1\nscene.mode = imagefile:${persistedPath}\n`,
+      );
+
+      // 1. Transient null AVD dir must NOT permanently disable hydration.
+      let avdDirCalls = 0;
+      let returnNullAvd = true;
+      const { engine: retryEngine } = createEngine({
+        readAvdDir: async () => {
+          avdDirCalls++;
+          return returnNullAvd ? null : avdDir;
+        },
+      });
+      try {
+        // First read sees transient null -> placeholder path, does not latch.
+        expect(await retryEngine.resolveStoredOrPlaceholderPath()).toBe(
+          cameraPlaceholderPath(SERIAL, feedDir),
+        );
+        expect(avdDirCalls).toBe(1);
+
+        // Next read sees real avdDir -> recovers persistedPath!
+        returnNullAvd = false;
+        expect(await retryEngine.resolveStoredOrPlaceholderPath()).toBe(persistedPath);
+        expect(avdDirCalls).toBe(2);
+        // Further reads are latched and do not re-query readAvdDir.
+        expect(await retryEngine.resolveStoredOrPlaceholderPath()).toBe(persistedPath);
+        expect(avdDirCalls).toBe(2);
+      } finally {
+        await retryEngine.dispose({ skipFileCleanup: true });
+      }
+
+      // 2. Concurrent readStoredImage + selectSource("image") + clearStillImage share one hydration promise.
+      const hydrateGate = deferred<void>();
+      const hydrateEntered = deferred<void>();
+      let concurrentCalls = 0;
+      const { engine: concurrentEngine } = createEngine({
+        readAvdDir: async () => {
+          concurrentCalls++;
+          hydrateEntered.resolve();
+          await hydrateGate.promise;
+          return avdDir;
+        },
+      });
+      try {
+        const readPromise = concurrentEngine.readStoredImage();
+        await hydrateEntered.promise;
+        const selectPromise = concurrentEngine.selectSource({ kind: "image" });
+        const clearPromise = concurrentEngine.clearStillImage();
+
+        hydrateGate.resolve();
+        const [readBytes, selectedState, clearedState] = await Promise.all([
+          readPromise,
+          selectPromise,
+          clearPromise,
+        ]);
+        expect(concurrentCalls).toBe(1);
+        expect(readBytes).toEqual(Buffer.from(persistedPng));
+        expect(selectedState.source).toBe("image");
+        expect(clearedState.source).toBe("placeholder");
+        expect(clearedState.storedImagePath).toBeNull();
+      } finally {
+        await concurrentEngine.dispose();
+      }
+    } finally {
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("concurrent getOrCreateSynced calls with async fallback boot_id on a fresh registry do not close the new engine", async () => {
+    const gateA = deferred<string | null>();
+    const gateB = deferred<string | null>();
+    let fallbackCalls = 0;
+    const registry = new CameraEngineRegistry({
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      readInstanceId: () => null,
+      readFallbackInstanceId: async () => {
+        const idx = fallbackCalls++;
+        if (idx === 0) return gateA.promise;
+        if (idx === 1) return gateB.promise;
+        return "boot-1";
+      },
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+
+    try {
+      const pA = registry.getOrCreateSynced(SERIAL);
+      const pB = registry.getOrCreateSynced(SERIAL);
+      // Let call A resolve first and create the engine, then let call B finish its syncInstance.
+      gateA.resolve("boot-1");
+      const engineA = await pA;
+      gateB.resolve("boot-1");
+      const engineB = await pB;
+
+      expect(engineB).toBe(engineA);
+      expect(engineA.isDisposed()).toBe(false);
+      expect(registry.get(SERIAL)).toBe(engineA);
+      // No redundant third fallback lookup from #ensureInstanceCaptured.
+      expect(fallbackCalls).toBe(2);
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("syncInstance concurrent with setVersionSupported and pending capture does not wipe the override", async () => {
+    const syncFallbackEntered = deferred<void>();
+    const syncFallbackGate = deferred<string | null>();
+    const captureFallbackGate = deferred<string | null>();
+    let fallbackCalls = 0;
+
+    const registry = new CameraEngineRegistry({
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      readInstanceId: () => null,
+      readFallbackInstanceId: async () => {
+        const idx = fallbackCalls++;
+        if (idx === 0) {
+          syncFallbackEntered.resolve();
+          return syncFallbackGate.promise;
+        }
+        return captureFallbackGate.promise;
+      },
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+
+    try {
+      const syncPromise = registry.syncInstance(SERIAL);
+      await syncFallbackEntered.promise;
+
+      // Record an override while syncInstance is awaiting fallback; its async capture stays pending.
+      registry.setVersionSupported(SERIAL, false);
+
+      // syncInstance finishes while #pendingInstanceReads is still pending: must NOT close/wipe override.
+      syncFallbackGate.resolve("boot-1");
+      await syncPromise;
+      expect(await registry.isVersionSupported("environment", SERIAL)).toBe(false);
+
+      captureFallbackGate.resolve("boot-1");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(await registry.isVersionSupported("environment", SERIAL)).toBe(false);
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("syncInstance mid-close with concurrent dispose() returns null and does not cache untracked mode or avdDir", async () => {
+    const reloadEntered = deferred<void>();
+    const releaseReload = deferred<void>();
+    let currentPrimary: string | null = "pid:100:/avd";
+    let readModeCalls = 0;
+
+    const registry = new CameraEngineRegistry({
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => {
+          reloadEntered.resolve();
+          await releaseReload.promise;
+          return true;
+        },
+        close: () => {},
+      }),
+      readInstanceId: () => currentPrimary,
+      readFallbackInstanceId: async () => "boot-old",
+      readMode: async () => {
+        readModeCalls++;
+        return "environment";
+      },
+      isVersionSupported: async () => true,
+    });
+
+    try {
+      // Seed instance "pid:100:/avd" with an in-flight reload so registry.close() waits on whenIdle().
+      registry.setMode(SERIAL, "environment", "pid:100:/avd");
+      const engine = registry.getOrCreate(SERIAL);
+      await engine.start("sock-1");
+      engine.submitFrame("sock-1", fakeJpeg("in-flight"));
+      await reloadEntered.promise;
+
+      // Simulate restart where primary disappeared; readMode -> syncInstance enters close(SERIAL).
+      currentPrimary = null;
+      const modePromise = registry.readMode(SERIAL);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Concurrent dispose() bumps generation mid-close.
+      const disposePromise = registry.dispose(SERIAL);
+      releaseReload.resolve();
+      const [mode] = await Promise.all([modePromise, disposePromise]);
+
+      expect(mode).toBe("environment");
+      expect(readModeCalls).toBe(1);
+      // Because syncInstance was invalidated (returned null), mode was NOT cached as untracked state.
+      expect(registry.hasState(SERIAL)).toBe(false);
+
+      // Same check when dispose() happens while readFallbackInstanceId is awaiting AFTER close() completes.
+      const fallbackAfterCloseEntered = deferred<void>();
+      const fallbackAfterCloseGate = deferred<string | null>();
+      let primary2: string | null = "pid:200:/avd";
+      const registryFallbackRace = new CameraEngineRegistry({
+        feedRoot: () => feedDir,
+        placeholderPng: () => placeholderCameraImage().png,
+        readInstanceId: () => primary2,
+        readFallbackInstanceId: async () => {
+          fallbackAfterCloseEntered.resolve();
+          return fallbackAfterCloseGate.promise;
+        },
+        readMode: async () => "environment",
+      });
+      try {
+        registryFallbackRace.setMode(SERIAL, "environment", "pid:200:/avd");
+        primary2 = null;
+        const syncAfterClose = registryFallbackRace.syncInstance(SERIAL);
+        await fallbackAfterCloseEntered.promise;
+        await registryFallbackRace.dispose(SERIAL);
+        fallbackAfterCloseGate.resolve("boot-stale-after-close");
+        expect(await syncAfterClose).toBeNull();
+        expect(registryFallbackRace.hasState(SERIAL)).toBe(false);
+      } finally {
+        await registryFallbackRace.disposeAll();
+      }
+
+      // Same check for readAvdDir when syncInstance is invalidated mid-read.
+      const avdGate = deferred<string | null>();
+      const avdEntered = deferred<void>();
+      let readAvdCalls2 = 0;
+      const registry2 = new CameraEngineRegistry({
+        feedRoot: () => feedDir,
+        placeholderPng: () => placeholderCameraImage().png,
+        readInstanceId: () => null,
+        readFallbackInstanceId: async () => {
+          avdEntered.resolve();
+          return avdGate.promise;
+        },
+        readAvdDir: async () => {
+          readAvdCalls2++;
+          return "/avd/stale";
+        },
+      });
+      try {
+        const avdPromise = registry2.readAvdDir(SERIAL);
+        await avdEntered.promise;
+        await registry2.dispose(SERIAL);
+        avdGate.resolve("boot-stale");
+        expect(await avdPromise).toBe("/avd/stale");
+        expect(readAvdCalls2).toBe(1);
+        expect(registry2.hasState(SERIAL)).toBe(false);
+      } finally {
+        await registry2.disposeAll();
+      }
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("close() followed by dispose() (concurrent or sequential) awaits whenIdle() and still deletes engine files", async () => {
+    // 1. Concurrent close() + dispose() while a reload is in flight.
+    const reloadEntered = deferred<void>();
+    const releaseReload = deferred<void>();
+    const events: string[] = [];
+    const { engine } = createEngine({
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => {
+          events.push("reload-start");
+          reloadEntered.resolve();
+          await releaseReload.promise;
+          events.push("reload-end");
+          return true;
+        },
+        close: () => {
+          events.push("client-close");
+        },
+      }),
+      removeFiles: async () => {
+        events.push("remove-files");
+      },
+    });
+
+    await engine.start("sock-1");
+    engine.submitFrame("sock-1", fakeJpeg("in-flight"));
+    await reloadEntered.promise;
+
+    const closeP = engine.close();
+    const disposeP1 = engine.dispose();
+    const disposeP2 = engine.dispose();
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(events).toEqual(["reload-start", "client-close"]);
+
+    releaseReload.resolve();
+    await Promise.all([closeP, disposeP1, disposeP2]);
+    expect(events).toEqual(["reload-start", "client-close", "reload-end", "remove-files"]);
+
+    // 2. Sequential close() (preserves files) followed by dispose() (deletes files).
+    const { engine: engine2 } = createEngine();
+    const uploaded = await engine2.setStillImage(solidPng(8, 8, [7, 8, 9]));
+    await engine2.close();
+    expect(await Bun.file(uploaded.path).exists()).toBe(true);
+
+    await engine2.dispose();
+    expect(await Bun.file(uploaded.path).exists()).toBe(false);
   });
 });
