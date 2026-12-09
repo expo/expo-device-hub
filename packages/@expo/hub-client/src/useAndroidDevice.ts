@@ -686,15 +686,19 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     [setDeviceSetting],
   );
 
-  const { camera, cameraSupported, cameraPending, cameraError, setCameraImage, clearCameraImage } =
-    useAndroidCamera({
-      active,
-      baseUrl: baseUrl ?? null,
-      device: targetDevice,
-      scope: deviceScope,
-      scopeRef: deviceScopeRef,
-      token,
-    });
+  // A ref, so a new display size changes no socket or poll effect.
+  const cameraScreenRef = useRef<ScreenSize | null>(null);
+  cameraScreenRef.current = screen;
+  const getCameraScreenSize = useCallback(() => cameraScreenRef.current, []);
+  const { cameraSupported, ...cameraState } = useAndroidCamera({
+    active,
+    baseUrl: baseUrl ?? null,
+    device: targetDevice,
+    scope: deviceScope,
+    scopeRef: deviceScopeRef,
+    token,
+    getScreenSize: getCameraScreenSize,
+  });
 
   const accessibilityLoader = useMemo<AccessibilityLoader | null>(
     () =>
@@ -2366,11 +2370,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     deviceSettingsPending,
     setDeviceSetting,
     displayWidthDp,
-    camera,
-    cameraPending,
-    cameraError,
-    setCameraImage,
-    clearCameraImage,
+    ...cameraState,
     ...accessibilityState,
     location,
     locationPending,
