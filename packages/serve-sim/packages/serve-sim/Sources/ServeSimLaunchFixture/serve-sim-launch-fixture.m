@@ -7,22 +7,28 @@
 #import <CoreMotion/CoreMotion.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
+#include <fcntl.h>
 #include <notify.h>
+#include <unistd.h>
 
+// Callbacks on different queues record at the same time, such as two movie recordings that
+// report on their own queues. Each line is one append under a lock, so no line overwrites another.
 static void Record(NSString *kind, NSString *detail) {
   NSArray<NSString *> *dirs =
       NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
   NSString *path = [dirs.firstObject stringByAppendingPathComponent:@"launches.tsv"];
   NSString *line = [NSString stringWithFormat:@"%@\t%d\t%@\n", kind, getpid(), detail];
+  NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
 
-  NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-  if (handle == nil) {
-    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    return;
+  static NSObject *lock;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ lock = [NSObject new]; });
+  @synchronized(lock) {
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    (void)write(fd, data.bytes, data.length);
+    close(fd);
   }
-  [handle seekToEndOfFile];
-  [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-  [handle closeFile];
 }
 
 // The launch argument after `flag`, for options that carry a value.
