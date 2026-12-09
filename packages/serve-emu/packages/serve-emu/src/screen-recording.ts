@@ -41,8 +41,12 @@ export type ScreenRecordingStatus =
   | { status: "complete" }
   | { status: "failed"; error: string };
 
-/** Why a recording ended: the stop request, the duration limit, or the end of the device. */
-export type ScreenRecordingStopReason = "session-stop" | "duration-limit" | "device-ended";
+/** Why a recording ended, including loss of its independent capture source. */
+export type ScreenRecordingStopReason =
+  | "session-stop"
+  | "duration-limit"
+  | "device-ended"
+  | "capture-interrupted";
 
 /**
  * Where a recording's packets come from. `capture-recording` is the emulator capture agent's
@@ -374,6 +378,13 @@ export class ScreenRecording {
    */
   endWithDevice(): Promise<ScreenRecordingResult> {
     if (this.active) this.#stopReason = "device-ended";
+    return this.finish();
+  }
+
+  // @ref LLP 0023#recording-source-in-serve-emu — publish valid footage after capture is interrupted
+  /** Finish captured footage normally, preserving the existing reason once finalization starts. */
+  endWithCaptureInterruption(): Promise<ScreenRecordingResult> {
+    if (this.active) this.#stopReason = "capture-interrupted";
     return this.finish();
   }
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ScreenRecording } from "../../../../serve-emu/packages/serve-emu/src/screen-recording.ts";
 
 import { AndroidSession } from "../android-session";
 import type { HubDevice } from "../devices";
@@ -42,6 +43,55 @@ afterEach(async () => {
 });
 
 describe("Android session ownership", () => {
+  test("publishes a recording finalized after an unexpected capture interruption", async () => {
+    const { directory, result, router, session } = await setup();
+    let time = 10_000_000n;
+    const recorder = await ScreenRecording.create({
+      ...result,
+      clock: { monotonicUs: () => time, epochMs: () => 1_800_000_000_000 },
+      createWriter: async ({ path }) => {
+        await writeFile(path, "captured-footage");
+        return { add: async () => {}, finish: async () => {}, cancel: async () => {} };
+      },
+    });
+    router.finishScreenRecording.mockImplementation(() => recorder.finish());
+    await session.startRecording(directory);
+    recorder.accept(
+      {
+        type: "frame",
+        pts: time,
+        data: Buffer.from(
+          "000000016742c01fd9005005bb0110000003001000000303c0f18324800000000168cb83cb200000000165888421",
+          "hex",
+        ),
+        isKey: true,
+        isConfig: false,
+      },
+      { width: 1280, height: 720 },
+      "capture-recording",
+    );
+    await recorder.ready;
+    time += 1_000_000n;
+    await recorder.endWithCaptureInterruption();
+    expect(await session.finishRecording()).toEqual({ recorded: true });
+    expect(JSON.parse(await readFile(join(directory, "recordings.json"), "utf8"))).toEqual([
+      result,
+    ]);
+    expect(
+      JSON.parse(await readFile(join(result.directory, "session.json"), "utf8")),
+    ).toMatchObject({
+      status: "complete",
+      stopReason: "capture-interrupted",
+      recording: "recording.mp4",
+      frames: 1,
+    });
+    expect(await readFile(join(result.directory, "recording.mp4"), "utf8")).toBe(
+      "captured-footage",
+    );
+    await session.shutdown();
+    expect(router.finishScreenRecording).toHaveBeenCalledTimes(1);
+  });
+
   test("publishes once before stopping capture; repeated finish and shutdown share tasks", async () => {
     const { directory, result, router, session } = await setup();
     await session.startRecording(directory);

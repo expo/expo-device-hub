@@ -83,7 +83,7 @@ export function captureRecordingEncoding(
 const HELLO_TIMEOUT_MS = 5_000;
 /** How often the source checks that its recording still runs, for a still screen. */
 const ACTIVE_CHECK_MS = 1_000;
-/** More reconnects than this within the window fail the recording. */
+/** More reconnects than this within the window finish the captured footage. */
 const MAX_RECONNECTS = 3;
 const RECONNECT_WINDOW_MS = 60_000;
 
@@ -202,6 +202,14 @@ export async function startCaptureRecordingSource(
     void recorder.endWithDevice().catch(() => {});
   };
 
+  const interrupted = (reason: string) => {
+    if (closed) return;
+    close();
+    if (!recorder.active) return;
+    log(`[emulator capture] ${serial}: recording interrupted (${reason}); saving captured footage`);
+    void recorder.endWithCaptureInterruption().catch(() => {});
+  };
+
   const geometryAt = (pts: bigint): RecordingGeometry | undefined => {
     let index = 0;
     for (let i = geometries.length - 1; i >= 0; i--) {
@@ -220,8 +228,7 @@ export async function startCaptureRecordingSource(
     if (!recorder.active) return close();
     if (!canvas || offsetUs === null) throw new Error("Capture recording arrived before hello");
     if (record.flags === GPU_RECORD.replaced) {
-      close();
-      recorder.fail(new Error("Another program took over the emulator capture's recording."));
+      interrupted("another program took the recording role");
       return;
     }
     if (record.flags === GPU_RECORD.resized) {
@@ -406,8 +413,7 @@ export async function startCaptureRecordingSource(
     if (!(await options.deviceOnline().catch(() => true))) return ended("adb lists it no more");
     if (closed || !recorder.active) return close();
     if (reconnects.length >= MAX_RECONNECTS) {
-      close();
-      recorder.fail(new Error(`The emulator capture agent keeps closing the recording: ${reason}`));
+      interrupted(`reconnect limit reached: ${reason}`);
       return;
     }
     reconnects.push(now);

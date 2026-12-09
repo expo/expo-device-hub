@@ -305,7 +305,11 @@ describe("capture recording source", () => {
         await agent.close();
       }
       expect(await outcome).toBe("complete");
-      expect(await manifest()).toMatchObject({ status: "complete", recording: "recording.mp4" });
+      expect(await manifest()).toMatchObject({
+        status: "complete",
+        recording: "recording.mp4",
+        stopReason: "session-stop",
+      });
     });
   }
 
@@ -564,7 +568,7 @@ describe("capture recording source", () => {
   });
 
   test("stops reconnecting after three retries within a minute", async () => {
-    const { agent, start, recorder } = await setup();
+    const { agent, start, recorder, manifest, advance } = await setup();
     agent.onConnect((socket, index) =>
       socket.write(hello({ protocol: 3, clockUs: (index + 1) * 1_000_000 })),
     );
@@ -581,17 +585,23 @@ describe("capture recording source", () => {
         ]),
       );
       await recorder.ready;
+      advance(1_000_000n);
       for (let index = 0; index < 3; index++) {
         agent.peers[index]!.destroy();
         await agent.commandsOf(index + 1, 3);
         expect(recorder.active).toBe(true);
       }
       agent.peers[3]!.destroy();
-      await until(() => !recorder.active);
+      await until(() => recorder.snapshot().status === "complete");
       expect(agent.peers).toHaveLength(4);
-      expect(recorder.snapshot()).toMatchObject({
-        status: "failed",
-        error: expect.stringContaining("keeps closing the recording"),
+      expect(recorder.snapshot()).toEqual({ status: "complete" });
+      const saved = await recorder.finish();
+      expect(await readFile(join(saved.directory, "recording.mp4"), "utf8")).toBe("test-writer");
+      expect(await manifest()).toMatchObject({
+        status: "complete",
+        stopReason: "capture-interrupted",
+        recording: "recording.mp4",
+        frames: 1,
       });
     } finally {
       source.close();
@@ -720,7 +730,41 @@ describe("capture recording source", () => {
     await agent.close();
   });
 
-  test("another recording consumer fails the recording", async () => {
+  test("another recording consumer finishes the footage captured so far", async () => {
+    const { agent, start, recorder, manifest, advance } = await setup();
+    agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
+    const source = await start();
+    try {
+      agent.peers[0]!.write(
+        Buffer.concat([
+          configured(
+            { width: 1080, height: 2424 },
+            { x: 0, y: 0, width: 1080, height: 2424 },
+            1_000_100,
+          ),
+          record(GPU_RECORD.keyFrame, keyFrame, 1_000_100n, 1080, 2424),
+          record(GPU_RECORD.frame, delta, 1_016_767n, 1080, 2424),
+        ]),
+      );
+      await until(() => (recorder.snapshot() as { frames?: number }).frames === 2);
+      advance(1_000_000n);
+      agent.peers[0]!.write(record(GPU_RECORD.replaced, Buffer.alloc(0), 0n, 0, 0));
+      await until(() => recorder.snapshot().status === "complete");
+      const saved = await recorder.finish();
+      expect(await readFile(join(saved.directory, "recording.mp4"), "utf8")).toBe("test-writer");
+      expect(await manifest()).toMatchObject({
+        status: "complete",
+        stopReason: "capture-interrupted",
+        recording: "recording.mp4",
+        frames: 2,
+      });
+    } finally {
+      source.close();
+      await agent.close();
+    }
+  });
+
+  test("an interruption before a decodable frame cannot publish an empty recording", async () => {
     const { agent, start, recorder } = await setup();
     agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
     await start();
@@ -728,8 +772,9 @@ describe("capture recording source", () => {
     await until(() => recorder.snapshot().status === "failed");
     expect(recorder.snapshot()).toEqual({
       status: "failed",
-      error: "Another program took over the emulator capture's recording.",
+      error: "Recording received no decodable frame.",
     });
+    await expect(recorder.finish()).rejects.toThrow("no decodable frame");
     await agent.close();
   });
 });

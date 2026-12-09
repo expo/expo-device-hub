@@ -524,55 +524,62 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
   },
 );
 
-test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
-  "writes a decodable MP4 with independently verified packet timestamps",
-  async () => {
-    const { root } = await setup();
-    const encoded = execFileSync("ffmpeg", [
-      "-v",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "color=c=red:s=128x96:r=1",
-      "-frames:v",
-      "1",
-      "-c:v",
-      "libx264",
-      "-profile:v",
-      "baseline",
-      "-pix_fmt",
-      "yuv420p",
-      "-f",
-      "h264",
-      "pipe:1",
-    ]);
-    let time = 0n;
-    const directory = join(root, "real");
-    const recording = await ScreenRecording.create({
-      directory,
-      udid: "emulator-5554",
-      deviceName: "fixture",
-      runtimeDisplayName: "Android",
-      clock: { monotonicUs: () => time, epochMs: () => 1_800_000_000_000 },
-    });
-    recording.accept(frame(0n, encoded), { width: 128, height: 96 }, "scrcpy");
-    await recording.ready;
-    recording.accept(frame(2_500_000n, encoded), { width: 128, height: 96 }, "scrcpy");
-    recording.accept(frame(12_500_000n, encoded), { width: 128, height: 96 }, "scrcpy");
-    time = 20_000_000n;
-    await recording.finish();
-    const mp4 = join(directory, "recording.mp4");
-    expect(probePacketTimings(mp4).map(([pts]) => pts)).toEqual([0, 2.5, 12.5]);
-    // Sample durations live in each fragment's tfhd; ffprobe reports them only as the total duration.
-    const duration = execFileSync(
-      "ffprobe",
-      ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", mp4],
-      { encoding: "utf8" },
-    ).trim();
-    expect(Number(duration)).toBe(20);
-    expect(() =>
-      execFileSync("ffmpeg", ["-v", "error", "-i", mp4, "-f", "null", "-"]),
-    ).not.toThrow();
-  },
-);
+for (const interrupted of [false, true])
+  test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
+    `writes a decodable MP4 with independently verified packet timestamps (${interrupted ? "capture interruption" : "normal stop"})`,
+    async () => {
+      const { root } = await setup();
+      const encoded = execFileSync("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=128x96:r=1",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "h264",
+        "pipe:1",
+      ]);
+      let time = 0n;
+      const directory = join(root, "real");
+      const recording = await ScreenRecording.create({
+        directory,
+        udid: "emulator-5554",
+        deviceName: "fixture",
+        runtimeDisplayName: "Android",
+        clock: { monotonicUs: () => time, epochMs: () => 1_800_000_000_000 },
+      });
+      recording.accept(frame(0n, encoded), { width: 128, height: 96 }, "scrcpy");
+      await recording.ready;
+      recording.accept(frame(2_500_000n, encoded), { width: 128, height: 96 }, "scrcpy");
+      recording.accept(frame(12_500_000n, encoded), { width: 128, height: 96 }, "scrcpy");
+      time = 20_000_000n;
+      if (interrupted) await recording.endWithCaptureInterruption();
+      else await recording.finish();
+      const mp4 = join(directory, "recording.mp4");
+      expect(JSON.parse(await readFile(join(directory, "session.json"), "utf8"))).toMatchObject({
+        status: "complete",
+        stopReason: interrupted ? "capture-interrupted" : "session-stop",
+        frames: 3,
+      });
+      expect(probePacketTimings(mp4).map(([pts]) => pts)).toEqual([0, 2.5, 12.5]);
+      // Sample durations live in each fragment's tfhd; ffprobe reports them only as the total duration.
+      const duration = execFileSync(
+        "ffprobe",
+        ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", mp4],
+        { encoding: "utf8" },
+      ).trim();
+      expect(Number(duration)).toBe(20);
+      expect(() =>
+        execFileSync("ffmpeg", ["-v", "error", "-i", mp4, "-f", "null", "-"]),
+      ).not.toThrow();
+    },
+  );
