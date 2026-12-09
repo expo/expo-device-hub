@@ -1,5 +1,6 @@
 import http2 from "node:http2";
 import type { ServerHttp2Stream } from "node:http2";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -7,12 +8,18 @@ import {
   decodeEmulatorImage,
   decodePhysicalModelValue,
   decodePostureNotification,
+  decodeReloadEnvironmentResponse,
   EmulatorGrpcClient,
+  EmulatorGrpcError,
   encodeImageFormat,
   encodeKeyboardEvent,
+  encodeReloadEnvironmentRequest,
   encodeTouchEvent,
   ensureEmulatorGrpcEndpoint,
+  findEmulatorAvdDir,
   findEmulatorGrpcEndpoint,
+  findEmulatorInstanceId,
+  GRPC_STATUS_UNIMPLEMENTED,
   GrpcMessagePacer,
   GrpcMessageParser,
   IMAGE_TRANSPORT_MMAP,
@@ -277,6 +284,81 @@ describe("emulator gRPC discovery", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("has no bearer token");
     expect(warnings[0]).toContain("explicitly selected");
+  });
+
+  test("findEmulatorInstanceId tracks emulator PID independently of gRPC activation and changes on restart", () => {
+    let alive = new Set(["pid_1001.ini"]);
+    let texts: Record<string, string> = {
+      "/run/pid_1001.ini": "port.serial=5554\navd.dir=/avds/Pixel_9.avd\n",
+    };
+    let mtimes: Record<string, number> = { "/run/pid_1001.ini": 100 };
+    const deps = {
+      discoveryDirs: () => ["/run"],
+      readDirectory: () => Object.keys(texts).map((p) => p.slice("/run/".length)),
+      processIsAlive: (file: string) => alive.has(file),
+      readText: (path: string) => texts[path]!,
+      modifiedMs: (path: string) => mtimes[path] ?? 0,
+    };
+
+    const idBeforeGrpc = findEmulatorInstanceId("emulator-5554", deps);
+    expect(idBeforeGrpc).toBe("pid:1001:/avds/Pixel_9.avd");
+    expect(findEmulatorAvdDir("emulator-5554", deps)).toBe("/avds/Pixel_9.avd");
+
+    // Activating gRPC rewrites pid_1001.ini with grpc.port and a new mtime; instance ID stays stable.
+    texts["/run/pid_1001.ini"] =
+      "port.serial=5554\navd.dir=/avds/Pixel_9.avd\ngrpc.port=8554\ngrpc.token=abc\n";
+    mtimes["/run/pid_1001.ini"] = 200;
+    expect(findEmulatorInstanceId("emulator-5554", deps)).toBe(idBeforeGrpc);
+    expect(findEmulatorAvdDir("emulator-5554", deps)).toBe("/avds/Pixel_9.avd");
+
+    // External restart on the same port starts a new qemu PID (stale pid_1001.ini is dead).
+    alive = new Set(["pid_2002.ini"]);
+    texts["/run/pid_2002.ini"] = "port.serial=5554\navd.dir=/avds/Pixel_9.avd\n";
+    mtimes["/run/pid_2002.ini"] = 300;
+    const idAfterRestart = findEmulatorInstanceId("emulator-5554", deps);
+    expect(idAfterRestart).toBe("pid:2002:/avds/Pixel_9.avd");
+    expect(idAfterRestart).not.toBe(idBeforeGrpc);
+    expect(findEmulatorAvdDir("emulator-5554", deps)).toBe("/avds/Pixel_9.avd");
+  });
+
+  test("ignores pid_0.ini without calling process.kill(0, 0) and falls back across entries in findEmulatorAvdDir", () => {
+    const originalKill = process.kill;
+    const killedPids: number[] = [];
+    Object.defineProperty(process, "kill", {
+      configurable: true,
+      value: (pid: number, signal?: number | NodeJS.Signals) => {
+        killedPids.push(pid);
+        return originalKill.call(process, pid, signal as never);
+      },
+    });
+    try {
+      const endpoint = findEmulatorGrpcEndpoint("emulator-5554", {
+        discoveryDirs: () => ["/run"],
+        readDirectory: () => ["pid_0.ini"],
+        readText: () => "port.serial=5554\ngrpc.port=8554\n",
+        modifiedMs: () => 100,
+      });
+      expect(endpoint).toBeNull();
+      expect(killedPids).toEqual([]);
+    } finally {
+      Object.defineProperty(process, "kill", {
+        configurable: true,
+        value: originalKill,
+      });
+    }
+
+    const files = new Map<string, string>([
+      ["/run/pid_20.ini", "port.serial=5554\ngrpc.port=8555\n"],
+      ["/run/pid_10.ini", "port.serial=5554\navd.dir=/avds/Fallback_AVD.avd\n"],
+    ]);
+    const avdDir = findEmulatorAvdDir("emulator-5554", {
+      discoveryDirs: () => ["/run"],
+      readDirectory: () => ["pid_20.ini", "pid_10.ini"],
+      processIsAlive: () => true,
+      readText: (path) => files.get(path)!,
+      modifiedMs: (path) => (path.includes("20") ? 200 : 100),
+    });
+    expect(avdDir).toBe("/avds/Fallback_AVD.avd");
   });
 });
 
@@ -735,5 +817,606 @@ describe("emulator touch protobuf", () => {
     expect(encodeTouchEvent([{ x: 0, y: 0, identifier: 0, pressure: 0 }])).toEqual(
       Buffer.from([0x0a, 0x00]),
     );
+  });
+});
+
+describe("VirtualSceneService reloadEnvironment", () => {
+  test("encodes environment_config and decodes bool success", () => {
+    const config = "version = 1\nscene.mode = color:#ff0000\n";
+    const encoded = encodeReloadEnvironmentRequest(config);
+    expect(encoded[0]).toBe(0x0a);
+    expect(encoded.subarray(2).toString("utf8")).toBe(config);
+    expect(decodeReloadEnvironmentResponse(Buffer.from([0x08, 0x01]))).toBe(true);
+    expect(decodeReloadEnvironmentResponse(Buffer.from([0x08, 0x00]))).toBe(false);
+    expect(decodeReloadEnvironmentResponse(Buffer.alloc(0))).toBe(false);
+  });
+
+  test("calls VirtualSceneService/reloadEnvironment with bearer auth, framed protobuf body, and surfaces UNIMPLEMENTED as EmulatorGrpcError", async () => {
+    let callCount = 0;
+    const seenPaths: string[] = [];
+    const seenAuth: Array<string | undefined> = [];
+    const seenBodies: Buffer[] = [];
+    const server = http2.createServer();
+    server.on("stream", (stream: ServerHttp2Stream, headers) => {
+      seenPaths.push(String(headers[":path"]));
+      seenAuth.push(headers.authorization as string | undefined);
+      const chunks: Buffer[] = [];
+      stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+      const idx = callCount++;
+      stream.on("end", () => {
+        seenBodies.push(Buffer.concat(chunks));
+        if (idx === 2) {
+          stream.respond({
+            ":status": 200,
+            "content-type": "application/grpc",
+            "grpc-status": String(GRPC_STATUS_UNIMPLEMENTED),
+            "grpc-message": "not%20supported",
+          });
+          stream.end();
+          return;
+        }
+        stream.respond({
+          ":status": 200,
+          "content-type": "application/grpc",
+          "grpc-status": "0",
+        });
+        stream.end(grpcFrame(idx === 0 ? Buffer.from([0x08, 0x01]) : Buffer.alloc(0)));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const client = new EmulatorGrpcClient({
+      port: address.port,
+      token: "secret-tok",
+      avdName: "Pixel_9",
+    });
+
+    const firstConfig = "version = 1\nscene.mode = imagefile:/tmp/café-📷.jpg\n";
+    const secondConfig = `version = 1\nscene.mode = imagefile:/tmp/${"a".repeat(160)}.jpg\n`;
+    const thirdConfig = "version = 1\n";
+
+    try {
+      expect(await client.reloadEnvironment(firstConfig)).toBe(true);
+      expect(await client.reloadEnvironment(secondConfig)).toBe(false);
+      let caught: unknown;
+      try {
+        await client.reloadEnvironment(thirdConfig);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(EmulatorGrpcError);
+      expect((caught as EmulatorGrpcError).grpcStatus).toBe(GRPC_STATUS_UNIMPLEMENTED);
+      expect((caught as EmulatorGrpcError).grpcMessage).toBe("not supported");
+      expect(seenPaths).toEqual([
+        "/android.emulation.control.incubating.VirtualSceneService/reloadEnvironment",
+        "/android.emulation.control.incubating.VirtualSceneService/reloadEnvironment",
+        "/android.emulation.control.incubating.VirtualSceneService/reloadEnvironment",
+      ]);
+      expect(seenAuth).toEqual(["Bearer secret-tok", "Bearer secret-tok", "Bearer secret-tok"]);
+      expect(seenBodies).toEqual([
+        grpcFrame(encodeReloadEnvironmentRequest(firstConfig)),
+        grpcFrame(encodeReloadEnvironmentRequest(secondConfig)),
+        grpcFrame(encodeReloadEnvironmentRequest(thirdConfig)),
+      ]);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  test("rejects truncated varint, trailing bytes, empty grpc-status, missing grpc-status with HTTP status, and GOAWAY/close", async () => {
+    type Case =
+      | "truncated-varint"
+      | "trailing-bytes"
+      | "empty-grpc-status"
+      | "missing-grpc-status"
+      | "goaway";
+    let currentCase: Case = "truncated-varint";
+    const server = http2.createServer();
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.on("error", () => {});
+      stream.resume();
+      if (currentCase === "truncated-varint") {
+        stream.respond({ ":status": 200, "content-type": "application/grpc", "grpc-status": "0" });
+        stream.end(grpcFrame(Buffer.from([0x08, 0x80])));
+      } else if (currentCase === "trailing-bytes") {
+        stream.respond({ ":status": 200, "content-type": "application/grpc", "grpc-status": "0" });
+        stream.end(Buffer.concat([grpcFrame(Buffer.from([0x08, 0x01])), Buffer.from([0x99])]));
+      } else if (currentCase === "empty-grpc-status") {
+        stream.respond({
+          ":status": 200,
+          "content-type": "application/grpc",
+          "grpc-status": "",
+          "grpc-message": "bad%20status",
+        });
+        stream.end();
+      } else if (currentCase === "missing-grpc-status") {
+        stream.respond({ ":status": 502, "content-type": "text/plain" });
+        stream.end("bad gateway");
+      } else if (currentCase === "goaway") {
+        stream.session?.goaway(http2.constants.NGHTTP2_NO_ERROR, 0);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const client = new EmulatorGrpcClient({ port: address.port, token: null, avdName: null });
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => sessionErrors.push(err));
+
+    try {
+      currentCase = "truncated-varint";
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow(
+        "truncated protobuf varint",
+      );
+
+      currentCase = "trailing-bytes";
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow("trailing bytes");
+
+      currentCase = "empty-grpc-status";
+      let emptyErr: unknown;
+      try {
+        await client.reloadEnvironment("version = 1\n");
+      } catch (err) {
+        emptyErr = err;
+      }
+      expect(emptyErr).toBeInstanceOf(EmulatorGrpcError);
+      expect(Number.isNaN((emptyErr as EmulatorGrpcError).grpcStatus)).toBe(true);
+
+      currentCase = "missing-grpc-status";
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow("HTTP 502");
+
+      currentCase = "goaway";
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow(/GOAWAY|closed/i);
+      expect(sessionErrors.length).toBeGreaterThanOrEqual(1);
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow("closed");
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("rejects reloadEnvironment when the peer resets the HTTP/2 stream (RST_STREAM)", async () => {
+    const server = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      let sentSettings = false;
+      let sentRst = false;
+      sock.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!sentSettings && buf.length >= 24) {
+          sentSettings = true;
+          sock.write(Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]));
+          sock.write(Buffer.from([0, 0, 0, 4, 1, 0, 0, 0, 0]));
+        }
+        if (sentSettings && !sentRst && buf.length > 33) {
+          sentRst = true;
+          // RST_STREAM frame on stream 1 with NGHTTP2_INTERNAL_ERROR (2)
+          sock.write(Buffer.from([0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 2]));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const client = new EmulatorGrpcClient({ port: address.port, token: null, avdName: null });
+    try {
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow(
+        /stream reset|NGHTTP2_INTERNAL_ERROR/i,
+      );
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("enforces unaryTimeoutMs via shared deadline check, honors AbortSignal, handles split chunks, and cancels on close", async () => {
+    let mode: "split" | "stall" = "split";
+    const activeStreams: ServerHttp2Stream[] = [];
+    const server = http2.createServer();
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      activeStreams.push(stream);
+      if (mode === "split") {
+        stream.respond(
+          {
+            ":status": 200,
+            "content-type": "application/grpc",
+          },
+          { waitForTrailers: true },
+        );
+        stream.on("wantTrailers", () => {
+          stream.sendTrailers({ "grpc-status": "0" });
+        });
+        const frame = grpcFrame(Buffer.from([0x08, 0x01]));
+        stream.write(frame.subarray(0, 3));
+        stream.write(frame.subarray(3));
+        stream.end();
+        return;
+      }
+      // Stall without responding until client cancels/closes.
+      stream.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const client = new EmulatorGrpcClient(
+      { port: address.port, token: "tok", avdName: "Pixel_9" },
+      { unaryTimeoutMs: 60 },
+    );
+
+    try {
+      // Split response chunks + trailers path.
+      expect(await client.reloadEnvironment("version = 1\nscene.mode = color:#010203\n")).toBe(
+        true,
+      );
+
+      // Shared deadline check cancels stalled RPC after unaryTimeoutMs.
+      mode = "stall";
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow("timed out");
+
+      // Explicit AbortSignal cancels immediately.
+      const controller = new AbortController();
+      const abortedCall = client.reloadEnvironment("version = 1\n", controller.signal);
+      controller.abort(new Error("caller cancelled"));
+      await expect(abortedCall).rejects.toThrow("caller cancelled");
+
+      // Closing the client rejects an in-flight reload immediately.
+      const inflight = client.reloadEnvironment("version = 1\n");
+      client.close();
+      await expect(inflight).rejects.toThrow("closed");
+    } finally {
+      client.close();
+      for (const s of activeStreams) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("destroys the underlying HTTP/2 session on GOAWAY and fires onSessionError once", async () => {
+    let resolveServerSessionClosed!: () => void;
+    const serverSessionClosed = new Promise<void>((resolve) => {
+      resolveServerSessionClosed = resolve;
+    });
+    const server = http2.createServer();
+    server.on("session", (serverSession) => {
+      serverSession.on("error", () => {});
+      serverSession.on("close", () => resolveServerSessionClosed());
+    });
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.on("error", () => {});
+      stream.resume();
+      // Send GOAWAY with lastStreamID=0 (unaccepted stream) without destroying the server session
+      // so the client must cancel the unaccepted call and destroy the session.
+      stream.session?.goaway(http2.constants.NGHTTP2_NO_ERROR, 0);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const client = new EmulatorGrpcClient({ port: address.port, token: null, avdName: null });
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => sessionErrors.push(err));
+
+    try {
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow(/GOAWAY/i);
+      await Promise.race([
+        serverSessionClosed,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("timed out waiting for HTTP/2 session to close")),
+            1000,
+          ),
+        ),
+      ]);
+      // Allow any follow-up close events to settle.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(sessionErrors).toHaveLength(1);
+      expect(sessionErrors[0]!.message).toContain("GOAWAY");
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("fires onSessionError once with the root error when session error is followed by close", async () => {
+    // Allocate and immediately close a local port so connect fails with ECONNREFUSED
+    // (emitting session "error" followed by "close").
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const address = probe.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const closedPort = address.port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const client = new EmulatorGrpcClient({ port: closedPort, token: null, avdName: null });
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => {
+      sessionErrors.push(err);
+      throw new Error("listener error should be isolated");
+    });
+    const secondListenerErrors: Error[] = [];
+    client.onSessionError((err) => secondListenerErrors.push(err));
+
+    try {
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow(/ECONNREFUSED/i);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(sessionErrors).toHaveLength(1);
+      expect(secondListenerErrors).toHaveLength(1);
+      expect(sessionErrors[0]!.message).toMatch(/ECONNREFUSED/i);
+      expect(secondListenerErrors[0]).toBe(sessionErrors[0]);
+    } finally {
+      client.close();
+    }
+  });
+
+  test("drains accepted unary commands on GOAWAY(NO_ERROR), rejects new and unaccepted calls, then closes once idle", async () => {
+    let resolveServerSessionClosed!: () => void;
+    const serverSessionClosed = new Promise<void>((resolve) => {
+      resolveServerSessionClosed = resolve;
+    });
+    const receivedStreams: ServerHttp2Stream[] = [];
+    let resolveBothReceived!: () => void;
+    const bothReceived = new Promise<void>((resolve) => {
+      resolveBothReceived = resolve;
+    });
+
+    const server = http2.createServer();
+    server.on("session", (serverSession) => {
+      serverSession.on("error", () => {});
+      serverSession.on("close", () => resolveServerSessionClosed());
+    });
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.on("error", () => {});
+      stream.resume();
+      receivedStreams.push(stream);
+      if (receivedStreams.length === 2) {
+        resolveBothReceived();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+
+    let clientSession!: http2.ClientHttp2Session;
+    const client = new EmulatorGrpcClient(
+      { port: address.port, token: null, avdName: null },
+      {
+        connect: (authority, options) => {
+          clientSession = http2.connect(authority, options);
+          return clientSession;
+        },
+      },
+    );
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => sessionErrors.push(err));
+
+    try {
+      const acceptedSendKey = client.sendKey({ evdev: 28 });
+      const unacceptedReload = client.reloadEnvironment("version = 1\n");
+      await bothReceived;
+
+      const acceptedStream = receivedStreams[0]!;
+      expect(acceptedStream.id).toBe(1);
+      expect(receivedStreams[1]!.id).toBe(3);
+
+      // Simulate RFC 9113 GOAWAY(NO_ERROR, lastStreamID=1): stream 1 is accepted, stream 3 is not.
+      clientSession.emit("goaway", http2.constants.NGHTTP2_NO_ERROR, 1);
+
+      // Stream 3 (> lastStreamID) rejects immediately.
+      await expect(unacceptedReload).rejects.toThrow(/GOAWAY/i);
+
+      // New requests while draining reject immediately, while session stays open for stream 1.
+      await expect(client.sendKey({ evdev: 28 })).rejects.toThrow(/GOAWAY/i);
+      await expect(client.reloadEnvironment("version = 1\n")).rejects.toThrow(/GOAWAY/i);
+      expect(clientSession.destroyed).toBe(false);
+      expect(sessionErrors).toHaveLength(0);
+
+      // Finish the accepted stream; sendKey resolves cleanly, then the session closes and notifies once.
+      acceptedStream.respond({
+        ":status": 200,
+        "content-type": "application/grpc",
+        "grpc-status": "0",
+      });
+      acceptedStream.end();
+
+      await acceptedSendKey;
+      await Promise.race([
+        serverSessionClosed,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("timed out waiting for drained HTTP/2 session to close")),
+            1000,
+          ),
+        ),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(clientSession.destroyed).toBe(true);
+      expect(sessionErrors).toHaveLength(1);
+      expect(sessionErrors[0]!.message).toContain("GOAWAY");
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("destroys the session immediately on GOAWAY(NO_ERROR) when no streams are active", async () => {
+    let resolveServerSessionClosed!: () => void;
+    const serverSessionClosed = new Promise<void>((resolve) => {
+      resolveServerSessionClosed = resolve;
+    });
+    let serverSessionRef: http2.ServerHttp2Session | null = null;
+    const server = http2.createServer();
+    server.on("session", (serverSession) => {
+      serverSessionRef = serverSession;
+      serverSession.on("error", () => {});
+      serverSession.on("close", () => resolveServerSessionClosed());
+    });
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.resume();
+      stream.respond({
+        ":status": 200,
+        "content-type": "application/grpc",
+        "grpc-status": "0",
+      });
+      stream.end(grpcFrame(Buffer.from([0x08, 0x01])));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+
+    const client = new EmulatorGrpcClient({ port: address.port, token: null, avdName: null });
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => sessionErrors.push(err));
+
+    try {
+      // Complete one call so the session is connected and idle (0 active streams).
+      expect(await client.reloadEnvironment("version = 1\n")).toBe(true);
+      expect(serverSessionRef).not.toBeNull();
+
+      serverSessionRef!.goaway(http2.constants.NGHTTP2_NO_ERROR, 1);
+
+      await Promise.race([
+        serverSessionClosed,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("timed out waiting for idle HTTP/2 session to close")),
+            1000,
+          ),
+        ),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(sessionErrors).toHaveLength(1);
+      expect(sessionErrors[0]!.message).toContain("GOAWAY");
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("terminates immediately on non-zero GOAWAY even with an accepted stream in flight", async () => {
+    let resolveServerSessionClosed!: () => void;
+    const serverSessionClosed = new Promise<void>((resolve) => {
+      resolveServerSessionClosed = resolve;
+    });
+    let resolveStreamReceived!: () => void;
+    const streamReceived = new Promise<void>((resolve) => {
+      resolveStreamReceived = resolve;
+    });
+    const server = http2.createServer();
+    server.on("session", (serverSession) => {
+      serverSession.on("error", () => {});
+      serverSession.on("close", () => resolveServerSessionClosed());
+    });
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.on("error", () => {});
+      stream.resume();
+      resolveStreamReceived();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+
+    let clientSession!: http2.ClientHttp2Session;
+    const client = new EmulatorGrpcClient(
+      { port: address.port, token: null, avdName: null },
+      {
+        connect: (authority, options) => {
+          clientSession = http2.connect(authority, options);
+          return clientSession;
+        },
+      },
+    );
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => sessionErrors.push(err));
+
+    try {
+      const inflight = client.sendKey({ evdev: 28 });
+      await streamReceived;
+
+      clientSession.emit("goaway", http2.constants.NGHTTP2_INTERNAL_ERROR, 1);
+
+      await expect(inflight).rejects.toThrow(/GOAWAY/i);
+      await Promise.race([
+        serverSessionClosed,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("timed out waiting for HTTP/2 session to close")),
+            1000,
+          ),
+        ),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(sessionErrors).toHaveLength(1);
+      expect(sessionErrors[0]!.message).toContain(`code ${http2.constants.NGHTTP2_INTERNAL_ERROR}`);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("bounds how long an accepted streaming call can keep a draining session alive", async () => {
+    let resolveServerSessionClosed!: () => void;
+    const serverSessionClosed = new Promise<void>((resolve) => {
+      resolveServerSessionClosed = resolve;
+    });
+    let resolveStreamReceived!: () => void;
+    const streamReceived = new Promise<void>((resolve) => {
+      resolveStreamReceived = resolve;
+    });
+    const server = http2.createServer();
+    server.on("session", (serverSession) => {
+      serverSession.on("error", () => {});
+      serverSession.on("close", () => resolveServerSessionClosed());
+    });
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.on("error", () => {});
+      stream.respond({ ":status": 200, "content-type": "application/grpc" });
+      resolveStreamReceived();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+
+    let clientSession!: http2.ClientHttp2Session;
+    const client = new EmulatorGrpcClient(
+      { port: address.port, token: null, avdName: null },
+      {
+        goawayDrainTimeoutMs: 40,
+        connect: (authority, options) => {
+          clientSession = http2.connect(authority, options);
+          return clientSession;
+        },
+      },
+    );
+    const sessionErrors: Error[] = [];
+    client.onSessionError((err) => sessionErrors.push(err));
+
+    try {
+      const postureStream = client.streamPostures(() => {}, new AbortController().signal);
+      await streamReceived;
+
+      clientSession.emit("goaway", http2.constants.NGHTTP2_NO_ERROR, 1);
+
+      await expect(postureStream).rejects.toThrow(/GOAWAY/i);
+      await Promise.race([
+        serverSessionClosed,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("timed out waiting for draining streaming session to close")),
+            1000,
+          ),
+        ),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(sessionErrors).toHaveLength(1);
+      expect(sessionErrors[0]!.message).toContain("GOAWAY");
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
