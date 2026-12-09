@@ -149,7 +149,8 @@ export function readEmulatorCapture(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-  install: () => Promise<string> = () => installEmulatorCapture({ platform }),
+  install: (options: { backend: "default" | "nvidia" }) => Promise<string> = (options) =>
+    installEmulatorCapture({ platform, ...options }),
   encoderProblem: (host: EmulatorCapture["platform"]) => string | null = (host) =>
     emulatorCaptureEncoderProblem(host, env),
 ): EmulatorCapture | null {
@@ -189,28 +190,21 @@ export function readEmulatorCapture(
   let problem: string | null = null;
   /** Installs the package once; after a failure, the next call tries again. */
   const installed = (): Promise<string> => {
-    pending ??= install()
-      .then((path) => {
-        if (!nvidia) return path;
-        const library = join(dirname(path), "libexpo_emulator_capture_nvidia.so");
-        if (!existsSync(library)) throw new Error(`NVIDIA capture agent is missing: ${library}`);
-        return library;
-      })
-      .then(
-        (path) => {
-          problem = null;
-          return path;
-        },
-        (error: unknown) => {
-          // The install error names the package and npm's reason.
-          problem =
-            error instanceof Error
-              ? error.message
-              : `Installing ${EMULATOR_CAPTURE_PACKAGE} failed: ${String(error)}`;
-          pending = null; // The next boot tries again.
-          throw error;
-        },
-      );
+    pending ??= install({ backend: nvidia ? "nvidia" : "default" }).then(
+      (path) => {
+        problem = null;
+        return path;
+      },
+      (error: unknown) => {
+        // The install error names the package and npm's reason.
+        problem =
+          error instanceof Error
+            ? error.message
+            : `Installing ${EMULATOR_CAPTURE_PACKAGE} failed: ${String(error)}`;
+        pending = null; // The next boot tries again.
+        throw error;
+      },
+    );
     return pending;
   };
   const library = (): Promise<string> => {

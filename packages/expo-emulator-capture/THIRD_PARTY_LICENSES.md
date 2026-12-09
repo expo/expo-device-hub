@@ -113,7 +113,7 @@ These libraries primarily use [LGPL-2.1-or-later](LICENSES/LGPL-2.1.txt); no GPL
 features are enabled. The complete capture sources and scripts are included in this
 package; `scripts/build-nvidia-ffmpeg.mjs` records the configure/link recipe. Rebuild
 with a compatible modified FFmpeg using that script and `scripts/build.mjs --target
-linux-x64 --nvidia`. LGPL-covered code may be modified/relinked, and reverse engineering
+linux-x64 --nvidia`, following the source-archive recipe below. LGPL-covered code may be modified/relinked, and reverse engineering
 for debugging such modifications is permitted. FFmpeg sources are unmodified. The
 exact pinned FFmpeg source archive ships as `dist/linux-x64/ffmpeg-source.tar.gz`.
 
@@ -131,3 +131,29 @@ The capture/transform implementation adapts this repository's MIT-licensed PR #1
 The build downloads NVIDIA NVRTC 12.8.93 to compile our own CUDA source to PTX.
 NVRTC, CUDA toolkit binaries and NVIDIA drivers are not shipped in the package.
 Runtime dynamically loads the host's `libcuda.so.1` and `libnvidia-encode.so.1`.
+
+### Rebuild and relink from the shipped FFmpeg sources
+
+On Linux x86-64, install Bun, g++, clang, make, pkg-config, Git, curl, tar and xz.
+From this package directory, first download the pinned Gum devkit, codec headers
+and build-only NVRTC. Then replace only the FFmpeg checkout with the shipped
+sources (the renamed checkout preserves the original), make your modifications,
+and run the configure/build recipe and agent relink:
+
+```sh
+bun scripts/setup-build.mjs --target linux-x64
+bun scripts/setup-nvidia.mjs
+mv deps/nvidia/ffmpeg deps/nvidia/ffmpeg-pinned
+mkdir deps/nvidia/ffmpeg
+tar -xzf dist/linux-x64/ffmpeg-source.tar.gz --strip-components=1 -C deps/nvidia/ffmpeg
+# Modify deps/nvidia/ffmpeg as needed.
+bun scripts/build-nvidia-ffmpeg.mjs
+bun scripts/compile-nvidia.mjs
+bun scripts/build.mjs --target linux-x64 --nvidia
+```
+
+The rebuilt library is `dist/linux-x64/libexpo_emulator_capture_nvidia.so`.
+The FFmpeg build recipe accepts an extracted or modified source tree without a
+Git database. Official release builds separately run `scripts/package-ffmpeg-source.mjs`
+and validate the pinned archive before publication; relinking does not run that
+release-packaging step. No NVIDIA driver or GPU is required to build the library.

@@ -49,6 +49,9 @@ runTest(`./build/agent-tail-test`);
 await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -DEXPO_EMULATOR_CAPTURE_NVIDIA -I tests/fixtures/agent-gum tests/agent-tail.test.cpp -o build/nvidia-agent-tail-test`;
 runTest(`./build/nvidia-agent-tail-test`);
 
+await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread -fno-access-control -DEXPO_EMULATOR_CAPTURE_NVIDIA -I tests/fixtures/agent-gum tests/agent-capture-errors.test.cpp -o build/nvidia-capture-errors-test`;
+runTest("./build/nvidia-capture-errors-test");
+
 if (process.platform === "darwin" && process.arch === "arm64") {
   for (const test of ["videotoolbox", "videotoolbox-letterbox"]) {
     const source = test === "videotoolbox" ? [] : ["src/native/encoder-videotoolbox.mm"];

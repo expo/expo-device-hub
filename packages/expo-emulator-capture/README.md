@@ -145,7 +145,10 @@ npm install expo-emulator-capture
 npx expo-emulator-capture launch -- -avd Pixel_9 -no-window -gpu host -port 5554
 ```
 
-On Linux, use `-gpu lavapipe` instead of `-gpu host`.
+For the default Linux x264 agent, use `-gpu lavapipe` instead of `-gpu host`.
+For NVIDIA capture on Linux, set `EXPO_EMULATOR_CAPTURE_BACKEND=nvidia` on the
+launcher and use `-gpu host -feature -Vulkan`. Software rendering and Vulkan
+composition do not support the NVIDIA texture-copy path.
 
 Or set the two variables on the emulator command yourself (on Linux, `LD_PRELOAD` with
 `dist/linux-x64/libexpo_emulator_capture.so`):

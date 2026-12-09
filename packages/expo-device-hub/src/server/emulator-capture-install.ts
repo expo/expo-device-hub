@@ -28,7 +28,10 @@ export type InstallCommand = (
   options: { timeoutMs: number },
 ) => Promise<{ status: number | null; output: string; error?: Error }>;
 
+export type EmulatorCaptureBackend = "default" | "nvidia";
+
 export type EmulatorCaptureInstallOptions = {
+  backend?: EmulatorCaptureBackend;
   version?: string;
   platform?: NodeJS.Platform;
   /** Where versioned installs live; `~/.cache/expo-device-hub` by default. */
@@ -51,10 +54,17 @@ export function defaultToolsDirectory(): string {
 export async function installEmulatorCapture({
   version = EMULATOR_CAPTURE_VERSION,
   platform = process.platform,
+  backend = "default",
   baseDirectory = defaultToolsDirectory(),
   run = runInstallCommand,
 }: EmulatorCaptureInstallOptions = {}): Promise<string> {
-  const relativeLibrary = AGENT_LIBRARIES[platform];
+  if (backend === "nvidia" && platform !== "linux")
+    throw new Error("NVIDIA capture requires Linux x86-64");
+  // @ref LLP 0021#nvidia-integration — cache and staging checks verify the selected artifact
+  const relativeLibrary =
+    backend === "nvidia"
+      ? "dist/linux-x64/libexpo_emulator_capture_nvidia.so"
+      : AGENT_LIBRARIES[platform];
   if (!relativeLibrary) throw new Error(`${EMULATOR_CAPTURE_PACKAGE} has no agent for ${platform}`);
   const installDirectory = join(baseDirectory, "tools", EMULATOR_CAPTURE_PACKAGE, version);
   const library = join(installDirectory, "node_modules", EMULATOR_CAPTURE_PACKAGE, relativeLibrary);
@@ -98,7 +108,7 @@ export async function installEmulatorCapture({
     }
     if (!existsSync(join(staging, "node_modules", EMULATOR_CAPTURE_PACKAGE, relativeLibrary))) {
       throw new Error(
-        `${EMULATOR_CAPTURE_PACKAGE}@${version} has no agent library for ${platform}`,
+        `${EMULATOR_CAPTURE_PACKAGE}@${version} has no ${backend === "nvidia" ? "NVIDIA " : ""}agent library for ${platform}`,
       );
     }
     await writeFile(join(staging, ".install-complete"), `${version}\n`);

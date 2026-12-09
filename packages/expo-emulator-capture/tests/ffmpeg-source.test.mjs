@@ -3,6 +3,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   accessSync,
   constants,
+  chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,7 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import {
   createFfmpegSourceArchive,
   validateFfmpegSourceArchive,
@@ -158,4 +160,62 @@ test("failed, empty and incomplete archives cannot remain publishable", () =>
     const incomplete = commit();
     expect(() => createFfmpegSourceArchive(source, archive, incomplete)).toThrow("incomplete");
     expect(existsSync(archive)).toBe(false);
+  }));
+
+test("the FFmpeg build recipe works from shipped sources without Git metadata", () =>
+  fixture(({ root, source, archive }) => {
+    writeFileSync(join(source, "configure"), "#!/bin/sh\nprintf configured > configured\n", {
+      mode: 0o755,
+    });
+    chmodSync(join(source, "configure"), 0o755);
+    writeFileSync(join(source, "Makefile"), "all:\n\t@printf built > built\n");
+    execFileSync("git", ["-C", source, "add", "-A"]);
+    execFileSync("git", [
+      "-C",
+      source,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "build fixture",
+    ]);
+    const commit = execFileSync("git", ["-C", source, "rev-parse", "HEAD"]).toString().trim();
+    createFfmpegSourceArchive(source, archive, commit);
+    const packageRoot = join(root, "unpacked-package");
+    const scripts = join(packageRoot, "scripts");
+    const deps = join(packageRoot, "deps/nvidia");
+    const extracted = join(deps, "ffmpeg");
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(extracted, { recursive: true });
+    const tar = join(root, "shipped.tar");
+    writeFileSync(tar, gunzipSync(readFileSync(archive)));
+    execFileSync("tar", ["-xf", tar, "--strip-components=1", "-C", extracted]);
+    const headers = join(deps, "nv-codec-headers");
+    mkdirSync(headers);
+    writeFileSync(join(headers, "Makefile"), "install:\n\t@printf headers > installed\n");
+    for (const script of [
+      "build-nvidia-ffmpeg.mjs",
+      "common.mjs",
+      "platform.mjs",
+      "ffmpeg-source.mjs",
+    ])
+      copyFileSync(new URL("../scripts/" + script, import.meta.url), join(scripts, script));
+    // Only the host guard is overridden. This executes the actual distributed
+    // recipe with tiny configure/make inputs; no codec or GPU is built here.
+    const code = `Object.defineProperty(process,"platform",{value:"linux"});
+      Object.defineProperty(process,"arch",{value:"x64"});
+      await import(${JSON.stringify(join(scripts, "build-nvidia-ffmpeg.mjs"))});`;
+    const result = spawnSync(process.execPath, ["--eval", code], {
+      env: { ...process.env, EXPO_EMULATOR_CAPTURE_BUILD_JOBS: "1", GIT_CEILING_DIRECTORIES: root },
+      encoding: "utf8",
+    });
+    expect(result.stderr).not.toContain("rev-parse");
+    if (result.status !== 0) throw new Error(result.stderr);
+    expect(result.status).toBe(0);
+    expect(readFileSync(join(extracted, "built"), "utf8")).toBe("built");
+    expect(existsSync(join(extracted, ".git"))).toBe(false);
   }));

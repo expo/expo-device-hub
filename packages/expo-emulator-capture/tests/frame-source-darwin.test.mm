@@ -30,13 +30,13 @@ int main() {
   g.getFB = []()->void* { return reinterpret_cast<void*>(1); };
   g.readColorBuffer = [](void*,uint32_t,int,int,int,int,uint32_t,uint32_t,void* p,uint64_t n) { memset(p,128,n); };
   auto source = createFrameSource(g);
-  CapturedFrame frame; std::string error;
+  CapturedFrame frame; CaptureError error;
   failLock = true;
   bool ok = source->capture(1,frame,error);
-  assert(!ok && error.find("lock") != std::string::npos && !frame.pixels);
+  assert(!ok && error.message.find("lock") != std::string::npos && !frame.pixels);
   failLock = false; nullBase = true;
   ok = source->capture(1,frame,error);
-  assert(!ok && error.find("base address") != std::string::npos && !frame.pixels);
+  assert(!ok && error.message.find("base address") != std::string::npos && !frame.pixels);
   nullBase = false;
   ok = source->capture(1,frame,error);
   assert(ok && frame.path == FramePath::Cpu);

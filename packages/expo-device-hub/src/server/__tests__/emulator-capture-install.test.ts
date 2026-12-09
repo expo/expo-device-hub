@@ -13,7 +13,14 @@ import {
   type InstallCommand,
 } from "../emulator-capture-install";
 
+import {
+  readEmulatorCapture,
+  EMULATOR_CAPTURE_ENV,
+  EMULATOR_CAPTURE_BACKEND_ENV,
+} from "../emulator-capture";
+
 const LIBRARY = "dist/darwin-arm64/libexpo_emulator_capture.dylib";
+const NVIDIA_LIBRARY = "dist/linux-x64/libexpo_emulator_capture_nvidia.so";
 const LINUX_LIBRARY = "dist/linux-x64/libexpo_emulator_capture.so";
 
 /** An npm stand-in that writes the package into `--prefix`, as `npm install` would. */
@@ -210,3 +217,48 @@ test("npmErrorSummary keeps npm's first real message", () => {
   );
   expect(npmErrorSummary("command not found: npm")).toBe("command not found: npm");
 });
+
+test("NVIDIA selection repairs a cache missing only its selected library", () =>
+  withCache(async (baseDirectory) => {
+    const calls: string[][] = [];
+    const options = { version: "1.2.3", platform: "linux" as const, baseDirectory };
+    const run: InstallCommand = async (command, args, settings) => {
+      const result = await fakeNpm(calls, { library: LINUX_LIBRARY })(command, args, settings);
+      const prefix = args[args.indexOf("--prefix") + 1]!;
+      await writeFile(
+        join(prefix, "node_modules", EMULATOR_CAPTURE_PACKAGE, NVIDIA_LIBRARY),
+        "gpu agent",
+      );
+      return result;
+    };
+    const software = await installEmulatorCapture({ ...options, run });
+    const nvidia = join(software, "..", "libexpo_emulator_capture_nvidia.so");
+    await rm(nvidia);
+    const capture = readEmulatorCapture(
+      { [EMULATOR_CAPTURE_ENV]: "1", [EMULATOR_CAPTURE_BACKEND_ENV]: "nvidia" },
+      "linux",
+      "x64",
+      (selected) => installEmulatorCapture({ ...options, ...selected, run }),
+    )!;
+    const repaired = await capture.library();
+    expect(calls).toHaveLength(2);
+    expect(repaired).toBe(nvidia);
+    expect(await readFile(repaired, "utf8")).toBe("gpu agent");
+    expect(await installEmulatorCapture({ ...options, backend: "nvidia", run })).toBe(nvidia);
+    expect(calls).toHaveLength(2);
+  }));
+
+test("NVIDIA staged validation rejects missing GPU artifacts and preserves the existing cache", () =>
+  withCache(async (baseDirectory) => {
+    const calls: string[][] = [];
+    const options = { version: "1.2.3", platform: "linux" as const, baseDirectory };
+    const run = fakeNpm(calls, { library: LINUX_LIBRARY });
+    const software = await installEmulatorCapture({ ...options, run });
+    await expect(installEmulatorCapture({ ...options, backend: "nvidia", run })).rejects.toThrow(
+      "has no NVIDIA agent library",
+    );
+    expect(await readFile(software, "utf8")).toBe("agent");
+    expect(await readdir(join(baseDirectory, "tools", EMULATOR_CAPTURE_PACKAGE))).toEqual([
+      "1.2.3",
+    ]);
+  }));

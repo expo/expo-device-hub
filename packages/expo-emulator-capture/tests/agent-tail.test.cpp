@@ -18,16 +18,21 @@ std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullpt
 std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink) {
   return nullptr;
 }
-std::string h264EncoderProblem() { return "no encoder in this test"; }
+Clock::time_point probeFinished;
+std::string h264EncoderProblem() {
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  probeFinished = Clock::now();
+  return "no encoder in this test";
+}
 }
 
 class FakeSource final : public expo_capture::FrameSource {
  public:
-  bool capture(uint32_t handle, expo_capture::CapturedFrame& out, std::string& error) override {
+  bool capture(uint32_t handle, expo_capture::CapturedFrame& out, expo_capture::CaptureError& error) override {
     handles.push_back(handle);
     if (failNext) {
       failNext = false;
-      error = "injected capture failure";
+      error.message = "injected capture failure";
       return false;
     }
     out.width = int(handle);
@@ -46,6 +51,11 @@ int main() {
   auto source = std::make_unique<FakeSource>();
   auto* reads = source.get();
   capture.frames_ = std::move(source);
+  const std::string hello = capture.helloJson();
+  const uint64_t advertisedClock = std::stoull(hello.substr(hello.find("\"clockUs\":") + 10));
+  const uint64_t preflightFinishedUs = uint64_t(std::chrono::duration_cast<
+      std::chrono::microseconds>(probeFinished - capture.start_).count());
+  assert(advertisedClock >= preflightFinishedUs && "hello clock must follow blocking preflight");
   capture.readMode_ = ReadMode::Post;
   capture.roles_[0].active = true;
   capture.roles_[0].fps = 60;

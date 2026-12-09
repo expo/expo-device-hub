@@ -204,28 +204,39 @@ class NvidiaSource final : public FrameSource {
   explicit NvidiaSource(const Gfxstream& g) : g_(g) {}
   ~NvidiaSource() override { av_buffer_unref(&pool_); }
   bool gpuUnavailable() const override { return !g_.nvidiaEntryPointsAvailable(); }
-  bool capture(uint32_t handle, CapturedFrame& out, std::string& error) override {
+  bool capture(uint32_t handle, CapturedFrame& out, CaptureError& error) override {
     std::lock_guard<std::mutex> guard(mutex_);
+    error.kind = CaptureFailure::Retryable;
+    const auto incompatible = [&](const char* message) {
+      error.kind = CaptureFailure::Terminal;
+      throw std::runtime_error(message);
+    };
     try {
       if (!g_.nvidiaEntryPointsAvailable())
-        throw std::runtime_error("NVIDIA capture needs gfxstream GL texture and EGL entry points");
+        incompatible("NVIDIA capture needs gfxstream GL texture and EGL entry points");
       if (!device_) device_ = device();
       auto begin = Clock::now();
       void* fb = g_.getFB();
-      if (!fb) throw std::runtime_error("renderer is not initialized");
+      if (!fb) {
+        error.kind = CaptureFailure::Transient;
+        throw std::runtime_error("renderer is not initialized");
+      }
       RendererLock lock(g_, fb);
       auto retained = g_.findColorBuffer(fb, handle);
-      if (!retained) throw std::runtime_error("posted color buffer disappeared");
+      if (!retained) {
+        error.kind = CaptureFailure::Transient;
+        throw std::runtime_error("posted color buffer disappeared");
+      }
       // @ref LLP 0021#nvidia-capture — borrow through the exported renderer API on Linux
       auto borrowed = g_.borrowColorBufferForDisplay(fb, handle);
       auto* descriptor = borrowed.get();
       if (!descriptor || !strstr(typeid(*descriptor).name(), "BorrowedImageInfoGl"))
-        throw std::runtime_error("renderer did not return a GL image descriptor");
+        incompatible("renderer did not return a GL image descriptor");
       auto* info = static_cast<BorrowedImageInfoGl*>(borrowed.get());
       if (info->width != g_.colorBufferWidth(retained.get()) ||
           info->height != g_.colorBufferHeight(retained.get()) || !info->texture ||
           info->width < 2 || info->height < 2 || info->width > kMaxEdge || info->height > kMaxEdge)
-        throw std::runtime_error("invalid renderer GL image dimensions");
+        incompatible("invalid renderer GL image dimensions");
       if (!context_) {
         display_ = g_.getDisplay(fb);
         g_.createSharedTrivialContext(fb, &context_, &surface_);
@@ -251,7 +262,7 @@ class NvidiaSource final : public FrameSource {
       cuCheck(device_->describe(&desc, source), "inspect renderer CUDA array");
       if (desc.Width != info->width || desc.Height != info->height ||
           desc.NumChannels != 4 || desc.Format != CU_AD_FORMAT_UNSIGNED_INT8)
-        throw std::runtime_error("NVIDIA capture needs an RGBA8 renderer texture");
+        incompatible("NVIDIA capture needs an RGBA8 renderer texture");
       CUDA_MEMCPY2D transfer{};
       transfer.srcMemoryType = CU_MEMORYTYPE_ARRAY;
       transfer.srcArray = source;
@@ -266,7 +277,7 @@ class NvidiaSource final : public FrameSource {
       out.width = width_; out.height = height_; out.path = FramePath::Gpu;
       out.captureMs = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
       return true;
-    } catch (const std::exception& e) { error = e.what(); return false; }
+    } catch (const std::exception& e) { error.message = e.what(); return false; }
   }
  private:
   const Gfxstream& g_;

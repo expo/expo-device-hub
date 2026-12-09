@@ -1,0 +1,145 @@
+// Compile with -fno-access-control to exercise the real agent's post/queue boundary.
+// The renderer and driver are absent: only FrameSource is replaced with a fake.
+#include "../src/native/agent.cpp"
+#include <cassert>
+#include <functional>
+
+void* gum_invocation_context_get_nth_argument(GumInvocationContext*, unsigned) { return nullptr; }
+void gum_init_embedded() {}
+GumModule* gum_process_find_module_by_name(const char*) { return nullptr; }
+GumInterceptor* gum_interceptor_obtain() { return nullptr; }
+GumInvocationListener* gum_make_call_listener(GumInvocationCallback, GumInvocationCallback,
+                                             gpointer, gpointer) { return nullptr; }
+int gum_interceptor_attach(GumInterceptor*, void*, GumInvocationListener*, gpointer) { return -1; }
+
+namespace expo_capture {
+std::string resolveGfxstream(GumModule*, Gfxstream&) { return "no renderer in this test"; }
+uint32_t lastPostedHandle(const Gfxstream&) { return 10; }
+std::unique_ptr<FrameSource> createFrameSource(const Gfxstream&) { return nullptr; }
+std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::ErrorSink) {
+  return nullptr;
+}
+Clock::time_point probeFinished;
+std::string h264EncoderProblem() {
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  probeFinished = Clock::now();
+  return "no encoder in this test";
+}
+}
+
+class FailingSource final : public expo_capture::FrameSource {
+ public:
+  bool capture(uint32_t, expo_capture::CapturedFrame& out, expo_capture::CaptureError& error) override {
+    calls++;
+    if (during) during();
+    if (succeed) { out.width = out.height = 100; return true; }
+    error.message = "renderer CUDA registration failed";
+    error.kind = kind;
+    return false;
+  }
+  bool gpuUnavailable() const override { return false; }
+  expo_capture::CaptureFailure kind = expo_capture::CaptureFailure::Retryable;
+  bool succeed = false;
+  int calls = 0;
+  std::function<void()> during;
+};
+
+void connect(expo_capture::Agent& a, int role, uint64_t generation) {
+  using namespace expo_capture;
+  auto connection = std::make_unique<Connection>();
+  connection->role = role;
+  connection->generation = generation;
+  a.connections_.push_back(std::move(connection));
+  auto& state = a.roles_[role];
+  state.active = true;
+  state.generation = generation;
+  state.captureFailures = 0;
+}
+
+void verifyError(const expo_capture::Connection& connection) {
+  using namespace expo_capture;
+  assert(connection.output.size() == 1);
+  const auto& bytes = connection.output.front().bytes;
+  assert(readU32(bytes.data() + 16) == kConfigured);
+  std::string json(bytes.begin() + kHeaderBytes, bytes.end());
+  assert(json.find("encoderError") != std::string::npos);
+  assert(json.find("renderer CUDA registration failed") != std::string::npos);
+}
+
+int main() {
+  using namespace expo_capture;
+  Agent a;
+  auto source = std::make_unique<FailingSource>();
+  auto* fail = source.get();
+  a.frames_ = std::move(source);
+  a.readMode_ = ReadMode::Post;
+  connect(a, 0, 1);
+  connect(a, 1, 2);
+  auto post = [&] {
+    for (auto& role : a.roles_) role.pacer.nextUs = 0;
+    a.onPost(10, true);
+  };
+  // Missing/recycled buffers are transient and consume no registration budget.
+  fail->kind = CaptureFailure::Transient;
+  for (int n = 0; n < 35; n++) post();
+  assert(a.roles_[0].captureFailures == 0 && a.roles_[0].active);
+  fail->kind = CaptureFailure::Retryable;
+  for (int n = 0; n < 29; n++) post();
+  assert(a.connections_[0]->output.empty() && a.roles_[0].active);
+  // A successful copy resets the budget for every role that shared it.
+  fail->succeed = true;
+  post();
+  assert(a.roles_[0].captureFailures == 0 && a.roles_[1].captureFailures == 0);
+  for (auto& role : a.roles_) role.pending.clear();
+  fail->succeed = false;
+  for (int n = 0; n < 30; n++) post();
+  assert(!a.roles_[0].active && !a.roles_[1].active);
+  for (const auto& connection : a.connections_) verifyError(*connection);
+  const int stoppedAt = fail->calls;
+  post();
+  assert(fail->calls == stoppedAt);
+
+  a.disconnect(1, "fixture consumer closes on capture error");
+  a.disconnect(2, "fixture consumer closes on capture error");
+  auto replacement = std::make_unique<Connection>();
+  replacement->generation = 3;
+  auto* next = replacement.get();
+  a.connections_.push_back(std::move(replacement));
+  a.assignRole(*next, StreamSettings{});
+  assert(a.roles_[0].captureFailures == 0 && a.roles_[0].active);
+  fail->succeed = true;
+  post();
+  assert(a.roles_[0].pending.size() == 1 && a.connections_[0]->output.empty());
+
+  // Later sessions can retry. A known incompatible descriptor fails at once,
+  // whether read from the hook, an idle tail or on demand.
+  for (int path = 0; path < 3; path++) {
+    Agent b;
+    auto frameSource = std::make_unique<FailingSource>();
+    frameSource->kind = CaptureFailure::Terminal;
+    b.frames_ = std::move(frameSource);
+    b.readMode_ = ReadMode::Post;
+    connect(b, 0, uint64_t(100 + path));
+    if (path == 0) b.onPost(10, true);
+    else if (path == 1) {
+      bool take[kRoleCount] = {}; take[0] = true;
+      b.deliverTail(10, 0, take, b.generations(), 1);
+    } else {
+      PendingFrame frame;
+      assert(!b.captureNow(frame));
+    }
+    assert(!b.roles_[0].active);
+    verifyError(*b.connections_[0]);
+  }
+  // An old failed read cannot stop or notify the next occupant of its role.
+  Agent c;
+  auto staleSource = std::make_unique<FailingSource>();
+  staleSource->kind = CaptureFailure::Terminal;
+  staleSource->during = [&] { c.roles_[0].generation = 999; };
+  c.frames_ = std::move(staleSource);
+  c.readMode_ = ReadMode::Post;
+  connect(c, 0, 10);
+  c.onPost(10, true);
+  assert(c.roles_[0].active && c.connections_[0]->output.empty());
+  puts("real NVIDIA agent reports terminal/bounded capture errors, resets on success and isolates generations");
+}

@@ -29,17 +29,17 @@ class ReadbackFrameSource final : public FrameSource {
     probe_ = options.probe;
   }
 
-  bool capture(uint32_t handle, CapturedFrame& out, std::string& error) override {
+  bool capture(uint32_t handle, CapturedFrame& out, CaptureError& error) override {
     std::lock_guard<std::mutex> guard(mutex_);
     void* fb = g_.getFB();
     if (!fb) {
-      error = "renderer is not initialized";
+      error.message = "renderer is not initialized";
       return false;
     }
     auto start = Clock::now();
     int width = 0, height = 0;
     if (!colorBufferSize(g_, handle, width, height)) {
-      error = "posted color buffer disappeared";
+      error.message = "posted color buffer disappeared";
       return false;
     }
     if (probe_) {

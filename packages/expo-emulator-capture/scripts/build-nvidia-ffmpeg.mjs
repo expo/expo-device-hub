@@ -1,7 +1,6 @@
 // Minimal LGPL FFmpeg build from #107: no external command, decoder, GPL or x264 linkage.
 import { join } from "node:path";
 import { $, root } from "./common.mjs";
-import { createFfmpegSourceArchive } from "./ffmpeg-source.mjs";
 import { requireNativeTarget } from "./platform.mjs";
 
 requireNativeTarget("build:nvidia-ffmpeg", ["--target", "linux-x64"]);
@@ -37,8 +36,3 @@ await $`./configure ${flags}`.cwd(source).env({
   PKG_CONFIG_PATH: join(dependencies, "lib/pkgconfig"),
 });
 await $`make -j${jobs}`.cwd(source);
-
-// Ship the exact pinned FFmpeg source beside its statically linked agent. The
-// package also includes this configure recipe and the agent's relinking script.
-const output = join(root, "dist/linux-x64");
-createFfmpegSourceArchive(source, join(output, "ffmpeg-source.tar.gz"));

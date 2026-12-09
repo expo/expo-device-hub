@@ -57,22 +57,31 @@ describe("readEmulatorCapture", () => {
           () => "",
         ),
       ).toBeNull();
-      const capture = readEmulatorCapture(env, "linux", "x64", async () => software)!;
+      const capture = readEmulatorCapture(env, "linux", "x64", async (options) => {
+        expect(options).toEqual({ backend: "nvidia" });
+        return library;
+      })!;
       expect(await capture.library()).toBe(library);
       expect(capture.problem()).toBeNull();
       expect(emulatorCaptureArgs("linux", env)).toEqual(["-gpu", "host", "-feature", "-Vulkan"]);
     }));
 
-  test("a missing NVIDIA artifact is actionable and can be retried", () =>
+  test("a failed NVIDIA install is retried through the selected backend", () =>
     withLibrary(async (software) => {
       const env = { [EMULATOR_CAPTURE_ENV]: "1", [EMULATOR_CAPTURE_BACKEND_ENV]: "nvidia" };
-      const capture = readEmulatorCapture(env, "linux", "x64", async () => software)!;
+      const library = join(dirname(software), "libexpo_emulator_capture_nvidia.so");
+      let calls = 0;
+      const capture = readEmulatorCapture(env, "linux", "x64", async (options) => {
+        expect(options.backend).toBe("nvidia");
+        if (++calls === 1) throw new Error("NVIDIA capture agent is missing");
+        writeFileSync(library, "");
+        return library;
+      })!;
       await expect(capture.library()).rejects.toThrow("NVIDIA capture agent is missing");
       expect(capture.problem()).toContain("NVIDIA capture agent is missing");
-      const library = join(dirname(software), "libexpo_emulator_capture_nvidia.so");
-      writeFileSync(library, "");
       expect(await capture.library()).toBe(library);
       expect(capture.problem()).toBeNull();
+      expect(calls).toBe(2);
     }));
 
   test("rejects an unknown backend", () => {

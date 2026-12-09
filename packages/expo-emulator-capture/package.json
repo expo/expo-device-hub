@@ -52,7 +52,7 @@
     "setup:build": "bun scripts/setup-build.mjs",
     "build:native": "bun scripts/build.mjs",
     "build:linux-x64": "bun scripts/setup-build.mjs --target linux-x64 && bun scripts/build.mjs --target linux-x64 && bun run build:linux-nvidia",
-    "build:linux-nvidia": "bun scripts/setup-build.mjs --target linux-x64 && bun scripts/setup-nvidia.mjs && bun scripts/build-nvidia-ffmpeg.mjs && bun scripts/compile-nvidia.mjs && bun scripts/build.mjs --target linux-x64 --nvidia",
+    "build:linux-nvidia": "bun scripts/setup-build.mjs --target linux-x64 && bun scripts/setup-nvidia.mjs && bun scripts/build-nvidia-ffmpeg.mjs && bun scripts/package-ffmpeg-source.mjs && bun scripts/compile-nvidia.mjs && bun scripts/build.mjs --target linux-x64 --nvidia",
     "capture": "node src/cli.mjs",
     "test": "bun run test:native && bun test tests",
     "test:native": "bun scripts/test-native.mjs",
