@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { link, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -125,7 +126,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-async function setup(options: { finish?(): Promise<void> } = {}) {
+async function setup(options: { finish?(): Promise<void>; realWriter?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "capture-recording-"));
   roots.push(root);
   const agent = await fakeAgent(root);
@@ -138,18 +139,20 @@ async function setup(options: { finish?(): Promise<void> } = {}) {
     deviceName: "Pixel",
     runtimeDisplayName: "Android 37",
     clock: { monotonicUs: () => nowUs, epochMs: () => 1_700_000_000_000 },
-    createWriter: async ({ path }) => {
-      await writeFile(path, "test-writer");
-      return {
-        add: async (sample) => {
-          samples.push({ isKey: sample.isKey, timestamp: sample.timestamp });
+    createWriter: options.realWriter
+      ? undefined
+      : async ({ path }) => {
+          await writeFile(path, "test-writer");
+          return {
+            add: async (sample) => {
+              samples.push({ isKey: sample.isKey, timestamp: sample.timestamp });
+            },
+            finish: async () => {
+              await options.finish?.();
+            },
+            cancel: async () => {},
+          };
         },
-        finish: async () => {
-          await options.finish?.();
-        },
-        cancel: async () => {},
-      };
-    },
   });
   const manifest = async () =>
     JSON.parse(await readFile(join(root, "session", "session.json"), "utf8"));
@@ -800,6 +803,169 @@ describe("capture recording source", () => {
         recording: "recording.mp4",
         frames: 2,
       });
+    } finally {
+      source.close();
+      await agent.close();
+    }
+  });
+
+  test("a terminal frame-source error finalizes valid footage and keeps the reason", async () => {
+    const { agent, start, recorder, manifest } = await setup();
+    const message = "NVIDIA frame capture failed: renderer CUDA registration failed";
+    agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
+    const source = await start();
+    try {
+      agent.peers[0]!.write(
+        Buffer.concat([
+          configured(source.canvas, { x: 0, y: 0, width: 1080, height: 2424 }, 1_000_100),
+          record(
+            GPU_RECORD.keyFrame,
+            keyFrame,
+            1_000_100n,
+            source.canvas.width,
+            source.canvas.height,
+          ),
+          record(GPU_RECORD.frame, delta, 1_016_767n, source.canvas.width, source.canvas.height),
+        ]),
+      );
+      await until(() => (recorder.snapshot() as { frames?: number }).frames === 2);
+      agent.peers[0]!.write(
+        record(
+          GPU_RECORD.configured,
+          json({ encoderError: message, errorSource: "capture" }),
+          0n,
+          source.canvas.width,
+          source.canvas.height,
+        ),
+      );
+      await until(
+        () => recorder.snapshot().status === "complete" || recorder.snapshot().status === "failed",
+      );
+      expect(recorder.snapshot().status).toBe("complete");
+      const saved = await recorder.finish();
+      expect(await readFile(join(saved.directory, "recording.mp4"), "utf8")).toBe("test-writer");
+      expect(await manifest()).toMatchObject({
+        status: "complete",
+        frames: 2,
+        stopReason: "capture-interrupted",
+        interruptionReason: message,
+        recording: "recording.mp4",
+      });
+    } finally {
+      source.close();
+      await agent.close();
+    }
+  });
+
+  test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
+    "a frame-source interruption produces a decodable MP4 through the real socket and writer",
+    async () => {
+      const encoded = execFileSync("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=128x96:r=1",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "h264",
+        "pipe:1",
+      ]);
+      const { agent, start, recorder, manifest, advance } = await setup({ realWriter: true });
+      const message = "NVIDIA frame capture failed: incompatible renderer texture";
+      agent.onConnect((socket) =>
+        socket.write(hello({ protocol: 3, clockUs: 1_000_000 }, 128, 96)),
+      );
+      const source = await start();
+      try {
+        agent.peers[0]!.write(
+          Buffer.concat([
+            configured(source.canvas, { x: 0, y: 0, width: 128, height: 96 }, 1_000_100),
+            ...[1_000_100n, 1_100_100n, 1_200_100n].map((pts) =>
+              record(GPU_RECORD.keyFrame, encoded, pts, 128, 96),
+            ),
+          ]),
+        );
+        await until(() => (recorder.snapshot() as { frames?: number }).frames === 3);
+        advance(1_000_000n);
+        agent.peers[0]!.write(
+          record(
+            GPU_RECORD.configured,
+            json({ encoderError: message, errorSource: "capture" }),
+            0n,
+            128,
+            96,
+          ),
+        );
+        await until(
+          () =>
+            recorder.snapshot().status === "complete" || recorder.snapshot().status === "failed",
+        );
+        expect(recorder.snapshot().status).toBe("complete");
+        const saved = await recorder.finish();
+        const mp4 = join(saved.directory, "recording.mp4");
+        const probe = JSON.parse(
+          execFileSync(
+            "ffprobe",
+            [
+              "-v",
+              "error",
+              "-count_frames",
+              "-show_entries",
+              "stream=codec_name,width,height,nb_read_frames",
+              "-of",
+              "json",
+              mp4,
+            ],
+            { encoding: "utf8" },
+          ),
+        );
+        expect(probe.streams[0]).toMatchObject({
+          codec_name: "h264",
+          width: 128,
+          height: 96,
+          nb_read_frames: "3",
+        });
+        execFileSync("ffmpeg", ["-v", "error", "-i", mp4, "-f", "null", "-"]);
+        expect(await manifest()).toMatchObject({
+          status: "complete",
+          frames: 3,
+          stopReason: "capture-interrupted",
+          interruptionReason: message,
+          recording: "recording.mp4",
+        });
+      } finally {
+        source.close();
+        await agent.close();
+      }
+    },
+  );
+
+  test("a frame-source error before a decodable frame remains an explicit failure", async () => {
+    const { agent, start, recorder } = await setup();
+    const message = "NVIDIA frame capture failed: incompatible renderer texture";
+    agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
+    const source = await start();
+    try {
+      agent.peers[0]!.write(
+        record(
+          GPU_RECORD.configured,
+          json({ encoderError: message, errorSource: "capture" }),
+          0n,
+          2,
+          2,
+        ),
+      );
+      await expect(recorder.ready).rejects.toThrow(message);
+      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
     } finally {
       source.close();
       await agent.close();

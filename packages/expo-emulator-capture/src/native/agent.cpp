@@ -335,7 +335,8 @@ class Agent {
   std::string sessionOption(const char* file, const char* variable) const;
   bool captureNow(PendingFrame& out, int role = 0);
   bool readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
-                 const std::array<uint64_t, kRoleCount>& selectedGenerations);
+                 const std::array<uint64_t, kRoleCount>& selectedGenerations,
+                 const bool (&take)[kRoleCount]);
   void accept();
   void readCommands(Connection& connection);
   void assignRole(Connection& connection, const StreamSettings& settings);
@@ -642,7 +643,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   pending.ptsUs = readPts;
   pending.generations = readGenerations;
   CaptureError error;
-  if (!readFrame(readHandle, pending.frame, error, pending.generations)) {
+  if (!readFrame(readHandle, pending.frame, error, pending.generations, take)) {
     if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.message.c_str());
     return;
   }
@@ -693,7 +694,7 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
   pending.generations = generations;
   pending.ptsUs = pts;
   CaptureError error;
-  if (!readFrame(handle, pending.frame, error, pending.generations)) {
+  if (!readFrame(handle, pending.frame, error, pending.generations, take)) {
     if (captureErrors_++ % 300 == 0) logLine("tail capture failed: %s", error.message.c_str());
     return false;
   }
@@ -825,7 +826,7 @@ void Agent::captureLoop() {
       PendingFrame pending;
       pending.generations = selectedGenerations;
       CaptureError error;
-      if (!readFrame(handle, pending.frame, error, pending.generations)) {
+      if (!readFrame(handle, pending.frame, error, pending.generations, take)) {
         if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.message.c_str());
         continue;
       }
@@ -854,7 +855,8 @@ uint64_t Agent::nextPts() {
 
 // Reads a frame and counts it for the capture stats line.
 bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
-                      const std::array<uint64_t, kRoleCount>& selectedGenerations) {
+                      const std::array<uint64_t, kRoleCount>& selectedGenerations,
+                      const bool (&take)[kRoleCount]) {
 #if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
   std::unique_lock<std::mutex> captureGuard(captureMutex_);
 #endif
@@ -870,7 +872,7 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
     std::lock_guard<std::mutex> guard(encodeMutex_);
     for (int role = 0; role < kRoleCount; role++) {
       RoleState& state = roles_[role];
-      if (!state.active || state.generation != selectedGenerations[role]) continue;
+      if (!take[role] || !state.active || state.generation != selectedGenerations[role]) continue;
       if (captured) state.captureFailures = 0;
       else if (error.kind != CaptureFailure::Transient &&
                (error.kind == CaptureFailure::Terminal || ++state.captureFailures >= 30)) {
@@ -893,12 +895,13 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
   captureGuard.unlock();
   for (const auto& failure : failed) {
     const std::string details = "{\"encoderError\":\"NVIDIA frame capture failed: " +
-                                jsonEscape(error.message) + "\"}";
+                                jsonEscape(error.message) + "\",\"errorSource\":\"capture\"}";
     sendRecord(failure.generation, kConfigured, failure.width, failure.height, failure.fps,
                reinterpret_cast<const uint8_t*>(details.data()), details.size());
   }
 #else
   (void)selectedGenerations;
+  (void)take;
 #endif
   if (!captured) return false;
   reads_++;
@@ -930,7 +933,9 @@ bool Agent::captureNow(PendingFrame& out, int role) {
   }
   if (!handle) return false;
   CaptureError error;
-  if (!readFrame(handle, out.frame, error, out.generations)) {
+  bool take[kRoleCount] = {};
+  take[role] = true; // An on-demand copy belongs only to the requesting encoder.
+  if (!readFrame(handle, out.frame, error, out.generations, take)) {
     if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.message.c_str());
     return false;
   }

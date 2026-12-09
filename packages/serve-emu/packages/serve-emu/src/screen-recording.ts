@@ -259,6 +259,7 @@ export class ScreenRecording {
   #frames = 0;
   #durationTimer: ReturnType<typeof setTimeout> | null = null;
   #stopReason: ScreenRecordingStopReason = "session-stop";
+  #interruptionReason: string | undefined;
   #outputName = "recording.mp4.partial";
   readonly #limits: typeof DEFAULT_RECORDING_LIMITS;
   #finishTask: Promise<ScreenRecordingResult> | null = null;
@@ -383,8 +384,11 @@ export class ScreenRecording {
 
   // @ref LLP 0023#recording-source-in-serve-emu — publish valid footage after capture is interrupted
   /** Finish captured footage normally, preserving the existing reason once finalization starts. */
-  endWithCaptureInterruption(): Promise<ScreenRecordingResult> {
-    if (this.active) this.#stopReason = "capture-interrupted";
+  endWithCaptureInterruption(reason?: string): Promise<ScreenRecordingResult> {
+    if (this.active) {
+      this.#stopReason = "capture-interrupted";
+      this.#interruptionReason = reason;
+    }
     return this.finish();
   }
 
@@ -758,6 +762,7 @@ export class ScreenRecording {
       ...this.#fileFields("all"),
       durationSeconds: Number(durationUs) / 1e6,
       stopReason: this.#stopReason,
+      ...(this.#interruptionReason ? { interruptionReason: this.#interruptionReason } : {}),
       frames: this.#frames,
     });
     this.#throwIfFailed();

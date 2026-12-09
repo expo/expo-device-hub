@@ -65,6 +65,7 @@ void verifyError(const expo_capture::Connection& connection) {
   assert(readU32(bytes.data() + 28) >= 1 && readU32(bytes.data() + 28) <= 120);
   std::string json(bytes.begin() + kHeaderBytes, bytes.end());
   assert(json.find("encoderError") != std::string::npos);
+  assert(json.find("\"errorSource\":\"capture\"") != std::string::npos);
   assert(json.find("renderer CUDA registration failed") != std::string::npos);
 }
 
@@ -136,6 +137,41 @@ int main() {
     assert(!b.roles_[0].active);
     verifyError(*b.connections_[0]);
   }
+  // Reads paced only for the stream cannot spend or reset the recording budget.
+  for (int path = 0; path < 3; path++) {
+    Agent mixed;
+    auto frameSource = std::make_unique<FailingSource>();
+    auto* source = frameSource.get();
+    mixed.frames_ = std::move(frameSource);
+    mixed.readMode_ = ReadMode::Post;
+    connect(mixed, 0, 1000);
+    connect(mixed, 1, 1001);
+    mixed.roles_[1].fps = 1;
+    mixed.roles_[1].pacer.previousFps = 1;
+    mixed.roles_[1].pacer.nextUs = double(mixed.clockUs() + 10'000'000);
+    mixed.roles_[1].captureFailures = 7;
+    const auto read = [&] {
+      mixed.roles_[0].pacer.nextUs = 0;
+      if (path == 0) mixed.onPost(10, true);
+      else if (path == 1) {
+        bool take[kRoleCount] = {}; take[0] = true;
+        mixed.deliverTail(10, 0, take, mixed.generations(), mixed.nextPts());
+      } else {
+        PendingFrame frame;
+        mixed.captureNow(frame, 0);
+      }
+    };
+    source->succeed = true;
+    read();
+    assert(mixed.roles_[1].captureFailures == 7 && "another role's success must not reset the budget");
+    mixed.roles_[0].pending.clear();
+    source->succeed = false;
+    for (int n = 0; n < 30; n++) read();
+    assert(!mixed.roles_[0].active);
+    assert(mixed.roles_[1].active && mixed.roles_[1].captureFailures == 7);
+    assert(mixed.connections_[1]->output.empty());
+  }
+
   // An old failed read cannot stop or notify the next occupant of its role.
   Agent c;
   auto staleSource = std::make_unique<FailingSource>();
