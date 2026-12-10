@@ -51,7 +51,14 @@ import {
   type WebRtcIceServer,
 } from "./state";
 import { ensureStateDir } from "./state-paths";
-import { textToKeyEvents, UnsupportedCharacterError, sendKeyEventsToWs } from "./text-to-keys";
+import {
+  textToKeyEvents,
+  keyPressToKeyEvents,
+  UnsupportedCharacterError,
+  UnknownKeyError,
+  sendKeyEventsToWs,
+} from "./text-to-keys";
+import { CANONICAL_ORIENTATIONS, normalizeOrientation } from "./orientation";
 import { logBufferCache } from "./log-buffer";
 import { foregroundTracker } from "./foreground-tracker";
 import { crashRuntime } from "./crash/runtime";
@@ -1087,6 +1094,27 @@ async function hinge(angle: number | undefined, deviceArg?: string) {
   console.log(JSON.stringify({ device: state.device, hingeAngle: angle }));
 }
 
+async function pressKey(key: string, opts: { device?: string; modifier?: string[] }) {
+  let events;
+  try {
+    events = keyPressToKeyEvents(key, opts.modifier ?? []);
+  } catch (err) {
+    if (err instanceof UnknownKeyError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    throw err;
+  }
+
+  const state = readDeviceState(opts.device);
+  if (!state) {
+    console.error("No serve-sim server running. Run `serve-sim` first.");
+    process.exit(1);
+  }
+
+  await sendKeyEventsToWs(state.wsUrl, events, { token: state.token });
+}
+
 async function rotate(orientation: string, deviceArg?: string) {
   const state = readDeviceState(deviceArg);
   if (!state) {
@@ -1094,13 +1122,13 @@ async function rotate(orientation: string, deviceArg?: string) {
     process.exit(1);
   }
 
-  const valid = new Set(["portrait", "portrait_upside_down", "landscape_left", "landscape_right"]);
-  if (!orientation || !valid.has(orientation)) {
-    console.error(`Usage: serve-sim rotate <${[...valid].join("|")}> [-d udid]`);
+  const canonical = orientation ? normalizeOrientation(orientation) : null;
+  if (!canonical) {
+    console.error(`Usage: serve-sim rotate <${CANONICAL_ORIENTATIONS.join("|")}> [-d udid]`);
     process.exit(1);
   }
 
-  return sendHelperMessage(state, helperMessage(0x07, { orientation }));
+  return sendHelperMessage(state, helperMessage(0x07, { orientation: canonical }));
 }
 
 // HID (page, usage) codes for hardware buttons not backed by a named idb event
@@ -2881,9 +2909,25 @@ program
   );
 
 program
+  .command("press-key")
+  .description(
+    "Press a named keyboard key (e.g. enter, backspace, escape, arrow_up) with optional modifiers",
+  )
+  .argument("<key>", "Key name or single US-keyboard character")
+  .option(
+    "-m, --modifier <name>",
+    "Modifier key (command|shift|control|alt); repeatable",
+    (value: string, prev: string[]) => [...prev, value],
+    [] as string[],
+  )
+  .option(...deviceOpt)
+  .action((key: string, opts: { device?: string; modifier?: string[] }) => pressKey(key, opts));
+
+program
   .command("rotate")
   .description(
-    "Set device orientation " + "(portrait|portrait_upside_down|landscape_left|landscape_right)",
+    "Set device orientation " +
+      "(portrait|landscape|portrait_upside_down|landscape_left|landscape_right)",
   )
   .argument("<orientation>")
   .option(...deviceOpt)

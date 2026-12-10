@@ -64,6 +64,142 @@ export class UnsupportedCharacterError extends Error {
   }
 }
 
+export class UnknownKeyError extends Error {
+  constructor(public readonly key: string) {
+    super(`Unknown key: ${JSON.stringify(key)}`);
+  }
+}
+
+/** Named modifier keys mapped to USB HID Usage Page 0x07 modifier codes. */
+export const KEY_MODIFIERS: Readonly<Record<string, number>> = {
+  control: 0xe0,
+  ctrl: 0xe0,
+  shift: 0xe1,
+  alt: 0xe2,
+  option: 0xe2,
+  command: 0xe3,
+  cmd: 0xe3,
+  meta: 0xe3,
+};
+
+export const KEY_MODIFIER_NAMES = [
+  "command",
+  "cmd",
+  "meta",
+  "shift",
+  "control",
+  "ctrl",
+  "alt",
+  "option",
+] as const;
+
+export type KeyModifierName = (typeof KEY_MODIFIER_NAMES)[number];
+
+/** Named special keys mapped to USB HID Usage Page 0x07 codes. */
+export const NAMED_KEYS: Readonly<Record<string, number>> = {
+  enter: 0x28,
+  return: 0x28,
+  escape: 0x29,
+  esc: 0x29,
+  backspace: 0x2a,
+  delete: 0x2a,
+  tab: 0x2b,
+  space: 0x2c,
+  caps_lock: 0x39,
+  capslock: 0x39,
+  f1: 0x3a,
+  f2: 0x3b,
+  f3: 0x3c,
+  f4: 0x3d,
+  f5: 0x3e,
+  f6: 0x3f,
+  f7: 0x40,
+  f8: 0x41,
+  f9: 0x42,
+  f10: 0x43,
+  f11: 0x44,
+  f12: 0x45,
+  insert: 0x49,
+  home: 0x4a,
+  page_up: 0x4b,
+  pageup: 0x4b,
+  forward_delete: 0x4c,
+  forwarddelete: 0x4c,
+  end: 0x4d,
+  page_down: 0x4e,
+  pagedown: 0x4e,
+  arrow_right: 0x4f,
+  arrowright: 0x4f,
+  right: 0x4f,
+  arrow_left: 0x50,
+  arrowleft: 0x50,
+  left: 0x50,
+  arrow_down: 0x51,
+  arrowdown: 0x51,
+  down: 0x51,
+  arrow_up: 0x52,
+  arrowup: 0x52,
+  up: 0x52,
+};
+
+/**
+ * Convert a named special key (e.g. `"enter"`, `"backspace"`, `"arrow_up"`) or
+ * a single US-keyboard character plus optional modifiers into HID key events.
+ */
+export function keyPressToKeyEvents(key: string, modifiers: readonly string[] = []): KeyEvent[] {
+  const normalized = key.trim().toLowerCase().replace(/-/g, "_");
+  const namedUsage = Object.hasOwn(NAMED_KEYS, normalized) ? NAMED_KEYS[normalized] : undefined;
+  let usage: number;
+  let implicitShift = false;
+  let printableKey: string | undefined;
+
+  if (namedUsage !== undefined) {
+    usage = namedUsage;
+  } else if (key.length === 1 && Object.hasOwn(US_KEYBOARD_MAP, key)) {
+    const spec = US_KEYBOARD_MAP[key]!;
+    usage = spec.usage;
+    implicitShift = spec.shift;
+    if (modifiers.length === 0 && spec.shift) printableKey = key;
+  } else {
+    throw new UnknownKeyError(key);
+  }
+
+  const modifierUsages: number[] = [];
+  const seenModifiers = new Set<number>();
+  for (const mod of modifiers) {
+    const normalizedMod = mod.trim().toLowerCase();
+    const modUsage = Object.hasOwn(KEY_MODIFIERS, normalizedMod)
+      ? KEY_MODIFIERS[normalizedMod]
+      : undefined;
+    if (modUsage === undefined) {
+      throw new UnknownKeyError(mod);
+    }
+    if (!seenModifiers.has(modUsage)) {
+      seenModifiers.add(modUsage);
+      modifierUsages.push(modUsage);
+    }
+  }
+  if (implicitShift && !seenModifiers.has(LEFT_SHIFT)) {
+    seenModifiers.add(LEFT_SHIFT);
+    modifierUsages.push(LEFT_SHIFT);
+  }
+
+  const events: KeyEvent[] = [];
+  for (const modUsage of modifierUsages) {
+    events.push({ type: "down", usage: modUsage });
+  }
+  events.push({
+    type: "down",
+    usage,
+    ...(printableKey !== undefined ? { key: printableKey, shifted: true } : {}),
+  });
+  events.push({ type: "up", usage });
+  for (let i = modifierUsages.length - 1; i >= 0; i--) {
+    events.push({ type: "up", usage: modifierUsages[i]! });
+  }
+  return events;
+}
+
 /** Send a sequence of key events to a serve-sim WS endpoint using the 0x06
  *  (WS_MSG_KEY) opcode. Each event is sent as one binary frame. */
 export async function sendKeyEventsToWs(

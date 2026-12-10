@@ -300,3 +300,45 @@ test("gesture ignores an early ACK and fails when the helper closes without a fi
   expect(observed.frames.map((frame) => frame.tag)).toEqual([0x03, 0x03, 0x03, 0x11]);
   expect(observed.acknowledged()).toBe(false);
 });
+
+test("key.press sends named keys and modifiers and waits for keyboard completion", async () => {
+  const observed = helper();
+  const result = await run("key.press", { key: "a", modifiers: ["command", "shift"] });
+  expect(result.exitCode).toBe(0);
+  expect(observed.authorization).toEqual([`Bearer ${TOKEN}`]);
+  expect(observed.frames).toEqual([
+    { tag: 0x06, payload: { type: "down", usage: 0xe3 } },
+    { tag: 0x06, payload: { type: "down", usage: 0xe1 } },
+    { tag: 0x06, payload: { type: "down", usage: 0x04 } },
+    { tag: 0x06, payload: { type: "up", usage: 0x04 } },
+    { tag: 0x06, payload: { type: "up", usage: 0xe1 } },
+    { tag: 0x06, payload: { type: "up", usage: 0xe3 } },
+    { tag: 0x11 },
+  ]);
+  expect(observed.acknowledged()).toBe(true);
+});
+
+test("key.press preserves dash keys through CLI option termination and fails on refused input", async () => {
+  const observed = helper();
+  const dash = await run("key.press", { key: "-" });
+  expect(dash.exitCode).toBe(0);
+  expect(observed.frames).toEqual([
+    { tag: 0x06, payload: { type: "down", usage: 0x2d } },
+    { tag: 0x06, payload: { type: "up", usage: 0x2d } },
+    { tag: 0x11 },
+  ]);
+
+  const refused = helper("refuse");
+  expect((await run("key.press", { key: "enter" })).exitCode).not.toBe(0);
+  expect(refused.frames).toEqual([]);
+});
+
+test("rotate sends canonical orientation for Landscape and Portrait aliases", async () => {
+  const observed = helper();
+  expect((await run("rotate", { value: "Landscape" })).exitCode).toBe(0);
+  expect((await run("rotate", { value: "Portrait" })).exitCode).toBe(0);
+  expect(observed.frames).toEqual([
+    { tag: 0x07, payload: { orientation: "landscape_left" } },
+    { tag: 0x07, payload: { orientation: "portrait" } },
+  ]);
+});

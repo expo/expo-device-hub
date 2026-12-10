@@ -343,6 +343,52 @@ describe("runHostActionAsync validation", () => {
     expect(direct.stderr).toContain("ENOENT");
   });
 
+  it("normalizes orientation aliases on rotate and rejects unknown orientations", async () => {
+    const portrait = await runHostActionAsync(
+      { action: "rotate", params: { udid: UDID, value: "Portrait" } },
+      "echo",
+    );
+    expect(portrait.stdout.trim()).toBe(`rotate portrait -d ${UDID}`);
+
+    const landscape = await runHostActionAsync(
+      { action: "rotate", params: { udid: UDID, value: "Landscape" } },
+      "echo",
+    );
+    expect(landscape.stdout.trim()).toBe(`rotate landscape_left -d ${UDID}`);
+
+    const landscapeRight = await runHostActionAsync(
+      { action: "rotate", params: { udid: UDID, value: "landscape-right" } },
+      "echo",
+    );
+    expect(landscapeRight.stdout.trim()).toBe(`rotate landscape_right -d ${UDID}`);
+
+    for (const bad of ["upside", "constructor", "__proto__", "toString"]) {
+      await expect(
+        runHostActionAsync({ action: "rotate", params: { udid: UDID, value: bad } }, BIN),
+      ).rejects.toThrow(/^rotate: value /);
+    }
+  });
+
+  it("validates key.press and passes key and modifiers to press-key", async () => {
+    const result = await runHostActionAsync(
+      {
+        action: "key.press",
+        params: { udid: UDID, key: "a", modifiers: ["command", "shift"] },
+      },
+      "echo",
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe(
+      `press-key -d ${UDID} --modifier command --modifier shift -- a`,
+    );
+
+    for (const bad of ["not_a_real_key", "constructor", "__proto__", "toString"]) {
+      await expect(
+        runHostActionAsync({ action: "key.press", params: { udid: UDID, key: bad } }, BIN),
+      ).rejects.toThrow(/^key\.press: key /);
+    }
+  });
+
   it("rejects non-UDID targets on app.list before spawning", async () => {
     await expect(
       runHostActionAsync({ action: "app.list", params: { udid: "booted" } }, BIN),

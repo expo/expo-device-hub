@@ -30,9 +30,13 @@ export function humanEventLogSummary(entry: EventLogEntry): string {
     return "Drag";
   }
   if (entry.kind === "key") {
-    const key = stringDetail(entry.details, "key") ?? entry.action ?? "key";
+    const key = stringDetail(entry.details, "key");
+    if (!key && entry.action !== "down" && entry.action !== "up") {
+      return humanizeSummary(entry.msg ?? entry.summary);
+    }
+    const label = key ?? entry.action ?? "key";
     const action = entry.action === "down" ? "down" : entry.action === "up" ? "up" : entry.action;
-    return action ? `Key ${action} ${humanizeKey(key)}` : `Key ${humanizeKey(key)}`;
+    return action ? `Key ${action} ${humanizeKey(label)}` : `Key ${humanizeKey(label)}`;
   }
   if (entry.kind === "rotate") {
     const orientation = entry.action ? humanizeToken(entry.action) : "";

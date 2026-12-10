@@ -7,6 +7,8 @@ import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppContainerType, AppRelativePath, runAppFileAction } from "./app-files";
 import { listInstalledApps } from "./app-list";
+import { normalizeOrientation } from "./orientation";
+import { KEY_MODIFIER_NAMES, keyPressToKeyEvents } from "./text-to-keys";
 
 import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
 
@@ -110,7 +112,7 @@ const UrlScheme = z
   // URL parsing lowercases the scheme, and the simulator only honors an approval whose key matches.
   .transform((scheme) => scheme.toLowerCase());
 
-/** An orientation or button name. Bounded rather than allowlisted, so a new button still works. */
+/** A button or permission service name. Bounded rather than allowlisted, so a new button still works. */
 const Token = z
   .string()
   .max(64)
@@ -228,6 +230,34 @@ const ACTION_SCHEMAS = {
         .regex(/^[\t\n\r\x20-\x7e]*$/, "must use US-keyboard ASCII characters, newline or tab"),
     })
     .meta({ description: "Type US-keyboard ASCII text into the focused field." }),
+  "key.press": z
+    .object({
+      udid: Device,
+      key: z
+        .string()
+        .min(1)
+        .max(32)
+        .refine((value) => {
+          try {
+            keyPressToKeyEvents(value);
+            return true;
+          } catch {
+            return false;
+          }
+        }, "must be a named key (e.g. enter, backspace, escape, arrow_up) or a single US-keyboard character")
+        .describe(
+          "Named key (enter, backspace, escape, tab, space, arrow_up/down/left/right, home, end, page_up, page_down, f1-f12) or a single US-keyboard character.",
+        ),
+      modifiers: z
+        .array(z.enum(KEY_MODIFIER_NAMES))
+        .max(4)
+        .optional()
+        .describe("Optional modifier keys to hold during the key press."),
+    })
+    .meta({
+      description:
+        "Press a named keyboard key (such as enter, backspace, escape, or arrow_up) or single character with optional modifiers.",
+    }),
   memoryWarning: z
     .object({ udid: Device })
     .meta({ description: "Send a memory warning to the device." }),
@@ -260,7 +290,21 @@ const ACTION_SCHEMAS = {
     .object({ udid: DeviceUdid.transform((udid) => udid.toUpperCase()) })
     .meta({ description: "Restart SpringBoard. The foreground app goes to the background." }),
   "home.watch": z.object({ udid: Device.optional() }).meta({ hidden: true }),
-  rotate: z.object({ udid: Device, value: Token }).meta({ description: "Rotate the device." }),
+  rotate: z
+    .object({
+      udid: Device,
+      value: z
+        .string()
+        .max(64)
+        .refine(
+          (value) => normalizeOrientation(value) !== null,
+          "must be portrait, landscape, portrait_upside_down, landscape_left, or landscape_right",
+        )
+        .describe(
+          "Target orientation: portrait, landscape, portrait_upside_down, landscape_left, or landscape_right.",
+        ),
+    })
+    .meta({ description: "Rotate the device." }),
   button: z
     .object({ value: Token, udid: Device.optional() })
     .meta({ description: "Press a hardware button." }),
@@ -673,6 +717,17 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       const p = parseParams(action, raw);
       return serveSim(["type", "-d", p.udid, "--", p.text.replace(/\r\n?/g, "\n")]);
     }
+    case "key.press": {
+      const p = parseParams(action, raw);
+      return serveSim([
+        "press-key",
+        "-d",
+        p.udid,
+        ...(p.modifiers ?? []).flatMap((mod) => ["--modifier", mod]),
+        "--",
+        p.key,
+      ]);
+    }
     case "memoryWarning": {
       const p = parseParams(action, raw);
       return serveSim(["memory-warning", "-d", p.udid]);
@@ -727,7 +782,7 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       };
     case "rotate": {
       const p = parseParams(action, raw);
-      return serveSim(["rotate", p.value, "-d", p.udid]);
+      return serveSim(["rotate", normalizeOrientation(p.value)!, "-d", p.udid]);
     }
     case "button": {
       const p = parseParams(action, raw);
