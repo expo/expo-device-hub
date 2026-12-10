@@ -4,21 +4,36 @@ import Testing
 
 @Suite("CoreDeviceHIDRetry")
 struct CoreDeviceHIDRetryTests {
+    /// Delays until the budget ends, when each lookup itself takes `lookup`.
+    private func schedule(lookup: Duration) -> [Duration] {
+        var retry = CoreDeviceHIDRetry()
+        var elapsed = Duration.zero
+        var delays: [Duration] = []
+        while let delay = retry.nextDelay(after: elapsed), delays.count <= 100 {
+            delays.append(delay)
+            elapsed += delay + lookup
+            retry.recordFailure()
+        }
+        return delays
+    }
+
     @Test("retries back off, keep the longest delay, and stop within the budget")
     func backoff() {
-        var retry = CoreDeviceHIDRetry()
-        var delays: [Duration] = []
-        while let delay = retry.nextDelay {
-            delays.append(delay)
-            retry.recordFailure()
-            if delays.count > 100 { break }
-        }
+        let delays = schedule(lookup: .zero)
         #expect(delays.prefix(6) == CoreDeviceHIDRetry.delays[...])
         #expect(delays.dropFirst(6).allSatisfy { $0 == .seconds(30) })
         let total = delays.reduce(Duration.zero, +)
         #expect(total <= CoreDeviceHIDRetry.budget)
         #expect(total + .seconds(30) > CoreDeviceHIDRetry.budget)
-        #expect(retry.nextDelay == nil)
+    }
+
+    @Test("slow lookups count against the budget")
+    func slowLookups() {
+        // A lookup that waits for CoreDevice readiness on each try can take about 50 s.
+        let delays = schedule(lookup: .seconds(50))
+        let wall = delays.reduce(Duration.zero, +) + .seconds(50) * (delays.count - 1)
+        #expect(wall <= CoreDeviceHIDRetry.budget)
+        #expect(delays.count < schedule(lookup: .zero).count)
     }
 }
 

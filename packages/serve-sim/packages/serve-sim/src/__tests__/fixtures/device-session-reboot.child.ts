@@ -26,6 +26,12 @@ class Hid {
   rotations: number[] = [];
   keyboardToggles = 0;
   keys: string[] = [];
+  disposed = 0;
+  keyboardUnavailable = false;
+  onKeyboardAvailabilityChange?: () => void;
+  async dispose() {
+    this.disposed++;
+  }
   async keyChecked(type: string, usage: number) {
     this.keys.push(`${type}:${usage}`);
   }
@@ -162,7 +168,10 @@ mock.module("../../capabilities/clipboard", () => ({
 const { DeviceSession } = await import("../../device-session");
 class Socket extends EventEmitter {
   closedCode?: number;
-  send() {}
+  sent: Buffer[] = [];
+  send(frame: Buffer) {
+    this.sent.push(frame);
+  }
   closed = false;
   close(code?: number) {
     this.closed = true;
@@ -199,6 +208,27 @@ async function start() {
 function send(socket: Socket, tag: number, body: object) {
   socket.emit("message", Buffer.concat([Buffer.from([tag]), Buffer.from(JSON.stringify(body))]));
 }
+
+test("reboot and close dispose each HID so it stops native background work", async () => {
+  await start();
+  await session.suspendForReboot();
+  expect(handles[0]!.disposed).toBe(1);
+  await session.resumeAfterReboot();
+  expect(handles[1]!.disposed).toBe(0);
+  await session.close();
+  expect(handles.map((hid) => hid.disposed)).toEqual([1, 1]);
+});
+
+test("a keyboard availability change from HID input reaches viewers as config", async () => {
+  const socket = await start();
+  socket.sent.length = 0;
+  handles[0]!.keyboardUnavailable = true;
+  handles[0]!.onKeyboardAvailabilityChange?.();
+  const configs = socket.sent
+    .filter((frame) => frame[0] === 0x82)
+    .map((frame) => JSON.parse(frame.subarray(1).toString()));
+  expect(configs).toEqual([expect.objectContaining({ keyboardUnavailable: true })]);
+});
 
 test("rebinds an unchanged active panel to the replacement HID before admission", async () => {
   await start();

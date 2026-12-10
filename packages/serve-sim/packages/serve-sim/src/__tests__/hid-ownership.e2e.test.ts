@@ -323,12 +323,15 @@ test
           "CoreDevice HID was never retried after the legacy fallback",
           30_000,
         );
-        const fallback = log().indexOf(legacyFallback);
-        const legacyTouch = log().indexOf("[hid] Sending begin", fallback);
-        expect(legacyTouch).toBeGreaterThan(fallback);
-        expect(log().indexOf("[hid] Using CoreDevice touch transport", fallback)).toBeGreaterThan(
-          legacyTouch,
-        );
+        // Adoption is immediate when input is idle, or waits for the next touch
+        // begin when the services opened during the legacy tap.
+        const adopted = () =>
+          log().indexOf("[hid] Using CoreDevice touch transport", log().indexOf(legacyFallback));
+        if (adopted() < 0) await tapFixture("adoption", { deliver: false });
+        await waitFor(() => adopted() >= 0, "CoreDevice HID was never adopted", 15_000);
+        const legacyTouch = log().indexOf("[hid] Sending begin", log().indexOf(legacyFallback));
+        expect(legacyTouch).toBeGreaterThan(log().indexOf(legacyFallback));
+        expect(adopted()).toBeGreaterThan(legacyTouch);
       }
       await launchFixture();
       await tapFixture("legacy-mode control");

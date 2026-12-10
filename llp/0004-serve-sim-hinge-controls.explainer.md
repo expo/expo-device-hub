@@ -592,17 +592,26 @@ possible cause: a lookup that fails at startup.
 
 After a capability lookup failure (code 8) on a setup that otherwise succeeds,
 the injector looks the services up again in the background. It waits 1, 2, 4,
-8, and 15 seconds, then 30 seconds between tries, and stops after about 10
-minutes of waiting, so a runtime that never provides the capability is not
-polled for the whole session. Each try also includes the lookup's own short
-retries, so a cycle takes a few seconds longer than its wait. A missing
-CoreDevice shim (codes 6 and 7) stops the retry. A missing capability symbol is
-a lookup failure and is retried; the e2e fixture hides one this way. A keyboard
-service that cannot be opened (code 9) is also retried, and input stays legacy
-until both services open. The session disposes the HID when it suspends for a
-reboot or closes, which stops the retry [observed: `HIDInjector.setup`,
+8, and 15 seconds, then 30 seconds between tries. No try starts more than 10
+minutes after the first fallback, so a runtime that never provides the
+capability is not polled for the whole session. The 10 minutes include the
+lookups themselves: one lookup can take about 50 seconds when it waits for
+CoreDevice readiness on each of its tries. A missing CoreDevice shim (codes 6
+and 7) stops the retry. A missing capability symbol is a lookup failure and is
+retried; the e2e fixture hides one this way. The session disposes the HID when
+it suspends for a reboot or closes. That stops the retry, also when setup is
+still waiting for CoreDevice at that time [observed: `HIDInjector.setup`,
 `retryCoreDeviceHID`, `CoreDeviceHIDRetry`, `CoreDeviceHIDServices.open`,
 `CoreDeviceBridge.capability`, `DeviceSession.suspendForReboot`].
+
+A keyboard service that cannot be opened (code 9) during the retry is handled
+differently from the same failure at setup. Setup reports input as unavailable,
+because CoreDevice then owns guest input (see above). The retry keeps legacy
+input and tries again, so it can still move input to CoreDevice when the
+keyboard service opens later. Until then, legacy touches can be dropped without
+an error, as they could before the retry existed. Whether a digitizer lookup
+alone moves guest input to CoreDevice is not known [observed:
+`retryCoreDeviceHID`; not tested].
 
 When the services open, input moves to CoreDevice at once if no touch,
 two-finger gesture, scroll drag, or legacy key press is in progress. Otherwise
