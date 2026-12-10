@@ -591,17 +591,19 @@ These actions require a specific Simulator UDID and use the authenticated
 
 - `app.container`: `{udid, bundleId, type?: "app" | "data"}`. Returns the
   container path. The default remains `"app"`; select `"data"` for writable app storage.
-- `app.file.list`: `{udid, bundleId, relativePath?}`. Returns a JSON array of
+- `app.file.list`: `{udid, bundleId, relativePath?, containerType?}`. Returns a JSON array of
   entry names and types. Omit the path for the container root. Limited to 1000 entries.
-- `app.file.read`: `{udid, bundleId, relativePath}`. Returns file bytes as base64,
+- `app.file.read`: `{udid, bundleId, relativePath, containerType?}`. Returns file bytes as base64,
   limited to 10 MiB per regular file.
-- `app.file.remove`: `{udid, bundleId, relativePath}`. Deletes one regular file,
+- `app.file.remove`: `{udid, bundleId, relativePath, containerType?}`. Deletes one regular file,
   never a directory.
 
 These API actions use the authenticated `/exec-ws` channel and require a specific
-Simulator UDID. Paths are relative to the selected app's **data** container;
-traversal and symlinks encountered during path checks, including in the container
-root or its ancestors, are refused. Keep the app
+Simulator UDID. Paths are relative to the selected app's **data** container by
+default, or to an owned App Group container when `containerType` is set to a
+`group.<id>` identifier (`"data"` is also accepted explicitly). Traversal and
+symlinks encountered during path checks, including in the container root or its
+ancestors, are refused. Keep the app
 stopped and prevent other tools from changing its directories during an operation.
 Requests are serialized with app controls on the same device; another device can
 proceed independently. The preview UI has no storage editor. These actions are
@@ -690,8 +692,9 @@ uses the measured directory metadata, so it never follows a link into the host f
 
 ### Uploading an app fixture
 
-`app.file.upload`: `{udid, bundleId, uploadId, relativePath, overwrite?}` copies a
-completed staged upload into the app's data container, creating parent directories.
+`app.file.upload`: `{udid, bundleId, uploadId, relativePath, overwrite?, containerType?}` copies a
+completed staged upload into the app's data container (or an owned App Group
+container when `containerType` is `group.<id>`), creating parent directories.
 It returns JSON with `relativePath` and the copied byte count. Writes are atomic
 and refuse existing files unless `overwrite: true`. Files are limited to 10 MiB;
 staged uploads remain available until `upload.remove` or staging cleanup.

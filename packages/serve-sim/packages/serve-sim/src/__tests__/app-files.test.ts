@@ -166,4 +166,115 @@ describe("app data files", () => {
       else process.env.SERVE_SIM_STATE_DIR = original;
     }
   });
+
+  it("supports mixed-case App Group containers across upload, list, read, and remove, and rejects invalid or unowned values", async () => {
+    const groupRoot = mkdtempSync(join(UPLOAD_DIR, "app-group-"));
+    const argsFile = join(groupRoot, "args.txt");
+    const uploadId = "11111111-2222-4333-8444-555555555555";
+    try {
+      await withShimsAsync(
+        {
+          xcrun: [
+            "#!/bin/sh",
+            `printf '%s\\n' "$@" > '${argsFile}'`,
+            'if [ "$5" = "groups" ]; then',
+            `  printf 'group.com.example.MixedCase\\t%s\\n' '${groupRoot}'`,
+            'elif [ "$5" = "data" ]; then',
+            `  printf '%s\\n' '${root}'`,
+            "else",
+            "  exit 117",
+            "fi",
+          ].join("\n"),
+        },
+        async () => {
+          const appended = await runHostActionAsync(
+            {
+              action: "upload.append",
+              params: {
+                uploadId,
+                data: Buffer.from('{"shared":true}').toString("base64"),
+                first: true,
+              },
+            },
+            "serve-sim",
+          );
+          expect(appended.exitCode).toBe(0);
+
+          const uploaded = await act("app.file.upload", {
+            relativePath: "nested/shared.json",
+            uploadId,
+            containerType: "group.com.example.MixedCase",
+          });
+          expect(uploaded.exitCode).toBe(0);
+          expect(JSON.parse(uploaded.stdout)).toEqual({
+            relativePath: "nested/shared.json",
+            bytes: 15,
+          });
+          expect(execFileSync("cat", [argsFile], { encoding: "utf8" }).trim().split("\n")).toEqual([
+            "simctl",
+            "get_app_container",
+            UDID,
+            bundleId,
+            "groups",
+          ]);
+
+          const listed = await act("app.file.list", {
+            relativePath: "nested",
+            containerType: "group.com.example.MixedCase",
+          });
+          expect(listed.exitCode).toBe(0);
+          expect(JSON.parse(listed.stdout)).toEqual([{ name: "shared.json", type: "file" }]);
+
+          const read = await act("app.file.read", {
+            relativePath: "nested/shared.json",
+            containerType: "group.com.example.MixedCase",
+          });
+          expect(read.exitCode).toBe(0);
+          expect(Buffer.from(read.stdout, "base64").toString()).toBe('{"shared":true}');
+
+          const removed = await act("app.file.remove", {
+            relativePath: "nested/shared.json",
+            containerType: "group.com.example.MixedCase",
+          });
+          expect(removed.exitCode).toBe(0);
+
+          // Explicit "data" passes "data" directly.
+          const explicitData = await act("app.file.list", { containerType: "data" });
+          expect(explicitData.exitCode).toBe(0);
+          expect(execFileSync("cat", [argsFile], { encoding: "utf8" }).trim().split("\n")).toEqual([
+            "simctl",
+            "get_app_container",
+            UDID,
+            bundleId,
+            "data",
+          ]);
+
+          // Unowned App Group returns clean error without leaking host paths.
+          const unowned = await act("app.file.list", {
+            containerType: "group.com.example.NotOwned",
+          });
+          expect(unowned.exitCode).toBe(1);
+          expect(unowned.stderr).toContain("group.com.example.NotOwned");
+          expect(unowned.stderr).not.toContain(groupRoot);
+        },
+      );
+
+      // Empty or non-absolute container stdout is refused instead of resolving to cwd.
+      await withShimsAsync({ xcrun: "#!/bin/sh\nprintf '\\n'\n" }, async () => {
+        const empty = await act("app.file.list");
+        expect(empty.exitCode).toBe(1);
+      });
+
+      for (const bad of ["app", "groups", "../escape", "group.", ""]) {
+        for (const action of ["app.file.list", "app.file.read", "app.file.remove"]) {
+          await expect(
+            act(action, { relativePath: "shared.json", containerType: bad }),
+          ).rejects.toThrow(/containerType/);
+        }
+      }
+    } finally {
+      await runHostActionAsync({ action: "upload.remove", params: { uploadId } }, "serve-sim");
+      rmSync(groupRoot, { recursive: true, force: true });
+    }
+  });
 });
