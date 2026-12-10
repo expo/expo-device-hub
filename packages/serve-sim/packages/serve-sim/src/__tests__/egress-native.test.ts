@@ -200,14 +200,16 @@ test("probe succeeds on the last EINVAL retry and skips a candidate that exits o
 });
 
 test("probe skips a renamed exec child once its path leaves launchd_sim", () => {
-  const result = JSON.parse(
-    run(visibilityProbe, [uid], {
-      ...process.env,
-      EG_TEST_PROBE_ERROR: "ARGS_RENAMED_EXEC_CHILD",
-      EG_TEST_PROBE_UDID: uid,
-    }),
-  );
-  expect(result).toEqual({ pid: 424243, startedAt: "1000:100" });
+  for (const mode of ["ARGS_RENAMED_EXEC_CHILD", "ARGS_RENAMED_NONMATCH"]) {
+    const result = JSON.parse(
+      run(visibilityProbe, [uid], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: mode,
+        EG_TEST_PROBE_UDID: uid,
+      }),
+    );
+    expect(result).toEqual({ pid: 424243, startedAt: "1000:100" });
+  }
 });
 
 test("probe enforces post-read identity checks on matching and nonmatching argument reads", () => {
@@ -220,6 +222,7 @@ test("probe enforces post-read identity checks on matching and nonmatching argum
   ).toBe("null");
   for (const [mode, extra] of [
     ["ARGS_RETRY_REUSED_NONMATCH", "cannot confirm Simulator boot candidate identity"],
+    ["ARGS_NONMATCH_CHANGED_COMM_SAME_PATH", "cannot confirm Simulator boot candidate identity"],
     ["ARGS_MATCH_EXITED", "No such process"],
     ["ARGS_MATCH_CHANGED_COMM", "cannot confirm Simulator boot candidate identity"],
   ] as const) {

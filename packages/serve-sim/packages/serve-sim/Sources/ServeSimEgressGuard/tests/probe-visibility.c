@@ -55,7 +55,8 @@ int proc_listpids(uint32_t type, uint32_t uid, void *buffer, int bytes) {
     errno = EINVAL;
     return -1;
   }
-  if (is_mode("PRE_EXEC_CHILD") || is_mode("ARGS_RENAMED_EXEC_CHILD")) {
+  if (is_mode("PRE_EXEC_CHILD") || is_mode("ARGS_RENAMED_EXEC_CHILD") ||
+      is_mode("ARGS_RENAMED_NONMATCH")) {
     const int needed = (int)(2 * sizeof(int));
     if (!buffer) return needed;
     if (bytes < needed) return -1;
@@ -105,7 +106,7 @@ int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int bytes
       }
       return bytes;
     }
-    if (is_mode("ARGS_RENAMED_EXEC_CHILD")) {
+    if (is_mode("ARGS_RENAMED_EXEC_CHILD") || is_mode("ARGS_RENAMED_NONMATCH")) {
       info->pbi_flags = PROC_FLAG_LP64 | PROC_FLAG_EXEC;
       if (pid == 424242) {
         info->pbi_ppid = 424243;
@@ -122,7 +123,9 @@ int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int bytes
       info->pbi_start_tvusec = 999;
     }
     int is_candidate = is_args_test || strcmp(failure, "CANDIDATE_PATH") == 0;
-    if ((is_mode("ARGS_CHANGED_COMM_EINVAL") || is_mode("ARGS_MATCH_CHANGED_COMM")) && call > 1) {
+    if ((is_mode("ARGS_CHANGED_COMM_EINVAL") || is_mode("ARGS_MATCH_CHANGED_COMM") ||
+         is_mode("ARGS_NONMATCH_CHANGED_COMM_SAME_PATH")) &&
+        call > 1) {
       is_candidate = 0;
     }
     strcpy(info->pbi_comm, is_candidate ? "launchd_sim" : "unrelated");
@@ -137,7 +140,8 @@ int proc_pidpath(int pid, void *buffer, uint32_t size) {
   const char *failure = getenv("EG_TEST_PROBE_ERROR");
   static int path_reads;
   const int call = pid == 424242 ? ++path_reads : 0;
-  if (is_mode("ARGS_RENAMED_EXEC_CHILD") && pid == 424242 && call >= 3) {
+  if ((is_mode("ARGS_RENAMED_EXEC_CHILD") && pid == 424242 && call >= 3) ||
+      (is_mode("ARGS_RENAMED_NONMATCH") && pid == 424242 && call >= 2)) {
     const char child_path[] = "/stub/SpringBoard";
     if (size >= sizeof child_path) {
       memcpy(buffer, child_path, sizeof child_path);
@@ -176,10 +180,24 @@ int sysctl(int *name, unsigned int length, void *out, size_t *out_size, void *in
     return -1;
   }
   procargs_calls++;
-  if (is_mode("PRE_EXEC_CHILD") || is_mode("ARGS_RENAMED_EXEC_CHILD")) {
+  if (is_mode("PRE_EXEC_CHILD")) {
     if (name[2] == 424242) {
       errno = EINVAL;
       return -1;
+    }
+    return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
+  }
+  if (is_mode("ARGS_RENAMED_EXEC_CHILD")) {
+    static int child_procargs_calls;
+    if (name[2] == 424242) {
+      errno = ++child_procargs_calls == 1 ? EINVAL : EACCES;
+      return -1;
+    }
+    return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
+  }
+  if (is_mode("ARGS_RENAMED_NONMATCH")) {
+    if (name[2] == 424242) {
+      return write_procargs(out, out_size, "00000000-0000-4000-8000-000000000000");
     }
     return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
   }
@@ -198,7 +216,7 @@ int sysctl(int *name, unsigned int length, void *out, size_t *out_size, void *in
     }
     return write_procargs(out, out_size, "00000000-0000-4000-8000-000000000000");
   }
-  if (is_mode("ARGS_NONMATCH_EXITED")) {
+  if (is_mode("ARGS_NONMATCH_EXITED") || is_mode("ARGS_NONMATCH_CHANGED_COMM_SAME_PATH")) {
     return write_procargs(out, out_size, "00000000-0000-4000-8000-000000000000");
   }
   if (is_mode("ARGS_MATCH_EXITED") || is_mode("ARGS_MATCH_CHANGED_COMM")) {
