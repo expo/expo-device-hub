@@ -34,6 +34,12 @@ import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
  */
 export const RECORDING_POLL_MS = 250;
 /**
+ * How long a positive recording read stays valid while polling fails or stalls. Beyond this
+ * window, writes pause so audio cannot accumulate into an idle emulator and degrade the next
+ * recording (LLP 0026, Android rule 4).
+ */
+export const RECORDING_STALE_MS = 750;
+/**
  * How long reads must show a recording, without a gap, before the call opens. The start of the
  * first recording after the call is needed is silent for about this long.
  */
@@ -84,6 +90,8 @@ export type MicInjectorStatus = {
 export type MicInjectorDependencies = {
   /** True while an app records from the microphone. */
   isRecording?(signal: AbortSignal): Promise<boolean>;
+  /** Prepares the emulator connection before waiting for a stable recording. */
+  prepareStream?(signal: AbortSignal): Promise<void>;
   /** Opens an `injectAudio` call. */
   openStream?(format: AudioFormatRequest, signal: AbortSignal): Promise<AudioInjectionStream>;
   /** Called when a call fails, so the next open can find the emulator again. */
@@ -93,6 +101,8 @@ export type MicInjectorDependencies = {
   log?(message: string): void;
   /** Overrides {@link OPEN_AFTER_RECORDING_MS}. */
   openAfterRecordingMs?: number;
+  /** Overrides {@link RECORDING_STALE_MS}. */
+  recordingStaleMs?: number;
 };
 
 type Source = {
@@ -106,6 +116,7 @@ type Source = {
 export class MicInjector {
   readonly serial: string;
   readonly #isRecording: (signal: AbortSignal) => Promise<boolean>;
+  readonly #prepareStream: (signal: AbortSignal) => Promise<void>;
   readonly #openStream: (
     format: AudioFormatRequest,
     signal: AbortSignal,
@@ -115,6 +126,7 @@ export class MicInjector {
   readonly #wait: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly #log: (message: string) => void;
   readonly #openAfterRecordingMs: number;
+  readonly #recordingStaleMs: number;
   /** Stops the loop. */
   readonly #abort = new AbortController();
   /** Cancels the call. Separate, so that dispose can end the call cleanly after the loop. */
@@ -131,12 +143,14 @@ export class MicInjector {
       dependencies.isRecording ??
       (async (signal) => isMicRecording(await readMicRecordingClients(serial, { signal })));
     const grpc = dependencies.openStream ? null : defaultGrpcStreams(serial);
+    this.#prepareStream = dependencies.prepareStream ?? grpc?.prepare ?? (async () => {});
     this.#openStream = dependencies.openStream ?? grpc!.open;
     this.#resetStream = dependencies.resetStream ?? grpc?.reset ?? (() => {});
     this.#now = dependencies.now ?? (() => performance.now());
     this.#wait = dependencies.wait ?? ((ms, signal) => sleep(ms, undefined, { signal }));
     this.#log = dependencies.log ?? ((message) => console.warn(`serve-emu mic: ${message}`));
     this.#openAfterRecordingMs = dependencies.openAfterRecordingMs ?? OPEN_AFTER_RECORDING_MS;
+    this.#recordingStaleMs = dependencies.recordingStaleMs ?? RECORDING_STALE_MS;
   }
 
   /**
@@ -234,6 +248,7 @@ export class MicInjector {
     while (!signal.aborted) {
       try {
         this.#state = "waiting";
+        await this.#prepareStream(signal);
         await this.#waitForRecording(signal);
         await this.#sendAudio(signal);
       } catch (error) {
@@ -254,18 +269,26 @@ export class MicInjector {
   /** Resolves when reads have shown a recording, without a gap, for the open delay. */
   // LLP 0026 (Android) — a call opened while the guest had no capture stream crashed the emulator.
   async #waitForRecording(signal: AbortSignal): Promise<void> {
-    // When the first read of the current run of recording reads started.
+    // When the first positive read of the current run arrived, and when the previous one arrived.
     let recordingSince: number | null = null;
+    let lastConfirmedAt: number | null = null;
     while (true) {
-      const readAt = this.#now();
       if (await this.#isRecording(signal)) {
-        recordingSince ??= readAt;
-        if (readAt - recordingSince >= this.#openAfterRecordingMs) {
+        const confirmedAt = this.#now();
+        if (
+          recordingSince === null ||
+          (lastConfirmedAt !== null && confirmedAt - lastConfirmedAt > this.#recordingStaleMs)
+        ) {
+          recordingSince = confirmedAt;
+        }
+        lastConfirmedAt = confirmedAt;
+        if (confirmedAt - recordingSince >= this.#openAfterRecordingMs) {
           this.#state = "starting";
           return;
         }
       } else {
         recordingSince = null;
+        lastConfirmedAt = null;
       }
       this.#state = "waiting";
       await this.#wait(RECORDING_POLL_MS, signal);
@@ -274,14 +297,28 @@ export class MicInjector {
 
   /** Opens the call and sends paced packets until the call fails or the injector stops. */
   async #sendAudio(signal: AbortSignal): Promise<void> {
+    const openStartedAt = this.#now();
     const stream = await this.#openStream(MIC_FORMAT, this.#streamAbort.signal);
     this.#stream = stream;
     if (signal.aborted) return;
+    const openedAt = this.#now();
+    let recording = true;
+    let lastConfirmedRecordingAt = openedAt;
+    if (openedAt - openStartedAt > 0) {
+      try {
+        const active = await this.#isRecording(signal);
+        if (signal.aborted) return;
+        recording = active;
+        if (active) lastConfirmedRecordingAt = this.#now();
+      } catch {
+        recording = false;
+      }
+    }
     this.#state = "streaming";
     this.#lastError = null;
     let failure: unknown = null;
-    // The call opened because an app records. Keep the recording state current while it is open.
-    let recording = true;
+    const isRecordingFresh = () =>
+      recording && this.#now() - lastConfirmedRecordingAt <= this.#recordingStaleMs;
     let wakePaused: (() => void) | null = null;
     const wake = () => {
       const resolve = wakePaused;
@@ -289,7 +326,7 @@ export class MicInjector {
       resolve?.();
     };
     const waitForResume = (waitSignal: AbortSignal): Promise<void> => {
-      if (recording || failure) return Promise.resolve();
+      if (isRecordingFresh() || failure) return Promise.resolve();
       if (waitSignal.aborted) return Promise.reject(waitSignal.reason);
       return new Promise<void>((resolve, reject) => {
         const onAbort = () => {
@@ -304,31 +341,39 @@ export class MicInjector {
         waitSignal.addEventListener("abort", onAbort, { once: true });
       });
     };
-    stream.done.catch((error: unknown) => {
-      failure = error;
-      wake();
-    });
+    stream.done.then(
+      () => {
+        failure ??= new Error("injectAudio: stream ended unexpectedly");
+        wake();
+      },
+      (error: unknown) => {
+        failure = error;
+        wake();
+      },
+    );
+    const watchAbort = new AbortController();
+    const watchSignal = AbortSignal.any([signal, watchAbort.signal]);
     const watch = (async () => {
-      while (!signal.aborted && !failure) {
-        await this.#wait(RECORDING_POLL_MS, signal);
+      while (!watchSignal.aborted && !failure) {
+        await this.#wait(RECORDING_POLL_MS, watchSignal);
         try {
-          const active = await this.#isRecording(signal);
-          recording = active;
-          if (active) wake();
+          const active = await this.#isRecording(watchSignal);
+          if (active) {
+            recording = true;
+            lastConfirmedRecordingAt = this.#now();
+            wake();
+          } else {
+            recording = false;
+          }
         } catch {
-          // Keep the last known state. A real failure also fails the call.
+          // Keep the last positive read only until RECORDING_STALE_MS expires.
         }
       }
     })().catch(() => {});
     try {
-      await this.#pace(
-        stream,
-        signal,
-        () => recording,
-        waitForResume,
-        () => failure,
-      );
+      await this.#pace(stream, signal, isRecordingFresh, waitForResume, () => failure);
     } finally {
+      watchAbort.abort();
       wake();
       await watch;
     }
@@ -403,11 +448,15 @@ export class MicInjector {
 
 /** Opens calls on one gRPC client, and drops the client after a failure. */
 function defaultGrpcStreams(serial: string): {
+  prepare(signal: AbortSignal): Promise<void>;
   open(format: AudioFormatRequest, signal: AbortSignal): Promise<AudioInjectionStream>;
   reset(): void;
 } {
   let client: EmulatorGrpcClient | null = null;
   return {
+    async prepare(signal) {
+      client ??= new EmulatorGrpcClient(await ensureEmulatorGrpcEndpoint(serial, signal));
+    },
     async open(format, signal) {
       client ??= new EmulatorGrpcClient(await ensureEmulatorGrpcEndpoint(serial, signal));
       return client.injectAudio(format, signal);
