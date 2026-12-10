@@ -210,24 +210,9 @@ export type DecodeMicAudioDependencies = {
 };
 
 /**
- * Decode an audio file to {@link MicPcm}. WAV is decoded here. Other formats need FFmpeg
- * (`SERVE_EMU_FFMPEG` or `ffmpeg` on PATH) or, on macOS, `afconvert`.
+ * Decode audio bytes (such as an upload) to {@link MicPcm}. WAV is decoded here. Other formats
+ * need FFmpeg (`SERVE_EMU_FFMPEG` or `ffmpeg` on PATH) or, on macOS, `afconvert`.
  */
-export async function decodeMicAudioFile(
-  path: string,
-  signal?: AbortSignal,
-  dependencies: DecodeMicAudioDependencies = {},
-): Promise<MicPcm> {
-  const info = await stat(path);
-  if (!info.isFile()) throw new MicAudioError(`${path} is not a file`);
-  if (info.size > MAX_MIC_AUDIO_FILE_BYTES) {
-    throw new MicAudioError(`audio file is larger than ${MAX_MIC_AUDIO_FILE_BYTES} bytes`);
-  }
-  const bytes = await readFile(path);
-  return decodeWavOr(bytes, () => convertWithTool(path, signal, dependencies));
-}
-
-/** Like {@link decodeMicAudioFile}, for audio that is already in memory, such as an upload. */
 export async function decodeMicAudio(
   bytes: Uint8Array,
   signal?: AbortSignal,

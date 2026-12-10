@@ -1,11 +1,8 @@
-import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, describe, expect, test } from "bun:test";
+import { truncateSync, writeFileSync } from "node:fs";
+import { describe, expect, test } from "bun:test";
 import { ExecError, type ExecResult } from "../src/exec.ts";
 import {
   decodeMicAudio,
-  decodeMicAudioFile,
   decodeWav,
   floatToPcm16,
   MIC_BYTES_PER_SECOND,
@@ -130,9 +127,7 @@ describe("resampleLinear and floatToPcm16", () => {
   });
 });
 
-describe("decodeMicAudioFile", () => {
-  const directory = mkdtempSync(join(tmpdir(), "serve-emu-mic-test-"));
-  afterAll(() => rmSync(directory, { recursive: true, force: true }));
+describe("decodeMicAudio", () => {
   const result = <T extends string | Buffer>(
     overrides: Partial<ExecResult<T>> & { stdout: T },
   ): ExecResult<T> => ({
@@ -144,12 +139,11 @@ describe("decodeMicAudioFile", () => {
     ...overrides,
   });
 
-  test("decodes a WAV file without a converter", async () => {
-    const path = join(directory, "tone.wav");
+  test("decodes a WAV upload without a converter", async () => {
     const data = Buffer.alloc(4);
     data.writeInt16LE(42, 0);
-    writeFileSync(path, wav({ channels: 1, sampleRate: 44_100, bitsPerSample: 16, data }));
-    const pcm = await decodeMicAudioFile(path, undefined, {
+    const bytes = wav({ channels: 1, sampleRate: 44_100, bitsPerSample: 16, data });
+    const pcm = await decodeMicAudio(bytes, undefined, {
       runBuffer: (async () => {
         throw new Error("no converter expected");
       }) as never,
@@ -158,10 +152,8 @@ describe("decodeMicAudioFile", () => {
   });
 
   test("asks ffmpeg for 44.1 kHz mono 16-bit PCM", async () => {
-    const path = join(directory, "voice.m4a");
-    writeFileSync(path, "fake m4a");
     let call: { binary: string; args: string[] } | null = null;
-    const pcm = await decodeMicAudioFile(path, undefined, {
+    const pcm = await decodeMicAudio(Buffer.from("fake m4a"), undefined, {
       resolveFfmpeg: () => "/opt/ffmpeg",
       runBuffer: (async (binary: string, args: string[]) => {
         call = { binary, args };
@@ -169,10 +161,10 @@ describe("decodeMicAudioFile", () => {
       }) as never,
     });
     expect(call!.binary).toBe("/opt/ffmpeg");
-    expect(call!.args).toContain(path);
     expect(call!.args.join(" ")).toContain("-ac 1 -ar 44100 -f s16le pipe:1");
     // The input may be any upload, so ffmpeg reads only the local file and only audio formats.
     const input = call!.args.indexOf("-i");
+    expect(call!.args[input + 1]).toContain("serve-emu-mic-");
     const before = call!.args.slice(0, input).join(" ");
     expect(before).toContain("-protocol_whitelist file");
     expect(before).toContain(`-format_whitelist ${MIC_FFMPEG_DEMUXERS.join(",")}`);
@@ -192,19 +184,13 @@ describe("decodeMicAudioFile", () => {
     const error = await decodeMicAudio(empty).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(MicAudioError);
     expect((error as MicAudioError).message).toBe("audio has no samples");
-
-    const path = join(directory, "empty.wav");
-    writeFileSync(path, empty);
-    await expect(decodeMicAudioFile(path)).rejects.toThrow("audio has no samples");
   });
 
   test("rejects converted audio longer than 10 minutes, and keeps audio at the limit", async () => {
-    const path = join(directory, "long.mp3");
-    writeFileSync(path, "fake mp3");
     const limit = 600 * MIC_BYTES_PER_SECOND;
     let args: string[] = [];
     const decode = (bytes: number) =>
-      decodeMicAudioFile(path, undefined, {
+      decodeMicAudio(Buffer.from("fake mp3"), undefined, {
         runBuffer: (async (_binary: string, callArgs: string[]) => {
           args = callArgs;
           return result({ stdout: Buffer.alloc(bytes) });
@@ -220,11 +206,9 @@ describe("decodeMicAudioFile", () => {
   });
 
   test("reports audio as too long when ffmpeg passes the output limit", async () => {
-    const path = join(directory, "endless.mp3");
-    writeFileSync(path, "fake mp3");
     let maxBuffer = 0;
     let afconvert = false;
-    const error = await decodeMicAudioFile(path, undefined, {
+    const error = await decodeMicAudio(Buffer.from("fake mp3"), undefined, {
       platform: "darwin",
       runBuffer: (async (_binary: string, _args: string[], options: { maxBuffer: number }) => {
         maxBuffer = options.maxBuffer;
@@ -248,10 +232,8 @@ describe("decodeMicAudioFile", () => {
   });
 
   test("rejects oversized afconvert fallback output before reading it into memory", async () => {
-    const path = join(directory, "huge.m4a");
-    writeFileSync(path, "fake m4a");
     const oversizeBytes = 600 * MIC_BYTES_PER_SECOND + 128 * 1024;
-    const error = await decodeMicAudioFile(path, undefined, {
+    const error = await decodeMicAudio(Buffer.from("fake m4a"), undefined, {
       platform: "darwin",
       runBuffer: (async () =>
         result({
@@ -271,11 +253,9 @@ describe("decodeMicAudioFile", () => {
   });
 
   test("aborts afconvert mid-conversion when temporary output grows past the limit", async () => {
-    const path = join(directory, "runaway.m4a");
-    writeFileSync(path, "fake m4a");
     const oversizeBytes = 600 * MIC_BYTES_PER_SECOND + 128 * 1024;
     let aborted = false;
-    const error = await decodeMicAudioFile(path, undefined, {
+    const error = await decodeMicAudio(Buffer.from("fake m4a"), undefined, {
       platform: "darwin",
       runBuffer: (async () =>
         result({
@@ -311,10 +291,8 @@ describe("decodeMicAudioFile", () => {
   });
 
   test("names both converters when neither can decode the file", async () => {
-    const path = join(directory, "voice.mp3");
-    writeFileSync(path, "fake mp3");
     await expect(
-      decodeMicAudioFile(path, undefined, {
+      decodeMicAudio(Buffer.from("fake mp3"), undefined, {
         platform: "darwin",
         runBuffer: (async () =>
           result({

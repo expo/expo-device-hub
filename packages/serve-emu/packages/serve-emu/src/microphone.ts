@@ -4,10 +4,7 @@ import type { MicInjectors } from "./mic-injector.ts";
 import { HttpBodyError, readBodyLimited } from "./request-body.ts";
 import type { MicrophoneStatus } from "./shared/api-contracts.ts";
 
-/**
- * The largest audio upload: about 50 MB, which holds about 5 minutes of 44.1 kHz stereo WAV.
- * Longer audio can be passed to the CLI as a file.
- */
+/** The largest audio upload: about 50 MB, which holds about 5 minutes of 44.1 kHz stereo WAV. */
 export const MAX_MIC_AUDIO_UPLOAD_BYTES = 50 * 1024 * 1024;
 /** The longest label that the status shows for the playing audio. */
 const MAX_LABEL_LENGTH = 200;
