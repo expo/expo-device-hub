@@ -257,13 +257,18 @@ describe("API contracts", () => {
       latitude: 51.5072,
       longitude: -0.1276,
     };
+    const bandwidthRequest: ApiRequest<"/api/network/bandwidth", "POST"> = {
+      downKbps: 1500,
+      upKbps: 500,
+    };
     const response: ApiResponse<"/api/tap", "POST"> = { ok: true };
     const paths: Record<ApiPath, true> = Object.fromEntries(
       Object.keys(API_SUCCESS_PARSERS).map((path) => [path, true]),
     ) as Record<ApiPath, true>;
     expect(request.latitude).toBe(51.5072);
+    expect(bandwidthRequest.downKbps).toBe(1500);
     expect(response.ok).toBe(true);
-    expect(Object.keys(paths).length).toBe(46);
+    expect(Object.keys(paths).length).toBe(47);
   });
 
   test("validates health and logcat network boundaries without casts", () => {

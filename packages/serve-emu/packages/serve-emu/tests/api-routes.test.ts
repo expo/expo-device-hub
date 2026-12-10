@@ -43,6 +43,8 @@ const EXPECTED_ROUTES = [
   ["POST", "/api/font-scale"],
   ["GET", "/api/network"],
   ["POST", "/api/network"],
+  ["GET", "/api/network/bandwidth"],
+  ["POST", "/api/network/bandwidth"],
   ["GET", "/api/reduce-motion"],
   ["POST", "/api/reduce-motion"],
   ["GET", "/api/high-text-contrast"],
@@ -113,6 +115,7 @@ const VALID_JSON_BODIES: Readonly<Record<string, unknown>> = {
   "POST /api/night-mode": { mode: "dark" },
   "POST /api/font-scale": { scale: 1.25 },
   "POST /api/network": { enabled: true },
+  "POST /api/network/bandwidth": { downKbps: 2500, upKbps: 750 },
   "POST /api/reduce-motion": { enabled: true },
   "POST /api/high-text-contrast": { enabled: true },
   "POST /api/font-weight": { enabled: true },
@@ -306,6 +309,16 @@ function fakeDependencies(overrides: Partial<ApiDependencies> = {}): ApiDependen
       wifi: enabled ? "enabled" : "disabled",
       mobileData: enabled ? "enabled" : "disabled",
       raw: { wifi: String(enabled), mobileData: String(enabled) },
+    }),
+    getNetworkBandwidth: async () => ({
+      downKbps: null,
+      upKbps: null,
+      raw: "Current network status:\n  download speed: 0 bits/s\n  upload speed: 0 bits/s\nOK",
+    }),
+    setNetworkBandwidth: async ({ downKbps, upKbps }) => ({
+      downKbps: downKbps ?? null,
+      upKbps: upKbps ?? null,
+      raw: "OK",
     }),
     getReduceMotion: async () => ({
       enabled: false,
@@ -518,14 +531,14 @@ const silentLogger: ApiLogger = {
 };
 
 describe("domain API route table", () => {
-  test("registers the exact 64 method/path pairs across 46 paths", () => {
+  test("registers the exact 66 method/path pairs across 47 paths", () => {
     const routes = createApiRoutes();
 
     expect(routes.map(({ method, path }) => [method, path])).toEqual(
       EXPECTED_ROUTES.map(([method, path]) => [method, path]),
     );
-    expect(routes).toHaveLength(64);
-    expect(new Set(routes.map((route) => route.path)).size).toBe(46);
+    expect(routes).toHaveLength(66);
+    expect(new Set(routes.map((route) => route.path)).size).toBe(47);
     const contractPairs = Object.entries(API_SUCCESS_PARSERS).flatMap(([path, methods]) =>
       Object.keys(methods).map((method) => `${method} ${path}`),
     );
@@ -553,12 +566,12 @@ describe("domain API route table", () => {
     expect(invoked).toEqual(EXPECTED_ROUTES.map(([method, path]) => `${method} ${path}`));
   });
 
-  test("returns structured OPTIONS 405 with exact Allow for all 46 paths", async () => {
+  test("returns structured OPTIONS 405 with exact Allow for all 47 paths", async () => {
     const router = createApiRouter(createApiRoutes());
     const deps = fakeDependencies();
     const paths = [...new Set(EXPECTED_ROUTES.map((route) => route[1]))];
 
-    expect(paths).toHaveLength(46);
+    expect(paths).toHaveLength(47);
     for (const path of paths) {
       const response = await router.handle(
         new Request(`${BASE_URL}${path}`, { method: "OPTIONS" }),
@@ -975,5 +988,76 @@ describe("screenshot artifact outcome", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+});
+
+describe("network bandwidth route", () => {
+  test("passes downKbps and upKbps (preserving omitted fields) and validates response contract", async () => {
+    const router = createApiRouter(createApiRoutes());
+    const received: Array<{ downKbps?: number | null; upKbps?: number | null }> = [];
+    const deps = fakeDependencies({
+      setNetworkBandwidth: async (request) => {
+        received.push(request);
+        return {
+          downKbps: request.downKbps ?? null,
+          upKbps: request.upKbps ?? 500,
+          raw: "Current network status:\n  download speed: 1500000 bits/s\n  upload speed: 400000 bits/s\nOK",
+        };
+      },
+    });
+
+    const response = await router.handle(
+      new Request(`${BASE_URL}/api/network/bandwidth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ downKbps: 1500, upKbps: 400 }),
+      }),
+      deps,
+    );
+
+    expect(response!.status).toBe(200);
+    const parsed = API_SUCCESS_PARSERS["/api/network/bandwidth"].POST(await response!.json());
+    expect(parsed.bandwidth).toMatchObject({ downKbps: 1500, upKbps: 400 });
+
+    const partial = await router.handle(
+      new Request(`${BASE_URL}/api/network/bandwidth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ downKbps: 1000 }),
+      }),
+      deps,
+    );
+    expect(partial!.status).toBe(200);
+    expect(received).toEqual([{ downKbps: 1500, upKbps: 400 }, { downKbps: 1000 }]);
+  });
+
+  test("rejects negative, overflowing, sub-bit/s, non-numeric, and empty bandwidth payloads before calling ADB", async () => {
+    const router = createApiRouter(createApiRoutes());
+    let called = false;
+    const deps = fakeDependencies({
+      setNetworkBandwidth: async () => {
+        called = true;
+        throw new Error("must not run");
+      },
+    });
+
+    for (const payload of [
+      { downKbps: -1, upKbps: 0 },
+      { downKbps: 2_000_001, upKbps: 100 },
+      { downKbps: 0.0001, upKbps: 100 },
+      { downKbps: "fast", upKbps: 0 },
+      {},
+    ]) {
+      const response = await router.handle(
+        new Request(`${BASE_URL}/api/network/bandwidth`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+        deps,
+      );
+      await expectFailure(response, 400, "invalid_request");
+    }
+    expect(called).toBe(false);
   });
 });

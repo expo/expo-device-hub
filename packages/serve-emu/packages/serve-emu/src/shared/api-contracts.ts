@@ -345,6 +345,57 @@ export type NetworkStatus = {
 };
 export type NetworkResponse = ApiSuccess<{ network: NetworkStatus }>;
 
+export type NetworkBandwidthStatus = {
+  /** Download limit in kbps, or null when unlimited. */
+  downKbps: number | null;
+  /** Upload limit in kbps, or null when unlimited. */
+  upKbps: number | null;
+  raw: string;
+};
+export type NetworkBandwidthRequest = {
+  downKbps?: number | null;
+  upKbps?: number | null;
+};
+export type NetworkBandwidthResponse = ApiSuccess<{ bandwidth: NetworkBandwidthStatus }>;
+
+// Android Emulator console stores speed in signed 32-bit bits/s (INT32_MAX = 2_147_483_647 bits/s).
+// Cap at 2_000_000 kbps (2 Gbps) to stay safely below overflow, and reject non-zero values under
+// 0.001 kbps (1 bit/s) that would silently truncate to 0 bits/s (unlimited).
+export const MAX_NETWORK_BANDWIDTH_KBPS = 2_000_000;
+export const MIN_NONZERO_NETWORK_BANDWIDTH_KBPS = 0.001;
+
+function parseBandwidthKbpsValue(value: unknown, label: string): number | null {
+  if (value === null) return null;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_NETWORK_BANDWIDTH_KBPS ||
+    (value > 0 && value < MIN_NONZERO_NETWORK_BANDWIDTH_KBPS)
+  ) {
+    throw new Error(
+      `${label} must be null, 0, or a finite number between ${MIN_NONZERO_NETWORK_BANDWIDTH_KBPS} and ${MAX_NETWORK_BANDWIDTH_KBPS}`,
+    );
+  }
+  return value === 0 ? null : value;
+}
+
+export function parseNetworkBandwidthRequest(
+  body: Record<string, unknown>,
+): NetworkBandwidthRequest {
+  if (body.downKbps === undefined && body.upKbps === undefined) {
+    throw new Error("bandwidth payload must include downKbps and/or upKbps");
+  }
+  const result: NetworkBandwidthRequest = {};
+  if (body.downKbps !== undefined) {
+    result.downKbps = parseBandwidthKbpsValue(body.downKbps, "downKbps");
+  }
+  if (body.upKbps !== undefined) {
+    result.upKbps = parseBandwidthKbpsValue(body.upKbps, "upKbps");
+  }
+  return result;
+}
+
 export type ForegroundApp = {
   packageName: string | null;
   activity: string | null;
@@ -746,6 +797,10 @@ export type ApiContractMap = {
   "/api/network": {
     GET: EndpointContract<undefined, NetworkResponse>;
     POST: EndpointContract<{ enabled: boolean }, NetworkResponse>;
+  };
+  "/api/network/bandwidth": {
+    GET: EndpointContract<undefined, NetworkBandwidthResponse>;
+    POST: EndpointContract<NetworkBandwidthRequest, NetworkBandwidthResponse>;
   };
   "/api/reduce-motion": {
     GET: EndpointContract<undefined, ReduceMotionResponse>;
@@ -1423,6 +1478,22 @@ export function parseNetworkResponse(value: unknown): NetworkResponse {
         wifi: string(raw.wifi, "network.raw.wifi"),
         mobileData: string(raw.mobileData, "network.raw.mobileData"),
       },
+    },
+  };
+}
+
+export function parseNetworkBandwidthResponse(value: unknown): NetworkBandwidthResponse {
+  const root = record(value, "network bandwidth response");
+  if (root.ok !== true) fail("network bandwidth response.ok must be true");
+  const status = record(root.bandwidth, "bandwidth");
+  const downKbps = status.downKbps === null ? null : number(status.downKbps, "bandwidth.downKbps");
+  const upKbps = status.upKbps === null ? null : number(status.upKbps, "bandwidth.upKbps");
+  return {
+    ok: true,
+    bandwidth: {
+      downKbps,
+      upKbps,
+      raw: string(status.raw, "bandwidth.raw"),
     },
   };
 }
@@ -2176,6 +2247,10 @@ export const API_SUCCESS_PARSERS = {
   "/api/night-mode": { GET: parseNightModeResponse, POST: parseNightModeResponse },
   "/api/font-scale": { GET: parseFontScaleResponse, POST: parseFontScaleResponse },
   "/api/network": { GET: parseNetworkResponse, POST: parseNetworkResponse },
+  "/api/network/bandwidth": {
+    GET: parseNetworkBandwidthResponse,
+    POST: parseNetworkBandwidthResponse,
+  },
   "/api/reduce-motion": { GET: parseReduceMotionResponse, POST: parseReduceMotionResponse },
   "/api/high-text-contrast": {
     GET: parseHighTextContrastResponse,

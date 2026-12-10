@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
+import { isEmulatorSerial } from "./device-capabilities.ts";
 import { execBuffer, execText, type ExecLane, type ExecResult } from "./exec.ts";
-import type {
-  OrientationMode,
-  OrientationStatus as ContractOrientationStatus,
-  ScreenOrientation,
+import {
+  parseNetworkBandwidthRequest,
+  type NetworkBandwidthRequest,
+  type OrientationMode,
+  type OrientationStatus as ContractOrientationStatus,
+  type ScreenOrientation,
 } from "./shared/api-contracts.ts";
 
 const ADB_QUERY_TIMEOUT_MS = 2_000;
@@ -32,6 +35,11 @@ export type NetworkStatus = {
     wifi: string;
     mobileData: string;
   };
+};
+export type NetworkBandwidthStatus = {
+  downKbps: number | null;
+  upKbps: number | null;
+  raw: string;
 };
 
 export type ReduceMotionStatus = {
@@ -693,6 +701,83 @@ export async function setNetworkEnabled(
     }
   }
   return getNetworkStatus(serial, runExec);
+}
+
+function parseSpeedBitsPerSecToKbps(raw: string, direction: "download" | "upload"): number | null {
+  const match = new RegExp(`${direction}\\s+speed:\\s*(-?\\d+(?:\\.\\d+)?)\\s*bits\\/s`, "i").exec(
+    raw,
+  );
+  if (!match) {
+    throw new Error(`unexpected emulator network status output: missing ${direction} speed`);
+  }
+  const bitsPerSec = Number(match[1]);
+  if (!Number.isFinite(bitsPerSec) || bitsPerSec < 0) {
+    throw new Error(
+      `unexpected emulator network status output: invalid ${direction} speed "${match[1]}"`,
+    );
+  }
+  return bitsPerSec === 0 ? null : bitsPerSec / 1000;
+}
+
+export function parseNetworkBandwidthStatus(raw: string): NetworkBandwidthStatus {
+  return {
+    downKbps: parseSpeedBitsPerSecToKbps(raw, "download"),
+    upKbps: parseSpeedBitsPerSecToKbps(raw, "upload"),
+    raw: raw.trim(),
+  };
+}
+
+export async function getNetworkBandwidth(
+  serial: string,
+  runExec: typeof execText = execText,
+): Promise<NetworkBandwidthStatus> {
+  if (!isEmulatorSerial(serial)) {
+    throw new Error("network bandwidth control is only supported for Android Emulators");
+  }
+  const r = await runExec("adb", ["-s", serial, "emu", "network", "status"], {
+    timeout: EMU_CONSOLE_TIMEOUT_MS,
+  });
+  if (execFailed(r)) {
+    throw new Error(`adb emu network status failed: ${execFailure(r)}`);
+  }
+  const output = `${r.stdout}${r.stderr}`;
+  if (/^\s*KO:/m.test(output)) {
+    throw new Error(`adb emu network status failed: ${output.trim()}`);
+  }
+  return parseNetworkBandwidthStatus(r.stdout);
+}
+
+export async function setNetworkBandwidth(
+  serial: string,
+  options: NetworkBandwidthRequest,
+  runExec: typeof execText = execText,
+): Promise<NetworkBandwidthStatus> {
+  if (!isEmulatorSerial(serial)) {
+    throw new Error("network bandwidth control is only supported for Android Emulators");
+  }
+  const parsed = parseNetworkBandwidthRequest(options as Record<string, unknown>);
+  let downKbps = parsed.downKbps;
+  let upKbps = parsed.upKbps;
+  if (downKbps === undefined || upKbps === undefined) {
+    const current = await getNetworkBandwidth(serial, runExec);
+    if (downKbps === undefined) downKbps = current.downKbps;
+    if (upKbps === undefined) upKbps = current.upKbps;
+  }
+  // Android emulator console `network speed` expects `full` or `<upKbps>:<downKbps>` (upload first).
+  const up = upKbps ?? 0;
+  const down = downKbps ?? 0;
+  const speedArg = up === 0 && down === 0 ? "full" : `${up}:${down}`;
+  const r = await runExec("adb", ["-s", serial, "emu", "network", "speed", speedArg], {
+    timeout: EMU_CONSOLE_TIMEOUT_MS,
+  });
+  if (execFailed(r)) {
+    throw new Error(`adb emu network speed ${speedArg} failed: ${execFailure(r)}`);
+  }
+  const output = `${r.stdout}${r.stderr}`;
+  if (/^\s*KO:/m.test(output)) {
+    throw new Error(`adb emu network speed ${speedArg} failed: ${output.trim()}`);
+  }
+  return getNetworkBandwidth(serial, runExec);
 }
 
 async function secureSetting(
