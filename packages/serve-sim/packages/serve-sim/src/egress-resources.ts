@@ -37,11 +37,12 @@ import {
 import { withLaunchStateLock } from "./capabilities/runtime/lock";
 import { ensureStateDir, stateDir } from "./state-paths";
 import { recordDeviceSessionUnlocked } from "./capabilities/runtime/manager";
-import { getDeviceState } from "./device";
+import { getDeviceState, shutdownDevice } from "./device";
 import { BOOT_TIMEOUT_MS, simctl, simctlBootResident } from "./simctl";
 import { simulatorBootIdentitySchema, type ResidentEgressRecord } from "./resident-egress-state";
 
 export type EgressPolicy = "passthrough" | "block";
+export type ResidentEgressStartupOptions = { restartUnenrolled?: boolean };
 type ControlResult = {
   policy: EgressPolicy;
   warmupPolicy: EgressPolicy;
@@ -355,12 +356,13 @@ export async function prepareResidentEgress(udid: string, policy: EgressPolicy):
 async function prepareResidentEgressUnlocked(
   udid: string,
   policy: EgressPolicy,
+  assertActiveBeforeRestart?: () => void,
 ): Promise<false | (() => void)> {
   assertEgressSessionOwner(udid);
   const enrolled = residentEgress(udid);
   if (enrolled && !(await reclaimDeadResidentEgress(udid, enrolled))) return false;
   const packaged = join(capabilityLoaderDir(), "..", "egress-guard");
-  if (await simulatorEgressBoot(udid, packaged))
+  if (!assertActiveBeforeRestart && (await simulatorEgressBoot(udid, packaged)))
     throw new Error("Cannot retrofit resident egress into an already-booted Simulator");
   const previous = readLaunchState(udid);
   const directory = mkdtempSync(join(ensureStateDir(), `egress-${udid}-`));
@@ -445,6 +447,23 @@ async function prepareResidentEgressUnlocked(
         assets: { hashes, pageIdentity: pageIdentity(page) },
       },
     };
+    if (assertActiveBeforeRestart) {
+      // @ref LLP 0007.000#startup-and-adoption — only explicitly owned startup can replace an unguarded boot
+      const state = await getDeviceState(udid);
+      const active = await simulatorEgressBoot(udid, packaged);
+      if (state === "Booted" || state === "Booting") {
+        assertActiveBeforeRestart();
+        await shutdownDevice(udid);
+        if (
+          (await getDeviceState(udid)) !== "Shutdown" ||
+          (await simulatorEgressBoot(udid, packaged))
+        )
+          throw new Error("Could not confirm Simulator shutdown before enabling egressGuard.");
+      } else if (state !== "Shutdown" || active) {
+        throw new Error("Could not confirm Simulator state before enabling egressGuard.");
+      }
+      assertActiveBeforeRestart();
+    }
     // Enrollment precedes config publication and boot; it is not an admission acknowledgement.
     writeLaunchState(udid, {
       ...(previous ?? { launchArgs: [], capabilities: {} }),
@@ -524,11 +543,16 @@ export async function startResidentEgress(
   udid: string,
   policy: EgressPolicy,
   assertActive: () => void,
+  { restartUnenrolled = false }: ResidentEgressStartupOptions = {},
 ): Promise<SimulatorBootIdentity> {
   udid = canonicalDevice(udid);
   return withLaunchStateLock(udid, async () => {
     assertActive();
-    const rollback = await prepareResidentEgressUnlocked(udid, policy);
+    const rollback = await prepareResidentEgressUnlocked(
+      udid,
+      policy,
+      restartUnenrolled ? assertActive : undefined,
+    );
     let bootAttempted = false;
     try {
       const checked = rollback ? undefined : residentEgress(udid);

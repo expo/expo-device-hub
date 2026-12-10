@@ -1903,6 +1903,10 @@ program
     (value: string, previous: string[] = []) => [...previous, value],
   )
   .option(
+    "--restart-for-egress",
+    "With --enable egressGuard, allow startup to restart a job-owned Simulator that lacks resident enrollment",
+  )
+  .option(
     "--disable <capability>",
     "Turn off a capability. egressGuard enrolls one Simulator in pass-through mode until shutdown. Repeat for multiple.",
     (value: string, previous: string[] = []) => [...previous, value],
@@ -2073,6 +2077,17 @@ Examples:
         "--orphan requires at least one device, a loopback preview, --require-token and --transport webrtc; cannot combine with --adopt, --list, --kill or --detach",
         !!opts.quiet,
       );
+      process.exit(1);
+    }
+    if (
+      opts.restartForEgress &&
+      (opts.adopt ||
+        opts.orphan ||
+        opts.detach ||
+        opts.list !== undefined ||
+        opts.kill !== undefined)
+    ) {
+      printStartupError("--restart-for-egress requires a job-owned startup.", !!opts.quiet);
       process.exit(1);
     }
     if (opts.adopt) {
@@ -2279,6 +2294,10 @@ Examples:
       printStartupError(startupErrorMessage(error), !!opts.quiet);
       process.exit(1);
     }
+    if (opts.restartForEgress && egressPolicy !== "block") {
+      printStartupError("--restart-for-egress requires --enable egressGuard.", !!opts.quiet);
+      process.exit(1);
+    }
     const isStreamHelper = process.env[STREAM_HELPER_ENV] === "1";
     if (isStreamHelper && egressPolicy !== undefined) {
       printStartupError(
@@ -2469,9 +2488,14 @@ Examples:
           const observed = isStreamHelper ? await checkResidentEgressBoot(udid) : null;
           const handled = isStreamHelper
             ? observed
-            : await requiredEgressStartup(udid, egressPolicy, () => {
-                if (sessionStopping) throw new Error("Session is stopping");
-              });
+            : await requiredEgressStartup(
+                udid,
+                egressPolicy,
+                () => {
+                  if (sessionStopping) throw new Error("Session is stopping");
+                },
+                { restartUnenrolled: opts.restartForEgress === true },
+              );
           if (observed) {
             await simctl(["bootstatus", udid], BOOT_TIMEOUT_MS);
             await checkResidentEgressBoot(udid, observed);

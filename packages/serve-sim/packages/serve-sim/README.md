@@ -459,6 +459,11 @@ Pass an exact Simulator UDID with `--enable egressGuard` for block mode or
 life of the boot. Block mode refuses covered new remote connections and
 addressed datagrams. Loopback and existing connections stay available.
 
+When a job owns startup, pass `--restart-for-egress` with
+`--enable egressGuard`. Serve-sim can shut down a running Simulator that has no
+resident enrollment before starting it with the guard. A valid enrolled boot
+is reused. Omit the restart option when attaching or adopting.
+
 To adopt a prepared resident session, select that same UDID with `--adopt`
 and pass the job's egress flag explicitly. Ending serve-sim leaves enrollment
 intact. Shut down the Simulator with its host controls; serve-sim can reclaim

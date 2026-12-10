@@ -15,6 +15,7 @@ import {
   residentEgress,
   readResidentEgressPolicy,
   type EgressPolicy,
+  type ResidentEgressStartupOptions,
 } from "./egress-resources";
 
 export type EgressControlStatus = { available: false } | { available: true; enabled: boolean };
@@ -78,6 +79,7 @@ export async function requiredEgressStartup(
   udid: string,
   policy: EgressPolicy | undefined,
   assertActive: () => void,
+  options?: ResidentEgressStartupOptions,
 ): Promise<SimulatorBootIdentity | null> {
   assertActive();
   if (policy === undefined) {
@@ -87,7 +89,7 @@ export async function requiredEgressStartup(
       );
     return null;
   }
-  return startResidentEgress(udid, policy, assertActive);
+  return startResidentEgress(udid, policy, assertActive, options);
 }
 
 /** Host stream helpers observe the existing boot; they never own a policy choice. */

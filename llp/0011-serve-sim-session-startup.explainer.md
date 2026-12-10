@@ -344,6 +344,8 @@ Conflicting choices fail before device operations [observed: `src/index.ts`,
 
 Preboot preparation creates a private set of pinned artifacts and one policy page,
 then records enrollment and its startup config before the selected device boots.
+Job-owned startup can opt into restarting an unguarded device using the
+[enrollment rules in LLP 0007.000](0007.000-runtime-egress-guard.explainer.md#startup-and-adoption).
 Postboot binding records the native `launchd_sim` PID and microsecond start time.
 Page replacement, changed artifacts or a different boot invalidate reuse. Session
 release retains enrollment; uncertain postboot cleanup retains its files. These

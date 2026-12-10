@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 static int device_id(const char *text) {
@@ -136,18 +137,28 @@ int main(int argc, char **argv) {
     }
     const char *name = strrchr(path, '/');
     if (!name || strcmp(name + 1, "launchd_sim") != 0) continue;
-    int matches = device_argument(pids[i], suffix);
-    if (matches < 0) {
-      int error = errno;
-      // The process can exit between the path lookup and the argument read.
+    int matches, argument_error;
+    for (int attempt = 0; ; attempt++) {
+      matches = device_argument(pids[i], suffix);
+      argument_error = matches < 0 ? errno : 0;
+      if (matches == 0 && attempt == 0) break;
       errno = 0;
       int count_after = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after);
-      if (count_after == 0 && errno == ESRCH) continue;
-      return scan_failure(pids, pids[i], "read Simulator boot arguments", error);
+      if (matches < 0 && count_after == 0 && errno == ESRCH) {
+        matches = 0;
+        break;
+      }
+      if (count_after != (int)sizeof after || !same_process(&before, &after))
+        return scan_failure(pids, pids[i], "Simulator process identity changed while reading boot arguments", 0);
+      // During boot the same task can become readable shortly after the process appears.
+      if (argument_error != EINVAL || attempt == 4) break;
+      const struct timespec delay = { .tv_nsec = 50 * 1000 * 1000 };
+      nanosleep(&delay, NULL);
     }
+    if (matches < 0)
+      return scan_failure(pids, pids[i], "read Simulator boot arguments", argument_error);
     if (!matches) continue;
-    if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after) != (int)sizeof after ||
-        !same_process(&before, &after) || selected.pbi_pid != 0)
+    if (selected.pbi_pid != 0)
       return scan_failure(pids, pids[i], "cannot confirm unique Simulator boot identity", 0);
     selected = after;
   }
