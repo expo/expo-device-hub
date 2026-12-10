@@ -25,7 +25,8 @@ import { SectionNote } from "./SectionNote";
 import { SidebarRow } from "./SidebarRow";
 import { SidebarSwitch } from "./SidebarSwitch";
 
-const CLOSING_NOTE = "Audio plays when an app records. Host microphones are never used.";
+const CLOSING_NOTE =
+  "Audio files play when an app records. Browser microphone audio is transmitted continuously until stopped. Host microphones are never used.";
 const DROP_HINT = "Drop an audio file here, or click to choose one.";
 const UNAVAILABLE_NOTE = "Not available for this device at the moment.";
 
@@ -77,7 +78,12 @@ function summarize(
     return { tone: "info", pulse: true, label: "Requesting browser microphone…" };
   }
   if (browser === "streaming") {
-    return { tone: "success", pulse: true, label: "Browser microphone", hint: callHint(stream) };
+    return {
+      tone: "success",
+      pulse: true,
+      label: "Browser microphone live",
+      hint: stream === "streaming" ? "Streaming" : "Waiting for an app to record",
+    };
   }
   if (source.kind === "stream") {
     // Another tab or client sends this stream.
@@ -103,17 +109,22 @@ function summarize(
 export function MicrophoneSection({
   client,
   defaultOpen = false,
+  unavailableNote,
 }: {
   client: DeviceClient;
   /** Whether the section is initially expanded. */
   defaultOpen?: boolean;
+  /** Shown when the device does not currently offer microphone injection. */
+  unavailableNote?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const microphone = client.microphone;
 
   return (
     <CollapsibleSection title="Microphone" open={open} onOpenChange={setOpen}>
-      {microphone === null ? (
+      {unavailableNote ? (
+        <SectionNote>{unavailableNote}</SectionNote>
+      ) : microphone === null ? (
         <SectionNote>Reading microphone…</SectionNote>
       ) : !microphone.supported ? (
         <SectionNote>{UNAVAILABLE_NOTE}</SectionNote>

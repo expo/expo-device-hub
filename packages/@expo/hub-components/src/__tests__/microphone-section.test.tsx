@@ -12,6 +12,7 @@ import { StatusDot } from "../components/StatusDot";
 import { MicrophoneSection } from "../dashboard/MicrophoneSection";
 import { SidebarRow } from "../dashboard/SidebarRow";
 import { SidebarSwitch } from "../dashboard/SidebarSwitch";
+import { StreamControls } from "../dashboard/StreamControls";
 import { createGlobalStubs } from "./test-globals";
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
@@ -263,7 +264,9 @@ describe("MicrophoneSection", () => {
     expect(fileInput().accept).toBe("audio/*");
 
     const markup = html(microphoneClient());
-    expect(markup).toContain("Audio plays when an app records. Host microphones are never used.");
+    expect(markup).toContain(
+      "Audio files play when an app records. Browser microphone audio is transmitted continuously until stopped. Host microphones are never used.",
+    );
     // The only mention of the host is the note that says it is never used.
     expect(markup.match(/host/gi)).toHaveLength(1);
     expect(markup).not.toMatch(/passthrough|pass-through|host mic\b/i);
@@ -496,9 +499,9 @@ describe("MicrophoneSection", () => {
 
   test.each([
     ["streaming", "Streaming"],
-    ["waiting", "Waiting for recording"],
-    ["starting", "Waiting for recording"],
-    ["paused", "Paused: no app is recording"],
+    ["waiting", "Waiting for an app to record"],
+    ["starting", "Waiting for an app to record"],
+    ["paused", "Waiting for an app to record"],
   ] as const)("a live browser microphone in a %s call shows %s", async (stream, detail) => {
     const stopBrowserMicrophone = mock<DeviceClient["stopBrowserMicrophone"]>(() => {});
     await mount(
@@ -510,14 +513,47 @@ describe("MicrophoneSection", () => {
     );
 
     const shown = shownText();
-    expect(shown).toContain("Browser microphone");
+    expect(shown).toContain("Browser microphone live");
     expect(shown).toContain(detail);
+    expect(shown).not.toContain("Paused: no app is recording");
     expect(statusDot()).toMatchObject({ tone: "success", pulse: true });
     expect(hasButton("Use browser mic")).toBe(false);
     expect(hasButton("Clear")).toBe(false);
     expect(button("Stop browser mic").theme).toBe("secondary-destructive");
     await act(async () => button("Stop browser mic").onClick());
     expect(stopBrowserMicrophone).toHaveBeenCalledTimes(1);
+  });
+
+  test("device toolbar keeps a live indicator and quick Stop action while this browser captures", async () => {
+    const idleHtml = renderToStaticMarkup(<StreamControls orientationUnavailable={null} />);
+    expect(idleHtml).not.toContain("Mic live");
+    expect(idleHtml).not.toContain("Stop browser microphone");
+
+    const onStop = mock(() => {});
+    await act(async () => {
+      renderer = create(
+        <StreamControls
+          orientationUnavailable={null}
+          browserMicrophone={{ state: "streaming", onStop }}
+        />,
+      );
+    });
+    expect(shownText()).toContain("Mic live");
+    const stopBtn = button("Stop");
+    expect(stopBtn["aria-label"]).toBe("Stop browser microphone");
+    await act(async () => stopBtn.onClick());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer!.update(
+        <StreamControls
+          orientationUnavailable={null}
+          browserMicrophone={{ state: "requesting", onStop }}
+        />,
+      );
+    });
+    expect(shownText()).toContain("Mic…");
+    expect(button("Cancel")["aria-label"]).toBe("Cancel browser microphone request");
   });
 
   test("a stream from another client shows its label and can be cleared or taken over", async () => {
