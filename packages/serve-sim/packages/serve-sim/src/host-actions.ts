@@ -5,7 +5,7 @@ import { rm, stat } from "fs/promises";
 import { join, parse, resolve } from "path";
 import { z } from "zod";
 import { installAppAsync } from "./app-install";
-import { AppRelativePath, runAppFileAction } from "./app-files";
+import { AppContainerType, AppRelativePath, runAppFileAction } from "./app-files";
 import { listInstalledApps } from "./app-list";
 
 import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
@@ -352,9 +352,10 @@ const ACTION_SCHEMAS = {
       relativePath: AppRelativePath,
       uploadId: UploadId,
       overwrite: z.boolean().default(false),
+      containerType: AppContainerType.optional(),
     })
     .meta({
-      description: "Copy a file into an app's data container.",
+      description: "Copy a file into an app's data or App Group container.",
       upload: "uploadId",
       uploadAs: "id",
     }),
@@ -363,22 +364,30 @@ const ACTION_SCHEMAS = {
       udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
       bundleId: BundleId,
       relativePath: AppRelativePath,
+      containerType: AppContainerType.optional(),
     })
-    .meta({ description: "Download a file from an app's data container.", output: "base64" }),
+    .meta({
+      description: "Download a file from an app's data or App Group container.",
+      output: "base64",
+    }),
   "app.file.list": z
     .object({
       udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
       bundleId: BundleId,
       relativePath: AppRelativePath.optional(),
+      containerType: AppContainerType.optional(),
     })
-    .meta({ description: "List the files in a folder of an app's data container." }),
+    .meta({
+      description: "List the files in a folder of an app's data or App Group container.",
+    }),
   "app.file.remove": z
     .object({
       udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
       bundleId: BundleId,
       relativePath: AppRelativePath,
+      containerType: AppContainerType.optional(),
     })
-    .meta({ description: "Delete a file from an app's data container." }),
+    .meta({ description: "Delete a file from an app's data or App Group container." }),
   "app.stop": z
     .object({
       udid: DeviceUdid.transform((udid) => udid.toUpperCase()),

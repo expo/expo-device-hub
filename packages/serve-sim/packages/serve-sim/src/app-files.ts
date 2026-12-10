@@ -1,6 +1,6 @@
 import { constants } from "fs";
 import { link, lstat, mkdir, open, opendir, rename, unlink, writeFile } from "fs/promises";
-import { dirname, join, resolve } from "path";
+import { dirname, isAbsolute, join, resolve } from "path";
 import { randomUUID } from "crypto";
 import { readStagedUploadAsync } from "./upload-store";
 import { z } from "zod";
@@ -17,6 +17,15 @@ export const AppRelativePath = z
       !/[\\\p{Cc}]/u.test(value) &&
       value.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
     "must be a relative app path without traversal or empty components",
+  );
+
+export const AppContainerType = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(
+    /^(?:data|group\.[A-Za-z0-9][A-Za-z0-9._-]*)$/,
+    'must be "data" or an App Group identifier such as group.com.example.shared',
   );
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -74,6 +83,17 @@ async function readBounded(path: string): Promise<Buffer> {
   }
 }
 
+function resolveAppGroupContainer(stdout: string, groupId: string): string | null {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const tab = rawLine.indexOf("\t");
+    if (tab === -1) continue;
+    if (rawLine.slice(0, tab) === groupId) {
+      return rawLine.slice(tab + 1).trim();
+    }
+  }
+  return null;
+}
+
 export async function runAppFileAction(
   operation: Operation,
   p: {
@@ -82,17 +102,39 @@ export async function runAppFileAction(
     relativePath?: string;
     uploadId?: string;
     overwrite?: boolean;
+    containerType?: string;
   },
 ): Promise<HostActionResult> {
+  const containerType = p.containerType ?? "data";
+  const isAppGroup = containerType !== "data";
   return withLaunchStateLock(p.udid, async () => {
+    // Xcode's `simctl get_app_container <udid> <bundleId> <groupId>` lowercases <groupId>
+    // internally, breaking mixed-case App Group IDs. Query `groups` for exact-case lookup.
     const container = await runInvocation({
       file: "xcrun",
-      args: ["simctl", "get_app_container", p.udid, p.bundleId, "data"],
+      args: ["simctl", "get_app_container", p.udid, p.bundleId, isAppGroup ? "groups" : "data"],
     });
     if (container.exitCode !== 0) return container;
+    let rawContainerPath: string;
+    if (isAppGroup) {
+      const matched = resolveAppGroupContainer(container.stdout, containerType);
+      if (matched === null) {
+        return {
+          stdout: "",
+          stderr: `App group container "${containerType}" was not found for ${p.bundleId}.`,
+          exitCode: 1,
+        };
+      }
+      rawContainerPath = matched;
+    } else {
+      rawContainerPath = container.stdout.trim();
+    }
     let temporary: string | undefined;
     try {
-      const containerPath = resolve(container.stdout.trim());
+      if (!isAbsolute(rawContainerPath)) {
+        throw new Error("app container path is not absolute");
+      }
+      const containerPath = resolve(rawContainerPath);
       const root = ConfinedPath.parse(containerPath);
       // @ref LLP 0003#app-data-files — unlike general host confinement, links in the container root are refused
       if (root !== containerPath)
