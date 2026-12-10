@@ -3784,6 +3784,7 @@ export function createRouter(
       refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
       return;
     }
+    const operationId = micInjectors.beginOperation();
     // The client can go away or send frames while the serial resolves.
     let closed = false;
     let earlyStop = false;
@@ -3828,9 +3829,12 @@ export function createRouter(
         isStop = true;
       } catch {}
       if (isStop) {
-        // Never drop or evict a queued stop behind buffered PCM; ignore frames after it.
+        // Acknowledge early stop immediately without taking ownership or replacing an active clip.
         earlyStop = true;
-        earlyMessages.push({ kind: "text", text });
+        closed = true;
+        try {
+          socket.close(1000, "stopped");
+        } catch {}
         return;
       }
       if (earlyTextCount < MAX_EARLY_MIC_MESSAGES) {
@@ -3864,9 +3868,19 @@ export function createRouter(
         refuseMicSocket(socket, errMsg(err), 1008, "microphone needs an Android emulator");
       return;
     }
-    if (closed) return;
+    if (closed || earlyStop) return;
     if (stopped || stoppingSerials.has(serial)) {
       refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
+      return;
+    }
+    await micInjectors.syncBoot(serial);
+    if (closed || earlyStop) return;
+    if (!micInjectors.commitOperation(serial, operationId)) {
+      if (micInjectors.isOperationDisposed(serial, operationId)) {
+        refuseMicSocket(socket, `emulator ${serial} was disposed`, 1001, "shutdown");
+      } else {
+        refuseMicSocket(socket, "microphone connection was superseded", 1000, "replaced");
+      }
       return;
     }
     attachMicSocket(socket, { injectors: micInjectors, serial, ...options, earlyMessages });
