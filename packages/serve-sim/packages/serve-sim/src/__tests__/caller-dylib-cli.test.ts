@@ -7,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -45,6 +46,7 @@ beforeAll(async () => {
   });
   if (!build.success) throw new AggregateError(build.logs, "CLI fixture build failed");
   entrypoint = build.outputs[0]!.path;
+  symlinkSync(join(import.meta.dir, "../../dist/native"), join(bundleDir, "dist", "native"), "dir");
 });
 afterAll(() => rmSync(bundleDir, { recursive: true, force: true }));
 
@@ -135,8 +137,7 @@ esac
 `,
       },
       async () => {
-        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
-        const command = ["node", cli, "keychain", "delete", bundleId, "token"];
+        const command = ["node", entrypoint, "keychain", "delete", bundleId, "token"];
         const target = ["-d", UDID, "--service", "auth", "--json"];
         const deleteKey = (format: string) =>
           Bun.spawnSync([...command, ...target, "--format", format], {
@@ -189,11 +190,10 @@ esac
 `,
       },
       async () => {
-        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
         const child = Bun.spawn(
           [
             "node",
-            cli,
+            entrypoint,
             "keychain",
             "set",
             bundleId,
@@ -298,9 +298,18 @@ esac
 `,
       },
       async () => {
-        const cli = join(import.meta.dir, "../../dist/serve-sim.js");
         const result = Bun.spawnSync(
-          ["node", cli, "keychain", "set", bundleId, "token=fixture", "-d", UDID, "--relaunch"],
+          [
+            "node",
+            entrypoint,
+            "keychain",
+            "set",
+            bundleId,
+            "token=fixture",
+            "-d",
+            UDID,
+            "--relaunch",
+          ],
           {
             env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container },
             timeout: 10_000,
