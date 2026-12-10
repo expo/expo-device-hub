@@ -24,7 +24,8 @@ enum CoreDeviceHIDServices {
                 let keyboard = try await keyboard()
                 return (digitizer, keyboard)
             } catch {
-                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                // Only a cancelled retry stops early; setup is never cancelled.
+                if Task.isCancelled { throw CancellationError() }
                 if attempt == 9 {
                     if transport == "keyboard" {
                         throw NSError(domain: "HIDInjector", code: keyboardServiceUnavailable,
