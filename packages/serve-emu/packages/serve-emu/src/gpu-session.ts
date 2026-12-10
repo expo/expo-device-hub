@@ -6,6 +6,7 @@ import { GrpcVideoPacketQueue } from "./grpc-session.ts";
 import {
   GPU_RECORD,
   GPU_ROTATION_PROTOCOL,
+  GPU_SLOTS_PROTOCOL,
   GpuPacketReader,
   gpuRotationCommand,
   gpuSettingsCommand,
@@ -66,17 +67,22 @@ export class GpuCaptureBusyError extends GpuCaptureUnavailableError {
 /** The agent's hello says that it cannot encode on this host, and what to install. */
 export class GpuCaptureEncoderError extends GpuCaptureUnavailableError {}
 
-/** Legacy agents only: a session that another consumer replaced. */
+/** A session that the agent refused or replaced after its hello. */
 export const GPU_CAPTURE_REPLACED_CODE = "gpu-capture-replaced";
 
 // @ref LLP 0031#integration — a replaced session does not take the agent back
 /**
- * Legacy agents only: another consumer connected to the agent, which closed this
- * one. A default capture then uses gRPC, so the two do not replace each other in a loop.
+ * The agent closed this stream after its hello. An agent with consumer slots (protocol 4) does
+ * this only when every slot is in use; an older agent does it when another consumer took over.
+ * A default capture then uses gRPC, so the Hubs do not replace each other in a loop.
  */
 export class GpuCaptureReplacedError extends GpuCaptureUnavailableError {
-  constructor() {
-    super("Another program took over the emulator capture");
+  constructor(slotsFull = false) {
+    super(
+      slotsFull
+        ? "Emulator capture has no free consumer slot; other Hubs or programs use all of them"
+        : "Another program took over the emulator capture",
+    );
   }
 }
 
@@ -110,6 +116,7 @@ export async function startGpuCaptureSession(
   let closed = false,
     failed: StreamFailure | null = null;
   let closeTask: Promise<void> | null = null;
+  let slotsProtocol = false;
   let hello = false,
     configured = false,
     packets = 0,
@@ -245,6 +252,8 @@ export async function startGpuCaptureSession(
       if (hello) throw new Error("Unexpected second GPU stream handshake");
       hello = true;
       const details = parseGpuDetails(record.data);
+      slotsProtocol =
+        typeof details.protocol === "number" && details.protocol >= GPU_SLOTS_PROTOCOL;
       // For example a Linux host without x264 build 165; the message says what to install.
       if (typeof details.encoderError === "string" && details.encoderError)
         throw new GpuCaptureEncoderError(details.encoderError);
@@ -258,7 +267,7 @@ export async function startGpuCaptureSession(
       return;
     }
     if (record.flags === GPU_RECORD.replaced)
-      throw hello ? new GpuCaptureReplacedError() : new GpuCaptureBusyError();
+      throw hello ? new GpuCaptureReplacedError(slotsProtocol) : new GpuCaptureBusyError();
     if (!hello) throw new Error("GPU stream did not start with a handshake");
     if (record.flags === GPU_RECORD.resized) {
       // The native display changed (fold or unfold); touches target it directly.

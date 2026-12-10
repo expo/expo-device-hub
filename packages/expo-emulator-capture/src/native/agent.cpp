@@ -295,7 +295,7 @@ struct ConsumerSlot {
   int canvasWidth = 0, canvasHeight = 0;  // The recording's canvas; 0 until known.
   bool settingsChanged = false;
   bool keyRequested = false;
-  uint64_t generation = 0;  // The connection that this role serves; 0 when none.
+  uint64_t generation = 0;  // The connection that this slot serves; 0 when none.
   uint64_t postedPts = 0, deliveredPostPts = 0, discardThroughPts = 0; // Pending pixels outrank on-demand reads.
   int announcedWidth = 0, announcedHeight = 0;  // Native size the consumer knows.
   unsigned captureFailures = 0;  // Consecutive NVIDIA read failures; guarded by encodeMutex_.
@@ -394,7 +394,7 @@ class Agent {
   LagTail tail_;  // Guarded by asyncMutex_, including worker waits.
   std::atomic<uint64_t> asyncReplaced_{0};  // Requests replaced before captureLoop() took them.
 
-  // Encoder thread inputs. Only each role's encoder thread owns its H264Encoder; the
+  // Encoder thread inputs. Only each slot's encoder thread owns its H264Encoder; the
   // callbacks can take encodeMutex_, so encoder calls and destruction stay outside it.
   std::mutex encodeMutex_;
   ConsumerSlot slots_[kMaxConsumers];
@@ -594,8 +594,8 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     readGenerations = previousGenerations_;
     previousGenerations_ = selectedGenerations;
   }
-  // @ref LLP 0023#agent-protocol-3 — one copy for every role that takes the post
-  // Each role paces itself, so the copy runs at the highest rate of the active roles.
+  // @ref LLP 0028#agent-slots — one copy for every consumer slot that takes the post
+  // Each slot paces itself, so the copy runs at the highest rate of the active slots.
   bool take[kMaxConsumers] = {};
   bool anyTaken = false;
   if (readHandle) {

@@ -213,5 +213,5 @@ int main() {
  assert(lstat(recordingSocketPath(longPath).c_str(),&preserved)==0 && S_ISSOCK(preserved.st_mode));
  unlinkBoundSocket();close(longAgent.listener_);close(longAgent.socketLock_);unlink((longPath+".lock").c_str());
  rmdir(dir);
- puts("real two-role agent frame freshness, generation, decoder recovery and first-owner checks passed");
+ puts("real consumer-slot agent frame freshness, generation, decoder recovery and first-owner checks passed");
 }

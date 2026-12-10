@@ -468,6 +468,13 @@ export async function startCaptureRecordingSource(
   /** The agent closed the connection: the device ended, or the agent dropped this consumer. */
   const lost = async (reason: string) => {
     if (closed || !recorder.active) return close();
+    // @ref LLP 0028#serve-emu — a close before the first configured record is a refusal, so the stream's packets record
+    if (!isAccepted)
+      return refuse(
+        new GpuCaptureUnavailableError(
+          `The emulator capture agent closed the recording before it configured it (${reason})`,
+        ),
+      );
     const now = Date.now();
     while (reconnects.length && now - reconnects[0]! > RECONNECT_WINDOW_MS) reconnects.shift();
     if (!(await options.deviceOnline().catch(() => true))) return ended("adb lists it no more");

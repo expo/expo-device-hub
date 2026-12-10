@@ -200,6 +200,11 @@ describe("capture recording source", () => {
     });
     const source = await start();
     try {
+      // Only an accepted recording connects again; a close before acceptance is a refusal.
+      agent.peers[0]!.write(
+        configured({ width: 1080, height: 2424 }, { x: 0, y: 0, width: 1080, height: 2424 }, 1_000),
+      );
+      await source.accepted;
       agent.peers[0]!.destroy();
       await until(() => agent.peers.length === 2);
       source.close();
@@ -1045,6 +1050,23 @@ describe("capture recording source", () => {
     expect(recorder.snapshot().status).toBe("waiting");
     await until(() => agent.peers[0]!.destroyed);
     expect(agent.peers).toHaveLength(1); // No reconnect after a refusal.
+    await agent.close();
+  });
+
+  test("an agent that closes the recording before configuring it leaves it to the stream", async () => {
+    const { agent, start, recorder } = await setup();
+    // The agent takes the settings, then closes without a configured or replaced record.
+    agent.onConnect((socket) =>
+      socket.write(hello({ protocol: 4, clockUs: 1_000_000, maxConsumers: 4 })),
+    );
+    const source = await start();
+    await agent.commandsOf(0, 3);
+    agent.peers[0]!.destroy();
+    await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+    // The router records the stream's packets instead, so the recording still waits.
+    expect(recorder.active).toBe(true);
+    expect(recorder.snapshot().status).toBe("waiting");
+    expect(agent.peers).toHaveLength(1); // No reconnect before acceptance.
     await agent.close();
   });
 
