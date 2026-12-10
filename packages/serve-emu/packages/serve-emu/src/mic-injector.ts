@@ -4,6 +4,7 @@ import {
   type AudioInjectionStream,
   EmulatorGrpcClient,
   ensureEmulatorGrpcEndpoint,
+  findEmulatorBootIdentity,
 } from "./emulator-grpc.ts";
 import { MIC_BYTES_PER_SECOND, MIC_FORMAT, type MicPcm } from "./mic-audio.ts";
 import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
@@ -80,6 +81,8 @@ export type MicInjectorDependencies = {
   openStream?(format: AudioFormatRequest, signal: AbortSignal): Promise<AudioInjectionStream>;
   /** Called when a call fails, so the next open can find the emulator again. */
   resetStream?(): void;
+  /** Returns false if the emulator behind `serial` stopped or restarted on a new boot. */
+  verifyBoot?(signal: AbortSignal): Promise<boolean>;
   now?(): number;
   wait?(ms: number, signal: AbortSignal): Promise<void>;
   log?(message: string): void;
@@ -106,6 +109,7 @@ export class MicInjector {
     signal: AbortSignal,
   ) => Promise<AudioInjectionStream>;
   readonly #resetStream: () => void;
+  readonly #verifyBoot: ((signal: AbortSignal) => Promise<boolean>) | null;
   readonly #now: () => number;
   readonly #wait: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly #log: (message: string) => void;
@@ -130,6 +134,7 @@ export class MicInjector {
     this.#prepareStream = dependencies.prepareStream ?? grpc?.prepare ?? (async () => {});
     this.#openStream = dependencies.openStream ?? grpc!.open;
     this.#resetStream = dependencies.resetStream ?? grpc?.reset ?? (() => {});
+    this.#verifyBoot = dependencies.verifyBoot ?? null;
     this.#now = dependencies.now ?? (() => performance.now());
     this.#wait = dependencies.wait ?? ((ms, signal) => sleep(ms, undefined, { signal }));
     this.#log = dependencies.log ?? ((message) => console.warn(`serve-emu mic: ${message}`));
@@ -245,6 +250,23 @@ export class MicInjector {
         this.#state = "waiting";
         this.#stream = null;
         this.#resetStream();
+        if (this.#verifyBoot) {
+          let sameBoot = true;
+          try {
+            sameBoot = await this.#verifyBoot(signal);
+          } catch {
+            sameBoot = true;
+          }
+          if (!sameBoot) {
+            if (!signal.aborted) {
+              this.#abort.abort(new Error("emulator boot changed"));
+              this.#streamAbort.abort(new Error("emulator boot changed"));
+              this.#source = null;
+              this.#state = "idle";
+            }
+            return;
+          }
+        }
         // Wait a little before the next attempt, so a broken emulator does not spin.
         await this.#wait(RECORDING_POLL_MS, signal).catch(() => {});
       }
@@ -455,13 +477,126 @@ function defaultGrpcStreams(serial: string): {
   };
 }
 
-/** One injector for each emulator serial, kept for the life of serve-emu. */
+export type MicInjectorsOptions = {
+  create?: (serial: string) => MicInjector;
+  /** Identifies the current emulator boot for `serial`, or null if unavailable. */
+  readBootId?: (serial: string) => Promise<string | null> | string | null;
+};
+
+/** One injector for each emulator serial, kept for the life of the emulator boot. */
 export class MicInjectors {
   readonly #injectors = new Map<string, MicInjector>();
+  readonly #bootIds = new Map<string, string | null>();
+  readonly #pendingBootIds = new Map<string, string | null>();
+  readonly #committedSeq = new Map<string, number>();
+  readonly #disposedSeq = new Map<string, number>();
   readonly #create: (serial: string) => MicInjector;
+  readonly #readBootId: (serial: string) => Promise<string | null> | string | null;
+  #nextSeq = 0;
+  #disposedAllSeq = 0;
 
-  constructor(create: (serial: string) => MicInjector = (serial) => new MicInjector(serial)) {
-    this.#create = create;
+  constructor(
+    createOrOptions: ((serial: string) => MicInjector) | MicInjectorsOptions = (serial) =>
+      new MicInjector(serial, { verifyBoot: () => this.verifyBoot(serial) }),
+  ) {
+    if (typeof createOrOptions === "function") {
+      this.#create = createOrOptions;
+      this.#readBootId = findEmulatorBootIdentity;
+    } else {
+      this.#create =
+        createOrOptions.create ??
+        ((serial) => new MicInjector(serial, { verifyBoot: () => this.verifyBoot(serial) }));
+      this.#readBootId = createOrOptions.readBootId ?? findEmulatorBootIdentity;
+    }
+  }
+
+  /**
+   * Starts a tracked microphone operation. Capture this before any async lookup, upload read, or
+   * decode so a later stop, emulator disposal, or newer source can supersede it.
+   */
+  beginOperation(): number {
+    return ++this.#nextSeq;
+  }
+
+  /** True when neither a disposal nor a newer committed operation has superseded `operationId`. */
+  isOperationCurrent(serial: string, operationId: number): boolean {
+    if (operationId < this.#disposedAllSeq) return false;
+    if (operationId < (this.#disposedSeq.get(serial) ?? 0)) return false;
+    if (operationId < (this.#committedSeq.get(serial) ?? 0)) return false;
+    return true;
+  }
+
+  /** Marks `operationId` as the latest committed mutation for `serial` when still current. */
+  commitOperation(serial: string, operationId: number): boolean {
+    if (!this.isOperationCurrent(serial, operationId)) return false;
+    this.#committedSeq.set(serial, operationId);
+    return true;
+  }
+
+  /**
+   * Verifies that `serial` still belongs to the same emulator boot. When the boot identity
+   * changes (or disappears), disposes the stale injector so a new emulator on the same serial
+   * starts clean. Returns the current boot identity, or null if unavailable.
+   */
+  async syncBoot(serial: string): Promise<string | null> {
+    let bootId: string | null;
+    try {
+      bootId = await this.#readBootId(serial);
+    } catch {
+      return this.#bootIds.get(serial) ?? this.#pendingBootIds.get(serial) ?? null;
+    }
+    if (this.#injectors.has(serial)) {
+      const recorded = this.#bootIds.get(serial);
+      if (recorded !== undefined && recorded !== null && bootId !== recorded) {
+        await this.delete(serial);
+        if (bootId !== null) this.#pendingBootIds.set(serial, bootId);
+        return bootId;
+      }
+      if ((recorded === undefined || recorded === null) && bootId !== null) {
+        this.#bootIds.set(serial, bootId);
+      }
+    } else {
+      const pending = this.#pendingBootIds.get(serial);
+      if (pending !== undefined && pending !== null && bootId !== pending) {
+        const seq = ++this.#nextSeq;
+        this.#disposedSeq.set(serial, seq);
+        this.#committedSeq.set(serial, seq);
+      }
+      if (bootId !== null) this.#pendingBootIds.set(serial, bootId);
+      else this.#pendingBootIds.delete(serial);
+    }
+    return bootId;
+  }
+
+  /** Returns false when `serial`'s boot changed or disappeared, disposing its stale injector. */
+  async verifyBoot(serial: string): Promise<boolean> {
+    if (!this.#injectors.has(serial)) return false;
+    await this.syncBoot(serial);
+    return this.#injectors.has(serial);
+  }
+
+  /**
+   * Disposes any injector whose serial is absent from `onlineSerials`, unless its recorded host
+   * boot identity is still alive (an ADB-only disconnect while the emulator process keeps
+   * running — closing a paused stream would break injection until reboot, LLP 0026 Android rule 3).
+   */
+  async pruneOffline(onlineSerials: ReadonlySet<string>): Promise<void> {
+    const missing = [...this.#injectors.keys()].filter((serial) => !onlineSerials.has(serial));
+    if (missing.length === 0) return;
+    await Promise.all(
+      missing.map(async (serial) => {
+        const recorded = this.#bootIds.get(serial);
+        if (recorded !== undefined && recorded !== null) {
+          try {
+            const current = await this.#readBootId(serial);
+            if (current === recorded) return;
+          } catch {
+            return;
+          }
+        }
+        await this.delete(serial);
+      }),
+    );
   }
 
   get(serial: string): MicInjector {
@@ -469,6 +604,25 @@ export class MicInjectors {
     if (!injector) {
       injector = this.#create(serial);
       this.#injectors.set(serial, injector);
+      if (this.#pendingBootIds.has(serial)) {
+        this.#bootIds.set(serial, this.#pendingBootIds.get(serial) ?? null);
+        this.#pendingBootIds.delete(serial);
+      } else {
+        try {
+          const maybeBootId = this.#readBootId(serial);
+          if (typeof maybeBootId === "string" || maybeBootId === null) {
+            this.#bootIds.set(serial, maybeBootId);
+          } else {
+            void maybeBootId
+              .then((resolved) => {
+                if (this.#injectors.get(serial) === injector && !this.#bootIds.has(serial)) {
+                  this.#bootIds.set(serial, resolved);
+                }
+              })
+              .catch(() => {});
+          }
+        } catch {}
+      }
     }
     return injector;
   }
@@ -487,10 +641,16 @@ export class MicInjectors {
   }
 
   /**
-   * Removes and disposes a serial's injector. Call it after its emulator stops, so a new
+   * Removes and disposes a serial's injector and invalidates pending operations for `serial`,
+   * even when no injector exists yet. Call it when its emulator stops or changes boot, so a new
    * emulator that gets the same serial does not record the old audio.
    */
   async delete(serial: string): Promise<void> {
+    const seq = ++this.#nextSeq;
+    this.#disposedSeq.set(serial, seq);
+    this.#committedSeq.set(serial, seq);
+    this.#bootIds.delete(serial);
+    this.#pendingBootIds.delete(serial);
     const injector = this.#injectors.get(serial);
     if (!injector) return;
     this.#injectors.delete(serial);
@@ -498,6 +658,9 @@ export class MicInjectors {
   }
 
   async disposeAll(): Promise<void> {
+    this.#disposedAllSeq = ++this.#nextSeq;
+    this.#bootIds.clear();
+    this.#pendingBootIds.clear();
     const injectors = [...this.#injectors.values()];
     this.#injectors.clear();
     await Promise.all(injectors.map((injector) => injector.dispose()));

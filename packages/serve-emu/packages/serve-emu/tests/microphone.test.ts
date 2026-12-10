@@ -131,7 +131,115 @@ describe("handleMicrophoneRequest", () => {
     expect((await call(injectors, "POST", "/api/microphone")).status).toBe(405);
     expect((await call(injectors, "GET", "/api/microphone/audio")).status).toBe(405);
   });
+
+  test("discards an older delayed upload superseded by DELETE or a newer POST", async () => {
+    const injectors = quietInjectors();
+    const deferred = () => {
+      let started!: () => void;
+      let release!: (pcm: Buffer) => void;
+      const onStart = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const decode = () => {
+        started();
+        return new Promise<Buffer>((resolve) => {
+          release = resolve;
+        });
+      };
+      return { onStart, decode, release: (pcm: Buffer) => release(pcm) };
+    };
+
+    const first = deferred();
+    const firstUpload = call(injectors, "POST", "/api/microphone/audio?label=old&loop=true", {
+      body: new Uint8Array([1, 2]),
+      decode: first.decode,
+    });
+    await first.onStart;
+
+    const del = await call(injectors, "DELETE", "/api/microphone/audio");
+    expect(del.status).toBe(200);
+    first.release(Buffer.alloc(16, 1));
+    const oldRes = await firstUpload;
+    expect(oldRes.status).toBe(409);
+    expect(injectors.status(SERIAL).source).toEqual({ kind: "silence" });
+
+    // A slow older POST cannot overwrite a faster newer POST, either.
+    const slow = deferred();
+    const slowUpload = call(injectors, "POST", "/api/microphone/audio?label=slow", {
+      body: new Uint8Array([1, 2]),
+      decode: slow.decode,
+    });
+    await slow.onStart;
+    const fastUpload = await call(injectors, "POST", "/api/microphone/audio?label=fast", {
+      body: new Uint8Array([3, 4]),
+      decode: async () => Buffer.alloc(32, 2),
+    });
+    expect(fastUpload.status).toBe(200);
+    slow.release(Buffer.alloc(16, 1));
+    expect((await slowUpload).status).toBe(409);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "fast" });
+
+    // A failed newer POST (400) does not cancel an older valid upload.
+    const valid = deferred();
+    const validUpload = call(injectors, "POST", "/api/microphone/audio?label=valid", {
+      body: new Uint8Array([1, 2]),
+      decode: valid.decode,
+    });
+    await valid.onStart;
+    const invalidUpload = await call(injectors, "POST", "/api/microphone/audio?label=bad", {
+      body: new Uint8Array([1, 2]),
+      decode: async () => {
+        throw new MicAudioError("corrupt");
+      },
+    });
+    expect(invalidUpload.status).toBe(400);
+    valid.release(Buffer.alloc(16, 3));
+    expect((await validUpload).status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "valid" });
+    await injectors.disposeAll();
+  });
+
+  test("clears loaded audio when emulator boot identity changes on the same serial", async () => {
+    let bootId: string | null = "pid_100.ini:1000:8554";
+    const injectors = new MicInjectors({
+      create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      readBootId: () => bootId,
+    });
+    const uploaded = await call(injectors, "POST", "/api/microphone/audio?label=clip&loop=true", {
+      body: new Uint8Array([1, 2]),
+      decode: async () => Buffer.alloc(32, 1),
+    });
+    expect(uploaded.status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "clip" });
+
+    // New emulator boot takes over the same serial.
+    bootId = "pid_200.ini:2000:8554";
+    const status = await call(injectors, "GET", "/api/microphone");
+    expect(status.status).toBe(200);
+    expect(parseMicrophoneStatusResponse(await status.json()).microphone).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    await injectors.disposeAll();
+  });
 });
+
+function pcmWav(pcm: Buffer): Buffer {
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVEfmt ", 8, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(44_100, 24);
+  header.writeUInt32LE(44_100 * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
 
 describe("middleware microphone routes", () => {
   test("serve the microphone without starting a stream session", async () => {
@@ -162,6 +270,207 @@ describe("middleware microphone routes", () => {
     );
     expect(bad!.status).toBe(400);
     expect(created).toEqual([]);
+    await router.stopAll();
+  });
+
+  test("rejects pending uploads held across /api/avds/stop and router.stopAll()", async () => {
+    const buildStreamingWav = () => {
+      let releaseChunk!: () => void;
+      const bodyReady = new Promise<void>((resolve) => {
+        releaseChunk = resolve;
+      });
+      const wavBytes = pcmWav(Buffer.alloc(16, 1));
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(wavBytes.subarray(0, 12));
+          await bodyReady;
+          controller.enqueue(wavBytes.subarray(12));
+          controller.close();
+        },
+      });
+      return { stream, releaseChunk };
+    };
+
+    // Case 1: /api/avds/stop while POST body is still uploading.
+    {
+      const devices: Device[] = [{ serial: SERIAL, state: "device" }];
+      const injectors = quietInjectors();
+      const router = createRouter(
+        {},
+        {
+          micInjectors: injectors,
+          listDevices: async () => devices,
+          listAllDevices: async () => devices,
+          stopEmulator: async () => {
+            devices.length = 0;
+          },
+        },
+      );
+      const { stream, releaseChunk } = buildStreamingWav();
+      const pendingUpload = router.handleRequest(
+        new Request(`http://router.test/api/microphone/audio?device=${SERIAL}&label=stale`, {
+          method: "POST",
+          body: stream,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      const stopRes = await router.handleRequest(
+        new Request("http://router.test/api/avds/stop", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ serial: SERIAL }),
+        }),
+      );
+      expect(stopRes!.status).toBe(200);
+      releaseChunk();
+      const uploadRes = await pendingUpload;
+      expect(uploadRes!.status).toBe(409);
+      expect(injectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
+      });
+      await router.stopAll();
+    }
+
+    // Case 2: router.stopAll() while POST body is still uploading.
+    {
+      const devices: Device[] = [{ serial: SERIAL, state: "device" }];
+      const injectors = quietInjectors();
+      const router = createRouter(
+        {},
+        {
+          micInjectors: injectors,
+          listDevices: async () => devices,
+          listAllDevices: async () => devices,
+        },
+      );
+      const { stream, releaseChunk } = buildStreamingWav();
+      const pendingUpload = router.handleRequest(
+        new Request(`http://router.test/api/microphone/audio?device=${SERIAL}&label=stale`, {
+          method: "POST",
+          body: stream,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      await router.stopAll();
+      releaseChunk();
+      const uploadRes = await pendingUpload;
+      expect(uploadRes!.status).toBe(409);
+      expect(injectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
+      });
+    }
+  });
+
+  test("disposes loaded microphone state when a device disconnects and reconnects on the same serial", async () => {
+    let devices: Device[] = [{ serial: SERIAL, state: "device" }];
+    const injectors = quietInjectors();
+    const router = createRouter(
+      {},
+      {
+        micInjectors: injectors,
+        listDevices: async () => devices,
+        listAllDevices: async () => devices,
+      },
+    );
+    const uploaded = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?label=tone&loop=true", {
+        method: "POST",
+        body: new Uint8Array(pcmWav(Buffer.alloc(16, 1))),
+      }),
+    );
+    expect(uploaded!.status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "tone" });
+
+    // Emulator disappears, router observes it offline, then a new boot returns on the same serial.
+    devices = [];
+    const offline = await router.handleRequest(new Request("http://router.test/api/devices"));
+    expect(offline!.status).toBe(200);
+    devices = [{ serial: SERIAL, state: "device" }];
+    const after = await router.handleRequest(new Request("http://router.test/api/microphone"));
+    expect(after!.status).toBe(200);
+    expect(parseMicrophoneStatusResponse(await after!.json()).microphone).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    await router.stopAll();
+  });
+
+  test("keeps a paused microphone stream open across an ADB offline-to-online glitch on the same boot", async () => {
+    let devices: Device[] = [{ serial: SERIAL, state: "device" }];
+    let bootId: string | null = "pid_500.ini:1000:8554";
+    let recording = true;
+    let streamEnded = false;
+    const injectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          openAfterRecordingMs: 0,
+          isRecording: async () => recording,
+          openStream: async () => ({
+            done: new Promise<void>(() => {}),
+            write: async () => {},
+            end: async () => {
+              streamEnded = true;
+            },
+          }),
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+    const router = createRouter(
+      {},
+      {
+        micInjectors: injectors,
+        listDevices: async () => devices.filter((d) => d.state === "device"),
+        listAllDevices: async () => devices,
+      },
+    );
+
+    const uploaded = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?label=tone&loop=true", {
+        method: "POST",
+        body: new Uint8Array(pcmWav(Buffer.alloc(16, 1))),
+      }),
+    );
+    expect(uploaded!.status).toBe(200);
+    // Let the stream open, then pause between recordings (LLP 0026 Android rule 3).
+    await new Promise((r) => setTimeout(r, 50));
+    expect(injectors.status(SERIAL).stream).toBe("streaming");
+    recording = false;
+    await new Promise((r) => setTimeout(r, 320));
+    expect(injectors.status(SERIAL).stream).toBe("paused");
+
+    // ADB temporarily reports the live emulator offline, but the host emulator process is unchanged.
+    devices = [{ serial: SERIAL, state: "offline" }];
+    const offlineList = await router.handleRequest(new Request("http://router.test/api/devices"));
+    expect(offlineList!.status).toBe(200);
+    expect(streamEnded).toBe(false);
+    expect(injectors.status(SERIAL)).toMatchObject({
+      stream: "paused",
+      source: { kind: "audio", label: "tone" },
+    });
+
+    // ADB reconnects: the paused stream and clip are still intact.
+    devices = [{ serial: SERIAL, state: "device" }];
+    const onlineStatus = await router.handleRequest(
+      new Request("http://router.test/api/microphone"),
+    );
+    expect(parseMicrophoneStatusResponse(await onlineStatus!.json()).microphone).toMatchObject({
+      stream: "paused",
+      source: { kind: "audio", label: "tone" },
+    });
+    expect(streamEnded).toBe(false);
+
+    // Once the emulator process actually exits (boot identity disappears), disposal happens.
+    devices = [];
+    bootId = null;
+    await router.handleRequest(new Request("http://router.test/api/devices"));
+    expect(streamEnded).toBe(true);
+    expect(injectors.status(SERIAL)).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
     await router.stopAll();
   });
 });

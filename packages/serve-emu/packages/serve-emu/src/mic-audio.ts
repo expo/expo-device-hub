@@ -26,6 +26,9 @@ const MAX_MIC_AUDIO_FILE_BYTES = 200 * 1024 * 1024;
 const CONVERT_TIMEOUT_MS = 60_000;
 /** ffmpeg runs with `-loglevel error`, so its stderr is short. */
 const MAX_FFMPEG_STDERR_BYTES = 64 * 1024;
+/** Room for WAV headers and metadata chunks around MAX_MIC_AUDIO_SECONDS of PCM. */
+const MAX_AFCONVERT_WAV_HEADER_BYTES = 64 * 1024;
+const AFCONVERT_SIZE_POLL_MS = 100;
 
 /**
  * The ffmpeg demuxers that may read an audio file. An upload can be any bytes, and ffmpeg
@@ -324,17 +327,44 @@ async function convertWithTool(
   if ((dependencies.platform ?? process.platform) === "darwin") {
     const directory = await mkdtemp(join(tmpdir(), "serve-emu-mic-"));
     const output = join(directory, "converted.wav");
+    const maxWavBytes = maxPcmBytes + MAX_AFCONVERT_WAV_HEADER_BYTES;
+    const convertAbort = new AbortController();
+    const convertSignal = signal
+      ? AbortSignal.any([signal, convertAbort.signal])
+      : convertAbort.signal;
+    let oversized = false;
+    const poll = setInterval(() => {
+      void stat(output)
+        .then((info) => {
+          if (info.size > maxWavBytes) {
+            oversized = true;
+            convertAbort.abort(
+              new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`),
+            );
+          }
+        })
+        .catch(() => {});
+    }, AFCONVERT_SIZE_POLL_MS);
     try {
       const result = await runExec(
         "afconvert",
         ["-f", "WAVE", "-d", `LEI16@${MIC_FORMAT.samplingRate}`, "-c", "1", path, output],
-        { timeout: CONVERT_TIMEOUT_MS, signal, lane: "background" },
+        { timeout: CONVERT_TIMEOUT_MS, signal: convertSignal, lane: "background" },
       );
-      if (result.status === 0 && !result.error) return decodeWav(await readFile(output));
+      clearInterval(poll);
+      if (oversized) throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
+      if (result.status === 0 && !result.error) {
+        const outInfo = await stat(output);
+        if (outInfo.size > maxWavBytes) {
+          throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
+        }
+        return decodeWav(await readFile(output));
+      }
       failures.push(
         `afconvert: ${result.error?.message || result.stderr.trim() || `exit status ${result.status}`}`,
       );
     } finally {
+      clearInterval(poll);
       await rm(output, { force: true });
       await rmdir(directory).catch(() => {});
     }

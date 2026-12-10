@@ -69,6 +69,8 @@ function stopMicrophoneAudio(injectors: MicInjectors, serial: string): Microphon
 export type MicrophoneRequestContext = {
   serial: string;
   injectors: MicInjectors;
+  /** Optional operation id captured before async serial resolution, for strict ordering. */
+  operationId?: number;
   /** Runs before a change, so a host can refuse a request for a device session that ended. */
   beforeMutation?: () => void;
   errorResponse?: (error: unknown) => Response;
@@ -117,21 +119,35 @@ export async function handleMicrophoneRequest(
 
   if (url.pathname === "/api/microphone") {
     if (request.method !== "GET") return methodNotAllowed();
+    await injectors.syncBoot(serial);
     return respond(injectors.status(serial));
   }
   if (request.method !== "POST" && request.method !== "DELETE") return methodNotAllowed();
 
+  const operationId = context.operationId ?? injectors.beginOperation();
   try {
     if (request.method === "DELETE") {
+      await injectors.syncBoot(serial);
       context.beforeMutation?.();
+      if (!injectors.commitOperation(serial, operationId)) {
+        throw new MicrophoneInputError("microphone request was superseded", 409);
+      }
       return respond(stopMicrophoneAudio(injectors, serial));
     }
     const options = parseMicrophonePlayOptions(url.searchParams);
     assertMicrophoneSupported(serial);
+    const initialBootId = await injectors.syncBoot(serial);
     const bytes = await readBodyLimited(request, MAX_MIC_AUDIO_UPLOAD_BYTES);
     const decode = context.decode ?? ((audio, signal) => decodeMicAudio(audio, signal));
     const pcm = await decode(bytes, request.signal);
+    const currentBootId = await injectors.syncBoot(serial);
+    if (initialBootId !== null && currentBootId !== initialBootId) {
+      throw new MicrophoneInputError("emulator restarted during audio upload", 409);
+    }
     context.beforeMutation?.();
+    if (!injectors.commitOperation(serial, operationId)) {
+      throw new MicrophoneInputError("microphone request was superseded", 409);
+    }
     return respond(playMicrophoneAudio(injectors, serial, pcm, options));
   } catch (error) {
     return errorResponse(error);
