@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 
-import { detectMediaKind, resolveSourceArg } from "../camera-media";
+import { detectMediaKind, resolveSourceArg } from "../capabilities/camera/media";
 
 let dir: string;
 

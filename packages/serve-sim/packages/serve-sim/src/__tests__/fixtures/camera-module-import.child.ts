@@ -16,12 +16,16 @@ const entries = readdirSync(stateDir());
 const camera = await import("../../capabilities/camera");
 const helper = await import("../../capabilities/camera/helper");
 const assets = await import("../../capabilities/camera/assets");
+const frames = await import("../../capabilities/camera/frames");
+const media = await import("../../capabilities/camera/media");
 const capabilities = await import("../../capabilities");
 
 assert.equal(camera.readCameraStatus, helper.readCameraStatus);
 assert.equal(camera.sendCameraHelperCommand, helper.sendCameraHelperCommand);
 assert.equal(camera.locateCameraHelper, assets.locateCameraHelper);
 assert.equal(camera.buildCameraHelper, assets.buildCameraHelper);
+assert.equal(camera.writeCameraFrame, frames.writeCameraFrame);
+assert.equal(camera.resolveSourceArg, media.resolveSourceArg);
 assert.deepEqual(capabilities.registeredCapabilities(), []);
 assert.deepEqual(
   events.map((event) => process.rawListeners(event)),

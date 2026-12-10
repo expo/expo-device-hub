@@ -111,8 +111,9 @@ Here `capabilities/network-capture` means network capture. Native screen/video c
 streaming and recording are separate subsystems and stay outside this module
 [confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/network-capture/runtime.ts`, `src/native.ts`].
 
-Camera's helper control and native asset lookup live in `capabilities/camera/`.
-The host uses the module entry point for helper operations. The helper reads
+Camera's helper control, native asset lookup, media detection and frame relay
+live in `capabilities/camera/`. The host uses the module entry point for Camera
+operations and owns CLI parsing, WebSocket authentication and the preview UI. The helper reads
 state paths directly and asset lookup uses the shared source, bundle and compiled
 executable anchor. The Camera runtime composes those leaves. Its session ownership,
 feed and startup policy remain as documented in [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md)

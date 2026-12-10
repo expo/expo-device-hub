@@ -13,7 +13,7 @@ import {
   MAX_CAMERA_FRAME_BYTES,
   ownsCameraFrameStream,
   writeCameraFrame,
-} from "../camera-frames";
+} from "../capabilities/camera/frames";
 
 const owners: symbol[] = [];
 const servers: net.Server[] = [];

@@ -1,7 +1,7 @@
 import { existsSync } from "fs";
 import net from "net";
 
-import { cameraHelperSocketFile } from "./capabilities/camera/helper";
+import { cameraHelperSocketFile } from "./helper";
 
 const HANDSHAKE_TIMEOUT_MS = 3_000;
 const IDLE_TIMEOUT_MS = 10_000;

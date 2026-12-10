@@ -19,7 +19,7 @@ import {
   writeCameraFrame,
   closeCameraFrameStreams,
   claimCameraFrameStream,
-} from "../camera-frames";
+} from "../capabilities/camera/frames";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { useTempStateDir, writeBmp } from "./helpers";
 

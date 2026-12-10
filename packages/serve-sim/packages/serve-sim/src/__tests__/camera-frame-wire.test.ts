@@ -6,7 +6,7 @@ import {
   applyCameraActionResult,
   closeCameraFrameStreams,
   ownsCameraFrameStream,
-} from "../camera-frames";
+} from "../capabilities/camera/frames";
 import { simMiddleware } from "../middleware";
 import { servePreview } from "../runtime";
 import { EXEC_WS_MAX_MESSAGE_BYTES, MAX_CAMERA_WS_FRAME_BYTES } from "../socket/control-utils";
