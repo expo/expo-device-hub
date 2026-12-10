@@ -19,6 +19,7 @@ for (const test of [
   "lag-tail",
   "nvidia-transform",
   "nvidia-probe",
+  "nvidia-context",
 ]) {
   await $`${compiler} -std=c++17 -O2 -Wall -Wextra -pthread tests/${test}.test.cpp -o build/${test}-test`;
   runTest(`./build/${test}-test`);

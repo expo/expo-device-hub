@@ -5,6 +5,7 @@
 #include "frame-source.h"
 #include "protocol.h"
 #include "nvidia-probe.h"
+#include "nvidia-context.h"
 #include "nvidia-ptx.h"
 #include <dlfcn.h>
 #include <algorithm>
@@ -237,18 +238,8 @@ class NvidiaSource final : public FrameSource {
           info->height != g_.colorBufferHeight(retained.get()) || !info->texture ||
           info->width < 2 || info->height < 2 || info->width > kMaxEdge || info->height > kMaxEdge)
         incompatible("invalid renderer GL image dimensions");
-      if (!context_) {
-        void* display = g_.getDisplay(fb);
-        void* context = nullptr;
-        void* surface = nullptr;
-        g_.createSharedTrivialContext(fb, &context, &surface);
-        if (!display || !context || !surface)
-          throw std::runtime_error("cannot create shared renderer context");
-        display_ = display;
-        context_ = context;
-        surface_ = surface;
-      }
-      RendererContext renderer(g_, display_, surface_, context_);
+      if (!sharedContext_.context) sharedContext_ = createSharedRendererContext(g_, fb);
+      RendererContext renderer(g_, sharedContext_.display, sharedContext_.surface, sharedContext_.context);
       unsigned texture = g_.getGlobalTexName(info->texture);
       if (!texture) throw std::runtime_error("renderer texture has no native GL name");
       if (!pool_ || width_ != int(info->width) || height_ != int(info->height)) {
@@ -291,9 +282,7 @@ class NvidiaSource final : public FrameSource {
   std::shared_ptr<Device> device_;
   AVBufferRef* pool_ = nullptr;
   int width_ = 0, height_ = 0;
-  void* context_ = nullptr;
-  void* surface_ = nullptr;
-  void* display_ = nullptr;
+  SharedRendererContext sharedContext_;
 };
 
 // @ref LLP 0021#nvidia-transform — per-role CUDA transforms and NVENC sessions

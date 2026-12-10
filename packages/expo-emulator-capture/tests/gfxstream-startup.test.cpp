@@ -14,6 +14,7 @@ static int earlyDispatchLookups = 0;
 static bool missingEglTable = false;
 static bool missingColorBufferAccessor = false;
 static bool missingDisplayBorrower = false;
+static bool missingCleanup = false;
 static void* eglDispatch[20];
 
 static void unused() {}
@@ -45,7 +46,9 @@ GumAddress gum_module_find_export_by_name(GumModule*, const char* name) {
     return reinterpret_cast<GumAddress>(&glesProc);
   return reinterpret_cast<GumAddress>(&unused);
 }
-GumAddress gum_module_find_symbol_by_name(GumModule*, const char*) {
+GumAddress gum_module_find_symbol_by_name(GumModule*, const char* name) {
+  if (missingCleanup && (strstr(name, "eglDestroyContext") || strstr(name, "eglDestroySurface")))
+    return 0;
   return missingOptional ? 0 : reinterpret_cast<GumAddress>(&unused);
 }
 GumModule* gum_process_find_module_by_name(const char*) { return &module; }
@@ -79,6 +82,23 @@ int main() {
          std::string::npos);
   missingDisplayBorrower = false;
   missingColorBufferAccessor = false;
+
+  // Stripped builds need both cleanup operations, including when only cleanup
+  // is missing from an otherwise complete local dispatch.
+  missingCleanup = true;
+  Gfxstream cleanupFallback;
+  assert(resolveGfxstream(&module, cleanupFallback).empty());
+  assert(cleanupFallback.eglDestroyContext && cleanupFallback.eglDestroySurface);
+  missingCleanup = false;
+  for (int slot : {10, 15}) {
+    missingOptional = true;
+    eglDispatch[slot] = nullptr;
+    Gfxstream noCleanup;
+    assert(resolveGfxstream(&module, noCleanup).find("NVIDIA capture needs") != std::string::npos);
+    assert(!noCleanup.nvidiaEntryPointsAvailable());
+    eglDispatch[slot] = reinterpret_cast<void*>(&unused);
+  }
+  missingOptional = false;
 #endif
 
   // A renderer that really lacks the optional symbols still supports CPU fallback.

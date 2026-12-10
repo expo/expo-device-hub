@@ -88,6 +88,8 @@ struct Gfxstream {
   void* (*eglGetCurrentContext)() = nullptr;
   void* (*eglGetCurrentDisplay)() = nullptr;
   void* (*eglGetCurrentSurface)(int which) = nullptr;
+  unsigned (*eglDestroyContext)(void* display, void* context) = nullptr;
+  unsigned (*eglDestroySurface)(void* display, void* surface) = nullptr;
   unsigned (*getGlobalTexName)(unsigned localName) = nullptr;
 
   bool gpuEntryPointsAvailable() const {
@@ -98,7 +100,8 @@ struct Gfxstream {
 #endif
   }
   bool nvidiaEntryPointsAvailable() const {
-    return gpuContextEntryPointsAvailable() && borrowColorBufferForDisplay;
+    return gpuContextEntryPointsAvailable() && borrowColorBufferForDisplay &&
+           eglDestroyContext && eglDestroySurface;
   }
   bool gpuContextEntryPointsAvailable() const {
     return eglMakeCurrent && eglGetCurrentContext && eglGetCurrentDisplay &&

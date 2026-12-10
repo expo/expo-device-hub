@@ -135,12 +135,16 @@ std::string resolveGfxstream(GumModule* module, Gfxstream& g) {
   resolve(module, "_ZN10translator3egl20eglGetCurrentDisplayEv", g.eglGetCurrentDisplay, true);
   resolve(module, "_ZN10translator3egl20eglGetCurrentSurfaceEi", g.eglGetCurrentSurface, true);
 #if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+  resolve(module, "_ZN10translator3egl17eglDestroyContextEPvS1_", g.eglDestroyContext, true);
+  resolve(module, "_ZN10translator3egl17eglDestroySurfaceEPvS1_", g.eglDestroySurface, true);
   // @ref LLP 0021#nvidia-capture — stripped Linux binaries export the RenderEGL dispatch table
-  // PR #107 used these RenderEGL_functions.h slots; never guess private object offsets.
+  // RenderEGL_functions.h (gfxstream 29c3f281) defines these dispatch slots.
   if (!g.eglMakeCurrent || !g.eglGetCurrentContext || !g.eglGetCurrentDisplay ||
-      !g.eglGetCurrentSurface) {
+      !g.eglGetCurrentSurface || !g.eglDestroyContext || !g.eglDestroySurface) {
     void** egl = nullptr;
     if (resolve(module, "_ZN9gfxstream4host2gl5s_eglE", egl)) {
+      g.eglDestroySurface = reinterpret_cast<decltype(g.eglDestroySurface)>(egl[10]);
+      g.eglDestroyContext = reinterpret_cast<decltype(g.eglDestroyContext)>(egl[15]);
       g.eglMakeCurrent = reinterpret_cast<decltype(g.eglMakeCurrent)>(egl[16]);
       g.eglGetCurrentContext = reinterpret_cast<decltype(g.eglGetCurrentContext)>(egl[17]);
       g.eglGetCurrentDisplay = reinterpret_cast<decltype(g.eglGetCurrentDisplay)>(egl[18]);
