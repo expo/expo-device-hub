@@ -1008,6 +1008,35 @@ test("automatic warmup skips an already running uninstrumented Simulator", async
   ).toEqual([["simctl", "list", "devices", "-j"]]);
 });
 
+test("automatic warmup leaves a stopped Simulator with an unavailable runtime unenrolled", async () => {
+  const { requiredEgressStartup } = await import("../../egress");
+  const log = join(state.dir, "orphan-unavailable-runtime");
+  await withShimsAsync(
+    { xcrun: bootShim(log, "own", undefined, { isAvailable: false }) },
+    async () => {
+      expect(
+        await requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true }),
+      ).toBeNull();
+    },
+  );
+  expect(readLaunchState(udid)).toBeNull();
+  expect(readdirSync(state.dir).filter((file) => file.startsWith("egress-"))).toEqual([]);
+  expect(
+    readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).args),
+  ).toEqual([["simctl", "list", "devices", "-j"]]);
+
+  await withShimsAsync(
+    { xcrun: bootShim(log, "own", undefined, { isAvailable: true }) },
+    async () => {
+      const boot = await requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true });
+      expect(boot).toEqual({ pid: 5678, startedAt: "1720000000:42" });
+    },
+  );
+});
+
 test("a stale Shutdown listing cannot turn a live enrollment into an automatic warmup", async () => {
   const { requiredEgressStartup } = await import("../../egress");
   const log = join(state.dir, "orphan-stale-shutdown");
@@ -1017,11 +1046,14 @@ test("a stale Shutdown listing cannot turn a live enrollment into an automatic w
   const guard = await checkResidentEgress(udid);
   const page = guard.env.SERVE_SIM_EGRESS_POLICY_FILE;
   const before = readFileSync(page);
-  await withShimsAsync({ xcrun: bootShim(log, "own", undefined, "Shutdown") }, async () => {
-    await expect(
-      requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true }),
-    ).rejects.toThrow("requires an explicit");
-  });
+  await withShimsAsync(
+    { xcrun: bootShim(log, "own", undefined, { state: "Shutdown" }) },
+    async () => {
+      await expect(
+        requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true }),
+      ).rejects.toThrow("requires an explicit");
+    },
+  );
   expect(readFileSync(page)).toEqual(before);
   await verifyResidentEgressPolicy(udid, "block");
 });
@@ -1194,14 +1226,14 @@ function bootShim(
   log: string,
   mode: "own" | "already-booted" | "replace" = "own",
   started = { pid: 5678, startedAt: "1720000000:42" },
-  listedState?: "Shutdown",
+  listing: { state?: "Shutdown"; isAvailable?: boolean } = {},
 ) {
   return `#!/usr/bin/env node
 const fs=require('fs'),args=process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args,insert:process.env.SIMCTL_CHILD_DYLD_INSERT_LIBRARIES,config:process.env.SIMCTL_CHILD_SERVE_SIM_CAPABILITIES_CONFIG})+'\\n');
 if(args[1]==='list' && args[2]==='devices' && args[3]==='-j') {
- const state = ${JSON.stringify(listedState ?? null)} ?? (JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)})) ? "Booted" : "Shutdown");
- console.log(JSON.stringify({devices:{fixture:[{udid:${JSON.stringify(udid)},state}]}}));
+ const state = ${JSON.stringify(listing.state ?? null)} ?? (JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)})) ? "Booted" : "Shutdown");
+ console.log(JSON.stringify({devices:{fixture:[{udid:${JSON.stringify(udid)},state,isAvailable:${JSON.stringify(listing.isAvailable)} }]}}));
 } else if(args[1]==='boot') {
  if(${JSON.stringify(mode)}==='already-booted') {console.error('Unable to boot device in current state: Booted');process.exit(1);}
  fs.writeFileSync(${JSON.stringify(bootFile)},JSON.stringify(${JSON.stringify(started)}));

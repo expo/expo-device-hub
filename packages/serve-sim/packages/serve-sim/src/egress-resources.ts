@@ -541,7 +541,7 @@ export async function startResidentEgress(
     if (onlyIfShutdown) {
       const packaged = join(capabilityLoaderDir(), "..", "egress-guard");
       if (artifacts.some((name) => !existsSync(packagedArtifact(packaged, name)))) return null;
-      if ((await getDeviceState(udid)) !== "Shutdown") return null;
+      if ((await getDeviceState(udid, { availableOnly: true })) !== "Shutdown") return null;
       assertActive();
     }
     const rollback = await prepareResidentEgressUnlocked(udid, policy);
