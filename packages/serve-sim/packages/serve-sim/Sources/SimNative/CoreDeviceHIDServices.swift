@@ -15,11 +15,16 @@ enum CoreDeviceHIDServices {
         for attempt in 0..<10 {
             var transport = "touch"
             do {
+                // A disposed injector's retry must not open the keyboard service,
+                // which starts guest delivery. Setup is never cancelled.
+                try Task.checkCancellation()
                 let digitizer = try await digitizer()
                 transport = "keyboard"
+                try Task.checkCancellation()
                 let keyboard = try await keyboard()
                 return (digitizer, keyboard)
             } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 if attempt == 9 {
                     if transport == "keyboard" {
                         throw NSError(domain: "HIDInjector", code: keyboardServiceUnavailable,

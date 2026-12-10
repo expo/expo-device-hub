@@ -387,8 +387,8 @@ export class NativeHid {
       },
       undefined,
     );
-    // A key down that reached no transport must not be recorded as held.
-    // A key up still resolves, so a held key is always released.
+    // A key down whose call reports keyboard input unavailable must not be
+    // recorded as held. A key up still resolves, so a held key is always released.
     if (type === "down" && available === false) return this.rejectUnavailableKeyboard("key");
   }
 
@@ -399,7 +399,7 @@ export class NativeHid {
     return Promise.resolve().then(async () => {
       const available = await this.handle.key(type, usage);
       this.noteKeyboard(available);
-      // The key reached no transport; its acknowledgement must not report success.
+      // Keyboard input is unavailable; the acknowledgement must not report success.
       if (available === false) throw new Error("Simulator keyboard input is unavailable");
     });
   }

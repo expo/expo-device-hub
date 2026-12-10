@@ -45,7 +45,7 @@ test("dispose works with an addon that cannot stop lookups", async () => {
   await expect(hid.dispose()).resolves.toBeUndefined();
 });
 
-test("a key that reached no transport fails its acknowledgement and disables later keys", async () => {
+test("a key whose call reports keys unavailable fails its acknowledgement and disables later keys", async () => {
   const keys: number[] = [];
   const { hid, changes } = hidWith({
     key: async (_type: string, usage: number) => {
@@ -64,7 +64,7 @@ test("a key that reached no transport fails its acknowledgement and disables lat
   }
 });
 
-test("a key down that reached no transport rejects, and its key up still resolves", async () => {
+test("a key down whose call reports keys unavailable rejects, and its key up still resolves", async () => {
   const { hid } = hidWith({ key: async () => false });
   const log = spyOn(console, "error").mockImplementation(() => {});
   try {
