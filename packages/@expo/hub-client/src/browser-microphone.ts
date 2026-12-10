@@ -635,6 +635,7 @@ export function startBrowserMicrophoneSession(
     try {
       media = await mediaDevices.getUserMedia({ audio: { echoCancellation: true }, video: false });
     } catch (error) {
+      if (ended) return;
       if (isPermissionRefusal(error) && shouldAskFrameForMicrophone(environment)) {
         requestFrameMicrophonePermission(environment);
         return fail(REFUSED_IN_FRAME);
