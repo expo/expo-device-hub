@@ -2406,13 +2406,12 @@ Examples:
     let defaultEgressBoot: SimulatorBootIdentity | undefined;
     let warmDevices: string[] = [];
     const defaultsInitialized = new Set<string>();
+    const startsApp = Boolean(installAppPath || bundleId);
+    const warmsSingleDevice = opts.orphan && devices.length === 1 && !isStreamHelper && !startsApp;
+    const defaultWarmup = warmsSingleDevice && egressPolicy === undefined;
     // A preview with no app startup or capture; those keep arming and defaults separate.
     const plainPreview =
-      !isStreamHelper &&
-      opts.preview !== false &&
-      !opts.networkCapture &&
-      !installAppPath &&
-      !bundleId;
+      !isStreamHelper && opts.preview !== false && !opts.networkCapture && !startsApp;
     const combineInitialDefaults = plainPreview && canPublishDefaultsWithLoader(capabilities);
     let captureStopping: Promise<void> | null = null;
     const stopNetworkCapture = (): Promise<void> => {
@@ -2429,20 +2428,11 @@ Examples:
           `[startup] ${JSON.stringify({ phase: "cli", version: program.version() })}\n`,
         );
         targets = await timeStartup("device-resolution", () => resolveTargetDevices(devices));
-        // Check the full request before the orphan path separates background devices.
-        const defaultWarmup =
-          opts.orphan &&
-          !isStreamHelper &&
-          devices.length === 1 &&
-          targets.length === 1 &&
-          egressPolicy === undefined &&
-          !installAppPath &&
-          !bundleId;
         if (egressPolicy !== undefined || defaultWarmup)
           targets = targets.map((udid) => udid.toUpperCase());
         if (opts.orphan) {
           targets = [...new Set(targets)];
-          if (targets.length > 1 && (installAppPath || bundleId))
+          if (targets.length > 1 && startsApp)
             throw new Error(
               "Multiple orphan devices cannot be combined with app startup flags; start the app after adoption.",
             );
