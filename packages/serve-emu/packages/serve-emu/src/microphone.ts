@@ -190,10 +190,17 @@ export async function handleMicrophoneRequest(
   }
   if (url.pathname === "/api/microphone/replay") {
     if (request.method !== "POST") return methodNotAllowed();
+    const operationId = context.operationId ?? injectors.beginOperation();
     try {
       const options = parseMicrophoneReplayOptions(url.searchParams);
+      await injectors.syncBoot(serial);
       context.beforeMutation?.();
-      return respond(replayMicrophoneAudio(injectors, serial, options));
+      if (!injectors.isOperationCurrent(serial, operationId)) {
+        throw new MicrophoneInputError("microphone request was superseded", 409);
+      }
+      const status = replayMicrophoneAudio(injectors, serial, options);
+      injectors.commitOperation(serial, operationId);
+      return respond(status);
     } catch (error) {
       return errorResponse(error);
     }
@@ -214,8 +221,14 @@ export async function handleMicrophoneRequest(
     }
     if (request.method === "PATCH") {
       const { loop } = parseMicrophoneLoopOption(url.searchParams);
+      await injectors.syncBoot(serial);
       context.beforeMutation?.();
-      return respond(setMicrophoneLoop(injectors, serial, loop));
+      if (!injectors.isOperationCurrent(serial, operationId)) {
+        throw new MicrophoneInputError("microphone request was superseded", 409);
+      }
+      const status = setMicrophoneLoop(injectors, serial, loop);
+      injectors.commitOperation(serial, operationId);
+      return respond(status);
     }
     const options = parseMicrophonePlayOptions(url.searchParams);
     assertMicrophoneSupported(serial);
