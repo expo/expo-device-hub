@@ -823,8 +823,8 @@ when another process enabled the helper. `keychain: "unmanaged"` leaves setup to
 its owner. Open the app or pass `relaunch: true` for a write. Controls require a
 helper reply for writes and deletes. If the helper does not answer, Controls
 withdraw any unclaimed request and return an error. If the helper claimed the
-request before losing its reply, verify the result in the app before retrying.
-The local CLI can queue writes separately.
+request before losing its reply, verify the result in the app before retrying. The
+local CLI can queue eligible writes in memory through its serving process.
 
 A failed key sets a nonzero `exitCode` and keeps per-key results in `stdout`.
 Other action failures return an explanatory `stderr` [observed: `prepare` in

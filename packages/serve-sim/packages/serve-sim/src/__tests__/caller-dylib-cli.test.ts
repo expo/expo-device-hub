@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { writeLaunchState } from "../launch-state";
+import { startKeychainSessionQueue } from "../keychain-session-queue";
 import { freePortAsync, useTempStateDir, withShimsAsync } from "./helpers";
 
 function expectStartupDiagnostics(stderr: string) {
@@ -115,47 +116,23 @@ exit 1
   20_000,
 );
 
-test.each([
-  {
-    verb: "delete",
-    format: "expo-secure-store",
-    input: "token",
-    options: ["--service", "auth"],
-    queued: false,
-  },
-  { verb: "delete", format: "react-native-keychain", input: "token", options: [], queued: false },
-  {
-    verb: "delete",
-    format: "generic-password",
-    input: "token",
-    options: ["--service", "auth"],
-    queued: true,
-  },
-  {
-    verb: "set",
-    format: "react-native-keychain",
-    input: "token=synthetic",
-    options: [],
-    queued: false,
-  },
-  { verb: "set", format: "expo-secure-store", input: "token=synthetic", options: [], queued: true },
-  {
-    verb: "set",
-    format: "keychain-swift",
-    input: "token=synthetic",
-    options: ["--key-prefix", "qa_"],
-    queued: false,
-  },
-  {
-    verb: "delete",
-    format: "keychain-swift",
-    input: "token",
-    options: ["--key-prefix", "qa_"],
-    queued: false,
-  },
-])(
-  "Keychain CLI handles an unanswered $format $verb (queued: $queued)",
-  async ({ verb, format, input, options, queued }) => {
+test.each(
+  [
+    { format: "expo-secure-store", options: [] },
+    { format: "generic-password", options: ["--service", "auth"] },
+    { format: "keychain-access", options: [] },
+    { format: "react-native-keychain", options: [] },
+    { format: "keychain-swift", options: ["--key-prefix", "qa_"] },
+  ].flatMap((target) =>
+    (["set", "delete"] as const).map((verb) => ({
+      ...target,
+      verb,
+      input: verb === "set" ? "token=synthetic" : "token",
+    })),
+  ),
+)(
+  "Keychain CLI refuses a closed-app $format $verb without writing a request",
+  async ({ verb, format, input, options }) => {
     const state = useTempStateDir();
     const bundleId = "dev.example.fixture";
     const container = join(state.dir, "app");
@@ -194,21 +171,10 @@ esac
             ],
             { env: { ...process.env, SERVE_SIM_TEST_APP_CONTAINER: container }, timeout: 10_000 },
           );
-          if (queued) {
-            expect(result.exitCode).toBe(0);
-            expect(JSON.parse(result.stdout.toString())).toEqual({
-              udid: UDID,
-              bundleId,
-              applied: false,
-            });
-            expect(readdirSync(requests)).toHaveLength(1);
-          } else {
-            expect(result.exitCode).toBe(1);
-            expect(result.stdout.toString()).toBe("");
-            expect(result.stderr.toString()).toContain(`the ${verb} was withdrawn`);
-            expect(result.stderr.toString()).toContain("pass --relaunch");
-            expect(existsSync(requests)).toBe(false);
-          }
+          expect(result.exitCode).toBe(1);
+          expect(result.stdout.toString()).toBe("");
+          expect(result.stderr.toString()).toContain("--relaunch");
+          expect(existsSync(requests)).toBe(false);
         },
       );
     } finally {
@@ -217,6 +183,142 @@ esac
   },
   25_000,
 );
+
+test("the built CLI queues writes in order and a replacement session starts empty", async () => {
+  const state = useTempStateDir();
+  const container = join(state.dir, "app");
+  const bundleId = "dev.example.fixture";
+  const token = "synthetic-queued-token";
+  let currentContainer: string | null = container;
+  const applied: string[] = [];
+  let appOpen = false;
+  let lastSubmitted: string | undefined;
+  const start = () =>
+    startKeychainSessionQueue(
+      UDID,
+      () => true,
+      async () => currentContainer,
+      async (_bundleId, _container, operations) => {
+        const last = operations.at(-1);
+        if (last?.op === "set") lastSubmitted = Buffer.from(last.data, "base64").toString();
+        if (!appOpen) return { applied: false };
+        for (const operation of operations) {
+          if (operation.op === "set")
+            applied.push(Buffer.from(operation.data, "base64").toString());
+        }
+        return { applied: true, results: operations.map(() => ({ status: 0 })) };
+      },
+    );
+  let owner = await start();
+  owner.activate();
+  try {
+    writeLaunchState(UDID, {
+      launchArgs: [],
+      capabilities: { keychain: { ...keychainCapability, ownerPid: process.pid } },
+    });
+    function startSet(value: string, { wait = false }: { wait?: boolean } = {}) {
+      const cli = Bun.spawn(
+        [
+          "node",
+          entrypoint,
+          "keychain",
+          "set",
+          bundleId,
+          "-d",
+          UDID,
+          "--json",
+          "--from-file",
+          "-",
+          ...(wait ? [] : ["--no-wait"]),
+        ],
+        {
+          env: { ...process.env },
+          stdin: new Blob([JSON.stringify({ token: value })]),
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const result = Promise.all([
+        cli.exited,
+        new Response(cli.stdout).text(),
+        new Response(cli.stderr).text(),
+      ]);
+      return { cli, result };
+    }
+    async function readSet({ result }: ReturnType<typeof startSet>) {
+      const [exit, out, err] = await result;
+      if (exit !== 0) throw new Error(err);
+      return JSON.parse(out);
+    }
+    const set = (value: string) => readSet(startSet(value));
+    async function waitForSubmission(value: string) {
+      const deadline = Date.now() + 3000;
+      while (lastSubmitted !== value && Date.now() < deadline) await Bun.sleep(25);
+      expect(lastSubmitted).toBe(value);
+    }
+    expect(await set(token)).toMatchObject({ applied: false });
+    expect(existsSync(join(container, "tmp", "serve-sim-keychain"))).toBe(false);
+    for (const file of readdirSync(state.dir)) {
+      const content = readFileSync(join(state.dir, file), "utf8");
+      expect(content).not.toContain(token);
+      expect(content).not.toContain(Buffer.from(token).toString("base64"));
+    }
+    const waiting = startSet("synthetic-wait", { wait: true });
+    await waitForSubmission("synthetic-wait");
+    expect(waiting.cli.exitCode).toBeNull();
+    appOpen = true;
+    expect(await set("synthetic-live")).toMatchObject({
+      applied: true,
+      keys: [{ key: "token", ok: true }],
+    });
+    expect(await readSet(waiting)).toMatchObject({
+      applied: true,
+      keys: [{ key: "token", ok: true }],
+    });
+    const [, , waitingErr] = await waiting.result;
+    expect(waitingErr).toContain(`Waiting for ${bundleId}`);
+    expect(applied).toEqual([token, "synthetic-wait", "synthetic-live"]);
+
+    appOpen = false;
+    expect(await set("synthetic-reinstalled")).toMatchObject({ applied: false });
+    currentContainer = join(state.dir, "reinstalled-app");
+    appOpen = true;
+    expect(await set("synthetic-new-container")).toMatchObject({ applied: true });
+    expect(applied).toEqual([token, "synthetic-wait", "synthetic-live", "synthetic-new-container"]);
+
+    appOpen = false;
+    expect(await set("synthetic-to-discard")).toMatchObject({ applied: false });
+    const stopped = startSet("synthetic-wait-then-stop", { wait: true });
+    await waitForSubmission("synthetic-wait-then-stop");
+    await owner.stop();
+    const [stoppedExit, , stoppedError] = await stopped.result;
+    expect(stoppedExit).toBe(1);
+    expect(stoppedError).toContain("session ended before the write applied");
+    owner = await start();
+    owner.activate();
+    appOpen = true;
+    expect(await set("synthetic-next-session")).toMatchObject({ applied: true });
+    expect(applied).toEqual([
+      token,
+      "synthetic-wait",
+      "synthetic-live",
+      "synthetic-new-container",
+      "synthetic-next-session",
+    ]);
+
+    appOpen = false;
+    expect(await set("synthetic-open-later")).toMatchObject({ applied: false });
+    appOpen = true;
+    const deadline = Date.now() + 3000;
+    while (applied.at(-1) !== "synthetic-open-later" && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    expect(applied.at(-1)).toBe("synthetic-open-later");
+  } finally {
+    await owner.stop();
+    state.restore();
+  }
+}, 15_000);
 
 test.each([
   {
@@ -524,6 +626,7 @@ test.each([
     const loader = join(artifacts, "libServeSimCapabilityLoader.dylib");
     const clipboard = join(state.dir, "libSimPasteboardReader.dylib");
     const keychain = join(bundleDir, "dist", "simkc", "libSimKeychain.dylib");
+    const keychainStartup = join(bundleDir, "dist", "simkc", "libSimKeychainStartup.dylib");
     const environment = join(state.dir, "env.json");
     const calls = join(state.dir, "calls.jsonl");
     const failure = join(state.dir, "fail-once");
@@ -554,6 +657,7 @@ Date.now = () => new Error().stack.includes('withStateLock') ? (lockTime += 9000
     writeFileSync(clipboard, "");
     mkdirSync(dirname(keychain), { recursive: true });
     writeFileSync(keychain, "");
+    writeFileSync(keychainStartup, "");
     writeFileSync(environment, JSON.stringify({ DYLD_INSERT_LIBRARIES: "/foreign.dylib" }));
     // The rollback mode fails the insert write and then its restore.
     if (failFirst) writeFileSync(failure, failureMode === "rollback" ? "2" : "1");
@@ -674,11 +778,23 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
               .split("\n")
               .map((line) => JSON.parse(line));
             expect(trace.filter((a) => a[1] === "bootstatus")).toHaveLength(1);
-            // After a failed publish: the failed write, its rollback, and the separate loader arming.
-            // The defaults publish that follows finds the insert already armed and leaves it.
+            // Keychain uses a startup dylib, so arming the loader alone differs from enabling keychain:
+            // - "publish": failed combined write, rollback, separate loader arming, then defaults adds keychain.
+            // - "token-opt-in": `--enable keychain` separates loader arming from defaults adding keychain.
+            // - "none" / "token-default": single combined write or deferred-only clipboard.
+            const expectedInsertWrites =
+              failureMode === "publish" ? 4 : failureMode === "token-opt-in" ? 2 : 1;
             expect(
               trace.filter((a) => a[4] === "setenv" && a[5] === "DYLD_INSERT_LIBRARIES"),
-            ).toHaveLength(failFirst ? 3 : 1);
+            ).toHaveLength(expectedInsertWrites);
+            const armedInsert = JSON.parse(readFileSync(environment, "utf8"))
+              .DYLD_INSERT_LIBRARIES as string;
+            expect(armedInsert).toContain("libServeSimCapabilityLoader.dylib");
+            if (failureMode === "token-default") {
+              expect(armedInsert).not.toContain("libSimKeychainStartup.dylib");
+            } else {
+              expect(armedInsert).toContain("libSimKeychainStartup.dylib");
+            }
             expect(trace.some((a) => ["install", "launch", "openurl"].includes(a[1]!))).toBe(false);
             child.kill("SIGTERM");
             while (!(await reader.read()).done) {}
@@ -698,6 +814,8 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
       );
     } finally {
       rmSync(loader, { force: true });
+      rmSync(keychain, { force: true });
+      rmSync(keychainStartup, { force: true });
       state.restore();
     }
   },

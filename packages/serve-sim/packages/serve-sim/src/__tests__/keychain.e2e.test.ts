@@ -12,7 +12,6 @@ import WebSocket from "ws";
 import type { HostActionResult } from "../host-actions";
 import { releaseSessionSync } from "../launch-manager";
 import { runKeychainOperations, type KeychainOperation } from "../sim-keychain";
-import { setKeychainValues, type KeychainTarget } from "../keychain";
 import { stateFileForDevice, type ServeSimDeviceState } from "../state";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, useTempStateDir } from "./helpers";
@@ -165,6 +164,22 @@ async function waitForLastSeen(
   }
   expect(values.length).toBeGreaterThan(after);
   expect(values.at(-1)).toBe(expected);
+}
+
+/** Asserts that the app's very first read after launch already saw `expected`. */
+async function waitForFirstSeen(
+  expected: string,
+  beforeLaunch: number,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let values = seenValues();
+  while (values.length <= beforeLaunch && Date.now() < deadline) {
+    await Bun.sleep(200);
+    values = seenValues();
+  }
+  expect(values.length).toBeGreaterThan(beforeLaunch);
+  expect(values[beforeLaunch]).toBe(expected);
 }
 
 function launch(...readbackArgs: string[]): void {
@@ -372,7 +387,7 @@ describeOrSkip("keychain round trip", () => {
       launch();
       await waitForLastSeen(`value=${value}`, { after });
     }
-  }, 60_000);
+  }, 120_000);
 
   test("a set fails when the app cannot use the selected access group", async () => {
     // The app has no entitlement for this access group.
@@ -418,32 +433,39 @@ describeOrSkip("keychain round trip", () => {
     }
   }, 60_000);
 
-  test("the app acknowledges expiry without applying the request", async () => {
-    const mailbox = join(dataContainer(), "tmp/serve-sim-keychain");
-    const nonce = randomUUID();
-    const name = `000000000000001-${nonce}.json`;
-    const request = join(mailbox, "requests", name);
-    const pending = join(mailbox, "requests", `.${name}.pending`);
-    const reply = join(mailbox, "responses", `${nonce}.json`);
-    writeFileSync(
-      pending,
-      JSON.stringify({ nonce, expiresAt: Date.now() - 1, operations: [set("expired")] }),
-    );
-    renameSync(pending, request);
-    try {
-      const deadline = Date.now() + 5_000;
-      while (!existsSync(reply) && Date.now() < deadline) await Bun.sleep(100);
-      expect(JSON.parse(readFileSync(reply, "utf-8"))).toEqual({
-        nonce,
-        results: [],
-        expired: true,
-      });
-      expect(existsSync(request)).toBe(false);
-      expect(seenValues().at(-1)).not.toBe("value=expired");
-    } finally {
-      rmSync(reply, { force: true });
-    }
-  }, 30_000);
+  test.each([
+    { label: "expired", lifetime: -1, expired: true },
+    { label: "legacy queued", lifetime: 60 * 60 * 1000, expired: undefined },
+  ])(
+    "the app removes an $label request without applying it",
+    async ({ label, lifetime, expired }) => {
+      const mailbox = join(dataContainer(), "tmp/serve-sim-keychain");
+      const nonce = randomUUID();
+      const name = `000000000000001-${nonce}.json`;
+      const request = join(mailbox, "requests", name);
+      const pending = join(mailbox, "requests", `.${name}.pending`);
+      const reply = join(mailbox, "responses", `${nonce}.json`);
+      writeFileSync(
+        pending,
+        JSON.stringify({ nonce, expiresAt: Date.now() + lifetime, operations: [set(label)] }),
+      );
+      renameSync(pending, request);
+      try {
+        const deadline = Date.now() + 5_000;
+        while (!existsSync(reply) && Date.now() < deadline) await Bun.sleep(100);
+        expect(JSON.parse(readFileSync(reply, "utf-8"))).toEqual({
+          nonce,
+          results: [],
+          ...(expired ? { expired } : {}),
+        });
+        expect(existsSync(request)).toBe(false);
+        expect(seenValues().at(-1)).not.toBe(`value=${label}`);
+      } finally {
+        for (const path of [pending, request, reply]) rmSync(path, { force: true });
+      }
+    },
+    30_000,
+  );
 
   test("lists keys without values", async () => {
     const outcome = await runKeychainOperations(
@@ -468,21 +490,6 @@ describeOrSkip("keychain round trip", () => {
       ).toBe(true);
     }
   }, 30_000);
-
-  test("a request made while the app is closed applies on its next launch", async () => {
-    terminate();
-    const value = `queued-${Date.now()}`;
-    const outcome = await runKeychainOperations(udid!, APP, [set(value)], {
-      timeoutMs: 1000,
-      keepQueued: true,
-    });
-    expect(outcome).toEqual({ applied: false });
-    launch();
-    await waitForLastSeen(`value=${value}`);
-    // The app deletes a request, which carries the value, as soon as it claims it.
-    const requests = join(dataContainer(), "tmp/serve-sim-keychain/requests");
-    expect(readdirSync(requests).filter((name) => !name.startsWith("."))).toEqual([]);
-  }, 60_000);
 
   test("delete removes the item the app reads", async () => {
     const outcome = await runKeychainOperations(udid!, APP, [{ op: "delete", ...ITEM }], {
@@ -692,13 +699,6 @@ describeOrSkip("keychain round trip", () => {
     }
   }, 30_000);
 
-  const target = (): KeychainTarget => ({
-    udid: udid!,
-    bundleId: APP,
-    format: "expo-secure-store",
-    options: {},
-  });
-
   test("the built CLI reads stdin, relaunches a closed app, and reports the result", async () => {
     // Closed, so only the process the relaunch starts can apply the value.
     terminate();
@@ -762,13 +762,81 @@ describeOrSkip("keychain round trip", () => {
     }
   }, 60_000);
 
-  test("a closed app queues the change without waiting", async () => {
+  function listMailboxRequests(): string[] {
+    const requests = join(dataContainer(), "tmp/serve-sim-keychain/requests");
+    try {
+      return readdirSync(requests);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  test("the built CLI queues for its live session without writing to a closed app and delivers before the first read", async () => {
     terminate();
-    const started = Date.now();
-    expect(await setKeychainValues(target(), [[KEY, "queued-fast"]])).toEqual({ applied: false });
-    expect(Date.now() - started).toBeLessThan(2_500);
+    const value = `queued-in-memory-${Date.now()}`;
+    expect(
+      keychainCli(["set", APP, "--from-file", "-", "--no-wait"], JSON.stringify({ [KEY]: value })),
+    ).toMatchObject({ status: 0, output: { applied: false } });
+    expect(listMailboxRequests()).toEqual([]);
+    const beforeLaunch = seenValues().length;
     launch();
-    await waitForLastSeen("value=queued-fast");
+    await waitForFirstSeen(`value=${value}`, beforeLaunch);
+  }, 60_000);
+
+  test("the built CLI waits by default for a closed app and delivers before the first read", async () => {
+    terminate();
+    const value = `queued-wait-${Date.now()}`;
+    const child = Bun.spawn(
+      ["node", CLI, "keychain", "set", APP, "--from-file", "-", "-d", udid!, "--json"],
+      {
+        env: { ...process.env },
+        stdin: new Blob([JSON.stringify({ [KEY]: value })]),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    try {
+      const stderrReader = child.stderr.getReader();
+      let stderrText = "";
+      const waitDeadline = Date.now() + 15_000;
+      const drainStderr = (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await stderrReader.read();
+            if (done) break;
+            stderrText += new TextDecoder().decode(value);
+          }
+        } finally {
+          stderrReader.releaseLock();
+        }
+      })();
+      while (!stderrText.includes(`Waiting for ${APP}`) && Date.now() < waitDeadline) {
+        if (child.exitCode !== null) break;
+        await Bun.sleep(25);
+      }
+      expect(stderrText).toContain(`Waiting for ${APP}`);
+      expect(child.exitCode).toBeNull();
+      expect(listMailboxRequests()).toEqual([]);
+      const beforeLaunch = seenValues().length;
+      launch();
+      const [exitCode, stdout] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        drainStderr,
+      ]);
+      expect(exitCode, stderrText).toBe(0);
+      expect(JSON.parse(stdout)).toEqual({
+        udid,
+        bundleId: APP,
+        applied: true,
+        keys: [{ key: KEY, status: 0, ok: true, message: "ok" }],
+      });
+      await waitForFirstSeen(`value=${value}`, beforeLaunch);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
   }, 60_000);
 
   test("the built CLI lists and deletes SecureStore keys", async () => {
@@ -953,11 +1021,55 @@ describeOrSkip("keychain round trip", () => {
       expect(written).not.toContain(value);
       await waitForLastSeen(`value=${value}`, { after: beforeWrite });
 
+      // Configure recorded launchArgs so --relaunch restarts the fixture with Keychain readback.
+      const beforeArgsLaunch = seenValues().length;
+      await call(11, "app.launch", {
+        udid: udid!,
+        bundleId: APP,
+        launchArgs: ["-ServeSimFixtureKeychain", KEY],
+        restart: true,
+      });
+      await waitForFirstSeen(`value=${value}`, beforeArgsLaunch);
+      const relaunchValue = `relaunch-first-read-${Date.now()}`;
+      const beforeRelaunch = seenValues().length;
+      expect(
+        keychainCli(
+          ["set", APP, "--from-file", "-", "--relaunch"],
+          JSON.stringify({ [KEY]: relaunchValue }),
+        ),
+      ).toEqual({
+        status: 0,
+        output: {
+          udid,
+          bundleId: APP,
+          applied: true,
+          keys: [{ key: KEY, status: 0, ok: true, message: "ok" }],
+        },
+      });
+      await waitForFirstSeen(`value=${relaunchValue}`, beforeRelaunch);
+      // Restore the pre-relaunch value for the remaining steps of this test.
+      expect(
+        (
+          await call(12, "keychain.set", {
+            bundleId: APP,
+            values: { [KEY]: value },
+          })
+        ).exitCode,
+      ).toBe(0);
+      await waitForLastSeen(`value=${value}`, { after: beforeRelaunch });
+
       if (events.readyState !== WebSocket.OPEN)
         await once(events, "open", { signal: AbortSignal.timeout(10_000) });
       events.send(JSON.stringify({ sub: 1, path: "/api/events" }));
       await waitForKeychainConfig(true);
 
+      terminate();
+      expect(
+        keychainCli(
+          ["set", APP, "--from-file", "-", "--no-wait"],
+          JSON.stringify({ [KEY]: "discard-on-disable" }),
+        ),
+      ).toMatchObject({ status: 0, output: { applied: false } });
       try {
         await toggle(4, false);
         await waitForKeychainConfig(false);
@@ -967,8 +1079,15 @@ describeOrSkip("keychain round trip", () => {
         await toggle(6, true);
       }
       await waitForKeychainConfig(true);
+      const afterDisable = seenValues().length;
+      launch();
+      await waitForLastSeen(`value=${value}`, { after: afterDisable });
       const listed = await call(7, "keychain.list", { bundleId: APP });
       expect(JSON.parse(listed.stdout)).toEqual({ keys: [KEY] });
+      terminate();
+      const beforeReadback = seenValues().length;
+      launch();
+      await waitForLastSeen(`value=${value}`, { after: beforeReadback });
 
       const beforeDelete = seenValues().length;
       const { stdout: removed } = await call(8, "keychain.delete", {

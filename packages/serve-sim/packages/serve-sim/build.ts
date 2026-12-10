@@ -362,6 +362,7 @@ if (keychainBuild.status !== 0) {
   process.exit(keychainBuild.status ?? 1);
 }
 console.log("dist/simkc/libSimKeychain.dylib");
+console.log("dist/simkc/libSimKeychainStartup.dylib");
 
 // ─── 9. serve-sim-native.node — in-process N-API addon ───────────────────
 // Replaces the spawned serve-sim-bin helper. Arm64 macOS binary; loaded by

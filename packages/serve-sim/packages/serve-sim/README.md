@@ -332,12 +332,15 @@ serve-sim keychain list com.example.app
 serve-sim keychain delete com.example.app refreshToken
 ```
 
-- A running app can apply the change immediately. Expo SecureStore sets and Generic password
-  or KeychainAccess sets and deletes can wait up to an hour for a closed app to open. SecureStore
-  deletes and React Native Keychain or KeychainSwift sets and deletes need a reply from the helper.
-  Open the app or use `--relaunch` to restart it and wait for the reply.
-  Early native launch callbacks can read before the write; an app that caches that read needs
-  another restart after acknowledgement.
+- For a closed app, the local serve-sim session can queue Expo SecureStore sets and Generic
+  password or KeychainAccess sets and deletes in memory for up to an hour. The command prints a
+  waiting notice to `stderr` and waits for confirmation when you open the app (Ctrl-C stops
+  waiting while leaving the write queued); pass `--no-wait` to return a queued receipt, or
+  `--relaunch` to start the app immediately and wait. Other formats and SecureStore deletes require
+  an immediate reply. On launch, serve-sim tries within a bounded startup sync window (`4.5 s`)
+  to deliver queued writes before `UIApplication` initializes so first launch reads see them (if
+  serve-sim cannot publish in time, the write fails rather than applying late; code that
+  runs before `UIApplicationMain`, such as `+load`, can still read earlier).
 - `--service` matches SecureStore's `keychainService` option, and `--access-group` its `accessGroup`.
 - If several booted iOS Simulators match the command, select one with `-d <udid>`. If a SecureStore
   key's aliases span several access groups, select the intended group before deleting it.

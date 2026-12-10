@@ -83,6 +83,9 @@ test.each([
     (...args) => ({ ...originalCreate(...args), prepare, setEnabled: toggle }),
   );
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+  const startupDylib = spyOn(simKeychain, "locateKeychainStartupDylib").mockReturnValue(
+    "/test/keychain-startup.dylib",
+  );
   const middleware = simMiddleware({ ...OPTIONS, ...options, keychain: true });
   try {
     const request = connection(middleware, { host, origin });
@@ -102,6 +105,7 @@ test.each([
     await middleware.dispose();
     create.mockRestore();
     dylib.mockRestore();
+    startupDylib.mockRestore();
     set.mockRestore();
     list.mockRestore();
     state.restore();
@@ -155,6 +159,9 @@ for (const [action, params] of [
 test("the first Controls action can disable Keychain on an opened standalone device", async () => {
   const state = useTempStateDir();
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+  const startupDylib = spyOn(simKeychain, "locateKeychainStartupDylib").mockReturnValue(
+    "/test/keychain-startup.dylib",
+  );
   const configure = spyOn(launchManager, "configureCapability").mockResolvedValue(undefined);
   const middleware = simMiddleware({
     ...OPTIONS,
@@ -178,6 +185,7 @@ test("the first Controls action can disable Keychain on an opened standalone dev
     await middleware.dispose();
     configure.mockRestore();
     dylib.mockRestore();
+    startupDylib.mockRestore();
     state.restore();
   }
 });
@@ -204,6 +212,9 @@ test.each([
     }),
   );
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+  const startupDylib = spyOn(simKeychain, "locateKeychainStartupDylib").mockReturnValue(
+    "/test/keychain-startup.dylib",
+  );
   const set = spyOn(keychain, "setKeychainValues").mockResolvedValue({ applied: true, keys: [] });
   const middleware = simMiddleware(OPTIONS);
   const pending = connection(middleware)("keychain.set", { values: { token: "test-value" } });
@@ -226,6 +237,7 @@ test.each([
     await middleware.dispose();
     create.mockRestore();
     dylib.mockRestore();
+    startupDylib.mockRestore();
     set.mockRestore();
     state.restore();
   }
@@ -263,6 +275,9 @@ printf '%s\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Boo
   });
   const enabled = spyOn(launchManager, "isCapabilityEnabled").mockReturnValue(false);
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+  const startupDylib = spyOn(simKeychain, "locateKeychainStartupDylib").mockReturnValue(
+    "/test/keychain-startup.dylib",
+  );
   const middleware = simMiddleware({ ...OPTIONS, device: UDID, keychain: "unmanaged" });
   const api = async (host: string) => {
     const reply = await middleware(new Request(`http://${host}/api`, { headers: { Host: host } }));
@@ -278,6 +293,7 @@ printf '%s\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Boo
     await middleware.dispose();
     enabled.mockRestore();
     dylib.mockRestore();
+    startupDylib.mockRestore();
     shims.restore();
     forget();
     state.restore();
@@ -322,6 +338,9 @@ printf '%s\\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Bo
     (definition, enabled) => originalCreate(definition, enabled, { now: () => time }),
   );
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+  const startupDylib = spyOn(simKeychain, "locateKeychainStartupDylib").mockReturnValue(
+    "/test/keychain-startup.dylib",
+  );
   const set = spyOn(keychain, "setKeychainValues").mockResolvedValue({ applied: true, keys: [] });
   const log = spyOn(console, "error").mockImplementation((...args) => {
     if (args.includes(setupError)) failed();
@@ -358,7 +377,18 @@ printf '%s\\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Bo
   } finally {
     proceed();
     await middleware.dispose();
-    for (const stub of [configure, armed, enabled, launchState, release, create, dylib, set, log])
+    for (const stub of [
+      configure,
+      armed,
+      enabled,
+      launchState,
+      release,
+      create,
+      dylib,
+      startupDylib,
+      set,
+      log,
+    ])
       stub.mockRestore();
     shims.restore();
     forget();

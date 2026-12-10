@@ -229,7 +229,7 @@ const ACTION_SCHEMAS = {
     })
     .meta({
       description:
-        "Delete values from an app's keychain. For Expo SecureStore, React Native Keychain, and KeychainSwift, open the app or use relaunch: true so the helper can confirm the delete.",
+        "Delete values from an app's keychain. Open the app or use relaunch: true so the helper can confirm the delete.",
     }),
   "keychain.list": z.object({ ...KeychainTargetParams, keyPrefix: KeychainPrefix }).meta({
     description: "List the keys an app stored in its keychain. Values are never returned.",
@@ -984,7 +984,7 @@ async function runProcedureAsync(
         keychainWriteResult(
           await setKeychainValues(keychainTarget(p), Object.entries(p.values), {
             relaunch: p.relaunch,
-            keepQueued: false,
+            keepPending: false,
           }),
         ),
       );
@@ -995,7 +995,7 @@ async function runProcedureAsync(
         keychainWriteResult(
           await deleteKeychainValues(keychainTarget(p), p.keys, {
             relaunch: p.relaunch,
-            keepQueued: false,
+            keepPending: false,
           }),
         ),
       );

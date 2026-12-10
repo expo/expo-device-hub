@@ -59,7 +59,7 @@ describe("keychain host actions", () => {
     expect(result.exitCode).toBe(0);
     expect(set).toHaveBeenCalledWith(TARGET, [["accessToken", "secret-$(nope)"]], {
       relaunch: true,
-      keepQueued: false,
+      keepPending: false,
     });
     expect(JSON.parse(result.stdout)).toEqual({
       applied: true,
@@ -93,7 +93,7 @@ describe("keychain host actions", () => {
     expect(remove).toHaveBeenCalledWith(
       { ...TARGET, format: "generic-password", options: { ...TARGET.options, service: "s" } },
       ["gone"],
-      { relaunch: false, keepQueued: false },
+      { relaunch: false, keepPending: false },
     );
   });
 

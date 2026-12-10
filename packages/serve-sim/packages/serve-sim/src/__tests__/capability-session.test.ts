@@ -5,6 +5,7 @@ import { join } from "path";
 import { createCapabilityController, createCapabilitySession } from "../capability-session";
 import { rebootWithCapture } from "../capture/reboot";
 import { createCaptureRuntime } from "../capture/runtime";
+import { keychainSessionQueues, startKeychainSessionQueue } from "../keychain-session-queue";
 import { keychainCapability } from "../sim-keychain";
 import {
   capabilityConfigPath,
@@ -16,6 +17,7 @@ import {
   releaseSessionSync,
 } from "../launch-manager";
 import { writeLaunchState } from "../launch-state";
+import { withLaunchStateLock } from "../launch-state-lock";
 import { simMiddleware } from "../middleware";
 import { clipboardCapability } from "../sim-pasteboard-reader";
 import { freePortAsync, installShims, recordState, useTempStateDir } from "./helpers";
@@ -117,7 +119,8 @@ describe("capability session, through the clipboard capability", () => {
   });
 
   test("sets up another capability the same way, beside the clipboard reader", async () => {
-    const KEYCHAIN = "/test/libSimKeychain.dylib";
+    const KEYCHAIN = join(state.dir, "libSimKeychain.dylib");
+    writeFileSync(KEYCHAIN, "");
     const keychainPrepare = spyOn(keychainCapability, "setEnabled").mockImplementation(
       async ({ enabled }) => (enabled ? { dylib: KEYCHAIN } : null),
     );
@@ -127,9 +130,9 @@ describe("capability session, through the clipboard capability", () => {
       await Promise.all([clipboard.initialize(UDID), keychain.initialize(UDID)]);
       expect(isCapabilityEnabled(UDID, "clipboard")).toBe(true);
       expect(isCapabilityEnabled(UDID, "keychain")).toBe(true);
-      expect(readFileSync(capabilityConfigPath(UDID), "utf8")).toContain(
-        `user\t${KEYCHAIN}\t\t0\n`,
-      );
+      const config = readFileSync(capabilityConfigPath(UDID), "utf8");
+      expect(config).toContain(`startup\tuser\t${KEYCHAIN}\t\t0\n`);
+      expect(config).toContain(`user\t${KEYCHAIN}\t\t0\n`);
       await clipboard.dispose();
       // The keychain session still owns the device, so the loader stays.
       expect(isCapabilityEnabled(UDID, "keychain")).toBe(true);
@@ -137,6 +140,54 @@ describe("capability session, through the clipboard capability", () => {
       expect(readLaunchState(UDID)).toBeNull();
     } finally {
       keychainPrepare.mockRestore();
+    }
+  });
+
+  test("disposal drains the Keychain queue outside the device lock", async () => {
+    const started = Promise.withResolvers<void>();
+    let drained = false;
+    const KEYCHAIN = join(state.dir, "libSimKeychain.dylib");
+    writeFileSync(KEYCHAIN, "");
+    const queue = await startKeychainSessionQueue(
+      UDID,
+      () => readLaunchState(UDID)?.capabilities.keychain?.ownerPid === process.pid,
+      async () => join(state.dir, "app"),
+      async (_app, _container, _operations, { signal }) => {
+        started.resolve();
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        await withLaunchStateLock(UDID, async () => {
+          drained = true;
+        });
+        return { applied: false };
+      },
+    );
+    const session = createCapabilitySession({
+      ...keychainCapability,
+      async setEnabled({ enabled }) {
+        if (!enabled) return null;
+        keychainSessionQueues.set(UDID, queue);
+        return { dylib: KEYCHAIN, committed: queue.activate };
+      },
+    });
+    try {
+      await session.initialize(UDID);
+      const bundleId = "com.example.app";
+      const write = queue.submit(bundleId, {
+        bundleId,
+        keepPending: false,
+        relaunch: false,
+        operations: [{ op: "set", account: "token", data: "c3ludGhldGlj" }],
+      });
+      await started.promise;
+      await session.dispose();
+      expect(drained).toBe(true);
+      expect(readLaunchState(UDID)).toBeNull();
+      await write;
+    } finally {
+      await queue.stop();
+      keychainSessionQueues.delete(UDID);
     }
   });
 
@@ -654,11 +705,13 @@ test.each(["SIGINT", "SIGTERM"] as const)(
   "the dev preview releases its Keychain loader on %s",
   async (signal) => {
     const port = await freePortAsync();
-    const dylib = "/test/libSimKeychain.dylib";
+    const dylib = join(state.dir, "libSimKeychainStartup.dylib");
+    writeFileSync(dylib, "");
     const script = `
       import { spyOn } from "bun:test";
       import * as keychain from "./src/sim-keychain.ts";
-      spyOn(keychain, "locateKeychainDylib").mockReturnValue(${JSON.stringify(dylib)});
+      spyOn(keychain, "locateKeychainDylib").mockReturnValue("/test/libSimKeychain.dylib");
+      spyOn(keychain, "locateKeychainStartupDylib").mockReturnValue(${JSON.stringify(dylib)});
       spyOn(keychain.keychainCapability, "setEnabled").mockImplementation(async ({ enabled }) =>
         enabled ? { dylib: ${JSON.stringify(dylib)} } : null,
       );

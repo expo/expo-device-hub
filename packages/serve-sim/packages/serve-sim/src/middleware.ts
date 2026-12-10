@@ -126,7 +126,11 @@ import {
 } from "./sim-pasteboard-reader";
 import { createCapabilityController, createCapabilitySession } from "./capability-session";
 import { isCapabilityEnabled } from "./launch-manager";
-import { keychainCapability, locateKeychainDylib } from "./sim-keychain";
+import {
+  keychainCapability,
+  locateKeychainDylib,
+  locateKeychainStartupDylib,
+} from "./sim-keychain";
 import { PasteboardCopyTimeoutError, cleanupWarningOf } from "./sim-pasteboard-copy";
 
 /** Captured traffic is decrypted credentials and clipboard text is user data; `no-cache` would still let a cache keep a copy. */
@@ -2021,7 +2025,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   const allowKeychainControls = () => trustedLocalKeychain && !shareUrl && !keychainClosed;
   // An embedder that cannot attest its mount leaves any existing helper with its owner.
   const keychainOption = options?.keychain ?? (allowKeychainControls() ? true : undefined);
-  const keychainAvailable = locateKeychainDylib() !== null;
+  const keychainAvailable = locateKeychainDylib() !== null && locateKeychainStartupDylib() !== null;
   const keychain =
     keychainOption === undefined ||
     keychainOption === "unmanaged" ||

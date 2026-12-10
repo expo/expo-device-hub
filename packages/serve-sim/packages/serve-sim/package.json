@@ -38,6 +38,7 @@
     "dist/simpb/ServeSimPasteboard.app",
     "dist/simpb/libSimPasteboardReader.dylib",
     "dist/simkc/libSimKeychain.dylib",
+    "dist/simkc/libSimKeychainStartup.dylib",
     "dist/simnet/libSimNetProxy.dylib",
     "src/ax-shared.ts",
     "src/ax.ts",

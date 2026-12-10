@@ -1,9 +1,15 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 // The host side is src/sim-keychain.ts. Both sides share the app's TMPDIR:
@@ -13,6 +19,8 @@
 // its default access group, which no process outside the app has.
 
 static const size_t kMaxRequestBytes = 1024 * 1024;
+// Matches MAX_REQUEST_LIFETIME_MS in src/sim-keychain.ts.
+static const double kMaxRequestLifetimeMs = 60 * 1000;
 static const size_t kMaxAnswerBytes = 1024 * 1024;
 // Leave room for the envelope plus up to 256 op statuses and short, fixed error messages.
 static const size_t kAnswerOverheadBytes = 64 * 1024;
@@ -394,7 +402,7 @@ static BOOL publish(int directory, NSString *nonce, NSArray *results, BOOL expir
   return NO;
 }
 
-static NSData *readRequest(int directory, const char *name) {
+static NSData *readRequest(int directory, const char *name, double *createdAt) {
   int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return nil;
   struct stat info;
@@ -414,6 +422,7 @@ static NSData *readRequest(int directory, const char *name) {
     if (used == size) {
       data.length = used;
       body = data;
+      *createdAt = info.st_birthtimespec.tv_sec * 1000.0 + info.st_birthtimespec.tv_nsec / 1e6;
     }
   }
   close(fd);
@@ -424,7 +433,8 @@ static void answer(int requests, int responses, NSString *name) {
   // Claimed names drop the .json suffix, so a second process skips them.
   NSString *claimed = [name stringByAppendingFormat:@".%d.claimed", getpid()];
   if (renameat(requests, name.UTF8String, requests, claimed.UTF8String) != 0) return;
-  NSData *body = readRequest(requests, claimed.UTF8String);
+  double createdAt;
+  NSData *body = readRequest(requests, claimed.UTF8String, &createdAt);
   // The request can carry secrets; it leaves the disk before anything else runs.
   unlinkat(requests, claimed.UTF8String, 0);
   id request = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
@@ -438,7 +448,14 @@ static void answer(int requests, int responses, NSString *name) {
     publish(responses, nonce, @[], NO);
     return;
   }
-  if ([request[@"expiresAt"] doubleValue] < NSDate.date.timeIntervalSince1970 * 1000) {
+  double expiresAt = [request[@"expiresAt"] doubleValue];
+  // @ref LLP 0020#running-and-closed-apps — reject long-lived requests from earlier builds,
+  // even if a new session opens the app just before their original deadline.
+  if (expiresAt - createdAt > kMaxRequestLifetimeMs) {
+    publish(responses, nonce, @[], NO);
+    return;
+  }
+  if (expiresAt < NSDate.date.timeIntervalSince1970 * 1000) {
     publish(responses, nonce, @[], YES);
     return;
   }
@@ -479,6 +496,8 @@ static void drain(int requests, int responses) {
 // empties its tmp folder.
 static const int64_t kPollIntervalNs = 100 * NSEC_PER_MSEC;
 
+static dispatch_queue_t mailboxQueue;
+static NSString *mailboxTemp;
 // Held for the life of the app; ARC would otherwise release it when the setup function returns.
 static dispatch_source_t pollTimer;
 
@@ -487,7 +506,7 @@ static int mailboxDirectory(int parent, const char *name) {
   return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-static void poll(NSString *temp) {
+static void pollMailbox(NSString *temp) {
   int tmp = open(temp.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (tmp < 0) return;
   int root = mailboxDirectory(tmp, "serve-sim-keychain");
@@ -502,19 +521,158 @@ static void poll(NSString *temp) {
   close(root);
 }
 
+// Strictly longer than the host's sync delivery timeout (4.5 s) so the host aborts startup
+// publication cleanly before the app unblocks its main thread, while staying below launch watchdogs.
+static const int kSyncTimeoutMs = 6000;
+
+static int64_t monotonicMs(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+  return (int64_t)now.tv_sec * 1000 + (int64_t)(now.tv_nsec / 1000000);
+}
+
+static int64_t wallClockMs(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
+  return (int64_t)now.tv_sec * 1000 + (int64_t)(now.tv_nsec / 1000000);
+}
+
+static BOOL waitSocket(int sockFd, short events, int64_t deadline) {
+  for (;;) {
+    int64_t remaining = deadline - monotonicMs();
+    if (remaining <= 0) return NO;
+    struct pollfd pfd = {.fd = sockFd, .events = events};
+    int rc = poll(&pfd, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
+    if (rc < 0 && errno == EINTR) continue;
+    return rc > 0;
+  }
+}
+
+// Wakes the host session so pending writes reach the app-owned mailbox before the first read.
+// Carries only the bundle ID and sync timeout deadline; requests still arrive solely through the hardened mailbox.
+static void syncWithSession(void) {
+  const char *sockPath = getenv("SERVE_SIM_KEYCHAIN_SYNC_SOCK");
+  if (sockPath == NULL || sockPath[0] != '/') return;
+  struct sockaddr_un addr = {0};
+  size_t pathLen = strlen(sockPath);
+  if (pathLen >= sizeof(addr.sun_path)) return;
+
+  NSString *bundleId = NSBundle.mainBundle.bundleIdentifier;
+  if (![bundleId isKindOfClass:NSString.class] || bundleId.length == 0 || bundleId.length > 255)
+    return;
+  int64_t wallNow = wallClockMs();
+  int64_t deadline = monotonicMs() + kSyncTimeoutMs;
+  NSDictionary *request = wallNow > 0
+      ? @{@"bundleId" : bundleId, @"deadlineMs" : @(wallNow + kSyncTimeoutMs)}
+      : @{@"bundleId" : bundleId};
+  NSData *json = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+  if (json == nil) return;
+  NSMutableData *payload = [json mutableCopy];
+  [payload appendBytes:"\n" length:1];
+
+  int sockFd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (sockFd < 0) return;
+  int one = 1;
+  (void)setsockopt(sockFd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  int fdFlags = fcntl(sockFd, F_GETFD);
+  if (fdFlags >= 0) (void)fcntl(sockFd, F_SETFD, fdFlags | FD_CLOEXEC);
+  int fl = fcntl(sockFd, F_GETFL);
+  if (fl < 0 || fcntl(sockFd, F_SETFL, fl | O_NONBLOCK) != 0) {
+    close(sockFd);
+    return;
+  }
+
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, sockPath, pathLen + 1);
+
+  int connectRc;
+  do {
+    connectRc = connect(sockFd, (struct sockaddr *)&addr, sizeof(addr));
+  } while (connectRc < 0 && errno == EINTR);
+  if (connectRc < 0) {
+    if (errno != EINPROGRESS || !waitSocket(sockFd, POLLOUT, deadline)) {
+      close(sockFd);
+      return;
+    }
+    int soerr = 0;
+    socklen_t soerrLen = sizeof(soerr);
+    if (getsockopt(sockFd, SOL_SOCKET, SO_ERROR, &soerr, &soerrLen) != 0 || soerr != 0) {
+      close(sockFd);
+      return;
+    }
+  }
+
+  const char *bytes = (const char *)payload.bytes;
+  size_t total = payload.length;
+  size_t sent = 0;
+  while (sent < total) {
+    ssize_t written = write(sockFd, bytes + sent, total - sent);
+    if (written > 0) {
+      sent += (size_t)written;
+      continue;
+    }
+    if (written < 0 && errno == EINTR) continue;
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        waitSocket(sockFd, POLLOUT, deadline))
+      continue;
+    close(sockFd);
+    return;
+  }
+
+  char reply[256];
+  size_t received = 0;
+  while (received < sizeof(reply)) {
+    ssize_t got = read(sockFd, reply + received, sizeof(reply) - received);
+    if (got > 0) {
+      if (memchr(reply + received, '\n', (size_t)got) != NULL) break;
+      received += (size_t)got;
+      continue;
+    }
+    if (got == 0) break;
+    if (errno == EINTR) continue;
+    if ((errno == EAGAIN || errno == EWOULDBLOCK) && waitSocket(sockFd, POLLIN, deadline)) continue;
+    break;
+  }
+  close(sockFd);
+}
+
 __attribute__((constructor))
 static void sim_keychain_init(void) {
-  const char *tmp = getenv("TMPDIR");
-  if (tmp == NULL || tmp[0] == '\0') return;
-  NSString *temp = [[NSString stringWithUTF8String:tmp] stringByStandardizingPath];
-  if (temp == nil) return;
-  dispatch_queue_t queue = dispatch_queue_create("dev.expo.serve-sim.keychain", DISPATCH_QUEUE_SERIAL);
-  pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-  dispatch_source_set_timer(pollTimer, DISPATCH_TIME_NOW, kPollIntervalNs, kPollIntervalNs / 4);
-  dispatch_source_set_event_handler(pollTimer, ^{
-    @autoreleasepool {
-      poll(temp);
-    }
+  static dispatch_once_t initOnce;
+  dispatch_once(&initOnce, ^{
+    const char *tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] == '\0') return;
+    NSString *temp = [[NSString stringWithUTF8String:tmp] stringByStandardizingPath];
+    if (temp == nil) return;
+    // Keep dyld's constructor fast and lock-free: syncWithSession() runs immediately after dlopen()
+    // returns via serve_sim_keychain_sync(), outside dyld's loader lock.
+    mailboxTemp = temp;
+    mailboxQueue = dispatch_queue_create("dev.expo.serve-sim.keychain", DISPATCH_QUEUE_SERIAL);
+    pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mailboxQueue);
+    dispatch_source_set_timer(
+        pollTimer,
+        dispatch_time(DISPATCH_TIME_NOW, kPollIntervalNs),
+        kPollIntervalNs,
+        kPollIntervalNs / 4);
+    dispatch_source_set_event_handler(pollTimer, ^{
+      @autoreleasepool {
+        pollMailbox(mailboxTemp);
+      }
+    });
+    dispatch_resume(pollTimer);
   });
-  dispatch_resume(pollTimer);
+}
+
+__attribute__((visibility("default")))
+void serve_sim_keychain_sync(void) {
+  if (mailboxQueue == nil || mailboxTemp == nil) return;
+  static dispatch_once_t syncOnce;
+  dispatch_once(&syncOnce, ^{
+    dispatch_sync(mailboxQueue, ^{
+      @autoreleasepool {
+        syncWithSession();
+        pollMailbox(mailboxTemp);
+      }
+    });
+  });
 }

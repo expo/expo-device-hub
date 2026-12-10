@@ -363,6 +363,7 @@ test.each([
         "device",
         "com.example.app",
         services.map((service) => ({ op: "list", service, accessGroup })),
+        { relaunch: false },
       );
     } finally {
       run.mockRestore();

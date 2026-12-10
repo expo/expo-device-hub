@@ -398,6 +398,7 @@ private func runBlocking<T: Sendable>(
 
 @NodeClass @NodeActor final class KeychainMailbox {
     private let container: String
+    private let publishGate = KeychainMailboxIO.PublishGate()
     private var lock: Int32?
 
     @NodeConstructor init(_ container: String) {
@@ -418,16 +419,27 @@ private func runBlocking<T: Sendable>(
         lock = nil
     }
 
-    @NodeMethod func publish(_ nonce: String, _ body: String, _ now: Double) async throws -> String {
-        try await runBlocking(container) { try KeychainMailboxIO.publish($0, nonce: nonce, body: body, now: now) }
+    @NodeMethod func setPublishDeadline(_ deadline: Double) {
+        publishGate.setDeadline(deadline)
+    }
+
+    @NodeMethod func cancelPublish() -> Bool {
+        publishGate.cancel()
+    }
+
+    @NodeMethod func publish(_ nonce: String, _ body: String, _ now: Double, _ deadline: Double? = nil) async throws -> String {
+        let gate = publishGate
+        return try await runBlocking(container) {
+            try KeychainMailboxIO.publish($0, nonce: nonce, body: body, now: now, deadline: deadline, gate: gate)
+        }
     }
 
     @NodeMethod func readAnswer(_ nonce: String) async throws -> String? {
         try await runBlocking(container) { try KeychainMailboxIO.read($0, nonce: nonce) }
     }
 
-    @NodeMethod func finish(_ name: String, _ keepQueued: Bool) async throws -> Bool {
-        try await runBlocking(container) { try KeychainMailboxIO.finish($0, name: name, keepQueued: keepQueued) }
+    @NodeMethod func withdraw(_ name: String) async throws -> Bool {
+        try await runBlocking(container) { try KeychainMailboxIO.withdraw($0, name: name) }
     }
 }
 

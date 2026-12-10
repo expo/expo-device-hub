@@ -7,8 +7,8 @@ to start an app signed in without adding code that imports tokens.
 ## CLI surface
 
 ```sh
-npx @expo/serve-sim keychain set    <bundle-id> [key=value...] [--from-file <path|->] [--relaunch]
-npx @expo/serve-sim keychain delete <bundle-id> <key...> [--relaunch]
+npx @expo/serve-sim keychain set    <bundle-id> [key=value...] [--from-file <path|->] [--relaunch] [--no-wait]
+npx @expo/serve-sim keychain delete <bundle-id> <key...> [--relaunch] [--no-wait]
 npx @expo/serve-sim keychain list   <bundle-id>
 ```
 
@@ -22,23 +22,32 @@ Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](
 - `list` prints keys only. Values never leave the app.
 - If a write or delete matches in multiple access groups, pass `--access-group` with the group the app uses for that item.
 - The command selects the iOS Simulator automatically when exactly one is booted. Pass `-d <udid>` if multiple booted iOS Simulators match.
-- With `--json`, `set` and `delete` print `{udid, bundleId, applied, keys: [{key, status, ok, message}]}`,
-  or `{udid, bundleId, applied: false}` when the app did not answer and the change waits for its
-  next start.
+- With `--json`, an answered `set` or `delete` prints
+  `{udid, bundleId, applied: true, keys: [{key, status, ok, message}]}`. A write accepted into
+  the running session's queue prints `{udid, bundleId, applied: false}` with `--no-wait`.
+  By default the command prints a status line on `stderr` and waits (for up to an hour while the
+  session stays open) until the helper answers. Ending the CLI wait leaves an accepted request with
+  the serving session until it applies, expires, or the session ends.
 
 ## When the app reads the value
 
 - **Running app:** the change applies at once. The next `SecureStore.getItemAsync` returns it. An
   app that cached its sign-in state does not notice; pass `--relaunch`.
-- **Closed app:** Expo SecureStore sets and Generic password or KeychainAccess sets and deletes
-  can queue for up to an hour. SecureStore deletes require a reply, as do React Native Keychain
-  and KeychainSwift sets and deletes. If the helper has not claimed the request by the deadline,
-  the CLI withdraws it and exits with an error. Open the app in an up-to-date serve-sim session
-  or pass `--relaunch`.
-- **`--relaunch`:** restarts the app and waits for the helper to acknowledge the change. Early
-  native launch callbacks can read before the write; restart again after acknowledgement if the
-  app caches that read. If publishing fails after the app stops, serve-sim attempts to restart it
-  and reports the failure. A relaunch withdraws an unclaimed request on timeout.
+- **Closed app:** the running session can queue Expo SecureStore sets and Generic password or
+  KeychainAccess sets and deletes in memory for up to an hour. Open the app before the session
+  ends; serve-sim syncs and applies queued writes within a bounded startup window before
+  `UIApplication` finishes initializing so launch reads see them on first launch (if serve-sim
+  cannot publish in time, the queued write fails rather than applying late; code
+  running before `UIApplicationMain`, such as `+load`, can still read earlier). Disabling
+  Keychain or stopping the owner discards pending writes. For other operations, or if there is no
+  running queue owner, open the app or use `--relaunch` and wait for a reply.
+- **Missing reply before a claim:** serve-sim withdraws the request before retrying or reporting
+  the failure.
+- **`--relaunch`:** restarts the app and waits for the helper to acknowledge the change. Code
+  running before `UIApplicationMain` (such as `+load`) can still read before the write and cache
+  the result, needing another restart after acknowledgement. If publishing fails after the app
+  stops, serve-sim attempts to restart it and reports the failure. A relaunch withdraws an
+  unclaimed request on timeout.
 - **Missing reply after a claim:** the CLI exits with an error, and the change may have already
   applied. Verify the result in the app before retrying. `serve-sim keychain list` shows only keys
   or services.
@@ -80,6 +89,6 @@ service-less string accounts with the selected prefix. Set accepts string values
   entitlement.
 - `Keychain access is unavailable…`: no serve-sim session runs for this simulator, it was started
   with `--disable keychain`, the `capabilities.set` host action turned keychain off, or this
-  serve-sim install has no built keychain library (`dist/simkc/libSimKeychain.dylib`).
+  serve-sim install has no built keychain libraries (`dist/simkc/libSimKeychain.dylib` and `dist/simkc/libSimKeychainStartup.dylib`).
 
 Not supported: biometric-protected items, Android.

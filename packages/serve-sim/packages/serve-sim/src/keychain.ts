@@ -1,5 +1,5 @@
 import {
-  runKeychainOperations,
+  runKeychainSessionOperations,
   type KeychainAccessible,
   type KeychainItemAttributes,
   type KeychainListedItem,
@@ -326,7 +326,7 @@ export interface KeychainKeyResult {
   message: string;
 }
 
-/** An unanswered request is queued for up to one hour. */
+/** A deferred write is retained only by the live serve-sim session. */
 export type KeychainWriteSummary =
   | { applied: true; keys: KeychainKeyResult[] }
   | { applied: false };
@@ -347,34 +347,29 @@ function keyResult(
 
 interface KeychainWriteOptions {
   relaunch?: boolean;
-  keepQueued?: boolean;
+  keepPending?: boolean;
+  waitForConfirmation?: boolean;
+  onQueued?: () => void;
 }
-
-const KEYCHAIN_NO_REPLY =
-  "The app’s Keychain helper did not answer. Open the app or relaunch it and retry.";
 
 export async function setKeychainValues(
   target: KeychainTarget,
   entries: [key: string, value: string][],
-  { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
+  {
+    relaunch = false,
+    keepPending = true,
+    waitForConfirmation,
+    onQueued,
+  }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
   const operations = keychainSetOperations(target.format, entries, formatOptions(target));
-  // @ref LLP 0020#running-and-closed-apps — an older helper cannot apply a clear-set.
-  const queue = keepQueued && operations.every(({ op }) => op === "set");
-  const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
-    keepQueued: queue,
+  const outcome = await runKeychainSessionOperations(target.udid, target.bundleId, operations, {
     relaunch,
+    keepPending: keepPending && operations.every(({ op }) => op === "set"),
+    waitForConfirmation,
+    onQueued,
   });
-  if (!outcome.applied) {
-    if (!keepQueued) throw new Error(KEYCHAIN_NO_REPLY);
-    if (!queue) {
-      throw new Error(
-        "The Keychain helper did not answer, so the set was withdrawn. " +
-          "Open the app in an up-to-date serve-sim session and retry, or pass --relaunch in the CLI.",
-      );
-    }
-    return { applied: false };
-  }
+  if (!outcome.applied) return { applied: false };
   return {
     applied: true,
     keys: entries.map(([key], index) => keyResult("set", key, outcome.results[index]!)),
@@ -384,27 +379,22 @@ export async function setKeychainValues(
 export async function deleteKeychainValues(
   target: KeychainTarget,
   keys: string[],
-  { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
+  {
+    relaunch = false,
+    keepPending = true,
+    waitForConfirmation,
+    onQueued,
+  }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
   const operations = keychainDeleteOperations(target.format, keys, formatOptions(target));
-  // @ref LLP 0020#running-and-closed-apps — only a single-item delete can queue.
-  const queue =
-    keepQueued &&
-    operations.every((operation) => operation.op === "delete" && operation.service !== undefined);
-  const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
-    keepQueued: queue,
+  const outcome = await runKeychainSessionOperations(target.udid, target.bundleId, operations, {
     relaunch,
+    keepPending:
+      keepPending && operations.every((op) => op.op === "delete" && op.service !== undefined),
+    waitForConfirmation,
+    onQueued,
   });
-  if (!outcome.applied) {
-    if (!keepQueued) throw new Error(KEYCHAIN_NO_REPLY);
-    if (!queue) {
-      throw new Error(
-        "The Keychain helper did not answer, so the delete was withdrawn. " +
-          "Open the app in an up-to-date serve-sim session and retry, or pass --relaunch in the CLI.",
-      );
-    }
-    return { applied: false };
-  }
+  if (!outcome.applied) return { applied: false };
   return {
     applied: true,
     keys: keys.map((key, index) => keyResult("delete", key, outcome.results[index]!)),
@@ -424,7 +414,11 @@ export async function listKeychainKeys(target: KeychainTarget): Promise<string[]
     target.format === "keychain-swift"
       ? [{ op: "list-service-less", keyPrefix: options.keyPrefix ?? "", accessGroup }]
       : services.map((service) => ({ op: "list", service, accessGroup }));
-  const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
+  const outcome = await runKeychainSessionOperations(target.udid, target.bundleId, operations, {
+    relaunch: false,
+    keepPending: false,
+    allowNoReply: true,
+  });
   if (!outcome.applied) {
     throw new Error(
       `${target.bundleId} did not answer. Open it in a serve-sim session and retry; an app ` +

@@ -23,7 +23,7 @@ enum KeychainMailboxIO {
     private static let validNonce = try! NSRegularExpression(pattern: "^" + nonce + "$")
 
     enum Failure: Error, CustomStringConvertible {
-        case unsafeDirectory, unsafeLock, unreadableAnswer, invalidFilename, requestTooLarge, invalidOrder
+        case unsafeDirectory, unsafeLock, unreadableAnswer, invalidFilename, requestTooLarge, invalidOrder, startupWindowMissed
 
         var description: String {
             switch self {
@@ -39,7 +39,64 @@ enum KeychainMailboxIO {
                 return "The keychain mailbox has an invalid request order."
             case .requestTooLarge:
                 return "Keychain request exceeds 1 MiB. Send fewer or smaller items."
+            case .startupWindowMissed:
+                return "The app started before the queued Keychain write could be delivered ahead of its first read. Retry with the app open or use --relaunch."
             }
+        }
+    }
+
+    /// Serializes startup deadline/cancellation updates against the final `renameat`.
+    final class PublishGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var deadline: Double?
+        private var cancelled = false
+        private var published = false
+
+        private func combinedDeadline(_ fallbackDeadline: Double?) -> Double? {
+            switch (deadline, fallbackDeadline) {
+            case let (.some(a), .some(b)): return min(a, b)
+            case let (.some(a), .none): return a
+            case let (.none, .some(b)): return b
+            case (.none, .none): return nil
+            }
+        }
+
+        func setDeadline(_ value: Double) {
+            lock.lock()
+            defer { lock.unlock() }
+            deadline = deadline.map { min($0, value) } ?? value
+        }
+
+        func cancel() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if published { return true }
+            cancelled = true
+            return false
+        }
+
+        func checkBeforeWork(_ fallbackDeadline: Double?) throws {
+            let (isCancelled, cutoff): (Bool, Double?) = {
+                lock.lock()
+                defer { lock.unlock() }
+                return (cancelled, combinedDeadline(fallbackDeadline))
+            }()
+            if isCancelled { throw Failure.startupWindowMissed }
+            if let cutoff, Date().timeIntervalSince1970 * 1000 >= cutoff {
+                throw Failure.startupWindowMissed
+            }
+        }
+
+        func commitRename(_ fallbackDeadline: Double?, rename: () throws -> Void) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { throw Failure.startupWindowMissed }
+            if let cutoff = combinedDeadline(fallbackDeadline),
+               Date().timeIntervalSince1970 * 1000 >= cutoff {
+                throw Failure.startupWindowMissed
+            }
+            try rename()
+            published = true
         }
     }
 
@@ -59,7 +116,19 @@ enum KeychainMailboxIO {
         throw error
     }
 
-    static func publish(_ container: String, nonce: String, body: String, now: Double) throws -> String {
+    static func publish(
+        _ container: String,
+        nonce: String,
+        body: String,
+        now: Double,
+        deadline: Double? = nil,
+        gate: PublishGate? = nil
+    ) throws -> String {
+        if let gate {
+            try gate.checkBeforeWork(deadline)
+        } else if let deadline, Date().timeIntervalSince1970 * 1000 >= deadline {
+            throw Failure.startupWindowMissed
+        }
         guard matches(validNonce, nonce) else { throw Failure.invalidFilename }
         let data = Data(body.utf8)
         guard data.count <= maxBytes else { throw Failure.requestTooLarge }
@@ -89,7 +158,16 @@ enum KeychainMailboxIO {
                         written += count
                     }
                 }
-                guard renameat(requests, pending, requests, name) == 0 else { throw posixError() }
+                if let gate {
+                    try gate.commitRename(deadline) {
+                        guard renameat(requests, pending, requests, name) == 0 else { throw posixError() }
+                    }
+                } else {
+                    if let deadline, Date().timeIntervalSince1970 * 1000 >= deadline {
+                        throw Failure.startupWindowMissed
+                    }
+                    guard renameat(requests, pending, requests, name) == 0 else { throw posixError() }
+                }
                 return name
             }
         }
@@ -137,21 +215,13 @@ enum KeychainMailboxIO {
         }
     }
 
-    /// Returns true if an unclaimed request still existed at the deadline.
-    static func finish(_ container: String, name: String, keepQueued: Bool) throws -> Bool {
+    /// Returns true if an unclaimed request was removed.
+    static func withdraw(_ container: String, name: String) throws -> Bool {
         guard matches(pendingRequest, name) else { throw Failure.invalidFilename }
         do {
             return try withMailbox(container, create: false) { mailbox in
                 try withChild(mailbox, "requests", create: false) { requests in
-                    if !keepQueued {
-                        if unlinkat(requests, name, 0) == 0 { return true }
-                        if errno == ENOENT { return false }
-                        throw posixError()
-                    }
-                    var info = stat()
-                    if fstatat(requests, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-                        return regular(info)
-                    }
+                    if unlinkat(requests, name, 0) == 0 { return true }
                     if errno == ENOENT { return false }
                     throw posixError()
                 }

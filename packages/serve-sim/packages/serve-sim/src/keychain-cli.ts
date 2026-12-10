@@ -25,6 +25,8 @@ interface KeychainCliOptions {
   json?: boolean;
 }
 
+type KeychainMutationOptions = KeychainCliOptions & { relaunch?: boolean; wait?: boolean };
+
 const KeychainEntries = z.array(z.tuple([z.string(), z.string()]));
 
 function fail(message: string): void {
@@ -91,8 +93,7 @@ function report(
     console.log(JSON.stringify({ udid: target.udid, bundleId: target.bundleId, ...summary }));
   } else if (!summary.applied) {
     console.log(
-      `${target.bundleId} did not answer. The request is queued for up to one hour. ` +
-        "Open the app to apply it, or pass --relaunch.",
+      `The running serve-sim session queued the change for ${target.bundleId}. Open the app within an hour and before the session ends.`,
     );
   } else {
     for (const { key, ok, message } of summary.keys) {
@@ -102,6 +103,13 @@ function report(
   if (summary.applied && summary.keys.some(({ ok }) => !ok)) {
     process.exitCode = 1;
   }
+}
+
+function printQueuedNotice(bundleId: string): void {
+  console.error(
+    `Waiting for ${bundleId} to open to apply the queued Keychain change… ` +
+      "(Ctrl-C stops waiting and leaves it queued for up to 1 hour; pass --no-wait to return immediately.)",
+  );
 }
 
 async function run(action: () => Promise<void>): Promise<void> {
@@ -151,14 +159,11 @@ export function registerKeychainCommands(
         new Option("--accessible <when>", "When the item is readable").choices(KEYCHAIN_ACCESSIBLE),
       )
       .option("--username <name>", "react-native-keychain: the username stored with each password")
+      .option("--no-wait", "Return as soon as a closed-app write is queued")
       .option("--relaunch", "Restart the app and wait for the helper's answer"),
     deviceOpt,
   ).action(
-    (
-      bundleId: string,
-      pairs: string[],
-      opts: KeychainCliOptions & { fromFile?: string; relaunch?: boolean },
-    ) =>
+    (bundleId: string, pairs: string[], opts: KeychainMutationOptions & { fromFile?: string }) =>
       run(async () => {
         const fileText =
           opts.fromFile === undefined
@@ -169,7 +174,11 @@ export function registerKeychainCommands(
         report(
           target,
           "set",
-          await setKeychainValues(target, entries, { relaunch: opts.relaunch }),
+          await setKeychainValues(target, entries, {
+            relaunch: opts.relaunch,
+            waitForConfirmation: opts.wait !== false,
+            onQueued: () => printQueuedNotice(bundleId),
+          }),
           opts.json,
         );
       }),
@@ -181,15 +190,20 @@ export function registerKeychainCommands(
       .description("Delete values from the app's keychain")
       .argument("<bundle-id>")
       .argument("<keys...>")
+      .option("--no-wait", "Return as soon as a closed-app deletion is queued")
       .option("--relaunch", "Restart the app and wait for the helper's answer"),
     deviceOpt,
-  ).action((bundleId: string, keys: string[], opts: KeychainCliOptions & { relaunch?: boolean }) =>
+  ).action((bundleId: string, keys: string[], opts: KeychainMutationOptions) =>
     run(async () => {
       const target = await targetOf(bundleId, opts);
       report(
         target,
         "delete",
-        await deleteKeychainValues(target, keys, { relaunch: opts.relaunch }),
+        await deleteKeychainValues(target, keys, {
+          relaunch: opts.relaunch,
+          waitForConfirmation: opts.wait !== false,
+          onQueued: () => printQueuedNotice(bundleId),
+        }),
         opts.json,
       );
     }),

@@ -41,6 +41,7 @@ import { isDeviceNotBooted, shutdownDevice, getDeviceState } from "./device";
 import { simctl, simctlSync } from "./simctl";
 import { timeStartup } from "./startup-timing";
 import { additionalDylibs } from "./additional-dylibs";
+import { retireKeychainSessionQueue } from "./keychain-session-queue";
 
 export {
   type Capability,
@@ -69,6 +70,7 @@ function releaseLaunchStateUnlocked(
   udid: string,
   ownerPid: number,
   onRelease?: (capability: RecordedCapability) => void,
+  onKeychainRetired?: (stopping: Promise<void>) => void,
 ): boolean {
   const previous = readLaunchState(udid, ownerPid);
   if (!previous) return false;
@@ -81,6 +83,11 @@ function releaseLaunchStateUnlocked(
     delete previous.exclusivePid;
   for (const record of Object.values(previous.capabilities)) {
     if (record.ownerPid === ownerPid) onRelease?.(record);
+  }
+  const retiredKeychain = previous.capabilities.keychain?.ownerPid === ownerPid;
+  if (retiredKeychain) {
+    const stopping = retireKeychainSessionQueue(udid, ownerPid);
+    if (stopping) onKeychainRetired?.(stopping);
   }
   if (
     Object.keys(kept).length === 0 &&
@@ -145,24 +152,32 @@ export async function releaseSession(
   options: { shutdown?: boolean } = {},
 ): Promise<void> {
   await waitForLaunchUpdates();
-  await withLaunchStateLock(udid, async () => {
-    if (options.shutdown) {
-      // Keep ownership and configuration until native shutdown is confirmed under this lock.
-      assertDeviceOwnership(udid, ownerPid);
-      await shutdownDevice(udid);
-      if ((await getDeviceState(udid)) !== "Shutdown")
-        throw new Error(`Simulator ${udid} did not shut down.`);
-    }
-    const previousStartup = managedStartupDylibs(udid);
-    const othersRemain = releaseLaunchStateUnlocked(udid, ownerPid, onRelease);
-    if (options.shutdown) {
-      // launchd's environment died with the device; only local ownership files remain.
-      writeManagedStartupDylibs(udid, []);
-      rmSync(capabilityConfigPath(udid), { force: true });
-    } else if (!othersRemain) removeCapabilityLoaderSync(udid);
-    else removeReleasedStartupSync(udid, previousStartup);
-    armedHere.delete(udid);
-  });
+  let keychainStopping: Promise<void> | undefined;
+  try {
+    await withLaunchStateLock(udid, async () => {
+      if (options.shutdown) {
+        // Keep ownership and configuration until native shutdown is confirmed under this lock.
+        assertDeviceOwnership(udid, ownerPid);
+        await shutdownDevice(udid);
+        if ((await getDeviceState(udid)) !== "Shutdown")
+          throw new Error(`Simulator ${udid} did not shut down.`);
+      }
+      const previousStartup = managedStartupDylibs(udid);
+      const othersRemain = releaseLaunchStateUnlocked(udid, ownerPid, onRelease, (stopping) => {
+        keychainStopping = stopping;
+      });
+      if (options.shutdown) {
+        // launchd's environment died with the device; only local ownership files remain.
+        writeManagedStartupDylibs(udid, []);
+        rmSync(capabilityConfigPath(udid), { force: true });
+      } else if (!othersRemain) removeCapabilityLoaderSync(udid);
+      else removeReleasedStartupSync(udid, previousStartup);
+      armedHere.delete(udid);
+    });
+  } finally {
+    // An active relaunch can need the same device lock to finish withdrawing its request.
+    await keychainStopping;
+  }
 }
 
 export async function stopLaunchSession(
@@ -667,47 +682,57 @@ export async function configureCapability(
   }: ConfigureOptions,
 ): Promise<void> {
   const context: CapabilityContext = { udid, bundleId, options, enabled };
-  await withLaunchStateLock(udid, async () => {
-    if (preserveForeignOwner) {
-      const state = readLaunchState(udid);
-      const owner = state?.capabilities[definition.name]?.ownerPid;
-      if (state && owner != null && owner !== ownerPid) {
-        // The original owner keeps its record, including when a reboot cleared launchd.
-        if (
-          enabled &&
-          !(await isCapabilityArmed(udid, definition.name, {}, simctl, {
-            preserveForeignLoader: true,
-          }))
-        ) {
-          await publishLaunchState(udid, state);
+  let keychainStopping: Promise<void> | undefined;
+  try {
+    await withLaunchStateLock(udid, async () => {
+      if (preserveForeignOwner) {
+        const state = readLaunchState(udid);
+        const owner = state?.capabilities[definition.name]?.ownerPid;
+        if (state && owner != null && owner !== ownerPid) {
+          // The original owner keeps its record, including when a reboot cleared launchd.
+          if (
+            enabled &&
+            !(await isCapabilityArmed(udid, definition.name, {}, simctl, {
+              preserveForeignLoader: true,
+            }))
+          ) {
+            await publishLaunchState(udid, state);
+          }
+          onPreservedOwner?.(owner);
+          return;
         }
-        onPreservedOwner?.(owner);
+      }
+      if (!enabled) {
+        if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
+          await disableCapabilityUnlocked(
+            udid,
+            bundleId,
+            definition.name,
+            { relaunch: false, armSession },
+            (stopping) => {
+              keychainStopping = stopping;
+            },
+          );
+        }
+        await definition.setEnabled(context);
         return;
       }
-    }
-    if (!enabled) {
-      if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
-        await disableCapabilityUnlocked(udid, bundleId, definition.name, {
-          relaunch: false,
-          armSession,
-        });
+      assertCapabilityOwner(udid, definition, ownerPid);
+      const preparation = await prepareCapability(definition, context);
+      if (!preparation) {
+        throw new Error(
+          `Capability ${definition.name} declined to start on ${udid}. Check its configuration and retry.`,
+        );
       }
-      await definition.setEnabled(context);
-      return;
-    }
-    assertCapabilityOwner(udid, definition, ownerPid);
-    const preparation = await prepareCapability(definition, context);
-    if (!preparation) {
-      throw new Error(
-        `Capability ${definition.name} declined to start on ${udid}. Check its configuration and retry.`,
-      );
-    }
-    await publishPreparations(udid, bundleId, [preparation], ownerPid, armSession);
-    if (relaunch) {
-      const state = readLaunchState(udid);
-      if (state) await relaunchTarget(udid, bundleId, state);
-    }
-  });
+      await publishPreparations(udid, bundleId, [preparation], ownerPid, armSession);
+      if (relaunch) {
+        const state = readLaunchState(udid);
+        if (state) await relaunchTarget(udid, bundleId, state);
+      }
+    });
+  } finally {
+    await keychainStopping;
+  }
 }
 
 async function publishPreparations(
@@ -915,8 +940,10 @@ export async function relaunchAppWithPreparation<T>(
   bundleId: string,
   prepare: () => Promise<T>,
   discardPreparation: (prepared: T) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<T> {
   return await withLaunchStateLock(udid, async () => {
+    signal?.throwIfAborted();
     const state = readLaunchState(udid) ?? { launchArgs: [], capabilities: {} };
     await terminateForRelaunch(udid, bundleId);
     let prepared: T;
@@ -957,7 +984,16 @@ export async function disableCapability(
   name: string,
   options: EnableOptions = {},
 ): Promise<void> {
-  await withLaunchStateLock(udid, () => disableCapabilityUnlocked(udid, bundleId, name, options));
+  let keychainStopping: Promise<void> | undefined;
+  try {
+    await withLaunchStateLock(udid, () =>
+      disableCapabilityUnlocked(udid, bundleId, name, options, (stopping) => {
+        keychainStopping = stopping;
+      }),
+    );
+  } finally {
+    await keychainStopping;
+  }
 }
 
 // launchctl values end with the boot, so a device that is off only needs its saved state.
@@ -976,7 +1012,8 @@ async function disableCapabilityUnlocked(
   udid: string,
   bundleId: string | null,
   name: string,
-  { relaunch = true, armSession = false }: EnableOptions & { armSession?: boolean } = {},
+  { relaunch = true, armSession = false }: EnableOptions & { armSession?: boolean },
+  onKeychainRetired: (stopping: Promise<void>) => void,
 ): Promise<void> {
   const previous = readLaunchState(udid);
   if (!previous || (!armSession && !(name in previous.capabilities))) {
@@ -1005,6 +1042,10 @@ async function disableCapabilityUnlocked(
       : {}),
   };
   const booted = await withdrawLaunchState(udid, state);
+  if (name === "keychain") {
+    const stopping = retireKeychainSessionQueue(udid, previous.capabilities[name]?.ownerPid);
+    if (stopping) onKeychainRetired(stopping);
+  }
   // The saved session still needs its loader when capture reboots an offline device.
   if (armSession && !booted) armedHere.add(udid);
   if (relaunch && booted) await relaunchTarget(udid, bundleId, state);

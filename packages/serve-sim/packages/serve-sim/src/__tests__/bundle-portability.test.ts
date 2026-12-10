@@ -39,6 +39,7 @@ const ARM64_MACH_O_ARTIFACTS = [
   "dist/simpb/libSimPasteboardReader.dylib",
   "dist/simpb/serve-sim-pasteboard",
   "dist/simkc/libSimKeychain.dylib",
+  "dist/simkc/libSimKeychainStartup.dylib",
   "dist/capability-loader/libServeSimCapabilityLoader.dylib",
 ] as const;
 
