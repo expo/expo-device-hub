@@ -239,13 +239,14 @@ export class MicInjector {
   }
 
   /**
-   * Changes the loop flag of the loaded clip and keeps its position. A finished clip that now
-   * loops starts again from the beginning.
+   * Changes the loop flag of the loaded clip and keeps its position. A finished non-looping clip
+   * that starts looping plays again from the beginning; repeated `setLoop(true)` is idempotent.
    */
   setLoop(loop: boolean): MicInjectorStatus {
     const clip = this.#clip();
+    const wasLooping = clip.loop;
     clip.loop = loop;
-    if (loop && clip.offset >= clip.pcm.length) clip.offset = 0;
+    if (loop && !wasLooping && clip.offset >= clip.pcm.length) clip.offset = 0;
     return this.status();
   }
 
@@ -266,7 +267,9 @@ export class MicInjector {
   }
 
   #isRecordingFresh(): boolean {
-    return this.#recording && this.#now() - this.#lastConfirmedRecordingAt <= this.#recordingStaleMs;
+    return (
+      this.#recording && this.#now() - this.#lastConfirmedRecordingAt <= this.#recordingStaleMs
+    );
   }
 
   /**

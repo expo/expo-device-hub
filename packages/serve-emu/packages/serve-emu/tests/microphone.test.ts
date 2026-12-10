@@ -587,6 +587,47 @@ describe("middleware microphone routes", () => {
       stream: "idle",
       source: { kind: "silence" },
     });
+    const replayAfter = await router.handleRequest(
+      new Request("http://router.test/api/microphone/replay", { method: "POST" }),
+    );
+    expect(replayAfter!.status).toBe(409);
+    await router.stopAll();
+  });
+
+  test("rejects replay and reports no loaded clip after a boot identity change on a retained one-shot clip", async () => {
+    let bootId: string | null = "pid_111.ini:1000:8554";
+    const devices: Device[] = [{ serial: SERIAL, state: "device" }];
+    const injectors = new MicInjectors({
+      create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      readBootId: () => bootId,
+    });
+    const router = createRouter(
+      {},
+      {
+        micInjectors: injectors,
+        listDevices: async () => devices,
+        listAllDevices: async () => devices,
+      },
+    );
+    const uploaded = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?label=once&loop=false", {
+        method: "POST",
+        body: new Uint8Array(pcmWav(Buffer.alloc(16, 1))),
+      }),
+    );
+    expect(uploaded!.status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "once" });
+
+    bootId = "pid_222.ini:2000:8554";
+    const replay = await router.handleRequest(
+      new Request("http://router.test/api/microphone/replay", { method: "POST" }),
+    );
+    expect(replay!.status).toBe(409);
+    const status = await router.handleRequest(new Request("http://router.test/api/microphone"));
+    expect(parseMicrophoneStatusResponse(await status!.json()).microphone).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
     await router.stopAll();
   });
 

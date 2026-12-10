@@ -1312,6 +1312,15 @@ describe("MicInjector file clips", () => {
       finished: false,
     });
 
+    // Repeated setLoop(true) while already looping at EOF must be idempotent so a subsequent
+    // setLoop(false) before the next packet wraps still stops without an extra playback.
+    expect(injector.setLoop(true).source).toMatchObject({
+      kind: "audio",
+      loop: true,
+      positionMs: 0,
+      durationMs: MAX_AHEAD_MS,
+      finished: false,
+    });
     // Disabling loop before the next packet wraps finishes at EOF instead of starting iteration 2.
     expect(injector.setLoop(false).source).toMatchObject({
       kind: "audio",
@@ -1477,7 +1486,7 @@ describe("MicInjector live streams", () => {
     await injector.dispose();
   });
 
-  test("validates and tracks sampleRate while idle and accepts audio while starting", async () => {
+  test("validates sampleRate while idle and drops live PCM during delayed open even across stop/restart", async () => {
     const clock = new FakeClock();
     let recording = false;
     let resolveOpen!: (stream: FakeStream) => void;
@@ -1504,15 +1513,28 @@ describe("MicInjector live streams", () => {
       bufferedMs: 0,
     });
 
-    // Transition to "starting" (openStream still pending): audio pushed now is kept.
+    // Transition to "starting" (openStream pending): stop recording, push 100 ms of idle audio,
+    // then restart recording before openStream resolves. Idle samples must be dropped.
     recording = true;
     await clock.advance(RECORDING_POLL_MS);
     expect(injector.status().stream).toBe("starting");
-    expect(injector.pushStreamPcm(streamId, constantPcm(40, 100), 44_100)).toBe(true);
-    expect(injector.status().source).toMatchObject({ bufferedMs: 40 });
+    recording = false;
+    await clock.advance(100);
+    expect(injector.pushStreamPcm(streamId, constantPcm(100, 200), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({ bufferedMs: 0 });
+    recording = true;
     resolveOpen(stream);
     await clock.advance(40);
-    expect(stream.packets.slice(0, 2).every((packet) => everySample(packet, 50))).toBe(true);
+    // First packets on the newly confirmed recording must not contain the idle 200 (100 attenuated) samples.
+    expect(stream.packets.every(isSilent)).toBe(true);
+
+    // Fresh audio pushed after open confirms recording is delivered normally.
+    const before = stream.packets.length;
+    expect(injector.pushStreamPcm(streamId, constantPcm(40, 100), 44_100)).toBe(true);
+    await clock.advance(40);
+    expect(
+      stream.packets.slice(before, before + 2).every((packet) => everySample(packet, 50)),
+    ).toBe(true);
     await injector.dispose();
   });
 
