@@ -408,7 +408,9 @@ export class DeviceSession {
 
   // Teardown must not fail on HID cleanup; injected test doubles can omit dispose.
   private async disposeHid(): Promise<void> {
-    await this.hid.dispose?.();
+    try {
+      await this.hid.dispose?.();
+    } catch {}
   }
 
   private createHid(udid: string): NativeHid {
@@ -603,6 +605,9 @@ export class DeviceSession {
     this.unsubscribeScreenChanges = undefined;
     const deviceStateDetached = this.unsubscribeDeviceState?.().catch(() => {});
     this.unsubscribeDeviceState = undefined;
+    // Stopping the CoreDevice retry does not affect input still in flight, and
+    // shutdown need not wait for it.
+    void this.disposeHid();
     this.queueInputCleanup(this.serverInput, true);
     for (const ws of this.admittedHidSockets) {
       this.discardQueuedInput(ws);
@@ -622,7 +627,6 @@ export class DeviceSession {
     void stoppingStartup?.catch(() => {});
     this.closing = (async () => {
       await this.retireInputConsumers();
-      await this.disposeHid();
       if (!stoppingStartup) await this.captureStart?.catch(() => {});
       await Promise.all([screenChangesDetached, deviceStateDetached]);
       let recordingError: unknown = this.recordingFailure;
