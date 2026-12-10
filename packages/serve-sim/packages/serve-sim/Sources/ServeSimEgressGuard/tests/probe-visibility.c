@@ -55,7 +55,7 @@ int proc_listpids(uint32_t type, uint32_t uid, void *buffer, int bytes) {
     errno = EINVAL;
     return -1;
   }
-  if (is_mode("PRE_EXEC_CHILD")) {
+  if (is_mode("PRE_EXEC_CHILD") || is_mode("ARGS_RENAMED_EXEC_CHILD")) {
     const int needed = (int)(2 * sizeof(int));
     if (!buffer) return needed;
     if (bytes < needed) return -1;
@@ -75,9 +75,13 @@ int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int bytes
   (void)argument;
   const char *failure = getenv("EG_TEST_PROBE_ERROR");
   static int identity_reads;
+  const int call = pid == 424242 ? ++identity_reads : 0;
   int is_args_test = failure && strncmp(failure, "ARGS_", 5) == 0;
   int is_pre_exec_test = is_mode("PRE_EXEC_CHILD");
-  if (is_args_test && identity_reads++ > 0 && strcmp(failure, "ARGS_EXITED") == 0) {
+  if (((is_mode("ARGS_EXITED") || is_mode("ARGS_EXITED_EACCES") ||
+        is_mode("ARGS_NONMATCH_EXITED") || is_mode("ARGS_MATCH_EXITED")) &&
+       call > 1) ||
+      (is_mode("ARGS_EXITED_ON_RETRY_EINVAL") && call >= 3)) {
     errno = ESRCH;
     return 0;
   }
@@ -101,10 +105,26 @@ int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int bytes
       }
       return bytes;
     }
-    if (is_mode("ARGS_REUSED_PID_EINVAL") && identity_reads > 1) {
+    if (is_mode("ARGS_RENAMED_EXEC_CHILD")) {
+      info->pbi_flags = PROC_FLAG_LP64 | PROC_FLAG_EXEC;
+      if (pid == 424242) {
+        info->pbi_ppid = 424243;
+        info->pbi_start_tvusec = 200;
+        strcpy(info->pbi_comm, call == 1 ? "launchd_sim" : "SpringBoard");
+      } else {
+        info->pbi_ppid = 1;
+        strcpy(info->pbi_comm, "launchd_sim");
+      }
+      return bytes;
+    }
+    if ((is_mode("ARGS_REUSED_PID_EINVAL") && call > 1) ||
+        (is_mode("ARGS_RETRY_REUSED_NONMATCH") && call >= 3)) {
       info->pbi_start_tvusec = 999;
     }
     int is_candidate = is_args_test || strcmp(failure, "CANDIDATE_PATH") == 0;
+    if ((is_mode("ARGS_CHANGED_COMM_EINVAL") || is_mode("ARGS_MATCH_CHANGED_COMM")) && call > 1) {
+      is_candidate = 0;
+    }
     strcpy(info->pbi_comm, is_candidate ? "launchd_sim" : "unrelated");
     info->pbi_flags = PROC_FLAG_LP64 | PROC_FLAG_EXEC;
     return bytes;
@@ -114,8 +134,18 @@ int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int bytes
 }
 
 int proc_pidpath(int pid, void *buffer, uint32_t size) {
-  (void)pid;
   const char *failure = getenv("EG_TEST_PROBE_ERROR");
+  static int path_reads;
+  const int call = pid == 424242 ? ++path_reads : 0;
+  if (is_mode("ARGS_RENAMED_EXEC_CHILD") && pid == 424242 && call >= 3) {
+    const char child_path[] = "/stub/SpringBoard";
+    if (size >= sizeof child_path) {
+      memcpy(buffer, child_path, sizeof child_path);
+      return (int)sizeof child_path;
+    }
+    errno = ENOMEM;
+    return 0;
+  }
   const char path[] = "/stub/launchd_sim";
   if (failure && (strncmp(failure, "ARGS_", 5) == 0 || strcmp(failure, "PRE_EXEC_CHILD") == 0) &&
       size >= sizeof path) {
@@ -146,21 +176,50 @@ int sysctl(int *name, unsigned int length, void *out, size_t *out_size, void *in
     return -1;
   }
   procargs_calls++;
-  if (is_mode("PRE_EXEC_CHILD")) {
+  if (is_mode("PRE_EXEC_CHILD") || is_mode("ARGS_RENAMED_EXEC_CHILD")) {
     if (name[2] == 424242) {
       errno = EINVAL;
       return -1;
     }
     return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
   }
-  if (is_mode("ARGS_TRANSIENT_EINVAL") || is_mode("ARGS_REUSED_PID_EINVAL")) {
+  if (is_mode("ARGS_TRANSIENT_EINVAL") || is_mode("ARGS_REUSED_PID_EINVAL") ||
+      is_mode("ARGS_CHANGED_COMM_EINVAL")) {
     if (procargs_calls == 1) {
       errno = EINVAL;
       return -1;
     }
     return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
   }
-  if (is_mode("ARGS_PERSISTENT_EINVAL")) {
+  if (is_mode("ARGS_RETRY_REUSED_NONMATCH")) {
+    if (procargs_calls == 1) {
+      errno = EINVAL;
+      return -1;
+    }
+    return write_procargs(out, out_size, "00000000-0000-4000-8000-000000000000");
+  }
+  if (is_mode("ARGS_NONMATCH_EXITED")) {
+    return write_procargs(out, out_size, "00000000-0000-4000-8000-000000000000");
+  }
+  if (is_mode("ARGS_MATCH_EXITED") || is_mode("ARGS_MATCH_CHANGED_COMM")) {
+    return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
+  }
+  if (is_mode("ARGS_EINVAL_LAST_RETRY")) {
+    if (procargs_calls < 11) {
+      errno = EINVAL;
+      return -1;
+    }
+    return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
+  }
+  if (is_mode("ARGS_EINVAL_PAST_BUDGET")) {
+    if (procargs_calls <= 11) {
+      errno = EINVAL;
+      return -1;
+    }
+    return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
+  }
+  if (is_mode("ARGS_EXITED") || is_mode("ARGS_EXITED_ON_RETRY_EINVAL") ||
+      is_mode("ARGS_PERSISTENT_EINVAL")) {
     errno = EINVAL;
     return -1;
   }

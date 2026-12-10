@@ -25,6 +25,16 @@ static int same_process(const struct proc_bsdinfo *a, const struct proc_bsdinfo 
          a->pbi_start_tvusec == b->pbi_start_tvusec;
 }
 
+static int is_exec_launchd_candidate(const struct proc_bsdinfo *info, uid_t uid) {
+  return info->pbi_uid == uid && strcmp(info->pbi_comm, "launchd_sim") == 0 &&
+         (info->pbi_flags & PROC_FLAG_EXEC) != 0;
+}
+
+static int is_launchd_path(const char *path) {
+  const char *name = strrchr(path, '/');
+  return name != NULL && strcmp(name + 1, "launchd_sim") == 0;
+}
+
 // Require the launchd bootstrap argument's complete device suffix, not a UDID substring.
 static int device_argument(int pid, const char *suffix) {
   const int argument_limit = 4 * 1024 * 1024;
@@ -108,14 +118,17 @@ int main(int argc, char **argv) {
   if (argc != 2 || !device_id(argv[1])) { fprintf(stderr, "usage: serve-sim-egress-boot-identity UDID\n"); return 2; }
   char suffix[128];
   snprintf(suffix, sizeof suffix, "/Devices/%s/data/var/run/launchd_bootstrap.plist", argv[1]);
-  int bytes = proc_listpids(PROC_UID_ONLY, getuid(), NULL, 0);
+  const uid_t uid = getuid();
+  int bytes = proc_listpids(PROC_UID_ONLY, uid, NULL, 0);
   if (bytes <= 0 || bytes > INT_MAX / 2) return scan_failure(NULL, 0, "cannot size process list", 0);
   int capacity = bytes * 2;
   int *pids = calloc(1, (size_t)capacity);
   if (!pids) return scan_failure(NULL, 0, "allocate process list", errno);
-  bytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, capacity);
+  bytes = proc_listpids(PROC_UID_ONLY, uid, pids, capacity);
   if (bytes <= 0 || bytes >= capacity) return scan_failure(pids, 0, "incomplete process list", 0);
   struct proc_bsdinfo selected = {0};
+  const int max_argument_attempts = 11;
+  const long retry_delay_ns = 5 * 1000 * 1000;
   for (size_t i = 0; i < (size_t)bytes / sizeof(int); i++) {
     if (pids[i] <= 1) continue;
     struct proc_bsdinfo before, after;
@@ -125,31 +138,32 @@ int main(int argc, char **argv) {
       if (errno == ESRCH) continue;
       return scan_failure(pids, pids[i], "read process identity", errno);
     }
-    if (before.pbi_uid != getuid()) continue;
     // @ref LLP 0007.000#resident-boot-reclamation — ignore unrelated and pre-exec children
     // Unrelated processes can outlive their executable path, and launchd_sim's
-    // posix_spawn children inherit its name and text vnode before exec completes
-    // while KERN_PROCARGS2 still rejects their inactive task with EINVAL.
-    if (strcmp(before.pbi_comm, "launchd_sim") != 0) continue;
-    if (!(before.pbi_flags & PROC_FLAG_EXEC)) continue;
+    // pre-exec fork/posix_spawn children inherit its name and text vnode while
+    // KERN_PROCARGS2 still rejects inactive posix_spawn tasks with EINVAL.
+    if (!is_exec_launchd_candidate(&before, uid)) continue;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     errno = 0;
     if (proc_pidpath(pids[i], path, sizeof path) <= 0) {
       if (errno == ESRCH) continue;
       return scan_failure(pids, pids[i], "read process path", errno);
     }
-    const char *name = strrchr(path, '/');
-    if (!name || strcmp(name + 1, "launchd_sim") != 0) continue;
+    if (!is_launchd_path(path)) continue;
     int matches = -1;
     int error = 0;
     int disappeared = 0;
-    for (int attempt = 0; attempt < 6; attempt++) {
-      errno = 0;
-      matches = device_argument(pids[i], suffix);
-      if (matches >= 0) break;
-      error = errno;
-      // The process can exit between the path lookup and the argument read, or
-      // briefly return EINVAL while posix_spawn finishes enabling task IPC.
+    int renamed_child = 0;
+    for (int attempt = 0; attempt < max_argument_attempts; attempt++) {
+      if (!renamed_child) {
+        errno = 0;
+        matches = device_argument(pids[i], suffix);
+        if (matches >= 0) break;
+        error = errno;
+      }
+      // The process can exit between the path lookup and the argument read,
+      // briefly return EINVAL while posix_spawn finishes enabling task IPC, or
+      // rename via exec after a torn proc_pidbsdinfo read of p_comm and P_EXEC.
       errno = 0;
       int count_after = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after);
       if (count_after == 0 && errno == ESRCH) {
@@ -157,18 +171,45 @@ int main(int argc, char **argv) {
         break;
       }
       if (error != EINVAL || count_after != (int)sizeof after ||
-          !same_process(&before, &after) || after.pbi_uid != getuid() ||
-          strcmp(after.pbi_comm, "launchd_sim") != 0 || !(after.pbi_flags & PROC_FLAG_EXEC) ||
-          attempt == 5)
+          !same_process(&before, &after) || after.pbi_uid != uid ||
+          !(after.pbi_flags & PROC_FLAG_EXEC))
         break;
-      const struct timespec delay = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 };
+      if (strcmp(after.pbi_comm, "launchd_sim") != 0) {
+        renamed_child = 1;
+        errno = 0;
+        if (proc_pidpath(pids[i], path, sizeof path) <= 0) {
+          if (errno == ESRCH) disappeared = 1;
+          break;
+        }
+        if (!is_launchd_path(path)) {
+          errno = 0;
+          int confirm = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after);
+          if ((confirm == 0 && errno == ESRCH) ||
+              (confirm == (int)sizeof after && same_process(&before, &after) &&
+               after.pbi_uid == uid && strcmp(after.pbi_comm, "launchd_sim") != 0))
+            disappeared = 1;
+          break;
+        }
+      } else if (renamed_child) {
+        break;
+      }
+      if (attempt + 1 == max_argument_attempts) break;
+      const struct timespec delay = { .tv_sec = 0, .tv_nsec = retry_delay_ns };
       nanosleep(&delay, NULL);
     }
     if (disappeared) continue;
     if (matches < 0) return scan_failure(pids, pids[i], "read Simulator boot arguments", error);
+    errno = 0;
+    int count_after = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after);
+    if (count_after != (int)sizeof after || !same_process(&before, &after) ||
+        !is_exec_launchd_candidate(&after, uid)) {
+      int read_error = count_after != (int)sizeof after ? errno : 0;
+      if (!matches && count_after == 0 && read_error == ESRCH) continue;
+      return scan_failure(pids, pids[i], "cannot confirm Simulator boot candidate identity",
+                          read_error);
+    }
     if (!matches) continue;
-    if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after) != (int)sizeof after ||
-        !same_process(&before, &after) || selected.pbi_pid != 0)
+    if (selected.pbi_pid != 0)
       return scan_failure(pids, pids[i], "cannot confirm unique Simulator boot identity", 0);
     selected = after;
   }
