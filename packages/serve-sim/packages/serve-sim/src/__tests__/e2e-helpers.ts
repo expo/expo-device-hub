@@ -63,12 +63,36 @@ export interface FixtureLogReader {
   invalidate(app?: string): void;
 }
 
+// What `simctl get_app_container` prints for a bundle id the device does not have (ENOENT).
+const NOT_INSTALLED_STDERR = "domain=NSPOSIXErrorDomain, code=2";
+
+function isAppNotInstalledError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as {
+    code?: string;
+    killed?: boolean;
+    signal?: string | null;
+    status?: number | null;
+    stderr?: string | Uint8Array;
+  };
+  if (err.killed || err.signal || err.code === "ETIMEDOUT") return false;
+  if (err.status !== 2) return false;
+  const stderr =
+    typeof err.stderr === "string"
+      ? err.stderr
+      : err.stderr instanceof Uint8Array
+        ? Buffer.from(err.stderr).toString("utf-8")
+        : "";
+  return stderr.includes(NOT_INSTALLED_STDERR);
+}
+
 /**
  * Reads log files written by `ServeSimLaunchFixture.app` (default `Documents/launches.tsv`).
  *
  * Caches `simctl get_app_container` per bundle ID because `get_app_container` blocks for ~0.5 s
- * and polling loops call `lines()` repeatedly. Missing containers are never cached so polling can
- * start before an app finishes installing.
+ * and polling loops call `lines()` repeatedly. Missing containers (empty output, `(null)`, or
+ * `NSPOSIXErrorDomain` ENOENT) are never cached so polling can start before an app finishes
+ * installing; all other `simctl` errors propagate.
  */
 export function createFixtureLogReader(
   udid: string,
@@ -92,8 +116,9 @@ export function createFixtureLogReader(
       if (!resolved || resolved === "(null)") return null;
       containers.set(app, resolved);
       return resolved;
-    } catch {
-      return null;
+    } catch (error) {
+      if (isAppNotInstalledError(error)) return null;
+      throw error;
     }
   }
 

@@ -35,6 +35,7 @@ async function interruptedStart(
     xcrun,
     simctlListShim({
       devices: { test: [{ udid, state: "Booted" }] },
+      allowedArgs: ["simctl list devices booted -j"],
       otherExit: 1,
       otherStderr: '"unexpected xcrun call: $*"',
     }),

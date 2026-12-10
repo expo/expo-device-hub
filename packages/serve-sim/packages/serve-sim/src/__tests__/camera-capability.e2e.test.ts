@@ -30,12 +30,7 @@ import {
   springboardPid as readSpringboardPid,
 } from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
-import {
-  isProcessAlive,
-  useTempStateDir,
-  waitFor as waitForHelper,
-  writeBmp,
-} from "./helpers";
+import { isProcessAlive, useTempStateDir, waitFor as waitForHelper, writeBmp } from "./helpers";
 
 const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = SERVE_SIM_CLI;

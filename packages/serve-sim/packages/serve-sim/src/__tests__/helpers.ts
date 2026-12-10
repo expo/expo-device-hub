@@ -31,28 +31,51 @@ export function bootedDevicesJson(
   return simctlListJson({ [runtime]: [{ udid, name, state: "Booted" }] });
 }
 
+function shSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /**
  * Builds an `xcrun` shim script that answers `simctl list ...` with JSON device data.
  *
- * Non-list calls exit with `otherExit` (default `0`). Pass `otherStderr` to also print a message
+ * When `allowedArgs` is provided, only exact `"$*"` invocations in the allowlist receive the JSON
+ * payload (e.g. `["simctl list devices booted -j"]`); otherwise any `simctl list ...` call does.
+ * Unmatched calls exit with `otherExit` (default `0`). Pass `otherStderr` to also print a message
  * to stderr on unexpected invocations.
  */
 export function simctlListShim(options?: {
   devices?: Record<string, SimctlListDevice[]>;
+  allowedArgs?: string[];
   otherExit?: number;
   otherStderr?: string;
 }): string {
   const payload = simctlListJson(options?.devices ?? {});
   const otherExit = options?.otherExit ?? 0;
-  const lines = [
-    "#!/bin/sh",
-    'if [ "$1" = simctl ] && [ "$2" = list ]; then',
-    "  cat <<'SERVE_SIM_DEVICES'",
-    payload,
-    "SERVE_SIM_DEVICES",
-    "  exit 0",
-    "fi",
-  ];
+  const lines = ["#!/bin/sh"];
+  if (options?.allowedArgs !== undefined) {
+    if (options.allowedArgs.length > 0) {
+      const pattern = options.allowedArgs.map(shSingleQuote).join("|");
+      lines.push(
+        'case "$*" in',
+        `  ${pattern})`,
+        "    cat <<'SERVE_SIM_DEVICES'",
+        payload,
+        "SERVE_SIM_DEVICES",
+        "    exit 0",
+        "    ;;",
+        "esac",
+      );
+    }
+  } else {
+    lines.push(
+      'if [ "$1" = simctl ] && [ "$2" = list ]; then',
+      "  cat <<'SERVE_SIM_DEVICES'",
+      payload,
+      "SERVE_SIM_DEVICES",
+      "  exit 0",
+      "fi",
+    );
+  }
   if (options?.otherStderr) {
     lines.push(`echo ${options.otherStderr} >&2`);
   }

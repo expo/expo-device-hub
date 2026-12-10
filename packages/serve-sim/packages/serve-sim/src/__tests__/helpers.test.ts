@@ -109,6 +109,39 @@ describe("shim and process helpers", () => {
       },
     );
 
+    await withShimsAsync(
+      {
+        xcrun: simctlListShim({
+          devices: { test: [{ udid: "DEV-1", state: "Booted" }] },
+          allowedArgs: ["simctl list devices booted -j"],
+          otherExit: 1,
+          otherStderr: '"unexpected: $*"',
+        }),
+      },
+      async () => {
+        const out = execFileSync("xcrun", ["simctl", "list", "devices", "booted", "-j"], {
+          encoding: "utf-8",
+          env: { ...process.env },
+        });
+        expect(JSON.parse(out)).toEqual({
+          devices: { test: [{ udid: "DEV-1", state: "Booted" }] },
+        });
+        // Other `simctl list ...` invocations are rejected when allowedArgs is set
+        expect(() =>
+          execFileSync("xcrun", ["simctl", "list", "devices", "-j"], {
+            stdio: "pipe",
+            env: { ...process.env },
+          }),
+        ).toThrow();
+        expect(() =>
+          execFileSync("xcrun", ["simctl", "list", "runtimes", "-j"], {
+            stdio: "pipe",
+            env: { ...process.env },
+          }),
+        ).toThrow();
+      },
+    );
+
     await withShimsAsync({ xcrun: EXIT_1_SHIM }, async () => {
       expect(() =>
         execFileSync("xcrun", ["simctl", "list"], {
@@ -163,16 +196,23 @@ describe("createFixtureLogReader", () => {
     const countFile = join(root, "calls.txt");
     const container1 = join(root, "container-1");
     const container2 = join(root, "container-2");
+    const otherContainer = join(root, "container-other");
     const pointerFile = join(root, "current-container.txt");
     mkdirSync(join(container1, "Documents"), { recursive: true });
     mkdirSync(join(container2, "Documents"), { recursive: true });
-    writeFileSync(pointerFile, "");
+    mkdirSync(join(otherContainer, "Documents"), { recursive: true });
+    writeFileSync(pointerFile, "MISSING");
 
     const xcrunShim = `#!/bin/sh
-printf 'call\\n' >> '${countFile}'
+printf '%s\\n' "$4" >> '${countFile}'
+if [ "$4" = "com.example.other" ]; then
+  printf '%s\\n' '${otherContainer}'
+  exit 0
+fi
 target=$(cat '${pointerFile}')
-if [ -z "$target" ]; then
-  exit 1
+if [ "$target" = "MISSING" ]; then
+  printf 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):\\nThe operation couldn’t be completed. No such file or directory\\n' >&2
+  exit 2
 fi
 printf '%s\\n' "$target"
 `;
@@ -180,9 +220,16 @@ printf '%s\\n' "$target"
     try {
       await withShimsAsync({ xcrun: xcrunShim }, async () => {
         const reader = createFixtureLogReader(UDID);
-        // Missing app is not cached
+        // Uninstalled app (ENOENT exit 2) is not cached
         expect(reader.lines()).toEqual([]);
         expect(reader.containerPath()).toBeNull();
+
+        // Empty output and "(null)" are also treated as missing and not cached
+        writeFileSync(pointerFile, "");
+        expect(reader.containerPath()).toBeNull();
+        writeFileSync(pointerFile, "(null)");
+        expect(reader.containerPath()).toBeNull();
+        expect(reader.lines()).toEqual([]);
 
         // App becomes installed
         writeFileSync(pointerFile, container1);
@@ -199,20 +246,88 @@ printf '%s\\n' "$target"
         ]);
         expect(reader.lines()).toHaveLength(3);
 
+        // Cache a second app alongside the default app
+        writeFileSync(join(otherContainer, "Documents/launches.tsv"), "start\t99\tother\n");
+        expect(reader.lines("com.example.other", "start")).toEqual(["start\t99\tother"]);
+
         const callsBefore = readFileSync(countFile, "utf-8").trim().split("\n").length;
         // Repeated reads hit the cache instead of invoking simctl again
         expect(reader.lines(undefined, "frame")).toHaveLength(2);
+        expect(reader.lines("com.example.other", "start")).toHaveLength(1);
         const callsAfter = readFileSync(countFile, "utf-8").trim().split("\n").length;
         expect(callsAfter).toBe(callsBefore);
 
-        // Invalidate after reinstall picks up the new container
+        // Per-app invalidation drops only that bundle ID while keeping other apps cached
         writeFileSync(pointerFile, container2);
         writeFileSync(join(container2, "Documents/launches.tsv"), "start\t20\treinstalled\n");
-        reader.invalidate();
+        reader.invalidate("dev.expo.serve-sim.launch-fixture");
         expect(reader.lines(undefined, "start")).toEqual(["start\t20\treinstalled"]);
+        const callsAfterTargetedInvalidate = readFileSync(countFile, "utf-8")
+          .trim()
+          .split("\n").length;
+        expect(callsAfterTargetedInvalidate).toBe(callsAfter + 1);
+        expect(reader.lines("com.example.other", "start")).toEqual(["start\t99\tother"]);
+        expect(readFileSync(countFile, "utf-8").trim().split("\n").length).toBe(
+          callsAfterTargetedInvalidate,
+        );
+
+        // Full invalidate clears all cached bundle IDs
+        reader.invalidate();
+        expect(reader.lines("com.example.other", "start")).toEqual(["start\t99\tother"]);
+        expect(readFileSync(countFile, "utf-8").trim().split("\n").length).toBe(
+          callsAfterTargetedInvalidate + 1,
+        );
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("supports custom relativePath via readRaw and lines", async () => {
+    const root = mkdtempSync(join(tmpdir(), "serve-sim-fixture-relpath-"));
+    const container = join(root, "container");
+    mkdirSync(join(container, "Documents"), { recursive: true });
+    writeFileSync(
+      join(container, "Documents/network-requests.tsv"),
+      "req\t1\t/health\nreq\t2\t/items\n",
+    );
+
+    try {
+      await withShimsAsync({ xcrun: `#!/bin/sh\nprintf '%s\\n' '${container}'\n` }, async () => {
+        const reader = createFixtureLogReader(UDID, {
+          defaultApp: "com.example.app",
+          relativePath: "Documents/network-requests.tsv",
+        });
+        expect(reader.logPath()).toBe(join(container, "Documents/network-requests.tsv"));
+        expect(reader.readRaw()).toBe("req\t1\t/health\nreq\t2\t/items\n");
+        expect(reader.lines(undefined, "req")).toEqual(["req\t1\t/health", "req\t2\t/items"]);
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("throws on non-ENOENT simctl failures and timeouts instead of returning null", async () => {
+    await withShimsAsync(
+      {
+        xcrun: "#!/bin/sh\nprintf 'Invalid device: BAD-UDID\\n' >&2\nexit 148\n",
+      },
+      async () => {
+        const reader = createFixtureLogReader("BAD-UDID");
+        expect(() => reader.containerPath()).toThrow();
+        expect(() => reader.lines()).toThrow();
+      },
+    );
+
+    await withShimsAsync(
+      {
+        xcrun: "#!/bin/sh\nsleep 2\n",
+      },
+      async () => {
+        const reader = createFixtureLogReader(UDID, { timeoutMs: 50 });
+        expect(() => reader.containerPath()).toThrow();
+        expect(() => reader.lines()).toThrow();
+      },
+    );
   });
 });

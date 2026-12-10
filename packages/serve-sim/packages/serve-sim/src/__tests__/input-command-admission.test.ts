@@ -32,7 +32,13 @@ async function runInput(args: string[], admit: boolean, legacy = false, target?:
   // The fake server has no simulator. Never inspect or drive a host device.
   writeFileSync(
     join(shim, "xcrun"),
-    target ? simctlListShim({ devices: target.devices, otherExit: 1 }) : EXIT_1_SHIM,
+    target
+      ? simctlListShim({
+          devices: target.devices,
+          allowedArgs: ["simctl list devices -j", "simctl list devices booted -j"],
+          otherExit: 1,
+        })
+      : EXIT_1_SHIM,
     { mode: 0o755 },
   );
   const messages: number[] = [];
