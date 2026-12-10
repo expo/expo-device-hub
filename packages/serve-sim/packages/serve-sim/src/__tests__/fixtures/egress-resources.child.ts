@@ -481,6 +481,8 @@ for (const mode of ["passthrough", "block"] as const) {
     const inode = lstatSync(page).ino;
     expect(cap.resident?.boot).toBeNull();
     expect(cap.resident?.warmupPolicy).toBe(mode);
+    // Sessions on this boot arm the pinned copy, which has this install's loader ABI (LLP 0007).
+    expect(cap.resident?.loaderAbi).toBe(config.CAPABILITY_LOADER_ABI);
     expect(readFileSync(config.capabilityConfigPath(udid), "utf8")).toContain(
       `startup\tprocess\t${cap.dylib}\tSERVE_SIM_EGRESS_POLICY_FILE=${page}`,
     );

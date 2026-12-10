@@ -11,6 +11,7 @@ import {
 import { LaunchStateLockedError } from "../runtime/lock";
 import { clipboardCapability } from "./definition";
 import { createCapabilitySession, type CapabilitySessionBackend } from "../runtime/session";
+import { CLOCK_CAPABILITY } from "../../clock-capability";
 import { TIME_ZONE_CAPABILITY } from "../../time-zone-capability";
 
 // An exit listener cannot wait for long. A lock that another process holds past this is left to
@@ -18,7 +19,7 @@ import { TIME_ZONE_CAPABILITY } from "../../time-zone-capability";
 const EXIT_LOCK_TIMEOUT_MS = 5_000;
 
 // These records are released along with the device session that owns them.
-const SESSION_RECORDS = new Set([TIME_ZONE_CAPABILITY]);
+const SESSION_RECORDS = new Set([TIME_ZONE_CAPABILITY, CLOCK_CAPABILITY]);
 
 const setUpInProcess = new Set<string>();
 let releasesOnExit = false;

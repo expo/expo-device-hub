@@ -740,7 +740,7 @@ barrier reports failure instead of success for input still waiting in the queue.
 Each simulator setting in the sidebar has a read action and a write action on
 `/exec-ws`: `<setting>.get` with `{udid}` and `<setting>.set` with `{udid, value}`,
 for `hardwareKeyboard`, `reduceMotion`, `increaseContrast`, `reduceTransparency`,
-`voiceover`, `liquidGlass`, `colorFilter`, `textSize`, `showBorders` and `timeZone`. Values are
+`voiceover`, `liquidGlass`, `colorFilter`, `textSize`, `showBorders`, `timeZone` and `clock`. Values are
 the canonical values of `serve-sim ui` (`UI_OPTIONS` in `src/ui-settings.ts`),
 plus `increment` and `decrement` for `textSize`; aliases are refused. `timeZone` takes what
 `serve-sim ui time-zone` takes, its aliases and any letter case included: `host`, `UTC`, or an
@@ -761,18 +761,45 @@ then asks the caller to try again [observed: `src/time-zone-lock.ts`,
 When simctl cannot read the boot `TZ`, `host` puts the earlier zone back and fails. When a failed
 write cannot put launchd's `TZ` back either, the error names both failures and the simulator may
 keep the new zone, so the status bar clock counts as stale, as after a change.
-`timeZone.set` has its own execution deadline of 645 s, or the configured
-action deadline when that is longer. A zone write, its rollback included, can take 615 s: 30 s for the
-zone lock, 90 s for the device lock, up to 14 simctl spawns of 30 s each and, on a Simulator with
-resident egress, up to five boot checks of 15 s each. The other 30 s is for
-the CLI to start. A kill before the rollback would leave launchd's `TZ` changed
+`timeZone.set` has its own execution deadline of 660 s, or the configured action deadline when
+that is longer. A zone write, its rollback included, can take 630 s: 30 s for the zone lock,
+90 s for the device lock, up to 14 simctl spawns of 30 s each, 15 s to check the boot
+identity when a clock record is present and, on a Simulator with resident egress, up to five
+resident egress boot checks of 15 s each. The other 30 s is for the CLI to start. A kill before
+the rollback would leave launchd's `TZ` changed
 [observed: `src/time-zone.ts`, `TIME_ZONE_WRITE_TIMEOUT_MS`, `RESIDENT_BOOT_CHECKS_MS`].
-`settings.status` returns every setting as JSON, plus the
-read-only `springboard-time-zone-stale`: `yes` while SpringBoard still runs with the zone it had
-before a change, so its status bar clock shows that zone, and `no` otherwise. A SpringBoard restart
-from anywhere, such as that host action or a reboot, ends it. When SpringBoard's pid could not be
-read before a change, a reboot does not end it, but that host action does. It is not a setting:
-it has no `.get` or `.set` action.
+`clock` takes what `serve-sim ui clock` takes,
+its aliases included: `host`, or a date and time. Without a zone (`2030-01-01T09:00`) it is in
+the simulator's zone; with `Z` or an offset it is absolute. Either way, a fraction of a second is
+dropped. It needs a session that owns the device. A time without a zone waits for a zone write
+to the same simulator to finish, so it is read in the zone that write leaves, not one it puts
+back. Like a queued zone write, it waits at most 30 s; if that write still runs, it fails and says
+to try again when that write finishes. Clock writes to one simulator run one at a time, and one
+that comes while another one runs waits at most 30 s for the same kind of macOS lock
+[observed: `src/clock.ts`, `CLOCK_LOCK_WAIT_MS`]. A new time keeps a clock record the session
+already holds, even one another serve-sim install made, and only writes the offset, so apps never
+show the Mac's time in between. It keeps the record for the current Simulator boot while
+launchd hands apps the loader's config. A fresh explicit write registers the new boot after a
+reboot. Setting the clock requires a session whose loader supplies the clock hooks. Upgrade and
+restart an older owning session, then relaunch its apps. On a Simulator with resident egress,
+apps load the loader copy pinned at enrollment instead; when that copy is older, only a cold
+start with a fresh egress enrollment replaces it. `clock.set` has its own execution deadline of 620 s, or the
+configured action deadline when that is longer. A clock write, its rollback included, can take
+590 s: 30 s for the zone lock, two zone reads of 30 s, four `date` spawns of 5 s, 30 s for the
+clock lock, 90 s for the device lock, two config reads and three boot-identity reads of 15 s
+each, up to seven simctl spawns of 30 s and, on a Simulator with resident egress, up to five
+resident egress boot checks of 15 s each. The other 30 s is for the CLI to start. A kill before the
+rollback would leave the new offset or launchd's insert changed
+[observed: `src/clock.ts`, `CLOCK_WRITE_TIMEOUT_MS`]. `clock.get` reports
+the shifted time now as the simulator's wall time with its offset, such as `2030-01-01T09:00:12+09:00`. A session that
+ends without its teardown leaves the clock image in the loader's config, so apps keep the time
+and `clock.get` reports it; setting `host` gives them the Mac's time. A reboot or shutdown clears
+the config from launchd, so after one `clock.get` reports `host`.
+`settings.status` returns every setting as JSON, plus the read-only `springboard-time-zone-stale`:
+`yes` while SpringBoard still runs with the zone it had before a change, so its status bar clock
+shows that zone, and `no` otherwise. A SpringBoard restart from anywhere, such as that host action
+or a reboot, ends it. When SpringBoard's pid could not be read before a change, a reboot does not
+end it, but that host action does. It is not a setting: it has no `.get` or `.set` action.
 
 - `softwareKeyboard.toggle`: `{udid}`. Shows or hides the on-screen keyboard, like ⌘K.
 - `memoryWarning`: `{udid}`. Sends a memory warning to the device.

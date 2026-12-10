@@ -1,23 +1,29 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "fs";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { deviceSessionPid } from "../capability-files";
+import { clockFile, writeClockOffset } from "../clock-capability";
 import { clearLaunchState, readLaunchState, writeLaunchState } from "../capabilities/runtime/state";
 import { withLaunchStateLock } from "../capabilities/runtime/lock";
-import {
-  deviceSessionPid,
-  setTimeZoneCapability,
-  timeZoneFile,
-  writeTimeZoneFile,
-} from "../time-zone-capability";
+import { setTimeZoneCapability, timeZoneFile, writeTimeZoneFile } from "../time-zone-capability";
 
 const UDID = "0F4E3A48-8F26-4A5D-9C7A-1B2C3D4E5F60";
 let directory = "";
 const previous = process.env.SERVE_SIM_STATE_DIR;
 
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), "time-zone-owner-"));
+  directory = mkdtempSync(join(tmpdir(), "capability-owner-"));
   process.env.SERVE_SIM_STATE_DIR = directory;
 });
 
@@ -93,22 +99,49 @@ test("writes the zone file through a temp file outside the watched directory", (
   expect(readdirSync(dirname(timeZoneFile(UDID)))).toEqual(["zone"]);
 });
 
-// The dylibs claim each change with a marker next to the zone file, so one app posts the
-// significant time change (Sources/ServeSimCapabilityLoader/significant-time-change.h).
-test("a zone write removes the markers of earlier changes, and only those", () => {
-  const dir = dirname(timeZoneFile(UDID));
-  mkdirSync(dir, { recursive: true });
-  for (const name of ["zone.posted.16777232.11.1733500000000000001.0.0", "zone.posted.1.2.3.0.1"]) {
-    writeFileSync(join(dir, name), "");
+test("makes an existing default state directory private before writing a capability file", () => {
+  const previousTemp = process.env.TMPDIR;
+  delete process.env.SERVE_SIM_STATE_DIR;
+  process.env.TMPDIR = directory;
+  try {
+    const defaultState = join(directory, "serve-sim");
+    mkdirSync(defaultState);
+    chmodSync(defaultState, 0o755);
+
+    writeTimeZoneFile(UDID, "Asia/Tokyo");
+
+    expect(statSync(defaultState).mode & 0o777).toBe(0o700);
+    expect(readFileSync(timeZoneFile(UDID), "utf8")).toBe("Asia/Tokyo\n");
+  } finally {
+    if (previousTemp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTemp;
   }
-  writeFileSync(join(dir, "notes"), "kept");
-  writeFileSync(join(directory, "zone.posted.1.2.3.0.0"), "outside the watched directory");
-  // One that cannot be removed must not fail the write.
-  mkdirSync(join(dir, "zone.posted.4.5.6.0.0", "inside"), { recursive: true });
-
-  writeTimeZoneFile(UDID, "Asia/Tokyo");
-
-  expect(readFileSync(timeZoneFile(UDID), "utf8")).toBe("Asia/Tokyo\n");
-  expect(readdirSync(dir).sort()).toEqual(["notes", "zone", "zone.posted.4.5.6.0.0"]);
-  expect(readdirSync(directory)).toContain("zone.posted.1.2.3.0.0");
 });
+
+// The dylibs claim each post of the significant time change with a marker next to their file
+// (Sources/ServeSimCapabilityLoader/significant-time-change.h).
+for (const [what, file, write, text] of [
+  ["zone", timeZoneFile, (udid: string) => writeTimeZoneFile(udid, "Asia/Tokyo"), "Asia/Tokyo\n"],
+  ["clock offset", clockFile, (udid: string) => writeClockOffset(udid, 60_000), "60000\n"],
+] as const)
+  test(`a ${what} write removes the markers of earlier changes, and only those`, () => {
+    const dir = dirname(file(UDID));
+    const name = basename(file(UDID));
+    mkdirSync(dir, { recursive: true });
+    for (const marker of [
+      `${name}.posted.16777232.11.1733500000000000001.0.0`,
+      `${name}.posted.1.2.3.-5.1`,
+    ]) {
+      writeFileSync(join(dir, marker), "");
+    }
+    writeFileSync(join(dir, "notes"), "kept");
+    writeFileSync(join(directory, `${name}.posted.1.2.3.0.0`), "outside the watched directory");
+    // One that cannot be removed must not fail the write.
+    mkdirSync(join(dir, `${name}.posted.4.5.6.0.0`, "inside"), { recursive: true });
+
+    write(UDID);
+
+    expect(readFileSync(file(UDID), "utf8")).toBe(text);
+    expect(readdirSync(dir).sort()).toEqual(["notes", name, `${name}.posted.4.5.6.0.0`].sort());
+    expect(readdirSync(directory)).toContain(`${name}.posted.1.2.3.0.0`);
+  });

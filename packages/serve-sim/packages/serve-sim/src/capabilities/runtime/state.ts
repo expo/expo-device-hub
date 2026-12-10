@@ -30,6 +30,8 @@ export interface Capability {
   scope: CapabilityScope;
   loadDelayMs?: number;
   loadPhase?: CapabilityLoadPhase;
+  /** A boot-scoped capability is never republished for another launchd_sim process. */
+  bootSession?: string;
 }
 
 export interface RecordedCapability extends Capability {
@@ -43,11 +45,18 @@ export interface RecordedCapability extends Capability {
     boot: SimulatorBootIdentity | null;
     warmupPolicy: "passthrough" | "block";
     assets?: { hashes: Record<string, string>; pageIdentity: string };
+    /** ABI of the pinned loader copy; absent when an older install enrolled the boot. */
+    loaderAbi?: number;
   };
 }
 
 export interface LaunchState {
   sessionPids?: number[];
+  /**
+   * ABI of the loader each owning session armed; absent on sessions from older installs and on
+   * sessions that armed a resident loader copy with no recorded ABI.
+   */
+  sessionLoaderAbis?: Record<number, number>;
   /** Private adoption reserves the device before boot; detached previews must leave it alone. */
   exclusivePid?: number;
   bundleId?: string;
@@ -158,9 +167,20 @@ export function readLaunchState(udid: string, retainOwnerPid?: number): LaunchSt
     return null;
   }
   if (typeof parsed !== "object" || parsed === null) return null;
-  const { bundleId, launchArgs, capabilities, sessionPids, exclusivePid } =
+  const { bundleId, launchArgs, capabilities, sessionPids, sessionLoaderAbis, exclusivePid } =
     parsed as Partial<LaunchState>;
+  const loaderAbis = Object.fromEntries(
+    Object.entries(sessionLoaderAbis ?? {}).filter(
+      ([pid, abi]) =>
+        Number.isInteger(Number(pid)) &&
+        Number(pid) > 0 &&
+        Number.isInteger(abi) &&
+        abi > 0 &&
+        !ownerIsGone(Number(pid)),
+    ),
+  );
   return {
+    ...(Object.keys(loaderAbis).length ? { sessionLoaderAbis: loaderAbis } : {}),
     ...(exclusivePid === undefined ? {} : { exclusivePid }),
     ...(typeof bundleId === "string" && bundleId ? { bundleId } : {}),
     launchArgs: Array.isArray(launchArgs)
