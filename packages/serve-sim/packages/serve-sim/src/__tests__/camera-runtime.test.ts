@@ -11,7 +11,7 @@ import {
   type CameraRuntimeDeps,
   createCameraCapability,
   stopExistingHelper,
-} from "../camera-runtime";
+} from "../capabilities/camera/runtime";
 import { hasProcessExited } from "../process-utils";
 import { useTempStateDir } from "./helpers";
 

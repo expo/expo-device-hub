@@ -15,14 +15,20 @@ static void Record(NSString *kind, NSString *detail) {
   NSString *path = [dirs.firstObject stringByAppendingPathComponent:@"launches.tsv"];
   NSString *line = [NSString stringWithFormat:@"%@\t%d\t%@\n", kind, getpid(), detail];
 
-  NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-  if (handle == nil) {
-    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    return;
+  // Recording delegates can call this from different queues. Keep file creation and append together.
+  static NSObject *recordLock;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ recordLock = [NSObject new]; });
+  @synchronized (recordLock) {
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (handle == nil) {
+      [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+      return;
+    }
+    [handle seekToEndOfFile];
+    [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [handle closeFile];
   }
-  [handle seekToEndOfFile];
-  [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-  [handle closeFile];
 }
 
 // The launch argument after `flag`, for options that carry a value.

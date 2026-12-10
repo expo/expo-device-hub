@@ -58,14 +58,14 @@ them. This applies only to apps that started before the session armed the camera
 
 `cameraCapability` is a default capability. A serve-sim session arms it with the loader, before apps start,
 and starts the helper with the placeholder feed. Apps that the session starts load the injector at launch
-and see a back and a front camera when they first look [observed: `src/camera-runtime.ts`,
+and see a back and a front camera when they first look [observed: `src/capabilities/camera/runtime.ts`,
 `src/index.ts` `canPublishDefaultsWithLoader`].
 
 Session defaults never build the camera. Without built camera artifacts, the session starts with no
 camera, as before. An explicit `serve-sim camera enable` still builds them (`defaultNeverBuilds`).
 
 Session arming names no source, so it joins a feed that is already running and does not replace
-another session's source [observed: `src/camera-runtime.ts` `ensureHelperWithSource`].
+another session's source [observed: `src/capabilities/camera/runtime.ts` `ensureHelperWithSource`].
 
 ### Feed loss is an interruption
 

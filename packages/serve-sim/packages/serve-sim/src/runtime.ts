@@ -19,11 +19,6 @@ export function dirnameOf(metaUrl: string): string {
   return dirname(fileURLToPath(metaUrl));
 }
 
-/** Block the current thread for `ms` milliseconds without busy-waiting. */
-export function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 /** Briefly bind to `port` to test whether it's available. */
 export async function isPortFree(port: number): Promise<boolean> {
   return new Promise((resolve) => {

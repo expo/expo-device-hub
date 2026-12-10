@@ -2,12 +2,11 @@ import { execFileSync, spawn as nodeSpawn } from "child_process";
 import { existsSync, mkdirSync, openSync, closeSync, unlinkSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
 import { basename, join } from "path";
-import { sleepSync } from "./runtime";
-import { hasProcessExited, isProcessAlive } from "./process-utils";
-import { ensureStateDir } from "./state-paths";
-import type { CapabilityDefinition } from "./capabilities";
-import type { CamSourceKind, ResolvedSource } from "./capabilities/camera/media";
-import { assertCapabilityLoaderBuilt } from "./capabilities/runtime/config";
+import { hasProcessExited, isProcessAlive, sleepSync } from "../../process-utils";
+import { ensureStateDir } from "../../state-paths";
+import type { CapabilityDefinition } from "../runtime/capability";
+import type { CamSourceKind, ResolvedSource } from "./media";
+import { assertCapabilityLoaderBuilt } from "../runtime/config";
 import {
   type CameraHelperReply,
   cameraStateDir as simcamStateDir,
@@ -17,13 +16,13 @@ import {
   isCameraHelperAlive as isHelperAlive,
   readCameraHelperPid,
   sendCameraHelperCommand as sendHelperCommand,
-} from "./capabilities/camera/helper";
+} from "./helper";
 import {
   buildCameraDylib,
   buildCameraHelper,
   locateCameraDylib,
   locateCameraHelper,
-} from "./capabilities/camera/assets";
+} from "./assets";
 
 export function shmNameForUdid(udid: string): string {
   // POSIX shm names on macOS have a 31-char limit. Hash the UDID short.

@@ -111,13 +111,15 @@ Here `capabilities/network-capture` means network capture. Native screen/video c
 streaming and recording are separate subsystems and stay outside this module
 [confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/network-capture/runtime.ts`, `src/native.ts`].
 
-Camera's helper control, native asset lookup, media detection and frame relay
-live in `capabilities/camera/`. The host uses the module entry point for Camera
-operations and owns CLI parsing, WebSocket authentication and the preview UI. The helper reads
-state paths directly and asset lookup uses the shared source, bundle and compiled
-executable anchor. The Camera runtime composes those leaves. Its session ownership,
-feed and startup policy remain as documented in [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md)
-[observed: `src/capabilities/camera/`, `src/camera-runtime.ts`].
+Camera's capability runtime, helper control, native asset lookup, media detection
+and frame relay live in `capabilities/camera/`. CLI and device lifecycle callers
+use the module entry point. The published middleware source imports the helper
+and frame relay leaves. The host owns CLI parsing, WebSocket authentication and
+the preview UI. The helper reads state paths directly. Assets use the shared
+source, bundle and compiled executable anchor. Camera's session ownership, feed
+and startup policy follow [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md)
+[observed: `src/capabilities/camera/`, `src/camera-command.ts`, `src/middleware.ts`].
+
 Keychain stays outside this foundation. Do not add runtime controls or lifecycle
 features solely for a future consumer. If either existing consumer needs new lifecycle
 semantics, stop that extraction and identify the concrete behavior change first

@@ -1119,7 +1119,7 @@ static int gControlListenFd = -1;
 static dispatch_source_t gAcceptSource;
 
 // The control protocol and set of sources, separate from SIMCAM_SHM_VERSION, the shm header
-// layout. Increase it with CAMERA_HELPER_REVISION in src/camera-runtime.ts when either changes.
+// layout. Increase it with CAMERA_HELPER_REVISION in src/capabilities/camera/runtime.ts when either changes.
 #define SIMCAM_HELPER_REVISION 1
 
 static NSData *EncodeReply(NSDictionary *dict) {

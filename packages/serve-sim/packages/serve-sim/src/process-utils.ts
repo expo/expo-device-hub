@@ -23,3 +23,8 @@ export function hasProcessExited(pid: number): boolean {
     return !isProcessAlive(pid);
   }
 }
+
+/** Block the current thread for `ms` milliseconds without busy-waiting. */
+export function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}

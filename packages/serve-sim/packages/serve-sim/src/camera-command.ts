@@ -5,9 +5,9 @@ import { findBootedDevice, resolveDevice } from "./device";
 import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime/manager";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { ensureStateDir } from "./state-paths";
-import { cameraCapability, shmNameForUdid } from "./camera-runtime";
 import {
   buildCameraHelper,
+  cameraCapability,
   detectMediaKind,
   isCameraHelperAlive as isHelperAlive,
   locateCameraHelper,
@@ -15,6 +15,7 @@ import {
   readCameraHelperPid,
   resolveSourceArg,
   sendCameraHelperCommand as sendHelperCommand,
+  shmNameForUdid,
   type ResolvedSource,
 } from "./capabilities/camera";
 

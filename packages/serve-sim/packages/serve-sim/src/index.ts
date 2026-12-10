@@ -91,7 +91,7 @@ import { prepareAppInstall } from "./app-install-worker";
 import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./capabilities/clipboard";
 import { camera } from "./camera-command";
-import { cameraCapability, stopCameraHelperDuringShutdown } from "./camera-runtime";
+import { cameraCapability, stopCameraHelperDuringShutdown } from "./capabilities/camera";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
