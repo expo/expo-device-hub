@@ -47,7 +47,7 @@ function leadsIntoProtectedLocation(path: string): boolean {
   const folded = path.normalize("NFC").toLowerCase();
   // @ref LLP 0020#the-mailbox — generic file actions must not read credential storage.
   if (
-    /\/data\/(?:containers\/data\/application\/[^/]+\/tmp\/serve-sim-keychain|library\/keychains)(?:\/|$)/u.test(
+    /\/data\/(?:containers\/data\/application\/[^/]+\/tmp\/serve-sim-keychain|library\/keychains)(?:\/|$)/iu.test(
       folded,
     )
   )

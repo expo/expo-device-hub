@@ -1,7 +1,7 @@
-import { describe, expect, test } from "bun:test";
-import { randomUUID } from "crypto";
-import { mkdtempSync, promises as fs, readdirSync, statSync } from "fs";
-import { tmpdir } from "os";
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "crypto";
+import { mkdtempSync, promises as fs, readdirSync, realpathSync, statSync } from "fs";
+import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { execFile, execFileSync } from "child_process";
 import { promisify } from "util";
@@ -13,9 +13,22 @@ import {
   type KeychainOperation,
 } from "../sim-keychain";
 
+const created: { dir: string; canonical: string }[] = [];
 function container(): string {
-  return mkdtempSync(join(tmpdir(), "serve-sim-keychain-"));
+  const dir = mkdtempSync(join(tmpdir(), "serve-sim-keychain-"));
+  created.push({ dir, canonical: realpathSync(dir) });
+  return dir;
 }
+
+afterEach(async () => {
+  for (const { dir, canonical } of created.splice(0)) {
+    const id = createHash("sha256").update(canonical).digest("hex");
+    await fs.rm(join(homedir(), "Library", "Caches", "serve-sim", "keychain-locks", `${id}.lock`), {
+      force: true,
+    });
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
 
 function mailbox(root: string) {
   const dir = join(root, "tmp", "serve-sim-keychain");
