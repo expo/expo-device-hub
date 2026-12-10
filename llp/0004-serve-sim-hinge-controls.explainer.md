@@ -592,8 +592,8 @@ possible cause: a lookup that fails at startup.
 
 After a capability lookup failure (code 8) on a setup that otherwise succeeds,
 the injector looks the services up again in the background. It waits 1, 2, 4,
-8, and 15 seconds, then 30 seconds between tries. No try starts more than 10
-minutes after the first fallback, so a runtime that never provides the
+8, and 15 seconds, then 30 seconds between lookups. No lookup starts more than
+10 minutes after the first fallback, so a runtime that never provides the
 capability is not polled for the whole session. The 10 minutes include the
 lookups themselves: one lookup can take about 50 seconds when it waits for
 CoreDevice readiness on each of its tries. A missing CoreDevice shim (codes 6
@@ -621,8 +621,10 @@ move can change keyboard availability, because CoreDevice key encoding is
 optional. Touch and key calls therefore return keyboard availability from the
 same actor turn as the send, `NativeHid` updates `keyboardUnavailable`, and the
 session broadcasts the new config. A checked key fails when its call reports
-keyboard input unavailable. A move while input is idle is reported only with the
-next touch, or with the next key when keys were available before the move. So
+keyboard input unavailable, and a key down that reached no transport rejects, so
+the session does not record it as held. A move while input is idle, or at a
+scroll drag or Home swipe, is reported only with the next touch, or with the
+next key when keys were available before the move. So
 the first key after such a move can be dropped before the preview shows the
 keyboard warning. When keys were unavailable before the move, `NativeHid`
 rejects keys without calling native code, so keys stay rejected until the next

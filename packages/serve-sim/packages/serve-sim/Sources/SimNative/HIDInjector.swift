@@ -487,7 +487,7 @@ actor HIDInjector {
         if usesUniversalHID {
             guard let keyboardCapability,
                   SSCoreDeviceSendKey(keyboardCapability.storage, usage, direction == 1) else {
-                print("[hid] CoreDevice keyboard injection failed (usage=0x\(String(usage, radix: 16)))")
+                fputs("[hid] CoreDevice keyboard injection failed (usage=0x\(String(usage, radix: 16)))\n", stderr)
                 return
             }
             hidLog("[hid] Key \(type) usage=0x\(String(usage, radix: 16))")
