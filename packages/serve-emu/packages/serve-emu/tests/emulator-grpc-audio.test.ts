@@ -81,6 +81,7 @@ async function injectServer(
     stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
     stream.end();
   },
+  onPacket?: (stream: ServerHttp2Stream, packets: Buffer[]) => void,
 ): Promise<InjectServer> {
   const calls: Buffer[][] = [];
   const headers: http2.IncomingHttpHeaders[] = [];
@@ -89,9 +90,16 @@ async function injectServer(
     headers.push(requestHeaders);
     const packets: Buffer[] = [];
     calls.push(packets);
-    const parser = new GrpcMessageParser(1024 * 1024, (message) => packets.push(message));
+    const parser = new GrpcMessageParser(1024 * 1024, (message) => {
+      packets.push(message);
+      onPacket?.(stream, packets);
+    });
     stream.on("data", (chunk: Buffer) => parser.push(chunk));
-    stream.on("end", () => respond(stream, packets));
+    stream.on("end", () => {
+      if (!stream.headersSent && !stream.closed && !stream.destroyed) {
+        respond(stream, packets);
+      }
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -182,6 +190,76 @@ describe("EmulatorGrpcClient.injectAudio", () => {
       });
       expect(cancelled).toBe(true);
       await expect(call.write(Buffer.from([0, 0]))).rejects.toThrow("call has ended");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("settles early when the server rejects after the first packet without end()", async () => {
+    const server = await injectServer(undefined, (stream, packets) => {
+      if (packets.length !== 1) return;
+      stream.respond(
+        { ":status": 200, "content-type": "application/grpc" },
+        { waitForTrailers: true },
+      );
+      stream.on("wantTrailers", () =>
+        stream.sendTrailers({
+          "grpc-status": "9",
+          "grpc-message": encodeURIComponent("another microphone is active"),
+        }),
+      );
+      stream.end();
+    });
+    try {
+      const call = server.client.injectAudio(REALTIME_44K);
+      await call.write(Buffer.from([0, 0]));
+      await expect(call.done).rejects.toThrow(
+        "injectAudio: grpc-status 9 (another microphone is active)",
+      );
+      await expect(call.write(Buffer.from([1, 0]))).rejects.toThrow("call has ended");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("settles early on a trailers-only rejection without end()", async () => {
+    const server = await injectServer(undefined, (stream, packets) => {
+      if (packets.length !== 1) return;
+      stream.respond(
+        {
+          ":status": 200,
+          "content-type": "application/grpc",
+          "grpc-status": "9",
+          "grpc-message": encodeURIComponent("already active"),
+        },
+        { endStream: true },
+      );
+    });
+    try {
+      const call = server.client.injectAudio(REALTIME_44K);
+      await call.write(Buffer.from([0, 0]));
+      await expect(call.done).rejects.toThrow("injectAudio: grpc-status 9 (already active)");
+      await expect(call.write(Buffer.from([1, 0]))).rejects.toThrow("call has ended");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("settles early when the server ends cleanly without end()", async () => {
+    const server = await injectServer(undefined, (stream, packets) => {
+      if (packets.length !== 1) return;
+      stream.respond(
+        { ":status": 200, "content-type": "application/grpc" },
+        { waitForTrailers: true },
+      );
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.end();
+    });
+    try {
+      const call = server.client.injectAudio(REALTIME_44K);
+      await call.write(Buffer.from([0, 0]));
+      await expect(call.done).resolves.toBeUndefined();
+      await expect(call.write(Buffer.from([1, 0]))).rejects.toThrow("call has ended");
     } finally {
       await server.close();
     }
