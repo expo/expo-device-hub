@@ -43,9 +43,16 @@ async function waitFor(check: () => boolean, message: string, timeoutMs = 15_000
 
 test
   .skipIf(!enabled)
-  .each(["native", "native-no-keyboard", "native-no-screen", "preview"] as const)(
+  .each([
+    "native",
+    "native-no-keyboard",
+    "native-no-screen",
+    "preview",
+    "preview-late-coredevice",
+  ] as const)(
   "ordinary iPhone %s input reaches UIKit with CoreDevice HID ownership",
   async (transport) => {
+    const preview = transport.startsWith("preview");
     const udid = process.env.SERVE_SIM_TEST_UDID?.trim();
     if (!udid) throw new Error("set SERVE_SIM_TEST_UDID to a dedicated iOS 27 iPhone");
     const listing = JSON.parse(simctl("list", "devices", "booted", "-j")) as {
@@ -179,7 +186,7 @@ test
             fresh.some((line) => line.startsWith("touch-ended\t"))
           );
         }, `${label}: serve-sim touch never reached UIKit`);
-      if (transport !== "preview") {
+      if (!preview) {
         // Exercise HID setup independently of capture's CoreDevice observers.
         // A successful native completion alone is not proof of guest delivery.
         nativeInput(`
@@ -220,7 +227,10 @@ test
               }
             });
           });
-          expect(inputConfig).toMatchObject({ keyboardUnavailable: true, inputUnavailable: false });
+          expect(inputConfig).toMatchObject({
+            keyboardUnavailable: transport === "preview",
+            inputUnavailable: false,
+          });
           for (const type of ["begin", "end"]) {
             ws.send(
               Buffer.concat([
@@ -231,6 +241,7 @@ test
             await Bun.sleep(150);
           }
           await received();
+          if (transport !== "preview") return;
           const acknowledgement = new Promise<Uint8Array>((resolve, reject) => {
             const timer = setTimeout(
               () => reject(new Error("key failure acknowledgement timed out")),
@@ -258,8 +269,14 @@ test
       }
     };
     try {
-      if (transport === "native-no-keyboard" || transport === "preview") {
-        const library = join(stateDir, "no-keyboard.dylib");
+      const fixtureLibrary =
+        transport === "preview-late-coredevice"
+          ? "hid-late-digitizer"
+          : transport === "native-no-keyboard" || transport === "preview"
+            ? "hid-no-keyboard"
+            : undefined;
+      if (fixtureLibrary) {
+        const library = join(stateDir, `${fixtureLibrary}.dylib`);
         execFileSync(
           "xcrun",
           [
@@ -269,7 +286,7 @@ test
             "arm64",
             "-o",
             library,
-            join(import.meta.dir, "fixtures/hid-no-keyboard.c"),
+            join(import.meta.dir, `fixtures/${fixtureLibrary}.c`),
           ],
           { stdio: "pipe", timeout: 30_000 },
         );
@@ -288,7 +305,20 @@ test
         "Documents/launches.tsv",
       );
       await restartBackBoard(0);
-      if (transport === "preview") await startServer();
+      if (preview) await startServer();
+      const legacyFallback = "[hid] CoreDevice HID unavailable; using legacy input";
+      if (transport === "preview-late-coredevice") {
+        // Startup setup falls back to legacy input while the capability is hidden.
+        // Legacy sends are dropped once CoreDevice owns guest input, so the
+        // server must find CoreDevice later instead of keeping legacy for the boot.
+        const log = () => readFileSync(serverLog, "utf8");
+        await waitFor(() => log().includes(legacyFallback), "setup never fell back", 30_000);
+        await waitFor(
+          () => log().includes("[hid] CoreDevice HID became available"),
+          "CoreDevice HID was never retried after the legacy fallback",
+          30_000,
+        );
+      }
       await launchFixture();
       await tapFixture("legacy-mode control");
       await restartBackBoard(1);
@@ -300,6 +330,12 @@ test
       await Bun.sleep(500);
       await tapFixture("CoreDevice-owned startup");
       await tapFixture("second touch");
+      if (transport === "preview-late-coredevice") {
+        const log = readFileSync(serverLog, "utf8");
+        expect(log.lastIndexOf("[hid] Using CoreDevice touch transport")).toBeGreaterThan(
+          log.indexOf(legacyFallback),
+        );
+      }
       if (transport === "preview") {
         const state = JSON.parse(readFileSync(join(stateDir, `server-${udid}.json`), "utf8")) as {
           url: string;
