@@ -452,6 +452,11 @@ their warmup drains, using the same internal device lifecycle as the UI; the ses
 waits for them. A failed claim is consumed and requires stopping that server
 before a cold start.
 
+If a single-device orphan boots a stopped Simulator for warmup, it loads the
+egress guard in pass-through. An enrolled orphan can only adopt that same device.
+Use a cold start for a different device. If the package lacks the guard files,
+warmup uses the ordinary boot path.
+
 ## Control egress for one Simulator
 
 Pass an exact Simulator UDID with `--enable egressGuard` for block mode or
@@ -459,10 +464,15 @@ Pass an exact Simulator UDID with `--enable egressGuard` for block mode or
 life of the boot. Block mode refuses covered new remote connections and
 addressed datagrams. Loopback and existing connections stay available.
 
-To adopt a prepared resident session, select that same UDID with `--adopt`
-and pass the job's egress flag explicitly. Ending serve-sim leaves enrollment
-intact. Shut down the Simulator with its host controls; serve-sim can reclaim
-the pinned enrollment after it confirms the boot has ended.
+Adopt an enrolled session with the same serve-sim release and Simulator UDID.
+An ordinary adoption of an automatically enrolled orphan keeps pass-through.
+For a local-egress job, add `--enable egressGuard`. Explicitly enrolled sessions
+require a policy flag at adoption.
+
+Ending serve-sim leaves the guard loaded until the Simulator shuts down. To
+start a new serve-sim session on that live boot, pass the egress policy
+explicitly. Use the Simulator host controls to shut down the device.
+Preview shutdown and capture reboot are unavailable while the guard is enrolled.
 
 ## Embed in your dev server
 

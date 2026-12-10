@@ -15,17 +15,23 @@ const version = JSON.parse(
 ).version;
 
 test.each([
-  { selection: "prepared extra", selected: extra },
-  { selection: "unprepared device", selected: fresh },
+  { selection: "prepared extra", selected: extra, resident: false },
+  { selection: "unprepared device", selected: fresh, resident: false },
+  { selection: "automatically enrolled device", selected: first, resident: true },
 ])(
   "orphan adopts $selection with the real manager and default Clipboard",
-  async ({ selected }) => {
+  async ({ selected, resident }) => {
     const state = useTempStateDir();
     const originalSimpb = process.env.SERVE_SIM_SIMPB_DIR;
+    const originalEgressFixture = process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY;
+    if (resident) process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY = state.dir;
     process.env.SERVE_SIM_SIMPB_DIR = join(state.dir, "warm-selected-assets");
     const child = spawn(
       process.execPath,
-      [join(import.meta.dir, "fixtures/warm-selected-device.child.ts")],
+      [
+        join(import.meta.dir, "fixtures/warm-selected-device.child.ts"),
+        ...(resident ? ["--resident"] : []),
+      ],
       { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
     );
     let forceKill: ReturnType<typeof setTimeout> | undefined;
@@ -66,11 +72,20 @@ test.each([
           (args[3] === "setenv" || args[3] === "unsetenv"),
       );
     try {
-      await waitFor(() => stdout.includes('"port"') && existsSync(file("server", extra)));
+      await waitFor(
+        () => stdout.includes('"port"') && existsSync(file("server", resident ? first : extra)),
+      );
       const initial = read("server", first);
-      const warmed = read("server", extra);
-      expect(warmed).toMatchObject({ pid: child.pid, port: initial.port, token: initial.token });
-      for (const udid of [first, extra]) {
+      if (resident) {
+        expect(read("launch", first).capabilities.egressGuard.resident).toMatchObject({
+          boot: { pid: 1234, startedAt: "1720000000:42" },
+          warmupPolicy: "passthrough",
+        });
+      } else {
+        const warmed = read("server", extra);
+        expect(warmed).toMatchObject({ pid: child.pid, port: initial.port, token: initial.token });
+      }
+      for (const udid of resident ? [first] : [first, extra]) {
         expect(read("launch", udid).capabilities.clipboard).toMatchObject({
           ownerPids: [child.pid],
           scope: "allApps",
@@ -80,19 +95,25 @@ test.each([
       expect(existsSync(file("launch", fresh))).toBe(false);
       const selectedMutations = mutations(selected).length;
       const selectedConfig =
-        selected === extra
+        selected === extra || resident
           ? readFileSync(file("capabilities", selected, "conf"), "utf8")
           : undefined;
-      const adopted = await adoptSession(selected, version, "127.0.0.1", initial.port, {
-        device: selected,
-        singleDevice: selected,
-        stream: { transport: "webrtc", codec: "h264", ...DEFAULT_STREAM_ENCODER_SETTINGS },
-        corsOrigins: [],
-        frameAncestors: [],
-        disableShare: false,
-        networkCapture: false,
-        networkCaptureFields: [],
-      });
+      const adopt = (device: string) =>
+        adoptSession(device, version, "127.0.0.1", initial.port, {
+          device,
+          singleDevice: device,
+          stream: { transport: "webrtc", codec: "h264", ...DEFAULT_STREAM_ENCODER_SETTINGS },
+          corsOrigins: [],
+          frameAncestors: [],
+          disableShare: false,
+          networkCapture: false,
+          networkCaptureFields: [],
+        });
+      if (resident) {
+        await expect(adopt(fresh)).rejects.toThrow("cannot retire a different prepared device");
+        expect(commands()).not.toContainEqual(["boot", fresh]);
+      }
+      const adopted = await adopt(selected);
       expect(adopted).toMatchObject({ device: selected, port: initial.port });
       expect(read("server", selected)).toMatchObject({
         device: selected,
@@ -101,13 +122,16 @@ test.each([
         token: initial.token,
       });
       expect(read("launch", selected)).toMatchObject({
-        exclusivePid: child.pid,
+        ...(resident ? {} : { exclusivePid: child.pid }),
         sessionPids: [child.pid],
         capabilities: { clipboard: { ownerPids: [child.pid], scope: "allApps" } },
       });
       const config = readFileSync(file("capabilities", selected, "conf"), "utf8");
       expect(config).toContain("libSimPasteboardReader.dylib");
-      if (selected === extra) {
+      if (resident) {
+        expect(config).toBe(selectedConfig!);
+        expect(commands().filter((args) => args[0] === "boot")).toEqual([["boot", first]]);
+      } else if (selected === extra) {
         expect(config).toBe(selectedConfig!);
         expect(mutations(selected)).toHaveLength(selectedMutations);
       } else {
@@ -117,7 +141,7 @@ test.each([
       const ready = await fetch(`http://127.0.0.1:${initial.port}/readyz`);
       expect(ready.status).toBe(200);
       expect(await ready.json()).toMatchObject({ status: "ready", device: selected });
-      const retired = [first, extra].filter((udid) => udid !== selected);
+      const retired = resident ? [] : [first, extra].filter((udid) => udid !== selected);
       await waitFor(() =>
         retired.every(
           (udid) =>
@@ -134,8 +158,14 @@ test.each([
       expect(child.exitCode).toBeNull();
       child.kill("SIGTERM");
       expect((await exited)[0], stderr).toBe(0);
-      expect(existsSync(file("launch", selected))).toBe(false);
-      expect(existsSync(file("capabilities", selected, "conf"))).toBe(false);
+      if (resident) {
+        expect(read("launch", selected).capabilities.egressGuard.resident.warmupPolicy).toBe(
+          "passthrough",
+        );
+      } else {
+        expect(existsSync(file("launch", selected))).toBe(false);
+        expect(existsSync(file("capabilities", selected, "conf"))).toBe(false);
+      }
       expect(existsSync(file("server", selected))).toBe(false);
       expect(existsSync(join(state.dir, `owner-port-${initial.port}.json`))).toBe(false);
     } finally {
@@ -147,6 +177,9 @@ test.each([
       if (forceKill) clearTimeout(forceKill);
       if (originalSimpb === undefined) delete process.env.SERVE_SIM_SIMPB_DIR;
       else process.env.SERVE_SIM_SIMPB_DIR = originalSimpb;
+      if (originalEgressFixture === undefined)
+        delete process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY;
+      else process.env.SERVE_SIM_EGRESS_FIXTURE_DIRECTORY = originalEgressFixture;
       state.restore();
     }
   },

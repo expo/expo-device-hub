@@ -1008,6 +1008,24 @@ test("automatic warmup skips an already running uninstrumented Simulator", async
   ).toEqual([["simctl", "list", "devices", "-j"]]);
 });
 
+test("a stale Shutdown listing cannot turn a live enrollment into an automatic warmup", async () => {
+  const { requiredEgressStartup } = await import("../../egress");
+  const log = join(state.dir, "orphan-stale-shutdown");
+  await withShimsAsync({ xcrun: bootShim(join(state.dir, "orphan-existing-boot")) }, async () => {
+    await startResidentEgress(udid, "block", () => {});
+  });
+  const guard = await checkResidentEgress(udid);
+  const page = guard.env.SERVE_SIM_EGRESS_POLICY_FILE;
+  const before = readFileSync(page);
+  await withShimsAsync({ xcrun: bootShim(log, "own", undefined, "Shutdown") }, async () => {
+    await expect(
+      requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true }),
+    ).rejects.toThrow("requires an explicit");
+  });
+  expect(readFileSync(page)).toEqual(before);
+  await verifyResidentEgressPolicy(udid, "block");
+});
+
 for (const policy of ["block", "passthrough"] as const) {
   test(`private ${policy} adoption publishes and self-checks before configuration`, async () => {
     await prepareResidentEgress(udid, "passthrough");
@@ -1176,12 +1194,13 @@ function bootShim(
   log: string,
   mode: "own" | "already-booted" | "replace" = "own",
   started = { pid: 5678, startedAt: "1720000000:42" },
+  listedState?: "Shutdown",
 ) {
   return `#!/usr/bin/env node
 const fs=require('fs'),args=process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args,insert:process.env.SIMCTL_CHILD_DYLD_INSERT_LIBRARIES,config:process.env.SIMCTL_CHILD_SERVE_SIM_CAPABILITIES_CONFIG})+'\\n');
 if(args[1]==='list' && args[2]==='devices' && args[3]==='-j') {
- const state = JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)})) ? "Booted" : "Shutdown";
+ const state = ${JSON.stringify(listedState ?? null)} ?? (JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)})) ? "Booted" : "Shutdown");
  console.log(JSON.stringify({devices:{fixture:[{udid:${JSON.stringify(udid)},state}]}}));
 } else if(args[1]==='boot') {
  if(${JSON.stringify(mode)}==='already-booted') {console.error('Unable to boot device in current state: Booted');process.exit(1);}

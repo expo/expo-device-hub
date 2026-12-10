@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdtempSync,
   readFileSync,
@@ -70,6 +71,12 @@ const artifacts = [
   "serve-sim-egress-boot-identity",
   "serve-sim-egress-check",
 ] as const;
+
+function packagedArtifact(directory: string, name: (typeof artifacts)[number]): string {
+  return name === "libServeSimCapabilityLoader.dylib"
+    ? capabilityLoaderPath()
+    : join(directory, name);
+}
 
 function canonicalDevice(udid: string): string {
   if (!isSimulatorUdid(udid)) throw new Error("Resident egress requires an exact Simulator UDID");
@@ -424,10 +431,7 @@ async function prepareResidentEgressUnlocked(
   try {
     const hashes: Record<string, string> = {};
     for (const name of artifacts) {
-      const source =
-        name === "libServeSimCapabilityLoader.dylib"
-          ? capabilityLoaderPath()
-          : join(packaged, name);
+      const source = packagedArtifact(packaged, name);
       const destination = join(directory, name);
       owned.push(destination);
       copyFileSync(source, destination);
@@ -535,6 +539,8 @@ export async function startResidentEgress(
   return withLaunchStateLock(udid, async () => {
     assertActive();
     if (onlyIfShutdown) {
+      const packaged = join(capabilityLoaderDir(), "..", "egress-guard");
+      if (artifacts.some((name) => !existsSync(packagedArtifact(packaged, name)))) return null;
       if ((await getDeviceState(udid)) !== "Shutdown") return null;
       assertActive();
     }
