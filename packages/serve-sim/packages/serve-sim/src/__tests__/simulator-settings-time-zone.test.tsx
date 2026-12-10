@@ -3,7 +3,7 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { CollapsibleSection } from "../client/components/collapsible-section";
 import { Select } from "../client/components/select";
 import { SettingSwitch } from "../client/components/setting-switch";
-import { SimulatorSettingsTool } from "../client/components/simulator-settings-tool";
+import { ClockControl, SimulatorSettingsTool } from "../client/components/simulator-settings-tool";
 import * as clientControl from "../socket/client-control";
 import { TIME_ZONE_WRITE_TIMEOUT_MS } from "../time-zone";
 import { stubOtherSidebarTools, toolsPanel } from "./fixtures/tools-panel";
@@ -327,6 +327,37 @@ describe("time zone row", () => {
     await act(async () => finishFirst());
     await act(async () => {});
     expect(zoneSelect(r).props.value).toBe("Asia/Tokyo");
+  });
+
+  test("switching away and back reads the clock again once a zone write lands", async () => {
+    unstub = stubOtherSidebarTools();
+    let zone = "host";
+    // A set clock keeps its instant, so its wall time moves with the zone.
+    let clock = "2035-06-01T09:30:00-07:00";
+    let finishFirst = () => {};
+    mockUi(async (payload) => {
+      if (!("option" in payload)) return { ...STATUS, "time-zone": zone, clock };
+      if (payload.option !== "time-zone") return {};
+      await new Promise<void>((resolve) => (finishFirst = resolve));
+      zone = String(payload.value);
+      clock = "2035-06-02T01:30:00+09:00";
+      return {};
+    });
+    await act(async () => {
+      renderer = create(toolsPanel("first-device"));
+    });
+    const r = renderer!;
+    const clockControl = () => r.root.find((node) => node.type === ClockControl);
+
+    await act(async () => void zoneSelect(r).props.onChange("Asia/Tokyo"));
+    await act(async () => r.update(toolsPanel("second-device")));
+    await act(async () => r.update(toolsPanel("first-device")));
+    expect(clockControl().props.value).toBe("2035-06-01T09:30:00-07:00");
+
+    await act(async () => finishFirst());
+    await act(async () => {});
+    expect(zoneSelect(r).props.value).toBe("Asia/Tokyo");
+    expect(clockControl().props.value).toBe("2035-06-02T01:30:00+09:00");
   });
 
   test("a pick after switching away and back queues behind the one in flight", async () => {

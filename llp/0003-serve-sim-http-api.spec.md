@@ -795,11 +795,24 @@ the shifted time now as the simulator's wall time with its offset, such as `2030
 ends without its teardown leaves the clock image in the loader's config, so apps keep the time
 and `clock.get` reports it; setting `host` gives them the Mac's time. A reboot or shutdown clears
 the config from launchd, so after one `clock.get` reports `host`.
-`settings.status` returns every setting as JSON, plus the read-only `springboard-time-zone-stale`:
-`yes` while SpringBoard still runs with the zone it had before a change, so its status bar clock
-shows that zone, and `no` otherwise. A SpringBoard restart from anywhere, such as that host action
-or a reboot, ends it. When SpringBoard's pid could not be read before a change, a reboot does not
-end it, but that host action does. It is not a setting: it has no `.get` or `.set` action.
+`settings.status` returns every setting as JSON, plus read-only metadata that is not a setting
+and has no `.get` or `.set` action: `host-time-zone`, the Mac's IANA zone, which the `host` time
+zone resolves to; `clock-host-time`, an unshifted wall-time sample in the Simulator's selected
+zone with the Mac's offset, or `unsupported` if it cannot be sampled; and
+`springboard-time-zone-stale`, `yes` while SpringBoard still runs with the
+zone it had before a change, so its status bar clock shows that zone, and `no` otherwise. A
+SpringBoard restart from anywhere, such as that host action or a reboot, ends it. When
+SpringBoard's pid could not be read before a change, a reboot does not end it, but that host
+action does.
+The sidebar uses `clock-host-time` to seed a Host default date picker without using the
+browser's possibly older zone rules. Clock and zone readbacks carry that sample together with
+the clock; edits still send local fields for the selected date
+[observed: `src/ui-settings.ts`, `getUiStatus`; `src/client/components/simulator-settings-tool.tsx`].
+The clock editor is disabled during a zone write and cancels an old-zone edit when the selected
+zone changes, including a change read from another client. A clock poll within the same zone
+keeps the draft. Moving focus through the warning and reset stays inside the editor; leaving
+the editor or pressing Enter commits the draft, while reset and Escape discard it
+[observed: `src/client/components/simulator-settings-tool.tsx`].
 
 - `softwareKeyboard.toggle`: `{udid}`. Shows or hides the on-screen keyboard, like ⌘K.
 - `memoryWarning`: `{udid}`. Sends a memory warning to the device.
