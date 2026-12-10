@@ -55,6 +55,10 @@ actor HIDInjector {
     private var coreDeviceRetry: Task<Void, Never>?
     /// Set by dispose; no retry starts after it.
     private var disposed = false
+    /// Legacy contacts still down. The shared touch target can end one viewer's
+    /// gesture while another viewer's legacy move keeps the contact down.
+    private var legacyTouchDown = false
+    private var legacyMultiTouchDown = false
     /// Legacy key-downs without their key-up; the transport stays until they are released.
     private var heldLegacyKeys = Set<UInt32>()
 
@@ -289,8 +293,8 @@ actor HIDInjector {
     private func adoptPendingCoreDeviceHID() {
         guard coreDeviceHandoff.hasPending,
               let services = coreDeviceHandoff.take(
-                  touchActive: touchTarget.isGestureActive,
-                  multiTouchActive: multiTouchTarget.isGestureActive,
+                  touchActive: touchTarget.isGestureActive || legacyTouchDown,
+                  multiTouchActive: multiTouchTarget.isGestureActive || legacyMultiTouchDown,
                   scrollActive: scrollDrag != nil,
                   heldLegacyKeys: heldLegacyKeys.count)
         else { return }
@@ -388,6 +392,7 @@ actor HIDInjector {
         case "end":   eventType = Self.touchUpEvent
         default: return
         }
+        legacyTouchDown = eventType == Self.touchDownEvent
         var point = CGPoint(x: x, y: y)
         if let message = mouseFunc(&point, nil, target, eventType, 1.0, 1.0, edge) {
             rawSend(message)
@@ -422,6 +427,7 @@ actor HIDInjector {
         case "end":   eventType = Self.touchUpEvent
         default: return
         }
+        legacyMultiTouchDown = eventType == Self.touchDownEvent
 
         // Pass both CGPoints to create a 3-block multi-touch message.
         var point1 = CGPoint(x: x1, y: y1)

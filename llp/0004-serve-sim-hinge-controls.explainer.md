@@ -600,7 +600,8 @@ CoreDevice readiness on each of its tries. A missing CoreDevice shim (codes 6
 and 7) stops the retry. A missing capability symbol is a lookup failure and is
 retried; the e2e fixture hides one this way. The session disposes the HID when
 it suspends for a reboot or closes. That stops the retry, also when setup is
-still waiting for CoreDevice at that time [observed: `HIDInjector.setup`,
+still waiting for CoreDevice at that time. A lookup call already in progress
+finishes, but no further service opens after dispose [observed: `HIDInjector.setup`,
 `retryCoreDeviceHID`, `CoreDeviceHIDRetry`, `CoreDeviceHIDServices.open`,
 `CoreDeviceBridge.capability`, `DeviceSession.suspendForReboot`].
 
@@ -614,15 +615,18 @@ alone moves guest input to CoreDevice is not known [observed:
 `retryCoreDeviceHID`; not tested].
 
 When the services open, input moves to CoreDevice at once if no touch,
-two-finger gesture, scroll drag, or legacy key press is in progress. Otherwise
-the move waits for the next touch begin, Home swipe, scroll drag, or key press that starts
-with nothing in progress, so each one ends on the transport it started on. The
+two-finger gesture, scroll drag, legacy key press, or legacy contact is in
+progress. Otherwise the move waits for the next touch begin, Home swipe, scroll
+drag, or key press that starts with nothing in progress, so each one ends on the
+transport it started on. A legacy contact counts while it is down even when its
+gesture target has ended, because viewers share one single-finger target. The
 move can change keyboard availability, because CoreDevice key encoding is
 optional. Touch and key calls therefore return keyboard availability from the
 same actor turn as the send, `NativeHid` updates `keyboardUnavailable`, and the
 session broadcasts the new config. A checked key fails when its call reports
-keyboard input unavailable, and a key down that reached no transport rejects, so
-the session does not record it as held. A move while input is idle, or at a
+keyboard input unavailable, and a key down whose call reports this rejects, so
+the session does not record it as held. A key whose send fails while keys are
+reported available still resolves, as before this change. A move while input is idle, or at a
 scroll drag or Home swipe, is reported only with the next touch, or with the
 next key when keys were available before the move. So
 the first key after such a move can be dropped before the preview shows the
