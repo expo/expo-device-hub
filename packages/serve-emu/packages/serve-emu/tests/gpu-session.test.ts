@@ -10,13 +10,14 @@ import {
 import {
   GPU_CAPTURE_REPLACED_CODE,
   GpuCaptureReplacedError,
+  GpuCaptureEncoderError,
   GpuCaptureUnavailableError,
   startGpuCaptureSession,
   uprightTouchSize,
 } from "../src/gpu-session.ts";
 import { GPU_RECORD, gpuRotationCommand, gpuSettingsCommand } from "../src/gpu-packet.ts";
 import type { ScrcpyControlSession } from "../src/scrcpy.ts";
-import type { EmuSession, StartEmuSessionOptions } from "../src/stream-session.ts";
+import type { EmuSession, StartEmuSessionOptions, StreamFailure } from "../src/stream-session.ts";
 
 const sps = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0, 0x20]);
 const pps = Buffer.from([0, 0, 0, 1, 0x68, 0xce, 0x3c]);
@@ -611,6 +612,62 @@ describe("GPU capture session", () => {
       await expect(failure).rejects.toThrow(missing);
       // No settings were sent, so the agent never tried to start an encoder.
       expect(fixture.commands().some((command) => command[0] === 0x53)).toBe(false);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("reports a settings failure instead of waiting for a keyframe", async () => {
+    const fixture = await gpuFixture();
+    const message = "NVIDIA output width must be at least 146 pixels";
+    try {
+      fixture.onConnect((socket) => {
+        socket.write(record(GPU_RECORD.hello, json({ protocol: 3 }), 0n, 1080, 2424));
+        socket.once("data", () =>
+          socket.write(
+            record(GPU_RECORD.configured, json({ encoderError: message }), 0n, 144, 326),
+          ),
+        );
+      });
+      const failure = fixture.start({ maxSize: 326 });
+      await expect(failure).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+      await expect(failure).rejects.toThrow(message);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("reports a pre-frame NVIDIA copy failure with its encoder error type and reason", async () => {
+    const fixture = await gpuFixture();
+    const message = "NVIDIA frame capture failed: renderer did not return a GL image descriptor";
+    try {
+      fixture.onConnect((socket) =>
+        socket.write(
+          Buffer.concat([
+            hello,
+            record(GPU_RECORD.configured, json({ encoderError: message }), 0n, 1440, 2560),
+          ]),
+        ),
+      );
+      const failure = fixture.start();
+      await expect(failure).rejects.toBeInstanceOf(GpuCaptureEncoderError);
+      await expect(failure).rejects.toThrow(message);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("preserves a runtime NVIDIA capture failure after the stream has started", async () => {
+    const fixture = await gpuFixture();
+    const message = "NVIDIA frame capture failed: renderer CUDA registration failed";
+    try {
+      const session = await fixture.start();
+      const failure = new Promise<StreamFailure>((resolve) => session.onFatal(resolve));
+      // A failure record retains valid native dimensions even though the live
+      // stream itself is scaled. The reason must survive the shared packet reader.
+      fixture.send(record(GPU_RECORD.configured, json({ encoderError: message }), 0n, 1440, 2560));
+      const error = await failure;
+      expect(error).toEqual({ code: "gpu-capture-error", message });
     } finally {
       await fixture.close();
     }

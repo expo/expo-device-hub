@@ -37,7 +37,7 @@ std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::E
 }
 struct Source : expo_capture::FrameSource {
  std::function<void(uint32_t)> during;
- bool capture(uint32_t h, expo_capture::CapturedFrame& out, std::string&) override {
+ bool capture(uint32_t h, expo_capture::CapturedFrame& out, expo_capture::CaptureError&) override {
   out.width=int(h); out.height=100;
   if(during) during(h);
   return true;

@@ -207,7 +207,7 @@ export async function startCaptureRecordingSource(
     close();
     if (!recorder.active) return;
     log(`[emulator capture] ${serial}: recording interrupted (${reason}); saving captured footage`);
-    void recorder.endWithCaptureInterruption().catch(() => {});
+    void recorder.endWithCaptureInterruption(reason).catch(() => {});
   };
 
   const geometryAt = (pts: bigint): RecordingGeometry | undefined => {
@@ -235,10 +235,22 @@ export async function startCaptureRecordingSource(
       native = { width: record.width, height: record.height };
       return;
     }
+    // A sized failure may precede the first copy and a known output canvas.
+    // Preserve its reason before checking geometry used only by successful records.
+    const details = record.flags === GPU_RECORD.configured ? parseGpuDetails(record.data) : null;
+    if (typeof details?.encoderError === "string" && details.encoderError) {
+      const status = recorder.snapshot();
+      // A source failure added no bad media. Keep the decodable footage already
+      // accepted; configuration/media errors and empty recordings still fail.
+      if (details.errorSource === "capture" && status.status === "recording" && status.frames > 0) {
+        interrupted(details.encoderError);
+        return;
+      }
+      throw new GpuCaptureEncoderError(details.encoderError);
+    }
     if (record.width !== canvas.width || record.height !== canvas.height)
       throw new Error("The capture agent changed the recording canvas");
-    if (record.flags === GPU_RECORD.configured) {
-      const details = parseGpuDetails(record.data);
+    if (details) {
       const contentRect = contentRectFrom(details.contentRect, canvas);
       const fromPts = details.fromPts;
       if (details.role !== "recording" || !contentRect || !Number.isSafeInteger(fromPts))

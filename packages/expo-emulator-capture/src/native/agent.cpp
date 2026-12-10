@@ -296,6 +296,7 @@ struct RoleState {
   uint64_t generation = 0;  // The connection that this role serves; 0 when none.
   uint64_t postedPts = 0, deliveredPostPts = 0, discardThroughPts = 0; // Pending pixels outrank on-demand reads.
   int announcedWidth = 0, announcedHeight = 0;  // Native size the consumer knows.
+  unsigned captureFailures = 0;  // Consecutive NVIDIA read failures; guarded by encodeMutex_.
   // Read by the render thread without encodeMutex_.
   std::atomic<bool> active{false};
   std::atomic<int> fps{kNativeFps};
@@ -333,7 +334,9 @@ class Agent {
   void chooseCaptureModes();
   std::string sessionOption(const char* file, const char* variable) const;
   bool captureNow(PendingFrame& out, int role = 0);
-  bool readFrame(uint32_t handle, CapturedFrame& out, std::string& error);
+  bool readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
+                 const std::array<uint64_t, kRoleCount>& selectedGenerations,
+                 const bool (&take)[kRoleCount]);
   void accept();
   void readCommands(Connection& connection);
   void assignRole(Connection& connection, const StreamSettings& settings);
@@ -351,6 +354,10 @@ class Agent {
 
   Gfxstream g_;
   std::unique_ptr<FrameSource> frames_;
+#if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+  // Keep the result and per-role failure counters in read order across post/tail/on-demand.
+  std::mutex captureMutex_;
+#endif
   Clock::time_point start_ = Clock::now();
 
   std::atomic<uint64_t> posts_{0}, captured_{0}, skippedLocked_{0}, droppedBusy_{0},
@@ -483,7 +490,7 @@ void Agent::onPost(uint32_t handle, bool needLockAndBind) {
 ReadMode Agent::effectiveReadMode() const {
   ReadMode mode = readMode_.load(std::memory_order_relaxed);
   if (mode != ReadMode::Auto) return mode;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
   // @ref LLP 0021#frame-path — on Linux, the render thread does not wait for the read
   // The read of this post's frame waits for the renderer to finish it, and the copy takes
   // several ms. The frame of the post before is finished, so the capture thread reads it.
@@ -635,9 +642,9 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   PendingFrame pending;
   pending.ptsUs = readPts;
   pending.generations = readGenerations;
-  std::string error;
-  if (!readFrame(readHandle, pending.frame, error)) {
-    if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
+  CaptureError error;
+  if (!readFrame(readHandle, pending.frame, error, pending.generations, take)) {
+    if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.message.c_str());
     return;
   }
   pending.postUs = readPostUs;
@@ -686,9 +693,9 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
   PendingFrame pending;
   pending.generations = generations;
   pending.ptsUs = pts;
-  std::string error;
-  if (!readFrame(handle, pending.frame, error)) {
-    if (captureErrors_++ % 300 == 0) logLine("tail capture failed: %s", error.c_str());
+  CaptureError error;
+  if (!readFrame(handle, pending.frame, error, pending.generations, take)) {
+    if (captureErrors_++ % 300 == 0) logLine("tail capture failed: %s", error.message.c_str());
     return false;
   }
   captured_++;
@@ -818,9 +825,9 @@ void Agent::captureLoop() {
       }
       PendingFrame pending;
       pending.generations = selectedGenerations;
-      std::string error;
-      if (!readFrame(handle, pending.frame, error)) {
-        if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.c_str());
+      CaptureError error;
+      if (!readFrame(handle, pending.frame, error, pending.generations, take)) {
+        if (captureErrors_++ % 300 == 0) logLine("frame capture failed: %s", error.message.c_str());
         continue;
       }
       pending.ptsUs = ptsUs;
@@ -847,8 +854,56 @@ uint64_t Agent::nextPts() {
 }
 
 // Reads a frame and counts it for the capture stats line.
-bool Agent::readFrame(uint32_t handle, CapturedFrame& out, std::string& error) {
-  if (!frames_->capture(handle, out, error)) return false;
+bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
+                      const std::array<uint64_t, kRoleCount>& selectedGenerations,
+                      const bool (&take)[kRoleCount]) {
+#if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+  std::unique_lock<std::mutex> captureGuard(captureMutex_);
+#endif
+  const bool captured = frames_->capture(handle, out, error);
+#if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+  // @ref LLP 0021#nvidia-integration — persistent source failures reach each affected consumer
+  struct FailedCapture {
+    uint64_t generation;
+    uint32_t width, height, fps;
+  };
+  std::vector<FailedCapture> failed;
+  {
+    std::lock_guard<std::mutex> guard(encodeMutex_);
+    for (int role = 0; role < kRoleCount; role++) {
+      RoleState& state = roles_[role];
+      if (!take[role] || !state.active || state.generation != selectedGenerations[role]) continue;
+      if (captured) state.captureFailures = 0;
+      else if (error.kind != CaptureFailure::Transient &&
+               (error.kind == CaptureFailure::Terminal || ++state.captureFailures >= 30)) {
+        state.active = false;
+        state.pending.clear();
+        state.keyRequested = false;
+        state.keyNeededByOutput = false;
+        state.settingsChanged = true; // Wake the encoder to release its session.
+        // Configured records are sized even on failure. Keep the recording's
+        // canvas (when known), and valid fallback dimensions before its first copy.
+        const bool recording = role == kRoleRecording;
+        failed.push_back({state.generation,
+          uint32_t(std::clamp(recording ? state.canvasWidth : state.announcedWidth, 2, kMaxEdge)),
+          uint32_t(std::clamp(recording ? state.canvasHeight : state.announcedHeight, 2, kMaxEdge)),
+          uint32_t(std::clamp(state.settings.fps, 1, kMaxFps))});
+        state.wake.notify_one();
+      }
+    }
+  }
+  captureGuard.unlock();
+  for (const auto& failure : failed) {
+    const std::string details = "{\"encoderError\":\"NVIDIA frame capture failed: " +
+                                jsonEscape(error.message) + "\",\"errorSource\":\"capture\"}";
+    sendRecord(failure.generation, kConfigured, failure.width, failure.height, failure.fps,
+               reinterpret_cast<const uint8_t*>(details.data()), details.size());
+  }
+#else
+  (void)selectedGenerations;
+  (void)take;
+#endif
+  if (!captured) return false;
   reads_++;
   captureUs_ += uint64_t(out.captureMs * 1000);
   waitUs_ += uint64_t(out.waitMs * 1000);
@@ -877,9 +932,11 @@ bool Agent::captureNow(PendingFrame& out, int role) {
     for (const auto& state : roles_) if (!state.pending.empty()) return false;
   }
   if (!handle) return false;
-  std::string error;
-  if (!readFrame(handle, out.frame, error)) {
-    if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.c_str());
+  CaptureError error;
+  bool take[kRoleCount] = {};
+  take[role] = true; // An on-demand copy belongs only to the requesting encoder.
+  if (!readFrame(handle, out.frame, error, out.generations, take)) {
+    if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.message.c_str());
     return false;
   }
   captured_++;
@@ -962,6 +1019,7 @@ void Agent::encoderLoop(int role) {
       if (!active || generation != encoderGeneration || configure) {
         encoder.reset();  // Waits for packets of the old session.
         encoderGeneration = generation;
+        lastConfigureError.clear();
       }
       if (!active) continue;
       if (!havePending && (forceKey || !encoder) &&
@@ -1053,9 +1111,16 @@ void Agent::encoderLoop(int role) {
         config.letterbox = recording;
         std::string error;
         if (!next->configure(config, error)) {
-          // A missing encoder fails every 200 ms until the host changes; log each error once.
-          if (error != lastConfigureError) logLine("%s", error.c_str());
-          lastConfigureError = error;
+          // @ref LLP 0021#nvidia-integration — report once per error and settings/connection attempt
+          if (error != lastConfigureError) {
+#if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+            std::string details = "{\"encoderError\":\"" + jsonEscape(error) + "\"}";
+            sendRecord(generation, kConfigured, uint32_t(width), uint32_t(height), fps,
+                       reinterpret_cast<const uint8_t*>(details.data()), details.size());
+#endif
+            logLine("%s", error.c_str());
+            lastConfigureError = error;
+          }
           std::this_thread::sleep_for(std::chrono::milliseconds(200));
           continue;
         }
@@ -1209,6 +1274,8 @@ void Agent::wake() {
 }
 
 std::string Agent::helloJson() {
+  // @ref LLP 0023#recording-source-in-serve-emu — hello's clock follows blocking encoder setup
+  const std::string encoderError = h264EncoderProblem();
   // posts counts every display post since the agent started, with or without a
   // consumer, so two hellos give the renderer's frame rate without capture. clockUs is the
   // agent's timestamp clock now, so a consumer can place frame timestamps on its own clock.
@@ -1220,7 +1287,6 @@ std::string Agent::helloJson() {
       ",\"clockUs\":" + std::to_string(clockUs());
   // A consumer that sees encoderError stops: no session can start until the host has the
   // encoder (on Linux, x264 build 165).
-  std::string encoderError = h264EncoderProblem();
   if (!encoderError.empty()) hello += ",\"encoderError\":\"" + jsonEscape(encoderError) + "\"";
   return hello + "}";
 }
@@ -1444,6 +1510,7 @@ void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     state.generation = generation;
     state.settings = settings;
+    state.captureFailures = 0;
     state.rotation = role == kRoleStream ? self->rotation : 0;
     state.canvasWidth = role == kRoleRecording ? self->canvasWidth : 0;
     state.canvasHeight = role == kRoleRecording ? self->canvasHeight : 0;

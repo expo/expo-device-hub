@@ -12,6 +12,14 @@ struct CaptureOptions {
   bool probe = false;  // Times the renderer's wait with a 1x1 read before each read.
 };
 
+// Missing/recycled buffers are transient; retryable device errors have a budget,
+// while known incompatible renderer descriptors end the current session immediately.
+enum class CaptureFailure { Transient, Retryable, Terminal };
+struct CaptureError {
+  std::string message;
+  CaptureFailure kind = CaptureFailure::Transient;
+};
+
 // Copies posted gfxstream color buffers out of the renderer.
 class FrameSource {
  public:
@@ -21,7 +29,7 @@ class FrameSource {
   virtual void setOptions(const CaptureOptions&) {}
   // Captures one color buffer at its native size. The caller must not hold the
   // FrameBuffer lock. Safe to call from the render thread and from other threads.
-  virtual bool capture(uint32_t handle, CapturedFrame& out, std::string& error) = 0;
+  virtual bool capture(uint32_t handle, CapturedFrame& out, CaptureError& error) = 0;
   // True once the GPU path has failed or is unsupported for this renderer.
   virtual bool gpuUnavailable() const = 0;
 };

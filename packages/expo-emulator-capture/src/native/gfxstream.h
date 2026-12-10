@@ -78,6 +78,8 @@ struct Gfxstream {
   void* (*colorBufferGl)(void* colorBuffer) = nullptr;
   std::unique_ptr<BorrowedImageInfo> (*borrowedImageInfo)(void* colorBufferGl) = nullptr;
   void (*waitSync)(void* colorBufferGl, bool debug) = nullptr;
+  // The Linux renderer exports this borrower even when getColorBufferGl is absent.
+  std::unique_ptr<BorrowedImageInfo> (*borrowColorBufferForDisplay)(void* fb, uint32_t handle) = nullptr;
 
   // GLES translator EGL entry points, for the macOS GPU path. They are local
   // (non-exported) symbols, so a stripped renderer leaves them null and only the CPU
@@ -86,12 +88,24 @@ struct Gfxstream {
   void* (*eglGetCurrentContext)() = nullptr;
   void* (*eglGetCurrentDisplay)() = nullptr;
   void* (*eglGetCurrentSurface)(int which) = nullptr;
+  unsigned (*eglDestroyContext)(void* display, void* context) = nullptr;
+  unsigned (*eglDestroySurface)(void* display, void* surface) = nullptr;
   unsigned (*getGlobalTexName)(unsigned localName) = nullptr;
 
   bool gpuEntryPointsAvailable() const {
+#if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
+    return nvidiaEntryPointsAvailable();
+#else
+    return gpuContextEntryPointsAvailable() && colorBufferGl && borrowedImageInfo && waitSync;
+#endif
+  }
+  bool nvidiaEntryPointsAvailable() const {
+    return gpuContextEntryPointsAvailable() && borrowColorBufferForDisplay &&
+           eglDestroyContext && eglDestroySurface;
+  }
+  bool gpuContextEntryPointsAvailable() const {
     return eglMakeCurrent && eglGetCurrentContext && eglGetCurrentDisplay &&
-           eglGetCurrentSurface && getGlobalTexName && createSharedTrivialContext && getDisplay &&
-           colorBufferGl && borrowedImageInfo && waitSync;
+           eglGetCurrentSurface && getGlobalTexName && createSharedTrivialContext && getDisplay;
   }
 };
 

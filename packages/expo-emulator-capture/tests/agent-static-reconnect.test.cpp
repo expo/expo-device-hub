@@ -43,7 +43,7 @@ std::unique_ptr<H264Encoder> createH264Encoder(H264Encoder::Sink, H264Encoder::E
 }
 }  // namespace expo_capture
 struct Source : expo_capture::FrameSource {
-  bool capture(uint32_t h, expo_capture::CapturedFrame& out, std::string&) override {
+  bool capture(uint32_t h, expo_capture::CapturedFrame& out, expo_capture::CaptureError&) override {
     out.width = int(h);  // The frame width identifies the color buffer that was copied.
     out.height = 100;
     return true;

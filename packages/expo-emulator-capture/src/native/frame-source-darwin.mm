@@ -83,7 +83,7 @@ std::string glError(const char* operation) {
 class IOSurfaceFrameSource final : public FrameSource {
  public:
   explicit IOSurfaceFrameSource(const Gfxstream& gfxstream) : g_(gfxstream) {}
-  bool capture(uint32_t handle, CapturedFrame& out, std::string& error) override;
+  bool capture(uint32_t handle, CapturedFrame& out, CaptureError& error) override;
   bool gpuUnavailable() const override { return gpuUnavailable_; }
 
  private:
@@ -124,24 +124,24 @@ std::unique_ptr<FrameSource> createFrameSource(const Gfxstream& gfxstream) {
   return std::make_unique<IOSurfaceFrameSource>(gfxstream);
 }
 
-bool IOSurfaceFrameSource::capture(uint32_t handle, CapturedFrame& out, std::string& error) {
+bool IOSurfaceFrameSource::capture(uint32_t handle, CapturedFrame& out, CaptureError& error) {
   std::lock_guard<std::mutex> guard(mutex_);
   void* fb = g_.getFB();
   if (!fb) {
-    error = "renderer is not initialized";
+    error.message = "renderer is not initialized";
     return false;
   }
   auto start = Clock::now();
   bool ok = false;
   if (!gpuUnavailable_) {
     gpuCopyFailed_ = false;
-    ok = captureGpu(fb, handle, out, error);
+    ok = captureGpu(fb, handle, out, error.message);
     if (ok) consecutiveGpuFailures_ = 0;
     else if (!gpuUnavailable_ && gpuCopyFailed_ && ++consecutiveGpuFailures_ >= 30)
-      disableGpu("30 consecutive GPU capture failures: " + error);
+      disableGpu("30 consecutive GPU capture failures: " + error.message);
     if (!ok && !gpuUnavailable_) return false; // Short-lived failures can recover on the GPU.
   }
-  if (!ok) ok = captureCpu(fb, handle, out, error);
+  if (!ok) ok = captureCpu(fb, handle, out, error.message);
   if (ok) {
     // The capture is sRGB; tag it so that the encoders' transfers convert it with BT.709 terms.
     // Tagged here, before the stream and the recording read the buffer on their own threads.
