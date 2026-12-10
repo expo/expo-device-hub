@@ -5,6 +5,7 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#include <unistd.h>
 
 __attribute__((constructor))
 static void SimCamInit(void) {
@@ -20,6 +21,8 @@ static void SimCamInit(void) {
             }
             objc_setAssociatedObject([AVCaptureDevice class], installedKey, @YES, OBJC_ASSOCIATION_RETAIN);
         }
+        simcam_log(@"SimCamInit active in %@ (pid=%d)",
+            NSBundle.mainBundle.bundleIdentifier ?: @"<unknown>", (int)getpid());
         SimCamReadMirrorModeFromEnv();
         SimCamInstallSwizzles();
         SimCamStartDeviceMonitor();

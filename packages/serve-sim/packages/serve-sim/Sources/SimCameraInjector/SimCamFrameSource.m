@@ -215,8 +215,22 @@ static CVPixelBufferRef SimCamRenderOriented(CVPixelBufferRef canvas, CGRect con
     CVPixelBufferRef out = NULL;
     // Readers that hold frames too long lose the next ones instead of growing the pool.
     NSDictionary *limit = @{ (id)kCVPixelBufferPoolAllocationThresholdKey: @12 };
-    if (!pool || CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
-            (__bridge CFDictionaryRef)limit, &out) != kCVReturnSuccess) return NULL;
+    CVReturn poolErr = pool
+        ? CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
+            (__bridge CFDictionaryRef)limit, &out)
+        : kCVReturnError;
+    if (poolErr != kCVReturnSuccess) {
+        static _Atomic double lastPoolWarn = 0;
+        static _Atomic uint64_t poolMisses = 0;
+        uint64_t misses = atomic_fetch_add(&poolMisses, 1) + 1;
+        double now = CFAbsoluteTimeGetCurrent();
+        double prev = atomic_load(&lastPoolWarn);
+        if (now - prev >= 5.0 && atomic_compare_exchange_strong(&lastPoolWarn, &prev, now)) {
+            simcam_log(@"WARN CVPixelBufferPool exhausted (slot=%lu, err=%d, totalMisses=%llu)",
+                (unsigned long)slot, (int)poolErr, (unsigned long long)misses);
+        }
+        return NULL;
+    }
     [SimCamOrientContext() render:image toCVPixelBuffer:out bounds:CGRectMake(0, 0, width, height) colorSpace:nil];
     return out;
 }
@@ -861,15 +875,27 @@ static BOOL SimCamOwnerIsAlive(pid_t pid) {
     return info.kp_proc.p_stat != SZOMB;
 }
 
+// Only log when the open-failure reason changes so polling an intentionally stopped feed stays quiet.
+static void SimCamLogShmOpenFailureOnce(int reasonCode, NSString *detail) {
+    static int lastReason = 0;
+    if (reasonCode == lastReason) return;
+    lastReason = reasonCode;
+    if (detail) simcam_log(@"shm open skipped: %@", detail);
+}
+
 void SimCamFrameSourceOpenShmIfRequested(void) {
     const char *shmName = getenv("SIMCAM_SHM_NAME");
     if (!shmName || !*shmName) return;
     int fd = shm_open(shmName, O_RDONLY, 0);
-    if (fd < 0) return;
+    if (fd < 0) {
+        SimCamLogShmOpenFailureOnce(100 + errno,
+            [NSString stringWithFormat:@"shm_open(\"%s\") failed: %s", shmName, strerror(errno)]);
+        return;
+    }
     size_t size = (size_t)SimCamControlSize();
     struct stat st;
     if (fstat(fd, &st) < 0 || (size_t)st.st_size < size) {
-        simcam_log(@"shm fstat failed or too small");
+        SimCamLogShmOpenFailureOnce(2, @"fstat failed or shm too small");
         close(fd);
         return;
     }
@@ -878,13 +904,23 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
     void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (map == MAP_FAILED) {
-        simcam_log(@"shm mmap failed: %s", strerror(errno));
+        SimCamLogShmOpenFailureOnce(3, [NSString stringWithFormat:@"mmap failed: %s", strerror(errno)]);
         return;
     }
     SimCamShmHeader *hdr = (SimCamShmHeader *)map;
-    if (hdr->magic != SIMCAM_SHM_MAGIC || hdr->version != SIMCAM_SHM_VERSION ||
-        !atomic_load_explicit(&hdr->active, memory_order_acquire) ||
-        !SimCamOwnerIsAlive((pid_t)hdr->ownerPid)) {
+    if (hdr->magic != SIMCAM_SHM_MAGIC || hdr->version != SIMCAM_SHM_VERSION) {
+        SimCamLogShmOpenFailureOnce(4,
+            [NSString stringWithFormat:@"unexpected header (magic=0x%08x version=%u)", hdr->magic, hdr->version]);
+        munmap(map, size);
+        return;
+    }
+    if (!atomic_load_explicit(&hdr->active, memory_order_acquire)) {
+        SimCamLogShmOpenFailureOnce(5, [NSString stringWithFormat:@"shm \"%s\" inactive (ownerPid=%u)", shmName, hdr->ownerPid]);
+        munmap(map, size);
+        return;
+    }
+    if (!SimCamOwnerIsAlive((pid_t)hdr->ownerPid)) {
+        SimCamLogShmOpenFailureOnce(6, [NSString stringWithFormat:@"shm \"%s\" ownerPid=%u not alive", shmName, hdr->ownerPid]);
         munmap(map, size);
         return;
     }
@@ -892,7 +928,7 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
         (SimCamSurfaceTable *)((uint8_t *)map + sizeof(SimCamShmHeader));
     uint32_t count = table->surfaceCount;
     if (count == 0 || count > SIMCAM_SURFACE_RING) {
-        simcam_log(@"shm surface table invalid (count=%u)", count);
+        SimCamLogShmOpenFailureOnce(7, [NSString stringWithFormat:@"surface table invalid (count=%u)", count]);
         munmap(map, size);
         return;
     }
@@ -914,17 +950,19 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
                 gSurfaces[i] = NULL;
             }
         }
-        simcam_log(@"only %u/%u IOSurfaces resolved from shm \"%s\"", resolved, count, shmName);
+        SimCamLogShmOpenFailureOnce(8,
+            [NSString stringWithFormat:@"only %u/%u IOSurfaces resolved from shm \"%s\"", resolved, count, shmName]);
         munmap(map, size);
         return;
     }
 
+    SimCamLogShmOpenFailureOnce(0, nil);
     gShmHeader = hdr;
     gSurfaceTable = table;
     gContentRects = hasContentRects ? (SimCamContentRect *)((uint8_t *)map + SimCamControlSize()) : NULL;
     gShmMapSize = size;
-    simcam_log(@"shm \"%s\" attached (%ux%u, %u/%u IOSurfaces resolved)",
-               shmName, hdr->width, hdr->height, resolved, count);
+    simcam_log(@"shm \"%s\" attached (%ux%u, ownerPid=%u, %u/%u IOSurfaces resolved)",
+               shmName, hdr->width, hdr->height, hdr->ownerPid, resolved, count);
 }
 
 static void SimCamCloseSource(void) {
@@ -952,20 +990,35 @@ static void SimCamCloseSource(void) {
 static void SimCamRefreshFeed(void) {
     BOOL attached;
     BOOL changed;
+    uint64_t generation = 0;
+    const char *detachReason = NULL;
+    uint32_t detachedOwnerPid = 0;
     @synchronized([SimCamRegistry class]) {
             BOOL wasAttached = SimCamFeedIsAttached();
-            if (gShmHeader && (!atomic_load_explicit(&gShmHeader->active, memory_order_acquire) ||
-                              !SimCamOwnerIsAlive((pid_t)gShmHeader->ownerPid))) {
-                atomic_store_explicit(&gFeedAttached, false, memory_order_release);
-                SimCamCloseSource();
+            if (gShmHeader) {
+                BOOL isActive = atomic_load_explicit(&gShmHeader->active, memory_order_acquire) != 0;
+                uint32_t ownerPid = gShmHeader->ownerPid;
+                BOOL ownerAlive = isActive ? SimCamOwnerIsAlive((pid_t)ownerPid) : YES;
+                if (!isActive || !ownerAlive) {
+                    detachReason = !isActive ? "active=0" : "owner-dead";
+                    detachedOwnerPid = ownerPid;
+                    atomic_store_explicit(&gFeedAttached, false, memory_order_release);
+                    SimCamCloseSource();
+                }
             }
             if (!gShmHeader && !wasAttached) SimCamFrameSourceOpenShmIfRequested();
             attached = gShmHeader != NULL;
             changed = wasAttached != attached;
             atomic_store_explicit(&gFeedAttached, attached, memory_order_release);
-            if (changed) atomic_fetch_add(&gFeedGeneration, 1);
+            if (changed) generation = atomic_fetch_add(&gFeedGeneration, 1) + 1;
     }
     if (!changed) return;
+    if (attached) {
+        simcam_log(@"feed attached (generation=%llu)", (unsigned long long)generation);
+    } else {
+        simcam_log(@"feed detached (reason=%s, ownerPid=%u, generation=%llu)",
+            detachReason ?: "unknown", detachedOwnerPid, (unsigned long long)generation);
+    }
     void (^notify)(void) = ^{
         if (!attached) [[SimCamRegistry shared] disconnectPreviewLayers];
         SimCamSessionsFeedChanged(attached);

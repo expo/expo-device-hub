@@ -457,6 +457,13 @@ describeIf("SimCameraHelper pushed frames", () => {
     const status = await command({ action: "status" });
     expect(status.reply.ok).toBe(true);
     expect(status.reply.connected).toBe(false);
+    expect(typeof status.reply.frameSeq).toBe("number");
+    expect(typeof status.reply.ringBusyDrops).toBe("number");
+    expect(typeof status.reply.surfacesInUse).toBe("number");
+    expect(typeof status.reply.streamRejectedFrames).toBe("number");
+    expect(status.reply.streamRejectedFrames as number).toBeGreaterThanOrEqual(1);
+    expect(await waitFor(() => helperLog.includes("control line exceeded"), 1000)).toBe(true);
+    expect(helperLog).toContain("rejected pushed frame");
     status.socket.end();
   }, 10_000);
 });
