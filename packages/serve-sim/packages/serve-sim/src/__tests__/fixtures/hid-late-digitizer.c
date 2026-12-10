@@ -18,7 +18,7 @@ static void *late_digitizer(void *handle, const char *name) {
       puts("[test] CoreDevice touch capability hidden");
       fflush(stdout);
     }
-    if (now.tv_sec - first_lookup.tv_sec < 6) return NULL;
+    if (now.tv_sec - first_lookup.tv_sec < 10) return NULL;
   }
   return dlsym(handle, name);
 }

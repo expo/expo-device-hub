@@ -16,3 +16,15 @@ public struct CoreDeviceHIDRetry: Sendable {
 
     public mutating func recordFailure() { failures += 1 }
 }
+
+/// When CoreDevice HID found after a legacy fallback may replace legacy input.
+///
+/// Each touch, scroll drag, and key press that began on legacy input must also end
+/// there, so the switch waits until none is in progress.
+public enum CoreDeviceHIDAdoption {
+    public static func canAdopt(
+        touchActive: Bool, multiTouchActive: Bool, scrollActive: Bool, heldLegacyKeys: Int
+    ) -> Bool {
+        !touchActive && !multiTouchActive && !scrollActive && heldLegacyKeys == 0
+    }
+}

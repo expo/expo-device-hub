@@ -535,7 +535,7 @@ guest HID delivery; the missing-key-encoder regression verifies actual UIKit
 touch receipts. If the digitizer opens but the keyboard service itself cannot
 be opened, setup fails and the session reports input as unavailable: CoreDevice
 then owns guest input, so legacy sends would be acknowledged without reaching
-UIKit [observed: `setupCoreDeviceHID`, `HIDInjector.setup`, `NativeHid.setScreen`]
+UIKit [observed: `openCoreDeviceHID`, `HIDInjector.setup`, `NativeHid.setScreen`]
 [confirmed: Gabe Debes, 2026-10-17]. If keys cannot be encoded, native
 setup reports that capability separately: `NativeHid` logs and rejects keyboard requests, config publishes
 `keyboardUnavailable`, and the preview shows a keyboard-only warning while
@@ -560,7 +560,7 @@ The local preview keeps streaming with the keyboard-only warning visible
 Duo keeps its existing requirement for both transports
 instead of falling back to its disconnected inner service.
 Nonfoldable orientation stays on the legacy rotation path, and buttons continue
-to use Indigo [observed: `HIDInjector.setup`, `setupCoreDeviceHID`, `sendKey`, and
+to use Indigo [observed: `HIDInjector.setup`, `openCoreDeviceHID`, `sendKey`, and
 `sendOrientation`].
 
 When capture omits its optional screen ID, ordinary iOS uses the sole integrated
@@ -581,19 +581,38 @@ explicitly opted-in, dedicated-device regression does so [observed:
 reproduction, 2026-10-16].
 
 A failed CoreDevice capability lookup does not keep an ordinary iPhone on legacy
-input for the rest of the boot. Right after boot, the lookup can fail while
-CoreDevice is still starting. Setup then uses legacy input, and legacy touches
-are dropped as soon as CoreDevice owns guest input, for example after XCTest
-starts. A customer reported this with a web preview and Appium: preview taps
-stopped after the first Appium session on a freshly booted worker Simulator, and
-only a reboot restored them. After a lookup failure, the injector looks up the
-services again in the background, after 1, 2, 4, 8, and 15 seconds, then every
-30 seconds, for as long as it exists. When the lookup succeeds, the next touch
-begin moves touch and keyboard input to CoreDevice, but only when no other
-gesture or legacy key press is in progress, so each one ends on the transport it
-started on. Missing CoreDevice symbols are not retried. Setup writes the chosen
-transport to stderr without `SERVE_SIM_DEBUG_HID`, so `--quiet` stdout stays JSON [observed: `HIDInjector.setup`,
-`retryCoreDeviceHID`, `adoptPendingCoreDeviceHID`, `CoreDeviceHIDRetry`;
+input for the rest of the boot. Legacy touches and keys are dropped once
+CoreDevice owns guest input, for example after XCTest starts, so a lookup that
+fails at startup and succeeds later must still move input to CoreDevice. On a
+production iOS 27 worker Simulator, preview taps stopped after the first Appium
+session and came back only after a capture reboot; Appium taps and the Home
+button still worked. A startup lookup failure matches this, but the worker logs
+did not record the transport, so that cause is not confirmed [observed:
+production session, 2026-12-10].
+
+After a capability lookup failure (code 8) on a setup that otherwise succeeds,
+the injector looks the services up again in the background. It waits 1, 2, 4,
+8, and 15 seconds, then 30 seconds between tries, for as long as the injector
+exists. Each try also includes the lookup's own short retries, so a cycle takes
+a few seconds longer than its wait. A missing CoreDevice shim (codes 6 and 7)
+stops the retry. A missing capability symbol is a lookup failure and is retried;
+the e2e fixture hides one this way. A keyboard service that cannot be opened
+(code 9) is also retried, and input stays legacy until both services open
+[observed: `HIDInjector.setup`, `retryCoreDeviceHID`, `CoreDeviceHIDRetry`,
+`CoreDeviceHIDServices.open`, `CoreDeviceBridge.capability`].
+
+When the services open, input moves to CoreDevice at once if no touch,
+two-finger gesture, scroll drag, or legacy key press is in progress. Otherwise
+the move waits for the next touch begin, scroll drag, or key press that starts
+with nothing in progress, so each one ends on the transport it started on. The
+move can change keyboard availability, because CoreDevice key encoding is
+optional. Touch and key calls therefore return keyboard availability like
+`setScreen`, `NativeHid` updates `keyboardUnavailable`, and the session
+broadcasts the new config. A checked key that reached no transport fails its
+acknowledgement. Setup writes the chosen transport to stderr without
+`SERVE_SIM_DEBUG_HID`, so `--quiet` stdout stays JSON [observed:
+`adoptPendingCoreDeviceHID`, `CoreDeviceHIDAdoption`, `SimHID.touch`,
+`SimHID.key`, `NativeHid`, `DeviceSession.createHid`;
 `preview-late-coredevice` case in `hid-ownership.e2e.test.ts`, iPhone 17,
 iOS 27.0, 2026-12-10].
 
