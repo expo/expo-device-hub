@@ -6,6 +6,7 @@ import { join, parse, resolve } from "path";
 import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
+import { listInstalledApps } from "./app-list";
 
 import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
 
@@ -335,6 +336,12 @@ const ACTION_SCHEMAS = {
   "permissions.resetAll": z
     .object({ udid: Device, bundleId: BundleId })
     .meta({ description: "Reset every permission for an app." }),
+  "app.list": z
+    .object({
+      udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
+      type: z.enum(["user", "system", "all"]).default("user"),
+    })
+    .meta({ description: "List installed apps on the simulator as JSON." }),
   "app.container": z
     .object({ udid: Device, bundleId: BundleId, type: z.enum(["app", "data"]).default("app") })
     .meta({ description: "Print the path of an app's bundle or data container." }),
@@ -373,7 +380,11 @@ const ACTION_SCHEMAS = {
     })
     .meta({ description: "Delete a file from an app's data container." }),
   "app.stop": z
-    .object({ udid: DeviceUdid.transform((udid) => udid.toUpperCase()), bundleId: BundleId })
+    .object({
+      udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
+      bundleId: BundleId,
+      ignoreNotRunning: z.boolean().default(false),
+    })
     .meta({ description: "Stop an app." }),
   "app.openUrl": z
     .object({
@@ -506,6 +517,7 @@ const PROCEDURE_ACTIONS = [
   "app.file.read",
   "app.file.list",
   "app.file.remove",
+  "app.list",
   "app.stop",
   "app.openUrl",
   "app.approveUrlScheme",
@@ -859,6 +871,19 @@ async function runProcedureAsync(
       return runAppFileAction("list", parseParams(action, raw));
     case "app.file.remove":
       return runAppFileAction("remove", parseParams(action, raw));
+    case "app.list": {
+      const p = parseParams(action, raw);
+      try {
+        const apps = await listInstalledApps(p.udid, p.type);
+        return ok(JSON.stringify(apps));
+      } catch (error) {
+        return {
+          stdout: "",
+          stderr: redactHostPaths(error instanceof Error ? error.message : String(error)),
+          exitCode: 1,
+        };
+      }
+    }
     case "app.stop":
     case "app.openUrl":
     case "app.approveUrlScheme": {
@@ -866,7 +891,7 @@ async function runProcedureAsync(
       try {
         if ("url" in p) await openUrlInApp(p.udid, p.bundleId, p.url);
         else if ("scheme" in p) await approveUrlScheme(p.udid, p.bundleId, p.scheme);
-        else await stopApp(p.udid, p.bundleId);
+        else await stopApp(p.udid, p.bundleId, { ignoreNotRunning: p.ignoreNotRunning });
         return ok();
       } catch (error) {
         return {

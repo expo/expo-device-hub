@@ -570,14 +570,21 @@ opens after the app is running, so a failed `openUrl` keeps the new launch.
 
 ### App controls
 
-- `app.stop`: `{udid, bundleId}`. Terminates the app; returns an error if it
-  cannot be terminated, including when it is already stopped.
+- `app.list`: `{udid, type?: "user" | "system" | "all"}`. Lists installed apps
+  on the simulator as a sorted JSON array (`bundleId`, `name`, `displayName`,
+  `version`, `shortVersion`, `applicationType`, `bundlePath`, `dataContainer`).
+  Defaults `type` to `"user"`.
+- `app.stop`: `{udid, bundleId, ignoreNotRunning?: boolean}`. Terminates the
+  app. Returns an error if it cannot be terminated, including when already
+  stopped, unless `ignoreNotRunning` is `true` (in which case a stopped app
+  succeeds while a running app that failed to terminate or an unreachable
+  simulator still fails).
 - `app.openUrl`: `{udid, bundleId, url}`. Opens a deep link with best-effort
   custom-scheme pre-approval, without first restarting the app. To launch and open
   a link together, use `app.launch` with `openUrl`. URLs are limited to 8,192
   characters and cannot contain NUL.
 
-Both actions require a specific Simulator UDID and use the authenticated
+These actions require a specific Simulator UDID and use the authenticated
 `/exec-ws` channel.
 
 ### App data files
