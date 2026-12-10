@@ -163,7 +163,7 @@ test("no egress request retains the ordinary startup path", async () => {
 });
 
 test.each([true, false])(
-  "only a single-device orphan enrolls by default (single=%s)",
+  "orphan startup takes the ordinary path when guard artifacts are missing (single=%s)",
   async (single) => {
     const state = useTempStateDir();
     const log = join(state.dir, "native-calls");
@@ -188,13 +188,8 @@ else {
         ]);
         expect(result.code).toBe(1);
         const error = JSON.parse(result.stdout).error;
-        if (single) {
-          expect(error).toContain("serve-sim-egress-boot-identity ENOENT");
-          expect(existsSync(log)).toBe(false);
-        } else {
-          expect(error).not.toContain("serve-sim-egress-boot-identity");
-          expect(existsSync(log)).toBe(true);
-        }
+        expect(error).not.toContain("serve-sim-egress-boot-identity");
+        expect(existsSync(log)).toBe(true);
       });
     } finally {
       state.restore();

@@ -2432,6 +2432,7 @@ Examples:
         // Check the full request before the orphan path separates background devices.
         const defaultWarmup =
           opts.orphan &&
+          !isStreamHelper &&
           devices.length === 1 &&
           targets.length === 1 &&
           egressPolicy === undefined &&
