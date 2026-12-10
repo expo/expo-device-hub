@@ -39,6 +39,7 @@ const REQUIRED_PACKAGE_FILES = [
   "package.json",
   "scripts/fetch-scrcpy.ts",
   "src/cli.ts",
+  "vendor/mic-primer.dex",
 ] as const;
 
 function invariant(condition: unknown, message: string): asserts condition {

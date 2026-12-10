@@ -8,6 +8,8 @@ import {
   MicInjectors,
   OPEN_AFTER_RECORDING_MS,
   PACKET_MS,
+  PRIME_DRAIN_MS,
+  PRIME_SILENCE_PACKETS,
   RECORDING_POLL_MS,
   RECORDING_STALE_MS,
 } from "../src/mic-injector.ts";
@@ -239,14 +241,16 @@ describe("MicInjector", () => {
     await clock.advance(RECORDING_POLL_MS * 2);
     countStart = stream.packets.length;
     setRecording(true);
-    // The next poll sees the recording and resumes, with a new pacing clock.
+    // The next poll sees the recording and resumes while first draining the stop carryover so
+    // QEMU's RingStreambuf never accumulates across recordings.
     await clock.advance(RECORDING_POLL_MS);
     clockStart = clock.now;
-    expect((stream.packets.length - countStart) * PACKET_MS).toBe(MAX_AHEAD_MS);
+    expect((stream.packets.length - countStart) * PACKET_MS).toBeLessThanOrEqual(MAX_AHEAD_MS);
     for (let step = 0; step < 50; step++) {
       await clock.advance(PACKET_MS / 2);
       expectLeadInLimit();
     }
+    expect(stream.packets.length).toBeGreaterThan(countStart);
     await injector.dispose();
   });
 
@@ -270,12 +274,11 @@ describe("MicInjector", () => {
     expect(injector.status().source).toEqual(position);
 
     setRecording(true);
-    // Resumes on the very next poll instead of waiting a second RECORDING_POLL_MS.
+    // Resumes on the very next poll; writes resume once the stop carryover finishes draining.
     await clock.advance(RECORDING_POLL_MS);
-    expect(stream.packets.length).toBeGreaterThan(paused);
     expect(injector.status().stream).toBe("streaming");
     await clock.advance(1_000);
-    expect(stream.packets.length).toBeGreaterThan(paused + 30);
+    expect(stream.packets.length).toBeGreaterThan(paused + 25);
     expect(streams.length).toBe(1);
     expect(stream.ended).toBe(false);
     await injector.dispose();
@@ -676,6 +679,161 @@ describe("MicInjector", () => {
     // Input buffer stays untouched.
     expect(input.readInt16LE(0)).toBe(32_767);
     expect(input.readInt16LE(2)).toBe(-32_768);
+  });
+
+  test("primes the stream on play without waiting OPEN_AFTER_RECORDING_MS", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    let primeCalls = 0;
+    const streams: FakeStream[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => recording,
+      primeStream: async (onReady) => {
+        primeCalls++;
+        await onReady();
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone", loop: true });
+    // Priming opens the stream, writes PRIME_SILENCE_PACKETS, and drains before pausing.
+    await clock.advance(PRIME_SILENCE_PACKETS * PACKET_MS + PRIME_DRAIN_MS);
+    expect(primeCalls).toBe(1);
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.packets.length).toBe(PRIME_SILENCE_PACKETS);
+    expect(streams[0]!.packets.every(isSilent)).toBe(true);
+    expect(injector.status().stream).toBe("paused");
+    expect(injector.status().source).toMatchObject({ kind: "audio", positionMs: 0 });
+
+    // When the first app recording begins, audio starts on the next poll (no 1 s open wait).
+    recording = true;
+    await clock.advance(RECORDING_POLL_MS);
+    expect(injector.status().stream).toBe("streaming");
+    const nonSilent = streams[0]!.packets.slice(PRIME_SILENCE_PACKETS);
+    expect(nonSilent.length).toBeGreaterThan(0);
+    expect(nonSilent[0]!.readInt16LE(0)).toBe(50);
+    await injector.dispose();
+  });
+
+  test("eager prime() opens the stream ahead of play() without polling until play()", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    let recordingChecks = 0;
+    let primeCalls = 0;
+    const streams: FakeStream[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => {
+        recordingChecks++;
+        return recording;
+      },
+      primeStream: async (onReady) => {
+        primeCalls++;
+        await onReady();
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.prime();
+    injector.prime(); // idempotent
+    await clock.advance(5_000);
+    expect(primeCalls).toBe(1);
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.packets.length).toBe(PRIME_SILENCE_PACKETS);
+    expect(injector.status().stream).toBe("paused");
+    // No ongoing dumpsys polling while primed and idle before the first play().
+    expect(recordingChecks).toBe(0);
+
+    // First play() while an app is already recording streams immediately on the same primed call.
+    recording = true;
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(0);
+    expect(primeCalls).toBe(1);
+    expect(streams.length).toBe(1);
+    expect(injector.status().stream).toBe("streaming");
+    expect(streams[0]!.packets[PRIME_SILENCE_PACKETS]!.readInt16LE(0)).toBe(50);
+    await injector.dispose();
+  });
+
+  test("falls back to OPEN_AFTER_RECORDING_MS when priming fails before helper READY", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    let primeCalls = 0;
+    const logs: string[] = [];
+    const streams: FakeStream[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => recording,
+      primeStream: async () => {
+        primeCalls++;
+        throw new Error("AudioRecord not initialized");
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: (message) => logs.push(message),
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(0);
+    expect(primeCalls).toBe(1);
+    expect(streams.length).toBe(0);
+    expect(injector.status().stream).toBe("waiting");
+    expect(logs.some((line) => line.includes("falling back to recording wait"))).toBe(true);
+
+    // Fallback waits the full OPEN_AFTER_RECORDING_MS once an app records.
+    recording = true;
+    await clock.advance(OPEN_AFTER_RECORDING_MS);
+    expect(streams.length).toBe(0);
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams.length).toBe(1);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("dispose cancels an in-flight eager prime() cleanly", async () => {
+    const clock = new FakeClock();
+    let aborted = false;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      isRecording: async () => false,
+      primeStream: async (_onReady, signal) => {
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            reject(signal.reason);
+          });
+        });
+      },
+      openStream: async () => fakeStream(),
+      log: () => {},
+    });
+
+    injector.prime();
+    await flush();
+    await injector.dispose();
+    expect(aborted).toBe(true);
+    expect(injector.status().stream).toBe("idle");
   });
 });
 
