@@ -591,8 +591,8 @@ services again in the background, after 1, 2, 4, 8, and 15 seconds, then every
 30 seconds, for as long as it exists. When the lookup succeeds, the next touch
 begin moves touch and keyboard input to CoreDevice, but only when no other
 gesture or legacy key press is in progress, so each one ends on the transport it
-started on. Missing CoreDevice symbols are not retried. Setup prints the chosen
-transport without `SERVE_SIM_DEBUG_HID` [observed: `HIDInjector.setup`,
+started on. Missing CoreDevice symbols are not retried. Setup writes the chosen
+transport to stderr without `SERVE_SIM_DEBUG_HID`, so `--quiet` stdout stays JSON [observed: `HIDInjector.setup`,
 `retryCoreDeviceHID`, `adoptPendingCoreDeviceHID`, `CoreDeviceHIDRetry`;
 `preview-late-coredevice` case in `hid-ownership.e2e.test.ts`, iPhone 17,
 iOS 27.0, 2026-12-10].

@@ -113,7 +113,7 @@ actor HIDInjector {
         if isFoldable || ordinaryIOS {
             do {
                 useCoreDeviceHID(try await openCoreDeviceHID(deviceUDID: deviceUDID))
-                print("[hid] Using CoreDevice touch transport")
+                fputs("[hid] Using CoreDevice touch transport\n", stderr)
             } catch {
                 // Older host frameworks/runtimes may not expose these capabilities.
                 // Duo cannot fall back: its inner legacy service is disconnected.
@@ -123,7 +123,7 @@ actor HIDInjector {
                 if isFoldable || (error as NSError).code == CoreDeviceHIDServices.keyboardServiceUnavailable { throw error }
                 digitizerCapability = nil
                 keyboardCapability = nil
-                print("[hid] CoreDevice HID unavailable; using legacy input: \(error)")
+                fputs("[hid] CoreDevice HID unavailable; using legacy input: \(error)\n", stderr)
                 // @ref LLP 0004#touch-transport — a lookup can fail while CoreDevice is still starting.
                 if (error as NSError).code == CoreDeviceHIDServices.capabilityLookupFailed {
                     retryCoreDeviceHID(deviceUDID: deviceUDID)
@@ -251,7 +251,7 @@ actor HIDInjector {
                     let code = (error as NSError).code
                     guard code == CoreDeviceHIDServices.capabilityLookupFailed
                         || code == CoreDeviceHIDServices.keyboardServiceUnavailable else {
-                        print("[hid] CoreDevice HID retry stopped: \(error)")
+                        fputs("[hid] CoreDevice HID retry stopped: \(error)\n", stderr)
                         return
                     }
                     hidLog("[hid] CoreDevice HID still unavailable: \(error)")
@@ -264,7 +264,7 @@ actor HIDInjector {
     private func offerCoreDeviceHID(_ services: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)) {
         guard !Task.isCancelled else { return }
         pendingCoreDeviceHID = services
-        print("[hid] CoreDevice HID became available; touch input moves to it at the next gesture")
+        fputs("[hid] CoreDevice HID became available; touch input moves to it at the next gesture\n", stderr)
     }
 
     /// Switches from legacy input only between gestures and key presses, so every
@@ -275,7 +275,7 @@ actor HIDInjector {
         pendingCoreDeviceHID = nil
         useCoreDeviceHID(pending)
         setScreen(screenID: selectedScreenID)
-        print("[hid] Using CoreDevice touch transport")
+        fputs("[hid] Using CoreDevice touch transport\n", stderr)
     }
 
     /// Keep panel metadata aligned with capture and select the transport’s service.
