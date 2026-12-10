@@ -10,6 +10,7 @@ import {
   subscribeEventLog,
   updateEventLogEvent,
 } from "../event-log";
+import { humanEventLogSummary } from "../event-log-format";
 
 beforeEach(() => {
   clearEventLogForTests();
@@ -119,6 +120,32 @@ describe("eventLogEventForAction", () => {
     );
 
     expect(JSON.stringify(event)).not.toContain("secret.png");
+  });
+
+  test("redacts key.press params and formats the summary cleanly", () => {
+    const event = eventLogEventForAction(
+      "key.press",
+      { udid: "DEVICE-A", key: "p", modifiers: ["command", "shift"] },
+      { exitCode: 0 },
+    );
+    expect(event).toEqual({
+      device: "DEVICE-A",
+      source: "exec",
+      kind: "key",
+      action: "press",
+      status: "ok",
+      summary: "Press key",
+      details: { exitCode: 0 },
+    });
+    expect(JSON.stringify(event)).not.toContain("command");
+    expect(
+      humanEventLogSummary({
+        id: 1,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        msg: event!.summary,
+        ...event!,
+      }),
+    ).toBe("Press key");
   });
 });
 

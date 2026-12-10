@@ -464,6 +464,16 @@ export function eventLogEventForAction(
         summary: `Button ${String(params?.value ?? "")}`.trim(),
         details,
       };
+    case "key.press":
+      return {
+        device,
+        source: "exec",
+        kind: "key",
+        action: "press",
+        status,
+        summary: "Press key",
+        details,
+      };
     case "camera.switch":
     case "camera.inject":
     case "camera.mirror":
