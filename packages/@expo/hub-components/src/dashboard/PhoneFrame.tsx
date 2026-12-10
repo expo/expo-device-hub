@@ -1,6 +1,7 @@
 import { type ComponentType, type CSSProperties, useLayoutEffect, useState } from "react";
 
 import {
+  usePlaybackRecovery,
   type AgentInteraction,
   type DeviceClient,
   type DeviceScreenProps,
@@ -25,6 +26,7 @@ import {
 import { DeviceScreenStatus, deviceScreenLoading } from "./DeviceScreenStatus";
 import { deviceViewportStyle } from "./deviceViewport";
 import { deviceScreenCornersClipPath, type ScreenCornerRadiiCqw } from "./deviceScreenClipPath";
+import { PlaybackRecovery } from "./PlaybackRecovery";
 
 // No solid layer stays under a presented stream. The browser blends the
 // anti-aliased clipped edge of every layer it clips, so a solid layer under the
@@ -84,8 +86,7 @@ const PLACEHOLDER_RATIO: Record<Device["platform"], number> = {
 /**
  * The selected device's screen. When a {@link DeviceClient} connection is active
  * (a serve-sim/serve-emu server is selected) it renders the live, interactive
- * `DeviceScreen` — injected by the consumer from `@expo/hub-client` so this
- * library stays free of a runtime dependency on it; otherwise the screen is
+ * `DeviceScreen` — injected by the consumer from `@expo/hub-client`; otherwise the screen is
  * off. It draws the stages of the screen and its errors, which the renderers
  * do not draw: the flat screen glows until its first frame, and the 3D stage
  * shows a spinner.
@@ -152,6 +153,12 @@ export function PhoneFrame({
   /** Whether the screen is in its first load, for a status label beside the frame. */
   onLoadingChange?: (loading: boolean) => void;
 }) {
+  const playback = usePlaybackRecovery(client ?? {});
+  const needsRecovery =
+    !!client &&
+    client.status !== "idle" &&
+    client.status !== "error" &&
+    (playback?.state === "blocked" || playback?.state === "error");
   const [hovered, setHovered] = useState(false);
   // The device whose 3D model is loaded or unavailable; the 3D preview loads until it has one.
   const [modelSettledDevice, setModelSettledDevice] = useState<string | null>(null);
@@ -214,7 +221,9 @@ export function PhoneFrame({
       ? deviceModelPreview(device, client, deviceModelAssets)
       : null;
   const loading =
-    !!live && deviceScreenLoading(client, !modelPreview || modelSettledDevice === device.id);
+    !!live &&
+    !needsRecovery &&
+    deviceScreenLoading(client, !modelPreview || modelSettledDevice === device.id);
   useLayoutEffect(() => {
     onLoadingChange?.(loading);
   }, [onLoadingChange, loading]);
@@ -266,7 +275,17 @@ export function PhoneFrame({
             onModelSettledChange={(settled) => setModelSettledDevice(settled ? device.id : null)}
             {...modelOptions}
           />
-          <DeviceScreenStatus loading={loading} error={error} inputError={client.inputError} />
+          {needsRecovery && playback && (
+            <PlaybackRecovery
+              playback={playback}
+              overModel={modelPreview.model.id === "ios:iphone-duo"}
+            />
+          )}
+          <DeviceScreenStatus
+            loading={loading}
+            error={error}
+            inputError={needsRecovery ? null : client.inputError}
+          />
           {takeoverOverlay}
         </div>
       </div>
@@ -292,12 +311,14 @@ export function PhoneFrame({
 
   const screenContent = (
     <>
-      <DeviceScreenStageLayers
-        stage={stage}
-        error={error}
-        ratio={ratio}
-        borderRadius={stageRadius}
-      />
+      {!needsRecovery && (
+        <DeviceScreenStageLayers
+          stage={stage}
+          error={error}
+          ratio={ratio}
+          borderRadius={stageRadius}
+        />
+      )}
       {/* The live picture fades in above the glow, which stays opaque until then. */}
       <div
         data-testid="device-screen-stream"
@@ -314,11 +335,16 @@ export function PhoneFrame({
           />
         )}
       </div>
+      {needsRecovery && playback && <PlaybackRecovery playback={playback} />}
       {live &&
         stage !== "unavailable" && (
           // An error after the first frame shows over the picture. An input error shows at any
           // time: input can work while video fails. The `unavailable` stage has its own text.
-          <DeviceScreenStatus loading={false} error={error} inputError={client.inputError} />
+          <DeviceScreenStatus
+            loading={false}
+            error={error}
+            inputError={needsRecovery ? null : client.inputError}
+          />
         )}
       {takeoverOverlay}
     </>

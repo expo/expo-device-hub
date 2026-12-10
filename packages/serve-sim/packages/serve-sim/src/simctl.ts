@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "child_process";
 import { promisify } from "util";
-import { simulatorBootEnv } from "./additional-dylibs";
+import { simulatorBootEnv } from "./capabilities/runtime/additional-dylibs";
 
 const execFileAsync = promisify(execFile);
 
@@ -15,6 +15,7 @@ function commandOutput(args: string[], stdout: string): string {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+export const BOOT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024;
 
 // Errors nameTimeout labeled, tracked by identity so arguments with newlines still match.
@@ -60,22 +61,37 @@ function optionsFor(
   };
 }
 
-export async function simctlRaw(
+function commandCanBoot(args: string[]): boolean {
+  return (
+    args[0] === "boot" ||
+    (args[0] === "bootstatus" &&
+      args.slice(2).some((arg) => arg === "--boot" || /^-[^-]*b/.test(arg)))
+  );
+}
+
+async function execSimctl(
   args: string[],
-  timeoutOrOptions: number | SimctlOptions = {},
+  timeoutOrOptions: number | SimctlOptions,
+  residentBootOnSpawn?: () => void,
 ): Promise<string> {
   const options = optionsFor(timeoutOrOptions);
-  const { stdout } = await execFileAsync("xcrun", ["simctl", ...args], {
+  const env = {
+    ...(args[0] === "boot" || args[0] === "bootstatus"
+      ? simulatorBootEnv(
+          args[1]!,
+          residentBootOnSpawn ? "residentBoot" : commandCanBoot(args) ? "boot" : "observe",
+        )
+      : process.env),
+    ...options.env,
+  };
+  const result = execFileAsync("xcrun", ["simctl", ...args], {
     encoding: "utf-8",
     timeout: options.timeout,
     maxBuffer: options.maxBuffer,
-    env: {
-      ...(args[0] === "boot" || args[0] === "bootstatus"
-        ? simulatorBootEnv(args[1]!)
-        : process.env),
-      ...options.env,
-    },
-  }).catch((error: unknown) => {
+    env,
+  });
+  if (residentBootOnSpawn) result.child.once("spawn", residentBootOnSpawn);
+  const { stdout } = await result.catch((error: unknown) => {
     // stdout can hold clipboard text, which must not reach logs.
     if (error instanceof Error && "stdout" in error) delete (error as { stdout?: unknown }).stdout;
     if (
@@ -92,6 +108,18 @@ export async function simctlRaw(
   return stdout;
 }
 
+export function simctlRaw(
+  args: string[],
+  timeoutOrOptions: number | SimctlOptions = {},
+): Promise<string> {
+  return execSimctl(args, timeoutOrOptions);
+}
+
+/** Boot a pending enrollment while its caller holds the device lock. onSpawn must not throw. */
+export async function simctlBootResident(udid: string, onSpawn: () => void): Promise<void> {
+  await execSimctl(["boot", udid], BOOT_TIMEOUT_MS, onSpawn);
+}
+
 export async function simctl(
   args: string[],
   timeoutOrOptions: number | SimctlOptions = {},
@@ -102,12 +130,18 @@ export async function simctl(
 export function simctlSync(args: string[], timeoutOrOptions: number | SimctlOptions = {}): string {
   const options = optionsFor(timeoutOrOptions);
   try {
+    const env = {
+      ...(args[0] === "boot" || args[0] === "bootstatus"
+        ? simulatorBootEnv(args[1]!, commandCanBoot(args) ? "boot" : "observe")
+        : process.env),
+      ...options.env,
+    };
     const stdout = execFileSync("xcrun", ["simctl", ...args], {
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: options.timeout,
       maxBuffer: options.maxBuffer,
-      env: { ...process.env, ...options.env },
+      env,
     });
     return commandOutput(args, stdout);
   } catch (error) {

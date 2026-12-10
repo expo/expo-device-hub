@@ -1,5 +1,5 @@
 import { execFileSync } from "child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { createServer } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -12,11 +12,15 @@ export const SCREENSHOT_SHIM =
   '#!/bin/sh\nif [ "$1" = simctl ] && [ "$2" = list ]; then printf \'{ "devices": {} }\'; exit 0; fi\nfor output; do :; done\nprintf PNG > "$output"\n';
 
 /** Puts throwaway executables first on PATH; `restore` puts PATH back and removes them. */
-export function installShims(shims: Record<string, string>): { dir: string; restore(): void } {
+export function installShims(shims: Record<string, string | { sourceFile: string }>): {
+  dir: string;
+  restore(): void;
+} {
   const dir = mkdtempSync(join(tmpdir(), "serve-sim-shims-"));
   for (const [name, body] of Object.entries(shims)) {
     const shim = join(dir, name);
-    writeFileSync(shim, body);
+    if (typeof body === "string") writeFileSync(shim, body);
+    else copyFileSync(body.sourceFile, shim);
     chmodSync(shim, 0o755);
   }
   const originalPath = process.env.PATH;
@@ -32,7 +36,7 @@ export function installShims(shims: Record<string, string>): { dir: string; rest
 }
 
 export async function withShimsAsync(
-  shims: Record<string, string>,
+  shims: Record<string, string | { sourceFile: string }>,
   run: () => Promise<void>,
 ): Promise<void> {
   const installed = installShims(shims);
@@ -150,4 +154,36 @@ export function killHelpersForDevice(udid: string): void {
       process.kill(pid, "SIGKILL");
     } catch {}
   }
+}
+
+/** Writes a 24-bit BMP whose pixel at (x, y), top-left origin, is `color(x, y)` as [red, green, blue]. */
+export function writeBmp(
+  path: string,
+  width: number,
+  height: number,
+  color: (x: number, y: number) => readonly [number, number, number],
+): string {
+  const rowBytes = Math.ceil((width * 3) / 4) * 4;
+  const bmp = Buffer.alloc(54 + rowBytes * height);
+  bmp.write("BM");
+  bmp.writeUInt32LE(bmp.length, 2);
+  bmp.writeUInt32LE(54, 10);
+  bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(width, 18);
+  bmp.writeInt32LE(height, 22);
+  bmp.writeUInt16LE(1, 26);
+  bmp.writeUInt16LE(24, 28);
+  bmp.writeUInt32LE(rowBytes * height, 34);
+  // BMP rows run bottom-up.
+  for (let row = 0; row < height; row++) {
+    for (let x = 0; x < width; x++) {
+      const [red, green, blue] = color(x, height - 1 - row);
+      const i = 54 + row * rowBytes + x * 3;
+      bmp[i] = blue;
+      bmp[i + 1] = green;
+      bmp[i + 2] = red;
+    }
+  }
+  writeFileSync(path, bmp);
+  return path;
 }

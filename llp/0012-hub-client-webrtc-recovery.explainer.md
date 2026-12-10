@@ -120,3 +120,11 @@ Chrome offers H.264 level 3.1 by default, which is too low for large simulator s
 ## Open questions
 
 None at this time.
+
+## Browser playback permission
+
+The iOS and Android adapters observe their attached WebRTC videos and expose optional `DeviceClient.playback` with state, error, and an immediate `resume()` action. Duo exposes the active panel's state and starts both attached videos in the same gesture. The action returns the active panel's attempt so an inactive panel waiting for frames cannot delay it. A retry calls `video.play()` synchronously, preserving the peer and source without device input. Source ownership and disposal suppress retired results. `DeviceScreen` renders only media and input [observed: `useVideoPlayback.ts`, `video-playback.ts`, `useIosDevice.ts`, `useAndroidDevice.ts`, `duo/useDuoPanelStreams.ts`].
+
+Consumers call `usePlaybackRecovery(client)` and render blocked/error recovery outside hidden or inert media wrappers. In development the client warns when playback needs recovery with no registered consumer. Hub's `PhoneFrame` renders the same control above flat media and the 3D stage, replacing its loading spinner while recovery is needed; connection errors take priority. The website must adopt this API separately [confirmed: Gabe Debes, 2026-11-20; observed: `usePlaybackRecovery.ts`, `hub-components/src/dashboard/PhoneFrame.tsx`].
+
+This copies serve-sim's `video-playback.ts` policy (LLP 0002#browser-playback-permission). HubClient owns its copy because it is independently published and does not depend on serve-sim's preview renderer. The Hub uses its theme tokens in the consumer's recovery card [observed: package dependencies and `hub-components/src/dashboard/PlaybackRecovery.tsx`].

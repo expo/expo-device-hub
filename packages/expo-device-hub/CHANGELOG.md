@@ -1,5 +1,38 @@
 # expo-device-hub
 
+## 0.27.0
+
+### Minor Changes
+
+- 04ed6aa: Android recordings using emulator capture now continue through stream changes, rotations, and folds, and retain valid footage after capture interruptions. Use `npx expo-device-hub --platform android --experimental-emulator-capture --android-recording-directory ./recordings` to record at full resolution independently of the stream.
+- 229a2bc: Add opt-in emulator capture on Linux x86-64, requiring system x264 build 165 and glibc 2.38+. The capture worker reads frames back on the CPU, one post late; renderer-lock contention is still possible. The README covers launching with the agent without the Hub.
+- 01535ae: Add experimental emulator capture for Android emulators on macOS with Apple silicon. Turn it on with `--experimental-emulator-capture`, or with `EXPO_DEVICE_HUB_EXPERIMENTAL_EMULATOR_CAPTURE=1` for `expo start`. The Hub then installs the new `expo-emulator-capture` package, boots emulators with its agent and `-gpu host`, and streams them through the VideoToolbox hardware encoder as a new "Emulator capture" stream source, with scrcpy for input. It becomes the default source for emulators with the agent; other emulators use gRPC. The picture and touches follow rotation, and foldable emulators keep streaming when they fold or unfold. The stream source select shows the new source in every Hub, with the reason when it cannot be used. `@expo/hub-client` adds the `emulator-capture` source and the `unavailableModes` reasons.
+- 7e0246d: Android: on an Apple silicon Mac that is not a virtual machine, the Hub uses `-gpu host` for AVDs with no saved GPU settings, so they render on the Mac's GPU instead of a software renderer. Saved GPU settings (including Auto and GPU-disabled settings) are preserved; an unreadable configuration is left to the emulator. Other hosts default to `-gpu auto`, and a `-gpu` in `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` still wins. On such a Mac, the "Live" status of an emulator that renders on the CPU shows in the warning color with a chevron, and opens details on using GPU rendering for better performance. Stream options now shows whether an Android device renders on the CPU or the GPU.
+
+  The renderer probe checks online Android devices directly, with a bounded adb lookup, without waiting for iOS simulator discovery or AVD metadata. It recognizes GLES and initialized Vulkan rendering; ambiguous Vulkan devices remain Unknown. The CPU warning popover stays visible in narrow panels and shifts at viewport edges.
+
+### Patch Changes
+
+- 33b0900: Release CoreDevice display metadata after each foldable Simulator display refresh.
+- 287e27c: Replace an empty cached scrcpy server before starting Android video or control sessions, instead of repeatedly failing to start the server.
+- 1efedd6: Cancel streaming responses when a standalone Hub client disconnects before the route returns.
+- e019463: Android: wait for a device to finish booting before starting its stream. adb lists an emulator seconds before Android starts its system services, so a session started in that window failed (scrcpy's input `NullPointerException`, or "could not wakeup … Can't find service: power") and the Hub answered every request with "cooling down after a failure" until a retry succeeded.
+
+## 0.26.2
+
+### Patch Changes
+
+- 78a7a5a: Keep Android permission reads and changes in order after lost replies.
+- 69d7e13: Include Pixel Fold and Pixel Pro Fold phones, Small Phone, Medium Phone, Pixel Tablet, Small Tablet, and Medium Tablet in supported Android devices and new-device choices.
+- 103c740: Taps and swipes on an Android emulator in gRPC screenshot mode now land where they are aimed when the emulator is turned while the app stays upright, such as the home screen, and when an orientation lock turns the screen while the emulator stays upright. With gRPC input, touches on a turned emulator also no longer land a quarter turn away in apps that rotate with it.
+- 3032808: Add iOS app permission controls with native service readback.
+- 775823e: Remove Node's module-type warning from Simulator control output in Device Hub.
+- c115309: Apply Simulator permission changes through native services and read back their state.
+- cbaf180: Keep Simulator permission requests ordered across reconnects and reject writes that wait too long to start.
+- 7968ab9: Ship the native Simulator permission helper with Device Hub.
+- 31bf20c: Read back permission updates in order and keep Retry available after failures.
+- d3de1da: Fit the dashboard to the visible page on tablets. In iPad Safari and in Chrome on Android tablets, the end of the sidebar and the device controls no longer go below the bottom edge.
+
 ## 0.26.1
 
 ### Patch Changes

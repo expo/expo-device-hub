@@ -1,5 +1,13 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { freePortAsync, useTempStateDir, withShimsAsync } from "./helpers";
@@ -168,7 +176,7 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
             expect(JSON.parse(output.trim())).toMatchObject({ device: UDID, port });
             const launch = JSON.parse(readFileSync(join(state.dir, `launch-${UDID}.json`), "utf8"));
             expect(launch.sessionPids).toEqual([child.pid]);
-            expect(launch.capabilities.clipboard.ownerPid).toBe(child.pid);
+            expect(launch.capabilities.clipboard.ownerPids).toEqual([child.pid]);
             const trace: string[][] = readFileSync(calls, "utf8")
               .trim()
               .split("\n")
@@ -286,6 +294,28 @@ process.exit(1);
   },
   15_000,
 );
+
+test("camera injection rejects an unsupported default state directory before preparing the camera", async () => {
+  const state = useTempStateDir();
+  const target = join(state.dir, "existing");
+  mkdirSync(target);
+  symlinkSync(target, join(state.dir, "serve-sim"));
+  try {
+    const result = await runCLI(["camera", "dev.example.app", "-d", UDID, "--build", "--quiet"], {
+      TMPDIR: state.dir,
+      SERVE_SIM_STATE_DIR: undefined,
+      SERVE_SIM_ADDITIONAL_DYLIBS: undefined,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      error: expect.stringContaining("/serve-sim"),
+    });
+    expect(result.stderr).toBe("");
+    expect(existsSync(join(target, "simcam"))).toBe(false);
+  } finally {
+    state.restore();
+  }
+});
 
 test.each(["status", "--stop-webcam"])(
   "camera %s stays available when a caller dylib disappears",

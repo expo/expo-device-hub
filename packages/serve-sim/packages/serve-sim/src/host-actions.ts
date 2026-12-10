@@ -2,12 +2,12 @@ import { ScreenshotImageOptions } from "./screenshot-options";
 import { screenshotMetadata } from "./screenshot-metadata";
 import { timeStartup } from "./startup-timing";
 import { rm, stat } from "fs/promises";
-import { join } from "path";
+import { join, parse, resolve } from "path";
 import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
 
-import { CAPTURE_FIELDS } from "./capture/fields";
+import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
 
 import {
   type HostActionResult,
@@ -26,14 +26,15 @@ import {
   captureScreenshotAsync,
   newScreenshotName,
 } from "./screenshot-store";
-import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-manager";
+import { approveUrlScheme, launchApp, openUrlInApp, stopApp } from "./launch-app";
 import { isSimctlTimeout } from "./simctl";
+import { stateDir } from "./state";
 import { CA_DEBUG_FLAGS } from "./ca-debug";
 import { HINGE_POSITIONS, isHingeAngle } from "./hinge-angle";
 import { UI_OPTIONS } from "./ui-settings";
 import { TouchCoordinate, TouchGesture } from "./touch-gesture";
-import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./sim-pasteboard";
-import { cleanupWarningOf } from "./sim-pasteboard-copy";
+import { cleanupWarningOf } from "./capabilities/clipboard/copy";
+import { MAX_PASTEBOARD_TEXT_BYTES, writeSimPasteboard } from "./capabilities/clipboard/pasteboard";
 import type { StreamSettings } from "./stream-settings";
 import {
   UploadChunk,
@@ -62,6 +63,7 @@ export class InvalidHostActionError extends Error {}
 const APPEARANCES = ["light", "dark"] as const;
 const PERMISSION_ACTIONS = ["grant", "revoke", "reset"] as const;
 const TOGGLE_VALUES = ["on", "off"] as const;
+const CAMERA_MIRROR_VALUES = ["auto", "on", "off"] as const;
 
 const Device = z
   .string()
@@ -140,6 +142,13 @@ const CaptureFieldList = z
   .refine((fields) => new Set(fields).size === fields.length, "list each capture field once");
 
 const ACTION_SCHEMAS = {
+  // @ref LLP 0003#egress-policy-controls — policy actions cannot enroll or claim a session
+  "egress.status": z
+    .object({ udid: DeviceUdid })
+    .meta({ description: "Read egress policy for this device." }),
+  "egress.set": z
+    .object({ udid: DeviceUdid, enabled: z.boolean() })
+    .meta({ description: "Block or allow new external connection attempts." }),
   "clipboard.read": z
     .object({ udid: ClipboardDevice })
     .meta({ description: "Read simulator clipboard text." }),
@@ -270,9 +279,10 @@ const ACTION_SCHEMAS = {
       z.object({ udid: Device, source: z.literal("file"), target: ConfinedPath }),
       z.object({ udid: Device, source: z.literal("webcam"), target: Argument.optional() }),
       z.object({ udid: Device, source: z.literal("placeholder") }),
+      z.object({ udid: Device, source: z.literal("stream") }),
     ])
     .meta({
-      description: "Change the camera feed of an app with a simulated camera.",
+      description: "Change the simulated camera feed for the device.",
       args: ["source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
@@ -282,34 +292,36 @@ const ACTION_SCHEMAS = {
     .discriminatedUnion("source", [
       z.object({
         udid: Device,
-        bundleId: BundleId,
-        mirror: z.enum(TOGGLE_VALUES),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("file"),
         target: ConfinedPath,
       }),
       z.object({
         udid: Device,
-        bundleId: BundleId,
-        mirror: z.enum(TOGGLE_VALUES),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("webcam"),
         target: Argument.optional(),
       }),
       z.object({
         udid: Device,
-        bundleId: BundleId,
-        mirror: z.enum(TOGGLE_VALUES),
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
         source: z.literal("placeholder"),
+      }),
+      z.object({
+        udid: Device,
+        mirror: z.enum(CAMERA_MIRROR_VALUES),
+        source: z.literal("stream"),
       }),
     ])
     .meta({
-      description: "Relaunch an app with a simulated camera feed.",
-      args: ["bundleId", "mirror", "source", "target"],
+      description: "Enable a simulated camera feed for the device.",
+      args: ["mirror", "source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
       keepUpload: true,
     }),
   "camera.mirror": z
-    .object({ udid: Device, value: z.enum(TOGGLE_VALUES) })
+    .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
   "permissions.set": z
@@ -483,6 +495,8 @@ type HostActionName = keyof typeof ACTION_SCHEMAS;
  * here instead.
  */
 const PROCEDURE_ACTIONS = [
+  "egress.status",
+  "egress.set",
   "actions.describe",
   "clipboard.read",
   "clipboard.write",
@@ -727,9 +741,10 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
     }
     case "camera.inject": {
       const p = parseParams(action, raw);
-      const args = ["camera", p.bundleId, "-d", p.udid, "--quiet"];
+      const args = ["camera", "enable", "-d", p.udid, "--quiet"];
       if (p.source === "file") args.push("--file", p.target);
       else if (p.source === "webcam") args.push("--webcam", ...(p.target ? [p.target] : []));
+      else if (p.source === "stream") args.push("--stream");
       args.push("--mirror", p.mirror);
       return serveSim(args);
     }
@@ -781,6 +796,31 @@ async function runProcedureAsync(
   deviceName?: (udid: string) => string | undefined,
 ): Promise<HostActionResult> {
   switch (action) {
+    case "egress.status":
+    case "egress.set": {
+      const p = parseParams(action, raw);
+      const { egressControlStatus, setEgressControl } = await import("./egress");
+      try {
+        const status =
+          "enabled" in p
+            ? await setEgressControl(p.udid, p.enabled)
+            : await egressControlStatus(p.udid);
+        return ok(JSON.stringify(status));
+      } catch (error) {
+        console.error(`[serve-sim] ${action} failed`, error);
+        const directory = resolve(stateDir());
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          stdout: "",
+          stderr: redactHostPaths(
+            directory === parse(directory).root
+              ? message
+              : message.replaceAll(directory, "<state>"),
+          ),
+          exitCode: 1,
+        };
+      }
+    }
     case "clipboard.read":
     case "clipboard.write":
     case "clipboard.copy":
@@ -788,7 +828,7 @@ async function runProcedureAsync(
       const p = parseParams(action, raw);
       try {
         if (action === "clipboard.read") {
-          const { readSimPasteboardResult } = await import("./sim-pasteboard-reader");
+          const { readSimPasteboardResult } = await import("./capabilities/clipboard/reader");
           return ok(JSON.stringify(await readSimPasteboardResult(p.udid)));
         }
         if (action === "clipboard.write") {
@@ -897,7 +937,7 @@ async function runProcedureAsync(
     }
     case "capture.reboot": {
       const p = parseParams(action, raw);
-      const { rebootWithCapture } = await import("./capture");
+      const { rebootWithCapture } = await import("./capabilities/network-capture");
       try {
         const meta = p.fields
           ? await rebootWithCapture(p.udid, p.enabled, {}, p.fields)
@@ -914,16 +954,14 @@ async function runProcedureAsync(
       } catch (error) {
         return {
           stdout: "",
-          stderr:
-            `Could not reboot the device: ${error instanceof Error ? error.message : String(error)}. ` +
-            "The device may now be shut down, so boot it from the sidebar and try again.",
+          stderr: `Could not reboot the device: ${error instanceof Error ? error.message : String(error)}`,
           exitCode: 1,
         };
       }
     }
     case "capture.enable": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       try {
         const meta = await captureRuntime.enableForDevice(p.udid, p.fields);
         captureRuntime.setDeviceCaptureEnabled(p.udid, true);
@@ -938,7 +976,7 @@ async function runProcedureAsync(
     }
     case "capture.fields": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       const meta = captureRuntime.setFieldsForDevice(p.udid, p.fields);
       if (!meta) {
         // The device's meta tells a caller that capture is off, not that the change failed.
@@ -952,7 +990,7 @@ async function runProcedureAsync(
     }
     case "capture.clear": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       if (!captureRuntime.clearForDevice(p.udid)) {
         return { stdout: "", stderr: "No capture session for this device.", exitCode: 1 };
       }
@@ -960,7 +998,7 @@ async function runProcedureAsync(
     }
     case "capture.body": {
       const p = parseParams(action, raw);
-      const { captureRuntime } = await import("./capture");
+      const { captureRuntime } = await import("./capabilities/network-capture");
       const store = captureRuntime.storeFor(p.udid);
       const body = store?.body(p.id);
       if (body) return ok(JSON.stringify(body));

@@ -11,9 +11,10 @@ import { ScreenshotDisplay, SCREENSHOT_DISPLAY_CHANGED } from "./screenshot-stor
 import { createReadinessReporter } from "./startup-timing";
 import { isRunningOnEAS } from "./environment";
 import { openSseStream } from "./sse-stream";
-import { parseCaptureProxy } from "./capture/upstream";
+import { parseCaptureProxy } from "./capabilities/network-capture";
 import { execFile, execSync } from "child_process";
-import { validatedAdditionalDylibs } from "./additional-dylibs";
+import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
+import { assertNoResidentEgress } from "./egress-resources";
 import {
   createReadStream,
   readdirSync,
@@ -39,13 +40,21 @@ import {
   type ScreenshotOutcome,
 } from "./screenshot-artifacts";
 import { createAxStreamerCache } from "./ax";
-import { readCameraStatus } from "./camera-helper";
+import {
+  applyCameraActionResult,
+  cameraFrameStreamLost,
+  closeCameraFrameStream,
+  closeCameraFrameStreams,
+  ownsCameraFrameStream,
+  writeCameraFrame,
+} from "./capabilities/camera/frames";
+import { readCameraStatus } from "./capabilities/camera/helper";
 import {
   captureRuntime,
   rebootedWithCaptureSince,
   startCaptureForDevice,
   type CaptureRuntime,
-} from "./capture";
+} from "./capabilities/network-capture";
 import {
   createMetricsSamplerCache,
   MetricsSampler,
@@ -116,12 +125,14 @@ import { connectToFetch, type ConnectMiddleware } from "./connect-to-fetch";
 import {
   MAX_PASTEBOARD_TEXT_BYTES,
   PasteboardBusyError,
+  PasteboardCopyTimeoutError,
   PasteboardTooLargeError,
+  PasteboardUnavailableError,
+  cleanupWarningOf,
+  createClipboardSession,
+  readSimPasteboardResult,
   writeSimPasteboard,
-} from "./sim-pasteboard";
-import { PasteboardUnavailableError, readSimPasteboardResult } from "./sim-pasteboard-reader";
-import { createClipboardSession } from "./clipboard-session";
-import { PasteboardCopyTimeoutError, cleanupWarningOf } from "./sim-pasteboard-copy";
+} from "./capabilities/clipboard";
 
 /** Captured traffic is decrypted credentials and clipboard text is user data; `no-cache` would still let a cache keep a copy. */
 const NO_STORE = { "Cache-Control": "no-store, private", Pragma: "no-cache" } as const;
@@ -133,7 +144,11 @@ export type SimMiddleware = WebMiddleware & {
   handleUpgrade(req: SimReq, socket: Socket, head: Buffer): void;
   dispose(): Promise<void>;
   /** In-process owner call only; never routed over HTTP or WebSockets. */
-  configureSession(configuration: SessionConfiguration, signal?: AbortSignal): Promise<void>;
+  configureSession(
+    configuration: SessionConfiguration,
+    signal?: AbortSignal,
+    verifyBoot?: () => Promise<void>,
+  ): Promise<void | (() => void)>;
 };
 
 // Injected at build time as a base64-encoded string via `define`
@@ -1471,7 +1486,11 @@ function buildMemoryReport(): MemoryReport {
 
 export interface SimMiddlewareOptions {
   /** Standalone process handoff; omitted by embedded servers. */
-  configureResources?: (configuration: SessionConfiguration, signal?: AbortSignal) => Promise<void>;
+  configureResources?: (
+    configuration: SessionConfiguration,
+    signal?: AbortSignal,
+    verifyBoot?: () => Promise<void>,
+  ) => Promise<void>;
   /** Keep an orphan restricted to its startup device until its private ownership claim. */
   prepareForAdoption?: boolean;
   /** Base path to serve the preview at. Default: "/.sim" */
@@ -2475,6 +2494,19 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       req.on("end", async () => {
         const udid = resolveLifecycleDevice(body, res);
         if (udid === null) return;
+
+        try {
+          assertNoResidentEgress(udid, "Simulator shutdown");
+        } catch (error) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+          return;
+        }
         bootedGeneration++;
         bootedSnapshot = { at: 0, booted: null, names: new Map(), deviceTypes: new Map() };
         try {
@@ -3478,12 +3510,23 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       return configuringSession || awaitingAdoption;
     },
     pendingActions,
+    onCameraFrame: (udid, frame, owner) => {
+      if (!isSimulatorUdid(udid) || !ownsCameraFrameStream(udid, owner)) return false;
+      writeCameraFrame(udid, frame, owner);
+      // false ends the claim, so a CLI disable or switch stops a feed whose panel is closed.
+      return !cameraFrameStreamLost(udid);
+    },
+    onCameraClose: closeCameraFrameStreams,
+    onCameraStop: closeCameraFrameStream,
     serveSimBinPath: serveSimCliPath(),
     get singleDevicePolicy() {
       return policy ?? undefined;
     },
     deviceName: bootedDeviceName,
-    onActionResult: (action, params, result) => recordActionEvent(action, params, result),
+    onActionResult: (action, params, result, owner) => {
+      applyCameraActionResult(action, params, result, owner);
+      recordActionEvent(action, params, result);
+    },
     onSseRequest(path, websocketRequest) {
       const url = new URL(path, websocketRequest.url);
       const origin = websocketRequest.headers.get("origin");
@@ -3549,7 +3592,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     connectMiddleware.handleUpgrade?.(req, socket, head);
   };
   // @ref LLP 0003#prepared-process-handoff — called only by the private local owner socket.
-  fetchMiddleware.configureSession = async (configuration, signal) => {
+  fetchMiddleware.configureSession = async (configuration, signal, verifyBoot) => {
     if (sessionConfigured || !options?.configureResources || streamSettings?.transport !== "webrtc")
       throw new Error("Session cannot be configured");
     sessionConfigured = true;
@@ -3576,6 +3619,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     policy = adoptedPolicy;
     for (const socket of execSockets) socket.close();
     await Promise.allSettled(pendingActions);
+    if (verifyBoot) await verifyBoot();
     signal?.throwIfAborted();
     if (selectedSessionDevice) {
       if (selectedDevice !== selectedSessionDevice)
@@ -3583,7 +3627,8 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       else await peekDeviceSession(selectedSessionDevice)?.retireInputConsumers();
     }
     signal?.throwIfAborted();
-    await options.configureResources(configuration, signal);
+    await options.configureResources(configuration, signal, verifyBoot);
+    if (verifyBoot) await verifyBoot();
     signal?.throwIfAborted();
     // Reject both cached and still-running probes from before the selected device booted.
     bootedGeneration++;
@@ -3609,15 +3654,22 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (configuration.videoRecording) {
       if (!selectedDevice) throw new Error("Video recording requires one device");
       const { output, recordingId } = configuration.videoRecording;
+      if (verifyBoot) await verifyBoot();
+      signal?.throwIfAborted();
       await getDeviceSession(selectedDevice, streamSettings).startAdoptedRecording(
         output,
         recordingId,
         signal,
       );
     }
-    signal?.throwIfAborted();
-    awaitingAdoption = false;
-    configuringSession = false;
+    const finish = () => {
+      signal?.throwIfAborted();
+      awaitingAdoption = false;
+      configuringSession = false;
+    };
+    // The private owner verifies the resident boot once more before it opens the preview.
+    if (verifyBoot) return finish;
+    finish();
   };
   fetchMiddleware.dispose = async () => {
     await clipboard?.dispose();

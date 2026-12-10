@@ -1,4 +1,4 @@
-import { e2eDevice, requireE2E } from "./e2e-preconditions";
+import { LOADER_CLEANUP_HOOK_TIMEOUT_MS, e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execSync, spawnSync } from "child_process";
 import { join } from "path";
@@ -13,7 +13,7 @@ import { parseDetachState } from "./detach-state";
  * compile-only changes.
  */
 
-const CLI_PATH = join(import.meta.dir, "../../src/index.ts");
+const CLI_PATH = join(import.meta.dir, "../index.ts");
 const AX_RESPONSE_BUDGET_MS = process.env.CI ? 10_000 : 5_000;
 // The Swift helper returns 503 while the simulator's AX framework is still
 // warming up after boot. A cold CI runner can take well past a minute on its
@@ -63,10 +63,8 @@ describeWithSim(
     }, 60_000);
 
     afterAll(() => {
-      try {
-        execSync(`bun run ${CLI_PATH} --kill ${bootedUdid}`, { stdio: "pipe" });
-      } catch {}
-    });
+      execSync(`bun run ${CLI_PATH} --kill ${bootedUdid}`, { stdio: "pipe" });
+    }, LOADER_CLEANUP_HOOK_TIMEOUT_MS);
 
     test(
       "returns a bounded accessibility tree without crashing the helper",

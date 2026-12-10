@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { CAPTURE_FIELDS } from "./capture/fields";
-import { parseCaptureProxy } from "./capture/upstream";
+import { CAPTURE_FIELDS } from "./capabilities/network-capture/fields";
+import { parseCaptureProxy } from "./capabilities/network-capture/upstream";
 import { frameAncestorsPolicy } from "./middleware-utils";
 import { MAX_MJPEG_STREAM_FPS, MAX_VIDEO_STREAM_FPS } from "./stream-settings";
 
@@ -73,6 +73,7 @@ export const sessionConfigurationSchema = z
       })
       .strict()
       .optional(),
+    egressPolicy: z.enum(["block", "passthrough"]).optional(),
     networkCapture: z.boolean(),
     networkCaptureFields: z.array(z.enum(CAPTURE_FIELDS)).max(4),
     networkCaptureProxy: z

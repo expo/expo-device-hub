@@ -282,6 +282,16 @@ console.log("dist/serve-sim      (compiled binary)");
   console.log("dist/capability-loader/libServeSimCapabilityLoader.dylib");
 }
 
+// Resident egress artifacts are built here but are enrolled only by an explicit request.
+{
+  const result = spawnSync(
+    "bash",
+    [resolve(root, "Sources/ServeSimEgressGuard/build.sh"), resolve(distDir, "egress-guard")],
+    { stdio: "inherit" },
+  );
+  if (result.status !== 0) throw new Error("ServeSimEgressGuard build failed.");
+}
+
 // ─── 6. SimCameraInjector dylib + SimCameraHelper host CLI ───────────────
 // Both ship in dist/simcam/ so they tarball alongside the JS bin. The CLI's
 // `camera` verb resolves them via locateCameraDylib / locateCameraHelper.
@@ -380,11 +390,15 @@ console.log("dist/simnet/libSimNetProxy.dylib");
 
 // mitmproxy loads the Python add-on from disk.
 
-cpSync(resolve(root, "src/capture/mitm-addon"), resolve(distDir, "capture/mitm-addon"), {
-  recursive: true,
-  // Exclude interpreter-specific bytecode.
-  filter: (source) => !source.includes("__pycache__"),
-});
+cpSync(
+  resolve(root, "src/capabilities/network-capture/mitm-addon"),
+  resolve(distDir, "capture/mitm-addon"),
+  {
+    recursive: true,
+    // Exclude interpreter-specific bytecode.
+    filter: (source) => !source.includes("__pycache__"),
+  },
+);
 console.log("dist/capture/mitm-addon/");
 
 console.log("Done.");

@@ -403,7 +403,8 @@ describeOrSkip("capture recovery after a device reboot", () => {
       ).toBe(false);
       // Require new pixels rather than accepting a cached frame or frame counter.
       simctl("install", udid!, FIXTURE);
-      simctl("launch", udid!, APP, "--input-test");
+      // Discovery looks for the camera without opening it, so the screen stays green.
+      simctl("launch", udid!, APP, "--input-test", "-ServeSimFixtureCameraDiscovery");
       expect(
         await waitForAsync(
           async () => (isGreen(centerPixel(await frame())) ? true : undefined),
@@ -413,6 +414,23 @@ describeOrSkip("capture recovery after a device reboot", () => {
       ).toBe(true);
       const appData = simctl("get_app_container", udid!, APP, "data").trim();
       const touches = () => readFileSync(join(appData, "Documents/launches.tsv"), "utf8");
+      // launchctl values end with the boot, so the camera is back only if the reboot re-armed
+      // the capability loader that the session armed at startup.
+      expect(
+        await waitForAsync(
+          async () =>
+            touches()
+              .split("\n")
+              .some(
+                (line) =>
+                  line.startsWith("discovery\t") && JSON.parse(line.split("\t")[2]!).connected,
+              )
+              ? true
+              : undefined,
+          15_000,
+        ),
+        `the fake camera is missing after the capture reboot:\n${touches()}`,
+      ).toBe(true);
       const priorTouches = touches();
       execFileSync("node", [CLI, "tap", "0.5", "0.5", "-d", udid!], {
         timeout: 30_000,

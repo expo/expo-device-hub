@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+import { isSimulatorUdid, type SimulatorBootIdentity } from "./capabilities/runtime/state";
+import {
+  checkResidentEgressBoot,
+  egressGuardCapability,
+  egressPolicyOverride,
+  requiredEgressStartup,
+} from "./egress";
 import {
   prepareDeviceOnce,
   retireDevicesInBackground,
@@ -10,22 +17,20 @@ import {
 } from "./recording-timeouts";
 import { timeStartup } from "./startup-timing";
 import { SingleDevicePolicy } from "./single-device";
-import { captureRuntime } from "./capture/runtime";
-import { rebootedWithCaptureSince } from "./capture/reboot";
+import { captureRuntime } from "./capabilities/network-capture";
+import { rebootedWithCaptureSince } from "./capabilities/network-capture";
 import { Command, InvalidArgumentError } from "commander";
-import { execFileSync, execSync, spawn as nodeSpawn, type ChildProcess } from "child_process";
+import { execSync, spawn as nodeSpawn, type ChildProcess } from "child_process";
 import {
   existsSync,
   statSync,
-  mkdirSync,
   openSync,
   closeSync,
-  readSync,
   readFileSync,
   unlinkSync,
   writeFileSync,
 } from "fs";
-import { createHash, randomBytes } from "crypto";
+import { randomBytes } from "crypto";
 import { networkInterfaces, tmpdir } from "os";
 import { extname, join, resolve } from "path";
 import WebSocket from "ws";
@@ -45,15 +50,17 @@ import {
   type StreamSettings,
   type WebRtcIceServer,
 } from "./state";
+import { ensureStateDir } from "./state-paths";
 import { textToKeyEvents, UnsupportedCharacterError, sendKeyEventsToWs } from "./text-to-keys";
 import { logBufferCache } from "./log-buffer";
 import { foregroundTracker } from "./foreground-tracker";
 import { crashRuntime } from "./crash/runtime";
-import { dirnameOf, sleepSync, isPortFree, servePreview } from "./runtime";
+import { dirnameOf, isPortFree, servePreview } from "./runtime";
 import { isLoopbackHost } from "./middleware-utils";
 import { runRecordingShutdown, runShutdownSteps } from "./shutdown-budget";
 import { launchAppAsync } from "./launch-app";
-import { validatedAdditionalDylibs } from "./additional-dylibs";
+import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
+import { simctl, BOOT_TIMEOUT_MS } from "./simctl";
 import {
   assertKnownCapabilities,
   capabilitiesToApply,
@@ -72,33 +79,24 @@ import {
   reserveDeviceSession,
   stopLaunchSession,
   waitForLaunchUpdates,
-} from "./launch-manager";
-import { LaunchStateLockTimeoutError } from "./launch-state-lock";
-import { parseCaptureFields } from "./capture/fields";
-import { parseCaptureProxy } from "./capture/upstream";
+} from "./capabilities/runtime/manager";
+import { LaunchStateLockTimeoutError } from "./capabilities/runtime/lock";
+import { parseCaptureFields } from "./capabilities/network-capture";
+import { parseCaptureProxy } from "./capabilities/network-capture";
 import { killOwnListeners } from "./ports";
 import { bootDevice, findBootedDevice, resolveDevice, resolveDeviceMatches } from "./device";
 import { openSimulatorHost } from "./simulator-host";
 import { installAppInvocation, redactHostPaths, runInvocation } from "./host-actions-utils";
 import { prepareAppInstall } from "./app-install-worker";
 import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
-import { clipboardCapability } from "./sim-pasteboard-reader";
+import { clipboardCapability } from "./capabilities/clipboard";
+import { camera } from "./camera-command";
+import { cameraCapability, stopCameraHelperDuringShutdown } from "./capabilities/camera";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
 import type { EventLogEntry } from "./event-log";
 import { formatEventLogLine } from "./event-log-format";
-import {
-  cameraStateDir as simcamStateDir,
-  cameraHelperBundlesFile as helperBundlesFile,
-  cameraHelperPidFile as helperPidFile,
-  cameraHelperSocketFile as helperSocketFile,
-  isCameraHelperAlive as isHelperAlive,
-  readCameraStatus,
-  stopCameraHelper,
-  readInjectedCameraBundles as readInjectedBundles,
-  sendCameraHelperCommand as sendHelperCommand,
-} from "./camera-helper";
 import { parseIceUrlList, streamHelperArgs, streamSettingsEqual } from "./stream-runtime-args";
 import {
   MAX_MJPEG_STREAM_FPS,
@@ -116,7 +114,7 @@ import {
   startDeviceSession,
 } from "./device-session";
 import { recordingShutdownGraceMs, stopForStreamReplacement, stopProcess } from "./stop-process";
-import { captureHarPaths, followCaptureHar } from "./capture";
+import { captureHarPaths, followCaptureHar } from "./capabilities/network-capture";
 
 // Budget for capture teardown and capability disarming together.
 const SHUTDOWN_TIMEOUT_MS = 20_000;
@@ -166,10 +164,6 @@ async function replaceHelper(state: ServerState): Promise<void> {
 }
 
 type StreamRuntimeOptions = StreamSettings;
-function ensureStateDir() {
-  mkdirSync(stateDir(), { recursive: true });
-}
-
 function readState(udid?: string): ServerState | null {
   if (udid) {
     return readStateFile(stateFileForDevice(udid));
@@ -306,7 +300,6 @@ function readAllStates(): ServerState[] {
 }
 
 function writeState(state: ServerState) {
-  ensureStateDir();
   writeServeSimState(state);
   debugState("wrote state pid=%d device=%s port=%d", state.pid, state.device, state.port);
 }
@@ -422,15 +415,6 @@ function readDeviceNamesByUdid(): Map<string, string> {
   return names;
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function getLocalNetworkIP(): string | null {
   const interfaces = networkInterfaces();
   for (const ifaces of Object.values(interfaces)) {
@@ -474,7 +458,7 @@ function disarmDevicesArmedHere(): void {
   for (const udid of devicesArmedHere()) {
     try {
       releaseSessionSync(udid, process.pid, (capability) => {
-        if (capability.name === "camera") stopCameraHelper(udid);
+        if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
       });
     } catch (error) {
       console.error(
@@ -496,7 +480,7 @@ function disarmDevicesArmedHereAsync(): Promise<void> {
     for (const udid of devicesArmedHere()) {
       try {
         await releaseSession(udid, process.pid, (capability) => {
-          if (capability.name === "camera") stopCameraHelper(udid);
+          if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
         });
       } catch (error) {
         console.error(
@@ -890,7 +874,7 @@ async function killStreams(deviceArg?: string): Promise<void> {
   const states = udid ? (state ? [state] : []) : readAllStates();
   for (const current of states) {
     await stopLaunchSession(current.device, current.pid, (capability) => {
-      if (capability.name === "camera") stopCameraHelper(current.device);
+      if (capability.name === "camera") stopCameraHelperDuringShutdown(current.device);
     });
     clearServeSimState(current.device, current.pid);
   }
@@ -1187,645 +1171,6 @@ async function softwareKeyboard(deviceArg?: string) {
   return sendHelperMessage(stateFile, helperMessage(0x0c));
 }
 
-// ─── Camera injection ───
-
-/**
- * Resolve the path to the SimCameraInjector dylib. The dev/source layout
- * places it under packages/serve-sim/dist/simcam/; the published npm tarball
- * ships the same file at <package>/dist/simcam/.
- */
-function locateCameraDylib(): string | null {
-  const candidates = [
-    join(__dirname, "..", "dist", "simcam", "libSimCameraInjector.dylib"),
-    join(__dirname, "simcam", "libSimCameraInjector.dylib"),
-    join(__dirname, "..", "Sources", "SimCameraInjector", "build", "libSimCameraInjector.dylib"),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return resolve(p);
-  }
-  return null;
-}
-
-function buildCameraDylib(): string {
-  const buildScript = join(__dirname, "..", "Sources", "SimCameraInjector", "build.sh");
-  if (!existsSync(buildScript)) {
-    throw new Error(
-      "SimCameraInjector source not found — this build of serve-sim does not " +
-        "include camera support sources. Reinstall from a recent release.",
-    );
-  }
-  console.error("[serve-sim] building libSimCameraInjector.dylib (one-time)…");
-  execSync(`bash "${buildScript}"`, { stdio: "inherit" });
-  const out = locateCameraDylib();
-  if (!out) throw new Error("Build succeeded but dylib not found.");
-  return out;
-}
-
-function locateCameraHelper(): string | null {
-  const candidates = [
-    join(__dirname, "..", "dist", "simcam", "serve-sim-camera-helper"),
-    join(__dirname, "simcam", "serve-sim-camera-helper"),
-  ];
-  for (const p of candidates) if (existsSync(p)) return resolve(p);
-  return null;
-}
-
-function buildCameraHelper(): string {
-  const buildScript = join(__dirname, "..", "Sources", "SimCameraHelper", "build.sh");
-  if (!existsSync(buildScript)) {
-    throw new Error(
-      "SimCameraHelper source not found — webcam support requires building " +
-        "from a checkout that includes Sources/SimCameraHelper.",
-    );
-  }
-  console.error("[serve-sim] building serve-sim-camera-helper (one-time)…");
-  execSync(`bash "${buildScript}"`, { stdio: "inherit" });
-  const out = locateCameraHelper();
-  if (!out) throw new Error("Build succeeded but helper binary not found.");
-  return out;
-}
-
-function shmNameForUdid(udid: string): string {
-  // POSIX shm names on macOS have a 31-char limit. Hash the UDID short.
-  const short = createHash("sha1").update(udid).digest("hex").slice(0, 8);
-  return `/serve-sim-cam-${short}`;
-}
-
-function recordInjectedBundle(udid: string, bundleId: string, helperPid: number): void {
-  const existing = readInjectedBundles(udid);
-  const bundleIds = existing.includes(bundleId) ? existing : [...existing, bundleId];
-  const next = { helperPid, bundleIds };
-  mkdirSync(simcamStateDir(), { recursive: true });
-  writeFileSync(helperBundlesFile(udid), JSON.stringify(next));
-}
-
-function clearInjectedBundles(udid: string): void {
-  try {
-    unlinkSync(helperBundlesFile(udid));
-  } catch {}
-}
-
-function spawnCameraHelper(args: {
-  udid: string;
-  helperBin: string;
-  shmName: string;
-  socketPath: string;
-  source: CamSourceKind;
-  arg?: string;
-  width?: number;
-  height?: number;
-}): number {
-  const camDir = simcamStateDir();
-  mkdirSync(camDir, { recursive: true });
-  const logPath = join(camDir, `${args.udid}.log`);
-  const out = openSync(logPath, "a");
-  const argv = ["--shm", args.shmName, "--socket", args.socketPath, "--source", args.source];
-  if (args.arg) argv.push("--arg", args.arg);
-  if (args.width) argv.push("--width", String(args.width));
-  if (args.height) argv.push("--height", String(args.height));
-  const child = nodeSpawn(args.helperBin, argv, {
-    detached: true,
-    stdio: ["ignore", out, out],
-  });
-  child.unref();
-  closeSync(out);
-  if (!child.pid) throw new Error("failed to spawn camera helper");
-  writeFileSync(helperPidFile(args.udid), String(child.pid));
-  clearInjectedBundles(args.udid);
-  // Wait briefly until the helper has populated the shm header AND the
-  // control socket is listening (proves it's healthy and ready for switch).
-  const start = Date.now();
-  while (Date.now() - start < 3000) {
-    if (!isProcessAlive(child.pid)) {
-      throw new Error(`camera helper exited early — see log at ${logPath}`);
-    }
-    if (existsSync(args.socketPath)) break;
-    sleepSync(50);
-  }
-  return child.pid;
-}
-
-type CamSourceKind = "placeholder" | "webcam" | "image" | "video";
-
-interface ResolvedSource {
-  kind: CamSourceKind;
-  arg?: string;
-}
-
-// Tell image/video apart from a path. We sniff the file's magic bytes
-// rather than trusting the extension because:
-//   1) the file may have arrived via the in-page drop zone, where it
-//      lands at /tmp/<uuid> with no meaningful suffix; and
-//   2) callers pass real-world paths like .heic / .mov / .gif that
-//      shouldn't need a separate flag in the CLI surface.
-const VIDEO_EXTS = new Set([
-  "mp4",
-  "m4v",
-  "mov",
-  "qt",
-  "avi",
-  "mkv",
-  "webm",
-  "mpg",
-  "mpeg",
-  "3gp",
-  "3g2",
-  "ts",
-  "wmv",
-]);
-const IMAGE_EXTS = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "heic",
-  "heif",
-  "webp",
-  "bmp",
-  "tif",
-  "tiff",
-]);
-
-function detectMediaKind(filePath: string): "image" | "video" | null {
-  const ext = filePath.toLowerCase().split(".").pop() ?? "";
-  if (VIDEO_EXTS.has(ext)) return "video";
-  if (IMAGE_EXTS.has(ext)) return "image";
-
-  // Magic-byte sniff — covers files renamed without an extension, plus
-  // common containers we didn't enumerate above. Read a 16-byte header.
-  let header: Buffer;
-  try {
-    const fd = openSync(filePath, "r");
-    header = Buffer.alloc(16);
-    readSync(fd, header, 0, header.length, 0);
-    closeSync(fd);
-  } catch {
-    return null;
-  }
-
-  // ISO base media: bytes 4..8 are an "ftyp" box. Catches mp4/mov/m4v/3gp.
-  if (header.length >= 8 && header.slice(4, 8).toString("ascii") === "ftyp") {
-    return "video";
-  }
-  // RIFF (WebP / AVI). WEBP / AVI distinguishes via bytes 8..12.
-  if (header.slice(0, 4).toString("ascii") === "RIFF" && header.length >= 12) {
-    const tag = header.slice(8, 12).toString("ascii");
-    if (tag === "AVI ") return "video";
-    if (tag === "WEBP") return "image";
-  }
-  // Matroska / WebM EBML.
-  if (header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
-    return "video";
-  }
-  // PNG.
-  if (header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
-    return "image";
-  }
-  // JPEG.
-  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return "image";
-  // GIF.
-  if (header.slice(0, 6).toString("ascii").startsWith("GIF8")) return "image";
-  // BMP.
-  if (header[0] === 0x42 && header[1] === 0x4d) return "image";
-  return null;
-}
-
-function resolveSourceArg(opts: { file?: string; webcam?: string | true }): ResolvedSource {
-  if (opts.file) {
-    const abs = resolve(opts.file);
-    const kind = detectMediaKind(abs);
-    if (!kind) {
-      throw new Error(`Could not detect image/video type for: ${abs}`);
-    }
-    return { kind, arg: abs };
-  }
-  if (opts.webcam) {
-    return { kind: "webcam", arg: typeof opts.webcam === "string" ? opts.webcam : undefined };
-  }
-  return { kind: "placeholder" };
-}
-
-async function ensureHelperWithSource(opts: {
-  udid: string;
-  source: ResolvedSource;
-  forceBuild: boolean;
-}): Promise<{ helperPid: number | null; shmName: string; relaunched: boolean }> {
-  const shmName = shmNameForUdid(opts.udid);
-  const sockPath = helperSocketFile(opts.udid);
-  if (isHelperAlive(opts.udid)) {
-    // Hot-swap source via control socket — no relaunch needed.
-    const reply = await sendHelperCommand(opts.udid, {
-      action: "switch",
-      source: opts.source.kind,
-      arg: opts.source.arg,
-    });
-    if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
-    return {
-      helperPid: Number(readFileSync(helperPidFile(opts.udid), "utf-8").trim()),
-      shmName,
-      relaunched: false,
-    };
-  }
-  // Need to start a fresh helper. Pre-emptively reap any stale state.
-  stopCameraHelper(opts.udid);
-  const helper = (!opts.forceBuild && locateCameraHelper()) || buildCameraHelper();
-  const pid = spawnCameraHelper({
-    udid: opts.udid,
-    helperBin: helper,
-    shmName,
-    socketPath: sockPath,
-    source: opts.source.kind,
-    arg: opts.source.arg,
-  });
-  return { helperPid: pid, shmName, relaunched: true };
-}
-
-/**
- * `serve-sim camera <bundle-id> [-d udid] [source-options] [--build]`
- *
- * Launches a simulator app with SimCameraInjector loaded via
- * DYLD_INSERT_LIBRARIES. The host-side helper streams BGRA frames into a
- * POSIX shared-memory region the dylib mmaps; this function picks the source
- * (placeholder / webcam / image), spawns or reuses the helper, and then
- * launches the app. If the helper is already running, source changes are
- * hot-swapped through its control socket without relaunching the app.
- */
-async function camera(args: string[], quiet = false) {
-  let deviceArg: string | undefined;
-  let filePath: string | undefined;
-  let webcam: string | true | undefined;
-  let stopWebcam = false;
-  let listWebcams = false;
-  let forceBuild = false;
-  let mirror: "auto" | "on" | "off" = "auto";
-  const filtered: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--device" || a === "-d") {
-      deviceArg = args[++i];
-      continue;
-    }
-    if (a === "--file" || a === "-f" || a === "--image" || a === "-i" || a === "--video") {
-      // --image / --video are kept as silent aliases so existing scripts
-      // and the in-page client can land on `--file` without a flag day.
-      filePath = args[++i];
-      continue;
-    }
-    if (a === "--webcam") {
-      const next = args[i + 1];
-      if (next && !next.startsWith("-")) {
-        webcam = next;
-        i++;
-      } else {
-        webcam = true;
-      }
-      continue;
-    }
-    if (a === "--list-webcams") {
-      listWebcams = true;
-      continue;
-    }
-    if (a === "--stop-webcam") {
-      stopWebcam = true;
-      continue;
-    }
-    if (a === "--build") {
-      forceBuild = true;
-      continue;
-    }
-    if (a === "--quiet" || a === "-q") {
-      quiet = true;
-      continue;
-    }
-    if (a === "--mirror") {
-      const next = args[i + 1];
-      if (next === "on" || next === "off" || next === "auto") {
-        mirror = next;
-        i++;
-      } else {
-        mirror = "on";
-      }
-      continue;
-    }
-    if (a === "--no-mirror") {
-      mirror = "off";
-      continue;
-    }
-    if (a === "--help" || a === "-h") {
-      console.log(`Usage: serve-sim camera <bundle-id> [-d udid] [source-options] [--build]
-       serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]
-       serve-sim camera mirror <auto|on|off> [-d udid]
-       serve-sim camera --list-webcams
-       serve-sim camera --stop-webcam [-d udid]
-
-Launches the simulator app with a synthetic camera feed injected. The
-host helper streams BGRA frames (default: an animated placeholder) into
-shared memory; the dylib swizzles AVFoundation so the app reads them.
-
-If the helper is already running for the device, source flags hot-swap
-the feed without relaunching the app.
-
-Source options (pick one; default is placeholder):
-  -f, --file <path>          Image or video file (kind auto-detected)
-      --webcam [name]        Live host webcam (default: built-in front camera)
-
-Other:
-  -d, --device <udid|name>   Target a specific simulator (default: booted)
-      --mirror [on|off|auto] Override preview mirroring (default: auto =
-                             front mirrored, back not). Data-output buffers
-                             are never auto-mirrored, matching AVF defaults.
-      --no-mirror            Shortcut for --mirror off
-      --build                Rebuild dylib + helper from source
-      --list-webcams         List host camera devices (with --webcam values)
-      --stop-webcam          Stop the running camera helper for the device
-  -q, --quiet                JSON-only output
-
-Examples:
-  serve-sim camera com.acme.MyApp                            # placeholder feed
-  serve-sim camera com.acme.MyApp --webcam                   # default webcam
-  serve-sim camera com.acme.MyApp --webcam "MacBook Pro Camera"
-  serve-sim camera com.acme.MyApp --file ~/Pictures/face.png # static image
-  serve-sim camera com.acme.MyApp --file ~/Movies/loop.mp4   # looping video
-  serve-sim camera switch webcam                             # hot-swap to webcam
-  serve-sim camera switch placeholder                        # back to placeholder
-  serve-sim camera switch ~/Movies/loop.mp4                  # hot-swap to file
-  serve-sim camera --list-webcams
-  serve-sim camera --stop-webcam`);
-      return;
-    }
-    filtered.push(a!);
-  }
-
-  if (listWebcams) {
-    const helper = locateCameraHelper() ?? buildCameraHelper();
-    execSync(`"${helper}" --list`, { stdio: "inherit" });
-    return;
-  }
-
-  if (stopWebcam) {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
-    if (!udid) {
-      console.error("No booted simulator.");
-      process.exit(1);
-    }
-    const injectedBundles = readInjectedBundles(udid);
-    const terminated: string[] = [];
-    for (const b of injectedBundles) {
-      try {
-        execFileSync("xcrun", ["simctl", "terminate", udid, b], { stdio: "ignore" });
-        terminated.push(b);
-      } catch {}
-    }
-    stopCameraHelper(udid);
-    if (quiet) console.log(JSON.stringify({ udid, stopped: true, terminated }));
-    else {
-      console.log(`Stopped camera helper for ${udid}`);
-      if (terminated.length > 0) console.log(`Terminated injected apps: ${terminated.join(", ")}`);
-    }
-    return;
-  }
-
-  // `serve-sim camera mirror <auto|on|off> [-d udid]`
-  // Hot-swap the preview-layer mirror mode without touching the app.
-  if (filtered[0] === "mirror") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
-    if (!udid) {
-      console.error("No booted simulator.");
-      process.exit(1);
-    }
-    const mode = filtered[1];
-    if (mode !== "auto" && mode !== "on" && mode !== "off") {
-      console.error("Usage: serve-sim camera mirror <auto|on|off> [-d udid]");
-      process.exit(1);
-    }
-    if (!isHelperAlive(udid)) {
-      console.error(
-        "camera helper not running for this device — run `serve-sim camera <bundle-id>` first.",
-      );
-      process.exit(1);
-    }
-    try {
-      const reply = await sendHelperCommand(udid, { action: "setMirror", mode });
-      if (!reply.ok) {
-        console.error(`mirror failed: ${reply.error ?? "?"}`);
-        process.exit(1);
-      }
-      if (quiet) console.log(JSON.stringify({ udid, mirror: mode, ok: true }));
-      else console.log(`📷 Mirror → ${mode} on ${udid}`);
-    } catch (e: any) {
-      console.error(`mirror failed: ${e?.message ?? e}`);
-      process.exit(1);
-    }
-    return;
-  }
-
-  // `serve-sim camera switch <source> [arg] [-d udid]`
-  // Hot-swap the helper's source without touching the simulator app.
-  if (filtered[0] === "switch") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
-    if (!udid) {
-      console.error("No booted simulator.");
-      process.exit(1);
-    }
-    let wanted = filtered[1];
-    let arg: string | undefined = filtered[2];
-    // `camera switch /path/to/clip.mov` — sniff the file and pick the kind.
-    if (
-      wanted &&
-      wanted !== "placeholder" &&
-      wanted !== "webcam" &&
-      wanted !== "image" &&
-      wanted !== "video" &&
-      wanted !== "file"
-    ) {
-      const candidate = resolve(wanted);
-      if (existsSync(candidate)) {
-        arg = candidate;
-        wanted = "file";
-      }
-    }
-    if (wanted === "file") {
-      if (!arg) {
-        console.error("camera switch file <path>");
-        process.exit(1);
-      }
-      arg = resolve(arg);
-      const detected = detectMediaKind(arg);
-      if (!detected) {
-        console.error(`Could not detect image/video type for: ${arg}`);
-        process.exit(1);
-      }
-      wanted = detected;
-    }
-    if (
-      !wanted ||
-      (wanted !== "placeholder" && wanted !== "webcam" && wanted !== "image" && wanted !== "video")
-    ) {
-      console.error("Usage: serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]");
-      process.exit(1);
-    }
-    if ((wanted === "image" || wanted === "video") && arg) arg = resolve(arg);
-    if (!isHelperAlive(udid)) {
-      console.error(
-        "camera helper not running for this device — run `serve-sim camera <bundle-id>` first.",
-      );
-      process.exit(1);
-    }
-    try {
-      const reply = await sendHelperCommand(udid, { action: "switch", source: wanted, arg });
-      if (!reply.ok) {
-        console.error(`switch failed: ${reply.error ?? "?"}`);
-        process.exit(1);
-      }
-      if (quiet) console.log(JSON.stringify({ udid, ...reply }));
-      else
-        console.log(`📷 Switched ${udid} → ${reply.source}${reply.arg ? ` (${reply.arg})` : ""}`);
-    } catch (e: any) {
-      console.error(`switch failed: ${e?.message ?? e}`);
-      process.exit(1);
-    }
-    return;
-  }
-
-  // `serve-sim camera status [-d udid]` — JSON probe for scripts and humans.
-  // The preview UI reads the same shared implementation through middleware.
-  if (filtered[0] === "status") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
-    if (!udid) {
-      console.log(JSON.stringify({ alive: false, error: "no booted simulator" }));
-      return;
-    }
-    console.log(JSON.stringify(await readCameraStatus(udid)));
-    return;
-  }
-
-  const bundleId = filtered[0];
-  if (!bundleId) {
-    console.error("Usage: serve-sim camera <bundle-id> [--image <path>] [-d udid]");
-    process.exit(1);
-  }
-
-  let callerDylibs: string[];
-  try {
-    callerDylibs = validatedAdditionalDylibs();
-  } catch (error) {
-    printStartupError(startupErrorMessage(error), quiet);
-    process.exit(1);
-  }
-
-  const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
-  if (!udid) {
-    console.error("No booted simulator. Boot one or pass -d <udid|name>.");
-    process.exit(1);
-  }
-
-  let dylib = forceBuild ? null : locateCameraDylib();
-  if (!dylib) {
-    try {
-      dylib = buildCameraDylib();
-    } catch (e: any) {
-      console.error(`Failed to obtain camera dylib: ${e?.message ?? e}`);
-      process.exit(1);
-    }
-  }
-
-  if (filePath && webcam) {
-    console.error("Pick one source: --file or --webcam, not both.");
-    process.exit(1);
-  }
-
-  if (filePath) {
-    filePath = resolve(filePath);
-    if (!existsSync(filePath)) {
-      console.error(`File not found: ${filePath}`);
-      process.exit(1);
-    }
-  }
-
-  // Default source is the animated placeholder. The helper always runs so
-  // the dylib reads from a single shm wire format regardless of source.
-  let source: ResolvedSource;
-  try {
-    source = resolveSourceArg({ file: filePath, webcam });
-  } catch (e: any) {
-    console.error(e?.message ?? String(e));
-    process.exit(1);
-  }
-  const helperRes = await ensureHelperWithSource({ udid, source, forceBuild });
-  const shmName = helperRes.shmName;
-  const helperPid = helperRes.helperPid;
-
-  // Mirror lives in the shm header so it can hot-swap. Push every time —
-  // the dylib watches the byte each frame and re-applies the layer
-  // transform when it differs from the last seen value.
-  if (mirror !== "auto" || !helperRes.relaunched) {
-    try {
-      await sendHelperCommand(udid, { action: "setMirror", mode: mirror });
-    } catch {} // non-fatal; dylib falls back to env or default
-  }
-
-  // Always (re)launch the named bundle with the dylib. The helper feeds a
-  // single shm region keyed by udid, so multiple apps on the same simulator
-  // can attach to the same camera stream — but each one has to be launched
-  // with DYLD_INSERT_LIBRARIES, which means a terminate+relaunch every time
-  // we want to bring a new app into the set. Source-only hot-swaps go
-  // through `camera switch`, not this path.
-  try {
-    execFileSync("xcrun", ["simctl", "privacy", udid, "grant", "camera", bundleId], {
-      stdio: "ignore",
-    });
-  } catch {}
-  try {
-    execFileSync("xcrun", ["simctl", "terminate", udid, bundleId], { stdio: "ignore" });
-  } catch {}
-
-  const env = {
-    ...process.env,
-    SIMCTL_CHILD_DYLD_INSERT_LIBRARIES: [...new Set([dylib, ...callerDylibs])].join(":"),
-    SIMCTL_CHILD_SIMCAM_SHM_NAME: shmName,
-    ...(mirror !== "auto" ? { SIMCTL_CHILD_SIMCAM_MIRROR_MODE: mirror } : {}),
-  };
-
-  let stdoutBuf = "";
-  try {
-    stdoutBuf = execFileSync("xcrun", ["simctl", "launch", udid, bundleId], {
-      env,
-      encoding: "utf-8",
-    });
-  } catch (e: any) {
-    console.error(`simctl launch failed: ${e?.stderr ?? e?.message ?? e}`);
-    process.exit(1);
-  }
-
-  const pidMatch = stdoutBuf.trim().match(/:\s*(\d+)\s*$/);
-  const pid = pidMatch ? Number(pidMatch[1]) : null;
-
-  if (helperPid) recordInjectedBundle(udid, bundleId, helperPid);
-
-  const result = {
-    udid,
-    bundleId,
-    pid,
-    dylib,
-    source: source.kind,
-    arg: source.arg ?? null,
-    shm: shmName,
-    helperPid,
-    mirror,
-    hotSwapped: false,
-    helperRelaunched: helperRes.relaunched,
-  };
-  if (quiet) {
-    console.log(JSON.stringify(result));
-  } else {
-    const verb = helperRes.relaunched ? "Injected" : "Attached";
-    console.log(`📷 ${verb} camera into ${bundleId} (pid ${pid ?? "?"}) on ${udid}`);
-    console.log(`   source: ${source.kind}${source.arg ? ` (${source.arg})` : ""}`);
-    if (helperPid) console.log(`   helper pid: ${helperPid}  (shm ${shmName})`);
-    console.log(`   dylib: ${dylib}`);
-  }
-}
-
 // ─── Serve preview ───
 
 /** Resolve which simulators to stream, without spawning anything. */
@@ -1844,7 +1189,9 @@ function resolveTargetDevices(devices: string[]): string[] {
 
 // One per process: the starter remembers the devices whose capture start failed here, so the
 // preview's second call does not repeat a failed start (see createCaptureStarter).
-let captureStarter: ReturnType<(typeof import("./capture"))["createCaptureStarter"]> | undefined;
+let captureStarter:
+  | ReturnType<(typeof import("./capabilities/network-capture"))["createCaptureStarter"]>
+  | undefined;
 
 /**
  * Whether startup can publish the default capabilities and arm the loader in one step: no
@@ -1855,7 +1202,9 @@ let captureStarter: ReturnType<(typeof import("./capture"))["createCaptureStarte
 function canPublishDefaultsWithLoader(overrides: { enable: string[]; disable: string[] }): boolean {
   if (overrides.enable.length > 0 || overrides.disable.length > 0) return false;
   if (!existsSync(capabilityLoaderPath())) return false;
-  return capabilitiesToApply(overrides).every((definition) => definition.prebuiltDylib?.() != null);
+  return capabilitiesToApply(overrides).every(
+    (definition) => definition.defaultNeverBuilds || definition.prebuiltDylib?.() != null,
+  );
 }
 
 /** Why capture is refused on this host, or null: a public preview without the token gate. */
@@ -1870,8 +1219,10 @@ async function startNetworkCapture(
   udids: string[],
   fields: string[] | undefined,
   quiet: boolean,
+  verifyBoot?: (udid: string) => Promise<unknown>,
 ): Promise<void> {
-  const capture = await import("./capture");
+  const capture = await import("./capabilities/network-capture");
+  if (verifyBoot) for (const udid of udids) await verifyBoot(udid);
   if (sessionStopping) return;
   capture.captureRuntime.setFields(capture.resolveCaptureFields(fields));
   captureStarter ??= capture.createCaptureStarter();
@@ -1928,6 +1279,7 @@ async function serve(
     debugStreamPath?: string;
     requireToken?: boolean;
     orphan?: boolean;
+    residentBoots?: Readonly<Record<string, SimulatorBootIdentity>>;
     warmDevices?: string[];
     /** Devices that startup already booted and armed with their default capabilities. */
     preparedDevices?: string[];
@@ -1956,6 +1308,7 @@ async function serve(
   );
   let otherDevicesRetirement = Promise.resolve();
   let claimed = false;
+  const residentBoots = { ...options.residentBoots };
   const prepareDevice = (udid: string, signal?: AbortSignal) =>
     prepareDeviceOnce(udid, preparedDevices, async () => {
       signal?.throwIfAborted();
@@ -1984,16 +1337,37 @@ async function serve(
         { signal, requireReady: true },
       );
     });
+  const verifyResidentBoots = async () => {
+    if (sessionStopping) throw new Error("Session is stopping");
+    for (const [udid, boot] of Object.entries(residentBoots))
+      await checkResidentEgressBoot(udid, boot);
+    if (sessionStopping) throw new Error("Session is stopping");
+  };
+  try {
+    await verifyResidentBoots();
+  } catch (error) {
+    return failStartup(startupErrorMessage(error));
+  }
 
-  const capture = await timeStartup("capture-module", () => import("./capture"));
+  const capture = await timeStartup(
+    "capture-module",
+    () => import("./capabilities/network-capture"),
+  );
   // The panel can turn capture on too, so a public preview without the token gate refuses it there
   // as well as for --network-capture.
   capture.captureRuntime.refuseCapture(publicCaptureRefusal(host, !!options.requireToken));
-  await startNetworkCapture(
-    options.networkCapture ? ownedDevices : [],
-    options.networkCaptureFields,
-    quiet,
-  );
+  try {
+    await startNetworkCapture(
+      options.networkCapture ? ownedDevices : [],
+      options.networkCaptureFields,
+      quiet,
+      async (udid) => {
+        if (residentBoots[udid]) await checkResidentEgressBoot(udid, residentBoots[udid]);
+      },
+    );
+  } catch (error) {
+    return failStartup(startupErrorMessage(error));
+  }
   if (sessionStopping) return;
 
   const { simMiddleware } = await timeStartup("preview-module", () => import("./middleware"));
@@ -2009,7 +1383,7 @@ async function serve(
     middleware = await timeStartup("preview-middleware", () =>
       simMiddleware({
         basePath: "/",
-        configureResources: async (configuration, signal) => {
+        configureResources: async (configuration, signal, verifyBoot) => {
           signal?.throwIfAborted();
           // Owned devices are uppercase UDIDs; the request may use any case.
           const selectedDevice = (configuration.device ?? targetDevice)?.toUpperCase();
@@ -2021,6 +1395,7 @@ async function serve(
           if (backgroundFailure) throw backgroundFailure;
           // A device this process already prepared is served as it is.
           await prepareDevice(selectedDevice, signal);
+          if (verifyBoot) await verifyBoot();
           signal?.throwIfAborted();
           if (sessionStopping) throw new Error("Session is stopping");
           // An active capture keeps its old upstream; stop it before applying the job proxy.
@@ -2033,7 +1408,9 @@ async function serve(
             configuration.networkCapture ? [selectedDevice] : [],
             configuration.networkCaptureFields,
             quiet,
+            verifyBoot,
           );
+          if (verifyBoot) await verifyBoot();
           if (sessionStopping) throw new Error("Session is stopping");
           if (
             configuration.networkCapture &&
@@ -2138,7 +1515,41 @@ async function serve(
     });
 
   let owner: Awaited<ReturnType<typeof startSessionOwner>> | undefined;
+  const failPreviewStartup = async (error: unknown): Promise<never> => {
+    sessionStopping = true;
+    const failures: unknown[] = [error];
+    try {
+      await owner?.close();
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+    try {
+      previewServer?.stop();
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+    try {
+      await disposeSessionResources();
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+    for (const udid of ownedDevices) {
+      try {
+        clearServeSimState(udid, process.pid);
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+    }
+    return failStartup(
+      startupErrorMessage(
+        failures.length === 1
+          ? error
+          : new AggregateError(failures, "Preview startup and cleanup failed"),
+      ),
+    );
+  };
   try {
+    await verifyResidentBoots();
     // @ref LLP 0011#prepared-process-adoption — only an explicit orphan offers ownership.
     if (options.orphan) {
       const startupBoot = bootSession();
@@ -2156,10 +1567,11 @@ async function serve(
           temporaryDirectory: resolve(tmpdir()),
           environment: startupEnvironment,
         }),
-        (configuration, signal) =>
+        (configuration, signal, verifyBoot) =>
           middleware.configureSession(
             configuration,
             AbortSignal.any([signal, backgroundCancellation.signal]),
+            verifyBoot,
           ),
         () => {
           claimed = true;
@@ -2167,24 +1579,20 @@ async function serve(
         },
       );
     }
+    // Record only after the same resident boot survives preview and ownership setup.
+    await timeStartup("state-publication", async () => {
+      await verifyResidentBoots();
+      for (const udid of ownedDevices) {
+        const state = inProcessServeSimState(udid, boundPort, "/", host, options.stream);
+        // Capture CLI commands read this token. A public host without --require-token refuses capture,
+        // so the token is written only where something can use it.
+        const tokenNeeded = requirePreviewToken || isLoopbackHost(host);
+        writeState(tokenNeeded ? { ...state, token: previewToken } : state);
+      }
+    });
   } catch (error) {
-    sessionStopping = true;
-    previewServer?.stop();
-    await disposeSessionResources();
-    return failStartup(error instanceof Error ? error.message : String(error));
+    return failPreviewStartup(error);
   }
-
-  // Record in-process state so the preview/grid enumerate these devices and the
-  // CLI input subcommands can reach the same-origin /helper ws.
-  await timeStartup("state-publication", () => {
-    for (const udid of ownedDevices) {
-      const state = inProcessServeSimState(udid, boundPort, "/", host, options.stream);
-      // Capture CLI commands read this token. A public host without --require-token refuses capture,
-      // so the token is written only where something can use it.
-      const tokenNeeded = requirePreviewToken || isLoopbackHost(host);
-      writeState(tokenNeeded ? { ...state, token: previewToken } : state);
-    }
-  });
   // @ref LLP 0011#startup-order — start capture now rather than on the first /readyz, which
   // still waits for this same start before it reports ready, and reports a session that fails.
   for (const udid of ownedDevices) {
@@ -2226,6 +1634,11 @@ async function serve(
     if (!quiet) console.log(`  - Stream debug: recording to ${options.debugStreamPath}`);
   }
 
+  try {
+    await verifyResidentBoots();
+  } catch (error) {
+    return failPreviewStartup(error);
+  }
   const exposedToLan = !isLoopbackHost(host);
   const networkIP = getLocalNetworkIP();
   const tokenQuery = requirePreviewToken ? `/?token=${previewToken}` : "";
@@ -2321,6 +1734,7 @@ async function serve(
         const cleanupConfirmed = recordingsFinished && !backgroundFailure;
         if (!cleanupConfirmed) {
           try {
+            ensureStateDir();
             writeFileSync(
               recordingShutdownFailureFile(process.pid),
               JSON.stringify({
@@ -2407,6 +1821,10 @@ program
   .description("Stream iOS Simulator to the browser")
   .version(resolveVersion(), "-v, --version", "Output the serve-sim version")
   .helpOption("-h, --help", "Show this help")
+  .option(
+    "--egress-guard-support",
+    "Report the resident egress CLI contract without starting a session",
+  )
   // The default command: start the preview server (or stream / list / kill).
   .argument("[devices...]", "Simulator(s) to target (udid or name; default: booted)")
   .option("-p, --port <port>", "Starting port (preview default: 3200; helper default: 3100)", (v) =>
@@ -2481,12 +1899,12 @@ program
   )
   .option(
     "--enable <capability>",
-    "Turn on a capability that is off by default. Repeat for multiple.",
+    "Turn on a capability. egressGuard enrolls one Simulator in block mode until shutdown. Repeat for multiple.",
     (value: string, previous: string[] = []) => [...previous, value],
   )
   .option(
     "--disable <capability>",
-    "Turn off a capability that is on by default. Repeat for multiple.",
+    "Turn off a capability. egressGuard enrolls one Simulator in pass-through mode until shutdown. Repeat for multiple.",
     (value: string, previous: string[] = []) => [...previous, value],
   )
   .option("--open-url <url>", "URL to open in the app after it launches", (value) => {
@@ -2611,6 +2029,10 @@ Examples:
                                          Launch an installed app, then start the stream`,
   )
   .action(async (devices: string[], opts) => {
+    if (opts.egressGuardSupport) {
+      console.log("resident-egress-v1");
+      return;
+    }
     if (opts.singleDevice !== undefined) {
       try {
         const policy = new SingleDevicePolicy(opts.singleDevice);
@@ -2664,8 +2086,10 @@ Examples:
           "launchAppIdentifier",
           "launchArg",
           "openUrl",
-          "enable",
-          "disable",
+          ...((opts.enable ?? []).some((name: string) => name !== "egressGuard") ? ["enable"] : []),
+          ...((opts.disable ?? []).some((name: string) => name !== "egressGuard")
+            ? ["disable"]
+            : []),
           "debugStream",
           "allowAnyHostWhenInsecure",
         ].filter((name) => program.getOptionValueSource(name) === "cli");
@@ -2834,17 +2258,40 @@ Examples:
       );
       process.exit(1);
     }
-    const capabilities: { enable: string[]; disable: string[] } = {
+    const requestedCapabilities: { enable: string[]; disable: string[] } = {
       enable: (opts.enable as string[] | undefined) ?? [],
       disable: (opts.disable as string[] | undefined) ?? [],
     };
+    const capabilities = {
+      enable: requestedCapabilities.enable.filter((name) => name !== "egressGuard"),
+      disable: requestedCapabilities.disable.filter((name) => name !== "egressGuard"),
+    };
+    let egressPolicy: ReturnType<typeof egressPolicyOverride>;
     try {
-      assertKnownCapabilities([...capabilities.enable, ...capabilities.disable]);
+      assertKnownCapabilities([...requestedCapabilities.enable, ...requestedCapabilities.disable]);
     } catch (error) {
       console.error(error instanceof Error ? error.message : error);
       process.exit(1);
     }
+    try {
+      egressPolicy = egressPolicyOverride(requestedCapabilities);
+    } catch (error) {
+      printStartupError(startupErrorMessage(error), !!opts.quiet);
+      process.exit(1);
+    }
     const isStreamHelper = process.env[STREAM_HELPER_ENV] === "1";
+    if (isStreamHelper && egressPolicy !== undefined) {
+      printStartupError(
+        "Stream helpers cannot request egress policy; use the owning startup or adoption command.",
+        !!opts.quiet,
+      );
+      process.exit(1);
+    }
+
+    if (egressPolicy !== undefined && (devices.length !== 1 || !isSimulatorUdid(devices[0]!))) {
+      printStartupError("Resident egress requires one exact Simulator UDID", !!opts.quiet);
+      process.exit(1);
+    }
 
     const startPort: number | undefined = opts.port;
     const streamOptionsProvided =
@@ -2902,8 +2349,8 @@ Examples:
         ...(bundleId ? ["--launch-app-identifier"] : []),
         ...(launchArgs.length > 0 ? ["--launch-arg"] : []),
         ...(openUrl ? ["--open-url"] : []),
-        ...(capabilities.enable.length > 0 ? ["--enable"] : []),
-        ...(capabilities.disable.length > 0 ? ["--disable"] : []),
+        ...(requestedCapabilities.enable.length > 0 ? ["--enable"] : []),
+        ...(requestedCapabilities.disable.length > 0 ? ["--disable"] : []),
       ];
       if (unsupported.length > 0) {
         console.error(
@@ -2933,6 +2380,7 @@ Examples:
           videoRecording: opts.recordingOutput
             ? { output: resolve(opts.recordingOutput), recordingId: opts.recordingId }
             : undefined,
+          egressPolicy,
           networkCapture: !!opts.networkCapture,
           networkCaptureFields: parseCaptureFields(opts.networkCaptureField),
           networkCaptureProxy: opts.networkCaptureProxy,
@@ -2952,6 +2400,7 @@ Examples:
       return;
     }
     let targets = devices;
+    const residentBoots: Record<string, SimulatorBootIdentity> = {};
     let warmDevices: string[] = [];
     const defaultsInitialized = new Set<string>();
     // A preview with no app startup or capture; those keep arming and defaults separate.
@@ -2965,7 +2414,7 @@ Examples:
     let captureStopping: Promise<void> | null = null;
     const stopNetworkCapture = (): Promise<void> => {
       captureStopping ??= (async () => {
-        const capture = await import("./capture");
+        const capture = await import("./capabilities/network-capture");
         await capture.captureRuntime.disableAll();
       })();
       return captureStopping;
@@ -2977,6 +2426,7 @@ Examples:
           `[startup] ${JSON.stringify({ phase: "cli", version: program.version() })}\n`,
         );
         targets = await timeStartup("device-resolution", () => resolveTargetDevices(devices));
+        if (egressPolicy !== undefined) targets = targets.map((udid) => udid.toUpperCase());
         if (opts.orphan) {
           targets = [...new Set(targets)];
           if (targets.length > 1 && (installAppPath || bundleId))
@@ -3014,12 +2464,27 @@ Examples:
             });
           }
         }
+        // @ref LLP 0011#resident-egress-startup — explicit egress cannot use best-effort capability preparation
         for (const udid of targets) {
-          await ensureBooted(udid);
+          const observed = isStreamHelper ? await checkResidentEgressBoot(udid) : null;
+          const handled = isStreamHelper
+            ? observed
+            : await requiredEgressStartup(udid, egressPolicy, () => {
+                if (sessionStopping) throw new Error("Session is stopping");
+              });
+          if (observed) {
+            await simctl(["bootstatus", udid], BOOT_TIMEOUT_MS);
+            await checkResidentEgressBoot(udid, observed);
+          }
+          if (handled) residentBoots[udid] = handled;
+          if (!handled) await ensureBooted(udid);
           if (sessionStopping) return;
         }
         if (!isStreamHelper) {
           for (const udid of targets) {
+            const boot = residentBoots[udid];
+            if (boot) await checkResidentEgressBoot(udid, boot);
+            if (sessionStopping) return;
             if (combineInitialDefaults) {
               try {
                 await timeStartup(
@@ -3039,6 +2504,8 @@ Examples:
                   `Could not initialize default capabilities with the loader on ${udid}; ` +
                     `retrying separately: ${error instanceof Error ? error.message : String(error)}`,
                 );
+                if (boot) await checkResidentEgressBoot(udid, boot);
+                if (sessionStopping) return;
                 await timeStartup("loader-arming", () => armCapabilityLoader(udid), udid);
               }
             } else {
@@ -3049,18 +2516,24 @@ Examples:
         }
         // Set before any capability is applied: `--enable networkCapture` starts capture here, before
         // serve() runs. The flag check above already refuses it; this keeps the runtime in step.
-        (await import("./capture")).captureRuntime.refuseCapture(
+        (await import("./capabilities/network-capture")).captureRuntime.refuseCapture(
           publicCaptureRefusal(opts.host, !!opts.requireToken),
         );
         await startNetworkCapture(
           opts.networkCapture ? targets : [],
           opts.networkCaptureField,
           !!opts.quiet,
+          async (udid) => {
+            if (residentBoots[udid]) await checkResidentEgressBoot(udid, residentBoots[udid]);
+          },
         );
         if (sessionStopping) return;
         for (const udid of isStreamHelper ? [] : targets) {
           if (sessionStopping) return;
+          const residentBoot = residentBoots[udid];
           if (installAppPath) {
+            if (residentBoot) await checkResidentEgressBoot(udid, residentBoot);
+            if (sessionStopping) return;
             const result = await timeStartup(
               "app-install",
               () => runInvocation(installAppInvocation(udid, installAppPath)),
@@ -3080,11 +2553,14 @@ Examples:
           if (bundleId) {
             await timeStartup(
               "app-launch",
-              () => launchAppAsync(udid, { bundleId, launchArgs, openUrl, capabilities }),
+              () =>
+                launchAppAsync(udid, { bundleId, launchArgs, openUrl, capabilities, residentBoot }),
               udid,
               { deviceName: startupDeviceNames.get(udid) },
             );
           } else if (!defaultsInitialized.has(udid)) {
+            if (residentBoot) await checkResidentEgressBoot(udid, residentBoot);
+            if (sessionStopping) return;
             const applied = await timeStartup(
               "default-capabilities",
               () => applyDefaultCapabilities(udid, null, capabilities),
@@ -3136,6 +2612,7 @@ Examples:
         quiet: !!opts.quiet,
         networkCapture: !!opts.networkCapture,
         networkCaptureProxy: opts.networkCaptureProxy,
+        residentBoots,
         clipboard: isStreamHelper ? "unmanaged" : !capabilities.disable.includes("clipboard"),
         networkCaptureFields: opts.networkCaptureField,
       });
@@ -3462,7 +2939,7 @@ program
 // still appear in `--help` and route to those parsers verbatim.
 program
   .command("camera")
-  .description("Inject a synthetic camera feed and launch an app (see `camera --help`)")
+  .description("Enable a device-wide camera feed without restarting apps (see `camera --help`)")
   .allowUnknownOption(true)
   .helpOption(false)
   .argument("[args...]")
@@ -3484,7 +2961,9 @@ program
   .argument("[args...]")
   .action((args: string[]) => uiSettings(args));
 
+registerCapability(egressGuardCapability);
 registerCapability(clipboardCapability);
+registerCapability(cameraCapability);
 registerCapability(captureRuntime.capability);
 
 {

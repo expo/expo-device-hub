@@ -26,6 +26,7 @@ const LIST_SERIALS_TIMEOUT_MS = 30_000;
  */
 export async function freeEmulatorPort(
   listSerialsFn: ListAdbSerialsFn = listAdbSerials,
+  reservedPorts: ReadonlySet<number> = new Set(),
 ): Promise<AndroidUtilsResult<number | null>> {
   const listed = await listSerialsFn({ timeoutMs: LIST_SERIALS_TIMEOUT_MS });
   if (listed.error) return result(null, listed.error);
@@ -36,7 +37,7 @@ export async function freeEmulatorPort(
     if (Number.isFinite(port)) used.add(port);
   }
   for (let port = EMULATOR_PORT_MIN; port <= EMULATOR_PORT_MAX; port += 2) {
-    if (!used.has(port)) return result(port);
+    if (!used.has(port) && !reservedPorts.has(port)) return result(port);
   }
   throw new Error("No free emulator console port available");
 }

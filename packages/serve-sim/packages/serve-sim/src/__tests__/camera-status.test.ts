@@ -9,7 +9,7 @@ import {
   cameraHelperSocketFile,
   isCameraHelperAlive,
   readCameraStatus,
-} from "../camera-helper";
+} from "../capabilities/camera/helper";
 import { simMiddleware } from "../middleware";
 
 const udid = randomUUID().toUpperCase();
@@ -66,6 +66,7 @@ describe("camera status", () => {
         helperPid: 0,
         bundleIds: ["wrong.bundle"],
         frameCount: 12,
+        connected: false,
       }) + "\n",
     );
     const split = reply.indexOf(Buffer.from("ż")) + 1;
@@ -98,6 +99,7 @@ describe("camera status", () => {
         source: "video",
         arg: "/tmp/zażółć.mov",
         frameCount: 12,
+        connected: false,
       });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

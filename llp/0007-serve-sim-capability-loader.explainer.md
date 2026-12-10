@@ -5,12 +5,151 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
 The capability loader loads capabilities into eligible simulator apps while keeping
 system daemons free of framework dependencies.
+
+## Internal capability module
+
+`src/capabilities/` is an internal module inside serve-sim. It adds no workspace,
+npm package, import alias or release boundary. Its public entry point is
+`src/capabilities/index.ts`, reached by `./capabilities` imports. There is no root
+forwarding file. The module has one registry in `runtime/registry.ts`.
+Definition and preparation types live beside
+the runtime code in `runtime/capability.ts`, without a separate contracts file
+[observed: those modules].
+
+Importing the module does not import concrete capabilities, install process handlers,
+arm a device, start a server or build native assets. The CLI still explicitly registers
+`clipboardCapability` and `captureRuntime.capability`; their IDs, defaults and override
+selection are unchanged [observed: `src/index.ts`, `src/capabilities/runtime/registry.ts`,
+`src/capabilities/clipboard/definition.ts`, `src/capabilities/network-capture/runtime.ts`].
+
+### Dependency direction
+
+The host composes the generic runtime and concrete capabilities. Each migrated
+capability gets one entry point, such as `./capabilities/clipboard` or
+`./capabilities/network-capture`. Generic runtime code must not import those implementations.
+Capability types belong with the runtime implementation and may be imported with
+`import type`; there is no second registry or cache of shared enabled state.
+Each capability's `index.ts` explicitly exports its host-facing API. Its implementation
+files import sibling leaves directly, avoiding cycles through the public entry point.
+Capability-owned code and its callers move together; old root forwarding files and
+the old `src/capture/` public barrel are removed. The network capture folder is named
+`network-capture`; its registered capability ID remains `networkCapture`.
+CLI, HTTP, WebSocket, security and UI adapters stay with the host
+[confirmed: Gabe Debes, 2026-11-10].
+
+The foundation includes the capability manager, not only its types and registry.
+`runtime/manager.ts` owns preparation/publication/rollback transactions, loader
+insertion and session ownership. `runtime/resources.ts`, `config.ts`, `state.ts`
+and `lock.ts` own their existing helpers. `runtime/additional-dylibs.ts` retains the
+concrete Simulator boot-inheritance policy. Callers import these modules directly;
+the registry, armed-device set, pending-update
+set, state filenames and lock namespace each have one implementation
+[confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/runtime/`].
+The runtime and host state reader use `src/state-paths.ts` for the same state
+directory and preview filename. The runtime can resolve those paths without
+loading the host's preview discovery and cleanup code [observed: `src/state.ts`,
+`src/capabilities/runtime/{state,lock,config}.ts`].
+
+App launching stays in the host. `src/launch-app.ts` owns its launch, stop and
+URL entry points; `src/app-launch-host.ts` supplies the existing native app operations.
+The internal `withAppLaunchState` transaction publishes before the host launch callback,
+rolls back publication or launch failures, then calls the URL continuation outside
+that rollback catch but under the same device lock. Capability-triggered relaunch and
+device shutdown also keep their existing position inside the ownership transaction;
+their native calls remain in the host helpers. Do not split these into separately
+locked preparation and launch operations
+[observed: `src/capabilities/runtime/manager.ts`, `src/launch-app.ts`, `src/app-launch-host.ts`].
+
+### Migration order
+
+Move the existing code in serial, independently reviewable layers. Do not begin the
+next layer until the current head has been reviewed and its relevant CI is clear
+[confirmed: Gabe Debes, 2026-11-10].
+
+1. **Module foundation:** extract the unchanged types, registry/selection, capability
+   manager and its preparation, config, ownership and lock helpers. Expose the module
+   entry point and retarget all callers/tests before removing the old root modules. This is the
+   implemented boundary; Clipboard and Network Capture below are implemented
+   [observed: `src/capabilities/`].
+2. **Clipboard:** `capabilities/clipboard/index.ts` exposes its definition, session,
+   read/write, Copy/Paste and shortcut APIs. `runtime/session.ts` owns the shared
+   setup/recheck/retry/disposal policy derived from the original Clipboard session.
+   Host input arbitration and process-handler ownership stay outside the generic
+   manager. The module preserves setup coalescing, reboot repair,
+   disabled versus unmanaged behavior, foreign setup and owned cleanup; see
+   [LLP 0010](0010-serve-sim-clipboard.explainer.md#set-up-at-session-start-re-checked-every-30-s).
+   The reader, session, pasteboard I/O, native artifact lookup/build helper,
+   Copy, Paste and shortcut policy live in that folder. The old reader/session,
+   `sim-pasteboard*` and `sim-command-shortcut.ts` root files are removed. Actual
+   HID dispatch, input turns and HTTP/UI adaptation remain with the host
+   [observed: `src/capabilities/clipboard/`, `src/device-session.ts`].
+   The host action dispatcher uses narrow Clipboard imports to keep
+   foreground-app lookup lazy [observed: `src/host-actions.ts`].
+3. **Network Capture:** the full existing implementation lives in
+   `capabilities/network-capture/`. Its `index.ts` explicitly exports the existing
+   runtime/factory, errors, types and host-facing helpers. Keep implementation in
+   sibling leaves, including the engine and store. The old public barrel is removed.
+   It reuses the runtime definition/preparation API while preserving Capture's public
+   cancellation queue and resource lifecycle; preserve
+   [host resource lifecycle](#host-resource-lifecycle) and the policy in
+   [LLP 0005](0005-serve-sim-network-capture.explainer.md).
+   There is one canonical `captureRuntime` instance. Native/Python lookup uses the
+   source/bundle/executable anchor; the Python copy source moves, while native
+   `Sources/` trees and all build/output paths stay in place. Browser values use
+   the pure `fields.ts`/`store.ts` leaves [confirmed: Gabe Debes, 2026-11-10].
+   Host validation uses the field and upstream parser leaves so it can load
+   without the proxy runtime. Capture operations use `index.ts`
+   [observed: `src/session-configuration.ts`, `src/host-actions.ts`].
+
+Here `capabilities/network-capture` means network capture. Native screen/video capture,
+streaming and recording are separate subsystems and stay outside this module
+[confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/network-capture/runtime.ts`, `src/native.ts`].
+
+Camera's capability runtime, helper control, native asset lookup, media detection
+and frame relay live in `capabilities/camera/`. CLI and device lifecycle callers
+use the module entry point. The published middleware source imports the helper
+and frame relay leaves. The host owns CLI parsing, WebSocket authentication and
+the preview UI. The helper reads state paths directly. Assets use the shared
+source, bundle and compiled executable anchor. Camera's session ownership, feed
+and startup policy follow [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md)
+[observed: `src/capabilities/camera/`, `src/camera-command.ts`, `src/middleware.ts`].
+
+Keychain stays outside this foundation. Do not add runtime controls or lifecycle
+features solely for a future consumer. If either existing consumer needs new lifecycle
+semantics, stop that extraction and identify the concrete behavior change first
+[confirmed: Gabe Debes, 2026-11-10].
+
+### Native paths and validation
+
+Source ownership does not require changing native build or output directories.
+Keep the existing `Sources/` trees, dylib/helper names and `dist/` paths during the
+first moves. Moving a TypeScript file must not silently change asset resolution;
+use the capability-local `runtime/assets.ts` anchor: the former `src/` base for source,
+the output directory for flattened ESM/CJS bundles, and the real executable directory
+for Bun-compiled programs. Compiled modules otherwise resolve beneath `/$bunfs/`,
+where the native files are absent. A baseline probe reproduced that existing loader
+lookup failure; using the executable directory fixes it while retaining `dist/`
+and the shipped `Sources/` layout. The asset test exercises source, relocated
+ESM/CJS and two-stage compiled output from an unrelated working directory.
+Each fixture bundle runs in a fresh Bun process to avoid the pinned bundler's
+[file descriptor reuse bug](https://github.com/oven-sh/bun/pull/33102)
+[observed: `src/capabilities/runtime/assets.ts`, `src/__tests__/capability-assets.test.ts`].
+In particular,
+do not import the host's HTTP/WebSocket `src/runtime.ts` just to obtain a path helper
+[confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/runtime/config.ts`, `src/runtime.ts`].
+
+Each layer checks its public entry point against the canonical implementation, then runs the
+existing capability, Clipboard and Capture ownership/rollback tests as applicable.
+Validate source typechecking, lint and LLP references, plus the Node ESM/CJS
+middleware, CLI, compiled executable and packed/vendored native asset paths.
+Simulator CI remains a separate gate from the isolated test run
+[confirmed: Gabe Debes, 2026-11-10].
 
 ## The problem
 
@@ -118,7 +257,10 @@ A capability loaded after the app has already asked a question cannot retract th
 answer the app was given. An app that looks for cameras during launch and is told
 there are none will show no camera, however correctly the dylib loads afterwards.
 
-Two things mitigate this, and neither is perfect:
+For the camera, the session prevents this case: it arms the camera as a default
+capability before apps start, so apps that the session starts carry the injector
+from launch ([LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md)).
+For an app that started earlier, two things mitigate it, and neither is perfect:
 
 - The injector posts `AVCaptureDeviceWasConnectedNotification` once its swizzles
   are installed. That is AVFoundation's hot-plug signal, so an app that watches
@@ -144,6 +286,8 @@ something that reliably removes it:
 
 - The session arms the capability loader before apps launch, even with no capabilities
   enabled. Stopping the camera leaves it armed until session teardown.
+- A one-shot enable of a capability that sessions own keeps those owners, so the
+  capability still ends with its sessions.
 - Re-executed stream helpers carry `SERVE_SIM_STREAM_HELPER=1` and skip arming,
   because they can outlive the session that owns the insert.
 - The process that arms it registers the teardown first, on `exit` and on
@@ -161,26 +305,25 @@ something that reliably removes it:
   longer exists is cleaned up.
 - Live session PIDs are recorded independently of capabilities, so an idle
   session still owns the insert. State updates and teardown share a device lock.
-- Capability records carry the pid that enabled them. A record with no owner
-  (`null`) outlives the command that created it; a record owned by a session is
-  released when that session exits, including its host helper. The insert is
-  removed only when no live session or capability needs it.
+- Capability records list the session pids that own them (`ownerPids`). An empty
+  list, from a one-shot enable, outlives the command that created it. A record
+  owned by sessions is released, with its host helper, when its last owner exits.
+  The insert is removed only when no live session or capability needs it.
 
 For the CLI's boot/install/launch ordering and readiness boundary, see
 [LLP 0011](0011-serve-sim-session-startup.explainer.md) (Draft).
 
-## Not there yet
+## Camera lifecycle
 
-Recorded so the gap between this document and the code is visible rather than
-forgotten:
+The capability loader loads capability code; it does not unload swizzles or control
+camera device availability. The camera owns runtime enable/disable, frame
+liveness, and session interruptions. The cameras stay present once the injector
+loads; Disable stops the feed and, while a session owns the camera, keeps the
+capability record ([LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md)).
+See [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md).
 
-- **The per-launch path inserts the capability dylib alongside the capability loader.**
-  `childLaunchEnv` puts both in `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES`. It should
-  insert the capability loader alone and let it load the capability, so there is one
-  loading path rather than two.
-- `+[AVCaptureDevice defaultDeviceWithMediaType:]` is not swizzled, only the
-  `deviceType:mediaType:position:` form, so an app using the older API sees no
-  camera.
+Camera commands use only the capability loader loading path. They do not insert a
+camera dylib alongside it, change permissions, or restart a process.
 
 ## Startup capabilities
 
@@ -215,7 +358,7 @@ clears those values, so the next update writes them again.
 the loader and startup capability images. Cleanup by a process with that variable set
 preserves its explicitly requested paths, even when an enabled capability also records
 one as a managed image. Caller paths are excluded from stale-loader detection
-[observed: `src/launch-manager.ts` `armInsert`, `withoutOurs`,
+[observed: `src/capabilities/runtime/manager.ts` `armInsert`, `withoutOurs`,
 `removeReleasedStartupSync`, `disarmStaleCapabilityLoader`].
 
 Capture's startup image resolves existing Objective-C runtime functions and enumerates
@@ -238,3 +381,36 @@ Exclusive capabilities, including network capture, cannot replace another live
 session's registration; local cleanup preserves a foreign registration. Capture
 keeps its public request queue for cancellation while the registry and runtime
 share the same resource callbacks and launch-state lock.
+
+## Resident startup scope
+
+The loader has a separate `serve_sim_startup_all_processes` entry point for
+libSystem-only resident images. It accepts only `startup\tprocess` records and
+runs before app code in processes outside app containers too. Existing startup
+callbacks and deferred loading still accept only their original app scopes.
+The TypeScript config writer rejects `allProcesses` with deferred or hybrid load
+phases [observed: loader C, `startup-capability.h`, `src/capabilities/runtime/config.ts`].
+
+A resident egress enrollment stays in the existing per-device launch state and
+startup config after ordinary session release. Its mutable policy is separate
+from enrollment: generic capability removal cannot withdraw the record. Later
+helper processes must discover the same page. Older loaders lack the new entry
+point, so a guard using it cannot silently fall back to app-only initialization.
+These source changes do not establish all-process enforcement or a drained
+transition; required admission checks are described in
+[LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)
+[observed: `src/capabilities/runtime/{state,manager}.ts`].
+
+If an inserted resident loader has disappeared, stale-loader cleanup rejects
+under the device lock without changing enrollment, startup config or inserts.
+Startup arming checks for surviving resident config or inserts before choosing
+the ordinary missing-loader path. A resident rearm failure stops startup
+[observed: `armCapabilityLoader`].
+Removing only the missing loader would leave later guard processes without their
+startup callback. This rejection does not repair or validate that boot; assets
+remain until its death is confirmed [observed: `disarmStaleCapabilityLoader` and
+its missing-loader regression fixture].
+
+App-only readers recognize the process-wide token and skip it silently; only the
+all-process startup entry point may activate that record [observed: scope parser
+and host parser regression].

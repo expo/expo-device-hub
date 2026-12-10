@@ -21,8 +21,11 @@ function parseExtraArgs(value: string): string[] {
 
 /**
  * Build the `emulator` arguments for a boot.
- * Let the emulator choose the GPU backend that best matches the host.
- * `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` is appended last, with shell-style quoting.
+ * `-gpu` is `options.gpu`, or `auto` to let the emulator choose the GPU backend;
+ * `bootDevice` picks the host mode only for an AVD without saved GPU settings;
+ * `null` omits the flag to preserve the AVD configuration.
+ * `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` is appended last, with shell-style quoting,
+ * so a `-gpu` there wins: the emulator takes the last `-gpu`.
  */
 export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env): string[] {
   return [
@@ -31,8 +34,7 @@ export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env)
     "-no-audio",
     "-no-window",
     "-no-metrics",
-    "-gpu",
-    "auto",
+    ...(options.gpu === null ? [] : ["-gpu", options.gpu ?? "auto"]),
     "-no-boot-anim",
     "-port",
     String(options.port),
@@ -46,10 +48,14 @@ export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env)
 /**
  * The boot invocation as a human-runnable shell command — what error messages
  * offer the user to reproduce a failed boot with the full emulator output
- * visible in their terminal.
+ * visible in their terminal. Variables that the boot adds, such as a preloaded
+ * library, come first, so the command reproduces their effect too.
  */
 export function formatEmulatorCommand(emulatorPath: string, options: BootDeviceOptions): string {
-  return quote([emulatorPath, ...buildEmulatorArgs(options)]);
+  const variables = Object.entries(options.env ?? {}).map(
+    ([name, value]) => `${name}=${quote([value])}`,
+  );
+  return [...variables, quote([emulatorPath, ...buildEmulatorArgs(options)])].join(" ");
 }
 
 /**
@@ -67,6 +73,7 @@ export function spawnEmulator(
     const child = spawn(emulatorPath, buildEmulatorArgs(options), {
       detached: true,
       stdio: "ignore",
+      ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
 
     return new Promise((resolve) => {

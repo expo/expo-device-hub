@@ -22,6 +22,7 @@ import {
   shutdownHubDevice,
 } from "./device-actions";
 import { configureClientShell } from "./client-shell";
+import { ANDROID_GPU_ROUTE, handleAndroidGpuRequest } from "./android-gpu";
 import { argentInteractionWebSocketHandler } from "./argent-interaction-websocket";
 import { deviceListWebSocketHandler, refreshDeviceList } from "./device-list-websocket";
 import { type HubDeviceList, listDevices } from "./devices";
@@ -38,6 +39,7 @@ import {
   EMU_TOKEN_SUBPROTOCOL_PREFIX,
   emuAllowsOrigin,
   emuCameraFeeds,
+  emulatorCapture,
   emuWebSocketHandler,
   handleEmuRequest,
   finishAndroidScreenRecording,
@@ -236,6 +238,13 @@ async function routeRequest(request: Request): Promise<Response | null> {
     return jsonResponse(bootedOnly ? filterBooted(devices) : devices);
   }
 
+  if (pathname === ANDROID_GPU_ROUTE) {
+    return handleAndroidGpuRequest(request, {
+      platform: SERVER_PLATFORM_FILTER,
+      singleDevice: SERVER_SINGLE_DEVICE,
+    });
+  }
+
   const actionKind =
     pathname === BOOT_DEVICE_ROUTE
       ? "boot"
@@ -258,7 +267,7 @@ async function routeRequest(request: Request): Promise<Response | null> {
     try {
       const result =
         actionKind === "boot"
-          ? await bootHubDevice(action, emuCameraFeeds)
+          ? await bootHubDevice(action, emuCameraFeeds, emulatorCapture)
           : actionKind === "shutdown"
             ? await shutdownHubDevice(action)
             : await removeHubDevice(action);
@@ -284,7 +293,7 @@ async function routeRequest(request: Request): Promise<Response | null> {
     }
 
     try {
-      const result = await createHubDevice(action, emuCameraFeeds);
+      const result = await createHubDevice(action, emuCameraFeeds, emulatorCapture);
       if (result.ok) refreshDeviceList();
       return jsonResponse(result);
     } catch (error) {

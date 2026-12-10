@@ -2,7 +2,8 @@ import { execFileSync } from "child_process";
 import { existsSync, lstatSync, realpathSync } from "fs";
 import { homedir } from "os";
 import { dirname, join, relative, resolve } from "path";
-import { dirnameOf, sleepSync } from "./runtime";
+import { dirnameOf } from "./runtime";
+import { sleepSync } from "./process-utils";
 
 const __dirname = dirnameOf(import.meta.url);
 import { findBootedDevice, resolveDevice } from "./device";

@@ -14,5 +14,6 @@ void *SSCoreDeviceDisplays(void *info);
 uint32_t SSCoreDeviceDisplayID(void *display);
 uint8_t SSCoreDeviceDisplayActive(void *display);
 struct SSCoreDeviceSwiftString SSCoreDeviceDisplayOrientation(void *display);
+void SSCoreDeviceInitializeWithTake(void *destination, void *source, void *metadata);
 void SSCoreDeviceDestroyValue(void *value, void *metadata);
 bool SSCoreDeviceOptionalHasValue(const void *value, void *wrappedMetadata);

@@ -1,9 +1,13 @@
 import { expect, mock, test } from "bun:test";
 
+const captureModule = await import("../../capabilities/network-capture");
+
 const calls: string[] = [];
 let failStop: string | undefined;
 let notBooted: string | undefined;
 const pendingStops: (() => void)[] = [];
+mock.module("../../egress-resources", () => ({ assertNoResidentEgress: () => {} }));
+mock.module("../../egress", () => ({ checkResidentEgressBoot: async () => null }));
 mock.module("../../device", () => ({
   bootDevice: async () => {},
   shutdownDevice: async () => {},
@@ -18,14 +22,21 @@ mock.module("../../device-session", () => ({
     await new Promise<void>((resolve) => pendingStops.push(resolve));
   },
 }));
-mock.module("../../capture", () => ({ captureRuntime: { disableForDevice: async () => {} } }));
-mock.module("../../launch-manager", () => ({
+mock.module("../../capabilities/network-capture", () => ({
+  ...captureModule,
+  captureRuntime: { disableForDevice: async () => {} },
+}));
+mock.module("../../capabilities/runtime/manager", () => ({
   releaseSession: async (udid: string) => {
     if (udid === failStop) throw new Error("shutdown failed");
     calls.push(`shutdown ${udid}`);
   },
 }));
-mock.module("../../camera-helper", () => ({ stopCameraHelper: () => {} }));
+const cameraModule = await import("../../capabilities/camera");
+mock.module("../../capabilities/camera", () => ({
+  ...cameraModule,
+  stopCameraHelperDuringShutdown: () => {},
+}));
 mock.module("../../state", () => ({
   clearServeSimState: (udid: string) => calls.push(`unpublish ${udid}`),
   gridDeviceState: () => ({}),
