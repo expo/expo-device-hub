@@ -2,12 +2,16 @@ import { execFile } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
-import { findBootedDevice, resolveDevice } from "./device";
+import { findBootedDevice, resolveBootedDeviceAsync, resolveDevice } from "./device";
 import { debugUi } from "./debug";
 import { setHardwareKeyboard } from "./native";
 import { dirnameOf } from "./runtime";
 import { ensureStateDir, stateDir } from "./state-paths";
 import { withStateLock } from "./state-lock";
+import { HOST_TIME_ZONE } from "./time-zone";
+import { withTimeZoneLock } from "./time-zone-lock";
+import { normalizeMacTimeZone } from "./time-zone-database";
+import { UiInputError } from "./ui-input-error";
 
 // Bun's bundler inlines a bare `__dirname` as the build machine's source
 // directory; shadow it with the runtime location so the published bundle
@@ -59,17 +63,21 @@ const OFF_SYNONYMS = new Set(["off", "false", "disabled", "0", "no"]);
 
 interface UiOptionSpec {
   /**
-   * `simctl ui` subcommand, "ax" for the in-sim helper, or "device" for a
-   * host-side CoreSimulator device setting driven through the native addon.
+   * `simctl ui` subcommand, "ax" for the in-sim helper, "device" for a
+   * host-side CoreSimulator device setting driven through the native addon,
+   * or "tz" for launchd's TZ.
    */
-  via: "appearance" | "increase_contrast" | "content_size" | "ax" | "device";
-  values: readonly string[];
+  via: "appearance" | "increase_contrast" | "content_size" | "ax" | "device" | "tz";
+  /** Closed value set; open-ended options carry `normalize` and `accepted` instead. */
+  values?: readonly string[];
   /** Extra accepted set-values that aren't reported by `get` (text-size). */
   extraValues?: readonly string[];
   aliases?: Record<string, string>;
   toggle?: boolean;
   /** Reported value before anything is set (device-backed options only). */
   default?: string;
+  normalize?: (value: string) => string | null;
+  accepted?: string;
 }
 
 export const UI_OPTIONS: Record<string, UiOptionSpec> = {
@@ -87,6 +95,11 @@ export const UI_OPTIONS: Record<string, UiOptionSpec> = {
   "reduce-transparency": { via: "ax", values: TOGGLE_VALUES, toggle: true },
   voiceover: { via: "ax", values: TOGGLE_VALUES, toggle: true },
   "hardware-keyboard": { via: "device", values: TOGGLE_VALUES, toggle: true, default: "on" },
+  "time-zone": {
+    via: "tz",
+    normalize: normalizeMacTimeZone,
+    accepted: "host | UTC | any IANA zone, e.g. Europe/Berlin",
+  },
 };
 
 function deviceOptionStateFile(udid: string): string {
@@ -198,6 +211,7 @@ export async function refreshDeviceOptionState(udid: string): Promise<void> {
 export function normalizeUiValue(option: string, value: string): string | null {
   const spec = Object.hasOwn(UI_OPTIONS, option) ? UI_OPTIONS[option] : undefined;
   if (!spec) return null;
+  if (spec.normalize) return spec.normalize(value);
   const v = value.toLowerCase();
   if (spec.toggle) {
     if (ON_SYNONYMS.has(v)) return "on";
@@ -205,7 +219,7 @@ export function normalizeUiValue(option: string, value: string): string | null {
     return null;
   }
   const aliased = spec.aliases?.[v] ?? v;
-  if (spec.values.includes(aliased)) return aliased;
+  if (spec.values?.includes(aliased)) return aliased;
   if (spec.extraValues?.includes(aliased)) return aliased;
   return null;
 }
@@ -248,7 +262,8 @@ export function parseUiArgs(args: string[]): UiArgs {
   const value = normalizeUiValue(option, rest[1]!);
   if (value === null) {
     const spec = UI_OPTIONS[option]!;
-    const accepted = [...spec.values, ...(spec.extraValues ?? [])].join("|");
+    const accepted =
+      spec.accepted ?? [...(spec.values ?? []), ...(spec.extraValues ?? [])].join("|");
     return {
       command: "set",
       option,
@@ -336,6 +351,95 @@ async function axRun(udid: string, ...args: string[]): Promise<string> {
   return run("xcrun", ["simctl", "spawn", udid, tool, ...args], SIMCTL_TIMEOUT_MS);
 }
 
+// ─── Time zone ───
+// The simulator has no zone setting of its own: it uses the Mac's zone unless
+// TZ is set. TZ on launchd_sim reaches processes started later; a reboot clears it.
+
+/** `(file, args) => stdout`; injectable so the launchd flow is unit-testable. */
+export type SimExec = (file: string, args: string[]) => Promise<string>;
+
+const runSimctl: SimExec = (file, args) => run(file, args, SIMCTL_TIMEOUT_MS);
+
+function launchctl(udid: string, args: string[], exec: SimExec): Promise<string> {
+  return exec("xcrun", ["simctl", "spawn", udid, "launchctl", ...args]);
+}
+
+/**
+ * The TZ the simulator was booted with (`SIMCTL_CHILD_TZ`), or "". Apps inherit it while
+ * `launchctl getenv` is empty, and `launchctl unsetenv` does not clear it.
+ */
+async function bootTimeZone(udid: string, exec: SimExec): Promise<string> {
+  // @ref LLP 0011#additional-boot-dylibs — Boot inheritance can survive an empty launchctl environment.
+  try {
+    return await exec("xcrun", ["simctl", "getenv", udid, "TZ"]);
+  } catch (error) {
+    // simctl says `'TZ' not found` for an unset name; any other failure is a failed read.
+    if (error instanceof Error && error.message.includes("'TZ' not found")) return "";
+    throw error;
+  }
+}
+
+/** `launchctl getenv` prints an empty line for an unset variable. */
+export async function readTimeZone(udid: string, exec: SimExec = runSimctl): Promise<string> {
+  return (
+    (await launchctl(udid, ["getenv", "TZ"], exec)) ||
+    (await bootTimeZone(udid, exec)) ||
+    HOST_TIME_ZONE
+  );
+}
+
+/**
+ * Apps launched afterwards use the zone; running apps and the status bar clock keep theirs.
+ * `host` is refused while a boot TZ remains or cannot be read, and the previous override is put back.
+ */
+export async function writeTimeZone(
+  udid: string,
+  zone: string,
+  exec: SimExec = runSimctl,
+): Promise<void> {
+  await withTimeZoneLock(udid, async () => {
+    if (zone !== HOST_TIME_ZONE) {
+      await launchctl(udid, ["setenv", "TZ", zone], exec);
+      return;
+    }
+    const previous = await launchctl(udid, ["getenv", "TZ"], exec);
+    if (previous) await launchctl(udid, ["unsetenv", "TZ"], exec);
+    let boot: string;
+    try {
+      boot = await bootTimeZone(udid, exec);
+    } catch (error) {
+      // A boot TZ may still apply, so `host` is not known to have taken effect.
+      if (previous) {
+        try {
+          await launchctl(udid, ["setenv", "TZ", previous], exec);
+        } catch {
+          throw new Error(
+            `Could not read the boot TZ, and could not put TZ=${previous} back. Set the zone again.`,
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    }
+    if (!boot) return;
+    if (previous) {
+      try {
+        await launchctl(udid, ["setenv", "TZ", previous], exec);
+      } catch (error) {
+        throw new Error(
+          `The simulator was booted with TZ=${boot}, and could not put TZ=${previous} back. ` +
+            "Set the zone again.",
+          { cause: error },
+        );
+      }
+    }
+    throw new UiInputError(
+      `The simulator was booted with TZ=${boot}, so it cannot follow the Mac's zone. ` +
+        "Reboot it without SIMCTL_CHILD_TZ, or set another zone.",
+    );
+  });
+}
+
 function toToggle(simctlValue: string): string {
   return simctlValue === "enabled" ? "on" : "off";
 }
@@ -351,6 +455,7 @@ export async function getUiOption(udid: string, option: string): Promise<string>
     return (await currentDeviceOptionState(udid))?.values[option] ?? spec.default ?? "off";
   }
   if (spec.via === "ax") return axRun(udid, "get", option);
+  if (spec.via === "tz") return readTimeZone(udid);
   // simctl's casing is inconsistent (`content_size` prints "Small" but
   // "large") — values are canonically lowercase everywhere here.
   const raw = (await simctlUi(udid, spec.via)).toLowerCase();
@@ -385,6 +490,10 @@ export async function setUiOption(
   }
   if (spec.via === "ax") {
     await axRun(udid, "set", option, value);
+    return;
+  }
+  if (spec.via === "tz") {
+    await writeTimeZone(udid, value);
     return;
   }
   await simctlUi(udid, spec.via, spec.toggle ? fromToggle(value) : value);
@@ -481,7 +590,9 @@ Simulator-wide UI options:
   show-borders         on | off
   reduce-transparency  on | off
   voiceover            on | off
-  hardware-keyboard    on | off`;
+  hardware-keyboard    on | off
+  time-zone            host | UTC | <IANA zone, e.g. Europe/Berlin>
+                       (apps launched afterwards; a reboot returns to the host zone)`;
 
 export async function uiSettings(args: string[]): Promise<void> {
   if (args.includes("-h") || args.includes("--help")) {
@@ -495,7 +606,11 @@ export async function uiSettings(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const udid = parsed.device ? resolveDevice(parsed.device) : findBootedDevice();
+  const udid = parsed.device
+    ? parsed.option === "time-zone"
+      ? await resolveBootedDeviceAsync(parsed.device)
+      : resolveDevice(parsed.device)
+    : findBootedDevice();
   if (!udid) {
     console.error("No booted simulator found. Boot one or pass -d <udid>.");
     process.exit(1);
