@@ -615,15 +615,18 @@ alone moves guest input to CoreDevice is not known [observed:
 
 When the services open, input moves to CoreDevice at once if no touch,
 two-finger gesture, scroll drag, or legacy key press is in progress. Otherwise
-the move waits for the next touch begin, scroll drag, or key press that starts
+the move waits for the next touch begin, Home swipe, scroll drag, or key press that starts
 with nothing in progress, so each one ends on the transport it started on. The
 move can change keyboard availability, because CoreDevice key encoding is
 optional. Touch and key calls therefore return keyboard availability from the
 same actor turn as the send, `NativeHid` updates `keyboardUnavailable`, and the
 session broadcasts the new config. A checked key fails when its call reports
 keyboard input unavailable. A move while input is idle is reported only with the
-next touch or key, so the first key after such a move can be dropped before the
-preview shows the keyboard warning. Setup writes the chosen transport to stderr
+next touch, or with the next key when keys were available before the move. So
+the first key after such a move can be dropped before the preview shows the
+keyboard warning. When keys were unavailable before the move, `NativeHid`
+rejects keys without calling native code, so keys stay rejected until the next
+touch reports the change. Setup writes the chosen transport to stderr
 without `SERVE_SIM_DEBUG_HID`, so `--quiet` stdout stays JSON [observed:
 `adoptPendingCoreDeviceHID`, `CoreDeviceHIDHandoff`, `SimHID.touch`,
 `SimHID.key`, `NativeHid`, `DeviceSession.createHid`;
