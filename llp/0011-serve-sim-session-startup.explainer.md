@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-11-10 (direct capability-module imports and host launch boundary)
+**Revised:** 2026-12-10 (orphan egress warmup); 2026-11-10 (direct capability-module imports and host launch boundary)
 **Related:** [LLP 0007](0007-serve-sim-capability-loader.explainer.md), [LLP 0005](0005-serve-sim-network-capture.explainer.md)
 
 ## Scope
@@ -385,8 +385,10 @@ state and before reporting its URL. Failure closes the listener and removes only
 its own session state; cleanup failures retain the original error
 [observed: `src/index.ts`, `src/egress.ts`, `egress-helper-ready` CLI fixture].
 
-Private one-shot adoption accepts only the egress capability's explicit policy
-flags. A resident request must match the prepared device. Compatibility checks
+Private one-shot adoption accepts explicit egress policy flags. An orphan that
+automatically enrolled one fresh Simulator also accepts an ordinary adoption,
+which verifies pass-through on that exact boot without publishing a policy.
+A resident request must match the prepared device. Compatibility checks
 run before claiming and again under the device lock after the claim. Required policy self-check precedes capture/video setup. The
 owner rechecks the same boot after setup, before opening the preview and replying.
 Failure consumes the claim without reporting success. A disconnect during compatibility

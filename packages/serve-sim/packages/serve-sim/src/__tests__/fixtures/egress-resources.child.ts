@@ -26,6 +26,7 @@ import * as config from "../../capabilities/runtime/config";
 import { readLaunchState, writeLaunchState } from "../../capabilities/runtime/state";
 import { releaseLaunchState } from "../../capabilities/runtime/manager";
 import { launchApp } from "../../launch-app";
+import type { SimulatorBootIdentity } from "../../capabilities/runtime/state";
 import { useTempStateDir, withShimsAsync } from "../helpers";
 
 const work = mkdtempSync(join(tmpdir(), "serve-sim-egress-resources-"));
@@ -807,6 +808,7 @@ async function ownerFixture(
     disconnectDuringPreflight(): Promise<void>;
   }) => Promise<void>,
   configure?: (verifyBoot?: () => Promise<void>) => Promise<void | (() => void)>,
+  defaultEgressBoot?: SimulatorBootIdentity,
 ) {
   const { resolve } = await import("node:path");
   const { adoptSession, bootSession, sessionEnvironment, sessionOwnerFile, startSessionOwner } =
@@ -832,6 +834,8 @@ async function ownerFixture(
       configured++;
       return configure?.(verifyBoot);
     },
+    undefined,
+    defaultEgressBoot,
   );
   writeServeSimState({ ...inProcessServeSimState(udid, 3200), token: "preview-token" });
   const directory = JSON.parse(readFileSync(sessionOwnerFile(3200), "utf8")).directory;
@@ -917,6 +921,92 @@ async function ownerFixture(
     owner.close();
   }
 }
+
+test.each([undefined, "block"] as const)(
+  "an automatically enrolled orphan adopts the same boot with policy %s",
+  async (policy) => {
+    const { requiredEgressStartup } = await import("../../egress");
+    const log = join(state.dir, "orphan-boot");
+    const boot = { pid: 5678, startedAt: "1720000000:42" };
+    await withShimsAsync({ xcrun: bootShim(log, "own", boot) }, async () => {
+      expect(
+        await requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true }),
+      ).toEqual(boot);
+    });
+    const guard = await checkResidentEgress(udid);
+    const page = guard.env.SERVE_SIM_EGRESS_POLICY_FILE;
+    const before = readFileSync(page);
+    await ownerFixture(
+      async ({ adopt, raw, configured, ownerFile }) => {
+        const replacement = { ...boot, startedAt: "1720000001:42" };
+        const launch = readLaunchState(udid)!;
+        writeLaunchState(udid, {
+          ...launch,
+          capabilities: {
+            ...launch.capabilities,
+            egressGuard: { ...guard, resident: { ...guard.resident, boot: replacement } },
+          },
+        });
+        writeFileSync(bootFile, JSON.stringify(replacement));
+        await expect(adopt(policy)).rejects.toThrow("boot changed");
+        expect(await raw(policy)).toEqual({ ok: false, error: "session_configuration_failed" });
+        expect(configured()).toBe(0);
+        expect(existsSync(ownerFile)).toBe(true);
+        writeLaunchState(udid, launch);
+        writeFileSync(bootFile, JSON.stringify(boot));
+        await adopt(policy);
+        expect(configured()).toBe(1);
+      },
+      async (verifyBoot) => {
+        expect(verifyBoot).toBeDefined();
+        await verifyResidentEgressPolicy(udid, policy ?? "passthrough");
+      },
+      boot,
+    );
+    expect((await checkResidentEgress(udid)).resident.boot).toEqual(boot);
+    if (!policy) expect(readFileSync(page)).toEqual(before);
+  },
+);
+
+test("plain adoption cannot relax an automatically enrolled boot once it is blocking", async () => {
+  const boot = { pid: 5678, startedAt: "1720000000:42" };
+  const log = join(state.dir, "orphan-blocked");
+  await withShimsAsync({ xcrun: bootShim(log, "own", boot) }, async () => {
+    await startResidentEgress(udid, "passthrough", () => {}, { onlyIfShutdown: true });
+  });
+  await publishResidentEgressPolicy(udid, "block");
+  const guard = await checkResidentEgress(udid);
+  const page = guard.env.SERVE_SIM_EGRESS_POLICY_FILE;
+  const before = readFileSync(page);
+  await ownerFixture(
+    async ({ adopt, configured }) => {
+      await expect(adopt()).rejects.toThrow("session_configuration_failed");
+      expect(configured()).toBe(0);
+    },
+    undefined,
+    boot,
+  );
+  expect(readFileSync(page)).toEqual(before);
+  await verifyResidentEgressPolicy(udid, "block");
+});
+
+test("automatic warmup skips an already running uninstrumented Simulator", async () => {
+  const { requiredEgressStartup } = await import("../../egress");
+  const log = join(state.dir, "orphan-already-booted");
+  writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+  await withShimsAsync({ xcrun: bootShim(log) }, async () => {
+    expect(await requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true })).toBe(
+      null,
+    );
+  });
+  expect(readLaunchState(udid)).toBeUndefined();
+  expect(
+    readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).args),
+  ).toEqual([["simctl", "list", "devices", "-j"]]);
+});
 
 for (const policy of ["block", "passthrough"] as const) {
   test(`private ${policy} adoption publishes and self-checks before configuration`, async () => {
@@ -1090,7 +1180,10 @@ function bootShim(
   return `#!/usr/bin/env node
 const fs=require('fs'),args=process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args,insert:process.env.SIMCTL_CHILD_DYLD_INSERT_LIBRARIES,config:process.env.SIMCTL_CHILD_SERVE_SIM_CAPABILITIES_CONFIG})+'\\n');
-if(args[1]==='boot') {
+if(args[1]==='list' && args[2]==='devices' && args[3]==='-j') {
+ const state = JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)})) ? "Booted" : "Shutdown";
+ console.log(JSON.stringify({devices:{fixture:[{udid:${JSON.stringify(udid)},state}]}}));
+} else if(args[1]==='boot') {
  if(${JSON.stringify(mode)}==='already-booted') {console.error('Unable to boot device in current state: Booted');process.exit(1);}
  fs.writeFileSync(${JSON.stringify(bootFile)},JSON.stringify(${JSON.stringify(started)}));
 } else if(args[1]==='bootstatus') {

@@ -14,6 +14,7 @@ import {
   reclaimResidentEgress,
   residentEgress,
   readResidentEgressPolicy,
+  verifyResidentEgressPolicy,
   type EgressPolicy,
 } from "./egress-resources";
 
@@ -78,16 +79,21 @@ export async function requiredEgressStartup(
   udid: string,
   policy: EgressPolicy | undefined,
   assertActive: () => void,
+  { defaultWarmup = false } = {},
 ): Promise<SimulatorBootIdentity | null> {
   assertActive();
-  if (policy === undefined) {
-    if (residentEgress(udid) && !(await reclaimResidentEgress(udid)))
-      throw new Error(
-        "Resident egress startup requires an explicit --enable egressGuard or --disable egressGuard choice.",
-      );
-    return null;
+  if (policy !== undefined) return startResidentEgress(udid, policy, assertActive);
+  if (defaultWarmup) {
+    const boot = await startResidentEgress(udid, "passthrough", assertActive, {
+      onlyIfShutdown: true,
+    });
+    if (boot) return boot;
   }
-  return startResidentEgress(udid, policy, assertActive);
+  if (residentEgress(udid) && !(await reclaimResidentEgress(udid)))
+    throw new Error(
+      "Resident egress startup requires an explicit --enable egressGuard or --disable egressGuard choice.",
+    );
+  return null;
 }
 
 /** Host stream helpers observe the existing boot; they never own a policy choice. */
@@ -119,19 +125,19 @@ async function compatibleEgressAdoption(
   udid: string,
   requested: unknown,
   ownerPid: number,
-): Promise<{ policy: EgressPolicy; guard: ResidentEgressRecord } | undefined> {
+  defaultEgressBoot?: SimulatorBootIdentity,
+): Promise<ResidentEgressRecord | undefined> {
   if (requested !== undefined && requested !== "block" && requested !== "passthrough")
     throw new Error("Invalid resident egress policy");
   const existing = residentEgress(udid);
-  if (requested === undefined && !existing) return undefined;
+  if (requested === undefined && !existing && !defaultEgressBoot) return undefined;
   if (!existing) throw new Error("No compatible resident egress enrollment; use a cold start");
-  if (requested === undefined)
+  if (requested === undefined && !defaultEgressBoot)
     throw new Error(
       "Resident adoption requires an explicit --enable egressGuard or --disable egressGuard choice",
     );
   assertEgressSessionOwner(udid, ownerPid);
-  const guard = await checkResidentEgress(udid);
-  return { policy: requested, guard };
+  return checkResidentEgress(udid, defaultEgressBoot);
 }
 
 /** Compatibility only; policy publication happens after the claim. */
@@ -140,6 +146,7 @@ export async function preflightEgressAdoption(
   requested: unknown,
   ownerPid: number,
   preparedDevice = udid,
+  defaultEgressBoot?: SimulatorBootIdentity,
 ): Promise<void> {
   udid = udid.toUpperCase();
   preparedDevice = preparedDevice.toUpperCase();
@@ -152,9 +159,12 @@ export async function preflightEgressAdoption(
     });
   }
   await withLaunchStateLock(udid, () => {
-    if (preparedDevice !== udid && (requested !== undefined || residentEgress(udid)))
+    if (
+      preparedDevice !== udid &&
+      (requested !== undefined || defaultEgressBoot || residentEgress(udid))
+    )
       throw new Error("Resident adoption requires the prepared Simulator; use a cold start");
-    return compatibleEgressAdoption(udid, requested, ownerPid);
+    return compatibleEgressAdoption(udid, requested, ownerPid, defaultEgressBoot);
   });
 }
 
@@ -162,21 +172,24 @@ export async function requiredEgressAdoption(
   udid: string,
   policy: EgressPolicy | undefined,
   signal: AbortSignal,
+  defaultEgressBoot?: SimulatorBootIdentity,
 ): Promise<SimulatorBootIdentity | undefined> {
   udid = udid.toUpperCase();
   try {
     return await withLaunchStateLock(udid, async () => {
       signal.throwIfAborted();
-      const requested = await compatibleEgressAdoption(udid, policy, process.pid);
+      const guard = await compatibleEgressAdoption(udid, policy, process.pid, defaultEgressBoot);
       signal.throwIfAborted();
-      if (requested === undefined) return;
-      await publishResidentEgressPolicyUnlocked(udid, requested.policy, requested.guard);
+      if (!guard) return;
+      if (policy === undefined) await verifyResidentEgressPolicy(udid, "passthrough", guard);
+      else await publishResidentEgressPolicyUnlocked(udid, policy, guard);
       signal.throwIfAborted();
-      return { ...requested.guard.resident.boot! };
+      return { ...guard.resident.boot! };
     });
   } catch (error) {
     // The private owner keeps its generic response; retain policy and cleanup causes for the operator.
-    if (policy !== undefined) console.error("[serve-sim] egress adoption failed", error);
+    if (policy !== undefined || defaultEgressBoot)
+      console.error("[serve-sim] egress adoption failed", error);
     throw error;
   }
 }
