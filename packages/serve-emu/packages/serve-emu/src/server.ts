@@ -400,6 +400,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const availableAvds = dependencies.listAvds ?? listAvds;
   const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
   const micInjectors = new MicInjectors();
+  const primeMicrophones =
+    !dependencies.openSession && !dependencies.openScrcpy && !dependencies.startScrcpy;
   const loadAccessibility =
     dependencies.loadAccessibility ??
     ((serial: string, signal: AbortSignal) => getAccessibilitySnapshot(serial, signal));
@@ -601,6 +603,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     );
     contextGrpcImageModes.set(context, grpcImageMode);
     contextEncoders.set(context, encoder);
+    if (primeMicrophones) micInjectors.prime(serial);
     return context;
   };
 
