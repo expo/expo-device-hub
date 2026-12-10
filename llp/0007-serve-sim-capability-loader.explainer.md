@@ -111,7 +111,12 @@ Here `capabilities/network-capture` means network capture. Native screen/video c
 streaming and recording are separate subsystems and stay outside this module
 [confirmed: Gabe Debes, 2026-11-10; observed: `src/capabilities/network-capture/runtime.ts`, `src/native.ts`].
 
-Camera can become a later sibling after these consumers establish the boundary.
+Camera's helper control and native asset lookup live in `capabilities/camera/`.
+The host uses the module entry point for helper operations. The helper reads
+state paths directly and asset lookup uses the shared source, bundle and compiled
+executable anchor. The Camera runtime composes those leaves. Its session ownership,
+feed and startup policy remain as documented in [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md)
+[observed: `src/capabilities/camera/`, `src/camera-runtime.ts`].
 Keychain stays outside this foundation. Do not add runtime controls or lifecycle
 features solely for a future consumer. If either existing consumer needs new lifecycle
 semantics, stop that extraction and identify the concrete behavior change first

@@ -5,19 +5,16 @@ import { findBootedDevice, resolveDevice } from "./device";
 import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime/manager";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { ensureStateDir } from "./state-paths";
-import {
-  cameraCapability,
-  locateCameraHelper,
-  buildCameraHelper,
-  shmNameForUdid,
-} from "./camera-runtime";
+import { cameraCapability, shmNameForUdid } from "./camera-runtime";
 import { detectMediaKind, resolveSourceArg, type ResolvedSource } from "./camera-media";
 import {
+  buildCameraHelper,
   isCameraHelperAlive as isHelperAlive,
+  locateCameraHelper,
   readCameraStatus,
   readCameraHelperPid,
   sendCameraHelperCommand as sendHelperCommand,
-} from "./camera-helper";
+} from "./capabilities/camera";
 
 export async function camera(args: string[], globalQuiet = false) {
   let deviceArg: string | undefined;

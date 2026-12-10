@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from "os";
 import { join } from "path";
 
-import { readCameraStatus } from "../camera-helper";
+import { readCameraStatus } from "../capabilities/camera/helper";
 import { cameraCapability, shmNameForUdid } from "../camera-runtime";
 import {
   applyDefaultCapabilities,

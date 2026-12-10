@@ -5,7 +5,7 @@ import { mkdirSync, rmSync } from "fs";
 import net from "net";
 import { dirname } from "path";
 
-import { cameraHelperSocketFile } from "../camera-helper";
+import { cameraHelperSocketFile } from "../capabilities/camera/helper";
 import * as device from "../device";
 import { clearEventLogForTests, readEventLog } from "../event-log";
 import * as hostActions from "../host-actions";

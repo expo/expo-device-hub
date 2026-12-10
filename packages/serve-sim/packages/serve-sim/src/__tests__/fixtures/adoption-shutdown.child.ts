@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { useTempStateDir } from "../helpers";
-import { cameraHelperPidFile } from "../../camera-helper";
+import { cameraHelperPidFile } from "../../capabilities/camera/helper";
 import { hasProcessExited } from "../../process-utils";
 import * as commands from "../../simctl";
 

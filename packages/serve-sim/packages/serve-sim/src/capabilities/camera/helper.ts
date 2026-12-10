@@ -1,8 +1,8 @@
 import { createHash } from "crypto";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { isProcessAlive } from "./process-utils";
-import { stateDir } from "./state";
+import { isProcessAlive } from "../../process-utils";
+import { stateDir } from "../../state-paths";
 
 export function cameraStateDir(): string {
   return join(stateDir(), "simcam");
