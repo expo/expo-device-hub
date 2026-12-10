@@ -28,6 +28,8 @@ import type {
   LocationResponse,
   NightMode,
   NightModeStatus,
+  NetworkBandwidthRequest,
+  NetworkBandwidthStatus,
   NetworkStatus,
   OrientationMode,
   OrientationStatus,
@@ -77,6 +79,8 @@ export type ApiDependencies = {
   setFontScale: (scale: number) => Promise<FontScaleStatus>;
   getNetwork: () => Promise<NetworkStatus>;
   setNetwork: (enabled: boolean) => Promise<NetworkStatus>;
+  getNetworkBandwidth: () => Promise<NetworkBandwidthStatus>;
+  setNetworkBandwidth: (options: NetworkBandwidthRequest) => Promise<NetworkBandwidthStatus>;
   getReduceMotion: () => Promise<ReduceMotionStatus>;
   setReduceMotion: (enabled: boolean) => Promise<ReduceMotionStatus>;
   getHighTextContrast: () => Promise<HighTextContrastStatus>;

@@ -8,6 +8,7 @@ import {
   parseDisplayDensityScale,
   parseFoldRequest,
   parseFontScale,
+  parseNetworkBandwidthRequest,
   parseStreamModeRequest,
 } from "../../shared/api-contracts.ts";
 import { parseStreamEncoderSettingsPatch } from "../../stream-settings.ts";
@@ -210,6 +211,29 @@ export function deviceRoutes(): ContractApiRoute<ApiDependencies>[] {
         return Response.json({
           ok: true,
           network: await downstream("set network state", () => deps.setNetwork(enabled)),
+        });
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/network/bandwidth",
+      handler: async ({ deps }) =>
+        Response.json({
+          ok: true,
+          bandwidth: await downstream("read network bandwidth", deps.getNetworkBandwidth),
+        }),
+    },
+    {
+      method: "POST",
+      path: "/api/network/bandwidth",
+      handler: async ({ request, deps }) => {
+        const body = await readObject(request, "network bandwidth payload");
+        const parsed = parseInput(() => parseNetworkBandwidthRequest(body));
+        return Response.json({
+          ok: true,
+          bandwidth: await downstream("set network bandwidth", () =>
+            deps.setNetworkBandwidth(parsed),
+          ),
         });
       },
     },

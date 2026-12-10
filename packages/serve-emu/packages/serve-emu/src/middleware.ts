@@ -7,6 +7,7 @@ import {
   getDisplayDensity,
   getFontScale,
   getHighTextContrast,
+  getNetworkBandwidth,
   getNetworkStatus,
   getNightMode,
   getReduceMotion,
@@ -19,6 +20,7 @@ import {
   setDisplayDensity,
   setFontScale,
   setHighTextContrast,
+  setNetworkBandwidth,
   setNetworkEnabled,
   setNightMode,
   setReduceMotion,
@@ -174,6 +176,7 @@ import {
   parseDisplayDensityScale,
   parseFoldRequest,
   parseFontScale,
+  parseNetworkBandwidthRequest,
   parseStreamModeRequest,
   type GrpcImageMode,
   type GrpcEncoder,
@@ -1552,6 +1555,35 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
           return Response.json({
             ok: true,
             network: await setNetworkEnabled(opts.serial, enabled),
+          });
+        } catch (err) {
+          return middlewareRequestFailure(err);
+        }
+      }
+      return middlewareFailure("method_not_allowed", 405);
+    }
+
+    if (url.pathname === "/api/network/bandwidth") {
+      if (req.method === "GET") {
+        try {
+          return Response.json({ ok: true, bandwidth: await getNetworkBandwidth(opts.serial) });
+        } catch (err) {
+          return middlewareRequestFailure(err);
+        }
+      }
+      if (req.method === "POST") {
+        if (!isAllowedBrowserOrigin(req, opts)) {
+          return middlewareFailure("forbidden_origin", 403);
+        }
+        try {
+          const payload = await readJsonBody(req);
+          if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+            throw new Error("network bandwidth payload must be an object");
+          }
+          const parsed = parseNetworkBandwidthRequest(payload as Record<string, unknown>);
+          return Response.json({
+            ok: true,
+            bandwidth: await setNetworkBandwidth(opts.serial, parsed),
           });
         } catch (err) {
           return middlewareRequestFailure(err);

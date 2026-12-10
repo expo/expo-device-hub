@@ -19,6 +19,7 @@ import {
   getDisplayDensity,
   getFontScale,
   getHighTextContrast,
+  getNetworkBandwidth,
   getNetworkStatus,
   getNightMode,
   getReduceMotion,
@@ -30,6 +31,7 @@ import {
   setDisplayDensity,
   setFontScale,
   setHighTextContrast,
+  setNetworkBandwidth,
   setNetworkEnabled,
   setNightMode,
   setReduceMotion,
@@ -159,6 +161,7 @@ import {
   parseDisplayDensityScale,
   parseFoldRequest,
   parseFontScale,
+  parseNetworkBandwidthRequest,
   parseStreamModeRequest,
   STREAM_MODES,
   type GrpcImageMode,
@@ -2320,6 +2323,39 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
               ok: true,
               network: await runForContext(requestContext, (context) =>
                 setNetworkEnabled(context.serial, enabled),
+              ),
+            });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+        return new Response("method not allowed", { status: 405 });
+      }
+
+      if (url.pathname === "/api/network/bandwidth") {
+        if (req.method === "GET") {
+          try {
+            return Response.json({
+              ok: true,
+              bandwidth: await runForContext(requestContext, (context) =>
+                getNetworkBandwidth(context.serial),
+              ),
+            });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+        if (req.method === "POST") {
+          try {
+            const payload = await readJsonBody(req, MAX_JSON_BODY_BYTES, requestContext);
+            if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+              throw new Error("network bandwidth payload must be an object");
+            }
+            const parsed = parseNetworkBandwidthRequest(payload as Record<string, unknown>);
+            return Response.json({
+              ok: true,
+              bandwidth: await runForContext(requestContext, (context) =>
+                setNetworkBandwidth(context.serial, parsed),
               ),
             });
           } catch (err) {
