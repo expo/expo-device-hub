@@ -660,7 +660,8 @@ export class MicInjector {
             if (!signal.aborted) {
               this.#abort.abort(new Error("emulator boot changed"));
               this.#streamAbort.abort(new Error("emulator boot changed"));
-              this.#source = null;
+              this.#replaceSource(null, "disposed");
+              this.#recording = false;
               this.#state = "idle";
             }
             return;
@@ -1003,10 +1004,14 @@ export class MicInjectors {
     return ++this.#nextSeq;
   }
 
+  /** True when a disposal of `serial` or all injectors occurred after `operationId` began. */
+  isOperationDisposed(serial: string, operationId: number): boolean {
+    return operationId < this.#disposedAllSeq || operationId < (this.#disposedSeq.get(serial) ?? 0);
+  }
+
   /** True when neither a disposal nor a newer committed operation has superseded `operationId`. */
   isOperationCurrent(serial: string, operationId: number): boolean {
-    if (operationId < this.#disposedAllSeq) return false;
-    if (operationId < (this.#disposedSeq.get(serial) ?? 0)) return false;
+    if (this.isOperationDisposed(serial, operationId)) return false;
     if (operationId < (this.#committedSeq.get(serial) ?? 0)) return false;
     return true;
   }

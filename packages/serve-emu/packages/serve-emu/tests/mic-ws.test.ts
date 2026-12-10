@@ -547,6 +547,208 @@ describe("router.attachMicrophoneWebSocket", () => {
       await router2.stopAll();
     }
 
+    // 2b. Early {"type":"stop"} during device lookup must NOT replace an already loaded clip.
+    {
+      let resolveForClip!: (list: Device[]) => void;
+      let calls = 0;
+      const clipInjectors = new MicInjectors(
+        (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      );
+      const routerClip = createRouter(
+        {},
+        {
+          micInjectors: clipInjectors,
+          listDevices: () => {
+            calls++;
+            if (calls === 1) return Promise.resolve(singleEmulator);
+            return new Promise<Device[]>((resolve) => {
+              resolveForClip = resolve;
+            });
+          },
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const loaded = await routerClip.handleRequest(
+        new Request("http://router.test/api/microphone/audio?label=keep&loop=false", {
+          method: "POST",
+          body: new Uint8Array(wav()),
+        }),
+      );
+      expect(loaded!.status).toBe(200);
+      const cancelling = fakeMicSocket();
+      const pending = routerClip.attachMicrophoneWebSocket(cancelling.socket, {
+        request: upgrade(),
+      });
+      cancelling.text(JSON.stringify({ type: "stop" }));
+      resolveForClip(singleEmulator);
+      await pending;
+      expect(cancelling.closed).toEqual({ code: 1000, reason: "stopped" });
+      expect(clipInjectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "keep" });
+      await routerClip.stopAll();
+    }
+
+    // 2c. disposeMicrophone(serial) while lookup is pending invalidates the pending socket even
+    //     when no injector existed yet.
+    {
+      let resolveForDispose!: (list: Device[]) => void;
+      const disposeInjectors = new MicInjectors(
+        (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      );
+      const routerDispose = createRouter(
+        {},
+        {
+          micInjectors: disposeInjectors,
+          listDevices: () =>
+            new Promise<Device[]>((resolve) => {
+              resolveForDispose = resolve;
+            }),
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const late = fakeMicSocket();
+      const pending = routerDispose.attachMicrophoneWebSocket(late.socket, { request: upgrade() });
+      await routerDispose.disposeMicrophone(SERIAL);
+      resolveForDispose(singleEmulator);
+      await pending;
+      expect(late.closed).toEqual({ code: 1001, reason: "shutdown" });
+      expect(disposeInjectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
+      });
+      await routerDispose.stopAll();
+    }
+
+    // 2d. Source ordering across async lookups: a slower older socket cannot replace a newer
+    //     socket or override a newer HTTP DELETE.
+    {
+      let releaseFirst!: (list: Device[]) => void;
+      let calls = 0;
+      const orderInjectors = new MicInjectors(
+        (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      );
+      const routerOrder = createRouter(
+        {},
+        {
+          micInjectors: orderInjectors,
+          listDevices: () => {
+            calls++;
+            if (calls === 1) {
+              return new Promise<Device[]>((resolve) => {
+                releaseFirst = resolve;
+              });
+            }
+            return Promise.resolve(singleEmulator);
+          },
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const slowFirst = fakeMicSocket();
+      const pendingFirst = routerOrder.attachMicrophoneWebSocket(slowFirst.socket, {
+        request: upgrade("?label=first"),
+      });
+      const fastSecond = fakeMicSocket();
+      await routerOrder.attachMicrophoneWebSocket(fastSecond.socket, {
+        request: upgrade("?label=second"),
+      });
+      releaseFirst(singleEmulator);
+      await pendingFirst;
+      expect(slowFirst.closed).toEqual({ code: 1000, reason: "replaced" });
+      expect(fastSecond.closed).toBeNull();
+      expect(orderInjectors.status(SERIAL).source).toMatchObject({
+        kind: "stream",
+        label: "second",
+      });
+
+      // Now test delayed socket vs HTTP DELETE.
+      let releaseThird!: (list: Device[]) => void;
+      const prevCalls = calls;
+      const slowThird = fakeMicSocket();
+      // Next lookup (calls === prevCalls + 1) stalls, while DELETE runs immediately on explicit device.
+      const orderInjectors2 = new MicInjectors(
+        (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      );
+      let lookupCount = 0;
+      const routerDel = createRouter(
+        {},
+        {
+          micInjectors: orderInjectors2,
+          listDevices: () => {
+            lookupCount++;
+            if (lookupCount === 1) {
+              return new Promise<Device[]>((resolve) => {
+                releaseThird = resolve;
+              });
+            }
+            return Promise.resolve(singleEmulator);
+          },
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const pendingThird = routerDel.attachMicrophoneWebSocket(slowThird.socket, {
+        request: upgrade("?label=third"),
+      });
+      const del = await routerDel.handleRequest(
+        new Request(`http://router.test/api/microphone/audio?device=${SERIAL}`, {
+          method: "DELETE",
+        }),
+      );
+      expect(del!.status).toBe(200);
+      releaseThird(singleEmulator);
+      await pendingThird;
+      expect(slowThird.closed).toEqual({ code: 1000, reason: "replaced" });
+      expect(orderInjectors2.status(SERIAL).source).toEqual({ kind: "silence" });
+      expect(prevCalls).toBeGreaterThan(0);
+      await routerDel.stopAll();
+      await routerOrder.stopAll();
+    }
+
+    // 2e. Live socket closes when the emulator goes offline or changes boot, so it cannot stream
+    //     into a new emulator on the same serial.
+    {
+      let bootId: string | null = "pid_100.ini:1000:8554";
+      let onlineDevices: Device[] = singleEmulator;
+      const bootInjectors: MicInjectors = new MicInjectors({
+        create: (serial) =>
+          new MicInjector(serial, {
+            isRecording: async () => false,
+            verifyBoot: () => bootInjectors.verifyBoot(serial),
+          }),
+        readBootId: () => bootId,
+      });
+      const routerBoot = createRouter(
+        {},
+        {
+          micInjectors: bootInjectors,
+          listDevices: async () => onlineDevices,
+          listAllDevices: async () => onlineDevices,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const live = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(live.socket, { request: upgrade("?label=boot1") });
+      expect(live.closed).toBeNull();
+
+      // Emulator disappears and router observes it offline -> live socket closes immediately.
+      onlineDevices = [];
+      bootId = null;
+      await routerBoot.handleRequest(new Request("http://router.test/api/devices"));
+      expect(live.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+      expect(live.closed).toEqual({ code: 1001, reason: "shutdown" });
+
+      // A new boot returns on the same serial: old socket stays closed and injector is idle.
+      onlineDevices = singleEmulator;
+      bootId = "pid_200.ini:2000:8554";
+      expect(bootInjectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
+      });
+      await routerBoot.stopAll();
+    }
+
     // 3. stopAll() while resolveSerial is pending refuses with 1001 and creates no injector.
     let resolveForStop!: (list: Device[]) => void;
     const stopInjectors = new MicInjectors();
@@ -946,12 +1148,30 @@ describe("standalone server /ws/microphone", () => {
     }
   });
 
-  test("rejects microphone uploads and sockets when video is terminal and emulator went offline", async () => {
+  test("rejects microphone uploads and sockets when video is terminal and emulator went offline, but allows DELETE", async () => {
     const { started, recorder, base, failVideo, setOnline } = await standalone();
     try {
+      // Load a looping clip before the emulator disconnects.
+      const loaded = await fetch(
+        `http://${base}/api/microphone/audio?token=${TOKEN}&loop=true&label=before-offline`,
+        { method: "POST", body: wav() },
+      );
+      expect(loaded.status).toBe(200);
+      expect(recorder.injectors.status(SERIAL).source).toMatchObject({
+        kind: "audio",
+        label: "before-offline",
+      });
+
       // Simulate the emulator closing outside serve-emu: capture ends and ADB no longer lists it.
       setOnline(false);
       failVideo("emulator window closed");
+
+      // DELETE clears local microphone state even while the emulator is offline.
+      const cleared = await fetch(`http://${base}/api/microphone/audio?token=${TOKEN}`, {
+        method: "DELETE",
+      });
+      expect(cleared.status).toBe(200);
+      expect(recorder.injectors.status(SERIAL).source).toEqual({ kind: "silence" });
 
       const upload = await fetch(
         `http://${base}/api/microphone/audio?token=${TOKEN}&loop=true&label=stale`,
@@ -960,10 +1180,7 @@ describe("standalone server /ws/microphone", () => {
       expect(upload.status).toBe(409);
       expect(((await upload.json()) as { error: string }).error).toContain("not connected");
       // No audio clip was queued onto the disconnected serial.
-      expect(recorder.injectors.status(SERIAL)).toMatchObject({
-        stream: "idle",
-        source: { kind: "silence" },
-      });
+      expect(recorder.injectors.status(SERIAL).source).toEqual({ kind: "silence" });
 
       const wsUpgrade = await fetch(`http://${base}/ws/microphone?token=${TOKEN}`);
       expect(wsUpgrade.status).toBe(409);

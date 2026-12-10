@@ -290,6 +290,7 @@ type StreamWsData = {
 type MicrophoneWsData = {
   kind: "microphone";
   serial: string;
+  operationId: number;
   sampleRate: number;
   label: string;
   handlers?: BunMicSocketHandlers;
@@ -2930,7 +2931,10 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       });
       if (cameraResponse) return cameraResponse;
 
-      const assertMicrophoneAvailable = async (context: DeviceContext): Promise<void> => {
+      const assertMicrophoneAvailable = async (
+        context: DeviceContext,
+        options: { requireOnline?: boolean } = {},
+      ): Promise<void> => {
         const checkPublished = () => {
           if (stopRequested) throw new SessionChangedError(context.generation, null);
           // Video capture errors abort `context.signal` without changing the selected emulator,
@@ -2942,8 +2946,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         };
         checkPublished();
         // When video capture is terminal, verify the emulator is still online before accepting a
-        // new socket or committing a mutation so an externally closed emulator cannot queue audio.
-        if (context.signal.aborted) {
+        // new socket or playback mutation so an externally closed emulator cannot queue audio.
+        // DELETE only clears local state, so allow it even while the emulator is offline.
+        if ((options.requireOnline ?? true) && context.signal.aborted) {
           const devices = await listDevices();
           checkPublished();
           const online = devices.some(
@@ -2959,7 +2964,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         serial: requestContext.serial,
         injectors: micInjectors,
         operationId: micInjectors.beginOperation(),
-        beforeMutation: () => assertMicrophoneAvailable(requestContext),
+        beforeMutation: () =>
+          assertMicrophoneAvailable(requestContext, { requireOnline: req.method !== "DELETE" }),
         errorResponse: (err) => errorResponse(err, 500),
       });
       if (microphoneResponse) return microphoneResponse;
@@ -2967,15 +2973,17 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       // The microphone outlives a stream session, so this socket does not need one to stream.
       if (url.pathname === "/ws/microphone") {
         let options: { sampleRate: number; label: string };
+        const operationId = micInjectors.beginOperation();
         try {
           options = parseMicSocketOptions(url.searchParams);
           assertMicrophoneSupported(requestContext.serial);
+          await micInjectors.syncBoot(requestContext.serial);
           await assertMicrophoneAvailable(requestContext);
         } catch (err) {
           return errorResponse(err);
         }
         const ok = srv.upgrade(req, {
-          data: { kind: "microphone", serial: requestContext.serial, ...options },
+          data: { kind: "microphone", serial: requestContext.serial, operationId, ...options },
         });
         if (ok) return undefined as unknown as Response;
         return new Response("upgrade failed", { status: 400 });
@@ -3024,7 +3032,14 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
             ws.close(1001, "shutdown");
             return;
           }
-          const { serial, sampleRate, label } = ws.data;
+          const { serial, operationId, sampleRate, label } = ws.data;
+          if (!micInjectors.commitOperation(serial, operationId)) {
+            ws.close(
+              micInjectors.isOperationDisposed(serial, operationId) ? 1001 : 1000,
+              micInjectors.isOperationDisposed(serial, operationId) ? "shutdown" : "replaced",
+            );
+            return;
+          }
           attachMicSocket(fromBunMicSocket(ws as ServerWebSocket<MicrophoneWsData>), {
             injectors: micInjectors,
             serial,
