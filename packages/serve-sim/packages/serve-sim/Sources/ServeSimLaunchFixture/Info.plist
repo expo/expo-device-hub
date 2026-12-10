@@ -12,6 +12,8 @@
   <string>6.0</string>
   <key>NSCameraUsageDescription</key>
   <string>Shows the simulated camera feed.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Tests audio input alongside the simulated camera feed.</string>
   <key>CFBundleName</key>
   <string>ServeSimLaunchFixture</string>
   <key>CFBundlePackageType</key>

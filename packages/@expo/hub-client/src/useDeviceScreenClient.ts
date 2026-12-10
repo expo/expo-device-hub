@@ -4,6 +4,7 @@ import type { DeviceClient, DeviceScreenClient } from "./types";
 /** The screen inputs of a client. The 3D screen's client builds on the same selection. */
 export function selectDeviceScreenClient(client: DeviceClient): DeviceScreenClient {
   const {
+    playback,
     videoKind,
     attachVideo,
     sendTouch,
@@ -21,6 +22,7 @@ export function selectDeviceScreenClient(client: DeviceClient): DeviceScreenClie
     inputError,
   } = client;
   return {
+    playback,
     videoKind,
     attachVideo,
     sendTouch,

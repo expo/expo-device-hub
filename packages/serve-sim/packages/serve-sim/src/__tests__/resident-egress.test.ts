@@ -26,7 +26,7 @@ function enrollment(): RecordedCapability {
     scope: "allProcesses",
     loadPhase: "startup",
     bundleId: null,
-    ownerPid: null,
+    ownerPids: [],
     resident: { boot: { pid: 123, startedAt: "1720000000:123456" }, warmupPolicy: "passthrough" },
   };
 }

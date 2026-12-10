@@ -1,6 +1,6 @@
 {
   "name": "@expo/serve-sim",
-  "version": "0.14.7",
+  "version": "0.15.0",
   "homepage": "https://github.com/expo/expo-device-hub/tree/main/packages/serve-sim/packages/serve-sim",
   "bugs": {
     "url": "https://github.com/expo/expo-device-hub/issues"
@@ -48,6 +48,7 @@
     "src/ax-shared.ts",
     "src/ax.ts",
     "src/camera-helper.ts",
+    "src/process-utils.ts",
     "src/connect-to-fetch.ts",
     "src/middleware.ts",
     "src/single-device.ts",
@@ -123,6 +124,7 @@
     "bun-plugin-tailwind": "^0.1.2",
     "commander": "^14.0.1",
     "debug": "^4.4.3",
+    "happy-dom": "^20.14.5",
     "lucide-react": "^1.20.0",
     "node-swift": "1.5.1",
     "oxlint": "1.63.0",

@@ -1,7 +1,9 @@
+import type { DisplayRotation } from "./adb.ts";
 import { openAimVideo, type AimVideoSession } from "./aim-video.ts";
 import { ControlInputQueue } from "./control-input-queue.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import type { GrpcRecordingOutput } from "./grpc-recording-encoder.ts";
+import { startGpuCaptureSession } from "./gpu-session.ts";
 import { startGrpcSession } from "./grpc-session.ts";
 import { H264StartupGate } from "./h264-readiness.ts";
 import {
@@ -12,6 +14,7 @@ import {
   type VideoPacket,
 } from "./scrcpy.ts";
 import type {
+  ExperimentalGpuCaptureDiagnostics,
   GrpcCaptureDiagnostics,
   GrpcEncoder,
   GrpcImageMode,
@@ -26,7 +29,11 @@ const MAX_SCRCPY_STARTUP_BYTES = 64 * 1024 * 1024;
 const STARTUP_READY: unique symbol = Symbol("scrcpy-startup-ready");
 const NEVER_ABORTED = new AbortController().signal;
 
-export type { GrpcCaptureDiagnostics, RollingTimingSummary } from "./shared/api-contracts.ts";
+export type {
+  ExperimentalGpuCaptureDiagnostics,
+  GrpcCaptureDiagnostics,
+  RollingTimingSummary,
+} from "./shared/api-contracts.ts";
 
 export type StreamFailure = {
   message: string;
@@ -37,6 +44,8 @@ export type StreamFailure = {
 export type StreamMeta = ScrcpySession["meta"];
 
 export type EmuSessionDiagnostics = {
+  /** Present only when an expo-emulator-capture agent supplies the video. */
+  experimentalGpuCapture?: ExperimentalGpuCaptureDiagnostics;
   /** Present only for the grpc-screenshot capture implementation. */
   grpcCapture?: GrpcCaptureDiagnostics;
 };
@@ -53,6 +62,11 @@ export type EmuSession = {
   readonly controls: ControlInputQueue;
   /** Optional source-specific live diagnostics, sampled without mutating capture. */
   readonly diagnostics?: () => EmuSessionDiagnostics;
+  /**
+   * The device's display may have changed (for example, the router rotated it). A source that
+   * follows the display reads it again now instead of at its next poll.
+   */
+  displayChanged?(): void;
   /** Present only on the scrcpy adapter during the server migration. */
   readonly rawScrcpy?: ScrcpySession;
   /**
@@ -74,13 +88,20 @@ export type StartEmuSessionOptions = StartOpts & {
   grpcImageMode: GrpcImageMode;
   /** Host H.264 encoder used only for gRPC capture; defaults to software. */
   encoder?: GrpcEncoder;
-  /** scrcpy and AIM captures use scrcpy input. */
+  /** Only the gRPC capture source can select an input source other than scrcpy. */
   inputSource: InputSource;
   /**
    * A foldable's recording on a fixed canvas. Only gRPC capture encodes it; scrcpy capture
    * ignores it, and the recording then takes the viewers' packets.
    */
   recording?: GrpcRecordingOutput;
+  /**
+   * For `emulator-capture`: the expo-emulator-capture agent socket of this emulator.
+   * Only the middleware sets it; see `emulatorCaptureSocketFor` there.
+   */
+  emulatorCaptureSocket?: string;
+  /** For `emulator-capture`: reads Android's display rotation, so the agent can turn frames. */
+  readDisplayRotation?: (signal: AbortSignal) => Promise<DisplayRotation>;
 };
 
 export async function startEmuSession(
@@ -88,6 +109,13 @@ export async function startEmuSession(
   dependencies: { waitForBoot?: typeof waitForDeviceBoot } = {},
 ): Promise<EmuSession> {
   const waitForBoot = dependencies.waitForBoot ?? waitForDeviceBoot;
+  // @ref LLP 0031#integration — only the middleware passes the socket; the agent serves one consumer
+  if (options.mode === "emulator-capture") {
+    if (!options.emulatorCaptureSocket) {
+      throw new Error(`emulator capture has no agent socket for ${options.serial}`);
+    }
+    return startGpuCaptureSession(options, options.emulatorCaptureSocket);
+  }
   if (options.mode === "grpc-screenshot") {
     if (!isEmulatorSerial(options.serial)) {
       throw new Error(

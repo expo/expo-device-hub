@@ -9,6 +9,7 @@ import {
 const ANDROID_STREAM_SOURCES = [
   "scrcpy",
   "grpc-screenshot",
+  "emulator-capture",
   "aim",
 ] as const satisfies readonly DeviceStreamSource[];
 
@@ -63,7 +64,8 @@ export function parseAndroidStreamSource(value: unknown): DeviceStreamSourceStat
     candidate.availableEncoders === undefined ? ["software"] : candidate.availableEncoders;
   if (
     candidate.ok !== true ||
-    !isAndroidStreamSource(candidate.mode) ||
+    typeof candidate.mode !== "string" ||
+    !candidate.mode.trim() ||
     !isGrpcImageMode(candidate.grpcImageMode) ||
     !isGrpcEncoder(encoder) ||
     !isInputSource(candidate.inputSource)
@@ -94,12 +96,13 @@ export function parseAndroidStreamSource(value: unknown): DeviceStreamSourceStat
   if (
     !Array.isArray(candidate.availableModes) ||
     candidate.availableModes.length === 0 ||
-    !candidate.availableModes.every(isAndroidStreamSource) ||
+    !candidate.availableModes.every((mode) => typeof mode === "string" && mode.trim()) ||
     new Set(candidate.availableModes).size !== candidate.availableModes.length ||
     !candidate.availableModes.includes(candidate.mode)
   ) {
     return null;
   }
+  const unavailableModes = parseUnavailableModes(candidate.unavailableModes);
   if (
     typeof candidate.sessionGeneration !== "number" ||
     !Number.isInteger(candidate.sessionGeneration) ||
@@ -108,7 +111,7 @@ export function parseAndroidStreamSource(value: unknown): DeviceStreamSourceStat
     return null;
   }
   return {
-    mode: candidate.mode,
+    mode: isAndroidStreamSource(candidate.mode) ? candidate.mode : "unknown",
     ...(typeof candidate.repeatFrameMs === "number" &&
     Number.isFinite(candidate.repeatFrameMs) &&
     candidate.repeatFrameMs >= 0
@@ -123,7 +126,46 @@ export function parseAndroidStreamSource(value: unknown): DeviceStreamSourceStat
       : {}),
     inputSource: candidate.inputSource,
     availableInputSources: candidate.availableInputSources,
-    availableModes: candidate.availableModes,
+    availableModes: candidate.availableModes.filter(isAndroidStreamSource),
+    ...(unavailableModes ? { unavailableModes } : {}),
     sessionGeneration: candidate.sessionGeneration,
   };
+}
+
+/**
+ * Whether two statuses show the same thing, so a poll can keep the current object and skip a
+ * render. Every field that the UI shows counts, the unavailable reasons included.
+ */
+export function sameAndroidStreamSource(
+  current: DeviceStreamSourceStatus | null,
+  next: DeviceStreamSourceStatus,
+): boolean {
+  return (
+    current?.mode === next.mode &&
+    current.repeatFrameMs === next.repeatFrameMs &&
+    current.grpcImageMode === next.grpcImageMode &&
+    current.encoder === next.encoder &&
+    current.encoderName === next.encoderName &&
+    current.availableEncoders.join() === next.availableEncoders.join() &&
+    current.hardwareEncoderError === next.hardwareEncoderError &&
+    current.inputSource === next.inputSource &&
+    current.sessionGeneration === next.sessionGeneration &&
+    current.availableModes.join() === next.availableModes.join() &&
+    current.availableInputSources.join() === next.availableInputSources.join() &&
+    JSON.stringify(current.unavailableModes ?? {}) === JSON.stringify(next.unavailableModes ?? {})
+  );
+}
+
+/** Reasons per source; a malformed or unknown entry is dropped, not the whole status. */
+function parseUnavailableModes(
+  value: unknown,
+): Partial<Record<DeviceStreamSource, string>> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const reasons: Partial<Record<DeviceStreamSource, string>> = {};
+  for (const [mode, reason] of Object.entries(value)) {
+    if (isAndroidStreamSource(mode) && typeof reason === "string" && reason.trim()) {
+      reasons[mode] = reason.trim();
+    }
+  }
+  return Object.keys(reasons).length ? reasons : undefined;
 }

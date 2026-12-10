@@ -28,6 +28,10 @@ const OPTION_COPY = {
     label: "gRPC screenshot",
     description: "Emulator host capture",
   },
+  "emulator-capture": {
+    label: "Emulator capture",
+    description: "Capture agent inside the emulator",
+  },
 } satisfies Record<
   StreamMode,
   {
@@ -435,33 +439,42 @@ export function StreamModePanel() {
       >
         <legend className="visually-hidden">Stream source</legend>
         <div className="stream-mode-options">
-          {OPTIONS.filter((option) => option.mode !== "aim" || availableModes.includes("aim")).map(
-            (option) => {
-              const disabled =
-                busy ||
-                deviceSession.transitioning ||
-                !selectionReady ||
-                !availableModes.includes(option.mode);
-              return (
-                <label className="stream-mode-option" key={option.mode}>
-                  <input
-                    type="radio"
-                    name="stream-mode"
-                    value={option.mode}
-                    checked={displayedMode === option.mode}
-                    disabled={disabled}
-                    onChange={() => {
-                      if (loaded) void apply(option.mode, loaded.grpcImageMode, loaded.encoder);
-                    }}
-                  />
-                  <span>
-                    <strong>{option.label}</strong>
-                    <small>{option.description}</small>
-                  </span>
-                </label>
-              );
-            },
-          )}
+          {OPTIONS.filter(
+            // Only a host that knows about the capture agent reports this mode at all.
+            (option) =>
+              (option.mode !== "emulator-capture" && option.mode !== "aim") ||
+              availableModes.includes(option.mode) ||
+              loaded?.unavailableModes?.[option.mode] !== undefined,
+          ).map((option) => {
+            const unavailableReason = loaded?.unavailableModes?.[option.mode];
+            const disabled =
+              busy ||
+              deviceSession.transitioning ||
+              !selectionReady ||
+              !availableModes.includes(option.mode);
+            return (
+              <label className="stream-mode-option" key={option.mode}>
+                <input
+                  type="radio"
+                  name="stream-mode"
+                  value={option.mode}
+                  checked={displayedMode === option.mode}
+                  disabled={disabled}
+                  onChange={() => {
+                    if (loaded) void apply(option.mode, loaded.grpcImageMode, loaded.encoder);
+                  }}
+                />
+                <span>
+                  <strong>{option.label}</strong>
+                  <small>
+                    {!availableModes.includes(option.mode) && unavailableReason
+                      ? unavailableReason
+                      : option.description}
+                  </small>
+                </span>
+              </label>
+            );
+          })}
         </div>
       </fieldset>
       {grpcSelected && loaded ? (

@@ -370,6 +370,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   if (requestedDefaultStreamMode === "aim" && opts.aimVideo?.serial !== opts.serial) {
     throw new Error("AIM capture requires a video socket configured for this Android device");
   }
+  if (requestedDefaultStreamMode === "emulator-capture") {
+    throw new Error("emulator-capture is available only through the Device Hub middleware");
+  }
   const defaultStreamMode = requestedDefaultStreamMode;
   const requestedDefaultGrpcImageMode: unknown = opts.grpcImageMode ?? DEFAULT_GRPC_IMAGE_MODE;
   if (!isGrpcImageMode(requestedDefaultGrpcImageMode)) {
@@ -1578,7 +1581,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       context.stream.mode === "grpc-screenshot"
         ? [...INPUT_SOURCES]
         : (["scrcpy"] satisfies InputSource[]),
-    availableModes: availableStreamModesForSerial(context.serial, opts.aimVideo?.serial),
+    availableModes: availableStreamModesForSerial(context.serial, {
+      aimSerial: opts.aimVideo?.serial,
+    }),
     sessionGeneration: context.generation,
   });
 
@@ -1633,7 +1638,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       throw new SessionChangedError(expected.generation, active.generation);
     }
     const requestedSerial = active.serial;
-    if (!availableStreamModesForSerial(active.serial, opts.aimVideo?.serial).includes(mode)) {
+    if (
+      !availableStreamModesForSerial(active.serial, { aimSerial: opts.aimVideo?.serial }).includes(
+        mode,
+      )
+    ) {
       throw new Error(
         mode === "aim"
           ? "AIM capture requires a video socket configured for this Android device"
@@ -1903,6 +1912,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           }
           if (requestedMode === "grpc-screenshot" && !isEmulatorSerial(requestContext.serial)) {
             throw new Error("grpc-screenshot is available only for Android Emulator devices");
+          }
+          if (requestedMode === "emulator-capture") {
+            throw new Error("emulator-capture is available only through the Device Hub middleware");
           }
           mode = requestedMode;
           encoder =

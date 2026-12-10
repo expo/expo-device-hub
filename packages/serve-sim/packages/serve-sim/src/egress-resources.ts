@@ -435,7 +435,7 @@ async function prepareResidentEgressUnlocked(
       name: "egressGuard",
       scope: "allProcesses",
       loadPhase: "startup",
-      ownerPid: null,
+      ownerPids: [],
       bundleId: null,
       dylib: join(directory, artifacts[0]),
       env: { SERVE_SIM_EGRESS_POLICY_FILE: page },

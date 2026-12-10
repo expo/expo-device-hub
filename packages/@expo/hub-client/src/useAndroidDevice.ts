@@ -1,3 +1,5 @@
+import { useVideoPlayback } from "./useVideoPlayback";
+import { usePlaybackRecoveryWarning } from "./usePlaybackRecovery";
 /**
  * serve-emu (Android) implementation of the {@link DeviceClient} interface.
  *
@@ -49,7 +51,11 @@ import {
   parseAndroidDeviceSetting,
 } from "./android-device-settings";
 import { androidStreamSettingsPatch, parseAndroidStreamSettings } from "./android-stream-settings";
-import { androidStreamSourceErrorMessage, parseAndroidStreamSource } from "./android-stream-source";
+import {
+  androidStreamSourceErrorMessage,
+  parseAndroidStreamSource,
+  sameAndroidStreamSource,
+} from "./android-stream-source";
 import { androidTouchMessage } from "./android-touch";
 import { NO_CLIPBOARD } from "./device-clipboard";
 import { mergeAuthoritativeDeviceSetting } from "./device-setting-writes";
@@ -90,6 +96,7 @@ import {
   parseScreenRecordingStatus,
   foldRecordingLock,
   screenRecordingFollowsFold,
+  screenRecordingIndependent,
   recordingLockReason,
   recordingOrientationUnavailable,
 } from "./screen-recording";
@@ -379,19 +386,28 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     scope: string;
     status: DeviceScreenRecordingStatus | null;
     followsFold: boolean;
-  }>({ scope: deviceScope, status: initialRecording, followsFold: false });
+    independent: boolean;
+  }>({ scope: deviceScope, status: initialRecording, followsFold: false, independent: false });
   if (recordingSnapshot.scope !== deviceScope) {
-    setRecordingSnapshot({ scope: deviceScope, status: initialRecording, followsFold: false });
+    setRecordingSnapshot({
+      scope: deviceScope,
+      status: initialRecording,
+      followsFold: false,
+      independent: false,
+    });
   }
   const screenRecording =
     recordingSnapshot.scope === deviceScope ? recordingSnapshot.status : initialRecording;
   const recordingFollowsFold =
     recordingSnapshot.scope === deviceScope && recordingSnapshot.followsFold;
-  // @ref LLP 0013#recording-lock — temporary until recordings survive rotation and stream changes
-  // Turning the device or changing the stream can end the host recording, so the three places
-  // that send those changes (`putStreamMode`, `updateStreamSettings` and the orientation
-  // backend) ignore them while it could break.
-  const recordingLock = recordingLockReason(screenRecording);
+  const recordingIndependent =
+    recordingSnapshot.scope === deviceScope && recordingSnapshot.independent;
+  // @ref LLP 0013#recording-lock — only a recording of the stream's packets locks the controls
+  // Turning the device or changing the stream can end a host recording that takes the stream's
+  // packets, so the three places that send those changes (`putStreamMode`,
+  // `updateStreamSettings` and the orientation backend) ignore them while it could break. A
+  // recording that reports `independent` has its own encode and needs no lock.
+  const recordingLock = recordingLockReason(screenRecording, recordingIndependent);
   const recordingControlsLocked = recordingLock !== null;
   // @ref LLP 0013#recording-lock — a recording that follows folds leaves fold commands free
   const foldLock = foldRecordingLock(recordingLock, recordingFollowsFold);
@@ -769,19 +785,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
         if (!controller.signal.aborted && streamSourceRequestRef.current === request) {
           streamSourceRef.current = next;
           setStreamSourceState((current) =>
-            current?.mode === next.mode &&
-            current.repeatFrameMs === next.repeatFrameMs &&
-            current.grpcImageMode === next.grpcImageMode &&
-            current.encoder === next.encoder &&
-            current.encoderName === next.encoderName &&
-            current.availableEncoders.join() === next.availableEncoders.join() &&
-            current.hardwareEncoderError === next.hardwareEncoderError &&
-            current.inputSource === next.inputSource &&
-            current.sessionGeneration === next.sessionGeneration &&
-            current.availableModes.join() === next.availableModes.join() &&
-            current.availableInputSources.join() === next.availableInputSources.join()
-              ? current
-              : next,
+            sameAndroidStreamSource(current, next) ? current : next,
           );
         }
       } catch {
@@ -1041,12 +1045,14 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
         const nextViewerTransports = parseServeEmuViewerTransports(info.viewerTransports);
         const recordingStatus = parseScreenRecordingStatus(info.screenRecording);
         const followsFold = screenRecordingFollowsFold(info.screenRecording);
+        const independent = screenRecordingIndependent(info.screenRecording);
         setRecordingSnapshot((current) =>
           current.scope === deviceScope &&
           current.status === recordingStatus &&
-          current.followsFold === followsFold
+          current.followsFold === followsFold &&
+          current.independent === independent
             ? current
-            : { scope: deviceScope, status: recordingStatus, followsFold },
+            : { scope: deviceScope, status: recordingStatus, followsFold, independent },
         );
         setServerStreamSettings((current) =>
           JSON.stringify(current) === JSON.stringify(next) ? current : next,
@@ -1338,20 +1344,6 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     };
     const onTimeUpdate = () => markFrame();
     const onLoadedData = () => markFrame(0);
-    const onVisibilityChange = () => {
-      const owner = webRtcVideoOwnerRef.current;
-      if (
-        stopped ||
-        document.hidden ||
-        attachedVideoRef.current !== video ||
-        owner?.video !== video ||
-        owner.stream !== webRtcStream ||
-        owner.scope !== deviceScopeRef.current ||
-        !video.paused
-      )
-        return;
-      void video.play().catch(() => {});
-    };
 
     video.srcObject = webRtcStream;
     webRtcVideoOwnerRef.current = { video, stream: webRtcStream, scope: deviceScopeRef.current };
@@ -1362,12 +1354,9 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       video.addEventListener("timeupdate", onTimeUpdate);
     }
     video.addEventListener("loadeddata", onLoadedData, { once: true });
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    void video.play().catch(() => {});
 
     return () => {
       stopped = true;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
       video.removeEventListener("loadeddata", onLoadedData);
       video.removeEventListener("timeupdate", onTimeUpdate);
       if (frameCallback && typeof video.cancelVideoFrameCallback === "function") {
@@ -1390,6 +1379,15 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     };
   }, [useWebRtc, webRtcVideoElement, baseUrl, targetDevice]);
 
+  const playback = useVideoPlayback(
+    webRtcVideoElement,
+    webRtcStream,
+    useWebRtc,
+    () =>
+      attachedVideoRef.current === webRtcVideoElement &&
+      webRtcVideoOwnerRef.current?.scope === deviceScopeRef.current,
+  );
+  usePlaybackRecoveryWarning(playback);
   // ── H.264 video + input WebSocket (with reconnect) ──
   useEffect(() => {
     if (!active || !baseUrl) {
@@ -2326,7 +2324,9 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     ],
   );
 
-  const presentation = useScreenPresentation(screenSessionKey, status, error);
+  const presentation = useScreenPresentation(screenSessionKey, status, error, {
+    waitingForPlayback: playback?.state === "blocked" || playback?.state === "error",
+  });
 
   return {
     platform: "android",
@@ -2402,6 +2402,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     foregroundApp,
     videoKind: useWebRtc ? "video" : "canvas",
     attachVideo,
+    playback,
     sendTouch,
     sendMultiTouch,
     sendKey,

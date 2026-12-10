@@ -6,6 +6,7 @@ import {
   type CSSProperties,
   type MouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import type { StreamConfig } from "../types.js";
 import {
   HID_EDGE_BOTTOM,
@@ -22,6 +23,7 @@ import { resolveSimulatorStreamRouting } from "./simulator-stream-routing.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
+import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
 
 // Custom round cursor matching the finger dot indicator
@@ -31,6 +33,7 @@ const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2
 // the surface's overflow:hidden clip (see canvasStyle below). ~0.4% covers a
 // 1px seam at any window size while cropping only a sub-pixel of content.
 const CANVAS_SEAM_OVERSHOOT = 1.004;
+const DUO_PLAYBACK_CARD_PADDING = "clamp(8px, 5%, 24px)";
 
 const WS_MSG_TOUCH = 0x03;
 const WS_MSG_BUTTON = 0x04;
@@ -39,6 +42,10 @@ const WS_MSG_DIGITAL_CROWN = 0x0a;
 const WS_MSG_SCROLL = 0x0b;
 
 export interface SimulatorViewProps {
+  /** Undefined renders inline; null suppresses recovery for an inactive Duo panel. */
+  playbackOverlayTarget?: HTMLElement | null;
+  /** Retry both Duo videos within the same recovery click. */
+  playbackGroup?: Set<() => void>;
   /** Base URL of the serve-sim server, e.g. "http://localhost:3100" */
   url: string;
   /** Explicit WebSocket URL. If omitted, derived from `url` by replacing http→ws + "/ws". */
@@ -117,6 +124,8 @@ export interface SimulatorViewProps {
  * system gesture recognizer for interactive swipe-to-home on Face ID devices.
  */
 export function SimulatorView({
+  playbackOverlayTarget,
+  playbackGroup,
   url,
   wsUrl: wsUrlProp,
   style,
@@ -159,6 +168,8 @@ export function SimulatorView({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playbackRef = useRef<ReturnType<typeof observeVideoPlayback> | null>(null);
+  const [playbackIssue, setPlaybackIssue] = useState<VideoPlaybackIssue>(null);
   const relayImgRef = useRef<HTMLImageElement | null>(null);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const inputLayerRef = useRef<HTMLDivElement | null>(null);
@@ -241,6 +252,7 @@ export function SimulatorView({
   const streamUrl = `${url}/stream.mjpeg`;
 
   useEffect(() => {
+    setPlaybackIssue(null);
     if (!useWebRtc) return;
     const video = videoRef.current;
     if (!video) return;
@@ -290,7 +302,10 @@ export function SimulatorView({
       } else {
         video.addEventListener("timeupdate", onTimeUpdate);
       }
-      void video.play().catch(() => {});
+      // @ref LLP 0002#browser-playback-permission — a blocked autoplay needs a viewer click, not a codec retry
+      const playback = observeVideoPlayback(video, setPlaybackIssue);
+      playbackRef.current = playback;
+      playbackGroup?.add(playback.play);
     } else {
       setConnected(false);
     }
@@ -309,9 +324,15 @@ export function SimulatorView({
       ) {
         video.cancelVideoFrameCallback(videoFrameCallback);
       }
+      const playback = playbackRef.current;
+      if (playback) {
+        playbackGroup?.delete(playback.play);
+        playback.dispose();
+      }
+      playbackRef.current = null;
       video.srcObject = null;
     };
-  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig]);
+  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup]);
 
   useEffect(() => {
     hasAuthoritativeScreenConfigRef.current = false;
@@ -981,6 +1002,59 @@ export function SimulatorView({
     transform: `${streamImageStyle.transform ?? ""} scale(${CANVAS_SEAM_OVERSHOOT})`,
   };
 
+  const playbackOverlay =
+    useWebRtc && playbackIssue && !error && playbackOverlayTarget !== null ? (
+      <div
+        style={{
+          ...overlayStyle,
+          zIndex: 3,
+          background: playbackOverlayTarget ? "transparent" : overlayStyle.background,
+          padding: playbackOverlayTarget ? DUO_PLAYBACK_CARD_PADDING : undefined,
+          boxSizing: "border-box",
+          pointerEvents: "auto",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 12,
+            ...(playbackOverlayTarget && {
+              maxWidth: 320,
+              maxHeight: "100%",
+              overflowY: "auto",
+              boxSizing: "border-box",
+              padding: DUO_PLAYBACK_CARD_PADDING,
+              borderRadius: 16,
+              background: "rgba(0,0,0,0.72)",
+              boxShadow: "0 8px 32px rgba(0,0,0,0.3)",
+              textAlign: "center",
+            }),
+          }}
+        >
+          <span style={{ color: "#fff", fontSize: 14 }}>
+            {playbackIssue === "blocked"
+              ? "Playback is paused in this browser."
+              : "Live video could not start."}
+          </span>
+          <button
+            type="button"
+            className="rounded-md bg-white px-4 py-2 text-sm font-medium text-black hover:bg-gray-200"
+            onClick={() => {
+              if (playbackGroup) {
+                for (const play of playbackGroup) play();
+              } else {
+                playbackRef.current?.play();
+              }
+            }}
+          >
+            {playbackIssue === "blocked" ? "Start live view" : "Retry live view"}
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   return (
     <div
       style={{
@@ -1345,7 +1419,7 @@ export function SimulatorView({
               />
             </>
           )}
-          {!connected && !error && (
+          {!playbackIssue && !connected && !error && (
             <div style={{ ...overlayStyle, ...imageStyle }}>
               <span style={{ color: "#888", fontSize: 14 }}>Connecting...</span>
             </div>
@@ -1364,6 +1438,10 @@ export function SimulatorView({
               </span>
             </div>
           )}
+          {playbackOverlay &&
+            (playbackOverlayTarget
+              ? createPortal(playbackOverlay, playbackOverlayTarget)
+              : playbackOverlay)}
           {showSlowOverlay && (
             <div style={slowOverlayStyle}>
               <span style={{ color: "#fbbf24", fontSize: 13, fontFamily: "monospace" }}>

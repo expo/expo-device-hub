@@ -17,6 +17,7 @@ xcrun --sdk iphonesimulator clang \
     -fobjc-arc \
     -fmodules \
     -fobjc-weak \
+    -O2 \
     -framework Foundation \
     -framework UIKit \
     -framework AVFoundation \
@@ -25,6 +26,7 @@ xcrun --sdk iphonesimulator clang \
     -framework CoreMotion \
     -framework CoreVideo \
     -framework CoreGraphics \
+    -framework ImageIO \
     -framework IOSurface \
     -framework QuartzCore \
     -install_name "@rpath/libSimCameraInjector.dylib" \
@@ -33,7 +35,8 @@ xcrun --sdk iphonesimulator clang \
     "$HERE/SimCamLog.m" \
     "$HERE/SimCamFakes.m" \
     "$HERE/SimCamFrameSource.m" \
-    "$HERE/SimCamSwizzles.m"
+    "$HERE/SimCamSwizzles.m" \
+    "$HERE/SimCamMovieOutput.m"
 
 echo "Built: $DYLIB"
 file "$DYLIB"

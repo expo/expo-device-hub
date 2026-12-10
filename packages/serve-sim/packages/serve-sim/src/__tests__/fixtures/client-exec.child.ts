@@ -11,6 +11,7 @@ interface Frame {
 }
 
 const sentFrames: Frame[] = [];
+const binaryFrames: Uint8Array[] = [];
 let socket: FakeSocket;
 
 // Run by client-exec.test.ts in a child process: exec.ts caches its socket at module scope, so any
@@ -22,6 +23,7 @@ class FakeSocket {
   static readonly OPEN = 1;
   readonly OPEN = 1;
   readyState = 1;
+  bufferedAmount = 0;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
@@ -34,7 +36,11 @@ class FakeSocket {
     });
   }
 
-  send(raw: string): void {
+  send(raw: string | Uint8Array): void {
+    if (raw instanceof Uint8Array) {
+      binaryFrames.push(raw);
+      return;
+    }
     sentFrames.push(JSON.parse(raw) as Frame);
   }
 
@@ -48,6 +54,10 @@ class FakeSocket {
   }
 }
 
+let sendCameraFrame: typeof import("../../socket/client-control").sendCameraFrame;
+let stopCameraFrames: typeof import("../../socket/client-control").stopCameraFrames;
+let onCameraStopped: typeof import("../../socket/client-control").onCameraStopped;
+let onExecDisconnect: typeof import("../../socket/client-control").onExecDisconnect;
 let runHostAction: typeof import("../../socket/client-control").runHostAction;
 let fetchCapturedBody: typeof import("../../client/hooks/use-capture-stream").fetchCapturedBody;
 let offeredProtocols: string[] = [];
@@ -69,7 +79,8 @@ beforeAll(async () => {
       pathname: "/",
     },
   };
-  ({ runHostAction } = await import("../../socket/client-control"));
+  ({ runHostAction, sendCameraFrame, stopCameraFrames, onExecDisconnect, onCameraStopped } =
+    await import("../../socket/client-control"));
   ({ fetchCapturedBody } = await import("../../client/hooks/use-capture-stream"));
 });
 
@@ -160,12 +171,100 @@ describe("client runHostAction", () => {
     expect(await call).toEqual({ body });
   });
 
+  it("sends a binary camera frame with the selected device", () => {
+    expect(sendCameraFrame("11111111-2222-3333-4444-555555555555", new Uint8Array([7, 8]))).toBe(
+      "sent",
+    );
+    const frame = binaryFrames.at(-1)!;
+    expect(frame[0]).toBe(1);
+    expect(new TextDecoder().decode(frame.subarray(2, 2 + frame[1]!))).toBe(
+      "11111111-2222-3333-4444-555555555555",
+    );
+    expect([...frame.subarray(2 + frame[1]!)]).toEqual([7, 8]);
+  });
+
+  it("drops a camera frame that would not fit in one control socket message", async () => {
+    const { MAX_CAMERA_WS_FRAME_BYTES } = await import("../../socket/control-utils");
+    const udid = "11111111-2222-3333-4444-555555555555";
+    expect(sendCameraFrame(udid, new Uint8Array(MAX_CAMERA_WS_FRAME_BYTES))).toBe("sent");
+    expect(binaryFrames.at(-1)!.length).toBe(4 * 1024 * 1024);
+    const baseline = binaryFrames.length;
+    expect(sendCameraFrame(udid, new Uint8Array(MAX_CAMERA_WS_FRAME_BYTES + 1))).toBe("dropped");
+    expect(binaryFrames).toHaveLength(baseline);
+    expect(socket.readyState).toBe(socket.OPEN);
+  });
+
+  it("disconnects only the selected browser frame channel", () => {
+    stopCameraFrames("11111111-2222-3333-4444-555555555555");
+    const frame = binaryFrames.at(-1)!;
+    expect(frame[0]).toBe(2);
+    expect(frame.length).toBe(2 + frame[1]!);
+    expect(new TextDecoder().decode(frame.subarray(2))).toBe(
+      "11111111-2222-3333-4444-555555555555",
+    );
+  });
+
+  it("drops congested camera frames without growing the queue", () => {
+    socket.bufferedAmount = 600 * 1024;
+    const baseline = binaryFrames.length;
+    expect(sendCameraFrame("11111111-2222-3333-4444-555555555555", new Uint8Array([7]))).toBe(
+      "dropped",
+    );
+    expect(binaryFrames).toHaveLength(baseline);
+    socket.bufferedAmount = 0;
+  });
+
+  it("reports a camera frame as disconnected when the socket refuses the send", () => {
+    const send = socket.send;
+    socket.send = () => {
+      throw new Error("socket closed during send");
+    };
+    try {
+      expect(sendCameraFrame("11111111-2222-3333-4444-555555555555", new Uint8Array([7]))).toBe(
+        "disconnected",
+      );
+    } finally {
+      socket.send = send;
+    }
+  });
+
+  it("drops invalid device IDs for both camera frames and stop messages", () => {
+    const baseline = binaryFrames.length;
+    for (const udid of ["", "DEVICE-A", "x".repeat(36), "a".repeat(64)]) {
+      expect(sendCameraFrame(udid, new Uint8Array([7]))).toBe("dropped");
+      stopCameraFrames(udid);
+    }
+    expect(binaryFrames).toHaveLength(baseline);
+  });
+
+  it("routes ownership loss only to the matching camera listener", () => {
+    let stopped = 0;
+    const unsubscribe = onCameraStopped("DEVICE-A", () => {
+      stopped++;
+    });
+    socket.reply({ cameraStopped: "DEVICE-B" });
+    expect(stopped).toBe(0);
+    socket.reply({ cameraStopped: "DEVICE-A" });
+    expect(stopped).toBe(1);
+    unsubscribe();
+    socket.reply({ cameraStopped: "DEVICE-A" });
+    expect(stopped).toBe(1);
+  });
+
   // Left last: closing the socket tears down the module's cached connection.
   it("rejects an in-flight request when the socket drops", async () => {
     const baseline = sentFrames.length;
     const call = runHostAction("appearance.get", { udid: "U" });
     while (sentFrames.length <= baseline) await new Promise((r) => setTimeout(r, 2));
+    let disconnected = 0;
+    const unsubscribe = onExecDisconnect(() => {
+      disconnected++;
+    });
+    socket.onerror?.();
     socket.close();
+    unsubscribe();
+    expect(disconnected).toBe(1);
+    expect(sendCameraFrame("DEVICE-A", new Uint8Array([7]))).toBe("disconnected");
 
     // Raced rather than awaited: if the drop stops rejecting, the promise never settles, and an
     // await would hang the whole run instead of failing this test.
