@@ -12,11 +12,37 @@ function hidWith(handle: Record<string, unknown>) {
 }
 
 test("a touch that moves input to a transport without keys reports the keyboard change once", async () => {
-  const { hid, changes } = hidWith({ touch: async () => false, multiTouch: async () => false });
+  const { hid, changes } = hidWith({ touch: async () => false });
   await hid.touch("begin", 0.5, 0.5, 1, 1);
+  await hid.touch("end", 0.5, 0.5, 1, 1);
+  expect(hid.keyboardUnavailable).toBe(true);
+  expect(changes).toEqual([true]);
+});
+
+test("a two-finger gesture reports keyboard availability too", async () => {
+  const { hid, changes } = hidWith({ multiTouch: async () => false });
   await hid.multiTouch("begin", 0.4, 0.4, 0.6, 0.6, 1, 1);
   expect(hid.keyboardUnavailable).toBe(true);
   expect(changes).toEqual([true]);
+});
+
+test("dispose stops native lookups and later availability reports", async () => {
+  let disposed = 0;
+  const { hid, changes } = hidWith({
+    dispose: async () => {
+      disposed++;
+    },
+    touch: async () => false,
+  });
+  await hid.dispose();
+  await hid.touch("begin", 0.5, 0.5, 1, 1);
+  expect(disposed).toBe(1);
+  expect(changes).toEqual([]);
+});
+
+test("dispose works with an addon that cannot stop lookups", async () => {
+  const { hid } = hidWith({});
+  await expect(hid.dispose()).resolves.toBeUndefined();
 });
 
 test("a key that reached no transport fails its acknowledgement and disables later keys", async () => {
