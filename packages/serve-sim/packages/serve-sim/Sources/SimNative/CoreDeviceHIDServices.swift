@@ -3,6 +3,7 @@ import Foundation
 /// Opening the keyboard service starts guest delivery even without key encoding.
 // @ref LLP 0004#touch-transport — service failure rejects the shared input setup.
 enum CoreDeviceHIDServices {
+    static let capabilityLookupFailed = 8
     static let keyboardServiceUnavailable = 9
 
     static func open<Capability>(
@@ -25,7 +26,7 @@ enum CoreDeviceHIDServices {
                                       userInfo: [NSLocalizedDescriptionKey: "CoreDevice keyboard service could not be opened, so guest input cannot start: \(error)",
                                                  NSUnderlyingErrorKey: error])
                     }
-                    throw NSError(domain: "HIDInjector", code: 8,
+                    throw NSError(domain: "HIDInjector", code: capabilityLookupFailed,
                                   userInfo: [NSLocalizedDescriptionKey: "CoreDevice \(transport) capability lookup failed: \(error)",
                                              NSUnderlyingErrorKey: error])
                 }

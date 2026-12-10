@@ -47,6 +47,13 @@ actor HIDInjector {
     private var usesUniversalHID: Bool { digitizerCapability != nil }
     private var touchTarget = HIDTargetPolicy()
     private var multiTouchTarget = HIDTargetPolicy()
+    /// CoreDevice services found after a legacy fallback, adopted between gestures.
+    private var pendingCoreDeviceHID: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)?
+    private var coreDeviceRetry: Task<Void, Never>?
+    /// Legacy key-downs without their key-up; the transport stays until they are released.
+    private var heldLegacyKeys = Set<UInt32>()
+
+    deinit { coreDeviceRetry?.cancel() }
 
     // IndigoHIDMessageForMouseNSEvent(CGPoint*, CGPoint*, IndigoHIDTarget, NSEventType, NSSize, IndigoHIDEdge)
     // arm64 ABI: pointer/int params → x0-x4, float params → d0-d1 (independent numbering).
@@ -105,8 +112,8 @@ actor HIDInjector {
         singleIntegratedScreenID = ordinaryIOS ? displayProfile.singleIntegratedScreenID : nil
         if isFoldable || ordinaryIOS {
             do {
-                try await setupCoreDeviceHID(deviceUDID: deviceUDID)
-                hidLog("[hid] Using CoreDevice touch transport")
+                useCoreDeviceHID(try await openCoreDeviceHID(deviceUDID: deviceUDID))
+                print("[hid] Using CoreDevice touch transport")
             } catch {
                 // Older host frameworks/runtimes may not expose these capabilities.
                 // Duo cannot fall back: its inner legacy service is disconnected.
@@ -116,7 +123,11 @@ actor HIDInjector {
                 if isFoldable || (error as NSError).code == CoreDeviceHIDServices.keyboardServiceUnavailable { throw error }
                 digitizerCapability = nil
                 keyboardCapability = nil
-                hidLog("[hid] CoreDevice HID unavailable; using legacy input: \(error)")
+                print("[hid] CoreDevice HID unavailable; using legacy input: \(error)")
+                // @ref LLP 0004#touch-transport — a lookup can fail while CoreDevice is still starting.
+                if (error as NSError).code == CoreDeviceHIDServices.capabilityLookupFailed {
+                    retryCoreDeviceHID(deviceUDID: deviceUDID)
+                }
             }
         }
         setScreen(screenID: nil)
@@ -183,7 +194,8 @@ actor HIDInjector {
         hidLog("[hid] IndigoHIDMessageForMouseNSEvent loaded (with edge gesture support)")
     }
 
-    private func setupCoreDeviceHID(deviceUDID: String) async throws {
+    private func openCoreDeviceHID(deviceUDID: String) async throws
+        -> (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject) {
         // Duo keeps its existing requirement for both transports. Ordinary iOS
         // touch must remain usable when only the optional keyboard is missing.
         guard SSCoreDeviceDigitizerAvailable() else {
@@ -195,7 +207,7 @@ actor HIDInjector {
             throw NSError(domain: "HIDInjector", code: 7,
                           userInfo: [NSLocalizedDescriptionKey: "CoreDevice keyboard transport is unavailable (missing symbols or unsupported value layout)"])
         }
-        let services = try await CoreDeviceHIDServices.open(
+        return try await CoreDeviceHIDServices.open(
             digitizer: {
                 try await CoreDeviceBridge.shared.capability(
                     udid: deviceUDID,
@@ -213,11 +225,57 @@ actor HIDInjector {
                 )
             }
         )
+    }
+
+    private func useCoreDeviceHID(_ services: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)) {
         digitizerCapability = services.digitizer
         keyboardCapability = services.keyboard
-        if !keyboardAvailable {
+        if !SSCoreDeviceKeyboardAvailable() {
             print("[hid] CoreDevice keyboard unavailable; touch input remains available")
         }
+    }
+
+    /// Keeps looking up CoreDevice HID after a legacy fallback. Legacy input stops
+    /// reaching UIKit once CoreDevice owns guest input, for example after XCTest starts.
+    private func retryCoreDeviceHID(deviceUDID: String) {
+        coreDeviceRetry = Task { [weak self] in
+            var retry = CoreDeviceHIDRetry()
+            while true {
+                do { try await Task.sleep(for: retry.nextDelay) } catch { return }
+                guard let self else { return }
+                do {
+                    let services = try await self.openCoreDeviceHID(deviceUDID: deviceUDID)
+                    await self.offerCoreDeviceHID(services)
+                    return
+                } catch {
+                    let code = (error as NSError).code
+                    guard code == CoreDeviceHIDServices.capabilityLookupFailed
+                        || code == CoreDeviceHIDServices.keyboardServiceUnavailable else {
+                        print("[hid] CoreDevice HID retry stopped: \(error)")
+                        return
+                    }
+                    hidLog("[hid] CoreDevice HID still unavailable: \(error)")
+                    retry.recordFailure()
+                }
+            }
+        }
+    }
+
+    private func offerCoreDeviceHID(_ services: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)) {
+        guard !Task.isCancelled else { return }
+        pendingCoreDeviceHID = services
+        print("[hid] CoreDevice HID became available; touch input moves to it at the next gesture")
+    }
+
+    /// Switches from legacy input only between gestures and key presses, so every
+    /// touch and key that started on legacy input also ends there.
+    private func adoptPendingCoreDeviceHID(otherTarget: HIDTargetPolicy) {
+        guard let pending = pendingCoreDeviceHID, !otherTarget.isGestureActive, heldLegacyKeys.isEmpty
+        else { return }
+        pendingCoreDeviceHID = nil
+        useCoreDeviceHID(pending)
+        setScreen(screenID: selectedScreenID)
+        print("[hid] Using CoreDevice touch transport")
     }
 
     /// Keep panel metadata aligned with capture and select the transport’s service.
@@ -288,13 +346,19 @@ actor HIDInjector {
     }
 
     func sendTouch(type: String, x: Double, y: Double, screenWidth: Int, screenHeight: Int, edge: UInt32 = 0) {
-        if type == "begin" { interruptScroll() }
+        if type == "begin" {
+            interruptScroll()
+            adoptPendingCoreDeviceHID(otherTarget: multiTouchTarget)
+        }
         hidLog("[hid] Sending \(type) at (\(String(format:"%.3f",x)),\(String(format:"%.3f",y)))\(edge > 0 ? " edge=\(edge)" : "")")
         rawSendTouch(type: type, x: x, y: y, edge: edge)
     }
 
     func sendMultiTouch(type: String, x1: Double, y1: Double, x2: Double, y2: Double, screenWidth: Int, screenHeight: Int) {
-        if type == "begin" { interruptScroll() }
+        if type == "begin" {
+            interruptScroll()
+            adoptPendingCoreDeviceHID(otherTarget: touchTarget)
+        }
         guard let target = multiTouchTarget.target(for: type) else { return }
         if usesUniversalHID {
             sendUniversalTouches(target: target, type: type,
@@ -391,6 +455,7 @@ actor HIDInjector {
 
         hidLog("[hid] Key \(type) usage=0x\(String(usage, radix: 16))")
         rawSend(msg)
+        if direction == 1 { heldLegacyKeys.insert(usage) } else { heldLegacyKeys.remove(usage) }
     }
 
     func supportsKeyboard() -> Bool {
