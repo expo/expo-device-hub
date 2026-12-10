@@ -2,4 +2,4 @@
 "@expo/serve-sim": patch
 ---
 
-Skip pre-`exec` `posix_spawn` children of `launchd_sim` and retry transient `EINVAL` during live `launchd_sim` task activation in the resident egress boot-identity probe.
+Fix an intermittent resident egress startup failure (`read Simulator boot arguments ... Invalid argument`) when a Simulator is spawning processes.
