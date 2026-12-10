@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
@@ -245,6 +245,69 @@ describe("decodeMicAudioFile", () => {
     expect(maxBuffer).toBeGreaterThan(600 * MIC_BYTES_PER_SECOND);
     expect(maxBuffer).toBeLessThan(601 * MIC_BYTES_PER_SECOND);
     expect(afconvert).toBe(false);
+  });
+
+  test("rejects oversized afconvert fallback output before reading it into memory", async () => {
+    const path = join(directory, "huge.m4a");
+    writeFileSync(path, "fake m4a");
+    const oversizeBytes = 600 * MIC_BYTES_PER_SECOND + 128 * 1024;
+    const error = await decodeMicAudioFile(path, undefined, {
+      platform: "darwin",
+      runBuffer: (async () =>
+        result({
+          stdout: Buffer.alloc(0),
+          status: null,
+          error: new Error("spawn ffmpeg ENOENT"),
+        })) as never,
+      runExec: (async (_binary: string, args: string[]) => {
+        const outPath = args[args.length - 1]!;
+        writeFileSync(outPath, "");
+        truncateSync(outPath, oversizeBytes);
+        return result({ stdout: "", status: 0 });
+      }) as never,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+  });
+
+  test("aborts afconvert mid-conversion when temporary output grows past the limit", async () => {
+    const path = join(directory, "runaway.m4a");
+    writeFileSync(path, "fake m4a");
+    const oversizeBytes = 600 * MIC_BYTES_PER_SECOND + 128 * 1024;
+    let aborted = false;
+    const error = await decodeMicAudioFile(path, undefined, {
+      platform: "darwin",
+      runBuffer: (async () =>
+        result({
+          stdout: Buffer.alloc(0),
+          status: null,
+          error: new Error("spawn ffmpeg ENOENT"),
+        })) as never,
+      runExec: (async (_binary: string, args: string[], options?: { signal?: AbortSignal }) => {
+        const outPath = args[args.length - 1]!;
+        writeFileSync(outPath, "");
+        truncateSync(outPath, oversizeBytes);
+        await new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) {
+            aborted = true;
+            resolve();
+            return;
+          }
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return result({ stdout: "", status: null, error: new Error("aborted") });
+      }) as never,
+    }).catch((caught: unknown) => caught);
+    expect(aborted).toBe(true);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
   });
 
   test("names both converters when neither can decode the file", async () => {

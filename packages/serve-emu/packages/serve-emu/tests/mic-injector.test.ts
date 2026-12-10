@@ -432,7 +432,7 @@ describe("MicInjector", () => {
     await clock.advance(2_000);
     expect(streams.length).toBe(1);
     expect(streams[0]!.packets.length).toBe(0);
-    expect(injector.status().source).toMatchObject({ kind: "pcm", positionMs: 0 });
+    expect(injector.status().source).toMatchObject({ kind: "audio", positionMs: 0 });
 
     recording = true;
     await clock.advance(RECORDING_POLL_MS);

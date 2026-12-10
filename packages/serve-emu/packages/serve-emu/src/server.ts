@@ -2894,6 +2894,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       const microphoneResponse = await handleMicrophoneRequest(req, url, {
         serial: requestContext.serial,
         injectors: micInjectors,
+        operationId: micInjectors.beginOperation(),
         beforeMutation: () => sessions.assertCurrent(requestContext),
         errorResponse: (err) => errorResponse(err, 500),
       });
