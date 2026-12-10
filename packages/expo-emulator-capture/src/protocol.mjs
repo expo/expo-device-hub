@@ -8,7 +8,10 @@ export const FLAGS = Object.freeze({
   hello: 2,
   configured: 3,
   resized: 4,
-  /** Ownership unavailable (legacy: replaced); the agent closes the socket next. */
+  /**
+   * Capture unavailable: every consumer slot is in use (protocol 4) or the role is owned
+   * (protocol 3); legacy agents sent it on replacement. The agent closes the socket next.
+   */
   replaced: 5,
 });
 
@@ -87,7 +90,13 @@ export function rotationCommand(rotation) {
 /** The first hello "protocol" value whose agent serves a stream and a recording consumer. */
 export const ROLE_PROTOCOL = 3;
 
-/** Consumer roles: one consumer of each role at a time. */
+/**
+ * The first hello "protocol" value whose agent serves several consumers of each role, each with
+ * its own encoder, up to hello's "maxConsumers".
+ */
+export const MULTI_CONSUMER_PROTOCOL = 4;
+
+/** Consumer roles. Protocol 3 serves one consumer of each role; protocol 4 serves several. */
 export const ROLES = Object.freeze({ stream: 0, recording: 1 });
 
 /**

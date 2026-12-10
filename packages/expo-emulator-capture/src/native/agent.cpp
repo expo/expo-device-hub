@@ -2,8 +2,8 @@
 // Capture agent preloaded into the Android Emulator's QEMU process
 // (DYLD_INSERT_LIBRARIES on macOS, LD_PRELOAD on Linux). It hooks gfxstream's
 // display post, copies posted color buffers out of the renderer, encodes them to
-// H.264, and serves two consumers on a Unix socket: the live stream and the recording, each
-// with its own encoder.
+// H.264, and serves up to kMaxConsumers consumers on a Unix socket. Each consumer is a live stream
+// or a recording, with its own encoder; one Hub or several Hubs can use the same emulator.
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -101,8 +101,8 @@ constexpr size_t kMaxPendingFrames = 2;
 // The frame of a post that stays the last one for this long is copied on the capture thread
 // (the tail rule), so a still screen shows its newest frame.
 
-// One consumer per role, and a few connections that have not sent 'S' yet.
-constexpr size_t kMaxConnections = kRoleCount + 4;
+// Every consumer slot, and a few connections that have not sent 'S' yet.
+constexpr size_t kMaxConnections = kMaxConsumers + 4;
 // @ref LLP 0018#recording-keyframes — keyframes at most a second apart, as serve-sim's recorder
 constexpr int kRecordingKeyFrameIntervalSeconds = 1;
 constexpr int kStreamKeyFrameIntervalSeconds = 10;
@@ -125,7 +125,7 @@ struct OutputRecord {
 struct PendingFrame {
   CapturedFrame frame;
   uint64_t ptsUs = 0;
-  std::array<uint64_t, kRoleCount> generations{};
+  std::array<uint64_t, kMaxConsumers> generations{};
   // When the frame's own post entered, in microseconds since the agent started; -1 for a frame
   // that the agent captured on demand.
   int64_t postUs = -1;
@@ -178,7 +178,7 @@ struct CounterSince {
   double gained() const { return counter ? double(counter->load() - since) : 0; }
 };
 
-// One role's timings and counts, logged every 10 seconds by its encoder thread while it encodes.
+// One consumer's timings and counts, logged every 10 seconds by its encoder thread while it encodes.
 // The counters come from the posts, the capture thread and the encoder thread.
 struct EncoderStats {
   CounterSince posts, postUs, wholePostUs, offered, pacerSkipped, queueFull, outputDropped,
@@ -199,7 +199,7 @@ struct EncoderStats {
       counter->reset();
   }
   // latencyMs: from the frame's post to the end of its encode; negative when not known.
-  void record(int role, const CapturedFrame& frame, double frameEncodeMs, double frameConvertMs,
+  void record(int role, int slot, const CapturedFrame& frame, double frameEncodeMs, double frameConvertMs,
               double frameLatencyMs) {
     frames++;
     captureMs += frame.captureMs;
@@ -216,12 +216,12 @@ struct EncoderStats {
     if (wall < 10) return;
     double cpu = threadCpuSeconds();
     double postCount = posts.gained();
-    logLine("stats (%s): %.1f fps, posts %.1f/s, render thread %.2f ms per post (whole post "
+    logLine("stats (%s %d): %.1f fps, posts %.1f/s, render thread %.2f ms per post (whole post "
             "%.2f), capture %.2f ms (wait %.2f, read %.2f), encode %.2f ms (convert %.2f), "
             "encoder thread %.0f%% CPU, offered %.1f/s, dropped %.1f/s pacer, %.1f/s queue, "
             "%.1f/s superseded, %.1f/s stale, %.1f/s output, %.2f Mbit/s, post to encoded "
             "%.1f ms (max %.1f)",
-            roleName(role), frames / wall, postCount / wall,
+            roleName(role), slot, frames / wall, postCount / wall,
             postCount ? postUs.gained() / 1000 / postCount : 0,
             postCount ? wholePostUs.gained() / 1000 / postCount : 0, captureMs / frames,
             waitMs / frames, readMs / frames, encodeMs / frames, convertMs / frames,
@@ -270,6 +270,7 @@ struct Connection {
   int fd = -1;
   uint64_t generation = 0;  // Unique for each connection.
   int role = -1;            // Assigned by the first 'S'; -1 before.
+  int slot = -1;            // The consumer slot that the first 'S' took; -1 before.
   // Requested before the first 'S'.
   int requestedRole = kRoleStream;  // A consumer without 'U' is a stream consumer.
   int rotation = 0;
@@ -284,8 +285,9 @@ struct Connection {
   bool stalled = false;
 };
 
-// What one role encodes, and for which connection. Guarded by encodeMutex_ unless noted.
-struct RoleState {
+// What one consumer encodes, and for which connection. Guarded by encodeMutex_ unless noted.
+struct ConsumerSlot {
+  int role = kRoleStream;  // The role of the connection that this slot serves.
   std::condition_variable wake;
   std::deque<PendingFrame> pending;
   StreamSettings settings;
@@ -293,7 +295,7 @@ struct RoleState {
   int canvasWidth = 0, canvasHeight = 0;  // The recording's canvas; 0 until known.
   bool settingsChanged = false;
   bool keyRequested = false;
-  uint64_t generation = 0;  // The connection that this role serves; 0 when none.
+  uint64_t generation = 0;  // The connection that this slot serves; 0 when none.
   uint64_t postedPts = 0, deliveredPostPts = 0, discardThroughPts = 0; // Pending pixels outrank on-demand reads.
   int announcedWidth = 0, announcedHeight = 0;  // Native size the consumer knows.
   unsigned captureFailures = 0;  // Consecutive NVIDIA read failures; guarded by encodeMutex_.
@@ -304,8 +306,8 @@ struct RoleState {
   // The last keyframe's timestamp, from the encoder thread and the encoder's callback.
   std::atomic<uint64_t> lastKeyPts{0};
   FramePacer pacer;  // Post and capture threads, under pacerMutex_.
-  uint64_t tailSequence = 0;  // Last tail delivered to this role, under pacerMutex_.
-  // For the stats line: frames queued for this role, posts that its pacer skipped, frames that
+  uint64_t tailSequence = 0;  // Last tail delivered to this slot, under pacerMutex_.
+  // For the stats line: frames queued for this slot, posts that its pacer skipped, frames that
   // found its queue full, delta frames that its output dropped, and its encoded bytes.
   std::atomic<uint64_t> offered{0}, pacerSkipped{0}, queueFull{0}, outputDropped{0},
       encodedBytes{0};
@@ -321,27 +323,27 @@ class Agent {
   void onPostLeft(int64_t enteredNs);
 
  private:
-  void encoderLoop(int role);
+  void encoderLoop(int slot);
   void captureLoop();
   void capturePost(uint32_t handle, bool needLockAndBind);
   uint64_t rememberTail(uint32_t handle, int64_t postUs,
-                        std::array<uint64_t, kRoleCount> generations, uint64_t pts);
-  std::array<bool, kRoleCount> deliver(PendingFrame& pending, const bool (&take)[kRoleCount]);
-  bool deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount], std::array<uint64_t, kRoleCount> generations, uint64_t pts);
-  std::array<uint64_t, kRoleCount> generations();
-  void captureTail(LagTail::Request request, int64_t nowUs, std::array<uint64_t, kRoleCount> generations = {}, uint64_t pts = 0);
+                        std::array<uint64_t, kMaxConsumers> generations, uint64_t pts);
+  std::array<bool, kMaxConsumers> deliver(PendingFrame& pending, const bool (&take)[kMaxConsumers]);
+  bool deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kMaxConsumers], std::array<uint64_t, kMaxConsumers> generations, uint64_t pts);
+  std::array<uint64_t, kMaxConsumers> generations();
+  void captureTail(LagTail::Request request, int64_t nowUs, std::array<uint64_t, kMaxConsumers> generations = {}, uint64_t pts = 0);
   ReadMode effectiveReadMode() const;
   void chooseCaptureModes();
   std::string sessionOption(const char* file, const char* variable) const;
-  bool captureNow(PendingFrame& out, int role = 0);
+  bool captureNow(PendingFrame& out, int slot = 0);
   bool readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
-                 const std::array<uint64_t, kRoleCount>& selectedGenerations,
-                 const bool (&take)[kRoleCount]);
+                 const std::array<uint64_t, kMaxConsumers>& selectedGenerations,
+                 const bool (&take)[kMaxConsumers]);
   void accept();
   void readCommands(Connection& connection);
-  void assignRole(Connection& connection, const StreamSettings& settings);
+  void assignSlot(Connection& connection, const StreamSettings& settings);
   void flushOutput(Connection& connection);
-  void sendReplaced(Connection& connection);
+  void sendUnavailable(Connection& connection);
   void disconnect(uint64_t generation, const char* reason);
   Connection* find(uint64_t generation);
   void sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint32_t height,
@@ -376,8 +378,8 @@ class Agent {
   uint32_t previousHandle_ = 0;  // Lag read; guarded by postMutex_, as previousPostUs_.
   int64_t previousPostUs_ = -1;
   uint64_t previousPts_ = 0;
-  std::array<uint64_t, kRoleCount> previousGenerations_{}; // Guarded by postMutex_.
-  std::array<uint64_t, kRoleCount> asyncGenerations_{}, tailGenerations_{};
+  std::array<uint64_t, kMaxConsumers> previousGenerations_{}; // Guarded by postMutex_.
+  std::array<uint64_t, kMaxConsumers> asyncGenerations_{}, tailGenerations_{};
   uint64_t tailPts_ = 0;
   std::atomic<uint64_t> lagTails_{0};
   // Lag read: what captureLoop() reads next, guarded by asyncMutex_. A request is the newest
@@ -388,14 +390,14 @@ class Agent {
   uint32_t asyncHandle_ = 0;
   uint64_t asyncPts_ = 0;
   int64_t asyncPostUs_ = -1;
-  bool asyncTake_[kRoleCount] = {};
+  bool asyncTake_[kMaxConsumers] = {};
   LagTail tail_;  // Guarded by asyncMutex_, including worker waits.
   std::atomic<uint64_t> asyncReplaced_{0};  // Requests replaced before captureLoop() took them.
 
-  // Encoder thread inputs. Only each role's encoder thread owns its H264Encoder; the
+  // Encoder thread inputs. Only each slot's encoder thread owns its H264Encoder; the
   // callbacks can take encodeMutex_, so encoder calls and destruction stay outside it.
   std::mutex encodeMutex_;
-  RoleState roles_[kRoleCount];
+  ConsumerSlot slots_[kMaxConsumers];
   uint64_t lastPts_ = 0;
   std::mutex ptsMutex_;
 
@@ -462,9 +464,9 @@ bool Agent::initialize(GumModule* backend, std::string& error) {
   fcntl(wakePipe_[1], F_SETFL, O_NONBLOCK);
   fcntl(wakePipe_[0], F_SETFD, FD_CLOEXEC);
   fcntl(wakePipe_[1], F_SETFD, FD_CLOEXEC);
-  for (int role = 0; role < kRoleCount; role++)
-    std::thread([this, role] {
-      guardCallback("encoder stopped", [this, role] { encoderLoop(role); });
+  for (int slot = 0; slot < kMaxConsumers; slot++)
+    std::thread([this, slot] {
+      guardCallback("encoder stopped", [this, slot] { encoderLoop(slot); });
     }).detach();
   std::thread([this] {
     guardCallback("capture stopped", [this] { captureLoop(); });
@@ -505,7 +507,7 @@ ReadMode Agent::effectiveReadMode() const {
 // @ref LLP 0023#2026-12-02-stack-integration — accept tail pixels and metadata at the same sequence
 // The caller holds asyncMutex_: pixels and their metadata advance as one accepted post.
 uint64_t Agent::rememberTail(uint32_t handle, int64_t postUs,
-                             std::array<uint64_t, kRoleCount> generations, uint64_t pts) {
+                             std::array<uint64_t, kMaxConsumers> generations, uint64_t pts) {
   uint64_t sequence = tail_.post(handle, postUs);
   if (sequence) {
     tailGenerations_ = generations;
@@ -518,7 +520,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   posts_++;
   renderThread_.store(threadId(), std::memory_order_relaxed);
   bool anyActive = false;
-  for (const RoleState& role : roles_) anyActive |= role.active.load(std::memory_order_relaxed);
+  for (const ConsumerSlot& slot : slots_) anyActive |= slot.active.load(std::memory_order_relaxed);
   if (!anyActive) return;
   if (!needLockAndBind) {
     // @ref LLP 0031#hook-point — the caller already holds the non-recursive FrameBuffer lock
@@ -527,7 +529,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
       std::lock_guard<std::mutex> guard(encodeMutex_);
       { std::lock_guard<std::mutex> tailGuard(asyncMutex_); tail_.reset(); asyncHandle_ = 0; }
       const uint64_t invalidated = nextPts();
-      for (auto& state : roles_) if (state.active) {
+      for (auto& state : slots_) if (state.active) {
         state.pending.clear();
         state.postedPts = state.deliveredPostPts = 0;
         state.discardThroughPts = invalidated;
@@ -537,15 +539,15 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     }
     return;
   }
-  std::array<uint64_t, kRoleCount> selectedGenerations{};
+  std::array<uint64_t, kMaxConsumers> selectedGenerations{};
   uint64_t selectedPts;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     bool selectedActive = false;
-    for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) { selectedGenerations[role] = roles_[role].generation; selectedActive = true; }
+    for (int slot = 0; slot < kMaxConsumers; slot++) if (slots_[slot].active) { selectedGenerations[slot] = slots_[slot].generation; selectedActive = true; }
     if (!selectedActive) return;
     selectedPts = nextPts();
-    for (auto& state : roles_) if (state.active) state.postedPts = selectedPts;
+    for (auto& state : slots_) if (state.active) state.postedPts = selectedPts;
   }
   auto entered = Clock::now();
   struct PostTimer {
@@ -592,31 +594,31 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
     readGenerations = previousGenerations_;
     previousGenerations_ = selectedGenerations;
   }
-  // @ref LLP 0023#agent-protocol-3 — one copy for every role that takes the post
-  // Each role paces itself, so the copy runs at the highest rate of the active roles.
-  bool take[kRoleCount] = {};
+  // @ref LLP 0028#agent-slots — one copy for every consumer slot that takes the post
+  // Each slot paces itself, so the copy runs at the highest rate of the active slots.
+  bool take[kMaxConsumers] = {};
   bool anyTaken = false;
   if (readHandle) {
     std::unique_lock<std::mutex> guard(pacerMutex_, std::defer_lock);
     if (!immediatePacer.owns_lock()) guard.lock();
-    for (int role = 0; role < kRoleCount; role++) {
-      RoleState& state = roles_[role];
-      if (!state.active.load() || (lag && readGenerations[role] != selectedGenerations[role])) continue;
-      take[role] = state.pacer.take(elapsedUs, state.fps.load());
-      if (!take[role]) state.pacerSkipped++;
-      anyTaken |= take[role];
+    for (int slot = 0; slot < kMaxConsumers; slot++) {
+      ConsumerSlot& state = slots_[slot];
+      if (!state.active.load() || (lag && readGenerations[slot] != selectedGenerations[slot])) continue;
+      take[slot] = state.pacer.take(elapsedUs, state.fps.load());
+      if (!take[slot]) state.pacerSkipped++;
+      anyTaken |= take[slot];
     }
   }
   if (anyTaken) {
     std::lock_guard<std::mutex> guard(encodeMutex_);
     anyTaken = false;
-    for (int role = 0; role < kRoleCount; role++) {
-      if (take[role] && roles_[role].pending.size() >= kMaxPendingFrames) {
+    for (int slot = 0; slot < kMaxConsumers; slot++) {
+      if (take[slot] && slots_[slot].pending.size() >= kMaxPendingFrames) {
         droppedBusy_++;
-        roles_[role].queueFull++;
-        take[role] = false;
+        slots_[slot].queueFull++;
+        take[slot] = false;
       }
-      anyTaken |= take[role];
+      anyTaken |= take[slot];
     }
   }
   uint64_t postSequence = 0;
@@ -632,7 +634,7 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
         asyncPts_ = readPts;
         asyncGenerations_ = readGenerations;
         asyncPostUs_ = readPostUs;
-        for (int role = 0; role < kRoleCount; role++) asyncTake_[role] |= take[role];
+        for (int slot = 0; slot < kMaxConsumers; slot++) asyncTake_[slot] |= take[slot];
       }
     }
     asyncWake_.notify_one();
@@ -651,26 +653,26 @@ void Agent::capturePost(uint32_t handle, bool needLockAndBind) {
   captured_++;
   auto queued = deliver(pending, take);
   if (immediatePacer.owns_lock() && postSequence) {
-    for (int role = 0; role < kRoleCount; role++)
-      if (queued[role]) roles_[role].tailSequence = postSequence;
+    for (int slot = 0; slot < kMaxConsumers; slot++)
+      if (queued[slot]) slots_[slot].tailSequence = postSequence;
   }
 }
 
-std::array<uint64_t, kRoleCount> Agent::generations() {
+std::array<uint64_t, kMaxConsumers> Agent::generations() {
   std::lock_guard<std::mutex> guard(encodeMutex_);
-  std::array<uint64_t, kRoleCount> out{};
-  for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) out[role] = roles_[role].generation;
+  std::array<uint64_t, kMaxConsumers> out{};
+  for (int slot = 0; slot < kMaxConsumers; slot++) if (slots_[slot].active) out[slot] = slots_[slot].generation;
   return out;
 }
 
 // Queues one captured frame for every active role that took it.
-std::array<bool, kRoleCount> Agent::deliver(PendingFrame& pending, const bool (&take)[kRoleCount]) {
-  std::array<bool, kRoleCount> queued{};
+std::array<bool, kMaxConsumers> Agent::deliver(PendingFrame& pending, const bool (&take)[kMaxConsumers]) {
+  std::array<bool, kMaxConsumers> queued{};
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    for (int role = 0; role < kRoleCount; role++) {
-      RoleState& state = roles_[role];
-      if (!take[role] || !state.active || state.generation != pending.generations[role] || pending.ptsUs <= state.discardThroughPts) continue;
+    for (int slot = 0; slot < kMaxConsumers; slot++) {
+      ConsumerSlot& state = slots_[slot];
+      if (!take[slot] || !state.active || state.generation != pending.generations[slot] || pending.ptsUs <= state.discardThroughPts) continue;
       if (state.pending.size() >= kMaxPendingFrames) {
         droppedBusy_++;
         state.queueFull++;
@@ -679,17 +681,17 @@ std::array<bool, kRoleCount> Agent::deliver(PendingFrame& pending, const bool (&
       state.pending.push_back(pending);
       state.deliveredPostPts = std::max(state.deliveredPostPts, pending.ptsUs);
       state.offered++;
-      queued[role] = true;
+      queued[slot] = true;
     }
   }
-  for (int role = 0; role < kRoleCount; role++)
-    if (queued[role]) roles_[role].wake.notify_one();
+  for (int slot = 0; slot < kMaxConsumers; slot++)
+    if (queued[slot]) slots_[slot].wake.notify_one();
   return queued;
 }
 
 // The tail rule: no post came after the last one, so no post reads its frame. Every active role
 // gets it within its pacing budget, replacing an old pending frame if its queue is full.
-bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRoleCount], std::array<uint64_t, kRoleCount> generations, uint64_t pts) {
+bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kMaxConsumers], std::array<uint64_t, kMaxConsumers> generations, uint64_t pts) {
   PendingFrame pending;
   pending.generations = generations;
   pending.ptsUs = pts;
@@ -701,12 +703,12 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
   captured_++;
   pending.postUs = postUs;
   lagTails_++;
-  bool queued[kRoleCount] = {};
+  bool queued[kMaxConsumers] = {};
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    for (int role = 0; role < kRoleCount; role++) {
-      RoleState& state = roles_[role];
-      if (!take[role] || !state.active || state.generation != pending.generations[role] || pending.ptsUs <= state.discardThroughPts) continue;
+    for (int slot = 0; slot < kMaxConsumers; slot++) {
+      ConsumerSlot& state = slots_[slot];
+      if (!take[slot] || !state.active || state.generation != pending.generations[slot] || pending.ptsUs <= state.discardThroughPts) continue;
       if (state.pending.size() >= kMaxPendingFrames) {
         state.pending.pop_front();
         state.queueFull++;
@@ -714,30 +716,30 @@ bool Agent::deliverTail(uint32_t handle, int64_t postUs, const bool (&take)[kRol
       state.pending.push_back(pending);
       state.deliveredPostPts = std::max(state.deliveredPostPts, pending.ptsUs);
       state.offered++;
-      queued[role] = true;
+      queued[slot] = true;
     }
   }
-  for (int role = 0; role < kRoleCount; role++)
-    if (queued[role]) roles_[role].wake.notify_one();
+  for (int slot = 0; slot < kMaxConsumers; slot++)
+    if (queued[slot]) slots_[slot].wake.notify_one();
   return true;
 }
 
 // A paced-out post still owns an idle deadline. Lag reads use this same
 // scheduling, but keep the expensive CPU read outside the post's pacer lock.
-void Agent::captureTail(LagTail::Request request, int64_t nowUs, std::array<uint64_t, kRoleCount> selectedGenerations, uint64_t pts) {
+void Agent::captureTail(LagTail::Request request, int64_t nowUs, std::array<uint64_t, kMaxConsumers> selectedGenerations, uint64_t pts) {
   if (!pts) { pts = nextPts(); selectedGenerations = generations(); }
   ReadMode mode = effectiveReadMode();
   if (mode != ReadMode::Lag && mode != ReadMode::LagAsync && !immediateTail(mode)) return;
-  bool take[kRoleCount] = {};
+  bool take[kMaxConsumers] = {};
   bool anyTaken = false;
   std::unique_lock<std::mutex> pacerGuard(pacerMutex_);
   {
     std::lock_guard<std::mutex> tailGuard(asyncMutex_);
-    for (int role = 0; role < kRoleCount; role++) {
-      RoleState& state = roles_[role];
+    for (int slot = 0; slot < kMaxConsumers; slot++) {
+      ConsumerSlot& state = slots_[slot];
       if (!state.active || state.tailSequence == request.sequence) continue;
-      take[role] = tail_.pace(request, state.pacer, nowUs, state.fps.load());
-      anyTaken |= take[role];
+      take[slot] = tail_.pace(request, state.pacer, nowUs, state.fps.load());
+      anyTaken |= take[slot];
     }
   }
   if (!immediateTail(mode)) pacerGuard.unlock();
@@ -748,8 +750,8 @@ void Agent::captureTail(LagTail::Request request, int64_t nowUs, std::array<uint
     return;
   }
   if (!pacerGuard.owns_lock()) pacerGuard.lock();
-  for (int role = 0; role < kRoleCount; role++)
-    if (take[role]) roles_[role].tailSequence = request.sequence;
+  for (int slot = 0; slot < kMaxConsumers; slot++)
+    if (take[slot]) slots_[slot].tailSequence = request.sequence;
 }
 
 // Lag read: copies the frame of the post before on its own thread (lag + async), and the last
@@ -769,9 +771,9 @@ void Agent::captureLoop() {
   for (;;) {
     uint32_t handle = 0;
     uint64_t ptsUs = 0;
-    std::array<uint64_t, kRoleCount> selectedGenerations{};
+    std::array<uint64_t, kMaxConsumers> selectedGenerations{};
     int64_t postUs = -1;
-    bool take[kRoleCount] = {};
+    bool take[kMaxConsumers] = {};
     std::optional<LagTail::Request> tail;
     {
       // Wakes at least every second for the stats line.
@@ -787,7 +789,7 @@ void Agent::captureLoop() {
           ptsUs = tailPts_;
           selectedGenerations = tailGenerations_;
           asyncHandle_ = 0;
-          for (bool& role : asyncTake_) role = false;
+          for (bool& slot : asyncTake_) slot = false;
           break;
         }
         if (asyncHandle_) {
@@ -795,9 +797,9 @@ void Agent::captureLoop() {
           ptsUs = asyncPts_;
           selectedGenerations = asyncGenerations_;
           postUs = asyncPostUs_;
-          for (int role = 0; role < kRoleCount; role++) {
-            take[role] = asyncTake_[role];
-            asyncTake_[role] = false;
+          for (int slot = 0; slot < kMaxConsumers; slot++) {
+            take[slot] = asyncTake_[slot];
+            asyncTake_[slot] = false;
           }
           asyncHandle_ = 0;
           break;
@@ -816,7 +818,7 @@ void Agent::captureLoop() {
     };
     try {
       bool anyActive = false;
-      for (const RoleState& role : roles_) anyActive |= role.active.load();
+      for (const ConsumerSlot& slot : slots_) anyActive |= slot.active.load();
       stats.maybeLog(anyActive, readModeName(effectiveReadMode()), renderThread_.load());
       if (!anyActive || (!handle && !tail)) continue;
       if (tail) {
@@ -855,8 +857,8 @@ uint64_t Agent::nextPts() {
 
 // Reads a frame and counts it for the capture stats line.
 bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
-                      const std::array<uint64_t, kRoleCount>& selectedGenerations,
-                      const bool (&take)[kRoleCount]) {
+                      const std::array<uint64_t, kMaxConsumers>& selectedGenerations,
+                      const bool (&take)[kMaxConsumers]) {
 #if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
   std::unique_lock<std::mutex> captureGuard(captureMutex_);
 #endif
@@ -870,8 +872,8 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
   std::vector<FailedCapture> failed;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    for (int role = 0; role < kRoleCount; role++) {
-      RoleState& state = roles_[role];
+    for (int role = 0; role < kMaxConsumers; role++) {
+      ConsumerSlot& state = slots_[role];
       if (!take[role] || !state.active || state.generation != selectedGenerations[role]) continue;
       if (captured) state.captureFailures = 0;
       else if (error.kind != CaptureFailure::Transient &&
@@ -883,7 +885,7 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
         state.settingsChanged = true; // Wake the encoder to release its session.
         // Configured records are sized even on failure. Keep the recording's
         // canvas (when known), and valid fallback dimensions before its first copy.
-        const bool recording = role == kRoleRecording;
+        const bool recording = state.role == kRoleRecording;
         failed.push_back({state.generation,
           uint32_t(std::clamp(recording ? state.canvasWidth : state.announcedWidth, 2, kMaxEdge)),
           uint32_t(std::clamp(recording ? state.canvasHeight : state.announcedHeight, 2, kMaxEdge)),
@@ -911,30 +913,30 @@ bool Agent::readFrame(uint32_t handle, CapturedFrame& out, CaptureError& error,
   return true;
 }
 
-bool Agent::captureNow(PendingFrame& out, int role) {
+bool Agent::captureNow(PendingFrame& out, int slot) {
   uint32_t handle;
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    const RoleState& requested = roles_[role];
+    const ConsumerSlot& requested = slots_[slot];
     if (requested.postedPts > requested.deliveredPostPts) return false;
-    for (const RoleState& state : roles_) if (!state.pending.empty()) return false;
+    for (const ConsumerSlot& state : slots_) if (!state.pending.empty()) return false;
     out.ptsUs = nextPts();
-    for (int role = 0; role < kRoleCount; role++) if (roles_[role].active) out.generations[role] = roles_[role].generation;
+    for (int slot = 0; slot < kMaxConsumers; slot++) if (slots_[slot].active) out.generations[slot] = slots_[slot].generation;
   }
   handle = lastPostedHandle(g_); // May wait for the renderer; encodeMutex_ must be free.
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    const RoleState& requested = roles_[role];
-    if (!requested.active || requested.generation != out.generations[role] ||
+    const ConsumerSlot& requested = slots_[slot];
+    if (!requested.active || requested.generation != out.generations[slot] ||
         requested.postedPts > requested.deliveredPostPts || requested.postedPts > out.ptsUs ||
         out.ptsUs <= requested.discardThroughPts)
       return false;
-    for (const auto& state : roles_) if (!state.pending.empty()) return false;
+    for (const auto& state : slots_) if (!state.pending.empty()) return false;
   }
   if (!handle) return false;
   CaptureError error;
-  bool take[kRoleCount] = {};
-  take[role] = true; // An on-demand copy belongs only to the requesting encoder.
+  bool take[kMaxConsumers] = {};
+  take[slot] = true; // An on-demand copy belongs only to the requesting encoder.
   if (!readFrame(handle, out.frame, error, out.generations, take)) {
     if (captureErrors_++ % 300 == 0) logLine("on-demand capture failed: %s", error.message.c_str());
     return false;
@@ -961,10 +963,14 @@ std::string configuredJson(int role, const CapturedFrame& frame, const H264Encod
   return details + "}";
 }
 
-void Agent::encoderLoop(int role) {
-  RoleState& state = roles_[role];
-  const bool recording = role == kRoleRecording;
-  nameThread(recording ? "expo-enc-record" : "expo-enc-stream");
+void Agent::encoderLoop(int slot) {
+  ConsumerSlot& state = slots_[slot];
+  // The slot's role comes with each consumer, so it is read with the consumer's settings.
+  int role = kRoleStream;
+  bool recording = false;
+  char threadName[16];
+  snprintf(threadName, sizeof(threadName), "expo-enc-%d", slot);
+  nameThread(threadName);
   // Owned by this thread alone. Resetting it waits for its VideoToolbox
   // callbacks, so never reset it while holding encodeMutex_.
   std::unique_ptr<H264Encoder> encoder;
@@ -998,6 +1004,8 @@ void Agent::encoderLoop(int role) {
                            [&] { return !state.pending.empty() || state.settingsChanged; });
         active = state.active;
         generation = state.generation;
+        role = state.role;
+        recording = role == kRoleRecording;
         configure = state.settingsChanged;
         state.settingsChanged = false;
         settings = state.settings;
@@ -1025,7 +1033,7 @@ void Agent::encoderLoop(int role) {
       if (!havePending && (forceKey || !encoder) &&
           Clock::now() - lastFrameAt >= kIdleKeyFrameDelay) {
         // A static screen posts nothing; capture the last posted frame instead.
-        havePending = captureNow(pending, role);
+        havePending = captureNow(pending, slot);
       }
       if (!havePending) {
         if (forceKey || !encoder) {
@@ -1038,7 +1046,7 @@ void Agent::encoderLoop(int role) {
       // one on demand is older than the last encoded frame; consumers need increasing timestamps.
       {
         std::lock_guard<std::mutex> guard(encodeMutex_);
-        if (!state.active || state.generation != generation || pending.generations[role] != generation ||
+        if (!state.active || state.generation != generation || pending.generations[slot] != generation ||
             pending.ptsUs <= state.discardThroughPts) continue;
       }
       if (pending.ptsUs <= lastEncodedPts) {
@@ -1131,7 +1139,8 @@ void Agent::encoderLoop(int role) {
         encoderNativeWidth = encoderNativeHeight = 0;  // Announce the native size below.
         resized = true;
         stats.reset();
-        logLine("%s: encoding %dx%d@%d at rotation %d, %s encoder %s", roleName(role), width,
+        logLine("%s %d: encoding %dx%d@%d at rotation %d, %s encoder %s", roleName(role), slot,
+                width,
                 height, settings.fps, rotation, encoder->hardware() ? "hardware" : "software",
                 encoder->encoderId().c_str());
       }
@@ -1157,7 +1166,7 @@ void Agent::encoderLoop(int role) {
                            recording ? &placement : nullptr, pending.ptsUs);
         sendRecord(generation, kConfigured, uint32_t(encoderWidth), uint32_t(encoderHeight), fps,
                    reinterpret_cast<const uint8_t*>(details.data()), details.size());
-        logLine("%s: %dx%d native, %s frames", roleName(role), pending.frame.width,
+        logLine("%s %d: %dx%d native, %s frames", roleName(role), slot, pending.frame.width,
                 pending.frame.height, framePathName(pending.frame.path));
         encoderNativeWidth = pending.frame.width;
         encoderNativeHeight = pending.frame.height;
@@ -1176,7 +1185,7 @@ void Agent::encoderLoop(int role) {
       bool encoded = encoder->encode(pending.frame, pending.ptsUs, forceKey, error);
       lastEncodedPts = pending.ptsUs;
       auto encodeEnd = Clock::now();
-      stats.record(role, pending.frame,
+      stats.record(role, slot, pending.frame,
                    std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count(),
                    encoder->lastConvertMs(),
                    pending.postUs < 0 ? -1
@@ -1194,7 +1203,7 @@ void Agent::encoderLoop(int role) {
       }
     } catch (const std::exception& error) {
       // An exception must not leave this thread: std::terminate would end QEMU.
-      logLine("%s encoder error: %s", roleName(role), error.what());
+      logLine("%s %d encoder error: %s", roleName(role), slot, error.what());
       encoder.reset();
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -1211,7 +1220,7 @@ void Agent::sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint
                        uint32_t fps, const uint8_t* payload, size_t length, uint64_t ptsUs,
                        bool droppable) {
   if (length > kMaxPayloadBytes) {
-    int requestRole = -1;
+    int requestSlot = -1;
     {
       std::lock_guard<std::mutex> guard(outputMutex_);
       Connection* connection = find(generation);
@@ -1220,14 +1229,14 @@ void Agent::sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint
         int role = connection->role < 0 ? kRoleStream : connection->role;
         connection->dropUntilKey = true;
         connection->keyAfterDrain = connection->outputBytes > kMaxQueuedOutputBytes[role] / 2;
-        if (!connection->keyAfterDrain) requestRole = role;
+        if (!connection->keyAfterDrain) requestSlot = connection->slot;
       }
     }
-    if (requestRole >= 0) {
+    if (requestSlot >= 0) {
       std::lock_guard<std::mutex> guard(encodeMutex_);
-      if (roles_[requestRole].generation == generation) {
-        roles_[requestRole].keyNeededByOutput = true;
-        roles_[requestRole].wake.notify_one();
+      if (slots_[requestSlot].generation == generation) {
+        slots_[requestSlot].keyNeededByOutput = true;
+        slots_[requestSlot].wake.notify_one();
       }
     }
     logLine("dropping an oversized %zu byte record", length);
@@ -1243,9 +1252,12 @@ void Agent::sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint
     Connection* connection = find(generation);
     if (!connection) return;
     int role = connection->role < 0 ? kRoleStream : connection->role;
+    // Only frames are droppable, and only a consumer with a slot gets frames.
+    std::atomic<uint64_t>* dropped =
+        connection->slot >= 0 ? &slots_[connection->slot].outputDropped : nullptr;
     if (flags == kKeyFrame) connection->dropUntilKey = connection->keyAfterDrain = false;
     if (droppable && connection->dropUntilKey) {
-      roles_[role].outputDropped++;
+      if (dropped) (*dropped)++;
       return;
     }
     if (droppable &&
@@ -1253,7 +1265,7 @@ void Agent::sendRecord(uint64_t generation, uint32_t flags, uint32_t width, uint
       // The consumer is behind: drop delta frames until the next keyframe, and ask for it
       // only once the queue drains, so a consumer that stopped reading gets no keyframes.
       connection->dropUntilKey = connection->keyAfterDrain = true;
-      roles_[role].outputDropped++;
+      if (dropped) (*dropped)++;
       return;
     }
     if (connection->outputBytes + record.bytes.size() > kMaxBufferedOutputBytes[role]) {
@@ -1284,7 +1296,8 @@ std::string Agent::helloJson() {
       EXPO_EMULATOR_CAPTURE_VERSION + "\",\"platform\":\"" + kPlatform + "\",\"gpuAvailable\":" +
       (g_.gpuEntryPointsAvailable() && !frames_->gpuUnavailable() ? "true" : "false") +
       ",\"renderer\":\"" + jsonEscape(g_.path) + "\",\"posts\":" + std::to_string(posts_.load()) +
-      ",\"clockUs\":" + std::to_string(clockUs());
+      ",\"clockUs\":" + std::to_string(clockUs()) +
+      ",\"maxConsumers\":" + std::to_string(kMaxConsumers);
   // A consumer that sees encoderError stops: no session can start until the host has the
   // encoder (on Linux, x264 build 165).
   if (!encoderError.empty()) hello += ",\"encoderError\":\"" + jsonEscape(encoderError) + "\"";
@@ -1432,8 +1445,8 @@ void Agent::serve() {
 void Agent::accept() {
   int next = ::accept(listener_, nullptr, nullptr);
   if (next < 0) return;
-  // A connection takes a role only with its first 'S', so a connection that never sends it
-  // replaces nobody. Keep a few of them; the oldest goes first.
+  // A connection takes a slot only with its first 'S', so a connection that never sends it
+  // holds no slot. Keep a few of them; the oldest goes first.
   if (connections_.size() >= kMaxConnections) {
     uint64_t oldest = 0;
     for (auto& connection : connections_) {
@@ -1474,29 +1487,40 @@ void Agent::accept() {
   logLine("consumer connected; native %dx%d", width, height);
 }
 
-// @ref LLP 0023#agent-protocol-3 — preserve the first consumer of each role
-// A new consumer of an occupied role closes; the owner and the other role go on.
-void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
-  int role = connection.requestedRole;
-  uint64_t generation = connection.generation;
-  uint64_t previous;
-  {
+// @ref LLP 0028#agent-slots — every consumer gets its own slot, up to kMaxConsumers
+// A consumer takes a free slot with its own encoder; no consumer replaces another. When every
+// slot is taken, the new consumer learns that capture is unavailable and closes, and the
+// consumers that hold the slots go on.
+void Agent::assignSlot(Connection& connection, const StreamSettings& settings) {
+  const int role = connection.requestedRole;
+  const uint64_t generation = connection.generation;
+  auto freeSlot = [this] {
     std::lock_guard<std::mutex> guard(encodeMutex_);
-    previous = roles_[role].generation;
+    for (int slot = 0; slot < kMaxConsumers; slot++)
+      if (slots_[slot].generation == 0) return slot;
+    return -1;
+  };
+  int slot = freeSlot();
+  if (slot < 0) {
+    // A close behind a final command must release its slot before this reconnect, so a
+    // consumer that reconnects at the limit is not refused because of its own old connection.
+    std::vector<uint64_t> holders;
+    {
+      std::lock_guard<std::mutex> guard(encodeMutex_);
+      for (const ConsumerSlot& state : slots_)
+        if (state.generation != generation) holders.push_back(state.generation);
+    }
+    for (uint64_t holder : holders)
+      for (int batch = 0; batch < 2; batch++) {
+        Connection* old = find(holder);
+        if (!old) break;
+        readCommands(*old);
+      }
+    slot = freeSlot();
   }
-  // A close behind a final command must release the old role before this reconnect.
-  for (int batch = 0; batch < 2 && previous && previous != generation; batch++) {
-    Connection* old = find(previous);
-    if (!old) break;
-    readCommands(*old);
-  }
-  {
-    std::lock_guard<std::mutex> guard(encodeMutex_);
-    previous = roles_[role].generation;
-  }
-  if (previous != 0 && previous != generation) {
-    sendReplaced(connection);
-    disconnect(generation, "capture role already in use");
+  if (slot < 0) {
+    sendUnavailable(connection);
+    disconnect(generation, "every capture consumer slot is in use");
     return;
   }
   Connection* self = find(generation);
@@ -1504,10 +1528,19 @@ void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
   {
     std::lock_guard<std::mutex> guard(outputMutex_);
     self->role = role;
+    self->slot = slot;
   }
-  RoleState& state = roles_[role];
+  ConsumerSlot& state = slots_[slot];
+  {
+    // A new consumer starts with its own pacing and tail state. The slot is not active yet, so
+    // no post or tail read uses them meanwhile.
+    std::lock_guard<std::mutex> guard(pacerMutex_);
+    state.pacer = FramePacer();
+    state.tailSequence = 0;
+  }
   {
     std::lock_guard<std::mutex> guard(encodeMutex_);
+    state.role = role;
     state.generation = generation;
     state.settings = settings;
     state.captureFailures = 0;
@@ -1525,7 +1558,7 @@ void Agent::assignRole(Connection& connection, const StreamSettings& settings) {
     state.active = true;
   }
   state.wake.notify_one();
-  logLine("consumer is the %s", roleName(role));
+  logLine("consumer %d is a %s", slot, roleName(role));
 }
 
 void Agent::readCommands(Connection& connection) {
@@ -1545,7 +1578,7 @@ void Agent::readCommands(Connection& connection) {
   std::vector<uint8_t>& commands = connection.commands;
   while (!commands.empty()) {
     const int role = connection.role;
-    RoleState* state = role >= 0 ? &roles_[role] : nullptr;
+    ConsumerSlot* state = connection.slot >= 0 ? &slots_[connection.slot] : nullptr;
     if (commands[0] == kCommandKeyFrame) {
       commands.erase(commands.begin());
       if (state) {
@@ -1631,8 +1664,8 @@ void Agent::readCommands(Connection& connection) {
     commands.erase(commands.begin(), commands.begin() + kSettingsCommandBytes);
     chooseCaptureModes();
     if (!state) {
-      assignRole(connection, settings);
-      // A replaced consumer is gone, and this one may be too if the replace failed.
+      assignSlot(connection, settings);
+      // A consumer refused at the limit is gone.
       if (!find(generation)) return;
       continue;
     }
@@ -1663,7 +1696,7 @@ void Agent::flushOutput(Connection& connection) {
       disconnect(connection.generation, "write failed");
       return;
     }
-    int requestRole = -1;
+    int requestSlot = -1;
     {
       std::lock_guard<std::mutex> guard(outputMutex_);
       connection.outputOffset += size_t(n);
@@ -1675,25 +1708,26 @@ void Agent::flushOutput(Connection& connection) {
         if (connection.keyAfterDrain &&
             connection.outputBytes <= kMaxQueuedOutputBytes[role] / 2) {
           connection.keyAfterDrain = false;
-          if (connection.role >= 0) requestRole = role;
+          requestSlot = connection.slot;
         }
       }
     }
-    if (requestRole >= 0) {
+    if (requestSlot >= 0) {
       // Publish under the waiter's mutex after releasing outputMutex_.
       std::lock_guard<std::mutex> guard(encodeMutex_);
-      roles_[requestRole].keyNeededByOutput = true;
-      roles_[requestRole].wake.notify_one();
+      if (slots_[requestSlot].generation == connection.generation) {
+        slots_[requestSlot].keyNeededByOutput = true;
+        slots_[requestSlot].wake.notify_one();
+      }
     }
   }
 }
 
 // @ref LLP 0031#socket-protocol — a rejected consumer learns why it closes
-// Tells a consumer that its requested role is already owned, so that it does not take the agent
-// back at once: two consumers would otherwise replace each other in a loop. Best effort on the
-// non-blocking socket: it finishes a partly sent record first, and a consumer that stopped
-// reading gets only the close.
-void Agent::sendReplaced(Connection& connection) {
+// Tells a consumer that every slot is in use, so that it uses another source instead of
+// connecting again at once. Best effort on the non-blocking socket: it finishes a partly sent
+// record first, and a consumer that stopped reading gets only the close.
+void Agent::sendUnavailable(Connection& connection) {
   std::vector<uint8_t> bytes;
   {
     std::lock_guard<std::mutex> guard(outputMutex_);
@@ -1727,8 +1761,8 @@ void Agent::disconnect(uint64_t generation, const char* reason) {
   }
   if (!closed) return;
   close(closed->fd);
-  if (closed->role >= 0) {
-    RoleState& state = roles_[closed->role];
+  if (closed->slot >= 0) {
+    ConsumerSlot& state = slots_[closed->slot];
     {
       std::lock_guard<std::mutex> guard(encodeMutex_);
       if (state.generation == generation) {
@@ -1741,10 +1775,13 @@ void Agent::disconnect(uint64_t generation, const char* reason) {
     }
     state.wake.notify_one();
   }
+  char consumer[32] = "unassigned consumer";
+  if (closed->slot >= 0)
+    snprintf(consumer, sizeof(consumer), "%s consumer %d", roleName(closed->role), closed->slot);
   logLine(
-      "%s consumer disconnected: %s (posts=%llu captured=%llu busy=%llu locked=%llu errors=%llu "
+      "%s disconnected: %s (posts=%llu captured=%llu busy=%llu locked=%llu errors=%llu "
       "tails=%llu replaced=%llu)",
-      closed->role >= 0 ? roleName(closed->role) : "unassigned", reason,
+      consumer, reason,
       (unsigned long long)posts_.load(), (unsigned long long)captured_.load(),
       (unsigned long long)droppedBusy_.load(), (unsigned long long)skippedLocked_.load(),
       (unsigned long long)captureErrors_.load(), (unsigned long long)lagTails_.load(),
@@ -1774,7 +1811,7 @@ void Agent::chooseCaptureModes() {
   CaptureOptions options;
   options.probe = sessionOption(".probe", "EXPO_EMULATOR_CAPTURE_PROBE") == "1";
   bool anyActive = false;
-  for (const RoleState& role : roles_) anyActive |= role.active.load();
+  for (const ConsumerSlot& slot : slots_) anyActive |= slot.active.load();
   if (!anyActive || mode != readMode_.load()) {
     // The frame of the post before belongs to an earlier session or read; the next post starts
     // again. A settings change for a running role keeps it, so the other role loses no frame.
@@ -1785,7 +1822,7 @@ void Agent::chooseCaptureModes() {
     std::lock_guard<std::mutex> guard(asyncMutex_);
     tail_.reset();
     asyncHandle_ = 0;
-    for (bool& role : asyncTake_) role = false;
+    for (bool& slot : asyncTake_) slot = false;
   }
   readMode_ = mode;
   frames_->setOptions(options);

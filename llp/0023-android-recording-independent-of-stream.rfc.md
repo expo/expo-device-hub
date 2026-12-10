@@ -5,8 +5,8 @@
 **Systems:** Hub, ServeEmu, EmulatorCapture, HubClient
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-11-13
-**Revised:** 2026-11-13 (decisions confirmed; the implementation in [As built](#as-built); device test results); 2026-11-14 (on Linux, one read on the capture thread for both roles; the Linux timing matrix in [Test plan and results](#test-plan-and-results)); by Claude Code, directed by Krystof Woldrich; 2026-11-14 (restack preserves inherited native failure guards, bounded socket reads and tail retry ownership; tail delivery shares each role's FPS budget), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-11-14 (the timeline's orientation follows the pose that the screen shows; run 6 in [Test plan and results](#test-plan-and-results)), by Claude Code (Claude Opus 5.5), after an agent found the fault in the media run; 2026-11-16 (stack inherits the merged fold-recording implementation from main), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-12-09 (save valid footage after unexpected capture interruptions), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
-**Related:** LLP 0001, LLP 0013, LLP 0018, LLP 0031, LLP 0021, LLP 0022 (attach to a running emulator, in a later PR of the stack)
+**Revised:** 2026-11-13 (decisions confirmed; the implementation in [As built](#as-built); device test results); 2026-11-14 (on Linux, one read on the capture thread for both roles; the Linux timing matrix in [Test plan and results](#test-plan-and-results)); by Claude Code, directed by Krystof Woldrich; 2026-11-14 (restack preserves inherited native failure guards, bounded socket reads and tail retry ownership; tail delivery shares each role's FPS budget), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-11-14 (the timeline's orientation follows the pose that the screen shows; run 6 in [Test plan and results](#test-plan-and-results)), by Claude Code (Claude Opus 5.5), after an agent found the fault in the media run; 2026-11-16 (stack inherits the merged fold-recording implementation from main), by Codex (gpt-6.1-sol), directed by Krystof Woldrich; 2026-12-02 (protocol 4 serves several consumers of each role, [LLP 0028](0028-emulator-capture-multiple-hubs.spec.md); Claude Code, directed by Krystof Woldrich); 2026-12-09 (save valid footage after unexpected capture interruptions), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich; 2026-12-10 (a note that protocol 4 replaced the one-consumer-per-role rule), by Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
+**Related:** LLP 0001, LLP 0013, LLP 0018, LLP 0031, LLP 0021, LLP 0028, LLP 0022 (attach to a running emulator, in a later PR of the stack)
 
 > File paths in `src/` are relative to the package that the text names. serve-emu is `packages/serve-emu/packages/serve-emu`, the agent is `packages/expo-emulator-capture`, and the Hub is `packages/expo-device-hub`.
 
@@ -120,6 +120,8 @@ PR 607 merged into `main` as `3df743a8` [observed: git history, 2026-11-16]. It 
 
 ### Agent protocol 3
 
+> Protocol 4 ([LLP 0028](0028-emulator-capture-multiple-hubs.spec.md#agent-slots)) replaced the one consumer for each role with four consumer slots. `assignRole` is now `assignSlot`, hello reports `protocol: 4` and `maxConsumers`, and the frame pools hold 16 (macOS) and 14 (Linux). The text below describes protocol 3 as it was built; the commands and records are unchanged.
+
 - **Roles.** A consumer sends `U` and one big-endian u32 before its first `S`: 0 for the stream, 1 for the recording. Its first `S` assigns the role; a consumer without `U` is a stream consumer, so older serve-emu builds work as before. A new consumer of an occupied role gets the `replaced` record and closes; the owner and the other role go on. A connection that has not sent `S` yet replaces nobody, and the agent keeps at most four of them [observed: `assignRole`, `accept` and `kMaxConnections` in `src/native/agent.cpp`].
 - **Canvas.** `C` and two big-endian u32 values set the recording's canvas, even edges from 2 to 4096. Without `C`, the recording takes the first frame's size, capped by the `S` longest edge, and keeps it [observed: `parseCanvas` in `src/native/protocol.h`, `encoderLoop`].
 - **Hello** reports `protocol: 3` and `clockUs`, the agent's timestamp clock sampled after encoder preflight, just before sending hello, so a consumer can move frame timestamps onto its own monotonic clock [observed: `helloJson`].
@@ -158,6 +160,8 @@ PR 607 merged into `main` as `3df743a8` [observed: git history, 2026-11-16]. It 
 These are Claude Code's choices where the decisions did not say; human review is pending.
 
 Saving valid footage after a `replaced` record or exhausted reconnects is now an explicit human decision, described above [confirmed: Krystof Woldrich, 2026-12-09]. The remaining choices below still need human review.
+
+Since [LLP 0028](0028-emulator-capture-multiple-hubs.spec.md#serve-emu), a second Hub gets its own recording consumer, and a refusal before the first configured record leaves the recording on the stream's packets.
 
 - When the agent drops the recording consumer while the device runs, as for a consumer that stopped reading, the source connects again. The new encoder's SPS and PPS must match the old ones, or the recording fails, as after a capture restart before this change.
 - The protocol letters `U` (role) and `C` (canvas), and a role that a connection takes with its first `S`, not when it connects.

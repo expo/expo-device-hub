@@ -125,6 +125,7 @@ describe("router recording with the capture agent", () => {
       await recorder.ready;
       return {
         canvas: { width: 1080, height: 2424 },
+        accepted: Promise.resolve(),
         close: () => {
           closes++;
         },
@@ -175,6 +176,7 @@ describe("router recording with the capture agent", () => {
           }
           return {
             canvas: { width: 1080, height: 2424 },
+            accepted: Promise.resolve(),
             close: () => {
               closes++;
             },
@@ -254,6 +256,7 @@ describe("router recording with the capture agent", () => {
       );
       return {
         canvas: { width: 1080, height: 2424 },
+        accepted: Promise.resolve(),
         close: () => {
           closes++;
         },
@@ -316,7 +319,7 @@ describe("router recording with the capture agent", () => {
         { width: 540, height: 1212 },
         "capture-recording",
       );
-      return { canvas: { width: 540, height: 1212 }, close: () => {} };
+      return { canvas: { width: 540, height: 1212 }, accepted: Promise.resolve(), close: () => {} };
     });
     try {
       await router.startScreenRecording({
@@ -373,7 +376,11 @@ describe("the recording's orientation timeline", () => {
       async (source) => {
         recorder = source.recorder;
         firstPts = agentFrame(recorder);
-        return { canvas: { width: 1080, height: 2424 }, close: () => {} };
+        return {
+          canvas: { width: 1080, height: 2424 },
+          accepted: Promise.resolve(),
+          close: () => {},
+        };
       },
       {
         readShownOrientation: async () => ({ orientation: shown, settling: false }),
@@ -444,7 +451,11 @@ describe("the recording's orientation timeline", () => {
       async (source) => {
         recorder = source.recorder;
         agentFrame(recorder);
-        return { canvas: { width: 1080, height: 2424 }, close: () => {} };
+        return {
+          canvas: { width: 1080, height: 2424 },
+          accepted: Promise.resolve(),
+          close: () => {},
+        };
       },
       {
         readShownOrientation: async () => ({ orientation: shown, settling: false }),

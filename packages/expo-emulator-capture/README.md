@@ -111,11 +111,11 @@ then:  Unix socket → serve-emu → Device Hub (WebCodecs or WebRTC)
   the first record says so, and a later connection tries again.
 - A consumer connects to the agent's socket, sets the stream size, frame rate and bit
   rate, and receives H.264. Consumers can disconnect and reconnect at any time.
-- The agent serves two consumers at once, each with its own encoder and settings: the live
-  stream and the recording. The agent copies each frame once for both. The recording keeps
-  the panel orientation and one canvas size, places each frame on it with black borders, and
-  has a keyframe at least once a second. Expo Device Hub records Android this way, so stream
-  changes, rotations and folds do not end its recording.
+- The agent serves up to four consumers at once (streams and recordings, for example of two
+  Hubs), each with its own encoder and settings. The agent copies each frame once for all of
+  them. The recording keeps the panel orientation and one canvas size, places each frame on
+  it with black borders, and has a keyframe at least once a second. Expo Device Hub records
+  Android this way, so stream changes, rotations and folds do not end its recording.
 - When a foldable folds or unfolds, the display size changes. The agent reconfigures
   the encoder and tells the consumer the new size.
 - When Android turns the display, the consumer sends the display rotation, and the agent
@@ -218,8 +218,9 @@ agent, without x264 headers; it needs clang, make and pkg-config, but no GPU or 
   missing.
 - The agent loads only when the emulator starts with it. Attaching to an emulator that is
   already running is not implemented.
-- Only the main display is captured. One consumer per role (stream and recording):
-  the first keeps ownership; a second Hub falls back to gRPC. Fan-out is a follow-up.
+- Only the main display is captured. Up to four consumers at the same time, of any role
+  (two Hubs that each stream and record). A fifth consumer is refused: its Hub streams with
+  gRPC and records the stream's packets.
 - The EAS macOS VMs cannot run the Android Emulator (Hypervisor.framework reports
   `HV_UNSUPPORTED` there), so the macOS agent was tested only on a physical Mac.
 - The default Linux agent reads frames back on a capture worker and supports only x264

@@ -13,7 +13,11 @@ import {
 } from "../src/capture-recording-source.ts";
 import type { FoldableDisplays } from "../src/fold.ts";
 import { GPU_RECORD, recordingSocketPath } from "../src/gpu-packet.ts";
-import { GpuCaptureEncoderError, GpuCaptureUnavailableError } from "../src/gpu-session.ts";
+import {
+  GpuCaptureBusyError,
+  GpuCaptureEncoderError,
+  GpuCaptureUnavailableError,
+} from "../src/gpu-session.ts";
 import { ScreenRecording } from "../src/screen-recording.ts";
 
 const sps = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0, 0x20]);
@@ -196,6 +200,11 @@ describe("capture recording source", () => {
     });
     const source = await start();
     try {
+      // Only an accepted recording connects again; a close before acceptance is a refusal.
+      agent.peers[0]!.write(
+        configured({ width: 1080, height: 2424 }, { x: 0, y: 0, width: 1080, height: 2424 }, 1_000),
+      );
+      await source.accepted;
       agent.peers[0]!.destroy();
       await until(() => agent.peers.length === 2);
       source.close();
@@ -452,7 +461,7 @@ describe("capture recording source", () => {
     // The bounding box of both displays.
     expect([...commands[1]!]).toEqual([0x43, 0, 0, 0x08, 0x1c, 0, 0, 0x09, 0x78]);
     expect(source.canvas).toEqual({ width: 2076, height: 2424 });
-    expect(recorder.followsFold).toBe(true);
+    expect(recorder.followsFold).toBe(false); // Hello has not committed capture capabilities.
     const canvas = source.canvas;
     recorder.observePose({ hingeAngle: 180, orientation: "portrait" });
     agent.peers[0]!.write(
@@ -462,6 +471,7 @@ describe("capture recording source", () => {
       ]),
     );
     await until(() => recorder.snapshot().status === "recording");
+    expect(recorder.followsFold).toBe(true);
     advance(1_000_000n);
     recorder.observePose({ hingeAngle: 0 });
     agent.peers[0]!.write(
@@ -517,7 +527,7 @@ describe("capture recording source", () => {
     await agent.close();
   });
 
-  test("reports a rejected recording canvas with the encoder's reason", async () => {
+  test("a rejected recording canvas reports the encoder's reason and leaves the recording to the stream", async () => {
     const { agent, start, recorder } = await setup();
     const message = "NVIDIA output width must be at least 146 pixels";
     agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
@@ -532,8 +542,11 @@ describe("capture recording source", () => {
           source.canvas.height,
         ),
       );
-      await expect(recorder.ready).rejects.toThrow(message);
-      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
+      // No frame reached the recorder, so the router records the stream's packets instead.
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureEncoderError);
+      await expect(source.accepted).rejects.toThrow(message);
+      expect(recorder.active).toBe(true);
+      expect(recorder.snapshot().status).toBe("waiting");
     } finally {
       source.close();
       await agent.close();
@@ -551,8 +564,10 @@ describe("capture recording source", () => {
       agent.peers[0]!.write(
         record(GPU_RECORD.configured, json({ encoderError: message }), 0n, 2, 2),
       );
-      await expect(recorder.ready).rejects.toThrow(message);
-      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureEncoderError);
+      await expect(source.accepted).rejects.toThrow(message);
+      expect(recorder.active).toBe(true);
+      expect(recorder.snapshot().status).toBe("waiting");
     } finally {
       source.close();
       await agent.close();
@@ -949,7 +964,7 @@ describe("capture recording source", () => {
     },
   );
 
-  test("a frame-source error before a decodable frame remains an explicit failure", async () => {
+  test("a frame-source error before any footage refuses capture and keeps fallback available", async () => {
     const { agent, start, recorder } = await setup();
     const message = "NVIDIA frame capture failed: incompatible renderer texture";
     agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
@@ -964,8 +979,10 @@ describe("capture recording source", () => {
           2,
         ),
       );
-      await expect(recorder.ready).rejects.toThrow(message);
-      expect(recorder.snapshot()).toMatchObject({ status: "failed", error: message });
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureEncoderError);
+      await expect(source.accepted).rejects.toThrow(message);
+      expect(recorder.active).toBe(true);
+      expect(recorder.snapshot().status).toBe("waiting");
     } finally {
       source.close();
       await agent.close();
@@ -975,7 +992,15 @@ describe("capture recording source", () => {
   test("an interruption before a decodable frame cannot publish an empty recording", async () => {
     const { agent, start, recorder } = await setup();
     agent.onConnect((socket) => socket.write(hello({ protocol: 3, clockUs: 1_000_000 })));
-    await start();
+    const source = await start();
+    agent.peers[0]!.write(
+      configured(
+        { width: 1080, height: 2424 },
+        { x: 0, y: 0, width: 1080, height: 2424 },
+        1_000_100,
+      ),
+    );
+    await source.accepted;
     agent.peers[0]!.write(record(GPU_RECORD.replaced, Buffer.alloc(0), 0n, 0, 0));
     await until(() => recorder.snapshot().status === "failed");
     expect(recorder.snapshot()).toEqual({
@@ -983,6 +1008,104 @@ describe("capture recording source", () => {
       error: "Recording received no decodable frame.",
     });
     await expect(recorder.finish()).rejects.toThrow("no decodable frame");
+    await agent.close();
+  });
+
+  test("a refused foldable recording leaves canvas and fold support to fallback", async () => {
+    const { agent, start, recorder } = await setup();
+    agent.onConnect((socket) =>
+      socket.write(hello({ protocol: 4, clockUs: 1_000_000 }, 2076, 2152)),
+    );
+    const source = await start({ displays: PIXEL_9_PRO_FOLD });
+    try {
+      await agent.commandsOf(0, 3);
+      agent.peers[0]!.end(record(GPU_RECORD.replaced, Buffer.alloc(0), 0n, 0, 0));
+      await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureBusyError);
+      expect(recorder.followsFold).toBe(false);
+      const fallback = {
+        canvas: { width: 1234, height: 1280 },
+        displays: PIXEL_9_PRO_FOLD,
+        maxSize: 1280,
+      };
+      expect(recorder.foldCanvas(fallback)).toBe(fallback);
+    } finally {
+      source.close();
+      await agent.close();
+      await recorder.finish().catch(() => {});
+    }
+  });
+
+  test("an agent with every consumer slot in use refuses the recording without failing it", async () => {
+    const { agent, start, recorder } = await setup();
+    // Other Hubs hold every slot: the agent answers the settings with the refusal and closes.
+    agent.onConnect((socket) =>
+      socket.write(hello({ protocol: 4, clockUs: 1_000_000, maxConsumers: 4 })),
+    );
+    const source = await start();
+    await agent.commandsOf(0, 3);
+    agent.peers[0]!.end(record(GPU_RECORD.replaced, Buffer.alloc(0), 0n, 0, 0));
+    await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureBusyError);
+    // The router records the stream's packets instead, so the recording still waits.
+    expect(recorder.active).toBe(true);
+    expect(recorder.snapshot().status).toBe("waiting");
+    await until(() => agent.peers[0]!.destroyed);
+    expect(agent.peers).toHaveLength(1); // No reconnect after a refusal.
+    await agent.close();
+  });
+
+  test("an agent that closes the recording before configuring it leaves it to the stream", async () => {
+    const { agent, start, recorder } = await setup();
+    // The agent takes the settings, then closes without a configured or replaced record.
+    agent.onConnect((socket) =>
+      socket.write(hello({ protocol: 4, clockUs: 1_000_000, maxConsumers: 4 })),
+    );
+    const source = await start();
+    await agent.commandsOf(0, 3);
+    agent.peers[0]!.destroy();
+    await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+    // The router records the stream's packets instead, so the recording still waits.
+    expect(recorder.active).toBe(true);
+    expect(recorder.snapshot().status).toBe("waiting");
+    expect(agent.peers).toHaveLength(1); // No reconnect before acceptance.
+    await agent.close();
+  });
+
+  test("an agent that does not configure the recording in time leaves it to the stream", async () => {
+    const { agent, start, recorder } = await setup();
+    agent.onConnect((socket) => socket.write(hello({ protocol: 4, clockUs: 1_000_000 })));
+    const source = await start({ acceptTimeoutMs: 30 });
+    await expect(source.accepted).rejects.toBeInstanceOf(GpuCaptureUnavailableError);
+    expect(recorder.active).toBe(true);
+    await agent.close();
+  });
+
+  test("a configured record in the same chunk as hello accepts the recording", async () => {
+    const { agent, start, recorder, samples } = await setup();
+    agent.onConnect((socket) => {
+      socket.write(hello({ protocol: 4, clockUs: 1_000_000 }));
+      // The agent answers the settings at once; the source's own timer must not refuse later.
+      socket.once("data", () =>
+        socket.write(
+          Buffer.concat([
+            configured(
+              { width: 1080, height: 2424 },
+              { x: 0, y: 0, width: 1080, height: 2424 },
+              1_000_100,
+            ),
+            record(GPU_RECORD.keyFrame, keyFrame, 1_000_100n, 1080, 2424),
+            record(GPU_RECORD.frame, delta, 1_016_767n, 1080, 2424),
+          ]),
+        ),
+      );
+    });
+    recorder.observePose({ orientation: "portrait" });
+    const source = await start({ acceptTimeoutMs: 30 });
+    await source.accepted;
+    await until(() => samples.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(recorder.active).toBe(true);
+    expect(agent.peers[0]!.destroyed).toBe(false);
+    source.close();
     await agent.close();
   });
 });

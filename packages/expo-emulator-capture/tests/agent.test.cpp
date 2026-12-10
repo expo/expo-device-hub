@@ -47,19 +47,19 @@ struct Source : expo_capture::FrameSource {
 int main() {
  using namespace expo_capture;
  Agent a; auto source=std::make_unique<Source>(); auto* s=source.get(); a.frames_=std::move(source);
- a.readMode_=ReadMode::Post; a.roles_[0].active=true; a.roles_[0].generation=1;
+ a.readMode_=ReadMode::Post; a.slots_[0].active=true; a.slots_[0].generation=1;
  s->during=[&](uint32_t h){ if(h==1) a.onPost(2,true); };
  PendingFrame old; bool copied=a.captureNow(old);
- assert(copied && old.frame.width==1 && a.roles_[0].pending.back().frame.width==2 && old.ptsUs<a.roles_[0].pending.back().ptsUs);
- a.roles_[0].pending.clear(); a.roles_[0].pacer.nextUs=0;
- s->during=[&](uint32_t){ a.roles_[0].generation++; };
- a.onPost(3,true); assert(a.roles_[0].pending.empty());
- auto connection=std::make_unique<Connection>(); connection->generation=1; connection->role=0;
- Connection* consumer=connection.get(); a.connections_.push_back(std::move(connection)); a.roles_[0].generation=1;
+ assert(copied && old.frame.width==1 && a.slots_[0].pending.back().frame.width==2 && old.ptsUs<a.slots_[0].pending.back().ptsUs);
+ a.slots_[0].pending.clear(); a.slots_[0].pacer.nextUs=0;
+ s->during=[&](uint32_t){ a.slots_[0].generation++; };
+ a.onPost(3,true); assert(a.slots_[0].pending.empty());
+ auto connection=std::make_unique<Connection>(); connection->generation=1; connection->role=0; connection->slot=0;
+ Connection* consumer=connection.get(); a.connections_.push_back(std::move(connection)); a.slots_[0].generation=1;
  a.sendRecord(1,kKeyFrame,100,100,60,nullptr,kMaxPayloadBytes+1,1,false);
  const uint8_t delta=1;
  a.sendRecord(1,kFrame,100,100,60,&delta,1,2,true);
- assert(consumer->dropUntilKey && a.roles_[0].keyNeededByOutput && consumer->output.empty());
+ assert(consumer->dropUntilKey && a.slots_[0].keyNeededByOutput && consumer->output.empty());
  a.sendRecord(1,kKeyFrame,100,100,60,&delta,1,3,false);
  a.sendRecord(1,kFrame,100,100,60,&delta,1,4,true);
  assert(!consumer->dropUntilKey && consumer->output.size()==2);
@@ -79,38 +79,38 @@ int main() {
  // A new recording must not inherit the previous stream post's old timestamp.
  for (ReadMode mode : {ReadMode::Lag, ReadMode::LagAsync}) {
   Agent joined; joined.frames_=std::make_unique<Source>(); joined.readMode_=mode;
-  joined.roles_[0].active=true; joined.roles_[0].generation=11;
+  joined.slots_[0].active=true; joined.slots_[0].generation=11;
   joined.onPost(40,true);
   joined.previousPts_=1; // An image posted before a long static interval.
-  joined.roles_[1].active=true; joined.roles_[1].generation=22;
-  joined.roles_[1].pacer.nextUs=0;
+  joined.slots_[1].active=true; joined.slots_[1].generation=22;
+  joined.slots_[1].pacer.nextUs=0;
   joined.onPost(41,true); // The recording joins before its first on-demand read.
-  assert(joined.roles_[1].pending.empty());
-  assert(joined.roles_[1].pacer.nextUs==0 && "old pixels must not consume new-role budget");
+  assert(joined.slots_[1].pending.empty());
+  assert(joined.slots_[1].pacer.nextUs==0 && "old pixels must not consume new-role budget");
   if (mode==ReadMode::LagAsync) {
    assert(joined.asyncHandle_==40 && joined.asyncGenerations_[1]==0 && !joined.asyncTake_[1]);
   } else {
-   assert(joined.roles_[0].pending.back().frame.width==40);
+   assert(joined.slots_[0].pending.back().frame.width==40);
   }
   auto tail=joined.tail_.takeIfDue(int64_t(joined.clockUs())+LagTail::delayUs);
   assert(tail); joined.captureTail(*tail,tail->postUs+LagTail::delayUs);
-  assert(joined.roles_[1].pending.size()==1);
-  assert(joined.roles_[1].pending.back().frame.width==41 && joined.roles_[1].pending.back().ptsUs>1);
+  assert(joined.slots_[1].pending.size()==1);
+  assert(joined.slots_[1].pending.back().frame.width==41 && joined.slots_[1].pending.back().ptsUs>1);
  }
  // The pending final pixels outrank an on-demand K for each role, including in-flight reads.
  for (auto mode : {ReadMode::Post,ReadMode::Lag,ReadMode::LagAsync}) {
   Agent lag; lag.readMode_=mode; lag.frames_=std::make_unique<Source>(); latest=20;
-  for(auto& state:lag.roles_){state.active=true;state.generation=1;state.pacer.nextUs=1e12;}
+  for(auto& state:lag.slots_){state.active=true;state.generation=1;state.pacer.nextUs=1e12;}
   lag.onPost(22,true);
   PendingFrame stale;
-  for(int role=0;role<kRoleCount;role++) assert(!lag.captureNow(stale,role));
+  for(int role=0;role<kMaxConsumers;role++) assert(!lag.captureNow(stale,role));
   {std::lock_guard<std::mutex> guard(lag.asyncMutex_);lag.tail_.takeIfDue(2'000'000);}
-  for(int role=0;role<kRoleCount;role++) assert(!lag.captureNow(stale,role));
+  for(int role=0;role<kMaxConsumers;role++) assert(!lag.captureNow(stale,role));
  }
  pid_t child=fork();assert(child>=0);
  if(child==0){
   auto* retry=new Agent;retry->frames_=std::make_unique<Source>();retry->readMode_=ReadMode::Post;
-  retry->roles_[0].active=true;retry->roles_[0].generation=1; latest=40;
+  retry->slots_[0].active=true;retry->slots_[0].generation=1; latest=40;
   dropFirstForced=true;forcedFrames=0;
   std::thread([retry]{retry->encoderLoop(0);}).detach();retry->onPost(40,true);
   for(int n=0;n<200 && forcedFrames<2;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -121,7 +121,7 @@ int main() {
  child=fork();assert(child>=0);
  if(child==0){
   alarm(2);Agent lockAgent;lockAgent.readMode_=ReadMode::Post;lockAgent.frames_=std::make_unique<Source>();
-  lockAgent.roles_[0].active=true;lockAgent.roles_[0].generation=1;
+  lockAgent.slots_[0].active=true;lockAgent.slots_[0].generation=1;
   modelRendererLock=true;handleReadEntered=false;rendererLock.lock();
   std::thread reader([&]{PendingFrame f;lockAgent.captureNow(f);});
   for(int n=0;n<200 && !handleReadEntered;n++)std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -132,7 +132,7 @@ int main() {
  // A repaint during an on-demand read invalidates that worker-local frame too.
  child=fork();assert(child>=0);
  if(child==0){
-  auto* local=new Agent;local->readMode_=ReadMode::Post;local->roles_[0].active=true;local->roles_[0].generation=1;local->roles_[0].keyRequested=true;
+  auto* local=new Agent;local->readMode_=ReadMode::Post;local->slots_[0].active=true;local->slots_[0].generation=1;local->slots_[0].keyRequested=true;
   auto reader=std::make_unique<Source>();reader->during=[&](uint32_t h){if(h==77){latest=78;local->onPost(78,false);}};
   local->frames_=std::move(reader);latest=77;encodedWidth=0;encodedInvalidated=false;
   std::thread([local]{local->encoderLoop(0);}).detach();
@@ -148,21 +148,47 @@ int main() {
  assert(stat(path.c_str(),&primary)==0 && stat(recordingSocketPath(path).c_str(),&recording)==0);
  assert(primary.st_ino==recording.st_ino && primary.st_dev==recording.st_dev);
  sockaddr_un address{}; address.sun_family=AF_UNIX; strcpy(address.sun_path,path.c_str());
- int first=socket(AF_UNIX,SOCK_STREAM,0);
- int connected=connect(first,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
- socketAgent.accept(); uint64_t owner=socketAgent.connections_.front()->generation;
- socketAgent.assignRole(*socketAgent.connections_.front(),StreamSettings{});
- int second=socket(AF_UNIX,SOCK_STREAM,0);
- connected=connect(second,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
- socketAgent.accept(); socketAgent.assignRole(*socketAgent.connections_.back(),StreamSettings{});
- assert(socketAgent.roles_[0].generation==owner && socketAgent.connections_.size()==1);
- close(second); ssize_t sent=write(first,"K",1); assert(sent==1); close(first);
- int retry=socket(AF_UNIX,SOCK_STREAM,0);
- connected=connect(retry,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
- socketAgent.accept(); uint64_t newOwner=socketAgent.connections_.back()->generation;
- socketAgent.assignRole(*socketAgent.connections_.back(),StreamSettings{});
- assert(socketAgent.roles_[0].generation==newOwner && socketAgent.connections_.size()==1);
- close(retry); socketAgent.disconnect(newOwner,"test"); close(socketAgent.listener_); close(socketAgent.socketLock_);
+ auto connectClient=[&]{
+   int fd=socket(AF_UNIX,SOCK_STREAM,0);
+   int connected=connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address)); assert(connected==0);
+   socketAgent.accept(); return fd;
+ };
+ // Several consumers of each role take their own slots; none replaces another (two Hubs that
+ // each stream and record).
+ std::vector<int> clients; std::vector<uint64_t> owners;
+ for (int i=0;i<kMaxConsumers;i++) {
+   clients.push_back(connectClient());
+   Connection& client=*socketAgent.connections_.back();
+   client.requestedRole=i%2 ? kRoleRecording : kRoleStream;
+   socketAgent.assignSlot(client,StreamSettings{});
+   owners.push_back(client.generation);
+ }
+ assert(socketAgent.connections_.size()==size_t(kMaxConsumers));
+ for (int i=0;i<kMaxConsumers;i++)
+   assert(socketAgent.slots_[i].generation==owners[i] && socketAgent.slots_[i].active &&
+          socketAgent.slots_[i].role==(i%2 ? kRoleRecording : kRoleStream) &&
+          socketAgent.find(owners[i])->slot==i);
+ // At the limit, a new consumer learns that capture is unavailable and closes; the others go on.
+ int extra=connectClient();
+ socketAgent.assignSlot(*socketAgent.connections_.back(),StreamSettings{});
+ assert(socketAgent.connections_.size()==size_t(kMaxConsumers));
+ for (int i=0;i<kMaxConsumers;i++) assert(socketAgent.slots_[i].generation==owners[i]);
+ uint8_t header[kHeaderBytes]; size_t got=0;
+ while (got<kHeaderBytes) { ssize_t n=read(extra,header+got,kHeaderBytes-got); assert(n>0); got+=size_t(n); }
+ assert(readU32(header+16)==kReplaced);
+ close(extra);
+ // A consumer that closed behind a final command frees its slot for a reconnect at the limit.
+ ssize_t sent=write(clients[0],"K",1); assert(sent==1); close(clients[0]);
+ int retry=connectClient(); uint64_t newOwner=socketAgent.connections_.back()->generation;
+ socketAgent.assignSlot(*socketAgent.connections_.back(),StreamSettings{});
+ assert(socketAgent.slots_[0].generation==newOwner && socketAgent.connections_.size()==size_t(kMaxConsumers));
+ for (int i=1;i<kMaxConsumers;i++) assert(socketAgent.slots_[i].generation==owners[i]);
+ // A closed consumer frees only its own slot.
+ socketAgent.disconnect(owners[1],"test");
+ assert(!socketAgent.slots_[1].active && socketAgent.slots_[1].generation==0 && socketAgent.slots_[2].active);
+ close(retry); for (int i=1;i<kMaxConsumers;i++) close(clients[i]);
+ for (uint64_t owner : {newOwner,owners[2],owners[3]}) socketAgent.disconnect(owner,"test");
+ close(socketAgent.listener_); close(socketAgent.socketLock_);
  unlink(recordingSocketPath(path).c_str()); unlink(path.c_str()); unlink((path+".lock").c_str());
  auto listener=[&](Agent& instance,const std::string& name){
   instance.frames_=std::make_unique<Source>(); instance.g_.getFB=[]()->void*{return nullptr;};
@@ -187,5 +213,5 @@ int main() {
  assert(lstat(recordingSocketPath(longPath).c_str(),&preserved)==0 && S_ISSOCK(preserved.st_mode));
  unlinkBoundSocket();close(longAgent.listener_);close(longAgent.socketLock_);unlink((longPath+".lock").c_str());
  rmdir(dir);
- puts("real two-role agent frame freshness, generation, decoder recovery and first-owner checks passed");
+ puts("real consumer-slot agent frame freshness, generation, decoder recovery and first-owner checks passed");
 }

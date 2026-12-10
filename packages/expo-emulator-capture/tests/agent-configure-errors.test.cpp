@@ -62,10 +62,11 @@ int main() {
   auto* agent = new Agent;
   auto connection = std::make_unique<Connection>();
   connection->role = 0;
+  connection->slot = 0;
   connection->generation = 1;
   agent->connections_.push_back(std::move(connection));
-  agent->roles_[0].active = true;
-  agent->roles_[0].generation = 1;
+  agent->slots_[0].active = true;
+  agent->slots_[0].generation = 1;
   uint64_t pts = 1;
   const auto offer = [&] {
     std::lock_guard<std::mutex> lock(agent->encodeMutex_);
@@ -73,9 +74,9 @@ int main() {
     frame.frame.width = frame.frame.height = 256;
     frame.frame.path = FramePath::Gpu;
     frame.ptsUs = pts++;
-    frame.generations[0] = agent->roles_[0].generation;
-    agent->roles_[0].pending.push_back(std::move(frame));
-    agent->roles_[0].wake.notify_one();
+    frame.generations[0] = agent->slots_[0].generation;
+    agent->slots_[0].pending.push_back(std::move(frame));
+    agent->slots_[0].wake.notify_one();
   };
   const auto records = [&](size_t expected) {
     std::lock_guard<std::mutex> lock(agent->outputMutex_);
@@ -99,8 +100,8 @@ int main() {
   records(1);
   {
     std::lock_guard<std::mutex> lock(agent->encodeMutex_);
-    agent->roles_[0].settings.bitRate++;
-    agent->roles_[0].settingsChanged = true;
+    agent->slots_[0].settings.bitRate++;
+    agent->slots_[0].settingsChanged = true;
   }
   offer();
   gate->release(3);
@@ -111,7 +112,7 @@ int main() {
   records(2);  // Same error must reach a fresh settings attempt.
   {
     std::lock_guard<std::mutex> lock(agent->encodeMutex_);
-    agent->roles_[0].generation = 2;
+    agent->slots_[0].generation = 2;
   }
   {
     std::lock_guard<std::mutex> lock(agent->outputMutex_);

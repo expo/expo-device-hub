@@ -802,11 +802,33 @@ test("preserves ownership rejection while scrcpy controls are still starting", a
   }
 });
 
+test("a protocol 4 refusal after hello reports full consumer slots and still falls back", async () => {
+  const fixture = await gpuFixture();
+  try {
+    const slotsHello = record(
+      GPU_RECORD.hello,
+      json({ protocol: 4, maxConsumers: 4 }),
+      0n,
+      1440,
+      2560,
+    );
+    fixture.onConnect((socket) =>
+      socket.end(Buffer.concat([slotsHello, record(GPU_RECORD.replaced)])),
+    );
+    const start = fixture.start();
+    // The router keys the gRPC fallback on this class, so the refusal keeps it.
+    await expect(start).rejects.toBeInstanceOf(GpuCaptureReplacedError);
+    await expect(start).rejects.toThrow("no free consumer slot");
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("rejection before hello reports busy without starting scrcpy controls", async () => {
   const fixture = await gpuFixture();
   try {
     fixture.onConnect((socket) => socket.end(record(GPU_RECORD.replaced)));
-    await expect(fixture.start()).rejects.toThrow("already in use");
+    await expect(fixture.start()).rejects.toThrow("no free consumer slot");
     expect(fixture.controls).toHaveLength(0);
   } finally {
     await fixture.close();

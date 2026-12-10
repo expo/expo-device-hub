@@ -42,10 +42,12 @@ class FailingSource final : public expo_capture::FrameSource {
 void connect(expo_capture::Agent& a, int role, uint64_t generation) {
   using namespace expo_capture;
   auto connection = std::make_unique<Connection>();
-  connection->role = role;
+  connection->slot = role;
+  connection->requestedRole = role % kRoleCount;
   connection->generation = generation;
   a.connections_.push_back(std::move(connection));
-  auto& state = a.roles_[role];
+  auto& state = a.slots_[role];
+  state.role = role % kRoleCount;
   state.active = true;
   state.generation = generation;
   state.captureFailures = 0;
@@ -76,45 +78,48 @@ int main() {
   auto* fail = source.get();
   a.frames_ = std::move(source);
   a.readMode_ = ReadMode::Post;
-  connect(a, 0, 1);
-  connect(a, 1, 2);
+  for (int slot = 0; slot < kMaxConsumers; slot++) connect(a, slot, uint64_t(slot + 1));
   auto post = [&] {
-    for (auto& role : a.roles_) role.pacer.nextUs = 0;
+    for (auto& role : a.slots_) role.pacer.nextUs = 0;
     a.onPost(10, true);
   };
   // Missing/recycled buffers are transient and consume no registration budget.
   fail->kind = CaptureFailure::Transient;
   for (int n = 0; n < 35; n++) post();
-  assert(a.roles_[0].captureFailures == 0 && a.roles_[0].active);
+  assert(a.slots_[0].captureFailures == 0 && a.slots_[0].active);
   fail->kind = CaptureFailure::Retryable;
   for (int n = 0; n < 29; n++) post();
-  assert(a.connections_[0]->output.empty() && a.roles_[0].active);
+  assert(a.connections_[0]->output.empty() && a.slots_[0].active);
   // A successful copy resets the budget for every role that shared it.
   fail->succeed = true;
   post();
-  assert(a.roles_[0].captureFailures == 0 && a.roles_[1].captureFailures == 0);
-  for (auto& role : a.roles_) role.pending.clear();
+  assert(a.slots_[0].captureFailures == 0 && a.slots_[1].captureFailures == 0);
+  for (auto& role : a.slots_) role.pending.clear();
   fail->succeed = false;
   for (int n = 0; n < 30; n++) post();
-  assert(!a.roles_[0].active && !a.roles_[1].active);
-  for (const auto& connection : a.connections_) verifyError(*connection);
+  assert(!a.slots_[0].active && !a.slots_[1].active);
+  for (const auto& connection : a.connections_) {
+    verifyError(*connection);
+    const uint32_t expectedWidth = connection->requestedRole == kRoleRecording ? 2076 : 720;
+    assert(readU32(connection->output.front().bytes.data() + 20) == expectedWidth);
+  }
   assert(readU32(a.connections_[0]->output.front().bytes.data() + 20) == 720);
   assert(readU32(a.connections_[1]->output.front().bytes.data() + 20) == 2076);
   const int stoppedAt = fail->calls;
   post();
   assert(fail->calls == stoppedAt);
 
-  a.disconnect(1, "fixture consumer closes on capture error");
-  a.disconnect(2, "fixture consumer closes on capture error");
+  for (uint64_t generation = 1; generation <= kMaxConsumers; generation++)
+    a.disconnect(generation, "fixture consumer closes on capture error");
   auto replacement = std::make_unique<Connection>();
-  replacement->generation = 3;
+  replacement->generation = kMaxConsumers + 1;
   auto* next = replacement.get();
   a.connections_.push_back(std::move(replacement));
-  a.assignRole(*next, StreamSettings{});
-  assert(a.roles_[0].captureFailures == 0 && a.roles_[0].active);
+  a.assignSlot(*next, StreamSettings{});
+  assert(a.slots_[0].captureFailures == 0 && a.slots_[0].active);
   fail->succeed = true;
   post();
-  assert(a.roles_[0].pending.size() == 1 && a.connections_[0]->output.empty());
+  assert(a.slots_[0].pending.size() == 1 && a.connections_[0]->output.empty());
 
   // Later sessions can retry. A known incompatible descriptor fails at once,
   // whether read from the hook, an idle tail or on demand.
@@ -127,14 +132,14 @@ int main() {
     connect(b, 0, uint64_t(100 + path));
     if (path == 0) b.onPost(10, true);
     else if (path == 1) {
-      bool take[kRoleCount] = {}; take[0] = true;
+      bool take[kMaxConsumers] = {}; take[0] = true;
       b.deliverTail(10, 0, take, b.generations(), 1);
     } else {
-      b.roles_[0].announcedWidth = b.roles_[0].announcedHeight = 0;
+      b.slots_[0].announcedWidth = b.slots_[0].announcedHeight = 0;
       PendingFrame frame;
       assert(!b.captureNow(frame));
     }
-    assert(!b.roles_[0].active);
+    assert(!b.slots_[0].active);
     verifyError(*b.connections_[0]);
   }
   // Reads paced only for the stream cannot spend or reset the recording budget.
@@ -146,15 +151,15 @@ int main() {
     mixed.readMode_ = ReadMode::Post;
     connect(mixed, 0, 1000);
     connect(mixed, 1, 1001);
-    mixed.roles_[1].fps = 1;
-    mixed.roles_[1].pacer.previousFps = 1;
-    mixed.roles_[1].pacer.nextUs = double(mixed.clockUs() + 10'000'000);
-    mixed.roles_[1].captureFailures = 7;
+    mixed.slots_[1].fps = 1;
+    mixed.slots_[1].pacer.previousFps = 1;
+    mixed.slots_[1].pacer.nextUs = double(mixed.clockUs() + 10'000'000);
+    mixed.slots_[1].captureFailures = 7;
     const auto read = [&] {
-      mixed.roles_[0].pacer.nextUs = 0;
+      mixed.slots_[0].pacer.nextUs = 0;
       if (path == 0) mixed.onPost(10, true);
       else if (path == 1) {
-        bool take[kRoleCount] = {}; take[0] = true;
+        bool take[kMaxConsumers] = {}; take[0] = true;
         mixed.deliverTail(10, 0, take, mixed.generations(), mixed.nextPts());
       } else {
         PendingFrame frame;
@@ -163,12 +168,12 @@ int main() {
     };
     source->succeed = true;
     read();
-    assert(mixed.roles_[1].captureFailures == 7 && "another role's success must not reset the budget");
-    mixed.roles_[0].pending.clear();
+    assert(mixed.slots_[1].captureFailures == 7 && "another role's success must not reset the budget");
+    mixed.slots_[0].pending.clear();
     source->succeed = false;
     for (int n = 0; n < 30; n++) read();
-    assert(!mixed.roles_[0].active);
-    assert(mixed.roles_[1].active && mixed.roles_[1].captureFailures == 7);
+    assert(!mixed.slots_[0].active);
+    assert(mixed.slots_[1].active && mixed.slots_[1].captureFailures == 7);
     assert(mixed.connections_[1]->output.empty());
   }
 
@@ -176,11 +181,11 @@ int main() {
   Agent c;
   auto staleSource = std::make_unique<FailingSource>();
   staleSource->kind = CaptureFailure::Terminal;
-  staleSource->during = [&] { c.roles_[0].generation = 999; };
+  staleSource->during = [&] { c.slots_[0].generation = 999; };
   c.frames_ = std::move(staleSource);
   c.readMode_ = ReadMode::Post;
   connect(c, 0, 10);
   c.onPost(10, true);
-  assert(c.roles_[0].active && c.connections_[0]->output.empty());
+  assert(c.slots_[0].active && c.connections_[0]->output.empty());
   puts("real NVIDIA agent reports terminal/bounded capture errors, resets on success and isolates generations");
 }
