@@ -1279,6 +1279,7 @@ async function serve(
     debugStreamPath?: string;
     requireToken?: boolean;
     orphan?: boolean;
+    defaultEgressBoot?: SimulatorBootIdentity;
     residentBoots?: Readonly<Record<string, SimulatorBootIdentity>>;
     warmDevices?: string[];
     /** Devices that startup already booted and armed with their default capabilities. */
@@ -1577,6 +1578,7 @@ async function serve(
           claimed = true;
           warmupCancellation.abort();
         },
+        options.defaultEgressBoot,
       );
     }
     // Record only after the same resident boot survives preview and ownership setup.
@@ -2401,6 +2403,7 @@ Examples:
     }
     let targets = devices;
     const residentBoots: Record<string, SimulatorBootIdentity> = {};
+    let defaultEgressBoot: SimulatorBootIdentity | undefined;
     let warmDevices: string[] = [];
     const defaultsInitialized = new Set<string>();
     // A preview with no app startup or capture; those keep arming and defaults separate.
@@ -2426,7 +2429,16 @@ Examples:
           `[startup] ${JSON.stringify({ phase: "cli", version: program.version() })}\n`,
         );
         targets = await timeStartup("device-resolution", () => resolveTargetDevices(devices));
-        if (egressPolicy !== undefined) targets = targets.map((udid) => udid.toUpperCase());
+        // Check the full request before the orphan path separates background devices.
+        const defaultWarmup =
+          opts.orphan &&
+          devices.length === 1 &&
+          targets.length === 1 &&
+          egressPolicy === undefined &&
+          !installAppPath &&
+          !bundleId;
+        if (egressPolicy !== undefined || defaultWarmup)
+          targets = targets.map((udid) => udid.toUpperCase());
         if (opts.orphan) {
           targets = [...new Set(targets)];
           if (targets.length > 1 && (installAppPath || bundleId))
@@ -2469,14 +2481,22 @@ Examples:
           const observed = isStreamHelper ? await checkResidentEgressBoot(udid) : null;
           const handled = isStreamHelper
             ? observed
-            : await requiredEgressStartup(udid, egressPolicy, () => {
-                if (sessionStopping) throw new Error("Session is stopping");
-              });
+            : await requiredEgressStartup(
+                udid,
+                egressPolicy,
+                () => {
+                  if (sessionStopping) throw new Error("Session is stopping");
+                },
+                { defaultWarmup },
+              );
           if (observed) {
             await simctl(["bootstatus", udid], BOOT_TIMEOUT_MS);
             await checkResidentEgressBoot(udid, observed);
           }
-          if (handled) residentBoots[udid] = handled;
+          if (handled) {
+            residentBoots[udid] = handled;
+            if (defaultWarmup) defaultEgressBoot = handled;
+          }
           if (!handled) await ensureBooted(udid);
           if (sessionStopping) return;
         }
@@ -2613,6 +2633,7 @@ Examples:
         networkCapture: !!opts.networkCapture,
         networkCaptureProxy: opts.networkCaptureProxy,
         residentBoots,
+        defaultEgressBoot,
         clipboard: isStreamHelper ? "unmanaged" : !capabilities.disable.includes("clipboard"),
         networkCaptureFields: opts.networkCaptureField,
       });

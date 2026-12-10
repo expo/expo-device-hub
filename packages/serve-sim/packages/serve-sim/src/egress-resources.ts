@@ -158,7 +158,10 @@ export function assertNoResidentEgress(udid: string, operation: string): void {
 export function assertEgressSessionOwner(udid: string, ownerPid = process.pid): void {
   assertDeviceOwnership(canonicalDeviceKey(udid), ownerPid, "egressPolicy");
 }
-export async function checkResidentEgress(udid: string): Promise<ResidentEgressRecord> {
+export async function checkResidentEgress(
+  udid: string,
+  expectedBoot?: SimulatorBootIdentity,
+): Promise<ResidentEgressRecord> {
   udid = canonicalDevice(udid);
   const guard = residentEgress(udid);
   const saved = guard?.resident;
@@ -166,6 +169,8 @@ export async function checkResidentEgress(udid: string): Promise<ResidentEgressR
     throw new Error(
       "No compatible resident egress enrollment for this Simulator boot; use a cold start",
     );
+  if (expectedBoot && !sameBoot(saved.boot, expectedBoot))
+    throw new Error("Simulator boot changed since orphan warmup; use a cold start");
   await checkAssets(udid, guard);
   if (!sameBoot(saved.boot, await simulatorEgressBoot(udid, dirname(guard.dylib))))
     throw new Error("Simulator boot changed; the old resident egress enrollment cannot be reused");
@@ -524,11 +529,15 @@ export async function startResidentEgress(
   udid: string,
   policy: EgressPolicy,
   assertActive: () => void,
-): Promise<SimulatorBootIdentity> {
+  { onlyIfShutdown = false } = {},
+): Promise<SimulatorBootIdentity | null> {
   udid = canonicalDevice(udid);
   return withLaunchStateLock(udid, async () => {
     assertActive();
+    if (onlyIfShutdown && (await getDeviceState(udid)) !== "Shutdown") return null;
+    assertActive();
     const rollback = await prepareResidentEgressUnlocked(udid, policy);
+    if (onlyIfShutdown && !rollback) return null;
     let bootAttempted = false;
     try {
       const checked = rollback ? undefined : residentEgress(udid);
