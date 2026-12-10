@@ -999,7 +999,7 @@ test("automatic warmup skips an already running uninstrumented Simulator", async
       null,
     );
   });
-  expect(readLaunchState(udid)).toBeUndefined();
+  expect(readLaunchState(udid)).toBeNull();
   expect(
     readFileSync(log, "utf8")
       .trim()

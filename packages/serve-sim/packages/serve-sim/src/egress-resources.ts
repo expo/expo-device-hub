@@ -534,8 +534,10 @@ export async function startResidentEgress(
   udid = canonicalDevice(udid);
   return withLaunchStateLock(udid, async () => {
     assertActive();
-    if (onlyIfShutdown && (await getDeviceState(udid)) !== "Shutdown") return null;
-    assertActive();
+    if (onlyIfShutdown) {
+      if ((await getDeviceState(udid)) !== "Shutdown") return null;
+      assertActive();
+    }
     const rollback = await prepareResidentEgressUnlocked(udid, policy);
     if (onlyIfShutdown && !rollback) return null;
     let bootAttempted = false;
