@@ -64,6 +64,18 @@ test("a key that reached no transport fails its acknowledgement and disables lat
   }
 });
 
+test("a key down that reached no transport rejects, and its key up still resolves", async () => {
+  const { hid } = hidWith({ key: async () => false });
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(hid.key("down", KeyA)).rejects.toThrow("keyboard input is unavailable");
+    hid.keyboardUnavailable = false;
+    await expect(hid.key("up", KeyA)).resolves.toBeUndefined();
+  } finally {
+    log.mockRestore();
+  }
+});
+
 test("an addon that returns nothing leaves keyboard availability unchanged", async () => {
   const { hid, changes } = hidWith({
     touch: async () => undefined,

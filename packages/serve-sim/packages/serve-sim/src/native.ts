@@ -376,13 +376,20 @@ export class NativeHid {
     return this.guard("buttonHid", () => this.handle.buttonHid(page, usage, phase), undefined);
   }
 
-  key(type: KeyType, usage: number): Promise<void> {
+  async key(type: KeyType, usage: number): Promise<void> {
     if (this.keyboardUnavailable) return this.rejectUnavailableKeyboard("key");
-    return this.guard(
+    const available = await this.guard(
       "key",
-      async () => this.noteKeyboard(await this.handle.key(type, usage)),
+      async () => {
+        const result = await this.handle.key(type, usage);
+        this.noteKeyboard(result);
+        return result;
+      },
       undefined,
     );
+    // A key down that reached no transport must not be recorded as held.
+    // A key up still resolves, so a held key is always released.
+    if (type === "down" && available === false) return this.rejectUnavailableKeyboard("key");
   }
 
   /** Clipboard shortcuts need a failed keypress to reach their acknowledgement path. */
