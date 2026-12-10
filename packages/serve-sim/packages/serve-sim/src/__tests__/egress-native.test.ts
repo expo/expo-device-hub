@@ -125,10 +125,54 @@ test("probe skips a Simulator that exits during the argument read", () => {
 test("probe preserves the argument read error when candidate identity remains visible", () => {
   let failure: unknown;
   try {
-    run(visibilityProbe, [uid], { ...process.env, EG_TEST_PROBE_ERROR: "ARGS_UNREADABLE" });
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_UNREADABLE",
+      EG_TEST_PROBE_UDID: uid,
+    });
   } catch (error) {
     failure = error;
   }
   expect(failure).toBeDefined();
   expect(String((failure as { stderr: string }).stderr)).toContain("Permission denied");
+});
+
+test("probe skips pre-exec posix_spawn children of launchd_sim and finds the Simulator boot", () => {
+  const result = JSON.parse(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "PRE_EXEC_CHILD",
+      EG_TEST_PROBE_UDID: uid,
+    }),
+  );
+  expect(result).toEqual({ pid: 424243, startedAt: "1000:100" });
+});
+
+test("probe retries transient EINVAL on a live launchd_sim candidate while identity holds", () => {
+  const result = JSON.parse(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_TRANSIENT_EINVAL",
+      EG_TEST_PROBE_UDID: uid,
+    }),
+  );
+  expect(result).toEqual({ pid: 424242, startedAt: "1000:100" });
+});
+
+test("probe rejects persistent EINVAL or a changed process identity on argument read", () => {
+  for (const mode of ["ARGS_PERSISTENT_EINVAL", "ARGS_REUSED_PID_EINVAL"]) {
+    let failure: unknown;
+    try {
+      run(visibilityProbe, [uid], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: mode,
+        EG_TEST_PROBE_UDID: uid,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeDefined();
+    expect(String((failure as { stderr: string }).stderr)).toContain("424242");
+    expect(String((failure as { stderr: string }).stderr)).toContain("Invalid argument");
+  }
 });
