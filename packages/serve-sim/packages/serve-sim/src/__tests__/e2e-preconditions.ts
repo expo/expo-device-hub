@@ -45,11 +45,11 @@ export function readInsert(udid: string): string | null {
 }
 
 /**
- * A loader removal makes up to three `launchctl` spawns, each with a 15 s limit.
- * On iOS 27 these can outlast a 30 s hook. Allow time for them and the
- * rest of the hook, such as stopping a detached helper or restoring test state.
+ * Loader removal allows 15 s each for the config unset and insert read, then
+ * 30 s for the final insert write. Allow time for all three and the rest of
+ * cleanup, such as stopping a detached helper or restoring test state.
  */
-// @ref LLP 0011#boot-is-a-readiness-barrier — cleanup spawns keep their 15-second limit.
+// @ref LLP 0011#boot-is-a-readiness-barrier — loader cleanup spawn limits.
 export const LOADER_CLEANUP_HOOK_TIMEOUT_MS = 90_000;
 
 /** CI requires preconditions to fail explicitly instead of silently skipping. */

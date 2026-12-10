@@ -8,6 +8,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
 #include <notify.h>
+#include <time.h>
 
 static void Record(NSString *kind, NSString *detail) {
   NSArray<NSString *> *dirs =
@@ -596,6 +597,113 @@ static void RecordCameraDiscovery(void) {
       Record(@"discovery", [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
       last = snapshot;
     }
+  }];
+}
+
+// Each Darwin significant time change that reached this process: the post Calendar refreshes
+// on. UIKit does not turn each one into its own notification (a post that arrives before the
+// zone changes gives none), so only this count shows how many arrived.
+static NSUInteger darwinTimeChanges = 0;
+
+static void CountDarwinTimeChanges(void (*record)(void)) {
+  int token = 0;
+  notify_register_dispatch("SignificantTimeChangeNotification", &token, dispatch_get_main_queue(),
+                           ^(__unused int t) {
+    // First without this post: when the process applied a change before this handler ran, the
+    // first record of that change must not count it.
+    record();
+    darwinTimeChanges++;
+    record();
+  });
+}
+
+// A time test changes the time while a second app is in the background. iOS suspends an app a
+// moment after it leaves the foreground, and a suspended app applies a change only when it
+// resumes, so the fixture asks for the background time an app gets to finish its work.
+static UIBackgroundTaskIdentifier backgroundTask;
+static BOOL inBackgroundTask = NO;
+
+static void EndBackgroundTask(void) {
+  if (!inBackgroundTask) return;
+  inBackgroundTask = NO;
+  [UIApplication.sharedApplication endBackgroundTask:backgroundTask];
+}
+
+static void KeepRunningInBackground(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(__unused NSNotification *note) {
+      EndBackgroundTask();
+      backgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithExpirationHandler:^{
+        Record(@"background", @"expired");
+        EndBackgroundTask();
+      }];
+      inBackgroundTask = backgroundTask != UIBackgroundTaskInvalid;
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(__unused NSNotification *note) {
+      EndBackgroundTask();
+    }];
+  });
+}
+
+// Host uptime in ms. Simulator processes share the Mac's monotonic clock, so a test can compare
+// the times that two apps record.
+static double MonotonicMs(void) {
+  return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+}
+
+// The time-zone E2E reads what the process itself sees, from both places an app
+// asks: Foundation's zone name, and libc's offset for now, which is what Hermes
+// `Date` uses. Recorded once at launch and again whenever either changes, with how many
+// zone and significant-time-change notifications arrived, UIKit's and Darwin's, and when the
+// fixture first saw that record. The dylib posts the zone notification right after it applies
+// a zone, so the first record of a zone is close to the apply.
+static NSUInteger zoneChangeNotifications = 0;
+static NSUInteger significantTimeChanges = 0;
+static NSString *lastZoneRecord = nil;
+
+static void RecordTimeZoneIfChanged(void) {
+  double seen = MonotonicMs();
+  time_t now = time(NULL);
+  struct tm local;
+  localtime_r(&now, &local);
+  NSString *detail = [NSString stringWithFormat:@"%@|%ld|%lu|%lu|%lu",
+                                                 NSTimeZone.systemTimeZone.name,
+                                                 (long)local.tm_gmtoff,
+                                                 (unsigned long)zoneChangeNotifications,
+                                                 (unsigned long)significantTimeChanges,
+                                                 (unsigned long)darwinTimeChanges];
+  if ([detail isEqualToString:lastZoneRecord]) return;
+  lastZoneRecord = detail;
+  Record(@"tz", [NSString stringWithFormat:@"%@|%.3f", detail, seen]);
+}
+
+static void StartTimeZoneRecording(void) {
+  KeepRunningInBackground();
+  CountDarwinTimeChanges(RecordTimeZoneIfChanged);
+  [NSNotificationCenter.defaultCenter addObserverForName:NSSystemTimeZoneDidChangeNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(__unused NSNotification *note) {
+    zoneChangeNotifications++;
+    RecordTimeZoneIfChanged();
+  }];
+  [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationSignificantTimeChangeNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(__unused NSNotification *note) {
+    significantTimeChanges++;
+    RecordTimeZoneIfChanged();
+  }];
+  RecordTimeZoneIfChanged();
+  [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(__unused NSTimer *timer) {
+    RecordTimeZoneIfChanged();
   }];
 }
 
@@ -1337,6 +1445,7 @@ static void RecordCameraDiscovery(void) {
       ? [arguments subarrayWithRange:NSMakeRange(1, arguments.count - 1)]
       : @[];
   Record(@"launch", [passed componentsJoinedByString:@"\x1f"]);
+  if ([arguments containsObject:@"--time-zone-test"]) StartTimeZoneRecording();
   if ([arguments containsObject:@"--logs-test"]) {
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *timer) {
       NSLog(@"SERVE_SIM_USER_APP_LOG_MARKER pid=%d", getpid());

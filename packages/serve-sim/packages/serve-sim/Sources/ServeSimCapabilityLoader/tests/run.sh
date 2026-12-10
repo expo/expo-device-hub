@@ -26,6 +26,26 @@ xcrun clang \
 
 "$OUT_DIR/capability-loader-test"
 
+xcrun clang \
+    -std=c11 -g -O1 \
+    -Wall -Wextra -Werror -Wconversion -Wshadow \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+    -o "$OUT_DIR/significant-time-change-test" \
+    "$HERE/significant-time-change-test.c"
+
+"$OUT_DIR/significant-time-change-test"
+
+xcrun clang \
+    -g -O1 -fobjc-arc \
+    -Wall -Wextra -Werror -Wconversion -Wshadow \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+    -framework Foundation \
+    -o "$OUT_DIR/time-zone-capability-test" \
+    "$HERE/../../ServeSimTimeZone/tests/time-zone-capability-test.m"
+
+# Without a zone file in the environment, the constructor of the included dylib stays inert.
+env -u SERVE_SIM_TIME_ZONE_FILE "$OUT_DIR/time-zone-capability-test"
+
 # clang --analyze exits 0 even when it reports, and -Werror does not change that,
 # so the findings themselves are the signal.
 ANALYSIS="$OUT_DIR/analysis.txt"
