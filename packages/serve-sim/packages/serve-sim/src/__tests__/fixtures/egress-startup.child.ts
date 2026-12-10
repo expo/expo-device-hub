@@ -64,6 +64,31 @@ test("the resident support query is device-free", async () => {
   }
 });
 
+test("the support query can check the job-owned startup option without touching a device", async () => {
+  const result = await runCli(["--egress-guard-support", "--restart-for-egress"], {}, null);
+  expect(result).toEqual({ code: 0, stdout: "resident-egress-v1\n", stderr: "" });
+});
+
+test.each([
+  [[]],
+  [["--disable", "egressGuard"]],
+  [["--adopt", "--enable", "egressGuard", "--require-token", "--transport", "webrtc"]],
+  [["--kill", "--enable", "egressGuard"]],
+])("the restart option rejects incompatible modes (%j)", async (args) => {
+  const state = useTempStateDir();
+  const log = join(state.dir, "native-calls");
+  try {
+    await withShimsAsync({ xcrun: refuseNative(log) }, async () => {
+      const result = await runCli(["--restart-for-egress", ...args]);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).error).toContain("--restart-for-egress");
+      expect(existsSync(log)).toBe(false);
+    });
+  } finally {
+    state.restore();
+  }
+});
+
 // The camera loads through the capability loader, so it shares the enrolled boot instead of replacing it.
 test("camera checks the enrolled loader before obtaining artifacts or touching the device", async () => {
   const state = useTempStateDir(),

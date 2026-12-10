@@ -132,3 +132,29 @@ test("probe preserves the argument read error when candidate identity remains vi
   expect(failure).toBeDefined();
   expect(String((failure as { stderr: string }).stderr)).toContain("Permission denied");
 });
+
+test("probe retries a transient argument error for the same Simulator process", () => {
+  expect(
+    JSON.parse(
+      run(visibilityProbe, ["11111111-1111-4111-8111-111111111111"], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: "ARGS_EINVAL_ONCE",
+      }),
+    ),
+  ).toEqual({ pid: 424242, startedAt: "1720000000:0" });
+});
+
+test.each(["ARGS_EINVAL_PERSISTENT", "ARGS_EINVAL_REUSED"])(
+  "probe rejects uncertain Simulator arguments (%s)",
+  (failure) => {
+    let caught: unknown;
+    try {
+      run(visibilityProbe, [uid], { ...process.env, EG_TEST_PROBE_ERROR: failure });
+    } catch (error) {
+      caught = error;
+    }
+    expect(String((caught as { stderr?: string } | undefined)?.stderr)).toContain(
+      failure === "ARGS_EINVAL_REUSED" ? "Simulator process identity changed" : "Invalid argument",
+    );
+  },
+);

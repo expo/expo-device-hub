@@ -125,6 +125,29 @@ test("required startup prepares, boots and verifies policy as one transaction", 
   await verifyResidentEgressPolicy(udid, "block");
 });
 
+test("job-owned egress startup shuts down an unguarded boot before strict enrollment", async () => {
+  const log = join(state.dir, "job-owned-startup");
+  const original = { pid: 1234, startedAt: "1720000000:42" };
+  writeFileSync(bootFile, JSON.stringify(original));
+  await withShimsAsync({ xcrun: bootShim(log, "own", undefined, "Booting") }, async () => {
+    await expect(startResidentEgress(udid, "block", () => {})).rejects.toThrow("already-booted");
+    expect(existsSync(log)).toBe(false);
+    const boot = await startResidentEgress(udid, "block", () => {}, { restartUnenrolled: true });
+    expect(boot).not.toEqual(original);
+    expect(boot).toEqual(readLaunchState(udid)?.capabilities.egressGuard?.resident?.boot);
+    await verifyResidentEgressPolicy(udid, "block");
+  });
+  const calls = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).args);
+  expect(calls.filter((args) => args[1] !== "list")).toEqual([
+    ["simctl", "shutdown", udid],
+    ["simctl", "boot", udid],
+    ["simctl", "bootstatus", udid],
+  ]);
+});
+
 test("startup reserves the proved policy before a second process can change it", async () => {
   const log = join(state.dir, "competing-startup");
   const resources = fileURLToPath(new URL("../../egress-resources.ts", import.meta.url));
@@ -397,7 +420,7 @@ test("transaction reuses a live boot and publishes the requested policy without 
     },
   );
   const before = readLaunchState(udid)!.capabilities.egressGuard!;
-  const boot = await startResidentEgress(udid, "block", () => {});
+  const boot = await startResidentEgress(udid, "block", () => {}, { restartUnenrolled: true });
   expect(boot).toEqual(before.resident!.boot!);
   expect(readLaunchState(udid)!.capabilities.egressGuard!.env).toEqual(before.env);
   await verifyResidentEgressPolicy(udid, "block");
@@ -1086,11 +1109,18 @@ function bootShim(
   log: string,
   mode: "own" | "already-booted" | "replace" = "own",
   started = { pid: 5678, startedAt: "1720000000:42" },
+  initialState = "Booted",
 ) {
   return `#!/usr/bin/env node
 const fs=require('fs'),args=process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args,insert:process.env.SIMCTL_CHILD_DYLD_INSERT_LIBRARIES,config:process.env.SIMCTL_CHILD_SERVE_SIM_CAPABILITIES_CONFIG})+'\\n');
-if(args[1]==='boot') {
+if(args[1]==='list') {
+ const boot=JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)}));
+ console.log(JSON.stringify({devices:{ios:[{udid:${JSON.stringify(udid)},state:boot ? ${JSON.stringify(initialState)} : 'Shutdown'}]}}));
+} else if(args[1]==='shutdown') {
+ if(args.length!==3||args[2]!==${JSON.stringify(udid)}) process.exit(99);
+ fs.writeFileSync(${JSON.stringify(bootFile)}, 'null');
+} else if(args[1]==='boot') {
  if(${JSON.stringify(mode)}==='already-booted') {console.error('Unable to boot device in current state: Booted');process.exit(1);}
  fs.writeFileSync(${JSON.stringify(bootFile)},JSON.stringify(${JSON.stringify(started)}));
 } else if(args[1]==='bootstatus') {
