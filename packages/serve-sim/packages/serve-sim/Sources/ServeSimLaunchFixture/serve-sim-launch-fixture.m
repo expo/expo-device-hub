@@ -7,22 +7,44 @@
 #import <CoreMotion/CoreMotion.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <notify.h>
+#include <pthread.h>
+#include <unistd.h>
 
+// Delegates (such as two movie recordings during a URL switch) call Record() from
+// separate queues concurrently. Serialize writes and open with O_APPEND so lines
+// never overwrite each other at the same EOF offset.
 static void Record(NSString *kind, NSString *detail) {
+  static pthread_mutex_t recordLock = PTHREAD_MUTEX_INITIALIZER;
   NSArray<NSString *> *dirs =
       NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-  NSString *path = [dirs.firstObject stringByAppendingPathComponent:@"launches.tsv"];
+  NSString *dir = dirs.firstObject;
+  if (!dir) return;
+  NSString *path = [dir stringByAppendingPathComponent:@"launches.tsv"];
   NSString *line = [NSString stringWithFormat:@"%@\t%d\t%@\n", kind, getpid(), detail];
+  NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+  if (data.length == 0) return;
 
-  NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-  if (handle == nil) {
-    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    return;
+  pthread_mutex_lock(&recordLock);
+  int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd >= 0) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t remaining = (size_t)data.length;
+    while (remaining > 0) {
+      ssize_t written = write(fd, bytes, remaining);
+      if (written < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (written == 0) break;
+      bytes += (size_t)written;
+      remaining -= (size_t)written;
+    }
+    close(fd);
   }
-  [handle seekToEndOfFile];
-  [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-  [handle closeFile];
+  pthread_mutex_unlock(&recordLock);
 }
 
 // The launch argument after `flag`, for options that carry a value.

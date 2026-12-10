@@ -1,6 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawn, type ChildProcessByStdio } from "child_process";
-import { closeSync, constants, existsSync, openSync, rmSync, statSync, writeFileSync } from "fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "fs";
 import { dirname, join } from "path";
 import net from "net";
 
@@ -190,21 +199,27 @@ let iosurface:
       release: (surface: unknown) => void;
       incrementUse: (surface: unknown) => void;
       decrementUse: (surface: unknown) => void;
+      readPixel: (surface: unknown, x: number, y: number) => [number, number, number, number];
     };
 
 async function loadIOSurface(): Promise<NonNullable<typeof iosurface>> {
   if (iosurface) return iosurface;
-  const { dlopen, FFIType } = await import("bun:ffi");
+  const { dlopen, FFIType, toArrayBuffer } = await import("bun:ffi");
   const io = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", {
     IOSurfaceLookup: { args: [FFIType.u32], returns: FFIType.ptr },
     IOSurfaceGetWidth: { args: [FFIType.ptr], returns: FFIType.u64 },
     IOSurfaceGetHeight: { args: [FFIType.ptr], returns: FFIType.u64 },
+    IOSurfaceGetBytesPerRow: { args: [FFIType.ptr], returns: FFIType.u64 },
+    IOSurfaceGetBaseAddress: { args: [FFIType.ptr], returns: FFIType.ptr },
+    IOSurfaceLock: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+    IOSurfaceUnlock: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
     IOSurfaceIncrementUseCount: { args: [FFIType.ptr], returns: FFIType.void },
     IOSurfaceDecrementUseCount: { args: [FFIType.ptr], returns: FFIType.void },
   });
   const cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", {
     CFRelease: { args: [FFIType.ptr], returns: FFIType.void },
   });
+  const kIOSurfaceLockReadOnly = 1;
   iosurface = {
     lookup: (id) => io.symbols.IOSurfaceLookup(id) as unknown,
     width: (s) => Number(io.symbols.IOSurfaceGetWidth(s as never) as bigint),
@@ -217,6 +232,18 @@ async function loadIOSurface(): Promise<NonNullable<typeof iosurface>> {
     },
     decrementUse: (s) => {
       io.symbols.IOSurfaceDecrementUseCount(s as never);
+    },
+    readPixel: (s, x, y) => {
+      io.symbols.IOSurfaceLock(s as never, kIOSurfaceLockReadOnly, null as never);
+      try {
+        const bpr = Number(io.symbols.IOSurfaceGetBytesPerRow(s as never) as bigint);
+        const base = io.symbols.IOSurfaceGetBaseAddress(s as never);
+        const bytes = new Uint8Array(toArrayBuffer(base as never, y * bpr + x * 4, 4));
+        // BGRA byte order → [R, G, B, A].
+        return [bytes[2]!, bytes[1]!, bytes[0]!, bytes[3]!];
+      } finally {
+        io.symbols.IOSurfaceUnlock(s as never, kIOSurfaceLockReadOnly, null as never);
+      }
     },
   };
   return iosurface;
@@ -674,6 +701,180 @@ describeIf("SimCameraHelper shm probe", () => {
         closeSync(fd);
       } catch {}
       rmSync(fifo, { force: true });
+      await closeShm(handle);
+    }
+  });
+
+  test("placeholder renders the blueprint vertical gradient into the surface", async () => {
+    await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    const io = await loadIOSurface();
+    try {
+      const table = readSurfaceTable(handle.buffer);
+      const surface = io.lookup(table.ids[table.latestIndex]!);
+      expect(surface).toBeTruthy();
+      if (!surface) return;
+      try {
+        // Off-grid samples: top is #019EFF (1, 158, 255), bottom is #0168D4 (1, 104, 212).
+        const top = io.readPixel(surface, 10, 10);
+        const bottom = io.readPixel(surface, 10, CANVAS_SIZE - 10);
+        expect(top[0]).toBeLessThanOrEqual(5);
+        expect(top[1]).toBeGreaterThanOrEqual(150);
+        expect(top[2]).toBeGreaterThanOrEqual(248);
+        expect(top[3]).toBe(255);
+        expect(bottom[0]).toBeLessThanOrEqual(5);
+        expect(bottom[1]).toBeLessThanOrEqual(112);
+        expect(bottom[1]).toBeGreaterThanOrEqual(98);
+        expect(bottom[2]).toBeLessThanOrEqual(220);
+        expect(bottom[2]).toBeGreaterThanOrEqual(205);
+        expect(bottom[3]).toBe(255);
+      } finally {
+        io.release(surface);
+      }
+    } finally {
+      await closeShm(handle);
+    }
+  });
+
+  test("stream decodes JPEG, oversized JPEG, and BMP frames into their fitted rects", async () => {
+    const dir = dirname(SOCKET_PATH);
+    const makeQuadJpeg = (name: string, width: number, height: number): Buffer => {
+      const bmp = join(dir, `sscam-${name}-${TAG}.bmp`);
+      const jpg = join(dir, `sscam-${name}-${TAG}.jpg`);
+      writeBmp(bmp, width, height, (x, y) =>
+        y < height / 2
+          ? x < width / 2
+            ? [255, 0, 0]
+            : [0, 255, 0]
+          : x < width / 2
+            ? [0, 0, 255]
+            : [255, 255, 255],
+      );
+      execFileSync(
+        "sips",
+        ["-s", "format", "jpeg", "-s", "formatOptions", "90", bmp, "--out", jpg],
+        {
+          stdio: "ignore",
+        },
+      );
+      const bytes = readFileSync(jpg);
+      rmSync(bmp, { force: true });
+      rmSync(jpg, { force: true });
+      return bytes;
+    };
+    const bmp4 = join(dir, `sscam-bmp4-${TAG}.bmp`);
+    writeBmp(bmp4, 4, 4, () => [255, 0, 0]);
+    const bmpBytes = readFileSync(bmp4);
+    rmSync(bmp4, { force: true });
+
+    const jpg1280 = makeQuadJpeg("quad1280", 1280, 960);
+    const jpgBig = makeQuadJpeg("quadbig", 1600, 900);
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    const io = await loadIOSurface();
+
+    const switched = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" });
+    expect(switched.ok).toBe(true);
+
+    const frameSock = net.createConnection(SOCKET_PATH);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let buf = "";
+        frameSock.once("connect", () => {
+          frameSock.write(
+            JSON.stringify({ action: "frames", selection: switched.streamSelection }) + "\n",
+          );
+        });
+        frameSock.on("data", (d) => {
+          buf += d.toString();
+          if (buf.includes("\n")) {
+            const reply = JSON.parse(buf.slice(0, buf.indexOf("\n")));
+            if (reply.ok) resolve();
+            else reject(new Error(reply.error ?? "frames handshake failed"));
+          }
+        });
+        frameSock.on("error", reject);
+      });
+
+      const sendFrame = (payload: Buffer) => {
+        const hdr = Buffer.allocUnsafe(4);
+        hdr.writeUInt32BE(payload.length, 0);
+        frameSock.write(Buffer.concat([hdr, payload]));
+      };
+
+      const readLatestPixels = (points: [number, number][]) => {
+        const table = readSurfaceTable(handle.buffer);
+        const surface = io.lookup(table.ids[table.latestIndex]!);
+        if (!surface) throw new Error("failed to lookup latest surface");
+        try {
+          return points.map(([x, y]) => io.readPixel(surface, x, y));
+        } finally {
+          io.release(surface);
+        }
+      };
+
+      // 1. 1280x960 JPEG drawn 1:1 at (0, 160).
+      let seq = readHeader(handle.buffer).frameSeq;
+      sendFrame(jpg1280);
+      expect(await waitFor(() => readHeader(handle.buffer).frameSeq > seq, 2000)).toBe(true);
+      expect(readContent(handle.buffer)).toEqual({ x: 0, y: 160, width: 1280, height: 960 });
+      const [barTop, tl, tr, bl, br, barBot] = readLatestPixels([
+        [100, 10],
+        [100, 260],
+        [1180, 260],
+        [100, 1000],
+        [1180, 1000],
+        [100, 1270],
+      ]);
+      expect(barTop).toEqual([0, 0, 0, 255]);
+      expect(barBot).toEqual([0, 0, 0, 255]);
+      expect(tl![0]).toBeGreaterThan(230);
+      expect(tl![1]).toBeLessThan(25);
+      expect(tr![1]).toBeGreaterThan(230);
+      expect(tr![0]).toBeLessThan(25);
+      expect(bl![2]).toBeGreaterThan(230);
+      expect(bl![0]).toBeLessThan(25);
+      expect(br![0]).toBeGreaterThan(230);
+      expect(br![1]).toBeGreaterThan(230);
+      expect(br![2]).toBeGreaterThan(230);
+
+      // 2. Oversized 1600x900 JPEG downscaled to 1280x720 at (0, 280).
+      seq = readHeader(handle.buffer).frameSeq;
+      sendFrame(jpgBig);
+      expect(await waitFor(() => readHeader(handle.buffer).frameSeq > seq, 2000)).toBe(true);
+      expect(readContent(handle.buffer)).toEqual({ x: 0, y: 280, width: 1280, height: 720 });
+      const [bigBar, bigTL, bigBR] = readLatestPixels([
+        [100, 200],
+        [100, 360],
+        [1180, 920],
+      ]);
+      expect(bigBar).toEqual([0, 0, 0, 255]);
+      expect(bigTL![0]).toBeGreaterThan(230);
+      expect(bigTL![2]).toBeLessThan(25);
+      expect(bigBR![0]).toBeGreaterThan(230);
+      expect(bigBR![1]).toBeGreaterThan(230);
+      expect(bigBR![2]).toBeGreaterThan(230);
+
+      // 3. Corrupt payload is ignored without advancing frameSeq, then a 4x4 BMP still publishes at (638, 638).
+      seq = readHeader(handle.buffer).frameSeq;
+      sendFrame(Buffer.from("not-an-image"));
+      await new Promise((r) => setTimeout(r, 100));
+      expect(readHeader(handle.buffer).frameSeq).toBe(seq);
+      sendFrame(bmpBytes);
+      expect(await waitFor(() => readHeader(handle.buffer).frameSeq > seq, 2000)).toBe(true);
+      expect(readContent(handle.buffer)).toEqual({ x: 638, y: 638, width: 4, height: 4 });
+      const [bmpPx, bmpBar] = readLatestPixels([
+        [639, 639],
+        [10, 10],
+      ]);
+      expect(bmpPx).toEqual([255, 0, 0, 255]);
+      expect(bmpBar).toEqual([0, 0, 0, 255]);
+    } finally {
+      frameSock.destroy();
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
       await closeShm(handle);
     }
   });
