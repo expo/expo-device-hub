@@ -53,6 +53,8 @@ actor HIDInjector {
     /// CoreDevice services found after a legacy fallback, adopted between gestures.
     private var coreDeviceHandoff = CoreDeviceHIDHandoff<(digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)>()
     private var coreDeviceRetry: Task<Void, Never>?
+    /// Set by dispose; no retry starts after it.
+    private var disposed = false
     /// Legacy key-downs without their key-up; the transport stays until they are released.
     private var heldLegacyKeys = Set<UInt32>()
 
@@ -195,7 +197,8 @@ actor HIDInjector {
         hidLog("[hid] SimDeviceLegacyHIDClient created")
         hidLog("[hid] IndigoHIDMessageForMouseNSEvent loaded (with edge gesture support)")
         // Only a usable injector looks for CoreDevice again; a failed setup stays failed.
-        if retryCoreDevice { retryCoreDeviceHID(deviceUDID: deviceUDID) }
+        // Setup can finish after a dispose that ran while it waited for CoreDevice.
+        if retryCoreDevice && !disposed { retryCoreDeviceHID(deviceUDID: deviceUDID) }
     }
 
     private func openCoreDeviceHID(deviceUDID: String) async throws
@@ -244,8 +247,10 @@ actor HIDInjector {
     private func retryCoreDeviceHID(deviceUDID: String) {
         coreDeviceRetry = Task { [weak self] in
             var retry = CoreDeviceHIDRetry()
+            let clock = ContinuousClock()
+            let start = clock.now
             while true {
-                guard let delay = retry.nextDelay else {
+                guard let delay = retry.nextDelay(after: clock.now - start) else {
                     fputs("[hid] CoreDevice HID retry stopped: still unavailable; keeping legacy input\n", stderr)
                     return
                 }
@@ -256,6 +261,8 @@ actor HIDInjector {
                     await self.offerCoreDeviceHID(services)
                     return
                 } catch {
+                    // dispose cancels the task; a lookup cut short then is not a failure.
+                    if Task.isCancelled || error is CancellationError { return }
                     let code = (error as NSError).code
                     guard code == CoreDeviceHIDServices.capabilityLookupFailed
                         || code == CoreDeviceHIDServices.keyboardServiceUnavailable else {
@@ -270,7 +277,7 @@ actor HIDInjector {
     }
 
     private func offerCoreDeviceHID(_ services: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)) {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !disposed else { return }
         coreDeviceHandoff.offer(services)
         fputs("[hid] CoreDevice HID became available; input moves to it when no touch, scroll, or key is in progress\n", stderr)
         adoptPendingCoreDeviceHID()
@@ -294,6 +301,7 @@ actor HIDInjector {
 
     /// Stops looking for CoreDevice HID when the session replaces or closes this injector.
     func stopCoreDeviceRetry() {
+        disposed = true
         coreDeviceRetry?.cancel()
         coreDeviceRetry = nil
         coreDeviceHandoff.cancel()
