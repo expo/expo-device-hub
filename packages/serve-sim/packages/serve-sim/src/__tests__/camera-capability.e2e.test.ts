@@ -70,10 +70,11 @@ function lines(app: string, kind: string): string[] {
     .split("\n")
     .filter((line) => line.startsWith(`${kind}\t`));
 }
-async function waitFor(check: () => boolean): Promise<void> {
+async function waitFor(check: () => boolean, failureDetails?: () => string): Promise<void> {
   const deadline = Date.now() + 15_000;
   while (!check() && Date.now() < deadline) await Bun.sleep(100);
-  expect(check()).toBe(true);
+  const passed = check();
+  expect(passed, passed ? undefined : failureDetails?.()).toBe(true);
 }
 function springboardPid(): string {
   const entry = simctl(["spawn", udid!, "launchctl", "list"])
@@ -908,7 +909,14 @@ describe.skipIf(!ready)("device-wide camera lifecycle", () => {
         ],
         env,
       );
-      await waitFor(() => done(since));
+      await waitFor(
+        () => done(since),
+        () =>
+          JSON.stringify({
+            mode,
+            events: Object.fromEntries(kinds.map((kind) => [kind, since(kind)])),
+          }),
+      );
     } finally {
       cli(["disable"]);
     }
