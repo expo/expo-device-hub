@@ -1460,16 +1460,7 @@ export class EmulatorGrpcClient {
         grpcMessage = String(values["grpc-message"] ?? "");
       }
     };
-    stream.on("response", (values) => takeStatus(values as Record<string, unknown>));
-    stream.on("trailers", (values) => takeStatus(values as Record<string, unknown>));
-    // The response is google.protobuf.Empty. Read it so that flow control never stalls.
-    stream.on("data", () => {});
-    stream.on("drain", () => {
-      for (const wake of drainWaiters) wake();
-      drainWaiters.clear();
-    });
-    stream.on("error", (error: Error) => settle(new Error(`${method}: ${error.message}`)));
-    stream.on("close", () => {
+    const settleFromStatus = () => {
       if (grpcStatus === "0") settle();
       else if (grpcStatus !== null) {
         settle(
@@ -1478,7 +1469,41 @@ export class EmulatorGrpcClient {
           ),
         );
       } else settle(new Error(`${method}: stream closed without grpc status`));
+    };
+    const finishResponse = () => {
+      settleFromStatus();
+      if (!ended) {
+        ended = true;
+        try {
+          if (!stream.closed && !stream.destroyed) {
+            if (grpcStatus === "0") stream.end();
+            else stream.close(http2.constants.NGHTTP2_CANCEL);
+          }
+        } catch {}
+      }
+    };
+    stream.on("response", (values) => takeStatus(values as Record<string, unknown>));
+    stream.on("trailers", (values) => {
+      takeStatus(values as Record<string, unknown>);
+      if (grpcStatus !== null) finishResponse();
     });
+    // The response is google.protobuf.Empty. Read it so that flow control never stalls.
+    stream.on("data", () => {});
+    stream.on("end", () => {
+      if (grpcStatus !== null) {
+        finishResponse();
+        return;
+      }
+      queueMicrotask(() => {
+        if (!settled) finishResponse();
+      });
+    });
+    stream.on("drain", () => {
+      for (const wake of drainWaiters) wake();
+      drainWaiters.clear();
+    });
+    stream.on("error", (error: Error) => settle(new Error(`${method}: ${error.message}`)));
+    stream.on("close", settleFromStatus);
     signal?.addEventListener("abort", onAbort, { once: true });
 
     const closedError = () =>
