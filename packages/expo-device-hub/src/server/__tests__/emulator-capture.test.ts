@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -99,6 +99,24 @@ describe("readEmulatorCapture", () => {
     const env = { [EMULATOR_CAPTURE_ENV]: "1", [EMULATOR_CAPTURE_BACKEND_ENV]: "nvidia" };
     expect(readEmulatorCapture(env, "darwin", "arm64", never)).toBeNull();
     expect(emulatorCaptureOffReason("darwin", "arm64", env)).toContain("requires Linux x86-64");
+  });
+
+  test.each([
+    ["win32", "x64"],
+    ["darwin", "x64"],
+    ["linux", "arm64"],
+  ] as const)("reports unsupported %s/%s before NVIDIA configuration", (platform, arch) => {
+    const env = { [EMULATOR_CAPTURE_ENV]: "1", [EMULATOR_CAPTURE_BACKEND_ENV]: "nvidia" };
+    const reason = emulatorCaptureOffReason(platform, arch, env);
+    expect(reason).toStartWith("Emulator capture needs ");
+    expect(reason).not.toContain("Unset it");
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(readEmulatorCapture(env, platform, arch, never)).toBeNull();
+      expect(warning).toHaveBeenCalledWith(`[emulator capture] ${reason}`);
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   test("rejects mismatched known Linux override artifacts", () =>

@@ -134,13 +134,13 @@ export function emulatorCaptureOffReason(
   arch: string = process.arch,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  if (!capturePlatform(platform, arch)) return `Emulator capture needs ${SUPPORTED_HOSTS}.`;
   if (
     platform !== "linux" &&
     emulatorCaptureRequested(env) &&
     env[EMULATOR_CAPTURE_BACKEND_ENV]?.trim() === "nvidia"
   )
     return `${EMULATOR_CAPTURE_BACKEND_ENV}=nvidia requires Linux x86-64. Unset it for this host.`;
-  if (!capturePlatform(platform, arch)) return `Emulator capture needs ${SUPPORTED_HOSTS}.`;
   return `Turned off. Restart the Hub with ${EMULATOR_CAPTURE_FLAG}, or set ${EMULATOR_CAPTURE_ENV}=1 for expo start.`;
 }
 
@@ -162,7 +162,7 @@ export function readEmulatorCapture(
   const host = capturePlatform(platform, arch);
   if (!host) {
     // A shared environment file can turn it on for every machine; the Hub still starts.
-    console.warn(`[emulator capture] ${emulatorCaptureOffReason(platform, arch)}`);
+    console.warn(`[emulator capture] ${emulatorCaptureOffReason(platform, arch, env)}`);
     return null;
   }
   const nvidia = nvidiaRequested(env);

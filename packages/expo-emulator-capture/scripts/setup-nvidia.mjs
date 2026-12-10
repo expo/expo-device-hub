@@ -1,6 +1,6 @@
 // Build-only dependencies from PR #107. Runtime needs the NVIDIA driver, not NVRTC.
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { $, downloadVerified, root } from "./common.mjs";
 import { requireNativeTarget } from "./platform.mjs";
@@ -39,5 +39,7 @@ await downloadVerified(
   archive,
   "992f5e4d95cb499f41e442245efa877dbd60c711451afe680a26700d61eb3843",
 );
-await mkdir(join(dependencies, "nvrtc"), { recursive: true });
-await $`tar -xJf ${archive} -C ${join(dependencies, "nvrtc")} --strip-components=1`;
+const nvrtcDirectory = join(dependencies, "nvrtc");
+await rm(nvrtcDirectory, { recursive: true, force: true });
+await mkdir(nvrtcDirectory, { recursive: true });
+await $`tar -xJf ${archive} -C ${nvrtcDirectory} --strip-components=1`;

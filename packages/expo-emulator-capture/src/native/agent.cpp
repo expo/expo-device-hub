@@ -1019,6 +1019,7 @@ void Agent::encoderLoop(int role) {
       if (!active || generation != encoderGeneration || configure) {
         encoder.reset();  // Waits for packets of the old session.
         encoderGeneration = generation;
+        lastConfigureError.clear();
       }
       if (!active) continue;
       if (!havePending && (forceKey || !encoder) &&
@@ -1110,15 +1111,16 @@ void Agent::encoderLoop(int role) {
         config.letterbox = recording;
         std::string error;
         if (!next->configure(config, error)) {
-          // @ref LLP 0021#nvidia-integration — failed settings reach the consumer, not a keyframe timeout
+          // @ref LLP 0021#nvidia-integration — report once per error and settings/connection attempt
+          if (error != lastConfigureError) {
 #if defined(EXPO_EMULATOR_CAPTURE_NVIDIA)
-          std::string details = "{\"encoderError\":\"" + jsonEscape(error) + "\"}";
-          sendRecord(generation, kConfigured, uint32_t(width), uint32_t(height), fps,
-                     reinterpret_cast<const uint8_t*>(details.data()), details.size());
+            std::string details = "{\"encoderError\":\"" + jsonEscape(error) + "\"}";
+            sendRecord(generation, kConfigured, uint32_t(width), uint32_t(height), fps,
+                       reinterpret_cast<const uint8_t*>(details.data()), details.size());
 #endif
-          // A missing encoder fails every 200 ms until the host changes; log each error once.
-          if (error != lastConfigureError) logLine("%s", error.c_str());
-          lastConfigureError = error;
+            logLine("%s", error.c_str());
+            lastConfigureError = error;
+          }
           std::this_thread::sleep_for(std::chrono::milliseconds(200));
           continue;
         }

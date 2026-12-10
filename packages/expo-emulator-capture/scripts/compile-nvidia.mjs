@@ -38,7 +38,7 @@ const sourcePath = join(root, "src/native/nvidia-transform.cu");
 const helper = await readFile(join(root, "src/native/nvidia-transform.h"), "utf8");
 const kernel = (await readFile(sourcePath, "utf8")).replace(
   '#include "nvidia-transform.h"',
-  helper,
+  () => helper,
 );
 const sourceBuffer = Buffer.from(`${kernel}\0`);
 const sourceNameBuffer = Buffer.from("nvidia-transform.cu\0");

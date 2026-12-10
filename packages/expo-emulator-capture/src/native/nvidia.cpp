@@ -238,9 +238,15 @@ class NvidiaSource final : public FrameSource {
           info->width < 2 || info->height < 2 || info->width > kMaxEdge || info->height > kMaxEdge)
         incompatible("invalid renderer GL image dimensions");
       if (!context_) {
-        display_ = g_.getDisplay(fb);
-        g_.createSharedTrivialContext(fb, &context_, &surface_);
-        if (!context_ || !surface_) throw std::runtime_error("cannot create shared renderer context");
+        void* display = g_.getDisplay(fb);
+        void* context = nullptr;
+        void* surface = nullptr;
+        g_.createSharedTrivialContext(fb, &context, &surface);
+        if (!display || !context || !surface)
+          throw std::runtime_error("cannot create shared renderer context");
+        display_ = display;
+        context_ = context;
+        surface_ = surface;
       }
       RendererContext renderer(g_, display_, surface_, context_);
       unsigned texture = g_.getGlobalTexName(info->texture);
