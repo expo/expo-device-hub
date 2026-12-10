@@ -5,6 +5,7 @@
 **Systems:** EmulatorCapture, ServeEmu
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-12-02
+**Revised:** 2026-12-10 (configure-error regression adapted to consumer slots), by Codex (GPT-6.1-Sol), directed by Krystof Woldrich
 **Related:** LLP 0031, LLP 0021, LLP 0023
 
 > File paths in `src/` are relative to the package that the text names. serve-emu is `packages/serve-emu/packages/serve-emu`, and the agent is `packages/expo-emulator-capture`.
@@ -65,3 +66,5 @@ All on a Mac with an M4 Pro, on 2026-12-02, run by Claude Code:
 The 2026-12-03 restack carries each consumer's pending-post reservation and asynchronous keyframe-loss recovery in its own encode slot. Recording startup uses LLP 0023's bounded inode-bound recording alias and closes pending handshakes when stopped. The independent settings, four-slot limit and refusal behavior remain as specified above [observed: `ConsumerSlot`, `captureNow`, `encoderLoop`, `Agent::listen` and `startCaptureRecordingSource`; Codex, 2026-12-03].
 
 The requested capture canvas remains local to the handshake until its first valid recording configuration. Only then does the recorder adopt the fold canvas and advertise fold support. A refused start leaves both unset, so gRPC chooses its own capped fallback layout and scrcpy does not falsely advertise fold support. A refused-foldable regression verifies the fallback can install its own 1234×1280 layout [observed: `onRecord` in `capture-recording-source.ts`, `tests/capture-recording-source.test.ts`; Codex, 2026-12-03].
+
+The portable real-agent configure-error regression runs against consumer slots: identical errors are emitted once, and settings or connection-generation changes receive their own notification [observed: `tests/agent-configure-errors.test.cpp`, Codex, 2026-12-10].
