@@ -406,6 +406,11 @@ export class DeviceSession {
     this.activeHidKeyUsages.set(this.serverInput, new Set());
   }
 
+  // Teardown must not fail on HID cleanup; injected test doubles can omit dispose.
+  private async disposeHid(): Promise<void> {
+    await this.hid.dispose?.();
+  }
+
   private createHid(udid: string): NativeHid {
     const hid = new NativeHid(udid);
     // Viewers learn keyboard availability from the config, like after a screen change.
@@ -536,6 +541,8 @@ export class DeviceSession {
     // It must settle before suspend, but its failure must not strand reboot input.
     await this.recordingStart?.catch(() => {});
     await this.retireInputConsumers();
+    // The next boot gets a new HID; this one must stop looking for CoreDevice.
+    await this.disposeHid();
     for (const panel of this.panels.values()) this.stopPanel(panel);
     this.latestJpegBuffer = null;
     this.latestJpegLength = 0;
@@ -615,6 +622,7 @@ export class DeviceSession {
     void stoppingStartup?.catch(() => {});
     this.closing = (async () => {
       await this.retireInputConsumers();
+      await this.disposeHid();
       if (!stoppingStartup) await this.captureStart?.catch(() => {});
       await Promise.all([screenChangesDetached, deviceStateDetached]);
       let recordingError: unknown = this.recordingFailure;

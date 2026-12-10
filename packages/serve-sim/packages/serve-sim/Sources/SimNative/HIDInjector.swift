@@ -13,7 +13,10 @@ private let hidDebugEnabled = ProcessInfo.processInfo.environment["SERVE_SIM_DEB
 
 @inline(__always)
 private func hidLog(_ message: @autoclosure () -> String) {
-    if hidDebugEnabled { print(message()) }
+    guard hidDebugEnabled else { return }
+    print(message())
+    // Keep debug lines in order with the transport notices on unbuffered stderr.
+    fflush(stdout)
 }
 
 /// Injects touch, button, and orientation HID events into the iOS Simulator.
@@ -48,7 +51,7 @@ actor HIDInjector {
     private var touchTarget = HIDTargetPolicy()
     private var multiTouchTarget = HIDTargetPolicy()
     /// CoreDevice services found after a legacy fallback, adopted between gestures.
-    private var pendingCoreDeviceHID: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)?
+    private var coreDeviceHandoff = CoreDeviceHIDHandoff<(digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)>()
     private var coreDeviceRetry: Task<Void, Never>?
     /// Legacy key-downs without their key-up; the transport stays until they are released.
     private var heldLegacyKeys = Set<UInt32>()
@@ -237,12 +240,16 @@ actor HIDInjector {
     }
 
     /// Keeps looking up CoreDevice HID after a legacy fallback. Legacy input stops
-    /// reaching UIKit once CoreDevice owns guest input, for example after XCTest starts.
+    /// reaching UIKit once CoreDevice owns guest input.
     private func retryCoreDeviceHID(deviceUDID: String) {
         coreDeviceRetry = Task { [weak self] in
             var retry = CoreDeviceHIDRetry()
             while true {
-                do { try await Task.sleep(for: retry.nextDelay) } catch { return }
+                guard let delay = retry.nextDelay else {
+                    fputs("[hid] CoreDevice HID retry stopped: still unavailable; keeping legacy input\n", stderr)
+                    return
+                }
+                do { try await Task.sleep(for: delay) } catch { return }
                 guard let self else { return }
                 do {
                     let services = try await self.openCoreDeviceHID(deviceUDID: deviceUDID)
@@ -264,7 +271,7 @@ actor HIDInjector {
 
     private func offerCoreDeviceHID(_ services: (digitizer: CoreDeviceCapabilityObject, keyboard: CoreDeviceCapabilityObject)) {
         guard !Task.isCancelled else { return }
-        pendingCoreDeviceHID = services
+        coreDeviceHandoff.offer(services)
         fputs("[hid] CoreDevice HID became available; input moves to it when no touch, scroll, or key is in progress\n", stderr)
         adoptPendingCoreDeviceHID()
     }
@@ -273,17 +280,43 @@ actor HIDInjector {
     /// touch, scroll drag, and key that started on legacy input also ends there.
     /// Called when the services open, and again before any new touch, scroll drag, or key.
     private func adoptPendingCoreDeviceHID() {
-        guard let pending = pendingCoreDeviceHID,
-              CoreDeviceHIDAdoption.canAdopt(
+        guard coreDeviceHandoff.hasPending,
+              let services = coreDeviceHandoff.take(
                   touchActive: touchTarget.isGestureActive,
                   multiTouchActive: multiTouchTarget.isGestureActive,
                   scrollActive: scrollDrag != nil,
                   heldLegacyKeys: heldLegacyKeys.count)
         else { return }
-        pendingCoreDeviceHID = nil
-        useCoreDeviceHID(pending)
+        useCoreDeviceHID(services)
         setScreen(screenID: selectedScreenID)
         fputs("[hid] Using CoreDevice touch transport\n", stderr)
+    }
+
+    /// Stops looking for CoreDevice HID when the session replaces or closes this injector.
+    func stopCoreDeviceRetry() {
+        coreDeviceRetry?.cancel()
+        coreDeviceRetry = nil
+        coreDeviceHandoff.cancel()
+    }
+
+    // Touch and key sends report keyboard availability in the same actor turn,
+    // so a background transport move cannot fall between the send and the read.
+    func sendTouchReportingKeyboard(type: String, x: Double, y: Double,
+                                    screenWidth: Int, screenHeight: Int, edge: UInt32) -> Bool {
+        sendTouch(type: type, x: x, y: y, screenWidth: screenWidth, screenHeight: screenHeight, edge: edge)
+        return supportsKeyboard()
+    }
+
+    func sendMultiTouchReportingKeyboard(type: String, x1: Double, y1: Double, x2: Double, y2: Double,
+                                         screenWidth: Int, screenHeight: Int) -> Bool {
+        sendMultiTouch(type: type, x1: x1, y1: y1, x2: x2, y2: y2,
+                       screenWidth: screenWidth, screenHeight: screenHeight)
+        return supportsKeyboard()
+    }
+
+    func sendKeyReportingKeyboard(type: String, usage: UInt32) -> Bool {
+        sendKey(type: type, usage: usage)
+        return supportsKeyboard()
     }
 
     /// Keep panel metadata aligned with capture and select the transport’s service.

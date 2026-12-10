@@ -1,30 +1,52 @@
 /// Backoff for looking up CoreDevice HID again after setup fell back to legacy input.
 ///
-/// Retries continue for the injector's lifetime: legacy input stops reaching
-/// UIKit whenever CoreDevice takes guest HID ownership, which can happen at any
-/// time during a session. The last delay repeats.
+/// The lookup can fail while CoreDevice is still starting after boot. Retries stop
+/// after about 10 minutes of waiting, a chosen bound: a runtime whose devices never
+/// provide the capability should not be polled for the whole session.
 public struct CoreDeviceHIDRetry: Sendable {
     public static let delays: [Duration] = [
         .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30),
     ]
+    public static let budget: Duration = .seconds(600)
 
     private var failures = 0
+    private var waited: Duration = .zero
 
     public init() {}
 
-    public var nextDelay: Duration { Self.delays[min(failures, Self.delays.count - 1)] }
+    /// The wait before the next lookup, or nil when the budget is spent. The last delay repeats.
+    public var nextDelay: Duration? {
+        let delay = Self.delays[min(failures, Self.delays.count - 1)]
+        return waited + delay <= Self.budget ? delay : nil
+    }
 
-    public mutating func recordFailure() { failures += 1 }
+    public mutating func recordFailure() {
+        if let delay = nextDelay { waited += delay }
+        failures += 1
+    }
 }
 
-/// When CoreDevice HID found after a legacy fallback may replace legacy input.
+/// Holds CoreDevice HID found after a legacy fallback until input can move to it.
 ///
 /// Each touch, scroll drag, and key press that began on legacy input must also end
-/// there, so the switch waits until none is in progress.
-public enum CoreDeviceHIDAdoption {
-    public static func canAdopt(
+/// there, so the services are handed over only when none is in progress.
+public struct CoreDeviceHIDHandoff<Services> {
+    private var pending: Services?
+
+    public init() {}
+
+    public var hasPending: Bool { pending != nil }
+
+    public mutating func offer(_ services: Services) { pending = services }
+
+    public mutating func cancel() { pending = nil }
+
+    /// The pending services when input is idle; each offer is handed over once.
+    public mutating func take(
         touchActive: Bool, multiTouchActive: Bool, scrollActive: Bool, heldLegacyKeys: Int
-    ) -> Bool {
-        !touchActive && !multiTouchActive && !scrollActive && heldLegacyKeys == 0
+    ) -> Services? {
+        guard !touchActive, !multiTouchActive, !scrollActive, heldLegacyKeys == 0 else { return nil }
+        defer { pending = nil }
+        return pending
     }
 }

@@ -45,24 +45,21 @@ private func u32(_ v: Int) -> UInt32 {
         }
     }
 
-    // Touch and key calls return keyboard availability like setScreen: a
-    // CoreDevice transport adopted after a legacy fallback can change it.
-    // @ref LLP 0004#touch-transport
+    // Touch and key calls return keyboard availability like setScreen.
+    // @ref LLP 0004#touch-transport — a late CoreDevice adoption can change keyboard availability.
     @NodeMethod func touch(_ type: String, _ x: Double, _ y: Double,
                            _ w: Int, _ h: Int, _ edge: Int) async throws -> Bool {
         try await setup.run {
-            await injector.sendTouch(type: type, x: x, y: y,
-                                     screenWidth: w, screenHeight: h, edge: u32(edge))
-            return await injector.supportsKeyboard()
+            await injector.sendTouchReportingKeyboard(type: type, x: x, y: y,
+                                                      screenWidth: w, screenHeight: h, edge: u32(edge))
         }
     }
 
     @NodeMethod func multiTouch(_ type: String, _ x1: Double, _ y1: Double,
                                 _ x2: Double, _ y2: Double, _ w: Int, _ h: Int) async throws -> Bool {
         try await setup.run {
-            await injector.sendMultiTouch(type: type, x1: x1, y1: y1, x2: x2, y2: y2,
-                                          screenWidth: w, screenHeight: h)
-            return await injector.supportsKeyboard()
+            await injector.sendMultiTouchReportingKeyboard(type: type, x1: x1, y1: y1, x2: x2, y2: y2,
+                                                           screenWidth: w, screenHeight: h)
         }
     }
 
@@ -76,9 +73,14 @@ private func u32(_ v: Int) -> UInt32 {
 
     @NodeMethod func key(_ type: String, _ usage: Int) async throws -> Bool {
         try await setup.run {
-            await injector.sendKey(type: type, usage: u32(usage))
-            return await injector.supportsKeyboard()
+            await injector.sendKeyReportingKeyboard(type: type, usage: u32(usage))
         }
+    }
+
+    /// Stops background CoreDevice lookups; the session no longer uses this injector.
+    /// It skips the setup gate, so it never starts setup.
+    @NodeMethod func dispose() async {
+        await injector.stopCoreDeviceRetry()
     }
 
     /// NaN anchorX/anchorY mean "center" (the Swift API's nil).

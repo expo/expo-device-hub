@@ -66,6 +66,8 @@ interface SimHIDHandle {
   orientation(orientation: number): Promise<boolean>;
   memoryWarning(): Promise<void>;
   softwareKeyboard(): Promise<void>;
+  // Newer addons stop background CoreDevice lookups.
+  dispose?(): Promise<void>;
   caDebug(name: string, enabled: boolean): Promise<boolean>;
 }
 
@@ -234,6 +236,16 @@ export class NativeHid {
 
   constructor(udid: string) {
     this.handle = new (load().SimHID)(udid);
+  }
+
+  /** Stops native background work; the session no longer sends input through this HID. */
+  dispose(): Promise<void> {
+    this.onKeyboardAvailabilityChange = undefined;
+    return Promise.resolve()
+      .then(() => this.handle.dispose?.())
+      .catch((err) => {
+        console.error("[hid] dispose failed:", err instanceof Error ? err.message : err);
+      });
   }
 
   /** A failed native setup stays unavailable until this session is recreated. */
