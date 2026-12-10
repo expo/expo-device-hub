@@ -105,7 +105,7 @@ The download comes from the scrcpy GitHub release. To use a mirror, set `SERVE_E
 ```text
 serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode scrcpy|grpc-screenshot] [--grpc-image-mode png|mmap|rgb888] [--input-source scrcpy|grpc] [--encoder software|hardware] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms] [--max-apk-upload-bytes N] [--max-media-upload-bytes N]
 serve-emu --transport webrtc [--stun-url url[,url...]] [--turn-url url[,url...] --turn-username user --turn-credential pass]
-serve-emu --avd <name> [--gpu <mode>] [--restart-avd] [--camera] [--camera-image <path.png>] [--mic-audio <path> [--mic-loop]]
+serve-emu --avd <name> [--gpu <mode>] [--restart-avd] [--camera] [--camera-image <path.png>]
 serve-emu --avd-list
 serve-emu --running-avds
 ```
@@ -146,8 +146,6 @@ serve-emu --running-avds
 | `--emulator-port`           | auto                 | Android Emulator console port for `--avd`; must be an even port from 5554 through 5682                                                                                                                                            |
 | `--camera`                  | false                | Feed the emulator cameras from PNG files serve-emu owns, so the picture can change while the emulator runs. Requires `--avd`; see [Camera Image](#camera-image)                                                                   |
 | `--camera-image`            | none                 | Implies `--camera` and preloads this PNG as the back camera                                                                                                                                                                       |
-| `--mic-audio`               | none                 | Play this audio file into the emulator microphone while an app records. See [Microphone](#microphone)                                                                                                                             |
-| `--mic-loop`                | false                | Repeat `--mic-audio` until it is stopped                                                                                                                                                                                          |
 
 By default, `serve-emu` attaches to the only online device. If more than one device is online, pass `-s <serial>` or select another running device later through the HTTP API/UI.
 
@@ -643,10 +641,6 @@ serve-emu can play an audio file into an emulator's microphone, so an app that
 records hears it. The host microphone is never used.
 
 ```sh
-serve-emu --avd Pixel_8 --mic-audio ~/fixtures/voice.wav --mic-loop
-```
-
-```sh
 curl "$BASE/api/microphone"
 curl -X POST "$BASE/api/microphone/audio?loop=true&label=voice" \
   --data-binary @voice.wav
@@ -657,9 +651,8 @@ curl -X DELETE "$BASE/api/microphone/audio"
 silence. `GET /api/microphone` reports the state of the injection and the
 audio that plays. WAV files (PCM or float) always work. Other formats need
 `ffmpeg` (or `SERVE_EMU_FFMPEG`), or `afconvert` on macOS. serve-emu converts
-all audio to 44.1 kHz mono. An upload can be at most 50 MB; pass a longer file
-to `--mic-audio`. Audio can be at most 10 minutes long; longer audio returns
-`400`.
+all audio to 44.1 kHz mono. An upload can be at most 50 MB, and audio can be at
+most 10 minutes long; longer audio returns `400`.
 
 serve-emu uses the emulator's `injectAudio` gRPC call, which is fragile. The
 rules are in LLP 0026, and serve-emu follows them for you:
