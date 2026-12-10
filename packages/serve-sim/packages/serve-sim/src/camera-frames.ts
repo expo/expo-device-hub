@@ -127,9 +127,14 @@ export function applyCameraActionResult(
   owner: symbol | null,
 ): void {
   if (result.exitCode !== 0 || typeof params?.udid !== "string") return;
-  if (action !== "camera.inject" && action !== "camera.switch" && action !== "camera.stopWebcam")
+  if (
+    action !== "camera.inject" &&
+    action !== "camera.switch" &&
+    action !== "camera.disable" &&
+    action !== "camera.stopWebcam"
+  )
     return;
-  if (action === "camera.stopWebcam" || params.source !== "stream") {
+  if (action === "camera.stopWebcam" || action === "camera.disable" || params.source !== "stream") {
     closeCameraFrameStream(params.udid);
   } else if (owner) {
     claimCameraFrameStream(params.udid, owner, streamSelection(result.stdout));

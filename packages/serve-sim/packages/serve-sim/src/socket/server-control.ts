@@ -73,7 +73,12 @@ function binaryCameraDevice(data: Buffer): string | null {
   return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(udid) ? udid.toUpperCase() : null;
 }
 
-const QUEUED_CAMERA_ACTIONS = new Set(["camera.inject", "camera.switch", "camera.stopWebcam"]);
+const QUEUED_CAMERA_ACTIONS = new Set([
+  "camera.inject",
+  "camera.switch",
+  "camera.disable",
+  "camera.stopWebcam",
+]);
 
 /**
  * Resolves a camera action's device name or UDID to the canonical UDID. The feed claim, the frame
@@ -510,20 +515,20 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
   const runAction: ExecRunAction = (msg, binPath, streamSettings, deviceName, isCancelled) => {
     const { action, params } = msg;
     const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
-    if (
-      (action !== "camera.inject" &&
-        action !== "camera.switch" &&
-        action !== "camera.stopWebcam") ||
-      typeof udid !== "string"
-    ) {
+    if (!QUEUED_CAMERA_ACTIONS.has(action as string) || typeof udid !== "string") {
       return runHostActionAsync(msg, binPath, streamSettings, deviceName);
     }
     const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
       // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
       // the frames of the socket that holds the feed. Checked here, when the action reaches the
-      // front of the queue. A queued stop still runs.
+      // front of the queue. A queued stop/disable still runs.
       const source = (params as { source?: unknown }).source;
-      if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
+      if (
+        action !== "camera.stopWebcam" &&
+        action !== "camera.disable" &&
+        source === "stream" &&
+        isCancelled?.()
+      ) {
         throw new InvalidHostActionError("connection closed before the camera action ran");
       }
       return runHostActionAsync(msg, binPath, streamSettings, deviceName);

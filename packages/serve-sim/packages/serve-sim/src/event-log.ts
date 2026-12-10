@@ -477,6 +477,7 @@ export function eventLogEventForAction(
     case "camera.switch":
     case "camera.inject":
     case "camera.mirror":
+    case "camera.disable":
     case "camera.stopWebcam":
       return {
         device,
