@@ -58,9 +58,12 @@ export function useAndroidMicrophone({
 }: UseAndroidMicrophoneOptions) {
   const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
   const connectionScope = `${scope}\0${token ?? ""}`;
-  const connectionScopeRef = useRef(connectionScope);
+  const connectionScopeRef = useRef<string | null>(connectionScope);
   useLayoutEffect(() => {
     connectionScopeRef.current = connectionScope;
+    return () => {
+      connectionScopeRef.current = null;
+    };
   }, [connectionScope]);
   const [microphone, setMicrophone] = useState(NO_ANDROID_MICROPHONE);
   const [microphonePending, setMicrophonePending] = useState(false);
@@ -280,8 +283,16 @@ export function useAndroidMicrophone({
   }, [active, baseUrl, connectionScope, device, scope, scopeRef, startSession, token]);
 
   const stopBrowserMicrophone = useCallback(() => {
+    if (
+      !active ||
+      !baseUrl ||
+      scopeRef.current !== scope ||
+      connectionScopeRef.current !== connectionScope
+    ) {
+      return;
+    }
     stopSession(true);
-  }, [stopSession]);
+  }, [active, baseUrl, connectionScope, scope, scopeRef, stopSession]);
 
   useEffect(() => {
     const tracker = writeTrackerRef.current;

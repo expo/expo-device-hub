@@ -682,3 +682,38 @@ test("a start from a stale render does not open the old device's microphone", as
   expect(sessions).toHaveLength(0);
   expect(client.browserMicrophoneState).toBe("idle");
 });
+
+test("saved start and HTTP callbacks do nothing after unmount", async () => {
+  await mount();
+  const savedStart = client.startBrowserMicrophone;
+  const savedClear = client.clearMicrophoneAudio;
+  const savedSetAudio = client.setMicrophoneAudio;
+  const callsBeforeUnmount = calls.length;
+  await act(async () => renderer!.unmount());
+  renderer = undefined;
+
+  await act(async () => {
+    savedStart();
+    savedClear();
+    savedSetAudio(new Blob([new Uint8Array([1, 2])]), { label: "late" });
+  });
+  expect(sessions).toHaveLength(0);
+  expect(calls.length).toBe(callsBeforeUnmount);
+});
+
+test("a saved stopBrowserMicrophone from device A does not stop capture on device B", async () => {
+  await mount();
+  const stopDeviceA = client.stopBrowserMicrophone;
+  await update({ device: "emulator-5556" });
+  await act(async () => client.startBrowserMicrophone());
+  expect(sessions).toHaveLength(1);
+  expect(sessions[0]!.options.device).toBe("emulator-5556");
+
+  await act(async () => stopDeviceA());
+  expect(sessions[0]!.stops).toBe(0);
+  expect(client.browserMicrophoneState).toBe("requesting");
+
+  await act(async () => client.stopBrowserMicrophone());
+  expect(sessions[0]!.stops).toBe(1);
+  expect(client.browserMicrophoneState).toBe("idle");
+});

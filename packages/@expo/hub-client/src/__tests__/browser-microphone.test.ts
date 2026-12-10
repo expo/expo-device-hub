@@ -363,6 +363,31 @@ describe("a microphone that cannot start", () => {
     });
   }
 
+  test("framed NotAllowedError after stop() does not ask the parent frame or write sessionStorage", async () => {
+    const browser = createFakeBrowser();
+    browser.window.embed();
+    const prompt = deferred<never>();
+    const opened = deferred<void>();
+    browser.getUserMedia = () => {
+      opened.resolve();
+      return prompt.promise;
+    };
+    const ends: BrowserMicrophoneEnd[] = [];
+    const session = startBrowserMicrophoneSession({
+      baseUrl: "http://hub.test/vendor/serve-emu",
+      device: DEVICE,
+      environment: browser.environment,
+      onEnd: (end) => ends.push(end),
+    });
+    await opened.promise;
+    session.stop();
+    prompt.reject(namedError("NotAllowedError"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ends).toEqual([{ reason: "stopped", error: null }]);
+    expect(browser.window.parentMessages).toEqual([]);
+    expect(browser.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+  });
+
   test("framed NotAllowedError when policy already allows microphone does not ask the parent frame", async () => {
     const browser = createFakeBrowser();
     browser.window.embed();
