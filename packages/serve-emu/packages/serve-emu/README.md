@@ -659,9 +659,11 @@ most 10 minutes long; longer audio returns `400`.
 serve-emu uses the emulator's `injectAudio` gRPC call, which is fragile. The
 rules are in LLP 0026, and serve-emu follows them for you:
 
-- **The emulator must run with audio on.** An emulator started with
-  `-no-audio` or `-noaudio` drops the audio with no error. serve-emu's `--avd`
-  launch keeps audio on.
+- **The AVD must keep `hw.audioInput = yes`, and `-no-audio` is fine.** Emulators
+  started with `-no-audio` or `-noaudio` keep `virtio-snd-pci` attached and still
+  receive `injectAudio` while avoiding host microphone activation and speaker
+  playback (LLP 0026). Only disabling virtual input (`hw.audioInput = no`) blocks
+  capture.
 - **Audio flows only while an app records.** serve-emu polls
   `dumpsys media.audio_policy` every 250 ms, and opens the call when an app
   records, because a call with no recording can crash the emulator. So the
