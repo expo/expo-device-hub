@@ -285,7 +285,7 @@ actor HIDInjector {
 
     /// Switches from legacy input only between gestures and key presses, so every
     /// touch, scroll drag, and key that started on legacy input also ends there.
-    /// Called when the services open, and again before any new touch, scroll drag, or key.
+    /// Called when the services open, and again before any new touch, Home swipe, scroll drag, or key.
     private func adoptPendingCoreDeviceHID() {
         guard coreDeviceHandoff.hasPending,
               let services = coreDeviceHandoff.take(
@@ -891,6 +891,8 @@ actor HIDInjector {
     /// which iOS interprets as the home indicator swipe.
     private func sendSwipeHome() {
         interruptScroll()
+        // The whole swipe runs in this actor turn, so it stays on one transport.
+        adoptPendingCoreDeviceHID()
         let xPos = 0.5
         let yStart = 0.95
         let yEnd = 0.35
