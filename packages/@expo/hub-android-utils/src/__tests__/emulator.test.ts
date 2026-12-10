@@ -30,7 +30,6 @@ describe("buildEmulatorArgs", () => {
     expect(buildEmulatorArgs({ name: "expo-emu-host-0", port: 5554 })).toEqual([
       "-avd",
       "expo-emu-host-0",
-      "-no-audio",
       "-no-window",
       "-no-metrics",
       "-gpu",
@@ -56,26 +55,29 @@ describe("buildEmulatorArgs", () => {
     expect(args.at(-1)).toBe("swiftshader_indirect");
   });
 
-  test("keeps -no-audio when audio is false or omitted", () => {
-    expect(buildEmulatorArgs({ name: "x", port: 5554, audio: false }, {})).toContain("-no-audio");
-    expect(buildEmulatorArgs({ name: "x", port: 5554 }, {})).toContain("-no-audio");
+  test("omits -no-audio, and never adds host audio, when audio is true or omitted", () => {
+    for (const args of [
+      buildEmulatorArgs({ name: "x", port: 5554 }, {}),
+      buildEmulatorArgs({ name: "x", port: 5554, audio: true }, {}),
+    ]) {
+      expect(args).not.toContain("-no-audio");
+      expect(args).not.toContain("-allow-host-audio");
+      expect(args).toEqual([
+        "-avd",
+        "x",
+        "-no-window",
+        "-no-metrics",
+        "-gpu",
+        "auto",
+        "-no-boot-anim",
+        "-port",
+        "5554",
+      ]);
+    }
   });
 
-  test("removes -no-audio, and never adds host audio, when audio is true", () => {
-    const args = buildEmulatorArgs({ name: "x", port: 5554, audio: true }, {});
-    expect(args).not.toContain("-no-audio");
-    expect(args).not.toContain("-allow-host-audio");
-    expect(args).toEqual([
-      "-avd",
-      "x",
-      "-no-window",
-      "-no-metrics",
-      "-gpu",
-      "auto",
-      "-no-boot-anim",
-      "-port",
-      "5554",
-    ]);
+  test("adds -no-audio when audio is false", () => {
+    expect(buildEmulatorArgs({ name: "x", port: 5554, audio: false }, {})).toContain("-no-audio");
   });
 
   test("stringifies the port for -port", () => {

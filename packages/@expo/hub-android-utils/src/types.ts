@@ -122,7 +122,8 @@ export interface BootDeviceOptions {
    */
   env?: Readonly<Record<string, string>>;
   /**
-   * Start the emulator with its audio system on. Default `false` → `emulator -no-audio`.
+   * Start the emulator with its audio system on. Default `true` (omits `-no-audio`);
+   * `false` → `emulator -no-audio`.
    * Microphone injection (`EmulatorController.injectAudio`) needs it: with `-no-audio`, the
    * emulator drops injected audio with no error. This never adds `-allow-host-audio`, so the
    * host microphone is never a source.

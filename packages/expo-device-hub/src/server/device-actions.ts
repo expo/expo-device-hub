@@ -359,8 +359,6 @@ async function bootAndroidHubDevice(
     const bootedResult = await bootAndroidEmulator({
       name: avdName,
       port: allocated.value,
-      // LLP 0026 (Android) — serve-emu injects microphone audio, which -no-audio drops.
-      audio: true,
       ...(extraArgs.length > 0 ? { extraArgs } : {}),
       ...(captureEnv ? { env: captureEnv } : {}),
     });
