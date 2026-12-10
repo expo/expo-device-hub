@@ -4,6 +4,7 @@ import {
   type DeviceOrientationUnavailableReason,
 } from "@expo/hub-client";
 import {
+  Button,
   CONTROL_BUTTON_SIZE,
   CONTROL_ICON_SIZE,
   CameraIcon,
@@ -18,10 +19,13 @@ import {
   ReloadIcon,
   RotateIcon,
   SquareIcon,
+  StatusDot,
   TriangleBackIcon,
   bg,
   border,
   radius,
+  textSize,
+  tone,
 } from "../primitives";
 import { rotationUnavailableText } from "./rotation-availability";
 
@@ -65,6 +69,7 @@ export function StreamControls({
   onPaste,
   onCopy,
   keyboard,
+  browserMicrophone,
 }: {
   /** Press the Android Back button. The control shows only when given. */
   onBack?: () => void;
@@ -94,6 +99,8 @@ export function StreamControls({
   onCopy?: () => void;
   /** Type with this device's own keyboard. The control shows only when given. */
   keyboard?: { open: boolean; onToggle: () => void };
+  /** Active browser microphone capture from this browser. Shows a live indicator and quick Stop. */
+  browserMicrophone?: { state: "requesting" | "streaming"; onStop: () => void };
 }) {
   const rotateUnavailable = rotationUnavailableText(orientationUnavailable);
   const clipboardBusy = clipboardPending !== null;
@@ -196,6 +203,54 @@ export function StreamControls({
         icon={<RotateIcon size={iconSize} strokeWidth={ICON_STROKE} />}
         onClick={onRotate}
       />
+      {browserMicrophone && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "0 4px 0 10px",
+            height: CONTROL_BUTTON_SIZE,
+            boxSizing: "border-box",
+            borderRadius: radius.full,
+            border: `1px solid ${
+              browserMicrophone.state === "streaming" ? tone.danger.border : tone.info.border
+            }`,
+            backgroundColor:
+              browserMicrophone.state === "streaming" ? tone.danger.bg : tone.info.bg,
+          }}
+        >
+          <StatusDot
+            tone={browserMicrophone.state === "streaming" ? "danger" : "info"}
+            pulse
+            size={6}
+          />
+          <span
+            style={{
+              ...textSize.xs,
+              fontWeight: 500,
+              color: browserMicrophone.state === "streaming" ? tone.danger.text : tone.info.text,
+              whiteSpace: "nowrap",
+            }}
+          >
+            {browserMicrophone.state === "streaming" ? "Mic live" : "Mic…"}
+          </span>
+          <Button
+            theme="secondary-destructive"
+            size="xs"
+            aria-label={
+              browserMicrophone.state === "streaming"
+                ? "Stop browser microphone"
+                : "Cancel browser microphone request"
+            }
+            onClick={browserMicrophone.onStop}
+          >
+            {browserMicrophone.state === "streaming" ? "Stop" : "Cancel"}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

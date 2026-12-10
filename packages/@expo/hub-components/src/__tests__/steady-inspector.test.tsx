@@ -380,10 +380,25 @@ describe("InspectorSections", () => {
       });
 
       expect(titles()).toContain("Microphone");
-      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(0);
       await act(async () => microphone().props.onOpenChange(true));
       expect(microphoneMarkup()).toContain(SECTION_UNAVAILABLE_NOTE);
       expect(microphoneMarkup()).not.toContain("Use browser mic");
+    });
+
+    test("preserves expanded state when microphone support is first detected on the same device", async () => {
+      await act(async () => {
+        renderer = create(<InspectorSections client={ANDROID_CONNECTING} device={PIXEL} />);
+      });
+      await act(async () => microphone().props.onOpenChange(true));
+      expect(microphone().props.open).toBe(true);
+      expect(microphoneMarkup()).toContain(SECTION_UNAVAILABLE_NOTE);
+
+      // First successful microphone status arrives: section must stay open instead of collapsing.
+      await act(async () =>
+        renderer!.update(<InspectorSections client={ANDROID_STREAMING} device={PIXEL} />),
+      );
+      expect(microphone().props.open).toBe(true);
+      expect(microphoneMarkup()).toContain("Use browser mic");
     });
 
     test("keeps its place and stays open while the device reconnects", async () => {
@@ -423,9 +438,9 @@ describe("InspectorSections", () => {
       await act(async () =>
         renderer!.update(<InspectorSections client={ANDROID_CONNECTING} device={phone} />),
       );
-      expect(renderer!.root.findAllByType(MicrophoneSection)).toHaveLength(0);
       await act(async () => microphone().props.onOpenChange(true));
       expect(microphoneMarkup()).toContain(SECTION_UNAVAILABLE_NOTE);
+      expect(microphoneMarkup()).not.toContain("Use browser mic");
     });
   });
 

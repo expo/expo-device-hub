@@ -214,6 +214,14 @@ export function StreamPanel({
           ? { open: keyboardOpen, onToggle: toggleKeyboard }
           : undefined
       }
+      browserMicrophone={
+        client.browserMicrophoneState !== "idle"
+          ? {
+              state: client.browserMicrophoneState,
+              onStop: () => client.stopBrowserMicrophone(),
+            }
+          : undefined
+      }
     />
   );
   const foldError = client.fold?.error && (

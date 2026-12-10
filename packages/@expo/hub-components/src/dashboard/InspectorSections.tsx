@@ -188,9 +188,15 @@ export function InspectorSections({
       {section("camera", (client) => (
         <CameraSection client={client} />
       ))}
-      {section("microphone", (client) => (
-        <MicrophoneSection key={`microphone:${device?.id}`} client={client} />
-      ))}
+      {client &&
+        (client.capabilities.microphone ||
+          (device && PLATFORM_SECTIONS[device.platform].has("microphone"))) && (
+          <MicrophoneSection
+            key={`microphone:${device?.id}`}
+            client={client}
+            unavailableNote={client.capabilities.microphone ? undefined : SECTION_UNAVAILABLE_NOTE}
+          />
+        )}
       {section("accessibility", (client) => (
         <AccessibilitySection client={client} />
       ))}
