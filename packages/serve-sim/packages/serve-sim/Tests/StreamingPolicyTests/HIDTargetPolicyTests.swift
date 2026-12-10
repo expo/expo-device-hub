@@ -78,7 +78,7 @@ struct HIDTargetPolicyTests {
         #expect(policy.target(for: "begin") == nil)
     }
 
-    @Test("a legacy gesture stays active and on legacy until lift after a move to Universal HID")
+    @Test("a gesture keeps its legacy target and stays active until lift after a move to Universal HID")
     func legacyGestureAcrossTransportChange() {
         var policy = HIDTargetPolicy()
         #expect(!policy.isGestureActive)

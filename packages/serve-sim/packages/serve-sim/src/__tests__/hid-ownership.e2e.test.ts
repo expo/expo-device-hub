@@ -176,7 +176,8 @@ test
         90_000,
       );
     };
-    const tapFixture = async (label: string) => {
+    // deliver: false sends the tap without waiting for UIKit, for input that may be dropped.
+    const tapFixture = async (label: string, { deliver = true } = {}) => {
       const start = lines().length;
       const received = () =>
         waitFor(() => {
@@ -240,6 +241,7 @@ test
             );
             await Bun.sleep(150);
           }
+          if (!deliver) return;
           await received();
           if (transport !== "preview") return;
           const acknowledgement = new Promise<Uint8Array>((resolve, reject) => {
@@ -313,10 +315,19 @@ test
         // server must find CoreDevice later instead of keeping legacy for the boot.
         const log = () => readFileSync(serverLog, "utf8");
         await waitFor(() => log().includes(legacyFallback), "setup never fell back", 30_000);
+        // A touch while the capability is hidden still uses legacy input. Its UIKit
+        // delivery is not asserted: this harness can drop legacy touches.
+        await tapFixture("legacy fallback", { deliver: false });
         await waitFor(
           () => log().includes("[hid] CoreDevice HID became available"),
           "CoreDevice HID was never retried after the legacy fallback",
           30_000,
+        );
+        const fallback = log().indexOf(legacyFallback);
+        const legacyTouch = log().indexOf("[hid] Sending begin", fallback);
+        expect(legacyTouch).toBeGreaterThan(fallback);
+        expect(log().indexOf("[hid] Using CoreDevice touch transport", fallback)).toBeGreaterThan(
+          legacyTouch,
         );
       }
       await launchFixture();
