@@ -144,7 +144,12 @@ describe("runHostActionAsync validation", () => {
         deviceData,
         "Containers/Data/Application/example/tmp/Serve-Sim-Keychain/requests/pending.json",
       ),
+      join(
+        deviceData,
+        "Containers/Data/Application/example/tmp/\u017ferve-sim-keychain/requests/pending.json",
+      ),
       join(deviceData, "Library/Keychains/keychain-2.db"),
+      join(deviceData, "Library/Keychain\u017f/keychain-2.db"),
     ]) {
       await expect(
         runHostActionAsync({ action: "file.readBase64", params: { path } }, BIN),
