@@ -343,6 +343,16 @@ describe("runHostActionAsync validation", () => {
     expect(direct.stderr).toContain("ENOENT");
   });
 
+  it("exposes camera.disable and invokes camera disable with --quiet", async () => {
+    expect(describeHostActions()["camera.disable"]).toBeDefined();
+    const result = await runHostActionAsync(
+      { action: "camera.disable", params: { udid: UDID } },
+      "echo",
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe(`camera disable -d ${UDID} --quiet`);
+  });
+
   it("normalizes orientation aliases on rotate and rejects unknown orientations", async () => {
     const portrait = await runHostActionAsync(
       { action: "rotate", params: { udid: UDID, value: "Portrait" } },
@@ -415,6 +425,41 @@ describe("capture actions", () => {
       expect(reboot).not.toHaveBeenCalled();
     } finally {
       enable.mockRestore();
+      setEnabled.mockRestore();
+      reboot.mockRestore();
+    }
+  });
+
+  it("disables capture on a running device without rebooting, normalizes lowercase UDIDs, and restores state on error", async () => {
+    expect(describeHostActions()["capture.disable"]).toBeDefined();
+    const capture = await import("../capabilities/network-capture");
+    const disable = spyOn(capture.captureRuntime, "disableForDevice").mockResolvedValue(undefined);
+    const setEnabled = spyOn(capture.captureRuntime, "setDeviceCaptureEnabled");
+    const reboot = spyOn(capture, "rebootWithCapture");
+    try {
+      const result = await runHostActionAsync(
+        { action: "capture.disable", params: { udid: UDID.toLowerCase() } },
+        BIN,
+      );
+      expect(result.exitCode).toBe(0);
+      expect(disable).toHaveBeenCalledWith(UDID);
+      expect(setEnabled).toHaveBeenCalledWith(UDID, false);
+      expect(reboot).not.toHaveBeenCalled();
+      expect(JSON.parse(result.stdout).attachment).toBe("not-enabled");
+
+      capture.captureRuntime.setDeviceCaptureEnabled(UDID, true);
+      setEnabled.mockClear();
+      disable.mockRejectedValueOnce(new Error("proxy shutdown failed"));
+      const failed = await runHostActionAsync(
+        { action: "capture.disable", params: { udid: UDID } },
+        BIN,
+      );
+      expect(failed.exitCode).toBe(1);
+      expect(failed.stderr).toContain("proxy shutdown failed");
+      expect(capture.captureRuntime.shouldCaptureDevice(UDID, false)).toBe(true);
+    } finally {
+      capture.captureRuntime.setDeviceCaptureEnabled(UDID, false);
+      disable.mockRestore();
       setEnabled.mockRestore();
       reboot.mockRestore();
     }

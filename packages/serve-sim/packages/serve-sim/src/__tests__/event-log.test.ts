@@ -72,6 +72,7 @@ describe("eventLogEventForAction", () => {
       ["rotate", "rotate"],
       ["button", "button"],
       ["camera.switch", "camera"],
+      ["camera.disable", "camera"],
       ["home.springboard", "button"],
       ["home.watch", "button"],
       ["springboard.restart", "springboard"],

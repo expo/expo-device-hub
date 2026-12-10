@@ -487,3 +487,61 @@ test("a closed viewer's late stream enable leaves a newer viewer's feed alone", 
     action.mockRestore();
   }
 });
+
+test("camera.disable queues behind an in-flight camera action, runs after socket close, and drops the stream claim", async () => {
+  const result = { stdout: "", stderr: "", exitCode: 0 };
+  let finishInject: ((value: typeof result) => void) | undefined;
+  const inject = new Promise<typeof result>((resolve) => {
+    finishInject = resolve;
+  });
+  const action = spyOn(hostActions, "runHostActionAsync")
+    .mockReturnValueOnce(inject)
+    .mockResolvedValueOnce(result);
+  let frameOwner: symbol | undefined;
+  const handler = createExecWebSocketHandler({
+    path: "/exec-ws",
+    execToken: "camera-test",
+    onCameraFrame: (_udid, _frame, owner) => {
+      frameOwner = owner;
+      return true;
+    },
+    onActionResult: applyCameraActionResult,
+    onCameraClose: closeCameraFrameStreams,
+  });
+  const [viewer, stopper] = [new TestSocket(), new TestSocket()];
+  try {
+    for (const socket of [viewer, stopper]) {
+      handler(new Request("http://localhost/exec-ws"), socket);
+      socket.emit("message", Buffer.from('{"token":"camera-test"}'), false);
+    }
+    viewer.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          id: 1,
+          action: "camera.inject",
+          params: { udid: UDID, source: "stream" },
+        }),
+      ),
+      false,
+    );
+    stopper.emit(
+      "message",
+      Buffer.from(JSON.stringify({ id: 2, action: "camera.disable", params: { udid: UDID } })),
+      false,
+    );
+    await Bun.sleep(0);
+    expect(action).toHaveBeenCalledTimes(1);
+    stopper.close();
+    finishInject?.(result);
+    await Bun.sleep(0);
+    expect(action).toHaveBeenCalledTimes(2);
+    viewer.emit("message", message(UDID, Buffer.from([1])), true);
+    if (!frameOwner) throw new Error("viewer frame owner was not recorded");
+    expect(ownsCameraFrameStream(UDID, frameOwner)).toBe(false);
+  } finally {
+    viewer.close();
+    stopper.close();
+    action.mockRestore();
+  }
+});

@@ -65,7 +65,7 @@ function runAction(
   });
 }
 
-for (const action of ["capture.enable", "capture.reboot", "capture.clear"]) {
+for (const action of ["capture.enable", "capture.disable", "capture.reboot", "capture.clear"]) {
   test(`refuses ${action} from an allowed cross-origin page`, async () => {
     expect(
       await runAction("https://expo.dev", action, { udid: UDID, enabled: false }),

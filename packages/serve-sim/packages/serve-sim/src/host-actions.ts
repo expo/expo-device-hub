@@ -368,6 +368,9 @@ const ACTION_SCHEMAS = {
   "camera.mirror": z
     .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
+  "camera.disable": z
+    .object({ udid: Device })
+    .meta({ description: "Stop the simulated camera feed for the device." }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
   "permissions.set": z
     .object({
@@ -533,19 +536,35 @@ const ACTION_SCHEMAS = {
     .meta({ hidden: true }),
   "upload.remove": z.object({ uploadId: UploadId }).meta({ hidden: true }),
   "capture.reboot": z
-    .object({ udid: DeviceUdid, enabled: z.boolean(), fields: CaptureFieldList.optional() })
+    .object({
+      udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
+      enabled: z.boolean(),
+      fields: CaptureFieldList.optional(),
+    })
     .meta({ description: "Reboot the simulator with network capture on or off." }),
   "capture.enable": z
-    .object({ udid: DeviceUdid, fields: CaptureFieldList.optional() })
+    .object({
+      udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
+      fields: CaptureFieldList.optional(),
+    })
     .meta({ description: "Start network capture." }),
+  "capture.disable": z
+    .object({ udid: DeviceUdid.transform((udid) => udid.toUpperCase()) })
+    .meta({ description: "Stop network capture without rebooting the simulator." }),
   "capture.fields": z
-    .object({ udid: DeviceUdid, fields: CaptureFieldList })
+    .object({
+      udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
+      fields: CaptureFieldList,
+    })
     .meta({ description: "Choose the fields that network capture records." }),
   "capture.clear": z
-    .object({ udid: DeviceUdid })
+    .object({ udid: DeviceUdid.transform((udid) => udid.toUpperCase()) })
     .meta({ description: "Clear the captured network requests." }),
   "capture.body": z
-    .object({ udid: DeviceUdid, id: CaptureRequestId })
+    .object({
+      udid: DeviceUdid.transform((udid) => udid.toUpperCase()),
+      id: CaptureRequestId,
+    })
     .meta({ description: "Read the body of a captured network request." }),
   "actions.describe": z.object({}).meta({ hidden: true }),
 } as const;
@@ -583,6 +602,7 @@ const PROCEDURE_ACTIONS = [
   "screenshot.thumbnail",
   "capture.reboot",
   "capture.enable",
+  "capture.disable",
   "capture.fields",
   "capture.clear",
   "capture.body",
@@ -828,6 +848,10 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       const p = parseParams(action, raw);
       return serveSim(["camera", "mirror", p.value, "-d", p.udid, "--quiet"]);
     }
+    case "camera.disable": {
+      const p = parseParams(action, raw);
+      return serveSim(["camera", "disable", "-d", p.udid, "--quiet"]);
+    }
     case "camera.stopWebcam": {
       const p = parseParams(action, raw);
       return serveSim(["camera", "--stop-webcam", "-d", p.udid]);
@@ -1059,6 +1083,23 @@ async function runProcedureAsync(
         return {
           stdout: "",
           stderr: `Could not enable network capture: ${error instanceof Error ? error.message : String(error)}`,
+          exitCode: 1,
+        };
+      }
+    }
+    case "capture.disable": {
+      const p = parseParams(action, raw);
+      const { captureRuntime } = await import("./capabilities/network-capture");
+      const wasEnabled = captureRuntime.shouldCaptureDevice(p.udid, false);
+      captureRuntime.setDeviceCaptureEnabled(p.udid, false);
+      try {
+        await captureRuntime.disableForDevice(p.udid);
+        return ok(JSON.stringify(captureRuntime.metaFor(p.udid)));
+      } catch (error) {
+        if (wasEnabled) captureRuntime.setDeviceCaptureEnabled(p.udid, true);
+        return {
+          stdout: "",
+          stderr: `Could not disable network capture: ${error instanceof Error ? error.message : String(error)}`,
           exitCode: 1,
         };
       }

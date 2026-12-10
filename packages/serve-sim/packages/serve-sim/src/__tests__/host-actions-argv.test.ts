@@ -450,7 +450,7 @@ describe("procedures that shell out", () => {
 });
 
 describe("serve-sim-backed actions", () => {
-  it("builds rotate, key.press, and button", async () => {
+  it("builds rotate, key.press, camera.disable, and button", async () => {
     expect(await argv("rotate", { udid: UDID, value: "landscape" })).toEqual([
       "serve-sim",
       "rotate",
@@ -467,6 +467,14 @@ describe("serve-sim-backed actions", () => {
       "command",
       "--",
       "enter",
+    ]);
+    expect(await argv("camera.disable", { udid: UDID })).toEqual([
+      "serve-sim",
+      "camera",
+      "disable",
+      "-d",
+      UDID,
+      "--quiet",
     ]);
     expect(await argv("button", { value: "home", udid: UDID })).toEqual([
       "serve-sim",
