@@ -266,7 +266,7 @@ actor HIDInjector {
                     return
                 } catch {
                     // dispose cancels the task; a lookup cut short then is not a failure.
-                    if Task.isCancelled || error is CancellationError { return }
+                    if Task.isCancelled { return }
                     let code = (error as NSError).code
                     guard code == CoreDeviceHIDServices.capabilityLookupFailed
                         || code == CoreDeviceHIDServices.keyboardServiceUnavailable else {
