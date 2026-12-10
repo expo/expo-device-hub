@@ -126,13 +126,17 @@ export async function shutdownDevice(udid: string): Promise<void> {
   });
 }
 
-export async function getDeviceState(udid: string): Promise<string | null> {
+export async function getDeviceState(
+  udid: string,
+  { availableOnly = false } = {},
+): Promise<string | null> {
   const data = JSON.parse(await simctl(["list", "devices", "-j"]));
   const device = Object.values(data.devices)
     .flat()
     .find((item: any) => item.udid.toUpperCase() === udid.toUpperCase()) as
-    | { state: string }
+    | { state: string; isAvailable?: boolean }
     | undefined;
+  if (availableOnly && device?.isAvailable === false) return null;
   return device?.state ?? null;
 }
 
