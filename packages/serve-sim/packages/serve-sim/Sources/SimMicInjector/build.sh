@@ -21,6 +21,7 @@ HAL_FUNCTIONS=(
   AudioObjectRemovePropertyListener
   AudioDeviceCreateIOProcID
   AudioDeviceCreateIOProcIDWithBlock
+  AudioDeviceDestroyIOProcID
   AudioDeviceStart
   AudioDeviceStop
 )

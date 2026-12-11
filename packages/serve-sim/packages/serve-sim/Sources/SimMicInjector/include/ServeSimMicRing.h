@@ -18,7 +18,7 @@
 // `ownerPid` changes.
 //
 // A reader that copies samples checks them afterwards, like a seqlock read:
-// an acquire fence, then `writeFrame` and `streamGen` again. If the writer
+// an acquire-release fence, then `writeFrame` and `streamGen` again. If the writer
 // passed the copied frames (writeFrame - SIMMIC_CAPACITY_FRAMES > first
 // frame read) or the stream changed, the copy may be torn and the reader
 // discards it.
@@ -66,7 +66,7 @@
 
 typedef struct {
   // Cache line 0 (bytes 0..63): immutable metadata + helper lifecycle
-  uint32_t magic;
+  _Atomic uint32_t magic;
   uint32_t version;
   uint32_t sampleRate;
   uint32_t channels;
@@ -110,7 +110,7 @@ static inline int16_t *SimMicRingSamples(SimMicRingHeader *h) {
 
 static inline int SimMicRingHeaderValid(const SimMicRingHeader *h) {
   return h != NULL &&
-         h->magic == SIMMIC_RING_MAGIC &&
+         atomic_load_explicit(&h->magic, memory_order_acquire) == SIMMIC_RING_MAGIC &&
          h->version == SIMMIC_RING_VERSION &&
          h->sampleRate == SIMMIC_SAMPLE_RATE &&
          h->channels == SIMMIC_CHANNELS &&
