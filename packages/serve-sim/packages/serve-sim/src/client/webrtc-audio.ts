@@ -1,4 +1,6 @@
 export const AUDIO_ACTIVITY_RMS_THRESHOLD = 0.01;
+const EPOCH_TIMESTAMP_MIN_MS = 1e12;
+const SYNC_SOURCE_STALE_MS = 2_500;
 
 type SdpDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive";
 
@@ -135,6 +137,7 @@ export function extractInboundAudioActive(
 export function hasActiveAudioSyncSource(
   peer: Pick<RTCPeerConnection, "getReceivers"> | null | undefined,
   nowMs = Date.now(),
+  perfNowMs = typeof performance !== "undefined" ? performance.now() : undefined,
 ): boolean {
   const receivers = peer?.getReceivers?.();
   if (!receivers) return false;
@@ -142,16 +145,19 @@ export function hasActiveAudioSyncSource(
     if (receiver.track?.kind !== "audio") continue;
     for (const source of receiver.getSynchronizationSources?.() ?? []) {
       if (
-        typeof source.audioLevel === "number" &&
-        source.audioLevel >= AUDIO_ACTIVITY_RMS_THRESHOLD &&
-        !(
-          typeof source.timestamp === "number" &&
-          source.timestamp > 1e12 &&
-          nowMs - source.timestamp > 2_500
-        )
+        typeof source.audioLevel !== "number" ||
+        source.audioLevel < AUDIO_ACTIVITY_RMS_THRESHOLD
       ) {
-        return true;
+        continue;
       }
+      if (typeof source.timestamp === "number") {
+        const referenceNow =
+          source.timestamp >= EPOCH_TIMESTAMP_MIN_MS ? nowMs : (perfNowMs ?? null);
+        if (referenceNow !== null && referenceNow - source.timestamp > SYNC_SOURCE_STALE_MS) {
+          continue;
+        }
+      }
+      return true;
     }
   }
   return false;

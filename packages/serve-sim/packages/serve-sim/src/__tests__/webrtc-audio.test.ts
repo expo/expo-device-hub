@@ -157,5 +157,20 @@ describe("audio stats helpers", () => {
         now,
       ),
     ).toBe(true);
+    // Page-relative DOMHighResTimeStamp clocks (e.g. performance.now()) also respect staleness.
+    expect(
+      hasActiveAudioSyncSource(
+        makePeer([{ kind: "audio", sources: [{ audioLevel: 0.5, timestamp: 1_000 }] }]),
+        now,
+        5_000,
+      ),
+    ).toBe(false);
+    expect(
+      hasActiveAudioSyncSource(
+        makePeer([{ kind: "audio", sources: [{ audioLevel: 0.5, timestamp: 4_500 }] }]),
+        now,
+        5_000,
+      ),
+    ).toBe(true);
   });
 });
