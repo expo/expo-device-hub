@@ -19,7 +19,7 @@ xcrun --sdk macosx clang \
     -o "$BIN" \
     "$HERE/main.m"
 
-codesign -s - -f "$BIN" 2>/dev/null || true
+codesign -s - --force --timestamp=none "$BIN"
 
 echo "Built: $BIN"
 file "$BIN"
