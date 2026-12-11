@@ -349,6 +349,17 @@ export type DeviceCameraMode = "environment" | "imagefile" | null;
 /** What the emulator cameras show now. Both cameras show the same source. */
 export type DeviceCameraSourceKind = "placeholder" | "image" | "video" | "browser" | "webcam";
 
+/**
+ * A camera source that a client can select. `browser` is not one: only
+ * `startBrowserCamera` selects it, because that source needs this page to send frames.
+ */
+export type DeviceCameraSourceSpec =
+  | { kind: "placeholder" }
+  | { kind: "image" }
+  | { kind: "video" }
+  /** `id` is a raw host webcam ID from the backend's webcam list. */
+  | { kind: "webcam"; id: string };
+
 /** A camera that an app has open. Camera `"10"` is `back`, and `"11"` is `front`. */
 export interface DeviceActiveCamera {
   cameraId: string;
