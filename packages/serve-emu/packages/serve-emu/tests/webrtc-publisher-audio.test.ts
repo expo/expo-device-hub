@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type nodeDataChannel from "node-datachannel";
 import { createEmulatorAudioSource } from "../src/emulator-audio.ts";
 import {
-  deactivateAudioSections,
+  setAudioDirections,
   injectVideoSsrc,
   selectOpusMedia,
   type WebRtcAudioSource,
@@ -69,6 +69,7 @@ class FakeTrack {
   handler: FakeHandler | null = null;
   readonly sent: { bytes: number[]; timestamp: number | null }[] = [];
   sendResult = true;
+  sendThrows = false;
   closed = false;
   #onOpen: (() => void) | null = null;
   #onClosed: (() => void) | null = null;
@@ -83,6 +84,7 @@ class FakeTrack {
     this.closed = true;
   }
   sendMessageBinary(message: Buffer): boolean {
+    if (this.sendThrows) throw new Error("track send failed");
     const config = (this.handler as FakeRtpPacketizer | null)?.config;
     this.sent.push({ bytes: [...message], timestamp: config?.timestamp ?? null });
     return this.sendResult;
@@ -172,13 +174,15 @@ const fakeNdc = {
 
 class FakeAudioSource implements WebRtcAudioSource {
   availableCalls = 0;
+  lastSignal: AbortSignal | undefined;
   listeners = new Set<(packet: Buffer) => void>();
   subscribeCalls = 0;
   closed = false;
   constructor(readonly answer: boolean | Error | Promise<boolean> = true) {}
 
-  async available(): Promise<boolean> {
+  async available(signal?: AbortSignal): Promise<boolean> {
     this.availableCalls++;
+    this.lastSignal = signal;
     if (this.answer instanceof Error) throw this.answer;
     return this.answer;
   }
@@ -256,10 +260,10 @@ describe("selectOpusMedia", () => {
   });
 });
 
-describe("deactivateAudioSections", () => {
+describe("setAudioDirections", () => {
   test("marks every audio section inactive except the kept mid, and leaves video alone", () => {
     const answer = [...ANSWER_VIDEO, ...ANSWER_AUDIO, "m=audio 9 RTP 0", "a=mid:2"].join("\r\n");
-    const result = deactivateAudioSections(answer);
+    const result = setAudioDirections(answer);
     expect(result).toBe(
       [
         ...ANSWER_VIDEO,
@@ -271,11 +275,31 @@ describe("deactivateAudioSections", () => {
         "a=inactive",
       ].join("\r\n"),
     );
-    expect(deactivateAudioSections(answer, "1")).toContain("a=mid:1\r\na=sendonly");
+    expect(setAudioDirections(answer, "1")).toContain("a=mid:1\r\na=sendonly");
+  });
+
+  test("answers the kept mid sendonly also for a sendrecv offer or a missing direction", () => {
+    const sendrecv = [...ANSWER_VIDEO, "m=audio 9 RTP 111", "a=mid:1", "a=sendrecv"].join("\r\n");
+    expect(setAudioDirections(sendrecv, "1")).toBe(sendrecv.replace("a=sendrecv", "a=sendonly"));
+    const noDirection = [...ANSWER_VIDEO, "m=audio 9 RTP 111", "a=mid:1", "a=rtcp-mux"].join(
+      "\r\n",
+    );
+    expect(section(setAudioDirections(noDirection, "1"), "audio")).toEqual([
+      "m=audio 9 RTP 111",
+      "a=mid:1",
+      "a=sendonly",
+      "a=rtcp-mux",
+    ]);
+  });
+
+  test("puts a missing direction after the m= line when the section has no mid", () => {
+    expect(setAudioDirections("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")).toBe(
+      "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n",
+    );
   });
 
   test("keeps the line endings of the answer", () => {
-    expect(deactivateAudioSections(ANSWER_AUDIO.join("\n"))).toBe(
+    expect(setAudioDirections(ANSWER_AUDIO.join("\n"))).toBe(
       "m=audio 9 UDP/TLS/RTP/SAVPF 111\na=mid:1\na=inactive",
     );
   });
@@ -435,9 +459,106 @@ describe("WebRtcPublisher audio", () => {
     });
     await Promise.resolve();
     publisher.closeSession(SESSION);
+    // The check gets a signal, so a slow ffmpeg probe stops and frees the signaling lock.
+    expect(source.lastSignal?.aborted).toBe(true);
     answerCheck(true);
     await expect(pending).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
     expect(FakePeerConnection.instances).toHaveLength(0);
+    publisher.close();
+  });
+
+  test("creates no peer when the publisher closes while the audio check runs", async () => {
+    let answerCheck!: (value: boolean) => void;
+    const source = new FakeAudioSource(new Promise<boolean>((resolve) => (answerCheck = resolve)));
+    const publisher = publisherWith(source);
+    const pending = publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_WITH_AUDIO,
+      sessionId: SESSION,
+    });
+    await Promise.resolve();
+    publisher.close();
+    expect(source.lastSignal?.aborted).toBe(true);
+    answerCheck(true);
+    await expect(pending).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
+    expect(FakePeerConnection.instances).toHaveLength(0);
+    expect(source.subscribeCalls).toBe(0);
+    await expect(
+      publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION_2 }),
+    ).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
+  });
+
+  test("answers a sendrecv audio offer sendonly, with a=ssrc", async () => {
+    const publisher = publisherWith(new FakeAudioSource());
+    // node-datachannel answers a sendrecv m-line sendrecv.
+    FakePeerConnection.answer = ANSWER_WITH_AUDIO.replace(
+      /(a=mid:1\r\n)a=sendonly/,
+      "$1a=sendrecv",
+    );
+    const answer = await publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_WITH_AUDIO.replace(/(a=mid:1\r\n)a=recvonly/, "$1a=sendrecv"),
+      sessionId: SESSION,
+    });
+    const audioLines = section(answer.sdp, "audio");
+    expect(audioLines).toContain("a=sendonly");
+    expect(audioLines).not.toContain("a=sendrecv");
+    expect(audioLines.some((line) => /^a=ssrc:\d+ cname:serve-emu$/.test(line))).toBe(true);
+    publisher.close();
+  });
+
+  test("answers an audio m-line without Opus inactive, and does not run the check", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    const answer = await publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_WITH_AUDIO.replace("111 63 9", "9"),
+      sessionId: SESSION,
+    });
+    expect(source.availableCalls).toBe(0);
+    expect(section(answer.sdp, "audio")).toContain("a=inactive");
+    publisher.close();
+  });
+
+  test("sends on the first Opus m-line and answers other audio m-lines inactive", async () => {
+    const publisher = publisherWith(new FakeAudioSource());
+    const secondAudio = AUDIO_OFFER.map((line) => line.replace("a=mid:1", "a=mid:2"));
+    FakePeerConnection.answer = [
+      ANSWER_WITH_AUDIO.replace("BUNDLE 0 1", "BUNDLE 0 1 2"),
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=mid:2",
+      "a=sendonly",
+    ].join("\r\n");
+    const answer = await publisher.handleOffer({
+      type: "offer",
+      sdp: [OFFER_WITH_AUDIO.replace("BUNDLE 0 1", "BUNDLE 0 1 2"), ...secondAudio].join("\r\n"),
+      sessionId: SESSION,
+    });
+    const lines = answer.sdp.split("\r\n");
+    const second = lines.indexOf("a=mid:2");
+    expect(lines.slice(second, second + 2)).toEqual(["a=mid:2", "a=inactive"]);
+    expect(section(answer.sdp, "audio")).toContain("a=sendonly");
+    expect(answer.sdp.match(/^a=ssrc:/gm)).toHaveLength(2);
+    expect(answer.sdp).toContain("a=group:BUNDLE 0 1 2");
+    expect(FakePeerConnection.instances[0]!.track("2").closed).toBe(true);
+    publisher.close();
+  });
+
+  test("a track that throws on send stops audio and keeps video", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    await publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION });
+    const pc = FakePeerConnection.instances[0]!;
+    pc.track("1").open();
+    pc.track("1").sendThrows = true;
+    source.emit(Buffer.from([1]));
+    expect(source.listeners.size).toBe(0);
+    expect(publisher.snapshot().detail[0]).toMatchObject({
+      lastError: "audio track: track send failed",
+      audio: { subscribed: false },
+    });
+    pc.track("0").open();
+    expect(publisher.sendFrame(frame(true), null).accepted).toBe(true);
     publisher.close();
   });
 });

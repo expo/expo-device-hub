@@ -163,7 +163,8 @@ describe.skipIf(!E2E_SERIAL)("WebRTC audio from a real serve-emu and emulator", 
       expect(video.length).toBeGreaterThan(10);
       // One packet every 20 ms from when the track opened, also in silence.
       expect(audio.length).toBeGreaterThan(200);
-      const ordered = [...audio].sort((a, b) => a.sequence - b.sequence);
+      // 16-bit sequence numbers start at a random value and can wrap: compare modulo 2^16.
+      const ordered = [...audio].sort((a, b) => ((a.sequence - b.sequence) << 16) >> 16);
       const steps = new Set(
         ordered.slice(1).map((p, i) => (p.timestamp - ordered[i]!.timestamp) >>> 0),
       );

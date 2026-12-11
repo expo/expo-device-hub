@@ -240,11 +240,12 @@ export function selectOpusMedia(offerSdp: string): OpusMedia | null {
 }
 
 /**
- * Marks every audio section of an answer `a=inactive`, except `keepMid`. node-datachannel
- * answers each offered audio m-line `sendonly` even when no track sends on it, so without this a
- * browser would wait for audio that never comes.
+ * Sets the direction of every audio section of an answer: `sendonly` for `keepMid`, the one that
+ * carries audio, and `inactive` for the others. node-datachannel answers each offered audio
+ * m-line `sendonly` even when no track sends on it (a browser would wait for audio that never
+ * comes), and answers a `sendrecv` offer `sendrecv` (serve-emu receives no audio).
  */
-export function deactivateAudioSections(sdp: string, keepMid: string | null = null): string {
+export function setAudioDirections(sdp: string, keepMid: string | null = null): string {
   const eol = sdpEol(sdp);
   const lines = sdp.split(/\r?\n/);
   const output: string[] = [];
@@ -253,15 +254,15 @@ export function deactivateAudioSections(sdp: string, keepMid: string | null = nu
   const flush = () => {
     if (inAudio) {
       const mid = sectionLines.map((line) => /^a=mid:(\S+)/.exec(line)?.[1]).find(Boolean);
-      if (mid !== keepMid) {
-        const directionIndex = sectionLines.findIndex((line) =>
-          /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line),
-        );
-        if (directionIndex >= 0) sectionLines[directionIndex] = "a=inactive";
-        else {
-          const midIndex = sectionLines.findIndex((line) => line.startsWith("a=mid:"));
-          sectionLines.splice(midIndex >= 0 ? midIndex + 1 : sectionLines.length, 0, "a=inactive");
-        }
+      const direction = mid !== undefined && mid === keepMid ? "a=sendonly" : "a=inactive";
+      const directionIndex = sectionLines.findIndex((line) =>
+        /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line),
+      );
+      if (directionIndex >= 0) sectionLines[directionIndex] = direction;
+      else {
+        // After a=mid:, or else right after the m= line (never after a trailing empty line).
+        const midIndex = sectionLines.findIndex((line) => line.startsWith("a=mid:"));
+        sectionLines.splice(midIndex >= 0 ? midIndex + 1 : 1, 0, direction);
       }
     }
     output.push(...sectionLines);
@@ -345,9 +346,9 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-async function audioAvailable(source: WebRtcAudioSource): Promise<boolean> {
+async function audioAvailable(source: WebRtcAudioSource, signal: AbortSignal): Promise<boolean> {
   try {
-    return await source.available();
+    return await source.available(signal);
   } catch {
     return false;
   }
@@ -371,6 +372,9 @@ export class WebRtcPublisher {
   private readonly cancelledSessionIds = new Set<string>();
   private readonly cancelledSessionIdOrder: string[] = [];
   private pendingSessionId: string | null = null;
+  /** Aborts the pending offer's audio check when its session or the publisher closes. */
+  private pendingAudioCheck: AbortController | null = null;
+  private closed = false;
 
   constructor(
     private readonly ndc: NodeDataChannel,
@@ -386,6 +390,9 @@ export class WebRtcPublisher {
   }
 
   async handleOffer(offer: WebRtcOffer): Promise<WebRtcAnswer> {
+    if (this.closed) {
+      throw new WebRtcSignalingError("WebRTC publisher closed", 409, "webrtc_session_cancelled");
+    }
     if (this.cancelledSessionIds.has(offer.sessionId)) {
       throw new WebRtcSignalingError(
         "WebRTC session was cancelled",
@@ -415,9 +422,18 @@ export class WebRtcPublisher {
       // @ref-pending LLP 0032#negotiation — send audio only when the offer asks and the device can
       const audioMedia = selectOpusMedia(offer.sdp);
       const audioSource = this.options.audio;
-      const sendAudio =
-        audioMedia !== null && audioSource !== undefined && (await audioAvailable(audioSource));
-      if (this.cancelledSessionIds.has(offer.sessionId)) {
+      let sendAudio = false;
+      if (audioMedia !== null && audioSource !== undefined) {
+        const check = new AbortController();
+        this.pendingAudioCheck = check;
+        try {
+          sendAudio = await audioAvailable(audioSource, check.signal);
+        } finally {
+          if (this.pendingAudioCheck === check) this.pendingAudioCheck = null;
+        }
+      }
+      // close() during the check: do not create a peer that nothing would close.
+      if (this.closed || this.cancelledSessionIds.has(offer.sessionId)) {
         throw new WebRtcSignalingError(
           "WebRTC session was cancelled",
           409,
@@ -438,7 +454,9 @@ export class WebRtcPublisher {
       });
       this.peers.set(offer.sessionId, peer);
       const answer = await peer.answer(offer);
-      if (peer.closed) throw new Error("WebRTC peer closed before answer was created");
+      if (peer.closed || this.closed) {
+        throw new Error("WebRTC peer closed before answer was created");
+      }
       this.options.onKeyframeRequest("WebRTC peer opened");
       return answer;
     } catch (err) {
@@ -451,6 +469,7 @@ export class WebRtcPublisher {
 
   closeSession(sessionId: string): void {
     this.rememberCancelledSession(sessionId);
+    if (sessionId === this.pendingSessionId) this.pendingAudioCheck?.abort();
     this.peers.get(sessionId)?.close();
   }
 
@@ -488,6 +507,8 @@ export class WebRtcPublisher {
   }
 
   close(): void {
+    this.closed = true;
+    this.pendingAudioCheck?.abort();
     for (const peer of this.peers.values()) peer.close();
     this.peers.clear();
     this.options.audio?.close();
@@ -642,7 +663,7 @@ class WebRtcPeer {
     let sdp = injectVideoSsrc(finalDescription.sdp, mid, ssrc);
     if (/^m=audio /m.test(sdp)) {
       const audioMid = audio ? audio.media.mid : null;
-      sdp = deactivateAudioSections(sdp, audioMid);
+      sdp = setAudioDirections(sdp, audioMid);
       if (audioMid !== null) sdp = injectSsrc(sdp, audioMid, this.audioSsrc, "audio");
     }
     return { type: finalDescription.type, sdp };
