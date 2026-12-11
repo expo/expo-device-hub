@@ -73,6 +73,7 @@ import {
   assertCaptureAccess,
   assertPreviewAccess,
   assertUpgradeAccess,
+  isSameOriginRequest,
   isUsableSessionToken,
   matchesBearerToken,
   upgradeAuthHeaders,
@@ -2035,8 +2036,9 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   const capabilities = createCapabilityController({ clipboard, keychain }, () => {
     for (const listener of configListeners) listener();
   });
-  const keychainAdvertised = (udid: string, host: SimReq["headers"]["host"]) =>
-    allowKeychainControls(host) &&
+  const keychainAdvertised = (udid: string, headers: SimReq["headers"]) =>
+    allowKeychainControls(headers.host) &&
+    isSameOriginRequest(headers) &&
     keychainAvailable &&
     (keychainOption === "unmanaged"
       ? isCapabilityEnabled(udid, keychainCapability.name)
@@ -2320,7 +2322,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
             shareUrl,
             disableShare,
             policy?.device,
-            keychainAdvertised(remoteState.device, req.headers.host),
+            keychainAdvertised(remoteState.device, req.headers),
           ),
         );
         const configScript = `<script>window.__SIM_PREVIEW__=${config}</script>`;
@@ -2801,7 +2803,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
-                keychainAdvertised(remoteState.device, req.headers.host),
+                keychainAdvertised(remoteState.device, req.headers),
               )
             : null,
         ),
@@ -3158,7 +3160,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
-                keychainAdvertised(remoteState.device, req.headers.host),
+                keychainAdvertised(remoteState.device, req.headers),
               )
             : null,
         );

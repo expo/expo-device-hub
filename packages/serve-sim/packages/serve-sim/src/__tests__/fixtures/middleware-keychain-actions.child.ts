@@ -285,8 +285,24 @@ printf '%s\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Boo
   const enabled = spyOn(launchManager, "isCapabilityEnabled").mockReturnValue(false);
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
   const middleware = simMiddleware({ ...OPTIONS, device: UDID, keychain: "unmanaged" });
-  const api = async (host: string) => {
-    const reply = await middleware(new Request(`http://${host}/api`, { headers: { Host: host } }));
+  const hosted = simMiddleware({
+    ...OPTIONS,
+    device: UDID,
+    keychain: "unmanaged",
+    loopbackOnly: false,
+    requirePreviewToken: true,
+    corsOrigins: allowedOrigins,
+  });
+  const api = async (host: string, origin?: string) => {
+    const preview = origin ? hosted : middleware;
+    const reply = await preview(
+      new Request(`http://${host}/api`, {
+        headers: {
+          Host: host,
+          ...(origin ? { Origin: origin, Authorization: "Bearer test-token" } : {}),
+        },
+      }),
+    );
     expect(reply?.status).toBe(200);
     return (await reply!.json()).keychain;
   };
@@ -295,7 +311,10 @@ printf '%s\n' '${JSON.stringify({ devices: { runtime: [{ udid: UDID, state: "Boo
     enabled.mockReturnValue(true);
     expect(await api("127.0.0.1:3200")).toBe(true);
     expect(await api("192.0.2.15:3200")).toBeUndefined();
+    expect(await api("preview.test", "http://preview.test")).toBe(true);
+    expect(await api("preview.test", "https://example.test")).toBeUndefined();
   } finally {
+    await hosted.dispose();
     await middleware.dispose();
     enabled.mockRestore();
     dylib.mockRestore();
