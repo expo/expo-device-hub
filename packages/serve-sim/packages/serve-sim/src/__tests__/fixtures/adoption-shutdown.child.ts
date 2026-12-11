@@ -45,6 +45,9 @@ mock.module("../../simctl", () => ({
         devices: { iOS: [{ udid: "owned", state: stopped ? "Shutdown" : "Booted" }] },
       });
     if (args.join(" ") === "shutdown owned") return await stop();
+    if (stopped && args[0] === "spawn" && args[1] === "owned" && args[2] === "launchctl") {
+      throw new Error("Unable to perform operation because device is not booted");
+    }
     throw new Error(`Unexpected native command: ${args.join(" ")}`);
   },
 }));

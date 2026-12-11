@@ -202,7 +202,7 @@ interface ExecChannelOptions {
   onSseRequest?: SseRequestHandler;
   serveSimBinPath?: string;
   singleDevicePolicy?: import("../single-device").SingleDevicePolicy;
-  unavailable?: boolean;
+  unavailableReason?: string;
   pendingActions?: Set<Promise<unknown>>;
   deviceName?: (udid: string) => string | undefined;
   /** Trusted initial settings from the owning middleware, never from action parameters. */
@@ -431,11 +431,10 @@ function wireExecSocket(
       subscriptions.delete(msg.unsub);
       return;
     }
-    if (opts.unavailable) {
-      send({
-        ...(typeof msg.id === "number" ? { id: msg.id } : { sub: msg.sub, end: true }),
-        error: "The Simulator session is being configured",
-      });
+    const unavailable = opts.unavailableReason;
+    if (unavailable) {
+      if (typeof msg.id === "number") send({ id: msg.id, error: unavailable });
+      else if (typeof msg.sub === "number") send({ sub: msg.sub, end: true, error: unavailable });
       return;
     }
     if (typeof msg.sub === "number" && typeof msg.path === "string") {
@@ -629,7 +628,12 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
     key: string,
     execute: () => ReturnType<typeof runHostActionAsync>,
   ): ReturnType<typeof runHostActionAsync> => {
-    const result = (queue.get(key) ?? Promise.resolve()).then(execute);
+    const result = (queue.get(key) ?? Promise.resolve()).then(() => {
+      // Shutdown can begin while a camera or mic action waits behind another action.
+      const unavailable = opts.unavailableReason;
+      if (unavailable) throw new InvalidHostActionError(unavailable);
+      return execute();
+    });
     const settled = result.then(
       () => {},
       () => {},

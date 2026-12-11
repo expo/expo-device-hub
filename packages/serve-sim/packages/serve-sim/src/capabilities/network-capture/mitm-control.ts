@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 
 import { applyCaptureFields, captureFieldSet, type CaptureField } from "./fields";
 import { redactHeaders } from "./redact";
@@ -67,25 +68,45 @@ export function formatOversizedControlBodyWarning(info: OversizedControlBodyInfo
 const CONTROL_BODY_TIMEOUT_MS = 30_000;
 
 class ControlBodyTimeoutError extends Error {}
+class ControlServerClosedError extends Error {}
 
-function readJsonBody(req: IncomingMessage, timeoutMs = CONTROL_BODY_TIMEOUT_MS): Promise<unknown> {
+function readJsonBody(
+  req: IncomingMessage,
+  timeoutMs = CONTROL_BODY_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const limit = maxControlBodyBytes();
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     let rejected = false;
-    // A client that stalls mid-post would otherwise hold the connection and its buffered chunks.
-    // A plain timer, since Bun's IncomingMessage does not fire setTimeout.
-    const timer = setTimeout(() => {
+    const rejectBody = (error: Error) => {
       if (rejected) return;
       rejected = true;
       chunks.length = 0;
-      reject(new ControlBodyTimeoutError(`The control post did not finish within ${timeoutMs}ms.`));
+      reject(error);
       req.destroy();
       req.socket?.destroy();
+    };
+    const abort = () =>
+      rejectBody(new ControlServerClosedError("The capture control server closed."));
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    // A client that stalls mid-post would otherwise hold the connection and its buffered chunks.
+    // A plain timer, since Bun's IncomingMessage does not fire setTimeout.
+    const timer = setTimeout(() => {
+      rejectBody(
+        new ControlBodyTimeoutError(`The control post did not finish within ${timeoutMs}ms.`),
+      );
     }, timeoutMs);
     timer.unref?.();
-    const settle = () => clearTimeout(timer);
+    const settle = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
     req.once("end", settle);
     req.once("error", settle);
     req.once("close", settle);
@@ -239,6 +260,9 @@ export async function startMitmControl(options: {
     announceReady = resolve;
   });
 
+  const closing = new AbortController();
+  const sockets = new Set<Socket>();
+
   const server = createServer((req, res) => {
     const route = new URL(req.url ?? "/", "http://127.0.0.1");
     // The token is a header; a URL could end up in logs and diagnostics.
@@ -249,7 +273,7 @@ export async function startMitmControl(options: {
       return reply(res, 200, { ok: true });
     }
 
-    void readJsonBody(req, options.bodyTimeoutMs)
+    void readJsonBody(req, options.bodyTimeoutMs, closing.signal)
       .then((payload) => {
         const record = (payload ?? {}) as FinishedRecord;
         if (record.id == null) return reply(res, 200, { ok: false });
@@ -294,8 +318,9 @@ export async function startMitmControl(options: {
         return reply(res, 404);
       })
       .catch((error) => {
-        // A stalled post's socket is already destroyed; there is nobody to answer.
-        if (error instanceof ControlBodyTimeoutError) return;
+        // A stalled or aborted post's socket is already destroyed; there is nobody to answer.
+        if (error instanceof ControlBodyTimeoutError || error instanceof ControlServerClosedError)
+          return;
         if (!(error instanceof ControlBodyTooLargeError)) return reply(res, 400);
         const info = { bytesSeen: error.bytesSeen, limit: error.limit, path: route.pathname };
         console.warn(formatOversizedControlBodyWarning(info));
@@ -304,6 +329,10 @@ export async function startMitmControl(options: {
       });
   });
 
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -324,6 +353,18 @@ export async function startMitmControl(options: {
     lateResponses: () => lateResponses,
     setFields(next: readonly CaptureField[]): void {
       fields = captureFieldSet(next);
+    },
+    close(): Promise<void> {
+      closing.abort();
+      return new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve());
+          server.closeAllConnections();
+          for (const socket of sockets) socket.destroy();
+        } catch {
+          resolve();
+        }
+      });
     },
   };
 }

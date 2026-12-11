@@ -7,11 +7,13 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, test } from "bun:test";
 
+import { CONTROL_TOKEN_HEADER, startMitmControl } from "../mitm-control";
 import {
   CAPTURE_FIELDS_FILE_ENV,
   captureFieldsFile,
@@ -488,6 +490,54 @@ setInterval(() => {}, 1000);
       else process.env[key] = value;
     }
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("control.close() finishes promptly and drops authenticated lingering control sockets", async () => {
+  const token = "control-close-token";
+  const control = await startMitmControl({
+    store: new CaptureStore(),
+    token,
+    fields: [],
+    bodyTimeoutMs: 30_000,
+  });
+  let socket: ReturnType<typeof createConnection> | undefined;
+  try {
+    socket = createConnection({ host: "127.0.0.1", port: control.port });
+    await new Promise<void>((resolve, reject) => {
+      socket!.once("connect", () => resolve());
+      socket!.once("error", reject);
+    });
+    const firstReply = new Promise<void>((resolve, reject) => {
+      const onData = (chunk: Buffer) => {
+        if (chunk.toString().includes('"ok":true')) {
+          socket!.off("data", onData);
+          resolve();
+        }
+      };
+      socket!.on("data", onData);
+      socket!.once("error", reject);
+    });
+    socket.write(
+      `POST /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n${CONTROL_TOKEN_HEADER}: ${token}\r\nContent-Length: 2\r\n\r\n{}`,
+    );
+    await firstReply;
+
+    const closed = new Promise<void>((resolve) => {
+      socket!.once("close", () => resolve());
+    });
+    // Hold an authenticated /request body open past Content-Length so server.close() alone waits for bodyTimeoutMs.
+    socket.write(
+      `POST /request HTTP/1.1\r\nHost: 127.0.0.1\r\n${CONTROL_TOKEN_HEADER}: ${token}\r\nContent-Length: 100\r\n\r\n{`,
+    );
+    await Bun.sleep(20);
+    const started = Date.now();
+    await control.close();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await closed;
+  } finally {
+    socket?.destroy();
+    await control.close();
   }
 });
 

@@ -8,6 +8,7 @@ import WebSocket from "ws";
 import type { HarEntry } from "../capabilities/network-capture/har";
 import { locateMitmdump } from "../capabilities/network-capture/mitm-engine";
 import { simctlSync } from "../simctl";
+import { stopProcess } from "../stop-process";
 import { createFixtureLogReader } from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, killHelpersForDevice, useTempStateDir, waitFor } from "./helpers";
@@ -23,6 +24,8 @@ const TRIGGER_PROFILE_PATH = "/api/profile?source=trigger";
 const UPLOAD_PATH = "/api/upload";
 const UPLOAD_BYTES = 3 * 1024 * 1024;
 const CAPTURED_BODY_BYTES = 512 * 1024;
+// Loader removal alone can take three launchctl calls with 15-second timeouts.
+const SERVER_SHUTDOWN_GRACE_MS = 90_000;
 
 const udid = e2eDevice();
 const ready =
@@ -102,8 +105,8 @@ describeOrSkip("network request fixture", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await stopServer();
     try {
+      const stopped = await stopServer();
       try {
         simctlSync(["terminate", udid!, APP]);
       } catch {}
@@ -117,10 +120,13 @@ describeOrSkip("network request fixture", () => {
         origin.closeAllConnections();
         await new Promise<void>((done) => origin!.close(() => done()));
       }
+      if (stopped)
+        expect(stopped, stderr).toEqual({ exitCode: 0, signalCode: null, forced: false });
       expect(readInsert(udid!), stderr).toBe("");
-      expect(simctlSync(["spawn", udid!, "launchctl", "getenv", "SIMNET_PROXY_PORT_FILE"])).toBe(
-        "",
-      );
+      expect(
+        simctlSync(["spawn", udid!, "launchctl", "getenv", "SIMNET_PROXY_PORT_FILE"]),
+        stderr,
+      ).toBe("");
     } finally {
       tempState.restore();
     }
@@ -128,7 +134,7 @@ describeOrSkip("network request fixture", () => {
 
   async function startServer(defaultCapture = false): Promise<void> {
     serverPort = await freePortAsync();
-    server = spawn(
+    const child = spawn(
       "node",
       [
         CLI,
@@ -148,27 +154,23 @@ describeOrSkip("network request fixture", () => {
       ],
       { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
     );
-    server.stderr?.on("data", (chunk: Buffer) => {
+    server = child;
+    child.stdout?.resume();
+    child.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
     });
 
     await waitForAsync(() => existsSync(join(tempState.dir, `server-${udid!}.json`)));
   }
 
-  async function stopServer(): Promise<void> {
-    if (server?.exitCode === null) {
-      server.kill("SIGTERM");
-      await new Promise<void>((done) => {
-        const timer = setTimeout(() => {
-          server?.kill("SIGKILL");
-          done();
-        }, 30_000);
-        server!.on("exit", () => {
-          clearTimeout(timer);
-          done();
-        });
-      });
-    }
+  async function stopServer() {
+    const child = server;
+    if (!child?.pid) return;
+    const started = performance.now();
+    const stopped = await stopProcess(child.pid, child, SERVER_SHUTDOWN_GRACE_MS);
+    server = undefined;
+    stderr += `\nserve-sim stopped after ${Math.round(performance.now() - started)} ms: ${JSON.stringify(stopped)}\n`;
+    return stopped;
   }
 
   async function expectCaptureOffAfterReconnect(): Promise<void> {
@@ -444,7 +446,8 @@ describeOrSkip("network request fixture", () => {
   }, 180_000);
 
   test("the startup flag captures an already booted device", async () => {
-    await stopServer();
+    expect(await stopServer(), stderr).toEqual({ exitCode: 0, signalCode: null, forced: false });
+    expect(readInsert(udid!), stderr).toBe("");
     await startServer(true);
     await capturedEntries();
     expect(readInsert(udid!)).toContain("libSimNetProxy");
