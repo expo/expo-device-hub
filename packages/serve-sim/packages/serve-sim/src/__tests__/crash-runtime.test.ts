@@ -1711,6 +1711,103 @@ describe("createCrashRuntime log tail", () => {
     runtime.stop();
     cache.stopAll();
   });
+
+  test("ignores a delayed pre-window timestamp when user-apps started after the evicted marker", async () => {
+    const { cache, open, setClock } = makeScopedCache(4096, crashMs - 15_000);
+    const all = open("all");
+    all.child.emitLines(
+      daemonLine("start").replace(
+        "{",
+        `{"timestamp":${JSON.stringify(oslogTs(crashMs - 15_000))},`,
+      ) + "\n",
+    );
+    setClock(crashMs - 9_950);
+    all.child.emitLines(
+      containerAppLine("lost-marker", { timestamp: oslogTs(crashMs - 9_950) }) + "\n",
+    );
+
+    setClock(crashMs - 9_900);
+    const apps = open("user-apps");
+    setClock(crashMs - 9_800);
+    apps.child.emitLines(
+      daemonLine("delayed").replace(
+        "{",
+        `{"timestamp":${JSON.stringify(oslogTs(crashMs - 10_100))},`,
+      ) + "\n",
+    );
+    for (let i = 0; i < 24; i += 1) {
+      const t = crashMs - 900 + i * 35;
+      setClock(t);
+      const noise = JSON.stringify({
+        timestamp: oslogTs(t),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: `noise ${i} ${"z".repeat(200)}`,
+      });
+      all.child.emitLines(noise + "\n");
+      apps.child.emitLines(noise + "\n");
+    }
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("buffer-rolled-past");
+    expect(record.occurrences[0]!.logTail).toEqual([]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("skips ineligible user-apps silence when the crashed binary is outside an app container", async () => {
+    const nonContainerPath = `/Users/USER/Library/Developer/CoreSimulator/Devices/${UDID_A}/data/tmp/Demo.app/Demo`;
+    const nonContainerIps = ips({ capturedAt: CRASH_AT, pid: 4242 }).replaceAll(
+      `${bundleRoot(UDID_A)}/Demo`,
+      nonContainerPath,
+    );
+    const appMsg = JSON.stringify({
+      processImagePath: nonContainerPath,
+      processID: 4242,
+      timestamp: oslogTs(crashMs - 200),
+      eventMessage: "tmp-marker",
+    });
+
+    const appsOnly = makeScopedCache(1 << 20, crashMs - 15_000);
+    const onlyApps = appsOnly.open("user-apps");
+    onlyApps.child.emitLines(daemonLine("early") + "\n");
+    appsOnly.setClock(crashMs - 200);
+    onlyApps.child.emitLines(appMsg + "\n");
+    appsOnly.setClock(crashMs);
+    onlyApps.child.emitLines(daemonLine("crash") + "\n");
+
+    const runtimeAppsOnly = runtimeWithRing(appsOnly.cache);
+    await runtimeAppsOnly.start();
+    files.set("Demo-1.ips", nonContainerIps);
+    emit("rename", "Demo-1.ips");
+    await flush();
+    expect(runtimeAppsOnly.listFor(UDID_A)[0]!.logTailSource).toBe("none");
+    expect(runtimeAppsOnly.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([]);
+    runtimeAppsOnly.stop();
+    appsOnly.cache.stopAll();
+
+    const withAll = makeScopedCache(1 << 20, crashMs - 15_000);
+    const bothApps = withAll.open("user-apps");
+    const bothAll = withAll.open("all");
+    bothApps.child.emitLines(daemonLine("early") + "\n");
+    withAll.setClock(crashMs - 200);
+    bothApps.child.emitLines(appMsg + "\n");
+    bothAll.child.emitLines(appMsg + "\n");
+
+    const runtimeWithAll = runtimeWithRing(withAll.cache);
+    await runtimeWithAll.start();
+    emit("rename", "Demo-1.ips");
+    await flush();
+    expect(runtimeWithAll.listFor(UDID_A)[0]!.logTailSource).toBe("app-windowed");
+    expect(runtimeWithAll.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([appMsg]);
+    runtimeWithAll.stop();
+    withAll.cache.stopAll();
+  });
 });
 
 test("a report read from a stopped generation cannot enter the replacement store", async () => {

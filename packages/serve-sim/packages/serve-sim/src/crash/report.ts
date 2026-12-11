@@ -1,5 +1,7 @@
 // An `.ips` is a one-line JSON header, then a JSON body.
 
+import { parseLogTimestamp } from "../log-timestamp";
+
 const IPS_SIMULATOR_PLATFORM = 7;
 const IPS_CRASH_BUG_TYPE = "309";
 const MAX_FRAMES = 24;
@@ -156,6 +158,17 @@ function readFrames(body: Record<string, unknown>): CrashFrame[] {
   return frames;
 }
 
+/** Reads `procPath` from a `.ips` body without exposing host paths on `CrashSummary`. */
+export function parseIpsProcPath(raw: string): string | null {
+  const split = splitIps(raw);
+  if (!split) return null;
+  try {
+    return readString(asObject(JSON.parse(split.bodyText)), "procPath");
+  } catch {
+    return null;
+  }
+}
+
 export function parseCrashReport(raw: string): CrashReport | null {
   const split = splitIps(raw);
   if (!split) return null;
@@ -189,7 +202,6 @@ export function parseCrashReport(raw: string): CrashReport | null {
   const signal = readString(exception, "signal");
   const terminationIndicator = readString(termination, "indicator");
   const capturedAt = readString(body, "captureTime") ?? header.timestamp;
-  const capturedAtMs = capturedAt ? Date.parse(capturedAt) : Number.NaN;
 
   return {
     incidentId: header.incidentId,
@@ -201,7 +213,7 @@ export function parseCrashReport(raw: string): CrashReport | null {
     buildVersion: header.buildVersion,
     pid: readNumber(body, "pid"),
     capturedAt,
-    capturedAtMs: Number.isNaN(capturedAtMs) ? null : capturedAtMs,
+    capturedAtMs: parseLogTimestamp(capturedAt),
     exceptionType,
     signal,
     terminationIndicator,
