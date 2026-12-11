@@ -175,8 +175,63 @@ export async function releaseSession(
       writeManagedStartupDylibs(udid, []);
       rmSync(capabilityConfigPath(udid), { force: true });
     } else if (!othersRemain) removeCapabilityLoaderSync(udid);
-    else removeReleasedStartupSync(udid, previousStartup);
+    else await removeReleasedStartup(udid, previousStartup);
     armedHere.delete(udid);
+  });
+}
+
+/**
+ * Cleans up selected capability records and their host-side helpers after an
+ * ownerless shutdown (such as stopping a Simulator from the preview grid),
+ * while preserving other recorded capabilities (such as standalone camera
+ * feeds that should be restored on the next grid start). Re-checks under the
+ * device lock that the Simulator is still shut down and not claimed by another
+ * exclusive session before releasing anything.
+ */
+export async function releaseCapabilitiesAfterShutdown(
+  udid: string,
+  shouldRelease: (capability: RecordedCapability) => boolean,
+  onRelease: (capability: RecordedCapability) => void,
+): Promise<void> {
+  await waitForLaunchUpdates();
+  await withLaunchStateLock(udid, async () => {
+    if ((await getDeviceState(udid)) !== "Shutdown") return;
+    const previous = readLaunchState(udid);
+    if (
+      previous?.exclusivePid !== undefined &&
+      previous.exclusivePid !== process.pid &&
+      !ownerIsGone(previous.exclusivePid)
+    ) {
+      return;
+    }
+    let ownedByCurrentProcess = false;
+    if (previous) {
+      const kept: Record<string, RecordedCapability> = {};
+      const released: RecordedCapability[] = [];
+      for (const [name, record] of Object.entries(previous.capabilities)) {
+        if (shouldRelease(record)) released.push(record);
+        else kept[name] = record;
+      }
+      for (const record of released) onRelease(record);
+      if (
+        Object.keys(kept).length === 0 &&
+        !previous.sessionPids?.length &&
+        previous.exclusivePid === undefined
+      ) {
+        clearLaunchState(udid);
+      } else {
+        writeLaunchState(udid, { ...previous, capabilities: kept });
+        ownedByCurrentProcess =
+          previous.exclusivePid === process.pid ||
+          (previous.sessionPids?.includes(process.pid) ?? false) ||
+          Object.values(kept).some((record) => record.ownerPids.includes(process.pid));
+      }
+    }
+    writeManagedStartupDylibs(udid, []);
+    rmSync(capabilityConfigPath(udid), { force: true });
+    // Keep the device in armedHere while this process still owns retained capabilities (such as
+    // a session-owned camera) so preview teardown still stops its detached helper at exit.
+    if (!ownedByCurrentProcess) armedHere.delete(udid);
   });
 }
 
@@ -425,23 +480,59 @@ async function publishLaunchState(
   }
 }
 
+function nextStartupInsert(current: string, removed: string[]): string {
+  const caller = new Set(additionalDylibs());
+  return current
+    .split(":")
+    .filter((path) => path !== "" && (caller.has(path) || !removed.includes(path)))
+    .join(":");
+}
+
 function removeReleasedStartupSync(udid: string, previousStartup: string[]): void {
   const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
   const removed = previousStartup.filter((path) => !desired.includes(path));
   if (removed.length === 0) return;
-  const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
-  const caller = new Set(additionalDylibs());
-  const next = current
-    .split(":")
-    .filter((path) => caller.has(path) || !removed.includes(path))
-    .join(":");
-  simctlSync(
-    next
-      ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
-      : ["spawn", udid, "launchctl", "unsetenv", INSERT],
-    15_000,
-  );
-  writeManagedStartupDylibs(udid, desired);
+  try {
+    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+    const next = nextStartupInsert(current, removed);
+    simctlSync(
+      next
+        ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
+        : ["spawn", udid, "launchctl", "unsetenv", INSERT],
+      15_000,
+    );
+    writeManagedStartupDylibs(udid, desired);
+  } catch (error) {
+    if (isDeviceNotBooted(error)) {
+      // launchd's environment died with the device; only the tracked startup list remains.
+      writeManagedStartupDylibs(udid, desired);
+      return;
+    }
+    throw error;
+  }
+}
+
+async function removeReleasedStartup(udid: string, previousStartup: string[]): Promise<void> {
+  const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
+  const removed = previousStartup.filter((path) => !desired.includes(path));
+  if (removed.length === 0) return;
+  try {
+    const current = await readInsert(udid);
+    const next = nextStartupInsert(current, removed);
+    await simctl(
+      next
+        ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
+        : ["spawn", udid, "launchctl", "unsetenv", INSERT],
+      15_000,
+    );
+    writeManagedStartupDylibs(udid, desired);
+  } catch (error) {
+    if (isDeviceNotBooted(error)) {
+      writeManagedStartupDylibs(udid, desired);
+      return;
+    }
+    throw error;
+  }
 }
 
 /** Arm the loader and republish the recorded capabilities; rejects if publication fails. */

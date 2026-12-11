@@ -1,4 +1,4 @@
-import { execFileSync } from "child_process";
+import { execFileSync, type ChildProcess } from "child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { createServer } from "net";
 import { tmpdir } from "os";
@@ -154,6 +154,27 @@ export function killHelpersForDevice(udid: string): void {
       process.kill(pid, "SIGKILL");
     } catch {}
   }
+}
+
+/**
+ * Stops a spawned serve-sim with SIGTERM so its shutdown releases the device session, and falls
+ * back to SIGKILL after `timeoutMs`. SIGKILL alone skips that release: the session's default
+ * startup capabilities (such as the mic injector) stay in the device's DYLD_INSERT_LIBRARIES,
+ * and their helpers keep running, for every test that runs after it.
+ */
+export async function stopServer(child: ChildProcess | null, timeoutMs = 30_000): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((done) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      done();
+    }, timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      done();
+    });
+    child.kill("SIGTERM");
+  });
 }
 
 /** Writes a 24-bit BMP whose pixel at (x, y), top-left origin, is `color(x, y)` as [red, green, blue]. */

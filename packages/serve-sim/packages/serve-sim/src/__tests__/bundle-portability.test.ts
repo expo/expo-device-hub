@@ -34,6 +34,8 @@ const ARM64_MACH_O_ARTIFACTS = [
   "dist/bin/LiveKitWebRTC.framework/LiveKitWebRTC",
   "dist/simcam/libSimCameraInjector.dylib",
   "dist/simcam/serve-sim-camera-helper",
+  "dist/simmic/libSimMicInjector.dylib",
+  "dist/simmic/serve-sim-mic-helper",
   "dist/simax/serve-sim-ax-settings",
   "dist/simperm/serve-sim-permissions",
   "dist/simpb/libSimPasteboardReader.dylib",
@@ -80,6 +82,16 @@ describeIfBuilt("bundle portability", () => {
       "--strict",
       join(PKG_DIR, "dist/simperm/serve-sim-permissions"),
     ]);
+  });
+
+  test("both published packages include the microphone artifacts", () => {
+    const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));
+    const hub = JSON.parse(
+      readFileSync(join(PKG_DIR, "../../../expo-device-hub/package.json"), "utf8"),
+    );
+    expect(pkg.files).toContain("dist/simmic/libSimMicInjector.dylib");
+    expect(pkg.files).toContain("dist/simmic/serve-sim-mic-helper");
+    expect(hub.files).toContain("vendor/serve-sim/dist/simmic");
   });
 
   test.each(["package", "vendor"])(
