@@ -145,7 +145,7 @@ interface ExecChannelOptions {
   onSseRequest?: SseRequestHandler;
   serveSimBinPath?: string;
   singleDevicePolicy?: import("../single-device").SingleDevicePolicy;
-  unavailable?: boolean;
+  unavailableReason?: string;
   pendingActions?: Set<Promise<unknown>>;
   deviceName?: (udid: string) => string | undefined;
   /** Trusted initial settings from the owning middleware, never from action parameters. */
@@ -338,11 +338,10 @@ function wireExecSocket(
       subscriptions.delete(msg.unsub);
       return;
     }
-    if (opts.unavailable) {
-      send({
-        ...(typeof msg.id === "number" ? { id: msg.id } : { sub: msg.sub, end: true }),
-        error: "The Simulator session is being configured",
-      });
+    const unavailable = opts.unavailableReason;
+    if (unavailable) {
+      if (typeof msg.id === "number") send({ id: msg.id, error: unavailable });
+      else if (typeof msg.sub === "number") send({ sub: msg.sub, end: true, error: unavailable });
       return;
     }
     if (typeof msg.sub === "number" && typeof msg.path === "string") {
@@ -519,9 +518,13 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
       return runHostActionAsync(msg, binPath, streamSettings, deviceName);
     }
     const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
-      // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
-      // the frames of the socket that holds the feed. Checked here, when the action reaches the
-      // front of the queue. A queued stop still runs.
+      if (opts.unavailableReason) {
+        throw new InvalidHostActionError(opts.unavailableReason);
+      }
+      // A disconnected socket cannot send frames. If its stream selection ran, the helper would
+      // refuse the frames of the socket that holds the feed. Checked here, when the action reaches
+      // the front of the queue; a client disconnect still lets `camera.stopWebcam` run, whereas
+      // session shutdown refuses it before disarm stops the helper.
       const source = (params as { source?: unknown }).source;
       if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
         throw new InvalidHostActionError("connection closed before the camera action ran");

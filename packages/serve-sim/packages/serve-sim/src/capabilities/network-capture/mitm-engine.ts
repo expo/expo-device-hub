@@ -348,18 +348,6 @@ function removeReaper(reap: () => void): void {
 /** Reaper registration, exposed so a test can check what a signal does. */
 export const captureReapersForTest = { add: addReaper, remove: removeReaper };
 
-async function closeControlServer(
-  control: Awaited<ReturnType<typeof startMitmControl>>,
-): Promise<void> {
-  await new Promise<void>((resolve) => {
-    try {
-      control.server.close(() => resolve());
-    } catch {
-      resolve();
-    }
-  });
-}
-
 async function startMitmProxyAttempt(
   store: CaptureStore,
   deps: MitmProxyDeps,
@@ -430,7 +418,7 @@ async function startMitmProxyAttempt(
     });
     child.stdin!.end(upstream?.auth ?? "");
   } catch (error) {
-    await closeControlServer(control);
+    await control.close();
     rmSync(confdir, { recursive: true, force: true });
     throw error;
   }
@@ -499,7 +487,7 @@ async function startMitmProxyAttempt(
       signalWorkers("SIGTERM");
       await new Promise((resolve) => setTimeout(resolve, 500));
       signalWorkers("SIGKILL");
-      await closeControlServer(control);
+      await control.close();
       rmSync(confdir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     } finally {
       removeReaper(reapOnExit);

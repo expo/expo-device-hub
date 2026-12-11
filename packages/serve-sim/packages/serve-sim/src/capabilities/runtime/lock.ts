@@ -5,6 +5,8 @@ import { canonicalDeviceKey } from "./state";
 
 // Allow time for the holder to build, terminate, and relaunch an app.
 const LOCK_TIMEOUT_MS = 90_000;
+// An exit listener cannot wait for long. A lock held past this is left for the next session or reboot.
+export const EXIT_LOCK_TIMEOUT_MS = 5_000;
 export const LOCK_POLL_MS = STATE_LOCK_POLL_MS;
 
 function lockFile(udid: string): string {

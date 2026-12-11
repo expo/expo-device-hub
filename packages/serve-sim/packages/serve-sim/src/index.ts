@@ -80,7 +80,7 @@ import {
   stopLaunchSession,
   waitForLaunchUpdates,
 } from "./capabilities/runtime/manager";
-import { LaunchStateLockTimeoutError } from "./capabilities/runtime/lock";
+import { EXIT_LOCK_TIMEOUT_MS, LaunchStateLockTimeoutError } from "./capabilities/runtime/lock";
 import { parseCaptureFields } from "./capabilities/network-capture";
 import { parseCaptureProxy } from "./capabilities/network-capture";
 import { killOwnListeners } from "./ports";
@@ -116,10 +116,8 @@ import {
 import { recordingShutdownGraceMs, stopForStreamReplacement, stopProcess } from "./stop-process";
 import { captureHarPaths, followCaptureHar } from "./capabilities/network-capture";
 
-// Budget for capture teardown and capability disarming together.
-const SHUTDOWN_TIMEOUT_MS = 20_000;
 const RECORDING_SHUTDOWN_TIMEOUT_MS = 65_000;
-const CAPTURE_SHUTDOWN_SHARE_MS = 12_000;
+const CAPTURE_SHUTDOWN_TIMEOUT_MS = 12_000;
 
 // `import.meta.dir` is Bun-only; resolve once via fileURLToPath so the bundled
 // CLI works under plain `node` too.
@@ -449,6 +447,8 @@ async function ensureBooted(udid: string, openHost = true): Promise<void> {
   });
 }
 
+const asyncDisarmAttempted = new Set<string>();
+
 /**
  * Clears only the simulators this process armed. The insert and the config are
  * shared by every serve-sim on a device, so a session that armed nothing must
@@ -456,10 +456,16 @@ async function ensureBooted(udid: string, openHost = true): Promise<void> {
  */
 function disarmDevicesArmedHere(): void {
   for (const udid of devicesArmedHere()) {
+    if (asyncDisarmAttempted.has(udid)) continue;
     try {
-      releaseSessionSync(udid, process.pid, (capability) => {
-        if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
-      });
+      releaseSessionSync(
+        udid,
+        process.pid,
+        (capability) => {
+          if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
+        },
+        EXIT_LOCK_TIMEOUT_MS,
+      );
     } catch (error) {
       console.error(
         `Could not clean up capabilities on ${udid}: ${error instanceof Error ? error.message : String(error)}`,
@@ -469,6 +475,7 @@ function disarmDevicesArmedHere(): void {
 }
 
 let sessionStopping = false;
+let followShutdownReady = false;
 let previewShutdownReady = false;
 let releasingDevices: Promise<void> | undefined;
 
@@ -477,18 +484,32 @@ function disarmDevicesArmedHereAsync(): Promise<void> {
     await waitForLaunchUpdates();
     // Per device, like disarmDevicesArmedHere: one device that fails to release (shut down while
     // another session holds it) must not leave the devices after it armed.
+    const failures: unknown[] = [];
     for (const udid of devicesArmedHere()) {
       try {
         await releaseSession(udid, process.pid, (capability) => {
           if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
         });
       } catch (error) {
+        asyncDisarmAttempted.add(udid);
+        failures.push(error);
         console.error(
           `Could not clean up capabilities on ${udid}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(failures, "Could not clean up capabilities on one or more devices");
+    }
   })());
+}
+
+function disarmDevicesSafelyAsync(): Promise<boolean> {
+  return disarmDevicesArmedHereAsync().then(
+    () => false,
+    () => true,
+  );
 }
 
 // A stream helper outlives the session that spawned it, so it must not arm the
@@ -691,13 +712,13 @@ async function follow(
         return result;
       }),
     );
-    await disarmDevicesArmedHereAsync();
+    const disarmFailed = await disarmDevicesSafelyAsync();
     children.clear();
     const childFailed = stopped.some(
       ({ exitCode: childCode, signalCode, forced }) =>
         forced || signalCode !== null || (childCode !== null && childCode !== 0),
     );
-    process.exit(childFailed || replacementRecordingFailed ? 1 : exitCode);
+    process.exit(childFailed || replacementRecordingFailed || disarmFailed ? 1 : exitCode);
   };
 
   // Monitor children — exit when all die (helper crashed / exited on its own)
@@ -716,6 +737,7 @@ async function follow(
   process.on("SIGINT", () => cleanup(0));
   process.on("SIGTERM", () => cleanup(0));
   process.on("SIGHUP", () => cleanup(0));
+  followShutdownReady = true;
 
   // Last-resort synchronous cleanup if something else exits the process
   process.on("exit", () => {
@@ -1500,23 +1522,42 @@ async function serve(
     }
   }
 
-  const disposeSessionResources = () =>
-    runShutdownSteps({
+  const disposeSessionResources = () => {
+    capture.captureRuntime.refuseCapture("The Simulator session is stopping");
+    return runShutdownSteps({
       stopCapture: () => capture.captureRuntime.disableAll(),
       disarm: async () => {
+        let middlewareError: unknown;
         try {
           await middleware.dispose();
-        } finally {
-          await disarmDevicesArmedHereAsync();
+        } catch (error) {
+          middlewareError = error;
+          console.error(`Could not dispose preview capabilities: ${startupErrorMessage(error)}`);
         }
+        let disarmError: unknown;
+        try {
+          await disarmDevicesArmedHereAsync();
+        } catch (error) {
+          disarmError = error;
+        }
+        if (middlewareError !== undefined && disarmError !== undefined) {
+          throw new AggregateError(
+            [middlewareError, disarmError],
+            "Could not dispose preview capabilities",
+          );
+        }
+        if (middlewareError !== undefined) throw middlewareError;
+        if (disarmError !== undefined) throw disarmError;
       },
-      totalMs: SHUTDOWN_TIMEOUT_MS,
-      captureShareMs: CAPTURE_SHUTDOWN_SHARE_MS,
+      captureTimeoutMs: CAPTURE_SHUTDOWN_TIMEOUT_MS,
     });
+  };
 
   let owner: Awaited<ReturnType<typeof startSessionOwner>> | undefined;
   const failPreviewStartup = async (error: unknown): Promise<never> => {
     sessionStopping = true;
+    previewShutdownReady = true;
+    middleware.stopAdmitting();
     const failures: unknown[] = [error];
     try {
       await owner?.close();
@@ -1607,7 +1648,6 @@ async function serve(
         clearServeSimState(udid, process.pid);
       } catch {}
     }
-    disarmDevicesArmedHere();
   };
   process.on("exit", () => {
     // This process owns the device tails and the crash watcher; `follow` never mounts them.
@@ -1704,8 +1744,6 @@ async function serve(
   })();
 
   let shuttingDown = false;
-  // Capture and capability teardown share one shutdown budget, but capture gets only part of it:
-  // a stalled capture step must not use up the time disarming the devices needs.
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -1729,7 +1767,8 @@ async function serve(
         console.error(error);
       },
       completeShutdown: async (recordingsFinished) => {
-        // Recordings finish first; the other devices' shutdowns may still be running.
+        middleware.stopAdmitting();
+        // Recordings finish first; wait for any background device retirements already running.
         await otherDevicesRetirement;
         const cleanupConfirmed = recordingsFinished && !backgroundFailure;
         if (!cleanupConfirmed) {
@@ -1747,9 +1786,12 @@ async function serve(
             console.error(`Could not report recording shutdown failure: ${String(error)}`);
           }
         }
-        await disposeSessionResources();
+        const disposalFailed = await disposeSessionResources().then(
+          () => false,
+          () => true,
+        );
         clearAll();
-        process.exit(cleanupConfirmed ? 0 : 1);
+        process.exit(cleanupConfirmed && !disposalFailed ? 0 : 1);
       },
     });
   };
@@ -2458,9 +2500,9 @@ Examples:
                   `Network capture teardown failed: ${error instanceof Error ? error.message : String(error)}`,
                 );
               }
-              await disarmDevicesArmedHereAsync();
-              if (opts.preview === false && process.listenerCount(signal) > 1) return;
-              process.exit(0);
+              const disarmFailed = await disarmDevicesSafelyAsync();
+              if (opts.preview === false && followShutdownReady) return;
+              process.exit(disarmFailed ? 1 : 0);
             });
           }
         }
@@ -2583,7 +2625,7 @@ Examples:
         try {
           await stopNetworkCapture();
         } finally {
-          await disarmDevicesArmedHereAsync();
+          await disarmDevicesSafelyAsync();
         }
         process.exit(1);
       }

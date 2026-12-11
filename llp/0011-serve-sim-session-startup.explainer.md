@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-11-10 (direct capability-module imports and host launch boundary)
+**Revised:** 2026-12-11 (await capability teardown and reject preview work during shutdown); 2026-11-10 (direct capability-module imports and host launch boundary)
 **Related:** [LLP 0007](0007-serve-sim-capability-loader.explainer.md), [LLP 0005](0005-serve-sim-network-capture.explainer.md)
 
 ## Scope
@@ -297,6 +297,14 @@ Other flag-validation and capability diagnostics may still use stderr
 The foreground session attempts capture teardown on signals or startup failure,
 and signal/exit handlers release its capability ownership. It releases only the
 devices it armed; another live session's insert remains owned by that session.
+During preview shutdown, the CLI stops admitting preview work once resource
+disposal begins (after recording finalization, before waiting for background
+device retirement and capability teardown) and during preview startup failure.
+Capture gets a bounded head start before capability teardown. The CLI awaits
+capability teardown (bounded by lock/simctl timeouts rather than a shorter outer
+timer), exits non-zero when cleanup fails, skips duplicate sync exit cleanup for
+devices whose async release already failed, and bounds sync exit lock retries
+[observed: `src/shutdown-budget.ts`, `src/index.ts`, `src/middleware.ts`, `src/socket/server-control.ts`].
 Stopping the host does not uninstall the app or shut down the simulator
 [observed: `src/index.ts` startup
 signal handlers and `disarmDevicesArmedHere`; `src/capabilities/runtime/manager.ts` `releaseSession`].

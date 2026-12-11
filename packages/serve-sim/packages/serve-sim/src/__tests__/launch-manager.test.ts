@@ -18,6 +18,7 @@ import {
   enableCapabilities,
   applyDefaultCapabilities,
   capabilityConfigPath,
+  devicesArmedHere,
   renderCapabilityConfig,
   childLaunchEnv,
   setCapabilityEnabled,
@@ -575,6 +576,92 @@ describe("graceful launch shutdown", () => {
     expect(released).toEqual(["camera"]);
     expect(listCapabilities(UDID)).toEqual(["probe"]);
     expect(readLaunchState(UDID)?.sessionPids).toEqual([process.pid]);
+  });
+
+  test("rejects releaseSession when launchctl removal fails on a booted simulator", async () => {
+    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, async () => {
+      await enableCapabilities(
+        UDID,
+        null,
+        [{ name: "camera", scope: "allApps", dylib: "/camera.dylib" }],
+        { relaunch: false },
+      );
+      await armCapabilityLoader(UDID);
+    });
+    expect(devicesArmedHere()).toContain(UDID);
+    const simctlLog = join(stateDir(), "release-fail-calls");
+    const quotedLog = "'" + simctlLog.replaceAll("'", "'\\''") + "'";
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+printf '%s\\n' "$*" >> ${quotedLog}
+case "$*" in
+  *unsetenv*DYLD_INSERT_LIBRARIES*) exit 1 ;;
+esac
+exit 0
+`,
+      },
+      async () => {
+        await expect(releaseSession(UDID, process.pid, () => {})).rejects.toThrow();
+      },
+    );
+    expect(devicesArmedHere()).toContain(UDID);
+    expect(readFileSync(simctlLog, "utf8")).toContain("launchctl unsetenv DYLD_INSERT_LIBRARIES");
+  });
+
+  test("rejects releaseSession when unsetting SERVE_SIM_CAPABILITIES_CONFIG fails even if insert removal succeeds", async () => {
+    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, async () => {
+      await enableCapabilities(
+        UDID,
+        null,
+        [{ name: "camera", scope: "allApps", dylib: "/camera.dylib" }],
+        { relaunch: false },
+      );
+      await armCapabilityLoader(UDID);
+    });
+    const simctlLog = join(stateDir(), "release-config-fail-calls");
+    const quotedLog = "'" + simctlLog.replaceAll("'", "'\\''") + "'";
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+printf '%s\\n' "$*" >> ${quotedLog}
+case "$*" in
+  *unsetenv*SERVE_SIM_CAPABILITIES_CONFIG*) exit 1 ;;
+esac
+exit 0
+`,
+      },
+      async () => {
+        await expect(releaseSession(UDID, process.pid, () => {})).rejects.toThrow();
+      },
+    );
+    expect(devicesArmedHere()).toContain(UDID);
+    expect(readFileSync(simctlLog, "utf8")).toContain("launchctl unsetenv DYLD_INSERT_LIBRARIES");
+  });
+
+  test("resolves releaseSession and clears local files when the simulator is already shut down", async () => {
+    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, async () => {
+      await enableCapabilities(
+        UDID,
+        null,
+        [{ name: "camera", scope: "allApps", dylib: "/camera.dylib" }],
+        { relaunch: false },
+      );
+      await armCapabilityLoader(UDID);
+    });
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+echo "Unable to perform operation because device is not booted" >&2
+exit 1
+`,
+      },
+      async () => {
+        await releaseSession(UDID, process.pid, () => {});
+      },
+    );
+    expect(devicesArmedHere()).not.toContain(UDID);
+    expect(existsSync(capabilityConfigPath(UDID))).toBe(false);
   });
 });
 
