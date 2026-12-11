@@ -1111,6 +1111,139 @@ describe("DeviceLogBuffer", () => {
       }),
     ).toEqual({ lines: [], reason: "buffer-rolled-past" });
 
+    // 4. Evicted `all`-scope daemon records still preserve freshness for a retained delayed app line.
+    const allCache = createLogBufferCache({
+      spawnLogStream: () => {
+        const child = new FakeChild();
+        spawned.push(child);
+        return child as unknown as ChildProcess;
+      },
+      maxBytes: 360,
+      restartDelayMs: 5,
+      now: () => clock,
+      idleAfterMs: 0,
+    });
+    clock = 10_100;
+    const allBuf = allCache.ensure("UDID-4", "all");
+    const allChild = spawned.at(-1)!;
+    allChild.emitLines(
+      JSON.stringify({
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: "x".repeat(160),
+      }) + "\n",
+    );
+    clock = 10_200;
+    const delayedAllApp = JSON.stringify({
+      processImagePath: "/x/Demo.app/Demo",
+      timestamp: oslogTs(9_900),
+      eventMessage: "keep",
+    });
+    allChild.emitLines(delayedAllApp + "\n");
+    clock = 21_000;
+    allChild.emitLines(
+      JSON.stringify({
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: "y".repeat(160),
+      }) + "\n",
+    );
+    const allTail = allBuf.tailBefore({
+      at: 20_000,
+      count: 10,
+      processName: "Demo",
+      maxGapMs: 10_000,
+    });
+    expect(allTail.reason).toBe("app-windowed");
+    expect(allTail.lines.map((l) => l.raw)).toEqual([delayedAllApp]);
+    allCache.stopAll();
+
+    // 5. Expired stopped ranges (>256 stop/start cycles) remain bounded conservatively.
+    clock = 1_000;
+    const expiredStop = cache.ensure("UDID-5", "user-apps");
+    spawned
+      .at(-1)!
+      .emitLines(
+        JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "start" }) +
+          "\n",
+      );
+    clock = 15_000;
+    spawned.at(-1)!.emitLines(marker + "\n");
+    clock = 15_500;
+    spawned
+      .at(-1)!
+      .emitLines(
+        JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "pre-stop" }) +
+          "\n",
+      );
+    clock = 16_000;
+    expiredStop.stop();
+    clock = 21_000;
+    cache.ensure("UDID-5", "user-apps");
+    for (let i = 0; i < 260; i += 1) {
+      clock = 30_000 + i * 1_000;
+      expiredStop.stop();
+      clock += 100;
+      cache.ensure("UDID-5", "user-apps");
+    }
+    expect(
+      expiredStop.tailBefore({
+        at: 20_000,
+        count: 10,
+        processName: "Demo",
+        processId: 42,
+        maxGapMs: 10_000,
+      }),
+    ).toEqual({ lines: [], reason: "buffer-rolled-past" });
+    expect(
+      expiredStop.tailBefore({
+        at: 20_000,
+        count: 10,
+        processName: "Other",
+        maxGapMs: 10_000,
+      }),
+    ).toEqual({ lines: [], reason: "buffer-rolled-past" });
+
+    // 6. Advancing `now()` during restart spawn still keeps post-restart observations valid.
+    let tickingRestart = false;
+    const tickCache = createLogBufferCache({
+      spawnLogStream: () => {
+        const child = new FakeChild();
+        spawned.push(child);
+        return child as unknown as ChildProcess;
+      },
+      maxBytes: 4096,
+      restartDelayMs: 5,
+      now: () => (tickingRestart ? ++clock : clock),
+      idleAfterMs: 0,
+    });
+    clock = 18_000;
+    const tickBuf = tickCache.ensure("UDID-6", "user-apps");
+    spawned.at(-1)!.emitLines(marker + "\n");
+    clock = 20_040;
+    tickBuf.stop();
+    clock = 20_090;
+    tickingRestart = true;
+    tickCache.ensure("UDID-6", "user-apps");
+    tickingRestart = false;
+    for (const t of [20_100, 20_190, 20_300]) {
+      clock = t;
+      spawned
+        .at(-1)!
+        .emitLines(
+          JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: `t-${t}` }) +
+            "\n",
+        );
+    }
+    const tickTail = tickBuf.tailBefore({
+      at: 20_250,
+      count: 10,
+      processName: "Demo",
+      processId: 42,
+      maxGapMs: 10_000,
+    });
+    expect(tickTail.reason).toBe("app-windowed");
+    expect(tickTail.lines.map((l) => l.raw)).toEqual([marker]);
+    tickCache.stopAll();
+
     cache.stopAll();
   });
 

@@ -7,9 +7,8 @@ import { join } from "node:path";
 
 import {
   isSimulatorAppCrash,
-  parseCrashReport,
+  parseCrashReportDetails,
   parseIpsHeader,
-  parseIpsProcPath,
   type CrashReport,
 } from "./report";
 import {
@@ -232,7 +231,8 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
 
     if (!isSimulatorAppCrash(parseIpsHeader(raw))) return;
 
-    const report = parseCrashReport(raw);
+    const parsed = parseCrashReportDetails(raw);
+    const report = parsed?.report ?? null;
     if (!report?.deviceUdid) {
       reportError(
         `could not read the crash out of ${filename}`,
@@ -246,7 +246,7 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
     }
     claim.udid = report.deviceUdid;
 
-    const tail = logTailFor(report, parseIpsProcPath(raw));
+    const tail = logTailFor(report, parsed!.procPath);
     storeFor(report.deviceUdid).record(report, path, tail.logTail, tail.logTailSource);
   };
 
