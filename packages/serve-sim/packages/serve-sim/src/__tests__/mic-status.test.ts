@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { createServer as createNetServer } from "net";
+import { homedir } from "os";
 import { dirname, join } from "path";
 
 import { UPLOAD_ROOT } from "../host-paths";
@@ -523,7 +524,7 @@ describe("GET /helper/<udid>/mic/status", () => {
     });
   });
 
-  test("reduces external file paths to their basename while preserving staged upload paths", async () => {
+  test("reduces external and simulator-container file paths to their basename while preserving staged upload paths", async () => {
     const externalPath = "/Users/example/Music/private-clip.wav";
     await withHelperReply(
       { ok: true, source: "file", arg: externalPath, loop: false, playbackState: "armed" },
@@ -533,6 +534,34 @@ describe("GET /helper/<udid>/mic/status", () => {
           ok: true,
           source: "file",
           arg: "private-clip.wav",
+          loop: false,
+          playbackState: "armed",
+          udid,
+          alive: true,
+          helperPid: dummyHelper.pid,
+        });
+      },
+    );
+
+    const simulatorPath = join(
+      homedir(),
+      "Library",
+      "Developer",
+      "CoreSimulator",
+      "Devices",
+      udid,
+      "data",
+      "Documents",
+      "recording.wav",
+    );
+    await withHelperReply(
+      { ok: true, source: "file", arg: simulatorPath, loop: false, playbackState: "armed" },
+      async () => {
+        const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
+        expect(body).toEqual({
+          ok: true,
+          source: "file",
+          arg: "recording.wav",
           loop: false,
           playbackState: "armed",
           udid,

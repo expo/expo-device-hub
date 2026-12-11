@@ -215,12 +215,25 @@ describe("mic enable", () => {
     });
   });
 
-  test("--stream configures the stream source", async () => {
+  test("--stream configures the stream source and reports streamSelection when available", async () => {
     const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+    const send = stub(
+      spyOn(micHelper, "sendMicHelperCommand").mockResolvedValue({
+        ok: true,
+        source: "stream",
+        streamSelection: 7,
+      }),
+    );
 
     expect(await runMic(["enable", "--stream"], true)).toBe(0);
     expect(enable.mock.calls[0]![2].options).toEqual({ kind: "stream" });
-    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({ source: "stream", arg: null, loop: false });
+    expect(send.mock.calls).toEqual([[UDID, { action: "status" }]]);
+    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({
+      source: "stream",
+      arg: null,
+      loop: false,
+      streamSelection: 7,
+    });
   });
 
   test("prints a readable summary without --quiet", async () => {
@@ -345,13 +358,21 @@ describe("mic switch", () => {
 
   test("sends silence and stream without a file argument or loop", async () => {
     const send = helperRunning();
-    for (const source of ["silence", "stream"]) {
-      send.mockClear();
-      send.mockResolvedValue({ ok: true, source });
-      expect(await runMic(["switch", source, "-d", UDID], true)).toBe(0);
-      expect(send.mock.calls).toEqual([[UDID, { action: "switch", source }]]);
-      expect(JSON.parse(stdout.at(-1)!)).toEqual({ ok: true, source, udid: UDID });
-    }
+    send.mockResolvedValue({ ok: true, source: "silence" });
+    expect(await runMic(["switch", "silence", "-d", UDID], true)).toBe(0);
+    expect(send.mock.calls).toEqual([[UDID, { action: "switch", source: "silence" }]]);
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({ ok: true, source: "silence", udid: UDID });
+
+    send.mockClear();
+    send.mockResolvedValue({ ok: true, source: "stream", streamSelection: 12 });
+    expect(await runMic(["switch", "stream", "-d", UDID], true)).toBe(0);
+    expect(send.mock.calls).toEqual([[UDID, { action: "switch", source: "stream" }]]);
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({
+      ok: true,
+      source: "stream",
+      streamSelection: 12,
+      udid: UDID,
+    });
   });
 
   test("sends a file with its resolved path and loop flag", async () => {

@@ -6,7 +6,7 @@ export { startDeviceInProcess } from "./device-lifecycle";
 export { gridDeviceState } from "./state";
 import { SingleDevicePolicy } from "./single-device";
 import { captureScreenshotPngAsync } from "./http-screenshot";
-import { ScreenshotParams } from "./host-actions";
+import { ScreenshotParams, sanitizeMicArgForPreview } from "./host-actions";
 import { ScreenshotDisplay, SCREENSHOT_DISPLAY_CHANGED } from "./screenshot-store";
 import { createReadinessReporter } from "./startup-timing";
 import { isRunningOnEAS } from "./environment";
@@ -26,7 +26,7 @@ import {
   watch,
   type FSWatcher,
 } from "fs";
-import { basename, join } from "path";
+import { join } from "path";
 import { serveSimCliPath } from "./cli-path";
 import { createServer as createNetServer } from "net";
 import { createHash, randomBytes } from "crypto";
@@ -43,7 +43,6 @@ import {
 } from "./screenshot-artifacts";
 import { createAxStreamerCache } from "./ax";
 import { readMicStatus, type MicStatusReply } from "./capabilities/mic/helper";
-import { ConfinedPath } from "./host-paths";
 import {
   applyCameraActionResult,
   cameraFrameStreamLost,
@@ -718,14 +717,9 @@ async function handleHelperStatus(
 
 async function readMicStatusForPreview(udid: string): Promise<MicStatusReply> {
   const status = await readMicStatus(udid);
-  // Keep full paths only for preview-staged files; external CLI paths are reduced to their
-  // basename so host directory structure and usernames never leak over the preview HTTP API.
-  if (
-    typeof status.arg === "string" &&
-    status.arg.length > 0 &&
-    !ConfinedPath.safeParse(status.arg).success
-  ) {
-    return { ...status, arg: basename(status.arg) };
+  if (typeof status.arg === "string" && status.arg.length > 0) {
+    const sanitized = sanitizeMicArgForPreview(status.arg);
+    if (sanitized !== status.arg) return { ...status, arg: sanitized };
   }
   return status;
 }
