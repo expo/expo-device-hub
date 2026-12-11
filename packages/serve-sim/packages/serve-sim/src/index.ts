@@ -1279,6 +1279,7 @@ async function serve(
     debugStreamPath?: string;
     requireToken?: boolean;
     orphan?: boolean;
+    defaultEgressBoot?: SimulatorBootIdentity;
     residentBoots?: Readonly<Record<string, SimulatorBootIdentity>>;
     warmDevices?: string[];
     /** Devices that startup already booted and armed with their default capabilities. */
@@ -1577,6 +1578,7 @@ async function serve(
           claimed = true;
           warmupCancellation.abort();
         },
+        options.defaultEgressBoot,
       );
     }
     // Record only after the same resident boot survives preview and ownership setup.
@@ -2401,15 +2403,15 @@ Examples:
     }
     let targets = devices;
     const residentBoots: Record<string, SimulatorBootIdentity> = {};
+    let defaultEgressBoot: SimulatorBootIdentity | undefined;
     let warmDevices: string[] = [];
     const defaultsInitialized = new Set<string>();
+    const startsApp = Boolean(installAppPath || bundleId);
+    const warmsSingleDevice = opts.orphan && devices.length === 1 && !isStreamHelper && !startsApp;
+    const defaultWarmup = warmsSingleDevice && egressPolicy === undefined;
     // A preview with no app startup or capture; those keep arming and defaults separate.
     const plainPreview =
-      !isStreamHelper &&
-      opts.preview !== false &&
-      !opts.networkCapture &&
-      !installAppPath &&
-      !bundleId;
+      !isStreamHelper && opts.preview !== false && !opts.networkCapture && !startsApp;
     const combineInitialDefaults = plainPreview && canPublishDefaultsWithLoader(capabilities);
     let captureStopping: Promise<void> | null = null;
     const stopNetworkCapture = (): Promise<void> => {
@@ -2426,10 +2428,11 @@ Examples:
           `[startup] ${JSON.stringify({ phase: "cli", version: program.version() })}\n`,
         );
         targets = await timeStartup("device-resolution", () => resolveTargetDevices(devices));
-        if (egressPolicy !== undefined) targets = targets.map((udid) => udid.toUpperCase());
+        if (egressPolicy !== undefined || defaultWarmup)
+          targets = targets.map((udid) => udid.toUpperCase());
         if (opts.orphan) {
           targets = [...new Set(targets)];
-          if (targets.length > 1 && (installAppPath || bundleId))
+          if (targets.length > 1 && startsApp)
             throw new Error(
               "Multiple orphan devices cannot be combined with app startup flags; start the app after adoption.",
             );
@@ -2469,14 +2472,22 @@ Examples:
           const observed = isStreamHelper ? await checkResidentEgressBoot(udid) : null;
           const handled = isStreamHelper
             ? observed
-            : await requiredEgressStartup(udid, egressPolicy, () => {
-                if (sessionStopping) throw new Error("Session is stopping");
-              });
+            : await requiredEgressStartup(
+                udid,
+                egressPolicy,
+                () => {
+                  if (sessionStopping) throw new Error("Session is stopping");
+                },
+                { defaultWarmup },
+              );
           if (observed) {
             await simctl(["bootstatus", udid], BOOT_TIMEOUT_MS);
             await checkResidentEgressBoot(udid, observed);
           }
-          if (handled) residentBoots[udid] = handled;
+          if (handled) {
+            residentBoots[udid] = handled;
+            if (defaultWarmup) defaultEgressBoot = handled;
+          }
           if (!handled) await ensureBooted(udid);
           if (sessionStopping) return;
         }
@@ -2613,6 +2624,7 @@ Examples:
         networkCapture: !!opts.networkCapture,
         networkCaptureProxy: opts.networkCaptureProxy,
         residentBoots,
+        defaultEgressBoot,
         clipboard: isStreamHelper ? "unmanaged" : !capabilities.disable.includes("clipboard"),
         networkCaptureFields: opts.networkCaptureField,
       });

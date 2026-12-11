@@ -1,15 +1,19 @@
 import { mock, spyOn } from "bun:test";
 import * as childProcess from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { stateDir } from "../../state";
 
+const hostExecFile = childProcess.execFile;
 const hostExecFileSync = childProcess.execFileSync;
+const resident = process.argv.includes("--resident");
+const bootFile = join(stateDir(), "boot.json");
 const first = "00000000-0000-0000-0000-000000000601";
 const extra = "00000000-0000-0000-0000-000000000602";
 const fresh = "00000000-0000-0000-0000-000000000603";
 const devices = new Map([
-  [first, "Booted"],
+  [first, resident ? "Shutdown" : "Booted"],
   [extra, "Booted"],
   [fresh, "Shutdown"],
 ]);
@@ -20,6 +24,21 @@ mkdirSync(assets, { recursive: true });
 const loader = join(assets, "libServeSimCapabilityLoader.dylib");
 writeFileSync(loader, "");
 writeFileSync(join(assets, "libSimPasteboardReader.dylib"), "");
+if (resident) {
+  const guard = join(stateDir(), "egress-guard");
+  mkdirSync(guard);
+  writeFileSync(join(guard, "libServeSimEgressGuard.dylib"), "");
+  writeFileSync(bootFile, "null");
+  for (const [command, input] of [
+    ["boot-identity", new URL("./egress-boot-fixture.cjs", import.meta.url)],
+    ["control", new URL("./egress-control-fixture.cjs", import.meta.url)],
+    ["check", new URL("./egress-check-fixture.cjs", import.meta.url)],
+  ] as const) {
+    const target = join(guard, "serve-sim-egress-" + command);
+    copyFileSync(input, target);
+    chmodSync(target, 0o500);
+  }
+}
 
 const listing = () =>
   JSON.stringify({
@@ -44,6 +63,8 @@ const nativeCommand = (args: string[]): string => {
     environments.delete(udid);
     return "";
   }
+  if (command === "spawn" && args[2]?.endsWith("/serve-sim-egress-check"))
+    return hostExecFileSync(args[2], args.slice(3), { encoding: "utf8" });
   if (command === "spawn" && args[2] === "launchctl") {
     if (devices.get(udid) !== "Booted")
       throw new Error("Process spawn via launchd failed because device is not booted.");
@@ -65,6 +86,21 @@ const nativeCommand = (args: string[]): string => {
 
 mock.module("child_process", () => ({
   ...childProcess,
+  execFile: Object.assign(
+    (
+      command: string,
+      args: string[],
+      options: childProcess.ExecFileOptionsWithStringEncoding,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      if (command === "xcrun" && args.join(" ") === "simctl list devices booted -j") {
+        queueMicrotask(() => callback(null, listing(), ""));
+        return;
+      }
+      return hostExecFile(command, args, options, callback);
+    },
+    { [promisify.custom]: promisify(hostExecFile) },
+  ),
   execSync: (command: string) => {
     if (/^xcrun simctl list devices(?: booted)? -j$/.test(command)) return listing();
     throw new Error(`Unexpected host command: ${command}`);
@@ -79,6 +115,11 @@ const simctlModule = await import("../../simctl");
 mock.module("../../simctl", () => ({
   ...simctlModule,
   simctl: async (args: string[]) => nativeCommand(args),
+  simctlBootResident: async (udid: string, onSpawn: () => void) => {
+    onSpawn();
+    nativeCommand(["boot", udid]);
+    writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+  },
   simctlRaw: async (args: string[]) => nativeCommand(args),
   simctlSync: nativeCommand,
 }));
@@ -115,7 +156,7 @@ process.argv = [
   process.execPath,
   "serve-sim",
   first,
-  extra,
+  ...(resident ? [] : [extra]),
   "--port",
   String(port),
   "--quiet",

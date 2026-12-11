@@ -162,6 +162,41 @@ test("no egress request retains the ordinary startup path", async () => {
   }
 });
 
+test.each([true, false])(
+  "orphan startup takes the ordinary path when guard artifacts are missing (single=%s)",
+  async (single) => {
+    const state = useTempStateDir();
+    const log = join(state.dir, "native-calls");
+    const list = JSON.stringify({ devices: { fixture: [{ udid, state: "Shutdown" }] } });
+    const listing = `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") === "simctl list devices -j") console.log(${JSON.stringify(list)});
+else {
+  require("fs").appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");
+  process.exit(99);
+}
+`;
+    try {
+      await withShimsAsync({ xcrun: listing }, async () => {
+        const result = await runCli([
+          ...(single ? [] : ["AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"]),
+          "--orphan",
+          "--host",
+          "127.0.0.1",
+          "--require-token",
+          "--transport",
+          "webrtc",
+        ]);
+        expect(result.code).toBe(1);
+        const error = JSON.parse(result.stdout).error;
+        expect(error).not.toContain("serve-sim-egress-boot-identity");
+        expect(existsSync(log)).toBe(true);
+      });
+    } finally {
+      state.restore();
+    }
+  },
+);
+
 test("resident policy rejects the full multi-device orphan list before any boot", async () => {
   const result = await runCli([
     "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
