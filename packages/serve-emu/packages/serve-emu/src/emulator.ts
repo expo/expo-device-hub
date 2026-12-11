@@ -12,25 +12,22 @@ import {
   describeAndroidSdkRoots,
   type AndroidSdkRoot,
 } from "./android-sdk.ts";
+import type { CameraEngineRegistry } from "./camera-engine-registry.ts";
 import {
   CameraEngineError,
+  emulatorVersionSupportsEnvironment,
+  MIN_ENVIRONMENT_CAMERA_VERSION,
   parseEmulatorWebcamList,
   parseIniValues,
   type CameraMode,
+  type EmulatorVersion,
   type HostWebcam,
 } from "./camera-feed-validation.ts";
 import { cameraLaunchArgs, prepareEnvironmentCameraLaunch, seedCameraFeeds } from "./camera.ts";
 import { isEmulatorSerial, parseEmulatorSerial } from "./device-capabilities.ts";
 import { execText, type ExecResult } from "./exec.ts";
 
-export type EmulatorVersion = readonly [number, number, number];
-
-/**
- * First Android Emulator release that supports `-camera-* environment` and
- * `VirtualSceneService/reloadEnvironment`.
- * @ref LLP 0030#emulator-version-and-fallback — environment mode requires 36.6.11 or later
- */
-export const MIN_ENVIRONMENT_CAMERA_VERSION: EmulatorVersion = [36, 6, 11];
+export { emulatorVersionSupportsEnvironment, MIN_ENVIRONMENT_CAMERA_VERSION, type EmulatorVersion };
 
 const EMULATOR_VERSION_PATTERN = /Android emulator version\s+(\d+)\.(\d+)\.(\d+)(?:\.\d+)?/i;
 
@@ -38,15 +35,6 @@ export function parseEmulatorVersion(output: string): EmulatorVersion | null {
   const match = output.match(EMULATOR_VERSION_PATTERN);
   if (!match) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
-export function emulatorVersionSupportsEnvironment(version: EmulatorVersion | null): boolean {
-  if (!version) return false;
-  const [major, minor, patch] = version;
-  const [minMajor, minMinor, minPatch] = MIN_ENVIRONMENT_CAMERA_VERSION;
-  if (major !== minMajor) return major > minMajor;
-  if (minor !== minMinor) return minor > minMinor;
-  return patch >= minPatch;
 }
 
 function resolveAndroidUserDir(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
@@ -193,6 +181,7 @@ export type EmulatorRuntimeDependencies = EmulatorResolverDependencies & {
   readEmulatorVersion?: (emulatorPath: string) => Promise<EmulatorVersion | null>;
   readAvdDirectory?: (avdName: string) => Promise<string | null>;
   disposeCamera?: (serial: string) => Promise<void>;
+  cameraRegistry?: CameraEngineRegistry;
 };
 
 function execSucceeded(result: ExecResult<string>): boolean {
@@ -604,7 +593,9 @@ export async function startEmulator(
     if (avdDir) {
       try {
         // @ref LLP 0030#emulator-version-and-fallback — emulator >= 36.6.11 uses environment mode
-        args.push(...(await prepareEnvironmentCameraLaunch(serial, avdDir)));
+        args.push(
+          ...(await prepareEnvironmentCameraLaunch(serial, avdDir, dependencies.cameraRegistry)),
+        );
         cameraMode = "environment";
         cameraAvdDir = avdDir;
       } catch (error) {

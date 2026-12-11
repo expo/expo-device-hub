@@ -3,7 +3,12 @@ import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlInputQueue } from "../src/control-input-queue.ts";
-import { cameraFeedPath, placeholderCameraImage, readCameraFeed } from "../src/camera.ts";
+import {
+  CameraEngineError,
+  cameraFeedPath,
+  placeholderCameraImage,
+  readCameraFeed,
+} from "../src/camera.ts";
 import { solidPng } from "./fixtures/png.ts";
 import { startServer, type ServerDependencies } from "../src/server.ts";
 import { parseCameraStatusResponse } from "../src/shared/api-contracts.ts";
@@ -85,6 +90,7 @@ async function withServer(
       openSession: async (options) => fakeSession(options.serial),
       serve: capturingServe(captured),
       readCameraWiring: async () => false,
+      readEmulatorVersion: async () => null,
       ...extra,
     },
   );
@@ -304,5 +310,24 @@ describe("standalone server camera image API", () => {
       expect((await request(captured, "/api/camera", { method: "POST" })).status).toBe(405);
       expect((await request(captured, "/api/camera/image", { method: "PUT" })).status).toBe(405);
     });
+  });
+
+  test("preserves CameraEngineError HTTP status and code in standalone server errorResponse", async () => {
+    await withServer(
+      async (captured) => {
+        const res = await request(captured, "/api/camera");
+        expect(res.status).toBe(502);
+        expect(await res.json()).toEqual({
+          ok: false,
+          code: "reload-failed",
+          error: "emulator refused reload",
+        });
+      },
+      {
+        readCameraWiring: async () => {
+          throw new CameraEngineError("reload-failed", "emulator refused reload");
+        },
+      },
+    );
   });
 });

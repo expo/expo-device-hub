@@ -6,15 +6,20 @@ import { join } from "node:path";
 import {
   buildEnvironmentIni,
   CameraEngineError,
+  CameraEngineRegistry,
   CameraFeedEngine,
   cameraLiveSlotPath,
   cameraPlaceholderPath,
+  createCameraEngineRegistry,
+  handleCameraRequest,
   isValidJpegFrame,
   isValidWebcamIdSyntax,
   MAX_CAMERA_WS_FRAME_BYTES,
   parseEmulatorWebcamList,
   parseIniValues,
   placeholderCameraImage,
+  prepareEnvironmentCameraLaunch,
+  readCameraCapability,
   removeEngineFiles,
   type CameraEngineClock,
   type CameraEngineState,
@@ -713,15 +718,21 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
 
   test("handles gRPC UNIMPLEMENTED (status 12): downgrades liveSupported, notifies owner error then stopped, and rejects later calls until disposed", async () => {
     const events: string[] = [];
-    const unimplementedSerials: string[] = [];
     grpcServer.setHandler(() => ({
       kind: "grpc-status",
       status: GRPC_STATUS_UNIMPLEMENTED,
       message: "VirtualSceneService not implemented",
     }));
 
-    const { engine } = createEngine({
-      onUnimplemented: (serial) => unimplementedSerials.push(serial),
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => feedDir,
+      openGrpcClient: async () =>
+        new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+
+    const engine = registry.getOrCreate(SERIAL, {
       listeners: {
         onOwnerError: (ownerId, code) => events.push(`error:${ownerId}:${code}`),
         onOwnerStopped: (ownerId, reason) => events.push(`stopped:${ownerId}:${reason}`),
@@ -742,7 +753,20 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
       "state:placeholder:false",
     ]);
     expect(engine.isUnimplemented()).toBe(true);
-    expect(unimplementedSerials).toEqual([SERIAL]);
+    expect(registry.isUnimplemented(SERIAL)).toBe(true);
+
+    // Capability reports liveSupported: false and emulatorRestartRequired: false.
+    const cap = await readCameraCapability(SERIAL, {
+      readMode: async () => "environment",
+      readVersion: async () => [37, 2, 13],
+      registry,
+    });
+    expect(cap).toMatchObject({
+      mode: "environment",
+      wiredAtLaunch: true,
+      liveSupported: false,
+      emulatorRestartRequired: false,
+    });
 
     // Subsequent live operations fail with live-unsupported.
     await expect(engine.start("sock-2")).rejects.toMatchObject({ code: "live-unsupported" });
@@ -750,7 +774,13 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
       code: "live-unsupported",
     });
 
-    await engine.dispose();
+    // After disposal (emulator restart), serial reuse starts clean!
+    await registry.dispose(SERIAL);
+    expect(registry.isUnimplemented(SERIAL)).toBe(false);
+    const fresh = registry.getOrCreate(SERIAL);
+    expect(fresh).not.toBe(engine);
+    expect(fresh.isUnimplemented()).toBe(false);
+    await registry.disposeAll();
   });
 
   test("rejects immediately instead of stranding a source request when UNIMPLEMENTED arrives during async readiness check", async () => {
@@ -1112,6 +1142,143 @@ describe("CameraFeedEngine with fake HTTP/2 gRPC server", () => {
     }
   });
 
+  test("handleCameraRequest routes GET/POST/DELETE /api/camera/image through the feed engine in environment mode", async () => {
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => feedDir,
+      openGrpcClient: async () =>
+        new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+    const ctx = { serial: SERIAL, readMode: async () => "environment" as const, registry };
+    try {
+      const png = solidPng(40, 30, [10, 200, 30]);
+      const postReq = new Request("http://host.test/api/camera/image?facing=front", {
+        method: "POST",
+        headers: { "Content-Type": "image/png" },
+        body: Uint8Array.from(png),
+      });
+      const postRes = await handleCameraRequest(postReq, new URL(postReq.url), ctx);
+      expect(postRes?.status).toBe(200);
+      const body = (await postRes!.json()) as {
+        ok: boolean;
+        camera: {
+          wiredAtLaunch: boolean;
+          launchArgs: string[];
+          feeds: Array<{ path: string; digest: string; placeholder: boolean }>;
+        };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.camera.wiredAtLaunch).toBe(true);
+      expect(body.camera.launchArgs).toEqual([
+        "-camera-back",
+        "environment",
+        "-camera-front",
+        "environment",
+      ]);
+      // In environment mode both facings describe the one stored image.
+      expect(body.camera.feeds[0]!.path).toBe(body.camera.feeds[1]!.path);
+      expect(body.camera.feeds[0]!.digest).toBe(body.camera.feeds[1]!.digest);
+      expect(body.camera.feeds[0]!.placeholder).toBe(false);
+
+      // GET with either facing serves the same PNG; unknown facing still returns 400.
+      const getBack = await handleCameraRequest(
+        new Request("http://host.test/api/camera/image?facing=back"),
+        new URL("http://host.test/api/camera/image?facing=back"),
+        ctx,
+      );
+      expect(getBack?.status).toBe(200);
+      expect(new Uint8Array(await getBack!.arrayBuffer())).toEqual(Uint8Array.from(png));
+
+      const badFacing = await handleCameraRequest(
+        new Request("http://host.test/api/camera/image?facing=side"),
+        new URL("http://host.test/api/camera/image?facing=side"),
+        ctx,
+      );
+      expect(badFacing?.status).toBe(400);
+
+      // DELETE clears stored image and reloads placeholder.
+      const delRes = await handleCameraRequest(
+        new Request("http://host.test/api/camera/image?facing=back", { method: "DELETE" }),
+        new URL("http://host.test/api/camera/image?facing=back"),
+        ctx,
+      );
+      expect(delRes?.status).toBe(200);
+      const afterDel = (await delRes!.json()) as {
+        camera: { feeds: Array<{ placeholder: boolean }> };
+      };
+      expect(afterDel.camera.feeds.every((f) => f.placeholder)).toBe(true);
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("disposal notifies owner with shutdown, rejects queued ops, removes slot & image files, and allows clean serial reuse", async () => {
+    const stopped: Array<{ ownerId: string; reason: CameraStoppedReason }> = [];
+    const reloadHeld = deferred<void>();
+    const releaseReload = deferred<void>();
+
+    grpcServer.setHandler(async (_req, index) => {
+      if (index === 1) {
+        reloadHeld.resolve();
+        await releaseReload.promise;
+      }
+      return { kind: "ok", success: true };
+    });
+
+    const registry = new CameraEngineRegistry({
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      openGrpcClient: async () =>
+        new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+
+    const engine = registry.getOrCreate(SERIAL, {
+      listeners: {
+        onOwnerStopped: (ownerId, reason) => stopped.push({ ownerId, reason }),
+      },
+    });
+
+    // Write a live slot file on disk first.
+    await engine.start("sock-1");
+    engine.submitFrame("sock-1", fakeJpeg("slot-file"));
+    await engine.whenIdle();
+    expect(await stat(cameraLiveSlotPath(SERIAL, 0, feedDir))).toBeDefined();
+
+    // Start a held reload, queue another behind it, and claim ownership right before disposal.
+    const heldPromise = engine.selectSource({ kind: "placeholder" });
+    const heldResult = heldPromise.catch((err) => err);
+    await reloadHeld.promise;
+    const queuedPromise = engine.stop();
+    const queuedResult = queuedPromise.catch((err) => err);
+    await engine.start("sock-2");
+
+    await registry.dispose(SERIAL);
+    releaseReload.resolve();
+
+    expect(await heldResult).toMatchObject({ code: "unavailable" });
+    expect(await queuedResult).toMatchObject({ code: "unavailable" });
+
+    expect(stopped).toContainEqual({ ownerId: "sock-1", reason: "stopped" });
+    expect(stopped).toContainEqual({ ownerId: "sock-2", reason: "shutdown" });
+
+    // All slot and placeholder files for this serial were removed.
+    expect(await readdir(feedDir)).toEqual([]);
+
+    // Reusing the same serial creates a brand-new working engine starting at slot 0.
+    grpcServer.setHandler(() => ({ kind: "ok", success: true }));
+    const reused = registry.getOrCreate(SERIAL);
+    await reused.start("sock-3");
+    reused.submitFrame("sock-3", fakeJpeg("reused-0"));
+    await reused.whenIdle();
+    expect(grpcServer.reloads.at(-1)?.config).toBe(
+      `version = 1\nscene.mode = imagefile:${cameraLiveSlotPath(SERIAL, 0, feedDir)}\n`,
+    );
+    await registry.disposeAll();
+  });
+
   test("reports emulator-restart-required vs live-unsupported when emulator is not in environment mode", async () => {
     const restartEngine = new CameraFeedEngine({
       serial: SERIAL,
@@ -1287,6 +1454,107 @@ describe("CameraFeedEngine adversarial cases", () => {
     }
   });
 
+  test("UNIMPLEMENTED during a still-image upload rejects with live-unsupported, removes the new file, and keeps the old image", async () => {
+    const events: string[] = [];
+    let unimplemented = false;
+    grpcServer.setHandler(() =>
+      unimplemented
+        ? { kind: "grpc-status", status: GRPC_STATUS_UNIMPLEMENTED, message: "nope" }
+        : { kind: "ok", success: true },
+    );
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => feedDir,
+      openGrpcClient: async () =>
+        new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+    const engine = registry.getOrCreate(SERIAL, {
+      listeners: {
+        onOwnerError: (ownerId, code) => events.push(`error:${ownerId}:${code}`),
+        onOwnerStopped: (ownerId, reason) => events.push(`stopped:${ownerId}:${reason}`),
+      },
+    });
+    try {
+      const first = await engine.setStillImage(solidPng(4, 4, [255, 0, 0]));
+      await engine.start("sock-1");
+      unimplemented = true;
+
+      await expect(engine.setStillImage(solidPng(4, 4, [0, 255, 0]))).rejects.toMatchObject({
+        code: "live-unsupported",
+      });
+      expect(events).toEqual(["stopped:sock-1:replaced"]);
+      expect(engine.getStoredImagePath()).toBe(first.path);
+      expect(engine.getState().liveSupported).toBe(false);
+      expect(registry.isUnimplemented(SERIAL)).toBe(true);
+      const images = (await readdir(feedDir)).filter((name) => name.includes("-image-"));
+      expect(images.map((name) => join(feedDir, name))).toEqual([first.path]);
+      expect(() => engine.submitFrame("sock-1", fakeJpeg("x"))).toThrow(
+        expect.objectContaining({ code: "live-unsupported" }),
+      );
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("dispose during an in-flight frame reload, then serial reuse, gives a clean engine that the old reload cannot touch", async () => {
+    const oldEntered = deferred<void>();
+    const releaseOld = deferred<void>();
+    grpcServer.setHandler(async (_req, index) => {
+      if (index === 0) {
+        oldEntered.resolve();
+        await releaseOld.promise;
+      }
+      return { kind: "ok", success: true };
+    });
+    const registry = new CameraEngineRegistry({
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      openGrpcClient: async () =>
+        new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+    });
+    const oldStates: CameraEngineState[] = [];
+    const old = registry.getOrCreate(SERIAL, {
+      listeners: { onStateChange: (state) => oldStates.push(state) },
+    });
+    await old.start("sock-old");
+    old.submitFrame("sock-old", fakeJpeg("old-frame"));
+    await oldEntered.promise;
+    registry.markUnimplemented(SERIAL);
+
+    await registry.dispose(SERIAL);
+    expect(old.isDisposed()).toBe(true);
+    expect(registry.isUnimplemented(SERIAL)).toBe(false);
+
+    const fresh = registry.getOrCreate(SERIAL);
+    expect(fresh).not.toBe(old);
+    expect(fresh.getState()).toMatchObject({
+      source: "placeholder",
+      ownerId: null,
+      liveSupported: true,
+      storedImagePath: null,
+    });
+    const statesBefore = oldStates.length;
+    releaseOld.resolve();
+    await old.whenIdle();
+    await fresh.start("sock-new");
+    fresh.submitFrame("sock-new", fakeJpeg("new-frame"));
+    await fresh.whenIdle();
+
+    // The old engine emitted nothing after disposal, and the new engine starts at slot 0.
+    expect(oldStates.length).toBe(statesBefore);
+    expect(grpcServer.reloads.at(-1)!.config).toBe(
+      `version = 1\nscene.mode = imagefile:${cameraLiveSlotPath(SERIAL, 0, feedDir)}\n`,
+    );
+    expect(Uint8Array.from(grpcServer.reloads.at(-1)!.fileBytesAtReload!)).toEqual(
+      fakeJpeg("new-frame"),
+    );
+    await registry.disposeAll();
+    expect(await readdir(feedDir)).toEqual([]);
+  });
+
   test("inUse flapping: false holds only the latest frame, true sends it once, false again pauses, null applies", async () => {
     const clock = new FakeClock();
     let inUse: boolean | null = true;
@@ -1450,6 +1718,93 @@ describe("CameraFeedEngine review regression tests", () => {
       expect(await Bun.file(uploaded.path).exists()).toBe(false);
     } finally {
       await engine.dispose();
+    }
+  });
+
+  test("serial reuse via getOrCreate and prepareEnvironmentCameraLaunch waits for pending disposal to finish before writing files", async () => {
+    const removeEntered = deferred<void>();
+    const releaseRemove = deferred<void>();
+    let holdFirstRemove = true;
+    const registry = new CameraEngineRegistry({
+      feedRoot: () => feedDir,
+      placeholderPng: () => placeholderCameraImage().png,
+      openGrpcClient: async () =>
+        new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      removeFiles: async (serial, root, options) => {
+        if (holdFirstRemove) {
+          holdFirstRemove = false;
+          removeEntered.resolve();
+          await releaseRemove.promise;
+        }
+        await removeEngineFiles(serial, root, options);
+      },
+    });
+
+    // Case 1: getOrCreate + setStillImage races with an in-flight dispose().
+    const oldEngine = registry.getOrCreate(SERIAL);
+    const oldImg = await oldEngine.setStillImage(solidPng(6, 6, [1, 2, 3]));
+    expect(await Bun.file(oldImg.path).exists()).toBe(true);
+
+    const disposeTask = registry.dispose(SERIAL);
+    await removeEntered.promise;
+
+    // Create fresh engine while old removeEngineFiles is still blocked.
+    const freshEngine = registry.getOrCreate(SERIAL);
+    const newImgTask = freshEngine.setStillImage(solidPng(6, 6, [4, 5, 6]));
+    await Bun.sleep(15);
+
+    // Release the old dispose cleanup; the fresh engine's file must not be deleted by it.
+    releaseRemove.resolve();
+    await disposeTask;
+    const newImg = await newImgTask;
+    expect(await Bun.file(oldImg.path).exists()).toBe(false);
+    expect(await Bun.file(newImg.path).exists()).toBe(true);
+
+    // Case 2: prepareEnvironmentCameraLaunch waits for a pending dispose before writing placeholder.
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-prep-race-"));
+    const prevEnv = process.env.SERVE_EMU_CAMERA_DIR;
+    process.env.SERVE_EMU_CAMERA_DIR = feedDir;
+    try {
+      const remove2Entered = deferred<void>();
+      const releaseRemove2 = deferred<void>();
+      let holdSecond = true;
+      const registry2 = new CameraEngineRegistry({
+        feedRoot: () => feedDir,
+        placeholderPng: () => placeholderCameraImage().png,
+        openGrpcClient: async () =>
+          new EmulatorGrpcClient({ port: grpcServer.port, token: TEST_TOKEN, avdName: "Pixel_9" }),
+        readMode: async () => "environment",
+        isVersionSupported: async () => true,
+        removeFiles: async (serial, root, options) => {
+          if (holdSecond) {
+            holdSecond = false;
+            remove2Entered.resolve();
+            await releaseRemove2.promise;
+          }
+          await removeEngineFiles(serial, root, options);
+        },
+      });
+      registry2.getOrCreate(SERIAL);
+      const d2 = registry2.dispose(SERIAL);
+      await remove2Entered.promise;
+
+      const prepTask = prepareEnvironmentCameraLaunch(SERIAL, avdDir, registry2);
+      await Bun.sleep(15);
+      releaseRemove2.resolve();
+      await d2;
+      await prepTask;
+
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, feedDir)).exists()).toBe(true);
+      expect(await readFile(join(avdDir, "environment.ini"), "utf8")).toContain(
+        `imagefile:${cameraPlaceholderPath(SERIAL, feedDir)}`,
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.SERVE_EMU_CAMERA_DIR;
+      else process.env.SERVE_EMU_CAMERA_DIR = prevEnv;
+      await rm(avdDir, { recursive: true, force: true });
+      await registry.disposeAll();
     }
   });
 
