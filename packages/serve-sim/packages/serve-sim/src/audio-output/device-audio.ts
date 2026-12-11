@@ -1,3 +1,4 @@
+import { redactHostPaths } from "../host-actions-utils";
 import { audioTapCommand, type AudioOutputConfig } from "./config";
 import {
   AudioTapProcess,
@@ -69,6 +70,10 @@ export class DeviceAudioOutput {
   private failuresInRow = 0;
   private retryAt?: number;
   private retryTimer?: Timer;
+  /** A failure that a retry cannot fix, such as a usage error. */
+  private permanentFailure = false;
+  /** True while the simulator reboots: the helper's device is gone. */
+  private suspended = false;
   private processes?: string[];
   private droppedChunks = 0;
   private closed = false;
@@ -110,6 +115,12 @@ export class DeviceAudioOutput {
     this.unsubscribes.set(target, unsubscribe);
     unsubscribe.catch((error) => {
       this.log(`[serve-sim] audio peer watch failed for ${this.udid}: ${String(error)}`);
+      if (this.unsubscribes.get(target) !== unsubscribe) return;
+      // Without a peer count, serve-sim could not start the helper for this capture's peers.
+      this.unsubscribes.delete(target);
+      this.peers.delete(target);
+      target.setAudioOutputEnabled(false);
+      this.reconcile();
     });
   }
 
@@ -129,10 +140,11 @@ export class DeviceAudioOutput {
         ? {}
         : {
             reason: this.config.reason,
-            ...(this.config.detail ? { message: this.config.detail } : {}),
+            ...(this.config.detail ? { message: redactHostPaths(this.config.detail) } : {}),
           }),
+      // Viewers can read the status. The log keeps the full path for the operator.
       ...(this.failure && this.state === "unavailable"
-        ? { reason: this.failure.code, message: this.failure.message }
+        ? { reason: this.failure.code, message: redactHostPaths(this.failure.message) }
         : {}),
       peers: this.totalPeers(),
       ...(this.retryAt !== undefined && this.state === "unavailable"
@@ -141,6 +153,18 @@ export class DeviceAudioOutput {
       ...(this.processes ? { processes: this.processes } : {}),
       droppedChunks: this.droppedChunks + (this.process?.droppedChunks ?? 0),
     };
+  }
+
+  /** The simulator reboots: stop the helper without counting a failure. */
+  suspend(): Promise<void> {
+    this.suspended = true;
+    return this.stopProcess();
+  }
+
+  /** The simulator is back: start a new helper if peers still listen. */
+  resume(): void {
+    this.suspended = false;
+    this.reconcile();
   }
 
   async close(): Promise<void> {
@@ -153,7 +177,9 @@ export class DeviceAudioOutput {
   }
 
   private available(): boolean {
-    return this.config.enabled && !this.closed && this.retryAt === undefined;
+    return (
+      this.config.enabled && !this.closed && !this.permanentFailure && this.retryAt === undefined
+    );
   }
 
   private totalPeers(): number {
@@ -164,7 +190,7 @@ export class DeviceAudioOutput {
 
   private reconcile(): void {
     if (this.stopping) return;
-    const wanted = this.available() && this.totalPeers() > 0;
+    const wanted = this.available() && !this.suspended && this.totalPeers() > 0;
     if (wanted && !this.process) this.startProcess();
     else if (!wanted && this.process) void this.stopProcess();
   }
@@ -200,7 +226,7 @@ export class DeviceAudioOutput {
             exitCode: null,
             signal: null,
           });
-          void failed.stop().catch(() => {});
+          void this.trackStop(failed);
         }
       },
       onExit: (exit) => {
@@ -221,6 +247,18 @@ export class DeviceAudioOutput {
       this.reconcile();
       return;
     }
+    this.failure = exit.failure;
+    this.state = "unavailable";
+    this.setTargetsEnabled(false);
+    if (exit.failure.code === "usage") {
+      // The same arguments fail the same way.
+      this.permanentFailure = true;
+      this.log(
+        `[serve-sim] Audio output unavailable for ${this.udid}: usage (${exit.failure.message}); ` +
+          "video continues. Not retrying: check the SERVE_SIM_AUDIO_TAP_* settings and restart.",
+      );
+      return;
+    }
     // @ref LLP 0032#ios-capture-permission — a failed tap leaves video running and retries later.
     if (ranFor >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) this.failuresInRow = 0;
     this.failuresInRow += 1;
@@ -228,15 +266,12 @@ export class DeviceAudioOutput {
       (this.options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS) * 2 ** (this.failuresInRow - 1),
       this.options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS,
     );
-    this.failure = exit.failure;
-    this.state = "unavailable";
     this.retryAt = this.now() + delay;
     this.log(
       `[serve-sim] Audio output unavailable for ${this.udid}: ${exit.failure.code}` +
         `${exit.failure.message ? ` (${exit.failure.message})` : ""}; video continues. ` +
         `Retrying in ${Math.round(delay / 1000)} s.`,
     );
-    this.setTargetsEnabled(false);
     this.retryTimer?.cancel();
     this.retryTimer = this.setTimer(() => {
       this.retryTimer = undefined;
@@ -258,14 +293,21 @@ export class DeviceAudioOutput {
     this.droppedChunks += process.droppedChunks;
     this.process = undefined;
     this.processes = undefined;
-    this.stopping = process
-      .stop()
-      .catch(() => {})
-      .finally(() => {
+    return this.trackStop(process);
+  }
+
+  /** Every stop goes through here, so close() and the next start wait for it. */
+  private trackStop(process: TapProcess): Promise<void> {
+    const previous = this.stopping;
+    const tracked: Promise<void> = Promise.all([previous, process.stop().catch(() => {})]).then(
+      () => {
+        if (this.stopping !== tracked) return;
         this.stopping = undefined;
         if (this.state === "starting" || this.state === "running") this.state = "idle";
         this.reconcile();
-      });
-    return this.stopping;
+      },
+    );
+    this.stopping = tracked;
+    return tracked;
   }
 }

@@ -407,7 +407,6 @@ export class DeviceSession {
     this.hid = new NativeHid(udid);
     this.capture = new NativeCapture(udid, this.encoderSettings);
     this.audio = new DeviceAudioOutput(udid, resolveAudioOutputConfig());
-    this.audio.attach(this.capture);
     this.activeHidKeyUsages.set(this.serverInput, new Set());
   }
 
@@ -455,6 +454,8 @@ export class DeviceSession {
     if (this.phase === "running") return this.captureStart ?? Promise.resolve();
     if (this.phase === "stopped") return Promise.reject(new Error("Capture session is stopped"));
     this.phase = "running";
+    // Here, not in the constructor: close() releases it only for a session that started.
+    this.audio.attach(this.capture);
     this.captureStart = timeStartup(
       "device-options",
       () => refreshDeviceOptionState(this.udid),
@@ -535,6 +536,8 @@ export class DeviceSession {
     await this.recordingStart?.catch(() => {});
     await this.retireInputConsumers();
     for (const panel of this.panels.values()) this.stopPanel(panel);
+    // The helper's simulator goes away. Stop it now rather than count its exit as a failure.
+    await this.audio.suspend();
     this.latestJpegBuffer = null;
     this.latestJpegLength = 0;
     await this.capture.suspendForReboot();
@@ -573,6 +576,7 @@ export class DeviceSession {
     await this.discoverHingeCapabilities(true);
     if (this.phase !== "running") return;
     this.rebootSuspended = false;
+    this.audio.resume();
     this.broadcastConfig();
   }
 

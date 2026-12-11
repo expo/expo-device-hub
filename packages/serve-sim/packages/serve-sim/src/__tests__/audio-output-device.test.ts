@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { homedir } from "os";
 
 import type { AudioOutputConfig } from "../audio-output/config";
 import { DeviceAudioOutput, type AudioCaptureTarget } from "../audio-output/device-audio";
@@ -40,12 +41,21 @@ class FakeProcess {
   started = false;
   stopped = false;
   droppedChunks = 0;
+  /** Set to hold stop() open until the test releases it. */
+  stopGate?: Promise<void>;
   constructor(readonly options: AudioTapProcessOptions) {}
   start(): void {
     this.started = true;
   }
   async stop(): Promise<void> {
     this.stopped = true;
+    await this.stopGate;
+  }
+}
+
+class FailingTarget extends FakeTarget {
+  override async subscribeAudioPeers(): Promise<() => Promise<void>> {
+    throw new Error("no native capture");
   }
 }
 
@@ -341,5 +351,86 @@ describe("DeviceAudioOutput", () => {
     await flush();
     await audio.close();
     expect(main.unsubscribed).toBe(true);
+  });
+
+  test("the status hides host paths that the log keeps", () => {
+    const { audio, processes, logs } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    const path = `${homedir()}/bin/serve-sim-audio-tap`;
+    processes[0]!.options.onExit({
+      failure: { code: "permission-required", message: `allow ${path}` },
+      exitCode: 3,
+      signal: null,
+    });
+    expect(audio.status().message).toBe("allow ~/bin/serve-sim-audio-tap");
+    expect(logs.join("\n")).toContain(path);
+  });
+
+  test("a reboot stops the helper without a failure and starts a new one after", async () => {
+    const { audio, processes, timers, logs } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    await audio.suspend();
+    expect(processes[0]!.stopped).toBe(true);
+    // The old helper reports its own exit after the stop.
+    processes[0]!.options.onExit({ failure: null, exitCode: 0, signal: null });
+    main.peers(2);
+    await flush();
+    expect(processes).toHaveLength(1);
+    expect(audio.status()).toMatchObject({ state: "idle", peers: 2 });
+    audio.resume();
+    expect(processes).toHaveLength(2);
+    expect(processes[1]!.started).toBe(true);
+    expect(timers).toEqual([]);
+    expect(logs).toEqual([]);
+  });
+
+  test("close waits for a helper that an error event stopped", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    let release!: () => void;
+    processes[0]!.stopGate = new Promise((resolve) => (release = resolve));
+    processes[0]!.options.onEvent?.({ event: "error", code: "tap-failed", message: "" });
+    let closed = false;
+    const closing = audio.close().then(() => (closed = true));
+    await flush();
+    expect(closed).toBe(false);
+    release();
+    await closing;
+    expect(closed).toBe(true);
+  });
+
+  test("a capture whose peer watch fails stays out of audio", async () => {
+    const { audio, logs } = setup();
+    const main = new FailingTarget();
+    audio.attach(main);
+    await flush();
+    expect(main.enabled).toEqual([true, false]);
+    expect(audio.status().peers).toBe(0);
+    expect(logs.join("\n")).toContain("audio peer watch failed");
+  });
+
+  test("a usage error does not retry", () => {
+    const { audio, processes, timers, logs } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onExit({
+      failure: { code: "usage", message: "--frequency" },
+      exitCode: 2,
+      signal: null,
+    });
+    expect(audio.status()).toMatchObject({ state: "unavailable", reason: "usage" });
+    expect(audio.status()).not.toHaveProperty("retryAt");
+    expect(timers).toEqual([]);
+    expect(logs.join("\n")).toContain("Not retrying");
+    main.peers(0);
+    main.peers(1);
+    expect(processes).toHaveLength(1);
   });
 });

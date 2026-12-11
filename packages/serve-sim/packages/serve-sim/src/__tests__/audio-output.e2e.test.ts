@@ -141,10 +141,24 @@ class Server {
   async stop(): Promise<void> {
     const child = this.process;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    let serving: number | undefined;
+    try {
+      serving = this.servingPid();
+    } catch {
+      // The server never wrote its state.
+    }
     child.kill("SIGTERM");
     await new Promise<void>((done) => {
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
+        // e2e.sh cannot find this server: its state folder is private to this test.
+        if (serving !== undefined) {
+          try {
+            process.kill(serving, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }
         done();
       }, 30_000);
       child.once("exit", () => {
@@ -164,7 +178,9 @@ describe.skipIf(!ready)("serve-sim device audio output", () => {
   let probe: AudioProbe;
 
   beforeAll(() => {
-    dir = mkdtempSync(join(tmpdir(), "serve-sim-audio-output-"));
+    // Under the run's state folder, which e2e.sh removes after the run.
+    const parent = process.env.SERVE_SIM_STATE_DIR ?? tmpdir();
+    dir = mkdtempSync(join(parent, "audio-output-"));
     probe = buildAudioProbe(dir);
   });
 
