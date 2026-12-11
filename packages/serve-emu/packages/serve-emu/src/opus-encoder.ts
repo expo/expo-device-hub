@@ -12,7 +12,6 @@ export const OPUS_FRAME_MS = 20;
 export const OPUS_FRAME_BYTES = OPUS_FRAME_SAMPLES * OPUS_CHANNELS * 2;
 
 const OPUS_BITRATE = "96k";
-/** An Ogg page holds at most 255 segments of 255 bytes. */
 /** A 20 ms Opus packet is at most 1275 bytes per frame; anything near this bound is corrupt. */
 const MAX_OPUS_PACKET_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 10_000;
@@ -208,7 +207,11 @@ export class OpusEncoder {
       this.#fail(error instanceof Error ? error.message : String(error));
       return;
     }
-    for (const packet of packets) this.#options.onPacket(packet);
+    for (const packet of packets) {
+      // onPacket may close the encoder; deliver nothing after that.
+      if (this.#closed || this.#failed) break;
+      this.#options.onPacket(packet);
+    }
   }
 
   #fail(reason: string): void {
