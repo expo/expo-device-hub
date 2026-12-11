@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 
-import { type AppPermissionState, type DeviceClient } from "@expo/hub-client";
-import { Button } from "../primitives";
+import {
+  type AppPermissionAction,
+  type AppPermissionState,
+  type DeviceClient,
+} from "@expo/hub-client";
+import { Button, Select } from "../primitives";
 import { CollapsibleSection } from "./CollapsibleSection";
 import { SectionNote } from "./SectionNote";
 import { SidebarRow } from "./SidebarRow";
@@ -12,6 +16,13 @@ const STATE_LABELS: Record<AppPermissionState, string> = {
   limited: "Limited",
   undetermined: "Not asked",
 };
+
+const LOCATION_OPTIONS = [
+  { value: "grant", label: "While Using" },
+  { value: "grant-always", label: "Always" },
+  { value: "revoke", label: "Denied" },
+] as const;
+const LOCATION_GRANTS = { "while-using": "grant", always: "grant-always" } as const;
 
 /** Runtime permissions of the foreground app, with grant, revoke, and reset. */
 export function PermissionsSection({
@@ -72,24 +83,43 @@ export function PermissionsSection({
                 label={permission.label}
                 description={pending ? "Updating…" : STATE_LABELS[permission.state]}
               >
-                <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
-                  <Button
-                    theme="secondary"
-                    size="xs"
-                    disabled={pending || permission.state === "granted"}
-                    onClick={() => client.setPermission(permission.id, "grant")}
-                  >
-                    Grant
-                  </Button>
-                  <Button
-                    theme="tertiary"
-                    size="xs"
-                    disabled={pending || permission.state === "denied"}
-                    onClick={() => client.setPermission(permission.id, "revoke")}
-                  >
-                    Revoke
-                  </Button>
-                </div>
+                {permission.locationScope !== undefined ? (
+                  <Select<AppPermissionAction | "">
+                    ariaLabel="Location authorization"
+                    value={
+                      permission.locationScope
+                        ? LOCATION_GRANTS[permission.locationScope]
+                        : permission.state === "denied"
+                          ? "revoke"
+                          : ""
+                    }
+                    placeholder="Not asked"
+                    options={LOCATION_OPTIONS}
+                    disabled={pending}
+                    onChange={(action) => {
+                      if (action) client.setPermission(permission.id, action);
+                    }}
+                  />
+                ) : (
+                  <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+                    <Button
+                      theme="secondary"
+                      size="xs"
+                      disabled={pending || permission.state === "granted"}
+                      onClick={() => client.setPermission(permission.id, "grant")}
+                    >
+                      Grant
+                    </Button>
+                    <Button
+                      theme="tertiary"
+                      size="xs"
+                      disabled={pending || permission.state === "denied"}
+                      onClick={() => client.setPermission(permission.id, "revoke")}
+                    >
+                      Revoke
+                    </Button>
+                  </div>
+                )}
               </SidebarRow>
             );
           })}
