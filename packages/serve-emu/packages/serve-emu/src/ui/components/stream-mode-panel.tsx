@@ -23,6 +23,7 @@ const OPTION_COPY = {
     label: "scrcpy",
     description: "On-device capture",
   },
+  aim: { label: "AIM compositor", description: "Mac hardware capture" },
   "grpc-screenshot": {
     label: "gRPC screenshot",
     description: "Emulator host capture",
@@ -411,15 +412,17 @@ export function StreamModePanel() {
         ? status === "Loading…"
           ? "Checking the available stream sources…"
           : "Stream source details are unavailable."
-        : !grpcAvailable
-          ? "gRPC screenshot is available only for Android Emulator devices."
-          : loaded.mode === "grpc-screenshot"
-            ? loaded.grpcImageMode === "mmap"
-              ? `Frames use the emulator's shared-memory MMAP path; input uses ${loaded.inputSource}.`
-              : loaded.grpcImageMode === "rgb888"
-                ? `Frames use raw RGB888 pixels over gRPC; input uses ${loaded.inputSource}.`
-                : `Frames use in-band PNG images; input uses ${loaded.inputSource}.`
-            : "Frames and input use the scrcpy server on the device.";
+        : loaded.mode === "aim"
+          ? "The AIM compositor supplies video. The Android scrcpy server handles input."
+          : !grpcAvailable
+            ? "gRPC screenshot is available only for Android Emulator devices."
+            : loaded.mode === "grpc-screenshot"
+              ? loaded.grpcImageMode === "mmap"
+                ? `Frames use the emulator's shared-memory MMAP path; input uses ${loaded.inputSource}.`
+                : loaded.grpcImageMode === "rgb888"
+                  ? `Frames use raw RGB888 pixels over gRPC; input uses ${loaded.inputSource}.`
+                  : `Frames use in-band PNG images; input uses ${loaded.inputSource}.`
+              : "Frames and input use the scrcpy server on the device.";
 
   return (
     <section className="tool-panel stream-mode-panel">
@@ -439,7 +442,7 @@ export function StreamModePanel() {
           {OPTIONS.filter(
             // Only a host that knows about the capture agent reports this mode at all.
             (option) =>
-              option.mode !== "emulator-capture" ||
+              (option.mode !== "emulator-capture" && option.mode !== "aim") ||
               availableModes.includes(option.mode) ||
               loaded?.unavailableModes?.[option.mode] !== undefined,
           ).map((option) => {

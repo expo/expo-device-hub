@@ -5,7 +5,7 @@
 **Systems:** ServeEmu
 **Author:** Imported from expo/serve-emu in #78 (original authors are in that repo)
 **Date:** 2026-09-09
-**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-emu/packages/serve-emu/docs/protocol.md`; links and paths updated); 2026-10-17 (upgrade checklist revalidates the omitted server-default arguments); 2026-11-25 (touch coordinates in gRPC mode follow the frame's and the display's rotations; Claude Code, directed by Illia Panasenko)
+**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-emu/packages/serve-emu/docs/protocol.md`; links and paths updated); 2026-10-17 (upgrade checklist revalidates the omitted server-default arguments); 2026-11-25 (touch coordinates in gRPC mode follow the frame's and the display's rotations; Claude Code, directed by Illia Panasenko); 2026-12-07 (AIM compositor subscription and scrcpy control)
 **Related:** LLP 0009
 
 > File paths such as `src/…` are relative to `packages/serve-emu/packages/serve-emu`, unless the text gives a path from the repository root.
@@ -43,6 +43,24 @@ When gRPC supplies video but scrcpy supplies input, the host starts the same
 device server with `video=false`, `audio=false`, and `control=true`. Only the
 control socket is connected; device, stream, frame, and dummy-byte metadata are
 disabled because no video preamble is read in this control-only mode.
+
+## AIM compositor video
+
+A Hub operator can bind one local AIM compositor socket to one Android serial with
+`--platform android --single-device <serial> --aim-video-socket <absolute-path>`.
+The binding enables the `aim` capture source for that device. The guest runs a
+control-only scrcpy server for input [observed: `src/aim-video.ts` and
+`src/device-capabilities.ts`].
+
+The subscriber sends 20 bytes on the Unix stream. The first four are ASCII
+`AIMV`, followed by four big-endian unsigned 32-bit integers (version 1,
+maximum dimension, maximum FPS and target bits per second). A zero requests
+the producer's native dimension, source cadence or default bitrate respectively.
+The producer returns a dummy byte, the scrcpy v4 H.264 preamble and normal v4
+video packets. Configuration and an IDR make the subscription decodable. A
+single byte `17` on this same socket requests fresh SPS/PPS and an IDR,
+including when Android is idle. Closing the socket releases the subscription.
+The ordinary scrcpy control socket carries gestures [observed: `src/aim-video.ts`].
 
 ## Video preamble
 

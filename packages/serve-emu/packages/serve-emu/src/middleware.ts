@@ -255,6 +255,8 @@ export type AppOptions = {
   uploadQueueTimeoutMs?: number;
   /** Default viewer transport. Each browser viewer may select either available path. */
   streamSettings?: StreamSettings;
+  /** An operator-configured AIM video socket, bound to one ADB serial. */
+  aimVideo?: { serial: string; socketPath: string };
   /** Screen capture source. Defaults to scrcpy. */
   streamMode?: StreamMode;
   /** Emulator gRPC image delivery mode. Defaults to PNG. */
@@ -578,6 +580,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       bitRate: streamEncoderSettings.h264Bitrate,
       maxSize: streamEncoderSettings.maxDimension,
       keyFrameInterval: opts.keyFrameInterval,
+      ...(opts.aimVideo ? { aimVideo: opts.aimVideo } : {}),
       mode: streamMode,
       grpcImageMode,
       encoder,
@@ -1300,6 +1303,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       bitRate: settings.h264Bitrate,
       maxSize: settings.maxDimension,
       keyFrameInterval: opts.keyFrameInterval,
+      ...(opts.aimVideo ? { aimVideo: opts.aimVideo } : {}),
       mode,
       grpcImageMode,
       encoder,
@@ -2652,7 +2656,10 @@ export function createRouter(
   };
 
   const defaultStreamModeFor = (serial: string): StreamMode => {
-    const configured = isEmulatorSerial(serial) ? defaults.streamMode : undefined;
+    const aimAvailable = defaults.aimVideo?.serial === serial;
+    const preferred = defaults.streamMode ?? (aimAvailable ? "aim" : "scrcpy");
+    if (preferred === "aim") return aimAvailable ? "aim" : "scrcpy";
+    const configured = isEmulatorSerial(serial) ? preferred : undefined;
     // @ref LLP 0031#integration — the capture default needs an agent; other emulators use gRPC
     if (configured === "emulator-capture") {
       if (!emulatorCaptureSocketFor(serial, defaults.emulatorCapture?.socketDirectory)) {
@@ -3203,7 +3210,10 @@ export function createRouter(
     // The running mode is available by definition, even if its socket went away meanwhile.
     const emulatorCapture = !!capture.socket || current === "emulator-capture";
     return {
-      availableModes: availableStreamModesForSerial(serial, { emulatorCapture }),
+      availableModes: availableStreamModesForSerial(serial, {
+        emulatorCapture,
+        aimSerial: defaults.aimVideo?.serial,
+      }),
       ...(!emulatorCapture && capture.reason
         ? { unavailableModes: { "emulator-capture": capture.reason } }
         : {}),
@@ -3385,6 +3395,9 @@ export function createRouter(
         const payload = await readRouterPayload(req);
         const streamModeRequest = parseStreamModeRequest(payload);
         const { mode } = streamModeRequest;
+        if (mode === "aim" && defaults.aimVideo?.serial !== serial) {
+          throw new Error("AIM capture requires a video socket configured for this Android device");
+        }
         if (mode === "grpc-screenshot" && !isEmulatorSerial(serial)) {
           throw new Error("grpc-screenshot is only available for Android Emulator devices");
         }

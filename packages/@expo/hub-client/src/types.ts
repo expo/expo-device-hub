@@ -395,11 +395,8 @@ export interface DeviceStreamEncoderSettings {
   h264Fps: number;
 }
 
-/**
- * Android capture implementations exposed by serve-emu. `emulator-capture` is the experimental
- * expo-emulator-capture agent inside an emulator.
- */
-export type DeviceStreamSource = "scrcpy" | "grpc-screenshot" | "emulator-capture";
+/** Capture sources offered for the selected Android device. */
+export type DeviceStreamSource = "scrcpy" | "grpc-screenshot" | "emulator-capture" | "aim";
 
 /** Pixel delivery selected for the emulator gRPC screenshot source. */
 export type DeviceGrpcImageMode = "png" | "mmap" | "rgb888";

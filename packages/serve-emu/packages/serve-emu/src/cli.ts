@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -54,6 +55,7 @@ const { values } = parseArgs({
     "key-frame-interval": { type: "string", default: String(SCRCPY_DEFAULTS.keyFrameInterval) },
     "repeat-frame-ms": { type: "string", default: String(SCRCPY_DEFAULTS.repeatFrameMs) },
     "stream-mode": { type: "string" },
+    "aim-video-socket": { type: "string" },
     "grpc-image-mode": { type: "string", default: DEFAULT_GRPC_IMAGE_MODE },
     encoder: { type: "string", default: DEFAULT_GRPC_ENCODER },
     "input-source": { type: "string", default: DEFAULT_GRPC_INPUT_SOURCE },
@@ -184,7 +186,7 @@ if (values.help) {
   console.log(`serve-emu — host an Android device over WebSocket/WebRTC
 
 Usage:
-  serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode <scrcpy|grpc-screenshot>] [--grpc-image-mode <png|mmap|rgb888>] [--input-source <scrcpy|grpc>] [--encoder <software|hardware>] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms]
+  serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode <scrcpy|grpc-screenshot|aim>] [--grpc-image-mode <png|mmap|rgb888>] [--input-source <scrcpy|grpc>] [--encoder <software|hardware>] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms]
   serve-emu --transport webrtc [--stun-url url[,url...]] [--turn-url url[,url...] --turn-username user --turn-credential pass]
   serve-emu --avd <name> [--restart-avd]
   serve-emu --avd-list
@@ -221,7 +223,9 @@ Options:
                          screen change, so static screens keep producing frames
                          (16 ≈ steady 60fps at the cost of extra CPU/bandwidth;
                          0 keeps source defaults: scrcpy 100ms, gRPC 500ms)
-      --stream-mode <scrcpy|grpc-screenshot>
+      --aim-video-socket <path>
+                         AIM compositor socket for the explicitly selected --serial.
+      --stream-mode <scrcpy|grpc-screenshot|aim>
                          Screen capture source (default: scrcpy). The gRPC
                          screenshot source captures and encodes on the emulator
                          host and is available only for Android Emulators.
@@ -354,7 +358,13 @@ async function main() {
       `--stream-mode must be one of: ${cliStreamModes.join(", ")}. Received "${requestedStreamMode}".`,
     );
   }
-  const streamMode = requestedStreamMode ?? "scrcpy";
+  const aimVideoSocket = stringOption("aim-video-socket");
+  if (aimVideoSocket !== undefined && (!isAbsolute(aimVideoSocket) || !values.serial)) {
+    throw new Error("--aim-video-socket requires an absolute path and an explicit --serial.");
+  }
+  if (requestedStreamMode === "aim" && !aimVideoSocket)
+    throw new Error("--stream-mode aim requires --aim-video-socket.");
+  const streamMode = requestedStreamMode ?? (aimVideoSocket ? "aim" : "scrcpy");
   const requestedGrpcImageMode = stringOption("grpc-image-mode") ?? DEFAULT_GRPC_IMAGE_MODE;
   if (!isGrpcImageMode(requestedGrpcImageMode)) {
     throw new Error(
@@ -480,6 +490,7 @@ async function main() {
     keyFrameInterval,
     repeatFrameMs,
     streamMode,
+    ...(aimVideoSocket ? { aimVideo: { serial, socketPath: aimVideoSocket } } : {}),
     grpcImageMode,
     encoder,
     inputSource,

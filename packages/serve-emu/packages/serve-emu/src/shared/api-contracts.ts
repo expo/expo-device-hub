@@ -83,7 +83,7 @@ export type DeviceSelectionResponse = ApiSuccess<{
  * Screen capture sources. `emulator-capture` reads frames from an expo-emulator-capture agent
  * inside the emulator; only the middleware offers it, for emulators started with the agent.
  */
-export const STREAM_MODES = ["scrcpy", "grpc-screenshot", "emulator-capture"] as const;
+export const STREAM_MODES = ["scrcpy", "grpc-screenshot", "emulator-capture", "aim"] as const;
 export type StreamMode = (typeof STREAM_MODES)[number];
 export function isStreamMode(value: unknown): value is StreamMode {
   return typeof value === "string" && STREAM_MODES.some((mode) => mode === value);
@@ -184,7 +184,7 @@ export type GrpcCaptureDiagnostics = {
 };
 
 export type StreamModeRequest =
-  | { mode: "scrcpy" }
+  | { mode: "scrcpy" | "aim" }
   | { mode: "emulator-capture" }
   | {
       mode: "grpc-screenshot";
@@ -1128,7 +1128,7 @@ export function parseDeviceSelectionResponse(value: unknown): DeviceSelectionRes
 export function parseStreamModeRequest(value: unknown): StreamModeRequest {
   const root = record(value, "stream mode request");
   const mode = oneOf(root.mode, STREAM_MODES, "stream mode request.mode");
-  if (mode === "scrcpy" || mode === "emulator-capture") {
+  if (mode !== "grpc-screenshot") {
     if (root.grpcImageMode !== undefined) {
       fail("stream mode request.grpcImageMode is available only with mode grpc-screenshot");
     }
