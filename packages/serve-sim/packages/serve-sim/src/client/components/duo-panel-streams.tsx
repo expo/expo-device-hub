@@ -3,6 +3,11 @@ import { SimulatorView } from "../simulator/simulator-view";
 import { AudioControls } from "./audio-controls";
 import { useMjpegStream } from "../hooks/use-mjpeg-stream";
 import { useWebRtcStream } from "../hooks/use-webrtc-stream";
+import {
+  getStreamAudioState,
+  subscribeStreamAudioState,
+  type StreamAudioState,
+} from "../webrtc-audio-stream";
 import type { StatsSubscriber } from "../hooks/use-stream-stats";
 import { AVCC_FRAME_TIMEOUT_MS } from "../avcc-fallback";
 import type { SimulatorStreamMode } from "../simulator/simulator-stream-routing";
@@ -76,10 +81,7 @@ const PANEL_CONFIG: Record<1 | 3, StreamConfig> = {
 };
 const ignoreSourceTouch = () => {};
 
-type PanelAudio = {
-  track: MediaStreamTrack | null;
-  statsActive: boolean;
-};
+type PanelAudio = StreamAudioState;
 const EMPTY_AUDIO: PanelAudio = { track: null, statsActive: false };
 
 function DuoPanelStream({
@@ -149,14 +151,19 @@ function DuoPanelStream({
   ]);
 
   useEffect(() => {
-    onAudioChange(
-      screenId,
-      mode === "webrtc"
-        ? { track: webrtc.audioTrack ?? null, statsActive: webrtc.audioStatsActive ?? false }
-        : EMPTY_AUDIO,
-    );
-    return () => onAudioChange(screenId, EMPTY_AUDIO);
-  }, [mode, screenId, webrtc.audioTrack, webrtc.audioStatsActive, onAudioChange]);
+    if (mode !== "webrtc" || !webrtc.stream) {
+      onAudioChange(screenId, EMPTY_AUDIO);
+      return;
+    }
+    onAudioChange(screenId, getStreamAudioState(webrtc.stream));
+    const unsubscribe = subscribeStreamAudioState(webrtc.stream, (state) => {
+      onAudioChange(screenId, state);
+    });
+    return () => {
+      unsubscribe();
+      onAudioChange(screenId, EMPTY_AUDIO);
+    };
+  }, [mode, screenId, webrtc.stream, onAudioChange]);
 
   const decoded = useRef(false);
   const onDecodedFrame = useCallback(() => {
@@ -265,27 +272,35 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
     onStreamError?.(status.error);
   }, [status.error, onStreamError]);
   useEffect(() => () => onStreamError?.(null), [onStreamError]);
+  // Keep panel elements as direct flat children of the fragment (index 0 and 1) so
+  // callers and tests that inspect the panel children stay unaffected when AudioControls mounts.
+  const panels = ([1, 3] as const).map((screenId) => (
+    <DuoPanelStream
+      key={screenId}
+      {...props}
+      screenId={screenId}
+      playbackGroup={playbackGroup}
+      onStatusChange={onStatusChange}
+      onAudioChange={onAudioChange}
+      onPeerChange={onPeerChange}
+    />
+  ));
   return (
     <>
-      {([1, 3] as const).map((screenId) => (
-        <DuoPanelStream
-          key={screenId}
-          {...props}
-          screenId={screenId}
-          playbackGroup={playbackGroup}
-          onStatusChange={onStatusChange}
-          onAudioChange={onAudioChange}
-          onPeerChange={onPeerChange}
-        />
-      ))}
-      {props.mode === "webrtc" && !status.error && (
-        <AudioControls
-          audioTrack={activeAudio.track}
-          statsAudioActive={activeAudio.statsActive}
-          portalTarget={props.playbackOverlayTarget}
-          resetKey={props.streamUrl}
-        />
-      )}
+      {[
+        ...panels,
+        ...(props.mode === "webrtc" && !status.error
+          ? [
+              <AudioControls
+                key="duo-audio-controls"
+                audioTrack={activeAudio.track}
+                statsAudioActive={activeAudio.statsActive}
+                portalTarget={props.playbackOverlayTarget}
+                resetKey={props.streamUrl}
+              />,
+            ]
+          : []),
+      ]}
     </>
   );
 }

@@ -1462,14 +1462,6 @@ export function SimulatorView({
             (playbackOverlayTarget
               ? createPortal(playbackOverlay, playbackOverlayTarget)
               : playbackOverlay)}
-          {useWebRtc && !suppressAudioControls && !error && (
-            <AudioControls
-              audioTrack={audioState.track}
-              statsAudioActive={audioState.statsActive}
-              portalTarget={playbackOverlayTarget}
-              resetKey={url}
-            />
-          )}
           {showSlowOverlay && (
             <div style={slowOverlayStyle}>
               <span style={{ color: "#fbbf24", fontSize: 13, fontFamily: "monospace" }}>
@@ -1479,6 +1471,14 @@ export function SimulatorView({
           )}
         </div>
       </div>
+      {useWebRtc && !suppressAudioControls && !error && (
+        <AudioControls
+          audioTrack={audioState.track}
+          statsAudioActive={audioState.statsActive}
+          portalTarget={playbackOverlayTarget}
+          resetKey={url}
+        />
+      )}
       {!hideControls && (
         <div
           style={{

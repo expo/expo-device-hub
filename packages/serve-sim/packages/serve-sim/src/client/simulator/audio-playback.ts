@@ -1,5 +1,4 @@
 import {
-  AUDIO_ACTIVITY_HOLD_MS,
   AUDIO_ACTIVITY_RMS_THRESHOLD,
   clampAudioVolume,
   measureTimeDomainRms,
@@ -7,6 +6,7 @@ import {
 
 const ANALYSER_FFT_SIZE = 256;
 const ANALYSER_POLL_MS = 120;
+const AUDIO_ACTIVITY_HOLD_MS = 600;
 
 export interface DeviceAudioControllerOptions {
   initialVolume: number;

@@ -163,6 +163,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         videoMuted: boolean;
         videoWidth: number;
         videoHeight: number;
+        hasAudioControls: boolean;
+        hasAudioMuteButton: boolean;
       }>(`(() => {
         const video = document.querySelector("video");
         return {
@@ -170,6 +172,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
           videoMuted: Boolean(video?.muted),
           videoWidth: video?.videoWidth ?? 0,
           videoHeight: video?.videoHeight ?? 0,
+          hasAudioControls: Boolean(document.querySelector('[data-testid="audio-controls"]')),
+          hasAudioMuteButton: Boolean(document.querySelector('[data-testid="audio-mute-button"]')),
         };
       })()`);
 
@@ -184,6 +188,11 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       expect(audioIdx).toBeGreaterThan(videoIdx);
       if (mode !== "passthrough") {
         expect(sdpAnswerAcceptsAudio(accepted!.answerSdp)).toBe(false);
+        expect(state.hasAudioControls).toBe(false);
+        expect(state.hasAudioMuteButton).toBe(false);
+      } else if (!sdpAnswerAcceptsAudio(accepted!.answerSdp)) {
+        expect(state.hasAudioControls).toBe(false);
+        expect(state.hasAudioMuteButton).toBe(false);
       }
 
       const screenshotPath =

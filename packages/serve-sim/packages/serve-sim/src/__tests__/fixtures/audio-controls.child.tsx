@@ -237,6 +237,10 @@ test("starts muted, never resumes before click, unmutes synchronously, and keeps
 
   let syncResumeCalls = -1;
   await act(async () => {
+    muteBtn.dispatchEvent(new dom.Event("pointerdown", { bubbles: true }) as never);
+    muteBtn.dispatchEvent(new dom.Event("mousedown", { bubbles: true }) as never);
+    muteBtn.dispatchEvent(new dom.Event("touchstart", { bubbles: true }) as never);
+    muteBtn.dispatchEvent(new dom.Event("wheel", { bubbles: true }) as never);
     muteBtn.click();
     syncResumeCalls = ctx.resumeCalls;
   });
@@ -246,9 +250,32 @@ test("starts muted, never resumes before click, unmutes synchronously, and keeps
   expect(video.muted).toBe(true);
   expect(input).not.toHaveBeenCalled();
 
+  // Audio controls sit outside the video surface/input layer so they never cover the screen.
+  const controls = container.querySelector('[data-testid="audio-controls"]')!;
+  expect(controls.getAttribute("data-audio-placement")).toBe("inline");
+  expect(video.parentElement!.contains(controls)).toBe(false);
+
   await act(async () => muteBtn.click());
   expect(muteBtn.getAttribute("aria-pressed")).toBe("false");
   expect(ctx.gains[0]!.connections.has(ctx.destination)).toBe(false);
+});
+
+test("portals into the Simulator actions toolbar row when present so the screen stays unobstructed", async () => {
+  const row = dom.document.createElement("div");
+  const toolbar = dom.document.createElement("div");
+  toolbar.setAttribute("data-simulator-toolbar", "");
+  toolbar.setAttribute("aria-label", "Simulator actions");
+  row.append(toolbar);
+  dom.document.body.append(row);
+  try {
+    await renderSim(makeAudioStream());
+    const controls = row.querySelector('[data-testid="audio-controls"]');
+    expect(controls).not.toBeNull();
+    expect(controls!.getAttribute("data-audio-placement")).toBe("actions-row");
+    expect(container.querySelector('[data-testid="audio-controls"]')).toBeNull();
+  } finally {
+    row.remove();
+  }
 });
 
 test("stays muted when AudioContext.resume rejects and resets mute on device switch", async () => {
@@ -302,16 +329,21 @@ test("slider adjusts GainNode volume, remembers volume across previews, never re
   ).toBe("60");
 });
 
-test("hidden for MJPEG/AVCC and when WebRTC has no accepted audio track", async () => {
-  const withAudio = new FakeMediaStream([
-    new FakeTrack("video"),
-    new FakeTrack("audio"),
-  ]) as unknown as MediaStream;
+test("hidden for MJPEG/AVCC, unregistered streams, and when WebRTC has no accepted audio track", async () => {
+  const withAudio = makeAudioStream();
   for (const mode of ["mjpeg", "avcc"] as const) {
     await renderSim(withAudio, mode);
     expect(container.querySelector('[data-testid="audio-mute-button"]')).toBeNull();
     expect(audioContexts).toHaveLength(0);
   }
+  // An unregistered MediaStream carrying an audio track must NOT bypass LLP 0032 gating.
+  const unregistered = new FakeMediaStream([
+    new FakeTrack("video"),
+    new FakeTrack("audio"),
+  ]) as unknown as MediaStream;
+  await renderSim(unregistered, "webrtc");
+  expect(container.querySelector('[data-testid="audio-mute-button"]')).toBeNull();
+
   const videoOnly = new FakeMediaStream([new FakeTrack("video")]) as unknown as MediaStream;
   setStreamAudioTrack(videoOnly, null);
   await renderSim(videoOnly, "webrtc");
@@ -379,14 +411,18 @@ test("falls back to <audio> element when AudioContext is unavailable", async () 
 });
 
 test("DuoPanelStreams renders one visible audio control outside hidden sources and switches panels cleanly", async () => {
-  duoStreams[1] = {
-    stream: new FakeMediaStream([new FakeTrack("video")]),
-    audioTrack: new FakeTrack("audio"),
-  };
-  duoStreams[3] = {
-    stream: new FakeMediaStream([new FakeTrack("video")]),
-    audioTrack: new FakeTrack("audio"),
-  };
+  const track1 = new FakeTrack("audio");
+  const track3 = new FakeTrack("audio");
+  duoStreams[1] = { stream: new FakeMediaStream([new FakeTrack("video")]), audioTrack: track1 };
+  duoStreams[3] = { stream: new FakeMediaStream([new FakeTrack("video")]), audioTrack: track3 };
+  setStreamAudioTrack(
+    duoStreams[1].stream as unknown as MediaStream,
+    track1 as unknown as MediaStreamTrack,
+  );
+  setStreamAudioTrack(
+    duoStreams[3].stream as unknown as MediaStream,
+    track3 as unknown as MediaStreamTrack,
+  );
   const renderDuo = async (activeScreenId: 1 | 3) => {
     await act(async () => {
       root.render(
