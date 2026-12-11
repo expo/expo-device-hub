@@ -87,6 +87,25 @@ export type AudioTapProcessOptions = {
   stopTimeoutMs?: number;
 };
 
+/** Helpers in their own process group miss a terminal's SIGINT, so serve-sim's exit stops them. */
+const liveHelpers = new Set<ChildProcess>();
+let exitHookInstalled = false;
+
+function trackHelper(child: ChildProcess): void {
+  liveHelpers.add(child);
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once("exit", () => {
+    for (const helper of liveHelpers) {
+      try {
+        if (helper.pid !== undefined) process.kill(-helper.pid, "SIGTERM");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+}
+
 /** One run of the audio tap helper. Reports exactly one exit. */
 export class AudioTapProcess {
   private child?: ChildProcess;
@@ -121,12 +140,14 @@ export class AudioTapProcess {
       return;
     }
     this.child = child;
+    trackHelper(child);
     let reported = false;
     let resolveExited!: () => void;
     this.exited = new Promise((resolve) => (resolveExited = resolve));
     const report = (exit: AudioTapExit) => {
       if (reported) return;
       reported = true;
+      liveHelpers.delete(child);
       resolveExited();
       this.options.onExit(exit);
     };
@@ -153,19 +174,25 @@ export class AudioTapProcess {
     });
     child.once("error", (error) => {
       report({
-        failure: { code: "spawn-failed", message: error.message },
+        failure: this.stopRequested ? null : { code: "spawn-failed", message: error.message },
         exitCode: null,
         signal: null,
       });
     });
+    let pipeTimer: ReturnType<typeof setTimeout> | undefined;
     child.once("exit", () => {
       // "close" waits for the pipes, which a leftover child of the helper can hold open.
-      setTimeout(() => {
+      pipeTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
-      }, 1_000).unref?.();
+      }, 1_000);
+      pipeTimer.unref?.();
     });
     child.once("close", (exitCode, signal) => {
+      clearTimeout(pipeTimer);
+      // Destroyed pipes skip "end", so read a last line without a newline here too.
+      if (pending) this.handleLine(pending);
+      pending = "";
       if (this.stopRequested) {
         report({ failure: null, exitCode, signal });
         return;

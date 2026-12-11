@@ -71,6 +71,9 @@ describe("resolveAudioOutputConfig", () => {
       { [AUDIO_TAP_SOURCE_ENV]: "mic" },
       { [AUDIO_TAP_FREQUENCY_ENV]: "-1" },
       { [AUDIO_TAP_FREQUENCY_ENV]: "abc" },
+      // The helper accepts 1 to 20,000 Hz and exits with a usage error otherwise.
+      { [AUDIO_TAP_FREQUENCY_ENV]: "0.5" },
+      { [AUDIO_TAP_FREQUENCY_ENV]: "20001" },
     ]) {
       expect(resolveAudioOutputConfig(bad, () => "/h", exists)).toMatchObject({
         enabled: false,
@@ -174,6 +177,54 @@ describe("AudioTapProcess", () => {
     expect((await exited).failure?.code).toBe("spawn-failed");
     await tap.stop();
   });
+
+  test("a stop requested before a failed spawn reports no failure", async () => {
+    let resolveExit!: (exit: AudioTapExit) => void;
+    const exited = new Promise<AudioTapExit>((resolve) => (resolveExit = resolve));
+    const tap = new AudioTapProcess({
+      command: "/nonexistent/serve-sim-audio-tap",
+      args: [],
+      onChunks: () => {},
+      onExit: resolveExit,
+    });
+    tap.start();
+    await tap.stop();
+    expect((await exited).failure).toBeNull();
+  });
+
+  test("stops a live helper when serve-sim exits", async () => {
+    const log = join(mkdtempSync(join(tmpdir(), "audio-tap-")), "log.ndjson");
+    const helper = join(import.meta.dir, "../audio-output/helper.ts");
+    // A host that exits without stopping the helper. The helper writes nothing, so no broken
+    // pipe would stop it.
+    const script = `
+      import { AudioTapProcess } from ${JSON.stringify(helper)};
+      const tap = new AudioTapProcess({
+        command: process.execPath,
+        args: [${JSON.stringify(FAKE_HELPER)}, "--udid", "UDID"],
+        onChunks: () => {},
+        onExit: () => {},
+      });
+      tap.start();
+      setTimeout(() => process.exit(0), 500);
+    `;
+    const host = spawn(process.execPath, ["-e", script], {
+      env: { ...process.env, FAKE_AUDIO_TAP_LOG: log, FAKE_AUDIO_TAP_NO_OUTPUT: "1" },
+      stdio: "ignore",
+    });
+    await new Promise((resolve) => host.once("exit", resolve));
+    const entries = () =>
+      existsSync(log)
+        ? readFileSync(log, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as { event: string; pid: number })
+        : [];
+    expect(entries().map((entry) => entry.event)).toContain("start");
+    expect(
+      await pollUntil(() => entries().some((entry) => entry.event === "stop"), 3_000, 20),
+    ).toBe(true);
+  }, 10_000);
 
   test("reads a last error line that has no newline", async () => {
     const run = runFake({ FAKE_AUDIO_TAP_UNTERMINATED: "device-not-found" });

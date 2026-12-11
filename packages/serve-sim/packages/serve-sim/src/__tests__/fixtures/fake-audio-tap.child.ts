@@ -7,6 +7,7 @@
 // FAKE_AUDIO_TAP_PATTERN: `tone` (default) or `alternate`: 500 ms tone, 500 ms of zeros.
 // FAKE_AUDIO_TAP_STUBBORN=1: ignore SIGTERM, and start a child that holds stdout and stderr.
 // FAKE_AUDIO_TAP_UNTERMINATED: an error code to write without a newline, then exit with 5.
+// FAKE_AUDIO_TAP_NO_OUTPUT=1: write nothing to stdout, like a helper waiting on a permission prompt.
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
@@ -70,7 +71,9 @@ if (unterminated) {
 
 let sent = 0;
 const started = performance.now();
+const silentOutput = process.env.FAKE_AUDIO_TAP_NO_OUTPUT === "1";
 const timer = setInterval(() => {
+  if (silentOutput) return;
   const due = Math.floor(((performance.now() - started) / 1000) * (SAMPLE_RATE / FRAMES));
   if (due <= sent) return;
   const chunks = Math.min(due - sent, 20);

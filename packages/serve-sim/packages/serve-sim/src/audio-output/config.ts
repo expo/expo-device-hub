@@ -67,7 +67,8 @@ export function resolveAudioOutputConfig(
   const source = sourceText as "tap" | "tone" | undefined;
   const frequencyText = env[AUDIO_TAP_FREQUENCY_ENV]?.trim();
   const frequencyHz = frequencyText ? Number(frequencyText) : undefined;
-  if (frequencyHz !== undefined && !(frequencyHz > 0 && frequencyHz < 24_000)) {
+  // The helper's own range. Outside it, the helper exits with a usage error.
+  if (frequencyHz !== undefined && !(frequencyHz >= 1 && frequencyHz <= 20_000)) {
     return {
       enabled: false,
       reason: "invalid-config",
