@@ -1,0 +1,692 @@
+import { describe, expect, test } from "bun:test";
+import type { AudioFormatRequest, AudioInjectionStream } from "../src/emulator-grpc.ts";
+import { MIC_FORMAT } from "../src/mic-audio.ts";
+import {
+  attenuateMonoPcmForEmulator,
+  MAX_AHEAD_MS,
+  MicInjector,
+  MicInjectors,
+  OPEN_AFTER_RECORDING_MS,
+  PACKET_MS,
+  RECORDING_POLL_MS,
+  RECORDING_STALE_MS,
+} from "../src/mic-injector.ts";
+
+const PACKET_BYTES = 1_764;
+
+/** Timers that run only when the test advances the clock. */
+class FakeClock {
+  now = 0;
+  #timers: Array<{ due: number; resolve(): void }> = [];
+
+  wait = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const timer = { due: this.now + ms, resolve };
+      this.#timers.push(timer);
+      signal.addEventListener(
+        "abort",
+        () => {
+          this.#timers = this.#timers.filter((entry) => entry !== timer);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+
+  async advance(ms: number): Promise<void> {
+    const end = this.now + ms;
+    await flush();
+    while (true) {
+      this.#timers.sort((left, right) => left.due - right.due);
+      const next = this.#timers[0];
+      if (!next || next.due > end) break;
+      this.#timers.shift();
+      this.now = Math.max(this.now, next.due);
+      next.resolve();
+      await flush();
+    }
+    this.now = end;
+    await flush();
+  }
+}
+
+async function flush(): Promise<void> {
+  for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+type FakeStream = AudioInjectionStream & {
+  packets: Buffer[];
+  ended: boolean;
+  fail(error: Error): void;
+  closeCleanly(): void;
+};
+
+function fakeStream(): FakeStream {
+  let rejectDone!: (error: Error) => void;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve, reject) => {
+    resolveDone = resolve;
+    rejectDone = reject;
+  });
+  done.catch(() => {});
+  const stream: FakeStream = {
+    packets: [],
+    ended: false,
+    done,
+    write: async (audio) => {
+      if (stream.ended) throw new Error("call has ended");
+      stream.packets.push(Buffer.from(audio));
+    },
+    end: async () => {
+      stream.ended = true;
+      resolveDone();
+      await done;
+    },
+    fail: (error) => {
+      stream.ended = true;
+      rejectDone(error);
+    },
+    closeCleanly: () => {
+      stream.ended = true;
+      resolveDone();
+    },
+  };
+  return stream;
+}
+
+/**
+ * A fake injector. The open delay is 0 by default, so that each test can focus on its own rule;
+ * the open-delay tests pass the real value.
+ */
+function setup({ openAfterRecordingMs = 0 }: { openAfterRecordingMs?: number } = {}) {
+  const clock = new FakeClock();
+  let recording = false;
+  const streams: FakeStream[] = [];
+  const formats: AudioFormatRequest[] = [];
+  const logs: string[] = [];
+  let resets = 0;
+  const injector = new MicInjector("emulator-5554", {
+    now: () => clock.now,
+    wait: clock.wait,
+    isRecording: async () => recording,
+    openStream: async (format) => {
+      formats.push(format);
+      const stream = fakeStream();
+      streams.push(stream);
+      return stream;
+    },
+    resetStream: () => {
+      resets++;
+    },
+    log: (message) => logs.push(message),
+    openAfterRecordingMs,
+  });
+  return {
+    clock,
+    injector,
+    streams,
+    formats,
+    logs,
+    resets: () => resets,
+    setRecording: (value: boolean) => {
+      recording = value;
+    },
+  };
+}
+
+/** `ms` of a constant 16-bit sample value, so packets show where they came from. */
+function constantPcm(ms: number, value: number): Buffer {
+  const pcm = Buffer.alloc((44_100 * 2 * ms) / 1_000);
+  for (let offset = 0; offset < pcm.length; offset += 2) pcm.writeInt16LE(value, offset);
+  return pcm;
+}
+
+const isSilent = (packet: Buffer) => packet.every((byte) => byte === 0);
+
+describe("MicInjector", () => {
+  test("does nothing until the first play", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    await clock.advance(10_000);
+    expect(streams).toEqual([]);
+    expect(injector.status()).toMatchObject({ stream: "idle", source: { kind: "silence" } });
+  });
+
+  test("opens the call after an app has recorded for the open delay", async () => {
+    const { clock, injector, streams, formats, setRecording } = setup({
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+    });
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(5_000);
+    expect(injector.status().stream).toBe("waiting");
+    expect(streams).toEqual([]);
+
+    setRecording(true);
+    // The first read that sees the recording starts the delay.
+    await clock.advance(RECORDING_POLL_MS);
+    await clock.advance(OPEN_AFTER_RECORDING_MS - RECORDING_POLL_MS);
+    expect(streams).toEqual([]);
+    expect(injector.status().stream).toBe("waiting");
+
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams.length).toBe(1);
+    expect(formats).toEqual([MIC_FORMAT]);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("a read with no recording restarts the open delay", async () => {
+    const { clock, injector, streams, setRecording } = setup({
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+    });
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(RECORDING_POLL_MS);
+
+    // A recording that stops before the delay ends never opens the call.
+    setRecording(true);
+    await clock.advance(OPEN_AFTER_RECORDING_MS - RECORDING_POLL_MS);
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS);
+    setRecording(true);
+    await clock.advance(OPEN_AFTER_RECORDING_MS);
+    expect(streams).toEqual([]);
+
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams.length).toBe(1);
+    await injector.dispose();
+  });
+
+  test("sends 20 ms packets at most 100 ms ahead of real time", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(5_000, 100), { label: "tone" });
+    await clock.advance(500);
+    const stream = streams[0]!;
+    const before = stream.packets.length;
+    await clock.advance(1_000);
+    const sent = (stream.packets.length - before) * PACKET_MS;
+    expect(sent).toBeGreaterThanOrEqual(1_000 - PACKET_MS);
+    expect(sent).toBeLessThanOrEqual(1_000 + MAX_AHEAD_MS);
+    expect(stream.packets.every((packet) => packet.length === PACKET_BYTES)).toBe(true);
+    expect(stream.packets[0]!.readInt16LE(0)).toBe(50);
+    await injector.dispose();
+  });
+
+  test("never runs more than 100 ms ahead, also after a start or a resume", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(60_000, 100), { label: "tone" });
+    await clock.advance(0);
+    const stream = streams[0]!;
+    // The first burst at time zero fills the lead and stops there.
+    expect(stream.packets.length * PACKET_MS).toBe(MAX_AHEAD_MS);
+    let clockStart = 0;
+    let countStart = 0;
+    const expectLeadInLimit = () => {
+      const sentMs = (stream.packets.length - countStart) * PACKET_MS;
+      expect(sentMs - (clock.now - clockStart)).toBeLessThanOrEqual(MAX_AHEAD_MS);
+    };
+    for (let step = 0; step < 50; step++) {
+      await clock.advance(PACKET_MS / 2);
+      expectLeadInLimit();
+    }
+
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS * 2);
+    countStart = stream.packets.length;
+    setRecording(true);
+    // The next poll sees the recording and resumes, with a new pacing clock.
+    await clock.advance(RECORDING_POLL_MS);
+    clockStart = clock.now;
+    expect((stream.packets.length - countStart) * PACKET_MS).toBe(MAX_AHEAD_MS);
+    for (let step = 0; step < 50; step++) {
+      await clock.advance(PACKET_MS / 2);
+      expectLeadInLimit();
+    }
+    await injector.dispose();
+  });
+
+  test("writes nothing while no app records, and resumes on the same call", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(60_000, 100), { label: "tone" });
+    await clock.advance(1_000);
+    const stream = streams[0]!;
+
+    setRecording(false);
+    await clock.advance(500);
+    const paused = stream.packets.length;
+    const position = injector.status().source;
+    await clock.advance(5_000);
+    expect(stream.packets.length).toBe(paused);
+    // The source does not advance while nothing hears it.
+    expect(injector.status().source).toEqual(position);
+
+    setRecording(true);
+    // Resumes on the very next poll instead of waiting a second RECORDING_POLL_MS.
+    await clock.advance(RECORDING_POLL_MS);
+    expect(stream.packets.length).toBeGreaterThan(paused);
+    await clock.advance(1_000);
+    expect(stream.packets.length).toBeGreaterThan(paused + 30);
+    expect(streams.length).toBe(1);
+    expect(stream.ended).toBe(false);
+    await injector.dispose();
+  });
+
+  test("goes back to silence at the end of a file, and loops when asked", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(100, 100), { label: "once" });
+    await clock.advance(1_000);
+    const once = streams[0]!.packets;
+    expect(once.slice(0, 5).every((packet) => packet.readInt16LE(0) === 50)).toBe(true);
+    expect(isSilent(once.at(-1)!)).toBe(true);
+    expect(injector.status().source).toEqual({ kind: "silence" });
+
+    injector.play(constantPcm(100, 14), { label: "loop", loop: true });
+    const start = once.length;
+    await clock.advance(1_000);
+    expect(once.slice(start).every((packet) => packet.readInt16LE(0) === 7)).toBe(true);
+    expect(injector.status().source).toMatchObject({ kind: "pcm", label: "loop", loop: true });
+
+    injector.stop();
+    await clock.advance(200);
+    expect(isSilent(once.at(-1)!)).toBe(true);
+    expect(streams[0]!.ended).toBe(false);
+    await injector.dispose();
+  });
+
+  test("starts the stability window after the first positive read arrives", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let reads = 0;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async (signal) => {
+        reads++;
+        // Simulate a slow 1,200 ms first ADB read that returns true.
+        if (reads === 1) await clock.wait(1_200, signal);
+        return true;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    // First read finishes at t = 1,200 ms. A read at 1,450 ms is only 250 ms after confirmation.
+    await clock.advance(1_450);
+    expect(streams.length).toBe(0);
+    // Still under a full 1,000 ms after t = 1,200 ms.
+    await clock.advance(500); // t = 1,950 ms
+    expect(streams.length).toBe(0);
+    // At t = 2,200 ms (1,000 ms after first confirmation), the call opens.
+    await clock.advance(250);
+    expect(streams.length).toBe(1);
+    await injector.dispose();
+  });
+
+  test("restarts the stability window when a later poll stalls beyond RECORDING_STALE_MS", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let reads = 0;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async (signal) => {
+        reads++;
+        // Poll 1 confirms at t = 0. Poll 2 starts at 250 ms and stalls 850 ms until t = 1,100 ms
+        // (> RECORDING_STALE_MS since t = 0), so the unobserved gap must not satisfy the 1 s gate.
+        if (reads === 2) await clock.wait(850, signal);
+        return true;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(1_100);
+    expect(streams.length).toBe(0);
+    // Fresh stability window starts at t = 1,100 ms; still closed at t = 1,850 ms.
+    await clock.advance(750);
+    expect(streams.length).toBe(0);
+    // Opens at t = 2,100 ms (full 1,000 ms after the t = 1,100 ms confirmation).
+    await clock.advance(250);
+    expect(streams.length).toBe(1);
+    await injector.dispose();
+  });
+
+  test("finishes endpoint preparation before the stability window and requires fresh recording if stopped", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let recording = true;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => recording,
+      prepareStream: async (signal) => {
+        await clock.wait(2_000, signal);
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(1_000);
+    recording = false;
+    await clock.advance(2_000);
+    expect(streams.length).toBe(0);
+
+    recording = true;
+    await clock.advance(OPEN_AFTER_RECORDING_MS);
+    expect(streams.length).toBe(0);
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams.length).toBe(1);
+    await injector.dispose();
+  });
+
+  test("rechecks recording after a delayed openStream so no packets are sent while idle", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let recording = true;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: 0,
+      isRecording: async () => recording,
+      openStream: async (_format, signal) => {
+        await clock.wait(2_000, signal);
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(5_000, 100), { label: "tone" });
+    await clock.advance(1_000);
+    recording = false;
+    await clock.advance(2_000);
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.packets.length).toBe(0);
+    expect(injector.status().source).toMatchObject({ kind: "pcm", positionMs: 0 });
+
+    recording = true;
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams[0]!.packets.length).toBeGreaterThan(0);
+    await injector.dispose();
+  });
+
+  test("pauses writes after RECORDING_STALE_MS when polling fails with a healthy stream", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let mode: "recording" | "fail" = "recording";
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: 0,
+      isRecording: async () => {
+        if (mode === "fail") throw new Error("adb unavailable");
+        return true;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(60_000, 100), { label: "tone" });
+    await clock.advance(0);
+    const stream = streams[0]!;
+    mode = "fail";
+
+    await clock.advance(RECORDING_STALE_MS + 250);
+    const pausedCount = stream.packets.length;
+    const pausedSource = injector.status().source;
+    // Stay failing for 3 more seconds: no extra packets and no source advancement.
+    await clock.advance(3_000);
+    expect(stream.packets.length).toBe(pausedCount);
+    expect(injector.status().source).toEqual(pausedSource);
+    expect(streams.length).toBe(1);
+    expect(stream.ended).toBe(false);
+
+    // Once polling succeeds again, writes resume on the same open stream.
+    mode = "recording";
+    await clock.advance(RECORDING_POLL_MS);
+    expect(stream.packets.length).toBeGreaterThan(pausedCount);
+    expect(streams.length).toBe(1);
+    await injector.dispose();
+  });
+
+  test("pauses writes after RECORDING_STALE_MS while a slow recording poll is stalled", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let pollCount = 0;
+    let releaseStall: ((value: boolean) => void) | null = null;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: 0,
+      isRecording: async () => {
+        pollCount++;
+        if (pollCount === 2) {
+          return await new Promise<boolean>((resolve) => {
+            releaseStall = resolve;
+          });
+        }
+        return true;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(60_000, 100), { label: "tone" });
+    await clock.advance(RECORDING_POLL_MS);
+    expect(releaseStall).not.toBeNull();
+
+    // Advance past the staleness deadline while the second poll is still pending.
+    await clock.advance(RECORDING_STALE_MS);
+    const pausedCount = streams[0]!.packets.length;
+    await clock.advance(2_000);
+    expect(streams[0]!.packets.length).toBe(pausedCount);
+
+    releaseStall!(true);
+    await clock.advance(100);
+    expect(streams[0]!.packets.length).toBeGreaterThan(pausedCount);
+    await injector.dispose();
+  });
+
+  test("reopens the call when stream.done resolves unexpectedly while paused", async () => {
+    const { clock, injector, streams, resets, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(1_000, 100), { label: "tone", loop: true });
+    await clock.advance(200);
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS * 2);
+
+    streams[0]!.closeCleanly();
+    await clock.advance(RECORDING_POLL_MS * 2);
+    expect(resets()).toBe(1);
+    expect(injector.status().stream).toBe("waiting");
+
+    setRecording(true);
+    await clock.advance(RECORDING_POLL_MS);
+    expect(streams.length).toBe(2);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("recovers when stream.write throws without deadlocking on the recording watcher", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let resets = 0;
+    let writes = 0;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      isRecording: async () => true,
+      openAfterRecordingMs: 0,
+      openStream: async () => {
+        const stream = fakeStream();
+        if (streams.length === 0) {
+          stream.write = async () => {
+            writes++;
+            if (writes > 1) throw new Error("write broken pipe");
+          };
+        }
+        streams.push(stream);
+        return stream;
+      },
+      resetStream: () => {
+        resets++;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone", loop: true });
+    await clock.advance(1_000);
+    expect(resets).toBe(1);
+    expect(streams.length).toBe(2);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("opens a new call after a failure while an app records", async () => {
+    const { clock, injector, streams, logs, resets, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(500);
+    streams[0]!.fail(new Error("injectAudio: grpc-status 14"));
+    await clock.advance(1_000);
+    expect(resets()).toBe(1);
+    expect(logs).toEqual(["emulator-5554: injectAudio: grpc-status 14"]);
+    expect(streams.length).toBe(2);
+    expect(injector.status()).toMatchObject({ stream: "streaming", lastError: null });
+    await injector.dispose();
+  });
+
+  test("dispose ends the call and refuses more audio", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(500);
+    await injector.dispose();
+    expect(streams[0]!.ended).toBe(true);
+    expect(injector.status().stream).toBe("idle");
+    expect(() => injector.play(constantPcm(100, 1), { label: "late" })).toThrow("disposed");
+  });
+
+  test("dispose cancels a call whose write waits for a drain that never comes", async () => {
+    const clock = new FakeClock();
+    let writes = 0;
+    let cancelled = false;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      isRecording: async () => true,
+      openAfterRecordingMs: 0,
+      // An emulator that accepts the call but stops reading: the second write never drains.
+      openStream: async (_format, signal) => {
+        const aborted = new Promise<never>((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              cancelled = true;
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        });
+        aborted.catch(() => {});
+        return {
+          done: aborted,
+          write: async () => {
+            writes++;
+            if (writes > 1) await aborted;
+          },
+          end: () => aborted,
+        };
+      },
+      log: () => {},
+    });
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(100);
+    expect(writes).toBe(2);
+    let disposed = false;
+    const disposing = injector.dispose().then(() => {
+      disposed = true;
+    });
+    await clock.advance(999);
+    expect(disposed).toBe(false);
+    expect(cancelled).toBe(false);
+    await clock.advance(1);
+    await disposing;
+    expect(cancelled).toBe(true);
+    expect(injector.status().stream).toBe("idle");
+  });
+
+  test("rejects empty or sub-frame audio", () => {
+    const { injector } = setup();
+    expect(() => injector.play(Buffer.alloc(0), { label: "empty" })).toThrow("no samples");
+    expect(() => injector.play(Buffer.alloc(1), { label: "half-sample", loop: true })).toThrow(
+      "no samples",
+    );
+  });
+
+  test("attenuateMonoPcmForEmulator halves samples without mutating input", () => {
+    const input = Buffer.alloc(13); // 6 whole samples + 1 trailing byte
+    const values = [32_767, -32_768, 100, -100, 1, -1];
+    values.forEach((value, index) => input.writeInt16LE(value, index * 2));
+    input[12] = 0x7f;
+
+    const scaled = attenuateMonoPcmForEmulator(input);
+    expect(scaled.length).toBe(12);
+    const out: number[] = [];
+    for (let offset = 0; offset < scaled.length; offset += 2) out.push(scaled.readInt16LE(offset));
+    expect(out).toEqual([16_383, -16_384, 50, -50, 0, 0]);
+    // Input buffer stays untouched.
+    expect(input.readInt16LE(0)).toBe(32_767);
+    expect(input.readInt16LE(2)).toBe(-32_768);
+  });
+});
+
+describe("MicInjectors", () => {
+  test("keeps one injector per serial and reports idle without creating one", async () => {
+    const created: string[] = [];
+    const injectors = new MicInjectors((serial) => {
+      created.push(serial);
+      return new MicInjector(serial, { openStream: async () => fakeStream() });
+    });
+    expect(injectors.status("emulator-5554")).toMatchObject({ stream: "idle" });
+    expect(created).toEqual([]);
+    expect(injectors.get("emulator-5554")).toBe(injectors.get("emulator-5554"));
+    injectors.get("emulator-5556");
+    expect(created).toEqual(["emulator-5554", "emulator-5556"]);
+    await injectors.disposeAll();
+  });
+});
