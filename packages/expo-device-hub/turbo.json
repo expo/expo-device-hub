@@ -2,8 +2,12 @@
   "$schema": "https://turbo.build/schema.json",
   "extends": ["//"],
   "tasks": {
-    "build": {
-      "outputs": ["dist/**", "vendor/**"]
+    "test": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/serve-emu/packages/serve-emu/src/webrtc-publisher.ts",
+        "$TURBO_ROOT$/packages/@expo/hub-client/src/webrtc-audio.ts"
+      ]
     }
   }
 }

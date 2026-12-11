@@ -3,42 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { clampAudioVolume, readStoredAudioVolume, writeStoredAudioVolume } from "./webrtc-audio";
 
 const ANALYSER_FFT_SIZE = 256;
-const SOUND_POLL_INTERVAL_MS = 120;
+const SOUND_POLL_MS = 120;
 const SOUND_RMS_THRESHOLD = 0.01;
 const SOUND_HOLD_MS = 350;
-
-export interface AudioContextLike {
-  state: AudioContextState | string;
-  destination: unknown;
-  createMediaStreamSource: (stream: MediaStream) => {
-    connect(d: unknown): void;
-    disconnect(): void;
-  };
-  createAnalyser: () => {
-    fftSize: number;
-    getFloatTimeDomainData?: (array: Float32Array<ArrayBuffer>) => void;
-    getByteTimeDomainData?: (array: Uint8Array<ArrayBuffer>) => void;
-    disconnect(): void;
-  };
-  createGain: () => {
-    gain: { value: number };
-    connect(d: unknown): void;
-    disconnect(d?: unknown): void;
-  };
-  resume?: () => Promise<void>;
-  close?: () => Promise<void>;
-  addEventListener?: (type: string, listener: () => void) => void;
-  removeEventListener?: (type: string, listener: () => void) => void;
-}
-
-export interface AudioElementLike {
-  muted: boolean;
-  volume: number;
-  srcObject: MediaProvider | null;
-  setAttribute?: (name: string, value: string) => void;
-  play?: () => Promise<void> | void;
-  pause?: () => void;
-}
 
 export interface UseDeviceAudioOptions {
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
@@ -57,111 +24,75 @@ export interface DeviceAudioState {
   volumeSupported: boolean;
 }
 
-type AudioPipeline = {
+export type AudioContextLike = Pick<
+  AudioContext,
+  "state" | "destination" | "createMediaStreamSource" | "createAnalyser" | "createGain"
+> &
+  Partial<Pick<AudioContext, "resume" | "close" | "addEventListener" | "removeEventListener">>;
+
+export type AudioElementLike = Pick<HTMLAudioElement, "muted" | "volume" | "srcObject"> &
+  Partial<Pick<HTMLAudioElement, "setAttribute" | "play" | "pause">>;
+
+type Pipeline = {
   track: MediaStreamTrack;
   sink: AudioElementLike | null;
   webAudio: {
     ctx: AudioContextLike;
-    source: ReturnType<AudioContextLike["createMediaStreamSource"]>;
-    analyser: ReturnType<AudioContextLike["createAnalyser"]>;
-    gain: ReturnType<AudioContextLike["createGain"]>;
+    source: AudioNode;
+    analyser: AnalyserNode;
+    gain: GainNode;
     gainConnected: boolean;
   } | null;
   volumeSupported: boolean;
 };
 
-type TrackAudioState = {
+type TrackState = {
   track: MediaStreamTrack | null;
   muted: boolean;
   playingSound: boolean;
   volumeSupported: boolean;
 };
 
-function safely(fn: () => unknown): void {
+const safely = (fn: () => unknown) => {
   try {
-    const result = fn();
-    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      void Promise.resolve(result).catch(() => {});
-    }
+    const r = fn();
+    if (r && typeof (r as PromiseLike<unknown>).then === "function")
+      void Promise.resolve(r).catch(() => {});
   } catch {}
-}
+};
 
-/** Compute RMS amplitude in `[0, 1]` from an `AnalyserNode` (float or byte fallback). */
-function readAnalyserRms(
-  analyser: ReturnType<AudioContextLike["createAnalyser"]>,
-  floats: Float32Array<ArrayBuffer>,
-  bytes: Uint8Array<ArrayBuffer>,
-): number {
-  let sum = 0;
-  if (typeof analyser.getFloatTimeDomainData === "function") {
-    analyser.getFloatTimeDomainData(floats);
-    for (let i = 0; i < floats.length; i++) sum += floats[i]! * floats[i]!;
-    return floats.length > 0 ? Math.sqrt(sum / floats.length) : 0;
-  }
-  if (typeof analyser.getByteTimeDomainData === "function") {
-    analyser.getByteTimeDomainData(bytes);
-    for (let i = 0; i < bytes.length; i++) {
-      const s = (bytes[i]! - 128) / 128;
-      sum += s * s;
-    }
-    return bytes.length > 0 ? Math.sqrt(sum / bytes.length) : 0;
-  }
-  return 0;
-}
-
-function tryOrNull<T>(fn: () => T | null | undefined): T | null {
+const tryOrNull = <T>(fn: () => T | null | undefined): T | null => {
   try {
     return fn() ?? null;
   } catch {
     return null;
   }
-}
+};
 
-function defaultCreateAudioContext(): AudioContextLike | null {
-  const Ctor =
-    typeof AudioContext !== "undefined"
-      ? AudioContext
-      : (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  return tryOrNull(() =>
-    typeof Ctor === "function" ? (new Ctor() as unknown as AudioContextLike) : null,
-  );
-}
-
-function defaultCreateAudioElement(): AudioElementLike | null {
-  return tryOrNull(() => {
-    const el = typeof document !== "undefined" ? document.createElement?.("audio") : null;
-    el?.setAttribute("playsinline", "");
-    return el;
-  });
-}
-
-function defaultCreateMediaStream(track: MediaStreamTrack): MediaStream | null {
-  return tryOrNull(() => (typeof MediaStream !== "undefined" ? new MediaStream([track]) : null));
-}
-
-function probeElementVolumeWritable(el: AudioElementLike): boolean {
-  return (
-    tryOrNull(() => {
-      const prev = el.volume;
-      const probe = prev === 0.5 ? 0.25 : 0.5;
-      el.volume = probe;
-      const writable = Math.abs(el.volume - probe) < 0.05;
-      el.volume = prev;
-      return writable;
-    }) ?? false
-  );
-}
-
-function createPipeline(activeTrack: MediaStreamTrack, opts: UseDeviceAudioOptions): AudioPipeline {
-  const stream = (opts.createMediaStream ?? defaultCreateMediaStream)(activeTrack);
-  const sink = (opts.createAudioElement ?? defaultCreateAudioElement)();
+function createPipeline(track: MediaStreamTrack, opts: UseDeviceAudioOptions): Pipeline {
+  const stream =
+    opts.createMediaStream?.(track) ??
+    tryOrNull(() => (typeof MediaStream !== "undefined" ? new MediaStream([track]) : null));
+  const sink =
+    opts.createAudioElement?.() ??
+    tryOrNull(() => (typeof document !== "undefined" ? document.createElement?.("audio") : null));
   if (sink) {
     sink.muted = true;
     sink.setAttribute?.("playsinline", "");
     sink.srcObject = stream;
   }
-  let webAudio: AudioPipeline["webAudio"] = null;
-  const ctx = stream ? (opts.createAudioContext ?? defaultCreateAudioContext)() : null;
+  let webAudio: Pipeline["webAudio"] = null;
+  const ctx = !stream
+    ? null
+    : opts.createAudioContext
+      ? opts.createAudioContext()
+      : tryOrNull(() => {
+          const Ctor =
+            typeof AudioContext !== "undefined"
+              ? AudioContext
+              : (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          return typeof Ctor === "function" ? (new Ctor() as unknown as AudioContextLike) : null;
+        });
   if (stream && ctx) {
     try {
       const source = ctx.createMediaStreamSource(stream);
@@ -178,30 +109,38 @@ function createPipeline(activeTrack: MediaStreamTrack, opts: UseDeviceAudioOptio
     }
   }
   const volumeSupported =
-    webAudio !== null ? true : sink ? probeElementVolumeWritable(sink) : false;
-  return { track: activeTrack, sink, webAudio, volumeSupported };
+    webAudio !== null ||
+    (sink !== null &&
+      (tryOrNull(() => {
+        const prev = sink.volume;
+        const probe = prev === 0.5 ? 0.25 : 0.5;
+        sink.volume = probe;
+        const ok = Math.abs(sink.volume - probe) < 0.05;
+        sink.volume = prev;
+        return ok;
+      }) ??
+        false));
+  return { track, sink, webAudio, volumeSupported };
 }
 
-function teardownPipeline(pipeline: AudioPipeline | null): void {
-  if (!pipeline) return;
-  if (pipeline.webAudio) {
-    const { ctx, source, analyser, gain } = pipeline.webAudio;
-    safely(() => ((gain.gain.value = 0), source.disconnect()));
-    safely(() => analyser.disconnect());
-    safely(() => gain.disconnect());
+function teardownPipeline(p: Pipeline | null): void {
+  if (!p) return;
+  if (p.webAudio) {
+    const { ctx, source, analyser, gain } = p.webAudio;
+    safely(
+      () => ((gain.gain.value = 0), source.disconnect(), analyser.disconnect(), gain.disconnect()),
+    );
     if (ctx.state !== "closed") safely(() => ctx.close?.());
   }
-  const sink = pipeline.sink;
-  if (sink) safely(() => ((sink.muted = true), sink.pause?.(), (sink.srcObject = null)));
+  if (p.sink) safely(() => ((p.sink!.muted = true), p.sink!.pause?.(), (p.sink!.srcObject = null)));
 }
 
 // @ref LLP 0032#browser-playback — default muted, click-to-unmute in gesture, GainNode volume, AnalyserNode activity meter
 /**
- * Manages browser playback, volume persistence, and muted sound-activity detection
- * for one WebRTC device audio track. Uses a Web Audio `GainNode` so volume works on
- * Safari including iOS Safari (where `HTMLMediaElement.volume` is read-only), plus a
- * permanently muted hidden `<audio>` sink so Chromium pulls remote WebRTC tracks into
- * the Web Audio graph without emitting sound before a viewer click.
+ * Manages WebRTC device audio playback, remembered volume, and muted sound-activity detection.
+ * Uses Web Audio `GainNode` so volume works in Safari including iOS Safari (`HTMLMediaElement.volume`
+ * is read-only; note iOS Safari may obey the hardware ringer/silent switch for Web Audio), plus a
+ * permanently muted hidden `<audio>` sink so Chromium pulls remote WebRTC tracks without playing sound.
  */
 export function useDeviceAudio(
   track: MediaStreamTrack | null | undefined,
@@ -210,7 +149,7 @@ export function useDeviceAudio(
   const [endedTrack, setEndedTrack] = useState<MediaStreamTrack | null>(null);
   const liveTrack = track && track.readyState !== "ended" && track !== endedTrack ? track : null;
   const [volume, setVolumeState] = useState(() => readStoredAudioVolume(options.storage));
-  const [trackState, setTrackState] = useState<TrackAudioState>({
+  const [state, setState] = useState<TrackState>({
     track: null,
     muted: true,
     playingSound: false,
@@ -218,74 +157,62 @@ export function useDeviceAudio(
   });
 
   // Every new track / preview starts muted synchronously on render.
-  const sameTrack = liveTrack !== null && trackState.track === liveTrack;
-  const muted = sameTrack ? trackState.muted : true;
-  const playingSound = sameTrack && muted ? trackState.playingSound : false;
-  const volumeSupported = sameTrack ? trackState.volumeSupported : true;
+  const same = liveTrack !== null && state.track === liveTrack;
+  const muted = same ? state.muted : true;
+  const playingSound = same && muted ? state.playingSound : false;
+  const volumeSupported = same ? state.volumeSupported : true;
 
   const volumeRef = useRef(volume);
   volumeRef.current = volume;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
-  const pipelineRef = useRef<AudioPipeline | null>(null);
+  const pipelineRef = useRef<Pipeline | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  const patchTrackState = useCallback(
-    (activeTrack: MediaStreamTrack, patch: Partial<Omit<TrackAudioState, "track">>) => {
-      setTrackState((prev) =>
-        prev.track === activeTrack
-          ? { ...prev, ...patch }
-          : {
-              track: activeTrack,
-              muted: true,
-              playingSound: false,
-              volumeSupported: true,
-              ...patch,
-            },
-      );
-    },
+  const patch = useCallback(
+    (t: MediaStreamTrack, next: Partial<Omit<TrackState, "track">>) =>
+      setState((prev) =>
+        prev.track === t
+          ? { ...prev, ...next }
+          : { track: t, muted: true, playingSound: false, volumeSupported: true, ...next },
+      ),
     [],
   );
 
-  const ensurePipeline = useCallback((activeTrack: MediaStreamTrack, retryWebAudio = false) => {
-    const existing = pipelineRef.current;
-    if (existing && existing.track === activeTrack && (!retryWebAudio || existing.webAudio)) {
-      return existing;
-    }
-    teardownPipeline(existing);
-    return (pipelineRef.current = createPipeline(activeTrack, optionsRef.current));
+  const ensurePipeline = useCallback((t: MediaStreamTrack, retryWebAudio = false) => {
+    const cur = pipelineRef.current;
+    if (cur && cur.track === t && (!retryWebAudio || cur.webAudio)) return cur;
+    teardownPipeline(cur);
+    return (pipelineRef.current = createPipeline(t, optionsRef.current));
   }, []);
 
   useEffect(() => {
-    if (!liveTrack) {
-      teardownPipeline(pipelineRef.current);
-      pipelineRef.current = null;
-      return;
-    }
-    const onTrackEnded = () => setEndedTrack(liveTrack);
-    liveTrack.addEventListener?.("ended", onTrackEnded, { once: true });
+    if (!liveTrack)
+      return (teardownPipeline(pipelineRef.current), void (pipelineRef.current = null));
+    const onEnded = () => setEndedTrack(liveTrack);
+    liveTrack.addEventListener?.("ended", onEnded, { once: true });
     const pipeline = ensurePipeline(liveTrack);
-    patchTrackState(liveTrack, { volumeSupported: pipeline.volumeSupported });
-    if (pipeline.webAudio && pipeline.sink) {
-      pipeline.sink.muted = true;
-      safely(() => pipeline.sink!.play?.());
-    }
+    patch(liveTrack, { volumeSupported: pipeline.volumeSupported });
+    if (pipeline.webAudio && pipeline.sink)
+      safely(() => ((pipeline.sink!.muted = true), pipeline.sink!.play?.()));
     return () => {
-      liveTrack.removeEventListener?.("ended", onTrackEnded);
-      const current = pipelineRef.current;
-      if (current?.track === liveTrack) {
+      liveTrack.removeEventListener?.("ended", onEnded);
+      const cur = pipelineRef.current;
+      if (cur?.track === liveTrack) {
         pipelineRef.current = null;
-        teardownPipeline(current);
+        teardownPipeline(cur);
       }
-      if (current !== pipeline) teardownPipeline(pipeline);
+      if (cur !== pipeline) teardownPipeline(pipeline);
     };
-  }, [liveTrack, ensurePipeline, patchTrackState]);
+  }, [liveTrack, ensurePipeline, patch]);
 
   useEffect(() => {
-    if (!liveTrack || !muted) return;
-    const webAudio = pipelineRef.current?.track === liveTrack ? pipelineRef.current.webAudio : null;
-    if (!webAudio) return;
+    const webAudio =
+      liveTrack && muted && pipelineRef.current?.track === liveTrack
+        ? pipelineRef.current.webAudio
+        : null;
+    if (!liveTrack || !webAudio) return;
 
     const { ctx, analyser } = webAudio;
     const floats = new Float32Array(new ArrayBuffer(ANALYSER_FFT_SIZE * 4));
@@ -297,19 +224,41 @@ export function useDeviceAudio(
     const report = (playing: boolean) => {
       if (disposed || playing === lastReported) return;
       lastReported = playing;
-      patchTrackState(liveTrack, { playingSound: playing });
+      patch(liveTrack, { playingSound: playing });
     };
+    const detachUnlock = () => {
+      window.removeEventListener?.("pointerdown", unlockForMeter, true);
+      window.removeEventListener?.("keydown", unlockForMeter, true);
+    };
+    // Any page gesture safely unlocks a suspended AudioContext for the muted level meter;
+    // GainNode stays disconnected from destination so no sound can play until mute is clicked.
+    const unlockForMeter = () =>
+      disposed || ctx.state === "running" ? detachUnlock() : safely(() => ctx.resume?.());
+    if (ctx.state !== "running" && typeof window !== "undefined") {
+      window.addEventListener?.("pointerdown", unlockForMeter, { capture: true, passive: true });
+      window.addEventListener?.("keydown", unlockForMeter, { capture: true, passive: true });
+    }
     const sample = () => {
       if (disposed) return;
-      if (ctx.state !== "running" || (typeof document !== "undefined" && document.hidden)) {
+      if (ctx.state === "running" && typeof window !== "undefined") detachUnlock();
+      if (ctx.state !== "running" || (typeof document !== "undefined" && document.hidden))
         return report(false);
-      }
       let rms = 0;
       try {
-        rms = readAnalyserRms(analyser, floats, bytes);
-      } catch {
-        return report(false);
-      }
+        let sum = 0;
+        if (typeof analyser.getFloatTimeDomainData === "function") {
+          analyser.getFloatTimeDomainData(floats);
+          for (let i = 0; i < floats.length; i++) sum += floats[i]! * floats[i]!;
+          rms = Math.sqrt(sum / floats.length);
+        } else if (typeof analyser.getByteTimeDomainData === "function") {
+          analyser.getByteTimeDomainData(bytes);
+          for (let i = 0; i < bytes.length; i++) {
+            const s = (bytes[i]! - 128) / 128;
+            sum += s * s;
+          }
+          rms = Math.sqrt(sum / bytes.length);
+        }
+      } catch {}
       const now = Date.now();
       if (rms >= SOUND_RMS_THRESHOLD) {
         lastSoundAt = now;
@@ -320,63 +269,58 @@ export function useDeviceAudio(
     };
 
     ctx.addEventListener?.("statechange", sample);
-    const interval = setInterval(sample, SOUND_POLL_INTERVAL_MS);
+    const interval = setInterval(sample, SOUND_POLL_MS);
     sample();
     return () => {
       disposed = true;
+      if (typeof window !== "undefined") detachUnlock();
       clearInterval(interval);
       ctx.removeEventListener?.("statechange", sample);
     };
-  }, [liveTrack, muted, patchTrackState]);
+  }, [liveTrack, muted, patch]);
 
   const toggleMute = useCallback(() => {
     if (!liveTrack) return;
-    const pipeline = ensurePipeline(liveTrack, mutedRef.current);
+    const p = ensurePipeline(liveTrack, mutedRef.current);
     const nextMuted = !mutedRef.current;
-    if (pipeline.webAudio) {
-      const { ctx, gain } = pipeline.webAudio;
+    if (p.webAudio) {
+      const { ctx, gain } = p.webAudio;
       if (!nextMuted) {
-        if (pipeline.sink) {
-          pipeline.sink.muted = true;
-          safely(() => pipeline.sink!.play?.());
-        }
+        if (p.sink) safely(() => ((p.sink!.muted = true), p.sink!.play?.()));
         gain.gain.value = volumeRef.current;
-        if (!pipeline.webAudio.gainConnected) {
-          safely(() => {
-            gain.connect(ctx.destination);
-            pipeline.webAudio!.gainConnected = true;
-          });
+        if (!p.webAudio.gainConnected) {
+          safely(() => (gain.connect(ctx.destination), (p.webAudio!.gainConnected = true)));
         }
         safely(() => ctx.resume?.());
       } else {
         gain.gain.value = 0;
-        if (pipeline.webAudio.gainConnected) {
+        if (p.webAudio.gainConnected) {
           safely(() => gain.disconnect(ctx.destination));
-          pipeline.webAudio.gainConnected = false;
+          p.webAudio.gainConnected = false;
         }
       }
-    } else if (pipeline.sink) {
-      if (!nextMuted) safely(() => (pipeline.sink!.volume = volumeRef.current));
-      pipeline.sink.muted = nextMuted;
-      if (!nextMuted) safely(() => pipeline.sink!.play?.());
+    } else if (p.sink) {
+      if (!nextMuted) safely(() => (p.sink!.volume = volumeRef.current));
+      p.sink.muted = nextMuted;
+      if (!nextMuted) safely(() => p.sink!.play?.());
     }
     mutedRef.current = nextMuted;
-    patchTrackState(liveTrack, {
+    patch(liveTrack, {
       muted: nextMuted,
       ...(nextMuted ? {} : { playingSound: false }),
-      volumeSupported: pipeline.volumeSupported,
+      volumeSupported: p.volumeSupported,
     });
-  }, [liveTrack, ensurePipeline, patchTrackState]);
+  }, [liveTrack, ensurePipeline, patch]);
 
   const setVolume = useCallback((next: number) => {
     const clamped = clampAudioVolume(next);
     volumeRef.current = clamped;
     setVolumeState(clamped);
     writeStoredAudioVolume(clamped, optionsRef.current.storage);
-    const pipeline = pipelineRef.current;
-    if (!pipeline || mutedRef.current) return;
-    if (pipeline.webAudio) pipeline.webAudio.gain.gain.value = clamped;
-    else if (pipeline.sink) safely(() => (pipeline.sink!.volume = clamped));
+    const p = pipelineRef.current;
+    if (!p || mutedRef.current) return;
+    if (p.webAudio) p.webAudio.gain.gain.value = clamped;
+    else if (p.sink) safely(() => (p.sink!.volume = clamped));
   }, []);
 
   return {

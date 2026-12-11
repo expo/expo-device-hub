@@ -73,3 +73,4 @@ export {
   type DeviceAudioState,
   type UseDeviceAudioOptions,
 } from "./useDeviceAudio";
+export { answerAcceptsAudio } from "./webrtc-audio";

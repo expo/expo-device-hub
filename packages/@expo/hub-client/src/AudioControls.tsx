@@ -4,17 +4,16 @@ import { type DeviceAudioState } from "./useDeviceAudio";
 
 export interface AudioControlsProps {
   audio: DeviceAudioState;
+  /** `"below-frame"` anchors outside the clipped screen below PhoneFrame; `"overlay"` pins inside standalone surfaces. */
+  placement?: "overlay" | "below-frame";
 }
 
-const CONTAINER_STYLE: CSSProperties = {
+const BASE_STYLE: CSSProperties = {
   position: "absolute",
-  right: 14,
-  bottom: 14,
   zIndex: 10,
   display: "flex",
   alignItems: "center",
   gap: 6,
-  height: 32,
   padding: "0 10px 0 4px",
   borderRadius: "var(--expo-radius-full, 9999px)",
   backgroundColor: "var(--expo-theme-background-element, Canvas)",
@@ -28,7 +27,6 @@ const CONTAINER_STYLE: CSSProperties = {
   transition: "border-color var(--hub-motion-base, 150ms) ease",
 };
 
-// `hub-pressable` owns background-color, box-shadow, transform, transition, and outline.
 const MUTE_BUTTON_STYLE = {
   display: "inline-flex",
   alignItems: "center",
@@ -46,80 +44,36 @@ const MUTE_BUTTON_STYLE = {
   "--hub-pressable-bg-hover": "var(--expo-theme-background-hover, ButtonFace)",
 } as CSSProperties;
 
-const SLIDER_STYLE: CSSProperties = {
-  width: 72,
-  height: 16,
-  margin: 0,
-  cursor: "pointer",
-  accentColor: "var(--expo-theme-icon-info, Highlight)",
+const stop = (event: SyntheticEvent) => event.stopPropagation();
+const STOP_EVENTS = {
+  onPointerDown: stop,
+  onPointerMove: stop,
+  onPointerUp: stop,
+  onClick: stop,
+  onKeyDown: stop,
+  onKeyUp: stop,
+  onWheel: stop,
 };
-
-const ACTIVITY_DOT_STYLE: CSSProperties = {
-  position: "absolute",
-  top: 2,
-  right: 2,
-  width: 6,
-  height: 6,
-  borderRadius: "var(--expo-radius-full, 9999px)",
-  backgroundColor: "var(--expo-theme-icon-info, Highlight)",
-  pointerEvents: "none",
-};
-
-const ACTIVE_CONTAINER_STYLE: CSSProperties = {
-  ...CONTAINER_STYLE,
-  borderColor: "var(--expo-theme-border-info, Highlight)",
-};
-const ACTIVE_BUTTON_STYLE = {
-  ...MUTE_BUTTON_STYLE,
-  color: "var(--expo-theme-icon-info, Highlight)",
-} as CSSProperties;
-
-function stopOverlayEvent(event: SyntheticEvent): void {
-  event.stopPropagation();
-}
-
-function SpeakerIcon({ muted, volume }: { muted: boolean; volume: number }) {
-  return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-      {muted || volume === 0 ? (
-        <path d="M22 9l-6 6M16 9l6 6" />
-      ) : (
-        <>
-          {volume > 0 && <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />}
-          {volume >= 0.5 && <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />}
-        </>
-      )}
-    </svg>
-  );
-}
 
 // @ref LLP 0032#browser-playback — mute button, volume slider, and muted sound-activity indicator on the device view
-/**
- * Floating audio overlay rendered on the device view while WebRTC audio is available.
- * Always starts muted; clicking the mute button unmutes in that gesture.
- */
-export function AudioControls({ audio }: AudioControlsProps) {
+export function AudioControls({ audio, placement = "overlay" }: AudioControlsProps) {
   if (!audio.available) return null;
 
   const { muted, volume, playingSound, toggleMute, setVolume, volumeSupported } = audio;
-  const volumePercent = Math.round(volume * 100);
-  const showPlayingIndicator = muted && playingSound;
-  const muteLabel = showPlayingIndicator
+  const pct = Math.round(volume * 100);
+  const active = muted && playingSound;
+  const label = active
     ? "Unmute device audio (device is playing sound)"
     : muted
       ? "Unmute device audio"
       : "Mute device audio";
+  const containerStyle: CSSProperties = {
+    ...BASE_STYLE,
+    ...(placement === "below-frame"
+      ? { top: "calc(100% + 2px)", left: "50%", transform: "translateX(-50%)", height: 28 }
+      : { right: 14, bottom: 14, height: 32 }),
+    ...(active ? { borderColor: "var(--expo-theme-border-info, Highlight)" } : {}),
+  };
 
   return (
     <div
@@ -127,33 +81,60 @@ export function AudioControls({ audio }: AudioControlsProps) {
       aria-label="Device audio controls"
       data-testid="device-audio-controls"
       data-audio-controls="true"
+      data-audio-placement={placement}
       data-audio-muted={muted ? "true" : "false"}
-      data-audio-playing={showPlayingIndicator ? "true" : "false"}
-      style={showPlayingIndicator ? ACTIVE_CONTAINER_STYLE : CONTAINER_STYLE}
-      onPointerDown={stopOverlayEvent}
-      onPointerMove={stopOverlayEvent}
-      onPointerUp={stopOverlayEvent}
-      onClick={stopOverlayEvent}
-      onKeyDown={stopOverlayEvent}
-      onKeyUp={stopOverlayEvent}
-      onWheel={stopOverlayEvent}
+      data-audio-playing={active ? "true" : "false"}
+      style={containerStyle}
+      {...STOP_EVENTS}
     >
       <button
         type="button"
         className="hub-pressable"
-        aria-label={muteLabel}
-        aria-pressed={!muted}
-        title={muteLabel}
+        aria-label={label}
+        title={label}
         data-testid="device-audio-mute-button"
-        style={showPlayingIndicator ? ACTIVE_BUTTON_STYLE : MUTE_BUTTON_STYLE}
+        style={
+          active
+            ? { ...MUTE_BUTTON_STYLE, color: "var(--expo-theme-icon-info, Highlight)" }
+            : MUTE_BUTTON_STYLE
+        }
         onClick={toggleMute}
       >
-        <SpeakerIcon muted={muted} volume={volume} />
-        {showPlayingIndicator && (
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+          {muted || volume === 0 ? (
+            <path d="M22 9l-6 6M16 9l6 6" />
+          ) : (
+            <>
+              {volume > 0 && <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />}
+              {volume >= 0.5 && <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />}
+            </>
+          )}
+        </svg>
+        {active && (
           <span
             data-testid="device-audio-playing-indicator"
             aria-hidden="true"
-            style={ACTIVITY_DOT_STYLE}
+            style={{
+              position: "absolute",
+              top: 2,
+              right: 2,
+              width: 6,
+              height: 6,
+              borderRadius: "var(--expo-radius-full, 9999px)",
+              backgroundColor: "var(--expo-theme-icon-info, Highlight)",
+              pointerEvents: "none",
+            }}
           />
         )}
       </button>
@@ -165,17 +146,19 @@ export function AudioControls({ audio }: AudioControlsProps) {
         value={volume}
         disabled={!volumeSupported}
         aria-label="Device audio volume"
-        aria-valuetext={`${volumePercent}%`}
+        aria-valuetext={`${pct}%`}
         title={
-          volumeSupported
-            ? `Volume ${volumePercent}%`
-            : "Volume adjustment is not supported in this browser"
+          volumeSupported ? `Volume ${pct}%` : "Volume adjustment is not supported in this browser"
         }
         data-testid="device-audio-volume-slider"
-        style={SLIDER_STYLE}
-        onChange={(event) => {
-          setVolume(Number(event.target.value));
+        style={{
+          width: 72,
+          height: 16,
+          margin: 0,
+          cursor: "pointer",
+          accentColor: "var(--expo-theme-icon-info, Highlight)",
         }}
+        onChange={(event) => setVolume(Number(event.target.value))}
       />
     </div>
   );

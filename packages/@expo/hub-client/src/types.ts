@@ -1315,6 +1315,8 @@ export interface DeviceScreenProps {
   borderRadius?: CSSProperties["borderRadius"];
   /** Apply the iOS `corner-shape: squircle`. */
   squircle?: boolean;
+  /** Set false when the enclosing frame owns `useDeviceAudio` and `AudioControls`. */
+  showAudioControls?: boolean;
 }
 
 /** The built-in screen also accepts the inputs returned by useDeviceScreenClient. */

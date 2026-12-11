@@ -103,6 +103,7 @@ export function DeviceScreen({
   agentInteraction,
   onCopy,
   preserveKeyboardFocus = false,
+  showAudioControls = true,
 }: DeviceScreenInputProps) {
   const {
     videoKind,
@@ -117,7 +118,7 @@ export function DeviceScreen({
   } = client;
   const canMulti = !!sendMultiTouch;
   // @ref LLP 0032#browser-playback — keep <video> muted for autoplay; play WebRTC audio via useDeviceAudio
-  const audio = useDeviceAudio(videoKind === "video" ? audioTrack : null);
+  const audio = useDeviceAudio(showAudioControls && videoKind === "video" ? audioTrack : null);
 
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const scrollSenderRef = useRef<ReturnType<typeof createFrameScrollSender> | null>(null);
@@ -472,7 +473,7 @@ export function DeviceScreen({
       )}
 
       <AgentInteractionIndicator interaction={agentInteraction} />
-      <AudioControls audio={audio} />
+      {showAudioControls && <AudioControls audio={audio} />}
     </div>
   );
 }

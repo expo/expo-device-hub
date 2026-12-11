@@ -13,35 +13,39 @@ type MediaDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive";
  */
 export function answerAcceptsAudio(sdp: string | undefined): boolean {
   if (!sdp) return false;
-  let sessionDirection: MediaDirection = "sendrecv";
-  let sawMediaSection = false;
-  let section: { activePort: boolean; direction: MediaDirection; hasSsrc: boolean } | null = null;
-  const accepts = () =>
-    section !== null &&
-    section.activePort &&
-    (section.direction === "sendonly" || section.direction === "sendrecv") &&
-    section.hasSsrc;
-
+  let sessionDir: MediaDirection = "sendrecv";
+  let sawMedia = false;
+  let sec: { activePort: boolean; dir: MediaDirection; hasSsrc: boolean } | null = null;
+  const ok = () =>
+    sec !== null &&
+    sec.activePort &&
+    (sec.dir === "sendonly" || sec.dir === "sendrecv") &&
+    sec.hasSsrc;
   for (const line of sdp.split(/\r?\n/)) {
     if (line.startsWith("m=")) {
-      if (accepts()) return true;
-      sawMediaSection = true;
+      if (ok()) return true;
+      sawMedia = true;
       const parts = line.slice(2).trim().split(/\s+/);
       const rawPort = parts[1]?.split("/", 1)[0] ?? "";
-      const port = /^\d+$/.test(rawPort) ? Number(rawPort) : 0;
-      section =
+      sec =
         parts[0] === "audio"
-          ? { activePort: port > 0, direction: sessionDirection, hasSsrc: false }
+          ? {
+              activePort: /^\d+$/.test(rawPort) && Number(rawPort) > 0,
+              dir: sessionDir,
+              hasSsrc: false,
+            }
           : null;
       continue;
     }
-    const dir = /^a=(sendrecv|sendonly|recvonly|inactive)$/.exec(line);
-    if (!sawMediaSection && dir) sessionDirection = dir[1] as MediaDirection;
-    if (!section) continue;
-    if (dir) section.direction = dir[1] as MediaDirection;
-    else if (/^a=ssrc:\d+(?:\s|$)/.test(line)) section.hasSsrc = true;
+    const dir = /^a=(sendrecv|sendonly|recvonly|inactive)$/.exec(line)?.[1] as
+      | MediaDirection
+      | undefined;
+    if (!sawMedia && dir) sessionDir = dir;
+    if (!sec) continue;
+    if (dir) sec.dir = dir;
+    else if (/^a=ssrc:\d+(?:\s|$)/.test(line)) sec.hasSsrc = true;
   }
-  return accepts();
+  return ok();
 }
 
 export function clampAudioVolume(value: number): number {
@@ -54,7 +58,7 @@ export function readStoredAudioVolume(storage?: Pick<Storage, "getItem"> | null)
     const target =
       storage === undefined ? (typeof localStorage !== "undefined" ? localStorage : null) : storage;
     const raw = target?.getItem(DEVICE_AUDIO_VOLUME_STORAGE_KEY) ?? null;
-    if (raw === null) return DEFAULT_DEVICE_AUDIO_VOLUME;
+    if (raw === null || raw.trim() === "") return DEFAULT_DEVICE_AUDIO_VOLUME;
     const parsed = Number(raw);
     return Number.isFinite(parsed) ? clampAudioVolume(parsed) : DEFAULT_DEVICE_AUDIO_VOLUME;
   } catch {

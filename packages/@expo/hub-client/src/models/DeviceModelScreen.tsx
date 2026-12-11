@@ -69,6 +69,8 @@ export interface DeviceModelScreenProps {
    * a consumer's keyboard capture input keeps a mobile browser's keyboard open.
    */
   preserveKeyboardFocus?: boolean;
+  /** Set false when the enclosing frame owns `useDeviceAudio` and `AudioControls`. */
+  showAudioControls?: boolean;
 }
 
 const HOST_STYLE: CSSProperties = {
@@ -164,6 +166,7 @@ export function DeviceModelScreen({
   onModelSettledChange,
   onCopy,
   preserveKeyboardFocus = false,
+  showAudioControls = true,
 }: DeviceModelScreenProps) {
   const {
     fold: reportedFold,
@@ -178,7 +181,7 @@ export function DeviceModelScreen({
     sendMultiTouch,
     sendScroll,
   } = client;
-  const audio = useDeviceAudio(videoKind === "video" ? audioTrack : null);
+  const audio = useDeviceAudio(showAudioControls && videoKind === "video" ? audioTrack : null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   // A non-finite angle, from a custom client, is an unknown angle. Views and
   // the scene's spring built from it would stay non-finite for good.
@@ -311,7 +314,7 @@ export function DeviceModelScreen({
           <ScreenSource client={client} />
         )}
       </DuoModelView>
-      <AudioControls audio={audio} />
+      {showAudioControls && <AudioControls audio={audio} />}
     </div>
   );
 }
