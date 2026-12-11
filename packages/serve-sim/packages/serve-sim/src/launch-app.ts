@@ -9,6 +9,7 @@ import { withLaunchStateLock } from "./capabilities/runtime/lock";
 import {
   preapproveUrlSchemeAsync,
   terminateForRelaunch,
+  terminateIfRunning,
   writeUrlSchemeApprovalAsync,
 } from "./app-launch-host";
 import { simctl } from "./simctl";
@@ -95,6 +96,16 @@ export async function approveUrlScheme(
   await withLaunchStateLock(udid, () => writeUrlSchemeApprovalAsync(udid, bundleId, scheme));
 }
 
-export async function stopApp(udid: string, bundleId: string): Promise<void> {
-  await withLaunchStateLock(udid, () => simctl(["terminate", udid, bundleId]));
+export async function stopApp(
+  udid: string,
+  bundleId: string,
+  { ignoreNotRunning = false }: { ignoreNotRunning?: boolean } = {},
+): Promise<void> {
+  await withLaunchStateLock(udid, async () => {
+    if (ignoreNotRunning) {
+      await terminateIfRunning(udid, bundleId);
+    } else {
+      await simctl(["terminate", udid, bundleId]);
+    }
+  });
 }

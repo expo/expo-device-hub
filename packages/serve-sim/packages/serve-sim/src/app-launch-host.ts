@@ -3,11 +3,43 @@ import type { LaunchState } from "./capabilities/runtime/state";
 
 const TERMINATE_TIMEOUT_MS = 15_000;
 
+export function isAppRunningInLaunchctlList(output: string, bundleId: string): boolean {
+  const prefix = `UIKitApplication:${bundleId}`;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\t+/);
+    if (parts.length < 3) continue;
+    const pid = parts[0]!.trim();
+    const label = parts[2]!.trim();
+    if (!/^\d+$/.test(pid)) continue;
+    if (label === prefix || label.startsWith(`${prefix}[`)) return true;
+  }
+  return false;
+}
+
 /** null when the check itself failed, which is not the same as "not running". */
 async function isRunning(udid: string, bundleId: string): Promise<boolean | null> {
   const out = await simctl(["spawn", udid, "launchctl", "list"], 15_000).catch(() => null);
   if (out === null) return null;
-  return out.includes(`UIKitApplication:${bundleId}`);
+  return isAppRunningInLaunchctlList(out, bundleId);
+}
+
+export async function terminateIfRunning(udid: string, bundleId: string): Promise<void> {
+  let stopError: unknown;
+  try {
+    await simctl(["terminate", udid, bundleId], TERMINATE_TIMEOUT_MS);
+    return;
+  } catch (error) {
+    stopError = error;
+  }
+  const running = await isRunning(udid, bundleId);
+  if (running === false) return;
+  if (running === null) {
+    throw stopError;
+  }
+  const detail = stopError instanceof Error ? stopError.message : String(stopError);
+  throw new Error(`Could not stop ${bundleId} on ${udid}: ${detail}`, { cause: stopError });
 }
 
 export async function terminateForRelaunch(udid: string, bundleId: string): Promise<void> {
