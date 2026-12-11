@@ -1,12 +1,18 @@
 /**
  * Per-serial registry for `CameraFeedEngine` instances, cached camera mode,
- * per-serial version support overrides, `UNIMPLEMENTED` memory, and serialized
- * disposal across serial reuse.
- * @ref LLP 0030#feed-engine-rules — rule 13: per-serial state and clean disposal
- * @ref LLP 0008#disposal — serialized disposal on emulator stop or relaunch
+ * AVD directory cache, per-serial version support overrides, `UNIMPLEMENTED`
+ * memory, instance-scoped invalidation (`pid_<PID>.ini` + `boot_id` fallback),
+ * `environment.ini`-based stored-image recovery, and runtime close vs
+ * file-deleting disposal.
+ * @ref LLP 0030#feed-engine-rules — rule 13: per-serial state, runtime close, and clean disposal
+ * @ref LLP 0008#disposal — preserve files on shutdown/external restart; delete on explicit stop
  */
 import { CameraFeedEngine, type CameraFeedEngineOptions } from "./camera-feed-engine.ts";
-import { cameraPlaceholderPath, removeEngineFiles } from "./camera-feed-files.ts";
+import {
+  cameraPlaceholderPath,
+  readStoredCameraImage,
+  removeEngineFiles,
+} from "./camera-feed-files.ts";
 import {
   emulatorVersionSupportsEnvironment,
   type CameraEngineClock,
@@ -26,21 +32,52 @@ export type CameraEngineRegistryOptions = {
   clock?: CameraEngineClock;
   readMode?: (serial: string) => Promise<CameraMode>;
   readModeDetailed?: (serial: string) => Promise<CameraModeReadResult>;
+  /**
+   * Resolve the running emulator's AVD directory (e.g. `pid_<PID>.ini`
+   * `avd.dir` or `adb emu avd path`). Cached alongside the instance identity
+   * so repeated status/image reads incur no extra adb calls.
+   */
+  readAvdDir?: (serial: string) => Promise<string | null>;
+  /**
+   * Cheap per-emulator-instance identity provider (e.g. `pid_<PID>.ini` qemu
+   * PID + AVD path; zero adb calls). When the returned identity changes for a
+   * serial, cached mode, version overrides, UNIMPLEMENTED memory, and any live
+   * engine are discarded so externally restarted emulators reusing the same
+   * console port never inherit stale camera state.
+   */
+  readInstanceId?: (serial: string) => string | null | Promise<string | null>;
+  /**
+   * Fallback per-boot identity provider (e.g. guest kernel `boot_id`) consulted
+   * only when `readInstanceId` has not yet observed a local discovery file
+   * (for example before `adb emu grpc` creates `pid_<PID>.ini` or on remote
+   * emulators). Once `readInstanceId` becomes non-null on the same boot, the
+   * entry upgrades to `readInstanceId` so later checks incur zero adb calls.
+   */
+  readFallbackInstanceId?: (serial: string) => string | null | Promise<string | null>;
   isVersionSupported?: (mode: CameraMode) => Promise<boolean>;
   removeFiles?: (serial: string, root: string, options?: RemoveEngineFilesOptions) => Promise<void>;
 };
 
+type CachedInstanceIdentity = {
+  primary: string | null;
+  fallback: string | null;
+};
+
 /**
  * Registry holding at most one `CameraFeedEngine`, cached camera mode, per-serial
- * version support override, and `UNIMPLEMENTED` memory per emulator serial,
- * with serialized disposal on emulator stop, relaunch, or server shutdown.
+ * version support override, and `UNIMPLEMENTED` memory per emulator instance,
+ * with serialized disposal on emulator stop, relaunch, external replacement, or
+ * server shutdown.
  */
 export class CameraEngineRegistry {
   readonly #options: CameraEngineRegistryOptions;
   readonly #engines = new Map<string, CameraFeedEngine>();
   readonly #unimplementedSerials = new Set<string>();
   readonly #modeCache = new Map<string, CameraMode>();
+  readonly #avdDirs = new Map<string, string>();
   readonly #versionSupportOverrides = new Map<string, boolean>();
+  readonly #instanceIds = new Map<string, CachedInstanceIdentity>();
+  readonly #pendingInstanceReads = new Map<string, Promise<void>>();
   readonly #modeGeneration = new Map<string, number>();
   readonly #modeReadsInFlight = new Map<string, number>();
   readonly #pendingDisposes = new Map<string, Promise<void>>();
@@ -54,13 +91,15 @@ export class CameraEngineRegistry {
     return this.#engines.get(serial);
   }
 
-  /** Whether this registry holds any live engine, cached mode, version override, or UNIMPLEMENTED flag for `serial`. */
+  /** Whether this registry holds any live engine, cached mode/AVD dir, version override, or UNIMPLEMENTED flag for `serial`. */
   hasState(serial: string): boolean {
     return (
       this.#engines.has(serial) ||
       this.#unimplementedSerials.has(serial) ||
       this.#modeCache.has(serial) ||
-      this.#versionSupportOverrides.has(serial)
+      this.#avdDirs.has(serial) ||
+      this.#versionSupportOverrides.has(serial) ||
+      this.#instanceIds.has(serial)
     );
   }
 
@@ -70,26 +109,144 @@ export class CameraEngineRegistry {
   }
 
   /**
-   * Read and cache the running emulator's camera mode for its current process
-   * (a running emulator cannot change its camera mode). Transient console
-   * failures are not cached.
+   * Verify that the emulator process currently bound to `serial` still matches
+   * the instance that populated cached state. If the emulator was replaced on
+   * the same port outside serve-emu, close runtime resources and clear cached
+   * state without deleting feed files on disk (leaving cleanup to the next
+   * replacement reload or an explicit `dispose`).
+   * @ref LLP 0030#feed-engine-rules — rule 13: preserve files on external replacement
+   * @ref LLP 0008#disposal — external restart closes runtime resources without deleting backing files
+   */
+  async syncInstance(serial: string): Promise<CachedInstanceIdentity | null> {
+    if (!this.#options.readInstanceId && !this.#options.readFallbackInstanceId) return null;
+    const pendingCapture = this.#pendingInstanceReads.get(serial);
+    if (pendingCapture) {
+      await pendingCapture.catch(() => {});
+    }
+    const syncGeneration = this.#beginGenerationRead(serial);
+    try {
+      const currentPrimary = this.#options.readInstanceId
+        ? await this.#options.readInstanceId(serial)
+        : null;
+      if (this.#modeGeneration.get(serial) !== syncGeneration) {
+        return null;
+      }
+      if (this.#instanceIds.has(serial)) {
+        const cached = this.#instanceIds.get(serial)!;
+        if (cached.primary !== null) {
+          if (currentPrimary !== cached.primary) {
+            const closePromise = this.close(serial);
+            const postCloseGeneration = this.#modeGeneration.get(serial);
+            await closePromise;
+            if (this.#modeGeneration.get(serial) !== postCloseGeneration) {
+              return null;
+            }
+            const fallback =
+              currentPrimary === null && this.#options.readFallbackInstanceId
+                ? await this.#options.readFallbackInstanceId(serial)
+                : null;
+            if (this.#modeGeneration.get(serial) !== postCloseGeneration) {
+              return null;
+            }
+            return { primary: currentPrimary, fallback };
+          }
+          return cached;
+        }
+        if (this.#options.readFallbackInstanceId) {
+          const currentFallback = await this.#options.readFallbackInstanceId(serial);
+          if (this.#modeGeneration.get(serial) !== syncGeneration) {
+            return null;
+          }
+          // Only upgrade cached.primary when same-boot is proven via matching non-null fallback IDs.
+          if (currentPrimary !== null) {
+            if (cached.fallback !== null && currentFallback === cached.fallback) {
+              const upgraded: CachedInstanceIdentity = {
+                primary: currentPrimary,
+                fallback: cached.fallback,
+              };
+              this.#instanceIds.set(serial, upgraded);
+              return upgraded;
+            }
+            const closePromise = this.close(serial);
+            const postCloseGeneration = this.#modeGeneration.get(serial);
+            await closePromise;
+            if (this.#modeGeneration.get(serial) !== postCloseGeneration) {
+              return null;
+            }
+            return { primary: currentPrimary, fallback: currentFallback };
+          }
+          const changed =
+            (cached.fallback !== null &&
+              currentFallback !== null &&
+              currentFallback !== cached.fallback) ||
+            (cached.fallback === null && currentFallback !== null);
+          if (changed) {
+            const closePromise = this.close(serial);
+            const postCloseGeneration = this.#modeGeneration.get(serial);
+            await closePromise;
+            if (this.#modeGeneration.get(serial) !== postCloseGeneration) {
+              return null;
+            }
+            return { primary: null, fallback: currentFallback };
+          }
+          return cached;
+        }
+        if (currentPrimary !== null) {
+          const closePromise = this.close(serial);
+          const postCloseGeneration = this.#modeGeneration.get(serial);
+          await closePromise;
+          if (this.#modeGeneration.get(serial) !== postCloseGeneration) {
+            return null;
+          }
+        }
+        return { primary: currentPrimary, fallback: null };
+      }
+
+      const fallback =
+        currentPrimary === null && this.#options.readFallbackInstanceId
+          ? await this.#options.readFallbackInstanceId(serial)
+          : null;
+      if (this.#modeGeneration.get(serial) !== syncGeneration) {
+        return null;
+      }
+      // Untracked state without a recorded instance identity cannot be trusted across restarts.
+      if (
+        this.hasState(serial) &&
+        !this.#instanceIds.has(serial) &&
+        !this.#pendingInstanceReads.has(serial)
+      ) {
+        const closePromise = this.close(serial);
+        const postCloseGeneration = this.#modeGeneration.get(serial);
+        await closePromise;
+        if (this.#modeGeneration.get(serial) !== postCloseGeneration) {
+          return null;
+        }
+      }
+      return { primary: currentPrimary, fallback };
+    } finally {
+      this.#endGenerationRead(serial);
+    }
+  }
+
+  /**
+   * Read and cache the running emulator's camera mode (and AVD directory when
+   * available) for its current process instance (a running emulator cannot
+   * change its camera mode). Transient console failures are not cached; an
+   * instance identity change invalidates stale state immediately.
    */
   async readMode(
     serial: string,
     overrideReader?: (serial: string) => Promise<CameraMode>,
   ): Promise<CameraMode> {
+    const currentIdentity = await this.syncInstance(serial);
     if (this.#modeCache.has(serial)) {
       return this.#modeCache.get(serial)!;
     }
-    let generation = this.#modeGeneration.get(serial);
-    if (generation === undefined) {
-      generation = ++this.#nextGeneration;
-      this.#modeGeneration.set(serial, generation);
-    }
-    this.#modeReadsInFlight.set(serial, (this.#modeReadsInFlight.get(serial) ?? 0) + 1);
+    const generation = this.#beginGenerationRead(serial);
     try {
       let mode: CameraMode;
       let authoritative: boolean;
+      let avdDir: string | null | undefined;
       if (overrideReader) {
         mode = await overrideReader(serial);
         authoritative = mode !== null;
@@ -97,45 +254,76 @@ export class CameraEngineRegistry {
         mode = await this.#options.readMode(serial);
         authoritative = mode !== null;
       } else if (this.#options.readModeDetailed) {
-        ({ mode, authoritative } = await this.#options.readModeDetailed(serial));
+        ({ mode, authoritative, avdDir } = await this.#options.readModeDetailed(serial));
       } else {
         mode = "environment";
         authoritative = true;
       }
-      if (authoritative && this.#modeGeneration.get(serial) === generation) {
+      const canCache =
+        currentIdentity !== null ||
+        (!this.#options.readInstanceId && !this.#options.readFallbackInstanceId);
+      if (canCache && authoritative && this.#modeGeneration.get(serial) === generation) {
         this.#modeCache.set(serial, mode);
+        if (avdDir) {
+          this.#avdDirs.set(serial, avdDir);
+        }
+        if (currentIdentity !== null) {
+          this.#instanceIds.set(serial, currentIdentity);
+        }
       }
       return mode;
     } finally {
-      const remaining = (this.#modeReadsInFlight.get(serial) ?? 1) - 1;
-      if (remaining <= 0) {
-        this.#modeReadsInFlight.delete(serial);
-        if (!this.hasState(serial)) {
-          this.#modeGeneration.delete(serial);
-        }
-      } else {
-        this.#modeReadsInFlight.set(serial, remaining);
-      }
+      this.#endGenerationRead(serial);
     }
   }
 
   /**
+   * Resolve and cache the running emulator's AVD directory alongside its
+   * instance identity so status, image reads, and engine hydration incur no
+   * extra adb call per request.
+   */
+  async readAvdDir(serial: string): Promise<string | null> {
+    const currentIdentity = await this.syncInstance(serial);
+    return this.#readAvdDirWithIdentity(serial, currentIdentity);
+  }
+
+  /**
    * Return the active stored still-image path (or placeholder path) for
-   * `serial` in `environment` mode.
+   * `serial` in `environment` mode, syncing instance identity first so a
+   * restarted emulator never observes a stale engine.
    */
   async resolveStoredOrPlaceholderPath(serial: string): Promise<string> {
+    const currentIdentity = await this.syncInstance(serial);
     const engine = this.#engines.get(serial);
     if (engine && !engine.isDisposed()) {
       return engine.resolveStoredOrPlaceholderPath();
     }
     await this.waitForPendingDispose(serial);
-    return cameraPlaceholderPath(serial, this.#options.feedRoot());
+    const avdDir = await this.#readAvdDirWithIdentity(serial, currentIdentity);
+    const found = await readStoredCameraImage(serial, this.#options.feedRoot(), avdDir);
+    return found?.path ?? cameraPlaceholderPath(serial, this.#options.feedRoot());
   }
 
-  /** Prime the cached camera mode for a freshly launched emulator serial. */
-  setMode(serial: string, mode: CameraMode): void {
-    this.#modeGeneration.set(serial, ++this.#nextGeneration);
+  /** Prime the cached camera mode (and optional AVD directory) for a freshly launched emulator serial. */
+  setMode(
+    serial: string,
+    mode: CameraMode,
+    instanceId?: string | null,
+    avdDir?: string | null,
+  ): void {
+    const generation = ++this.#nextGeneration;
+    this.#modeGeneration.set(serial, generation);
     this.#modeCache.set(serial, mode);
+    if (avdDir) {
+      this.#avdDirs.set(serial, avdDir);
+    } else {
+      this.#avdDirs.delete(serial);
+    }
+    if (instanceId !== undefined) {
+      this.#instanceIds.set(serial, { primary: instanceId, fallback: null });
+      return;
+    }
+    this.#captureInstanceId(serial, generation);
   }
 
   /**
@@ -145,6 +333,7 @@ export class CameraEngineRegistry {
    */
   setVersionSupported(serial: string, supported: boolean): void {
     this.#versionSupportOverrides.set(serial, supported);
+    this.#ensureInstanceCaptured(serial);
   }
 
   async isVersionSupported(
@@ -163,12 +352,32 @@ export class CameraEngineRegistry {
     return this.#options.isVersionSupported ? this.#options.isVersionSupported(mode) : true;
   }
 
+  async getOrCreateSynced(
+    serial: string,
+    overrides: Partial<Omit<CameraFeedEngineOptions, "serial">> = {},
+  ): Promise<CameraFeedEngine> {
+    const identity = await this.syncInstance(serial);
+    return this.#getOrCreate(serial, overrides, identity);
+  }
+
   getOrCreate(
     serial: string,
     overrides: Partial<Omit<CameraFeedEngineOptions, "serial">> = {},
   ): CameraFeedEngine {
+    return this.#getOrCreate(serial, overrides, null);
+  }
+
+  #getOrCreate(
+    serial: string,
+    overrides: Partial<Omit<CameraFeedEngineOptions, "serial">>,
+    knownIdentity: CachedInstanceIdentity | null,
+  ): CameraFeedEngine {
     const existing = this.#engines.get(serial);
     if (existing && !existing.isDisposed()) return existing;
+    if (knownIdentity !== null && !this.#instanceIds.has(serial)) {
+      this.#instanceIds.set(serial, knownIdentity);
+    }
+    this.#ensureInstanceCaptured(serial);
     const engine = new CameraFeedEngine({
       serial,
       feedRoot: overrides.feedRoot ?? this.#options.feedRoot,
@@ -180,6 +389,7 @@ export class CameraEngineRegistry {
         (this.#options.getInUse ? () => this.#options.getInUse!(serial) : undefined),
       clock: overrides.clock ?? this.#options.clock,
       readMode: overrides.readMode ?? ((target) => this.readMode(target)),
+      readAvdDir: overrides.readAvdDir ?? ((target) => this.readAvdDir(target)),
       isVersionSupported:
         overrides.isVersionSupported ?? ((mode) => this.isVersionSupported(mode, serial)),
       slotCount: overrides.slotCount,
@@ -189,6 +399,7 @@ export class CameraEngineRegistry {
       removeFiles: overrides.removeFiles ?? this.#options.removeFiles,
       onUnimplemented: (unimplementedSerial) => {
         this.#unimplementedSerials.add(unimplementedSerial);
+        this.#ensureInstanceCaptured(unimplementedSerial);
         overrides.onUnimplemented?.(unimplementedSerial);
       },
     });
@@ -205,12 +416,25 @@ export class CameraEngineRegistry {
 
   markUnimplemented(serial: string): void {
     this.#unimplementedSerials.add(serial);
+    this.#ensureInstanceCaptured(serial);
+  }
+
+  /**
+   * Close runtime resources (gRPC client, timers, queue, owner notification)
+   * and clear cached state for `serial` without deleting feed files on disk.
+   * Use when serve-emu detaches or shuts down while the emulator keeps running.
+   */
+  close(serial: string): Promise<void> {
+    return this.dispose(serial, { skipFileCleanup: true });
   }
 
   dispose(serial: string, options: DisposeCameraOptions = {}): Promise<void> {
     this.#unimplementedSerials.delete(serial);
     this.#modeCache.delete(serial);
+    this.#avdDirs.delete(serial);
     this.#versionSupportOverrides.delete(serial);
+    this.#instanceIds.delete(serial);
+    this.#pendingInstanceReads.delete(serial);
     if ((this.#modeReadsInFlight.get(serial) ?? 0) > 0) {
       this.#modeGeneration.set(serial, ++this.#nextGeneration);
     } else {
@@ -242,14 +466,71 @@ export class CameraEngineRegistry {
     return tracked;
   }
 
+  /**
+   * Close runtime resources and clear cached state for every tracked serial
+   * without deleting feed files on disk. Used on server/router shutdown so
+   * emulators that keep running retain their active camera backing files.
+   */
+  async closeAll(): Promise<void> {
+    const serials = this.#trackedSerials();
+    await Promise.allSettled(serials.map((serial) => this.close(serial)));
+    this.#pruneGenerations();
+  }
+
   async disposeAll(): Promise<void> {
     const serials = this.#trackedSerials();
     await Promise.allSettled(serials.map((serial) => this.dispose(serial)));
+    this.#pruneGenerations();
+  }
+
+  #beginGenerationRead(serial: string): number {
+    let generation = this.#modeGeneration.get(serial);
+    if (generation === undefined) {
+      generation = ++this.#nextGeneration;
+      this.#modeGeneration.set(serial, generation);
+    }
+    this.#modeReadsInFlight.set(serial, (this.#modeReadsInFlight.get(serial) ?? 0) + 1);
+    return generation;
+  }
+
+  #endGenerationRead(serial: string): void {
+    const remaining = (this.#modeReadsInFlight.get(serial) ?? 1) - 1;
+    if (remaining <= 0) {
+      this.#modeReadsInFlight.delete(serial);
+      if (!this.hasState(serial) && !this.#pendingInstanceReads.has(serial)) {
+        this.#modeGeneration.delete(serial);
+      }
+    } else {
+      this.#modeReadsInFlight.set(serial, remaining);
+    }
+  }
+
+  #pruneGenerations(): void {
     for (const serial of Array.from(this.#modeGeneration.keys())) {
-      if (!this.#modeReadsInFlight.has(serial) && !this.hasState(serial)) {
+      if (
+        !this.#modeReadsInFlight.has(serial) &&
+        !this.#pendingInstanceReads.has(serial) &&
+        !this.hasState(serial)
+      ) {
         this.#modeGeneration.delete(serial);
       }
     }
+  }
+
+  #ensureInstanceCaptured(serial: string): void {
+    if (
+      (!this.#options.readInstanceId && !this.#options.readFallbackInstanceId) ||
+      this.#instanceIds.has(serial) ||
+      this.#pendingInstanceReads.has(serial)
+    ) {
+      return;
+    }
+    let generation = this.#modeGeneration.get(serial);
+    if (generation === undefined) {
+      generation = ++this.#nextGeneration;
+      this.#modeGeneration.set(serial, generation);
+    }
+    this.#captureInstanceId(serial, generation);
   }
 
   #trackedSerials(): string[] {
@@ -258,9 +539,104 @@ export class CameraEngineRegistry {
         ...this.#engines.keys(),
         ...this.#unimplementedSerials,
         ...this.#modeCache.keys(),
+        ...this.#avdDirs.keys(),
         ...this.#versionSupportOverrides.keys(),
+        ...this.#instanceIds.keys(),
         ...this.#pendingDisposes.keys(),
       ]),
     );
+  }
+
+  async #readAvdDirWithIdentity(
+    serial: string,
+    currentIdentity: CachedInstanceIdentity | null,
+  ): Promise<string | null> {
+    if (this.#avdDirs.has(serial)) {
+      return this.#avdDirs.get(serial)!;
+    }
+    const readAvdDir = this.#options.readAvdDir;
+    if (!readAvdDir) return null;
+    const generation = this.#beginGenerationRead(serial);
+    try {
+      const avdDir = await readAvdDir(serial);
+      const canCache =
+        currentIdentity !== null ||
+        (!this.#options.readInstanceId && !this.#options.readFallbackInstanceId);
+      if (canCache && avdDir && this.#modeGeneration.get(serial) === generation) {
+        this.#avdDirs.set(serial, avdDir);
+        if (currentIdentity !== null && !this.#instanceIds.has(serial)) {
+          this.#instanceIds.set(serial, currentIdentity);
+        }
+      }
+      return avdDir;
+    } finally {
+      this.#endGenerationRead(serial);
+    }
+  }
+
+  #captureInstanceId(serial: string, generation: number): void {
+    const readInstanceId = this.#options.readInstanceId;
+    const readFallback = this.#options.readFallbackInstanceId;
+    if (!readInstanceId && !readFallback) return;
+
+    const finishWithPrimary = (primary: string | null) => {
+      if (primary !== null || !readFallback) {
+        if (this.#modeGeneration.get(serial) === generation) {
+          this.#instanceIds.set(serial, { primary, fallback: null });
+        }
+        return;
+      }
+      const capture = Promise.resolve()
+        .then(() => readFallback(serial))
+        .then((fallback) => {
+          if (this.#modeGeneration.get(serial) === generation) {
+            this.#instanceIds.set(serial, { primary: null, fallback });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (this.#pendingInstanceReads.get(serial) === capture) {
+            this.#pendingInstanceReads.delete(serial);
+          }
+          if (!this.#modeReadsInFlight.has(serial) && !this.hasState(serial)) {
+            this.#modeGeneration.delete(serial);
+          }
+        });
+      this.#pendingInstanceReads.set(serial, capture);
+    };
+
+    if (!readInstanceId) {
+      finishWithPrimary(null);
+      return;
+    }
+
+    let result: string | null | Promise<string | null>;
+    try {
+      result = readInstanceId(serial);
+    } catch {
+      finishWithPrimary(null);
+      return;
+    }
+    if (result === null || typeof result === "string") {
+      finishWithPrimary(result);
+      return;
+    }
+    const capture = result
+      .then(async (primary) => {
+        const fallback = primary === null && readFallback ? await readFallback(serial) : null;
+        if (this.#modeGeneration.get(serial) === generation) {
+          this.#instanceIds.set(serial, { primary, fallback });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (this.#pendingInstanceReads.get(serial) === capture) {
+          this.#pendingInstanceReads.delete(serial);
+        }
+        if (!this.#modeReadsInFlight.has(serial) && !this.hasState(serial)) {
+          this.#modeGeneration.delete(serial);
+        }
+      });
+    this.#pendingInstanceReads.set(serial, capture);
   }
 }

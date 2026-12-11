@@ -383,11 +383,11 @@ serve-emu sends every `reloadEnvironment` call for one emulator through one queu
 
 ### Disposal
 
-The router has `disposeCamera(serial)`, like `disposeMicrophone(serial)` on the microphone branch. serve-emu calls it from `POST /api/avds/stop` and from its stop of all devices. The Hub calls it from `shutdownHubDevice` and `removeHubDevice`.
+The router has `disposeCamera(serial)`, like `disposeMicrophone(serial)` on the microphone branch. serve-emu calls it from `POST /api/avds/stop` and when stopping an emulator it owns. The Hub calls it from `shutdownHubDevice` and `removeHubDevice`.
 
 - It sends `camera-stopped` with `shutdown` to the owner. Then it closes every camera socket of that emulator with 1001 (`shutdown`). Sockets that do not own the feed get only the close.
-- It removes the feed engine, the reload queue, the poller, the stored values (`liveSupported`, `mode`, `physicalRotation`), and the slot files of that serial. So a new emulator with the same serial starts clean.
-- When serve-emu itself stops, it does the same for every emulator.
+- It removes the feed engine, the reload queue, the poller, the stored values (`liveSupported`, `mode`, `physicalRotation`), and the slot and still-image files of that serial. So a new emulator with the same serial starts clean.
+- When serve-emu itself stops (or `router.stopAll()` runs), or detects an external emulator restart on the same port, it closes runtime resources (owner `shutdown`, sockets with 1001, gRPC client, timers, queue, and cached state) and deletes feed files only for emulators that serve-emu explicitly stops or relaunches. Emulators left running (or restarted externally with their saved scene) keep their active backing files on disk, leaving cleanup to the next replacement reload or an explicit `disposeCamera(serial)`. The running AVD's `<avd dir>/environment.ini` is the single source of truth for the stored still image: status, image reads, and engine hydration recover a stored still image only when that AVD's `environment.ini` points `scene.mode` at an existing `imagefile:` still-image file under serve-emu's feed root for that serial; otherwise the placeholder applies.
 
 ### Close codes
 

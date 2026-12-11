@@ -411,7 +411,7 @@ async function main() {
     if (emulatorLaunch?.ownsProcess) {
       await cameraRegistry.dispose(emulatorLaunch.serial).catch(() => {});
     }
-    await cameraRegistry.disposeAll().catch(() => {});
+    await cameraRegistry.closeAll().catch(() => {});
   };
   if (emulatorLaunch) {
     recordEmulatorLaunchCameraState(cameraRegistry, emulatorLaunch);

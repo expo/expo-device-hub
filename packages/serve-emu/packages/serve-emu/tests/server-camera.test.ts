@@ -396,6 +396,98 @@ describe("standalone server camera image API", () => {
     }
   });
 
+  test("server shutdown closes runtime camera resources without deleting active files and reattach recovers the upload", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-server-shutdown-avd-"));
+    let grpcClosed = 0;
+    const reloads: string[] = [];
+    const makeRegistry = () =>
+      createCameraEngineRegistry({
+        feedRoot: () => root,
+        readMode: async () => "environment",
+        readAvdDir: async () => avdDir,
+        isVersionSupported: async () => true,
+        openGrpcClient: async () => ({
+          reloadEnvironment: async (config) => {
+            reloads.push(config);
+            await writeFile(join(avdDir, "environment.ini"), config, "utf8");
+            return true;
+          },
+          close: () => {
+            grpcClosed += 1;
+          },
+        }),
+      });
+
+    try {
+      await prepareEnvironmentCameraLaunch(SERIAL, avdDir);
+      const customPng = solidPng(40, 30, [55, 66, 77]);
+      const registry1 = makeRegistry();
+      let uploadedPath = "";
+      let engine1: ReturnType<typeof registry1.get>;
+
+      // Server 1 attaches to running emulator, uploads a PNG, and shuts down.
+      await withServer(
+        async (captured) => {
+          const postRes = await postImage(captured, Uint8Array.from(customPng));
+          expect(postRes.status).toBe(200);
+          engine1 = registry1.get(SERIAL);
+          expect(engine1).toBeDefined();
+          uploadedPath = engine1!.getStoredImagePath()!;
+          expect(await Bun.file(uploadedPath).exists()).toBe(true);
+        },
+        {
+          readCameraMode: async () => "environment",
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry1,
+        },
+      );
+
+      // Shutdown closed runtime resources (engine + gRPC client) but preserved the running emulator's files.
+      expect(engine1!.isDisposed()).toBe(true);
+      expect(grpcClosed).toBe(1);
+      expect(await Bun.file(uploadedPath).exists()).toBe(true);
+      expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+
+      // Server 2 reattaches to the same running emulator and recovers the upload.
+      const registry2 = makeRegistry();
+      try {
+        await withServer(
+          async (captured) => {
+            const status = parseCameraStatusResponse(
+              await (await request(captured, "/api/camera")).json(),
+            ).camera;
+            expect(status.feeds.find((feed) => feed.facing === "back")).toMatchObject({
+              present: true,
+              placeholder: false,
+              width: 40,
+              height: 30,
+            });
+            const imgRes = await request(captured, "/api/camera/image?facing=back");
+            expect(imgRes.status).toBe(200);
+            expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(Uint8Array.from(customPng));
+
+            // DELETE on the reattached server reloads back to placeholder and removes the recovered PNG.
+            const delRes = await request(captured, "/api/camera/image?facing=back", {
+              method: "DELETE",
+            });
+            expect(delRes.status).toBe(200);
+            expect(reloads.at(-1)).toContain(cameraPlaceholderPath(SERIAL, root));
+            expect(await Bun.file(uploadedPath).exists()).toBe(false);
+          },
+          {
+            readCameraMode: async () => "environment",
+            readEmulatorVersion: async () => [37, 2, 13],
+            cameraRegistry: registry2,
+          },
+        );
+      } finally {
+        await registry2.disposeAll();
+      }
+    } finally {
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
   test("POST and DELETE /api/camera/image reject superseded sessions when a device switch happens during an uncached mode lookup", async () => {
     const OTHER_SERIAL = "emulator-5556";
 

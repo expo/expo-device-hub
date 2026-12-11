@@ -337,6 +337,7 @@ export type ServerDependencies = {
   listAvds?: typeof listAvds;
   readCameraWiring?: typeof readCameraWiring;
   readCameraMode?: (serial: string) => Promise<CameraMode>;
+  readCameraInstanceId?: (serial: string) => string | null | Promise<string | null>;
   readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
   cameraRegistry?: CameraEngineRegistry;
   loadAccessibility?: (serial: string, signal: AbortSignal) => Promise<AccessibilitySnapshot>;
@@ -410,6 +411,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     dependencies.cameraRegistry ??
     createCameraEngineRegistry({
       ...(rawReadMode ? { readMode: rawReadMode } : {}),
+      ...(dependencies.readCameraInstanceId
+        ? { readInstanceId: dependencies.readCameraInstanceId }
+        : {}),
       ...(dependencies.readEmulatorVersion
         ? { readVersion: dependencies.readEmulatorVersion }
         : {}),
@@ -2205,6 +2209,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           if (serial === requestContext.serial) {
             await stopCurrentSession(requestContext, "current emulator stopped");
           }
+          await cameraRegistry.close(serial);
           await killEmulator(serial);
           await cameraRegistry.dispose(serial);
           sessions.assertPublished(requestContext);
@@ -3067,7 +3072,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         generation: sessions.current.generation,
       }),
     );
-    await cameraRegistry.disposeAll().catch(() => {});
+    await cameraRegistry.closeAll().catch(() => {});
     throw err;
   }
 
@@ -3084,7 +3089,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     stopTask = Promise.all([
       sessions.close("server stopping"),
       uploads.close(error),
-      cameraRegistry.disposeAll().catch(() => {}),
+      cameraRegistry.closeAll().catch(() => {}),
     ]).then(() => {});
     return stopTask;
   };
