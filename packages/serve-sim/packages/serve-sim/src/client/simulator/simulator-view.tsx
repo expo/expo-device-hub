@@ -34,6 +34,8 @@ const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2
 // 1px seam at any window size while cropping only a sub-pixel of content.
 const CANVAS_SEAM_OVERSHOOT = 1.004;
 const DUO_PLAYBACK_CARD_PADDING = "clamp(8px, 5%, 24px)";
+// Keep flat-screen recovery text clear of the bezel, matching hub-components PlaybackRecovery.
+const FLAT_PLAYBACK_OVERLAY_PADDING = 24;
 
 const WS_MSG_TOUCH = 0x03;
 const WS_MSG_BUTTON = 0x04;
@@ -1009,7 +1011,9 @@ export function SimulatorView({
           ...overlayStyle,
           zIndex: 3,
           background: playbackOverlayTarget ? "transparent" : overlayStyle.background,
-          padding: playbackOverlayTarget ? DUO_PLAYBACK_CARD_PADDING : undefined,
+          padding: playbackOverlayTarget
+            ? DUO_PLAYBACK_CARD_PADDING
+            : FLAT_PLAYBACK_OVERLAY_PADDING,
           boxSizing: "border-box",
           pointerEvents: "auto",
         }}
@@ -1020,6 +1024,7 @@ export function SimulatorView({
             flexDirection: "column",
             alignItems: "center",
             gap: 12,
+            textAlign: "center",
             ...(playbackOverlayTarget && {
               maxWidth: 320,
               maxHeight: "100%",
@@ -1029,7 +1034,6 @@ export function SimulatorView({
               borderRadius: 16,
               background: "rgba(0,0,0,0.72)",
               boxShadow: "0 8px 32px rgba(0,0,0,0.3)",
-              textAlign: "center",
             }),
           }}
         >

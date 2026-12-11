@@ -151,11 +151,7 @@ test("flat playback recovery centers its message with horizontal clearance and r
 test("Duo playback recovery keeps centered translucent card styling", async () => {
   const appliedPaddings: string[] = [];
   const origSetProperty = dom.CSSStyleDeclaration.prototype.setProperty;
-  dom.CSSStyleDeclaration.prototype.setProperty = function (
-    name: string,
-    value: string,
-    priority?: string,
-  ) {
+  dom.CSSStyleDeclaration.prototype.setProperty = function (name, value, priority) {
     if (name === "padding" && value) appliedPaddings.push(value);
     return origSetProperty.call(this, name, value, priority);
   };
