@@ -5,6 +5,7 @@
 **Systems:** ServeSim, ServeEmu, HubClient, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-12-11
+**Revised:** 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
 **Related:** LLP 0002, LLP 0007, LLP 0026
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
@@ -102,9 +103,17 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
 ### Negotiation
 
 1. **The browser always offers audio.** It adds `addTransceiver("audio", { direction: "recvonly" })` after the video transceiver, so the video m-line stays first.
-2. **The server decides.** A server that can send audio for the device answers `sendonly` with a track. A server that cannot (audio turned off, permission missing, older version) answers the audio m-line as `inactive` or rejected. Video must work in every case.
-3. **Old servers.** The browser layers must show that serve-sim and serve-emu from `main` before this change still send video when the offer has an audio m-line.
-4. **Audio state.** The browser shows the audio control only when the answer accepts audio and a track arrives.
+2. **The server decides.** A server that sends audio for the device answers the audio m-line `sendonly`, with an `a=ssrc:` line for the audio track. A new server that does not send audio (audio turned off, permission missing) answers the audio m-line `inactive` or rejected (port 0). Video must work in every case.
+3. **Old serve-emu answers `sendonly` with no audio.** serve-emu before this change answers the audio m-line `sendonly` on a non-zero port, with no `a=ssrc:` line, and sends no audio RTP. Chrome then fires `ontrack` with an audio track that stays muted. node-datachannel reciprocates every `recvonly` m-line on `setRemoteDescription`, and `track.close()` does not change the answer [observed: 2026-12-11, `src/webrtc-publisher.ts` on `main` with headless Chrome]. So a new serve-emu must set the audio m-line to `inactive` or port 0 itself when it does not send audio.
+4. **Old servers.** The browser layers must show that serve-sim and serve-emu from `main` before this change still send video when the offer has an audio m-line, and that the audio control stays hidden.
+5. **Audio state.** The browser shows the audio control only when all of these are true:
+   - The answer's audio m-line has a non-zero port, direction `sendonly` or `sendrecv`, and an `a=ssrc:` line.
+   - An audio track arrived.
+   - The track has received RTP (its first `unmute` event).
+
+   The control hides again when the peer restarts or closes. The last check also hides the control when a server accepts audio but then cannot capture, for example when the iOS permission is missing.
+
+6. **Send audio packets without gaps.** While capture runs, a server sends Opus packets continuously, also during silence. It does not use Opus DTX. The browser needs packets for check 5 and for the "device is playing sound" sign.
 
 ### Browser playback
 
