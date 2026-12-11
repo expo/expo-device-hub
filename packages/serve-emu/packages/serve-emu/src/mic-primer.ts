@@ -15,7 +15,8 @@ import { execText } from "./exec.ts";
  * before the guest prepares a capture stream (LLP 0026, Android rule 2). Once attached, the
  * forwarder stays attached for every subsequent recording while the gRPC stream stays open.
  *
- * This module pushes our minimal {@code vendor/mic-primer.dex} helper and starts it under
+ * This module pushes our minimal {@code dist/mic-primer.dex} helper (built from
+ * {@code android/mic-primer/src/dev/expo/serveemu/MicPrimer.java}) and starts it under
  * {@code app_process}. The helper opens an {@code AudioRecord}, waits until real frames arrive
  * from the guest capture path, prints {@code READY}, and keeps draining frames until the host
  * signals {@code STOP} after opening {@code injectAudio} and writing initial silence packets.
@@ -27,8 +28,8 @@ import { execText } from "./exec.ts";
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
-// `src/mic-primer.ts` → `<pkg>/vendor`; `dist/mic-primer.js` → `<pkg>/vendor`.
-export const MIC_PRIMER_DEX_PATH = join(here, "..", "vendor", "mic-primer.dex");
+// `src/mic-primer.ts` → `<pkg>/dist`; `dist/mic-primer.js` → `<pkg>/dist`.
+export const MIC_PRIMER_DEX_PATH = join(here, "..", "dist", "mic-primer.dex");
 export const MIC_PRIMER_MAIN_CLASS = "dev.expo.serveemu.MicPrimer";
 
 /** Timeout for waiting on the helper to print `READY`. */

@@ -42,6 +42,7 @@
     "vendor/serve-sim/LICENSE",
     "vendor/serve-sim/NOTICE",
     "vendor/serve-emu/dist/**/*.js",
+    "vendor/serve-emu/dist/mic-primer.dex",
     "vendor/serve-emu/vendor",
     "vendor/serve-emu/LICENSE",
     "/expo-module.config.json"

@@ -68,6 +68,7 @@ jobs:
             package/dist/server/cli.mjs \
             package/dist/client/index.html \
             package/vendor/serve-emu/dist/middleware.js \
+            package/vendor/serve-emu/dist/mic-primer.dex \
             package/vendor/serve-sim/dist/middleware.js; do
             grep -qx "$file" /tmp/hub-package-files.txt || { echo "The npm package has no $file" >&2; exit 1; }
           done

@@ -724,53 +724,6 @@ describe("MicInjector", () => {
     await injector.dispose();
   });
 
-  test("eager prime() opens the stream ahead of play() without polling until play()", async () => {
-    const clock = new FakeClock();
-    let recording = false;
-    let recordingChecks = 0;
-    let primeCalls = 0;
-    const streams: FakeStream[] = [];
-    const injector = new MicInjector("emulator-5554", {
-      now: () => clock.now,
-      wait: clock.wait,
-      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
-      isRecording: async () => {
-        recordingChecks++;
-        return recording;
-      },
-      primeStream: async (onReady, signal) => {
-        primeCalls++;
-        await onReady(signal);
-      },
-      openStream: async () => {
-        const stream = fakeStream();
-        streams.push(stream);
-        return stream;
-      },
-      log: () => {},
-    });
-
-    injector.prime();
-    injector.prime(); // idempotent
-    await clock.advance(5_000);
-    expect(primeCalls).toBe(1);
-    expect(streams.length).toBe(1);
-    expect(streams[0]!.packets.length).toBe(PRIME_SILENCE_PACKETS);
-    expect(injector.status().stream).toBe("paused");
-    // No ongoing dumpsys polling while primed and idle before the first play().
-    expect(recordingChecks).toBe(0);
-
-    // First play() while an app is already recording streams immediately on the same primed call.
-    recording = true;
-    injector.play(constantPcm(1_000, 100), { label: "tone" });
-    await clock.advance(0);
-    expect(primeCalls).toBe(1);
-    expect(streams.length).toBe(1);
-    expect(injector.status().stream).toBe("streaming");
-    expect(streams[0]!.packets[PRIME_SILENCE_PACKETS]!.readInt16LE(0)).toBe(50);
-    await injector.dispose();
-  });
-
   test("falls back to OPEN_AFTER_RECORDING_MS when priming fails before helper READY", async () => {
     const clock = new FakeClock();
     let recording = false;
@@ -811,7 +764,7 @@ describe("MicInjector", () => {
     await injector.dispose();
   });
 
-  test("dispose cancels an in-flight eager prime() cleanly", async () => {
+  test("dispose cancels an in-flight prime cleanly", async () => {
     const clock = new FakeClock();
     let aborted = false;
     const injector = new MicInjector("emulator-5554", {
@@ -830,7 +783,7 @@ describe("MicInjector", () => {
       log: () => {},
     });
 
-    injector.prime();
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
     await flush();
     await injector.dispose();
     expect(aborted).toBe(true);
