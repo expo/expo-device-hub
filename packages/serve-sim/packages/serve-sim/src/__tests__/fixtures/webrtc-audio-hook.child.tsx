@@ -122,7 +122,8 @@ const AUDIO_PORT_ZERO_SDP =
   "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\na=ssrc:2 cname:a";
 
 const { useWebRtcStream } = await import("../../client/hooks/use-webrtc-stream");
-const { getStreamAudioState } = await import("../../client/webrtc-audio-stream");
+const { getStreamAudioState, subscribeStreamAudioState } =
+  await import("../../client/webrtc-audio-stream");
 
 let dom: Window;
 let root: Root;
@@ -304,6 +305,8 @@ test("hides audio on peer restart, audio track end (without retrying video), and
   });
   const firstStream = latest!.stream!;
   expect(getStreamAudioState(firstStream).track).not.toBeNull();
+  const seen: Array<MediaStreamTrack | null> = [];
+  const unsubscribe = subscribeStreamAudioState(firstStream, (state) => seen.push(state.track));
 
   await act(async () => {
     latest!.retry();
@@ -312,6 +315,9 @@ test("hides audio on peer restart, audio track end (without retrying video), and
   expect(peers[0]!.closed).toBe(true);
   expect(getStreamAudioState(firstStream).track).toBeNull();
   expect(getStreamAudioState(latest!.stream).track).toBeNull();
+  // Subscribers (SimulatorView, Duo) learn of the restart without polling.
+  expect(seen).toEqual([null]);
+  unsubscribe();
 
   await act(async () => {
     peers[1]!.audioTrack.receiveRtp();
