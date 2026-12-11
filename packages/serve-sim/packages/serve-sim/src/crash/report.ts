@@ -158,18 +158,10 @@ function readFrames(body: Record<string, unknown>): CrashFrame[] {
   return frames;
 }
 
-/** Reads `procPath` from a `.ips` body without exposing host paths on `CrashSummary`. */
-export function parseIpsProcPath(raw: string): string | null {
-  const split = splitIps(raw);
-  if (!split) return null;
-  try {
-    return readString(asObject(JSON.parse(split.bodyText)), "procPath");
-  } catch {
-    return null;
-  }
-}
-
-export function parseCrashReport(raw: string): CrashReport | null {
+/** Parses a `.ips` crash report once, returning its `procPath` separately from public summary fields. */
+export function parseCrashReportDetails(
+  raw: string,
+): { report: CrashReport; procPath: string | null } | null {
   const split = splitIps(raw);
   if (!split) return null;
 
@@ -184,6 +176,7 @@ export function parseCrashReport(raw: string): CrashReport | null {
   }
   if (!body) return null;
 
+  const procPath = readString(body, "procPath");
   const exception = asObject(body.exception);
   const termination = asObject(body.termination);
   const threadTriggered = asObject(asObject(body.legacyInfo)?.threadTriggered);
@@ -204,28 +197,35 @@ export function parseCrashReport(raw: string): CrashReport | null {
   const capturedAt = readString(body, "captureTime") ?? header.timestamp;
 
   return {
-    incidentId: header.incidentId,
-    deviceUdid: deviceUdidOf(readString(body, "procPath")),
-    bundleId: header.bundleId,
-    appName: header.appName ?? readString(body, "procName"),
-    procName: readString(body, "procName"),
-    appVersion: header.appVersion,
-    buildVersion: header.buildVersion,
-    pid: readNumber(body, "pid"),
-    capturedAt,
-    capturedAtMs: parseLogTimestamp(capturedAt),
-    exceptionType,
-    signal,
-    terminationIndicator,
-    faultingQueue: readString(threadTriggered, "queue"),
-    culpritFrame,
-    frames: allFrames.slice(0, Math.max(MAX_FRAMES, appFrame + 1)),
-    signature: [
-      header.bundleId ?? "",
-      exceptionType ?? "",
-      signal ?? "",
-      terminationIndicator ?? "",
-      culpritKey,
-    ].join("|"),
+    procPath,
+    report: {
+      incidentId: header.incidentId,
+      deviceUdid: deviceUdidOf(procPath),
+      bundleId: header.bundleId,
+      appName: header.appName ?? readString(body, "procName"),
+      procName: readString(body, "procName"),
+      appVersion: header.appVersion,
+      buildVersion: header.buildVersion,
+      pid: readNumber(body, "pid"),
+      capturedAt,
+      capturedAtMs: parseLogTimestamp(capturedAt),
+      exceptionType,
+      signal,
+      terminationIndicator,
+      faultingQueue: readString(threadTriggered, "queue"),
+      culpritFrame,
+      frames: allFrames.slice(0, Math.max(MAX_FRAMES, appFrame + 1)),
+      signature: [
+        header.bundleId ?? "",
+        exceptionType ?? "",
+        signal ?? "",
+        terminationIndicator ?? "",
+        culpritKey,
+      ].join("|"),
+    },
   };
+}
+
+export function parseCrashReport(raw: string): CrashReport | null {
+  return parseCrashReportDetails(raw)?.report ?? null;
 }

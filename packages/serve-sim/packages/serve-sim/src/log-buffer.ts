@@ -155,9 +155,10 @@ export class DeviceLogBuffer {
   private readonly evicted = new TimestampBuckets();
   private earliestSeenUs: number | null = null;
   private firstStartedAtUs: number | null = null;
-  private streamGeneration = 0;
-  private sessionStartUs = 0;
   private stoppedRanges: { startUs: number; endUs: number | null }[] = [];
+  private stoppedDroppedCount = 0;
+  private expiredStoppedMinUs: number | null = null;
+  private expiredStoppedMaxUs: number | null = null;
   private stopped = false;
   private readonly batchListeners = new Set<(lines: readonly LogLine[]) => void>();
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -278,8 +279,7 @@ export class DeviceLogBuffer {
       }
     }
 
-    const observedBeforeUs =
-      this.scope === "user-apps" ? this.observed.newestAtOrBefore(cutoffUs) : null;
+    const observedBeforeUs = this.observed.newestAtOrBefore(cutoffUs);
     const newestBeforeUs =
       newestRetainedBeforeUs === null
         ? observedBeforeUs
@@ -370,10 +370,9 @@ export class DeviceLogBuffer {
       return;
     }
     this.child = child;
-    this.streamGeneration += 1;
-    this.sessionStartUs = this.deps.now() * 1_000;
-    if (this.firstStartedAtUs === null) this.firstStartedAtUs = this.sessionStartUs;
-    this.closeStoppedRange();
+    const nowUs = this.deps.now() * 1_000;
+    if (this.firstStartedAtUs === null) this.firstStartedAtUs = nowUs;
+    this.closeStoppedRange(nowUs);
     this.decoder = new StringDecoder("utf8");
     this.partial = "";
     this.dropping = false;
@@ -433,8 +432,7 @@ export class DeviceLogBuffer {
           const meta = parseLogMeta(raw);
           if (meta) {
             const seenUs = meta.timestampUs ?? this.deps.now() * 1_000;
-            const partition = `${this.streamGeneration}:${seenUs < this.sessionStartUs ? 0 : 1}`;
-            this.observed.record(seenUs, partition);
+            this.observed.record(seenUs, String(this.intervalFor(seenUs)));
             this.recordEarliestSeen(seenUs);
           }
           if (isUserAppMeta(meta)) batch.push(this.append(raw));
@@ -467,21 +465,46 @@ export class DeviceLogBuffer {
     }
   }
 
+  private intervalFor(us: number): number {
+    let interval = this.stoppedDroppedCount;
+    for (let i = 0; i < this.stoppedRanges.length; i += 1) {
+      const range = this.stoppedRanges[i]!;
+      if (range.endUs !== null && us >= range.endUs) interval = this.stoppedDroppedCount + i + 1;
+      else break;
+    }
+    return interval;
+  }
+
   private markStopped(): void {
     const last = this.stoppedRanges[this.stoppedRanges.length - 1];
     if (last && last.endUs === null) return;
     this.stoppedRanges.push({ startUs: this.deps.now() * 1_000, endUs: null });
-    if (this.stoppedRanges.length > MAX_STOPPED_RANGES) {
-      this.stoppedRanges.splice(0, this.stoppedRanges.length - MAX_STOPPED_RANGES);
+    while (this.stoppedRanges.length > MAX_STOPPED_RANGES) {
+      const dropped = this.stoppedRanges.shift()!;
+      this.stoppedDroppedCount += 1;
+      if (this.expiredStoppedMinUs === null || dropped.startUs < this.expiredStoppedMinUs) {
+        this.expiredStoppedMinUs = dropped.startUs;
+      }
+      const droppedEndUs = dropped.endUs ?? dropped.startUs;
+      if (this.expiredStoppedMaxUs === null || droppedEndUs > this.expiredStoppedMaxUs) {
+        this.expiredStoppedMaxUs = droppedEndUs;
+      }
     }
   }
 
-  private closeStoppedRange(): void {
+  private closeStoppedRange(atUs: number): void {
     const last = this.stoppedRanges[this.stoppedRanges.length - 1];
-    if (last && last.endUs === null) last.endUs = this.deps.now() * 1_000;
+    if (last && last.endUs === null) last.endUs = atUs;
   }
 
   private hasStoppedBetween(fromUs: number, toUs: number): boolean {
+    if (
+      this.expiredStoppedMinUs !== null &&
+      this.expiredStoppedMinUs < toUs &&
+      this.expiredStoppedMaxUs! > fromUs
+    ) {
+      return true;
+    }
     for (let i = this.stoppedRanges.length - 1; i >= 0; i -= 1) {
       const range = this.stoppedRanges[i]!;
       if (range.startUs < toUs && (range.endUs === null || range.endUs > fromUs)) return true;
@@ -496,6 +519,9 @@ export class DeviceLogBuffer {
       this.head += 1;
       const droppedAtUs = logLineTimestampUs(dropped);
       this.evicted.record(droppedAtUs);
+      if (this.scope === "all") {
+        this.observed.record(droppedAtUs, String(this.intervalFor(droppedAtUs)));
+      }
       this.recordEarliestSeen(droppedAtUs);
     }
     if (this.head > 0 && (this.head > 2048 || this.head * 2 >= this.lines.length)) {

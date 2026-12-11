@@ -1808,6 +1808,43 @@ describe("createCrashRuntime log tail", () => {
     runtimeWithAll.stop();
     withAll.cache.stopAll();
   });
+
+  test("preserves retained delayed app marker in all scope when newer daemon line is evicted", async () => {
+    const { cache, open, setClock } = makeScopedCache(560, crashMs - 9_900);
+    const all = open("all");
+    all.child.emitLines(
+      JSON.stringify({
+        timestamp: oslogTs(crashMs - 9_900),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: "x".repeat(180),
+      }) + "\n",
+    );
+    setClock(crashMs - 9_800);
+    const delayedMarker = containerAppLine("delayed-ok", {
+      timestamp: oslogTs(crashMs - 10_100),
+    });
+    all.child.emitLines(delayedMarker + "\n");
+    setClock(crashMs + 1_000);
+    all.child.emitLines(
+      JSON.stringify({
+        timestamp: oslogTs(crashMs + 1_000),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: "y".repeat(180),
+      }) + "\n",
+    );
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([delayedMarker]);
+    runtime.stop();
+    cache.stopAll();
+  });
 });
 
 test("a report read from a stopped generation cannot enter the replacement store", async () => {
