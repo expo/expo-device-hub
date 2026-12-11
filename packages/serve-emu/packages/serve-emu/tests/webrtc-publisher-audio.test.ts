@@ -202,6 +202,15 @@ class FakeAudioSource implements WebRtcAudioSource {
   }
 }
 
+/** Fails instead of hanging when an offer waits for an audio check that never settles. */
+function settled<T>(promise: Promise<T>, ms = 1000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`offer did not settle within ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 function publisherWith(audio?: WebRtcAudioSource) {
   FakePeerConnection.instances = [];
   FakePeerConnection.answer = ANSWER_WITH_AUDIO;
@@ -296,6 +305,23 @@ describe("setAudioDirections", () => {
     expect(setAudioDirections("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")).toBe(
       "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n",
     );
+    // node-datachannel puts c= right after m=; RFC 8866 puts i=, c=, b= and k= before a= lines.
+    expect(
+      setAudioDirections("m=audio 9 RTP 111\r\nc=IN IP4 0.0.0.0\r\nb=AS:64\r\na=rtcp-mux"),
+    ).toBe("m=audio 9 RTP 111\r\nc=IN IP4 0.0.0.0\r\nb=AS:64\r\na=inactive\r\na=rtcp-mux");
+  });
+
+  test("removes the a=msid that node-datachannel echoes for a sendrecv offer", () => {
+    const answer = [
+      ...ANSWER_VIDEO,
+      "m=audio 9 RTP 111",
+      "a=mid:1",
+      "a=sendrecv",
+      "a=msid:browser-stream browser-track",
+    ].join("\r\n");
+    const result = setAudioDirections(answer, "1");
+    expect(result).not.toContain("a=msid:");
+    expect(section(result, "audio")).toEqual(["m=audio 9 RTP 111", "a=mid:1", "a=sendonly"]);
   });
 
   test("keeps the line endings of the answer", () => {
@@ -449,8 +475,8 @@ describe("WebRtcPublisher audio", () => {
   });
 
   test("rejects an offer whose session closed while the audio check ran", async () => {
-    let answerCheck!: (value: boolean) => void;
-    const source = new FakeAudioSource(new Promise<boolean>((resolve) => (answerCheck = resolve)));
+    // A check that never settles: the rejection must not wait for it.
+    const source = new FakeAudioSource(new Promise<boolean>(() => {}));
     const publisher = publisherWith(source);
     const pending = publisher.handleOffer({
       type: "offer",
@@ -458,18 +484,26 @@ describe("WebRtcPublisher audio", () => {
       sessionId: SESSION,
     });
     await Promise.resolve();
+    expect(publisher.snapshot().signalingPending).toBe(true);
     publisher.closeSession(SESSION);
-    // The check gets a signal, so a slow ffmpeg probe stops and frees the signaling lock.
+    // The check gets a signal, so a slow ffmpeg probe stops.
     expect(source.lastSignal?.aborted).toBe(true);
-    answerCheck(true);
-    await expect(pending).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
+    await expect(settled(pending)).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
     expect(FakePeerConnection.instances).toHaveLength(0);
+    // The signaling lock is free at once, so the next session does not get webrtc_session_busy.
+    expect(publisher.snapshot().signalingPending).toBe(false);
+    const answer = await publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_VIDEO_ONLY,
+      sessionId: SESSION_2,
+    });
+    expect(answer.type).toBe("answer");
     publisher.close();
   });
 
+  // hub-client retries webrtc_stream_changed, and fails at once on webrtc_session_cancelled.
   test("creates no peer when the publisher closes while the audio check runs", async () => {
-    let answerCheck!: (value: boolean) => void;
-    const source = new FakeAudioSource(new Promise<boolean>((resolve) => (answerCheck = resolve)));
+    const source = new FakeAudioSource(new Promise<boolean>(() => {}));
     const publisher = publisherWith(source);
     const pending = publisher.handleOffer({
       type: "offer",
@@ -479,13 +513,44 @@ describe("WebRtcPublisher audio", () => {
     await Promise.resolve();
     publisher.close();
     expect(source.lastSignal?.aborted).toBe(true);
-    answerCheck(true);
-    await expect(pending).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
+    await expect(settled(pending)).rejects.toMatchObject({
+      status: 409,
+      code: "webrtc_stream_changed",
+    });
     expect(FakePeerConnection.instances).toHaveLength(0);
     expect(source.subscribeCalls).toBe(0);
+    for (const sdp of [OFFER_WITH_AUDIO, OFFER_VIDEO_ONLY]) {
+      await expect(
+        publisher.handleOffer({ type: "offer", sdp, sessionId: SESSION_2 }),
+      ).rejects.toMatchObject({ status: 409, code: "webrtc_stream_changed" });
+    }
+  });
+
+  test("reports a stream change when the publisher closes while the peer answers", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    const pending = publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_WITH_AUDIO,
+      sessionId: SESSION,
+    });
+    while (FakePeerConnection.instances.length === 0) await Promise.resolve();
+    publisher.close();
+    await expect(pending).rejects.toMatchObject({ status: 409, code: "webrtc_stream_changed" });
+  });
+
+  test("rejects an audio offer without usable H.264 before the audio check", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
     await expect(
-      publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION_2 }),
-    ).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
+      publisher.handleOffer({
+        type: "offer",
+        sdp: OFFER_WITH_AUDIO.replace("packetization-mode=1", "packetization-mode=0"),
+        sessionId: SESSION,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "unsupported_offer" });
+    expect(source.availableCalls).toBe(0);
+    publisher.close();
   });
 
   test("answers a sendrecv audio offer sendonly, with a=ssrc", async () => {

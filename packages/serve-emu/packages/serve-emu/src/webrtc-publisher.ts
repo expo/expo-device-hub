@@ -243,7 +243,9 @@ export function selectOpusMedia(offerSdp: string): OpusMedia | null {
  * Sets the direction of every audio section of an answer: `sendonly` for `keepMid`, the one that
  * carries audio, and `inactive` for the others. node-datachannel answers each offered audio
  * m-line `sendonly` even when no track sends on it (a browser would wait for audio that never
- * comes), and answers a `sendrecv` offer `sendrecv` (serve-emu receives no audio).
+ * comes), and answers a `sendrecv` offer `sendrecv` (serve-emu receives no audio). It also echoes
+ * the offer's `a=msid` for a `sendrecv` offer; that line goes, so every answer has no audio msid,
+ * as for video.
  */
 export function setAudioDirections(sdp: string, keepMid: string | null = null): string {
   const eol = sdpEol(sdp);
@@ -253,6 +255,7 @@ export function setAudioDirections(sdp: string, keepMid: string | null = null): 
   let sectionLines: string[] = [];
   const flush = () => {
     if (inAudio) {
+      sectionLines = sectionLines.filter((line) => !line.startsWith("a=msid:"));
       const mid = sectionLines.map((line) => /^a=mid:(\S+)/.exec(line)?.[1]).find(Boolean);
       const direction = mid !== undefined && mid === keepMid ? "a=sendonly" : "a=inactive";
       const directionIndex = sectionLines.findIndex((line) =>
@@ -260,9 +263,12 @@ export function setAudioDirections(sdp: string, keepMid: string | null = null): 
       );
       if (directionIndex >= 0) sectionLines[directionIndex] = direction;
       else {
-        // After a=mid:, or else right after the m= line (never after a trailing empty line).
+        // After a=mid:, or else after the m= line and its i=, c=, b= and k= lines (RFC 8866
+        // order), never after a trailing empty line.
         const midIndex = sectionLines.findIndex((line) => line.startsWith("a=mid:"));
-        sectionLines.splice(midIndex >= 0 ? midIndex + 1 : 1, 0, direction);
+        let index = 1;
+        while (index < sectionLines.length && /^[icbk]=/.test(sectionLines[index]!)) index++;
+        sectionLines.splice(midIndex >= 0 ? midIndex + 1 : index, 0, direction);
       }
     }
     output.push(...sectionLines);
@@ -346,12 +352,33 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Asks the source, and answers `false` as soon as `signal` aborts: a source that ignores the
+ * signal must not hold the signaling lock after its session or the publisher closed.
+ */
 async function audioAvailable(source: WebRtcAudioSource, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  let onAbort!: () => void;
+  const aborted = new Promise<boolean>((resolve) => {
+    onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
   try {
-    return await source.available(signal);
+    return await Promise.race([source.available(signal).catch(() => false), aborted]);
   } catch {
     return false;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
+}
+
+/** A closed publisher belongs to a stream that ended; hub-client retries this code. */
+function publisherClosedError(): WebRtcSignalingError {
+  return new WebRtcSignalingError(
+    "The stream changed while WebRTC was starting.",
+    409,
+    "webrtc_stream_changed",
+  );
 }
 
 export async function createWebRtcPublisher(
@@ -390,9 +417,7 @@ export class WebRtcPublisher {
   }
 
   async handleOffer(offer: WebRtcOffer): Promise<WebRtcAnswer> {
-    if (this.closed) {
-      throw new WebRtcSignalingError("WebRTC publisher closed", 409, "webrtc_session_cancelled");
-    }
+    if (this.closed) throw publisherClosedError();
     if (this.cancelledSessionIds.has(offer.sessionId)) {
       throw new WebRtcSignalingError(
         "WebRTC session was cancelled",
@@ -424,6 +449,8 @@ export class WebRtcPublisher {
       const audioSource = this.options.audio;
       let sendAudio = false;
       if (audioMedia !== null && audioSource !== undefined) {
+        // Reject an offer without usable H.264 before the audio check can start ffmpeg.
+        selectH264Media(offer.sdp);
         const check = new AbortController();
         this.pendingAudioCheck = check;
         try {
@@ -433,7 +460,8 @@ export class WebRtcPublisher {
         }
       }
       // close() during the check: do not create a peer that nothing would close.
-      if (this.closed || this.cancelledSessionIds.has(offer.sessionId)) {
+      if (this.closed) throw publisherClosedError();
+      if (this.cancelledSessionIds.has(offer.sessionId)) {
         throw new WebRtcSignalingError(
           "WebRTC session was cancelled",
           409,
@@ -454,14 +482,14 @@ export class WebRtcPublisher {
       });
       this.peers.set(offer.sessionId, peer);
       const answer = await peer.answer(offer);
-      if (peer.closed || this.closed) {
-        throw new Error("WebRTC peer closed before answer was created");
-      }
+      if (this.closed) throw publisherClosedError();
+      if (peer.closed) throw new Error("WebRTC peer closed before answer was created");
       this.options.onKeyframeRequest("WebRTC peer opened");
       return answer;
     } catch (err) {
       peer?.close();
-      throw err;
+      // A peer closed by close() can also fail its answer (a timeout): report the closed stream.
+      throw this.closed ? publisherClosedError() : err;
     } finally {
       if (this.pendingSessionId === offer.sessionId) this.pendingSessionId = null;
     }
