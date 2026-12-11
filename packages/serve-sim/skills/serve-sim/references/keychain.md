@@ -31,7 +31,7 @@ Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](
 - **Running app:** the change applies at once. The next `SecureStore.getItemAsync` returns it. An
   app that cached its sign-in state does not notice; pass `--relaunch`.
 - **Closed app:** Expo SecureStore sets and Generic password or KeychainAccess sets and deletes
-  can queue for up to an hour. SecureStore deletes require a reply, as do React Native Keychain
+  can queue for up to an hour. Disabling Keychain or stopping the owning session removes unclaimed requests. SecureStore deletes require a reply, as do React Native Keychain
   and KeychainSwift sets and deletes. If the helper has not claimed the request by the deadline,
   the CLI withdraws it and exits with an error. Open the app in an up-to-date serve-sim session
   or pass `--relaunch`.

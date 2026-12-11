@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
 import { basename, isAbsolute } from "path";
+import { createKeychainMailbox } from "./native";
 import {
   capabilitiesToApply,
   capabilityDefinition,
@@ -65,6 +66,20 @@ const TERMINATE_TIMEOUT_MS = 15_000;
 // @ref LLP 0011#boot-is-a-readiness-barrier — a just-booted iOS 27 simulator can take more than 15 s per spawn.
 const LAUNCHCTL_TIMEOUT_MS = 30_000;
 
+// @ref LLP 0020#running-and-closed-apps — only unlink exact, still-unclaimed requests.
+function withdrawQueuedRequests(record: RecordedCapability) {
+  if (!Array.isArray(record.queuedRequests)) return;
+  for (const item of record.queuedRequests) {
+    try {
+      createKeychainMailbox(item.container).withdrawSync(item.name);
+    } catch {
+      console.warn(
+        "Could not withdraw a queued Keychain request. It may still apply before expiry.",
+      );
+    }
+  }
+}
+
 function releaseLaunchStateUnlocked(
   udid: string,
   ownerPid: number,
@@ -80,7 +95,10 @@ function releaseLaunchStateUnlocked(
   if (exclusivePid === ownerPid || (exclusivePid !== undefined && ownerIsGone(exclusivePid)))
     delete previous.exclusivePid;
   for (const record of Object.values(previous.capabilities)) {
-    if (record.ownerPid === ownerPid) onRelease?.(record);
+    if (record.ownerPid === ownerPid) {
+      withdrawQueuedRequests(record);
+      onRelease?.(record);
+    }
   }
   if (
     Object.keys(kept).length === 0 &&
@@ -844,7 +862,13 @@ async function enableCapabilitiesUnlocked(
 
   const previous = readLaunchState(udid);
   const added = Object.fromEntries(
-    capabilities.map((capability) => [capability.name, { ...capability, bundleId, ownerPid }]),
+    capabilities.map((capability) => {
+      const queuedRequests = previous?.capabilities[capability.name]?.queuedRequests;
+      return [
+        capability.name,
+        { ...capability, bundleId, ownerPid, ...(queuedRequests ? { queuedRequests } : {}) },
+      ];
+    }),
   );
   const state: LaunchState = {
     ...(previous ?? { launchArgs: [], capabilities: {} }),
@@ -1005,6 +1029,8 @@ async function disableCapabilityUnlocked(
       : {}),
   };
   const booted = await withdrawLaunchState(udid, state);
+  const removed = previous.capabilities[name];
+  if (removed) withdrawQueuedRequests(removed);
   // The saved session still needs its loader when capture reboots an offline device.
   if (armSession && !booted) armedHere.add(udid);
   if (relaunch && booted) await relaunchTarget(udid, bundleId, state);

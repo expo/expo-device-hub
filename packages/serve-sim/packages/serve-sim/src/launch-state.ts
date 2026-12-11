@@ -17,6 +17,8 @@ export interface Capability {
 }
 
 export interface RecordedCapability extends Capability {
+  /** Host-only metadata. Never copy request contents into launch state. */
+  queuedRequests?: { container: string; name: string }[];
   /** The app to relaunch, when one was named. Never narrows what loads. */
   bundleId: string | null;
   /** Null keeps the capability alive after a one-shot command exits. */

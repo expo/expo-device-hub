@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Gabe Debes
 **Date:** 2026-10-27
-**Revised:** 2026-12-03
+**Revised:** 2026-12-11
 **Related:** LLP 0007, LLP 0010
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -45,7 +45,7 @@ tmp/serve-sim-keychain/responses/<nonce>.json               app writes, one rena
 
 ## Running and closed apps
 
-A request to a running app that loaded the dylib gets an answer at once. An app that is closed, or that started before the session armed the loader, does not answer. With `keepQueued`, the request stays in the mailbox, and the dylib applies it when the app next starts. Only a queued request lasts an hour. An immediate request expires after its reply window and grace period, even if the host exits while waiting. For a relaunch, expiry also includes the time allowed for the launch command. If the launch fails and the request cannot be withdrawn, the CLI asks the caller to check the result in the app. The helper acknowledges an expired request without applying its operations [observed: `requestKeychainUnlocked` in `src/sim-keychain.ts` and `answer` in `Sources/SimKeychain/sim-keychain.m`].
+A request to a running app that loaded the dylib gets an answer at once. An app that is closed, or that started before the session armed the loader, does not answer. With `keepQueued`, the CLI records the container and request filename under the Keychain owner while holding the device lock. The helper can claim it on launch. Disabling Keychain or stopping that owner withdraws each unclaimed request. A request the app already claimed can still finish. Only a queued request lasts an hour. An immediate request expires after its reply window and grace period, even if the host exits while waiting. For a relaunch, expiry also includes the time allowed for the launch command. If the launch fails and the request cannot be withdrawn, the CLI asks the caller to check the result in the app. The helper acknowledges an expired request without applying its operations [observed: `requestKeychainUnlocked` in `src/sim-keychain.ts` and `answer` in `Sources/SimKeychain/sim-keychain.m`].
 
 When the app is closed, the local CLI can queue Expo SecureStore sets and Generic password or KeychainAccess sets and deletes. SecureStore deletes require a reply, as do React Native Keychain and KeychainSwift mutations. The next app launch could load a helper that does not support these operations. Open the app or use `--relaunch` for these commands. Controls require a reply for every write or delete [observed: `setKeychainValues` and `deleteKeychainValues` in `src/keychain.ts`, `run` in `Sources/SimKeychain/sim-keychain.m`].
 
@@ -101,4 +101,4 @@ The inspector waits for a fresh app report after the foreground feed clears or d
 
 - No Android support: serve-emu has no equivalent of the in-app write.
 - Items protected by biometrics (`kSecAttrAccessControl`) are not written.
-- Local queued requests can outlive the CLI that submitted them. The helper claims and removes them on its next launch. Older regular mailbox files are pruned on the next host request. Expiry bounds when an operation can take effect. File removal also needs a helper or host cleanup pass.
+- Local queued requests can outlive the CLI that submitted them. A forced kill or filesystem error can prevent cleanup. The one-hour expiry still limits when the helper can apply the request. The next host request prunes older files.

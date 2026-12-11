@@ -6,7 +6,7 @@ import { join } from "path";
 import { execFile, execFileSync } from "child_process";
 import { promisify } from "util";
 import * as launchManager from "../launch-manager";
-import { writeLaunchState } from "../launch-state";
+import { readLaunchState, writeLaunchState } from "../launch-state";
 import * as native from "../native";
 import * as simctlModule from "../simctl";
 import {
@@ -496,4 +496,50 @@ test("refuses a system app, which the capability loader never reaches", async ()
   await expect(runKeychainOperations("UDID", "com.apple.Preferences", [SET])).rejects.toThrow(
     "com.apple.Preferences is a system app",
   );
+});
+
+test("only the owning session withdraws its unclaimed CLI requests", async () => {
+  const state = useTempStateDir();
+  const root = container();
+  const udid = "QUEUE-OWNER";
+  const simctl = spyOn(simctlModule, "simctl").mockImplementation(async ([action]) =>
+    action === "get_app_container" ? root : "",
+  );
+  try {
+    writeLaunchState(udid, {
+      launchArgs: [],
+      capabilities: {
+        keychain: {
+          name: "keychain",
+          ownerPid: process.pid,
+          bundleId: null,
+          scope: "userApps",
+          dylib: "/test.dylib",
+        },
+      },
+    });
+    const dir = mailbox(root).requests;
+    await requestKeychain(root, [SET], { keepQueued: true, timeoutMs: 0 });
+    const unrelated = readdirSync(dir);
+    for (let i = 0; i < 2; i++) {
+      expect(
+        await runKeychainOperations(udid, "dev.test.app", [SET], { keepQueued: true }),
+      ).toEqual({ applied: false });
+    }
+    const names = readdirSync(dir);
+    expect(names).toHaveLength(3);
+    const queued = readLaunchState(udid)?.capabilities.keychain?.queuedRequests;
+    expect(queued).toHaveLength(2);
+    expect(JSON.stringify(queued)).not.toContain(SET.data);
+    launchManager.releaseLaunchState(udid, process.ppid);
+    expect(readdirSync(dir)).toHaveLength(3);
+    const claimed = names.find((name) => !unrelated.includes(name))!;
+    const claimedName = claimed + ".123.claimed";
+    await fs.rename(join(dir, claimed), join(dir, claimedName));
+    launchManager.releaseLaunchState(udid, process.pid);
+    expect(readdirSync(dir).sort()).toEqual([...unrelated, claimedName].sort());
+  } finally {
+    simctl.mockRestore();
+    state.restore();
+  }
 });

@@ -998,6 +998,19 @@ describeOrSkip("keychain round trip", () => {
         1,
       );
       expect(readdirSync(requests)).toEqual([]);
+
+      // A separate CLI process can queue, but its request belongs to this preview.
+      expect(keychainCli(["set", APP, KEY + "=cancel-on-disable"])).toMatchObject({
+        status: 0,
+        output: { applied: false },
+      });
+      expect(readdirSync(requests)).toHaveLength(1);
+      try {
+        await toggle(11, false);
+        expect(readdirSync(requests)).toEqual([]);
+      } finally {
+        await toggle(12, true);
+      }
     } finally {
       await messages.return?.();
       events.terminate();
