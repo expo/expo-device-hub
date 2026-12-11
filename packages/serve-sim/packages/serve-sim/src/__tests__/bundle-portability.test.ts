@@ -91,6 +91,7 @@ describeIfBuilt("bundle portability", () => {
     );
     expect(pkg.files).toContain("dist/simmic/libSimMicInjector.dylib");
     expect(pkg.files).toContain("dist/simmic/serve-sim-mic-helper");
+    expect(pkg.files).toContain("src/mic-frames.ts");
     expect(hub.files).toContain("vendor/serve-sim/dist/simmic");
   });
 

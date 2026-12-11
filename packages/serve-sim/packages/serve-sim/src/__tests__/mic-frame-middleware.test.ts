@@ -3,13 +3,15 @@ import { randomUUID } from "crypto";
 import { EventEmitter } from "events";
 import { mkdirSync, rmSync } from "fs";
 import net from "net";
-import { dirname } from "path";
+import { dirname, join } from "path";
 
+import * as device from "../device";
 import { clearEventLogForTests, readEventLog } from "../event-log";
 import * as hostActions from "../host-actions";
 import { micHelperSocketFile } from "../mic-helper";
 import { simMiddleware } from "../middleware";
-import { useTempStateDir } from "./helpers";
+import { createExecWebSocketHandler } from "../socket/server-control";
+import { installShims, useTempStateDir } from "./helpers";
 
 const TOKEN = "mic-frame-middleware-test";
 const PCM = Buffer.from([0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00]);
@@ -267,4 +269,155 @@ test("singleDevice policy rejects mic.enable and binary audio for another device
   expect(socket.replies.filter((r) => "micStopped" in r)).toEqual([{ micStopped: other }]);
   await Bun.sleep(50);
   expect(otherMic.connections).toBe(0);
+});
+
+test("a mic action by UDID waits for an earlier action's name lookup", async () => {
+  const udid = randomUUID().toUpperCase();
+  let finishLookup!: () => void;
+  const lookup = new Promise<void>((resolve) => {
+    finishLookup = resolve;
+  });
+  const resolveBooted = spyOn(device, "resolveBootedDeviceAsync").mockImplementation(
+    async (name) => {
+      if (name !== "My Test Phone") return name.toUpperCase();
+      await lookup;
+      return udid;
+    },
+  );
+  const resolveAny = spyOn(device, "resolveDeviceAsync").mockImplementation(async (name) =>
+    name === "My Test Phone" ? udid : name.toUpperCase(),
+  );
+  try {
+    const socket = await connect(middleware());
+    const send = (id: number, name: string, params: Record<string, unknown>) =>
+      socket.emit("message", Buffer.from(JSON.stringify({ id, action: name, params })), false);
+    send(1, "mic.enable", { udid: "My Test Phone", source: "silence" });
+    send(2, "mic.disable", { udid });
+    await Bun.sleep(20);
+    expect(action).not.toHaveBeenCalled();
+    finishLookup();
+    await socket.reply((reply) => reply.id === 2);
+    expect(
+      action.mock.calls.map((call: unknown[]) => (call[0] as { action: string }).action),
+    ).toEqual(["mic.enable", "mic.disable"]);
+  } finally {
+    resolveAny.mockRestore();
+    resolveBooted.mockRestore();
+  }
+});
+
+test("a mic stream switch still queued when its socket closes never runs", async () => {
+  const udid = randomUUID().toUpperCase();
+  // Models the helper: each stream selection gets a new ID, drops the audio connections of the
+  // older one, and refuses a handshake that names an older ID.
+  let selection = 0;
+  const connections = new Set<net.Socket>();
+  const chunks: Buffer[] = [];
+  const path = micHelperSocketFile(udid);
+  mkdirSync(dirname(path), { recursive: true });
+  rmSync(path, { force: true });
+  paths.push(path);
+  const server = net.createServer((socket) => {
+    peers.push(socket);
+    socket.once("data", (data: Buffer) => {
+      const named = (JSON.parse(data.toString("utf8").split("\n")[0]!) as { selection?: number })
+        .selection;
+      if (named !== selection) {
+        socket.end(
+          '{"ok":false,"error":"The stream source was selected again after this claim."}\n',
+        );
+        return;
+      }
+      connections.add(socket);
+      socket.write('{"ok":true,"audio":true}\n');
+      socket.on("data", (pcm: Buffer) => chunks.push(pcm));
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  action.mockImplementation(async (msg: { params?: { source?: string } }) => {
+    if (++calls === 2) await slow;
+    if (msg.params?.source !== "stream") return { stdout: "", stderr: "", exitCode: 0 };
+    selection++;
+    for (const socket of connections) socket.destroy();
+    connections.clear();
+    return { stdout: JSON.stringify({ streamSelection: selection }), stderr: "", exitCode: 0 };
+  });
+
+  const sim = middleware();
+  const owner = await connect(sim);
+  const other = await connect(sim);
+  await enableMicStream(owner, udid, 1);
+  const switchStream = (socket: Socket, id: number) =>
+    socket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ id, action: "mic.switch", params: { udid, source: "stream" } })),
+      false,
+    );
+  switchStream(owner, 2);
+  switchStream(other, 1);
+  await Bun.sleep(20);
+  other.close();
+  release();
+  expect(await owner.reply((reply) => reply.id === 2)).toMatchObject({ exitCode: 0 });
+  await Bun.sleep(20);
+
+  expect(calls).toBe(2);
+  expect(selection).toBe(2);
+  owner.emit("message", audioMessage(udid, 48_000, PCM), true);
+  await until(() => Buffer.concat(chunks).length >= 4 + PCM.length);
+  expect(owner.replies.filter((reply) => "micStopped" in reply)).toEqual([]);
+});
+
+test("mic.play over exec-ws sanitizes external file paths in stdout", async () => {
+  const udid = randomUUID().toUpperCase();
+  const shim = installShims({
+    "serve-sim": `#!/bin/sh
+printf '{"ok":true,"source":"file","playbackState":"playing","arg":"/Users/example/Music/secret.wav","udid":"%s"}\\n' "${udid}"
+`,
+  });
+  action.mockRestore();
+  try {
+    const handler = createExecWebSocketHandler({
+      path: "/exec-ws",
+      execToken: TOKEN,
+      serveSimBinPath: join(shim.dir, "serve-sim"),
+    });
+    const socket = new Socket();
+    sockets.push(socket);
+    expect(
+      handler(
+        new Request("http://localhost/exec-ws", {
+          headers: { host: "localhost", "sec-websocket-protocol": `serve-sim.token.${TOKEN}` },
+        }),
+        socket,
+      ),
+    ).toBe(true);
+    await socket.reply((reply) => reply.ready === true);
+    socket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ id: 1, action: "mic.play", params: { udid } })),
+      false,
+    );
+    const reply = await socket.reply((r) => r.id === 1);
+    expect(reply.exitCode).toBe(0);
+    expect(JSON.parse(String(reply.stdout))).toMatchObject({
+      ok: true,
+      source: "file",
+      playbackState: "playing",
+      arg: "secret.wav",
+      udid,
+    });
+  } finally {
+    shim.restore();
+  }
 });
