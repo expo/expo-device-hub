@@ -7,7 +7,9 @@ on:
   pull_request:
     paths:
       - packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts
+      - packages/serve-emu/packages/serve-emu/src/emulator-audio.ts
       - packages/serve-emu/packages/serve-emu/src/opus-encoder.ts
+      - packages/serve-emu/packages/serve-emu/tests/emulator-audio*.ts
       - packages/serve-emu/packages/serve-emu/tests/emulator-grpc-stream-audio*.ts
       - packages/serve-emu/packages/serve-emu/tests/opus-encoder.test.ts
       - packages/serve-emu/packages/serve-emu/tests/fixtures/android-device.ts
@@ -80,7 +82,9 @@ jobs:
         working_directory: packages/serve-emu/packages/serve-emu
         env:
           SERVE_EMU_AUDIO_E2E_SERIAL: emulator-5554
-        run: bun test tests/emulator-grpc-stream-audio.e2e.test.ts tests/opus-encoder.test.ts
+        run: >-
+          bun test tests/emulator-grpc-stream-audio.e2e.test.ts tests/emulator-audio.e2e.test.ts
+          tests/opus-encoder.test.ts
 
       - name: Upload the emulator log
         uses: eas/upload_artifact

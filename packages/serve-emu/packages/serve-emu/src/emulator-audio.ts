@@ -1,0 +1,408 @@
+import {
+  EmulatorGrpcClient,
+  ensureEmulatorGrpcEndpoint,
+  type AudioOutputFormat,
+  type EmulatorAudioPacket,
+} from "./emulator-grpc.ts";
+import {
+  OPUS_CHANNELS,
+  OPUS_FRAME_BYTES,
+  OPUS_FRAME_MS,
+  OPUS_SAMPLE_RATE,
+  OpusEncoder,
+  type OpusEncoderOptions,
+} from "./opus-encoder.ts";
+
+/** The format that serve-emu asks `streamAudio` for: what Opus encodes without resampling. */
+export const EMULATOR_AUDIO_FORMAT: AudioOutputFormat = {
+  samplingRate: OPUS_SAMPLE_RATE,
+  channels: OPUS_CHANNELS === 2 ? "stereo" : "mono",
+  sampleFormat: "s16",
+};
+const PCM_FRAME_BYTES = 4;
+
+/**
+ * The emulator sends about 10 ms of PCM every 10 ms, up to 10 ms late, while the device plays
+ * sound. It sends nothing while the device's audio output is idle. After this long with no PCM,
+ * capture treats the emulator as idle and encodes silence.
+ */
+const IDLE_AFTER_MS = 60;
+/**
+ * The emulator's audio clock and the host clock differ by a few ms each second. Encoding follows
+ * the emulator, and the browser's jitter buffer absorbs the difference. Capture corrects only
+ * when the encoded time moves this far from the host clock: it drops or adds one frame.
+ */
+const MAX_DRIFT_FRAMES = 400 / OPUS_FRAME_MS;
+/** After a longer stall of the event loop, restart the clock instead of catching up. */
+const MAX_CATCH_UP_FRAMES = 50;
+const RETRY_MIN_MS = 250;
+const RETRY_MAX_MS = 5_000;
+const ENCODER_RESTART_MS = 1_000;
+/** ffmpeg that has not read its input for this long is stuck: restart it. */
+const ENCODER_STUCK_MS = 500;
+
+/** Reads the emulator's PCM until the call ends. Must close what it opens. */
+export type EmulatorAudioStreamOpener = (
+  onPacket: (packet: EmulatorAudioPacket) => void,
+  signal: AbortSignal,
+) => Promise<void>;
+
+export type OpusEncoderLike = Pick<OpusEncoder, "write" | "close">;
+
+export type EmulatorAudioClock = {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+};
+
+export type EmulatorAudioCaptureOptions = {
+  serial: string;
+  openStream?: EmulatorAudioStreamOpener;
+  createEncoder?: (options: OpusEncoderOptions) => OpusEncoderLike;
+  clock?: EmulatorAudioClock;
+};
+
+export type EmulatorAudioCaptureSnapshot = {
+  running: boolean;
+  listeners: number;
+  packetsEncoded: number;
+  /** Frames of silence that capture added while the emulator sent nothing. */
+  silentFrames: number;
+  /** Frames dropped because the emulator ran ahead of the host clock. */
+  droppedFrames: number;
+  encoderDroppedFrames: number;
+  streamRestarts: number;
+  encoderRestarts: number;
+  lastError: string | null;
+};
+
+const realClock: EmulatorAudioClock = {
+  now: () => performance.now(),
+  setTimeout: (callback, ms) => {
+    const timer = setTimeout(callback, ms);
+    timer.unref?.();
+    return timer;
+  },
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+function streamOpenerForSerial(serial: string): EmulatorAudioStreamOpener {
+  return async (onPacket, signal) => {
+    // @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — the token endpoint, never -grpc
+    // Discover again for every call: a restarted emulator can have a new port and token.
+    const endpoint = await ensureEmulatorGrpcEndpoint(serial, signal);
+    const client = new EmulatorGrpcClient(endpoint);
+    try {
+      await client.streamAudio(EMULATOR_AUDIO_FORMAT, onPacket, signal);
+    } finally {
+      client.close();
+    }
+  };
+}
+
+function sameFormat(format: AudioOutputFormat): boolean {
+  return (
+    format.samplingRate === EMULATOR_AUDIO_FORMAT.samplingRate &&
+    format.channels === EMULATOR_AUDIO_FORMAT.channels &&
+    format.sampleFormat === EMULATOR_AUDIO_FORMAT.sampleFormat
+  );
+}
+
+/** A FIFO of PCM bytes that hands out fixed-size frames. */
+export class PcmQueue {
+  #chunks: Buffer[] = [];
+  #bytes = 0;
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  push(chunk: Buffer): void {
+    if (!chunk.length) return;
+    this.#chunks.push(chunk);
+    this.#bytes += chunk.length;
+  }
+
+  /** Takes `size` bytes from the front, padded at the end with zeros (silence) when short. */
+  take(size: number): Buffer {
+    const frame = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size && this.#chunks.length) {
+      const head = this.#chunks[0]!;
+      const count = Math.min(size - offset, head.length);
+      head.copy(frame, offset, 0, count);
+      offset += count;
+      if (count === head.length) this.#chunks.shift();
+      else this.#chunks[0] = head.subarray(count);
+    }
+    this.#bytes -= offset;
+    return frame;
+  }
+
+  clear(): void {
+    this.#chunks = [];
+    this.#bytes = 0;
+  }
+}
+
+/**
+ * Captures one emulator's audio output with gRPC `streamAudio` and encodes it to 20 ms Opus
+ * packets. One capture serves every listener of the emulator. It runs while it has at least one
+ * listener: the first {@link subscribe} starts it, and the last unsubscribe stops it.
+ *
+ * While the emulator sends PCM, capture encodes each complete 20 ms frame when it arrives. While
+ * the emulator sends nothing (the device is silent, the call reconnects, or the emulator
+ * restarts), a 20 ms clock encodes silence. So listeners get a packet every 20 ms while capture
+ * runs, and the packet count stays within {@link MAX_DRIFT_FRAMES} of the host clock.
+ */
+export class EmulatorAudioCapture {
+  readonly serial: string;
+  readonly #openStream: EmulatorAudioStreamOpener;
+  readonly #createEncoder: (options: OpusEncoderOptions) => OpusEncoderLike;
+  readonly #clock: EmulatorAudioClock;
+  /** One entry for each subscribe call, so the same function can subscribe twice. */
+  readonly #listeners = new Set<{ listener: (packet: Buffer) => void }>();
+  readonly #queue = new PcmQueue();
+  #abort: AbortController | null = null;
+  #encoder: OpusEncoderLike | null = null;
+  #tickTimer: unknown = null;
+  #encoderRestartTimer: unknown = null;
+  #clockStartMs = 0;
+  /** Frames encoded since the clock started: the encoded time, in frames. */
+  #frames = 0;
+  #lastPcmAtMs = Number.NEGATIVE_INFINITY;
+  #packetsEncoded = 0;
+  #silentFrames = 0;
+  #droppedFrames = 0;
+  #encoderDroppedFrames = 0;
+  #encoderBlockedSinceMs: number | null = null;
+  #streamRestarts = 0;
+  #encoderRestarts = 0;
+  #lastError: string | null = null;
+
+  constructor(options: EmulatorAudioCaptureOptions) {
+    this.serial = options.serial;
+    this.#openStream = options.openStream ?? streamOpenerForSerial(options.serial);
+    this.#createEncoder =
+      options.createEncoder ?? ((encoderOptions) => new OpusEncoder(encoderOptions));
+    this.#clock = options.clock ?? realClock;
+  }
+
+  get running(): boolean {
+    return this.#abort !== null;
+  }
+
+  /** Adds a listener for Opus packets. Returns a function that removes it. */
+  subscribe(listener: (packet: Buffer) => void): () => void {
+    // @ref-pending LLP 0032#capture-lifetime — capture runs only while a listener (muted or not) exists
+    const entry = { listener };
+    this.#listeners.add(entry);
+    if (!this.#abort) this.#start();
+    return () => {
+      // A no-op after close() or a second call, so it cannot remove a later subscription.
+      if (!this.#listeners.delete(entry)) return;
+      if (this.#listeners.size === 0) this.#stop();
+    };
+  }
+
+  /** Stops capture and removes every listener. */
+  close(): void {
+    this.#listeners.clear();
+    this.#stop();
+  }
+
+  snapshot(): EmulatorAudioCaptureSnapshot {
+    return {
+      running: this.running,
+      listeners: this.#listeners.size,
+      packetsEncoded: this.#packetsEncoded,
+      silentFrames: this.#silentFrames,
+      droppedFrames: this.#droppedFrames,
+      encoderDroppedFrames: this.#encoderDroppedFrames,
+      streamRestarts: this.#streamRestarts,
+      encoderRestarts: this.#encoderRestarts,
+      lastError: this.#lastError,
+    };
+  }
+
+  #start(): void {
+    const abort = new AbortController();
+    this.#abort = abort;
+    this.#queue.clear();
+    this.#clockStartMs = this.#clock.now();
+    this.#frames = 0;
+    this.#lastPcmAtMs = Number.NEGATIVE_INFINITY;
+    this.#startEncoder();
+    this.#scheduleTick();
+    void this.#readLoop(abort.signal);
+  }
+
+  #stop(): void {
+    const abort = this.#abort;
+    if (!abort) return;
+    this.#abort = null;
+    abort.abort(new Error("emulator audio capture stopped"));
+    if (this.#tickTimer !== null) this.#clock.clearTimeout(this.#tickTimer);
+    if (this.#encoderRestartTimer !== null) this.#clock.clearTimeout(this.#encoderRestartTimer);
+    this.#tickTimer = null;
+    this.#encoderRestartTimer = null;
+    const encoder = this.#encoder;
+    this.#encoder = null;
+    void encoder?.close();
+    this.#queue.clear();
+  }
+
+  #startEncoder(): void {
+    this.#encoderBlockedSinceMs = null;
+    let encoder: OpusEncoderLike | null = null;
+    try {
+      // OpusEncoder reports output and exits asynchronously, after it is assigned below.
+      encoder = this.#createEncoder({
+        onPacket: (packet) => {
+          if (!encoder || this.#encoder !== encoder) return;
+          this.#packetsEncoded++;
+          for (const { listener } of this.#listeners) {
+            try {
+              listener(packet);
+            } catch {}
+          }
+        },
+        onExit: (reason) => {
+          if (!encoder || this.#encoder !== encoder) return;
+          this.#encoderFailed(reason);
+        },
+      });
+      this.#encoder = encoder;
+    } catch (error) {
+      this.#encoderFailed(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  #encoderFailed(reason: string): void {
+    this.#encoderBlockedSinceMs = null;
+    this.#lastError = `Opus encoder: ${reason}`;
+    const failed = this.#encoder;
+    this.#encoder = null;
+    void failed?.close();
+    if (!this.#abort || this.#encoderRestartTimer !== null) return;
+    this.#encoderRestartTimer = this.#clock.setTimeout(() => {
+      this.#encoderRestartTimer = null;
+      if (!this.#abort) return;
+      this.#encoderRestarts++;
+      this.#startEncoder();
+    }, ENCODER_RESTART_MS);
+  }
+
+  async #readLoop(signal: AbortSignal): Promise<void> {
+    let attempt = 0;
+    while (!signal.aborted) {
+      let received = false;
+      try {
+        await this.#openStream((packet) => {
+          if (signal.aborted) return;
+          if (!sameFormat(packet.format)) {
+            throw new Error(`streamAudio sent ${JSON.stringify(packet.format)}`);
+          }
+          if (packet.audio.length % PCM_FRAME_BYTES !== 0) {
+            throw new Error(`streamAudio sent ${packet.audio.length} bytes, not whole frames`);
+          }
+          received = true;
+          this.#receivePcm(packet.audio);
+        }, signal);
+        if (!signal.aborted) this.#lastError = "streamAudio ended";
+      } catch (error) {
+        if (signal.aborted) break;
+        this.#lastError = `streamAudio: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      if (signal.aborted) break;
+      this.#streamRestarts++;
+      attempt = received ? 0 : attempt + 1;
+      const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.max(0, attempt - 1));
+      await new Promise<void>((resolve) => {
+        const timer = this.#clock.setTimeout(done, delay);
+        function done() {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }
+        const onAbort = () => {
+          this.#clock.clearTimeout(timer);
+          done();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
+
+  /** Frames that the host clock says should have been encoded by now. */
+  #clockFrames(now: number): number {
+    return Math.floor((now - this.#clockStartMs) / OPUS_FRAME_MS);
+  }
+
+  #receivePcm(audio: Buffer): void {
+    // An empty packet is not sound: it must not keep capture out of its idle state.
+    if (!audio.length) return;
+    const now = this.#clock.now();
+    this.#lastPcmAtMs = now;
+    this.#queue.push(audio);
+    while (this.#queue.bytes >= OPUS_FRAME_BYTES) {
+      const frame = this.#queue.take(OPUS_FRAME_BYTES);
+      if (this.#frames - this.#clockFrames(now) >= MAX_DRIFT_FRAMES) {
+        // The emulator ran ahead of the host clock by MAX_DRIFT_FRAMES: drop one frame.
+        this.#droppedFrames++;
+        continue;
+      }
+      this.#encode(frame);
+    }
+  }
+
+  #scheduleTick(): void {
+    const nextAt = this.#clockStartMs + (this.#clockFrames(this.#clock.now()) + 1) * OPUS_FRAME_MS;
+    const delay = Math.max(1, nextAt - this.#clock.now());
+    this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), delay);
+  }
+
+  #tick(): void {
+    this.#tickTimer = null;
+    if (!this.#abort) return;
+    const now = this.#clock.now();
+    let behind = this.#clockFrames(now) - this.#frames;
+    if (behind > MAX_CATCH_UP_FRAMES) {
+      // The process stalled (for example, the host slept), idle or not. Skip the lost time.
+      this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
+      behind = 1;
+    }
+    if (now - this.#lastPcmAtMs >= IDLE_AFTER_MS) {
+      // The emulator is idle. Flush the end of the last sound, then fill with silence up to now.
+      if (this.#queue.bytes > 0) {
+        this.#encode(this.#queue.take(OPUS_FRAME_BYTES));
+        behind--;
+      }
+      for (; behind > 0; behind--) {
+        this.#silentFrames++;
+        this.#encode(Buffer.alloc(OPUS_FRAME_BYTES));
+      }
+    } else if (behind > MAX_DRIFT_FRAMES) {
+      // The emulator fell behind the host clock by MAX_DRIFT_FRAMES: add one frame of silence.
+      this.#silentFrames++;
+      this.#encode(Buffer.alloc(OPUS_FRAME_BYTES));
+    }
+    this.#scheduleTick();
+  }
+
+  #encode(frame: Buffer): void {
+    this.#frames++;
+    const encoder = this.#encoder;
+    if (encoder?.write(frame)) {
+      this.#encoderBlockedSinceMs = null;
+      return;
+    }
+    this.#encoderDroppedFrames++;
+    if (!encoder) return;
+    // Time, not a count of frames: one tick can try many frames while ffmpeg drains.
+    const now = this.#clock.now();
+    this.#encoderBlockedSinceMs ??= now;
+    if (now - this.#encoderBlockedSinceMs >= ENCODER_STUCK_MS) {
+      this.#encoderFailed(`ffmpeg did not read its input for ${ENCODER_STUCK_MS} ms`);
+    }
+  }
+}
