@@ -69,6 +69,26 @@ export function showCameraFrameGrant(): void {
   });
 }
 
+const MICROPHONE_GRANT_TOAST_ID = "microphone-allowed";
+
+export async function microphoneFrameGrantToast(): Promise<ClipboardToast | null> {
+  const grant = takeFramePermissionGrant("microphone");
+  if (!grant || !(await browserMayAllow("microphone"))) return null;
+  return grant === "allowed"
+    ? { status: "success", message: "Microphone allowed. Pick Browser microphone again" }
+    : { status: "info", message: "Pick Browser microphone again" };
+}
+
+export function showMicrophoneFrameGrant(): void {
+  void microphoneFrameGrantToast().then((content) => {
+    if (content) {
+      toast.custom(() => <ClipboardToastContent toast={content} />, {
+        id: MICROPHONE_GRANT_TOAST_ID,
+      });
+    }
+  });
+}
+
 export function UploadToastContent({ toast }: { toast: UploadToast }) {
   const isError = toast.status === "error";
   const isUploading = toast.status === "uploading";
