@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Device } from "../src/adb.ts";
 import { MicAudioError } from "../src/mic-audio.ts";
-import { MicInjector, MicInjectors } from "../src/mic-injector.ts";
+import { MIC_BUSY_ERROR, MicInjector, MicInjectors } from "../src/mic-injector.ts";
 import { createRouter, type EmuApp } from "../src/middleware.ts";
 import { handleMicrophoneRequest } from "../src/microphone.ts";
 import { parseMicrophoneStatusResponse } from "../src/shared/api-contracts.ts";
@@ -98,6 +98,59 @@ describe("handleMicrophoneRequest", () => {
     const status = parseMicrophoneStatusResponse(await stopped.json()).microphone;
     // The injector keeps waiting, so the call stays armed for the next recording.
     expect(status).toMatchObject({ stream: "waiting", source: { kind: "silence" } });
+    await injectors.disposeAll();
+  });
+
+  test("clears source and busy error on DELETE after FAILED_PRECONDITION (grpc-status 9)", async () => {
+    const injectors = new MicInjectors(
+      (serial) =>
+        new MicInjector(serial, {
+          isRecording: async () => true,
+          openAfterRecordingMs: 0,
+          primeStream: null,
+          openStream: async () => {
+            const done = Promise.reject(
+              new Error("injectAudio: grpc-status 9 (There can be only one microphone active)"),
+            );
+            done.catch(() => {});
+            return {
+              done,
+              write: async () => {
+                throw new Error("call has ended");
+              },
+              end: async () => {},
+            };
+          },
+          log: () => {},
+        }),
+    );
+
+    const played = await call(injectors, "POST", "/api/microphone/audio?label=tone", {
+      body: new Uint8Array([1, 2, 3]),
+      decode: async () => PCM,
+    });
+    expect(played.status).toBe(200);
+    // Let the microtask queue settle the rejected injectAudio stream.
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+    const busyRes = await call(injectors, "GET", "/api/microphone");
+    expect(parseMicrophoneStatusResponse(await busyRes.json()).microphone).toEqual({
+      serial: SERIAL,
+      supported: true,
+      stream: "idle",
+      source: { kind: "silence" },
+      lastError: MIC_BUSY_ERROR,
+    });
+
+    const stopped = await call(injectors, "DELETE", "/api/microphone/audio");
+    expect(stopped.status).toBe(200);
+    expect(parseMicrophoneStatusResponse(await stopped.json()).microphone).toEqual({
+      serial: SERIAL,
+      supported: true,
+      stream: "idle",
+      source: { kind: "silence" },
+      lastError: null,
+    });
     await injectors.disposeAll();
   });
 

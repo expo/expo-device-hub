@@ -154,6 +154,11 @@ public final class MicPrimer {
         }
       }
 
+      if (!stopRequested.get()) {
+        System.err.println("ERROR: mic primer timed out after " + timeoutMs + " ms");
+        return 6;
+      }
+
       return 0;
     } catch (Throwable t) {
       t.printStackTrace(System.err);

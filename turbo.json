@@ -7,6 +7,11 @@
       "dependsOn": ["^build"],
       "outputs": ["dist/**"]
     },
+    "serve-emu#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"],
+      "passThroughEnv": ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"]
+    },
     "expo-emulator-capture#build:linux-x64": {
       "outputs": ["dist/linux-x64/**"]
     },

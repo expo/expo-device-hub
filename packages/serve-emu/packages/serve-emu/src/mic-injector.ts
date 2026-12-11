@@ -59,8 +59,18 @@ export const MAX_AHEAD_MS = 100;
 export const PRIME_SILENCE_PACKETS = 1;
 /** How long the primer keeps reading after the silence packet so QEMU's ring buffer drains. */
 export const PRIME_DRAIN_MS = 60;
+/** Maximum consecutive post-READY gRPC errors during priming before falling back to recording wait. */
+export const MAX_PRIME_GRPC_RETRIES = 3;
+/** Fixed user-facing error when another Hub already holds the emulator's sole `injectAudio` call. */
+export const MIC_BUSY_ERROR =
+  "Only one Hub can send microphone audio to this emulator. Another Hub is already connected.";
 /** Cap on estimated unread audio left in QEMU's ring buffer when a recording stops. */
 const MAX_CARRYOVER_MS = RECORDING_STALE_MS;
+
+function isMicBusyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bgrpc-status\s+9\b/.test(message);
+}
 
 const PACKET_BYTES = (MIC_BYTES_PER_SECOND * PACKET_MS) / 1_000;
 const SILENCE = Buffer.alloc(PACKET_BYTES);
@@ -192,6 +202,7 @@ export class MicInjector {
   /** Sends silence. An open call stays open (LLP 0026, Android rule 3). */
   stop(): MicInjectorStatus {
     this.#source = null;
+    if (this.#state === "idle") this.#lastError = null;
     return this.status();
   }
 
@@ -259,10 +270,12 @@ export class MicInjector {
 
   #start(): void {
     if (this.#run) return;
+    if (this.#lastError === MIC_BUSY_ERROR) this.#lastError = null;
     this.#state = "waiting";
-    this.#run = this.#loop().finally(() => {
-      this.#run = null;
+    const run = this.#loop().finally(() => {
+      if (this.#run === run) this.#run = null;
     });
+    this.#run = run;
   }
 
   /**
@@ -302,6 +315,7 @@ export class MicInjector {
       onHelperReady?.();
       if (leaseSignal.aborted) throw leaseSignal.reason;
       let stream: AudioInjectionStream | null = null;
+      let streamClosedError: Error | null = null;
       const openPromise = this.#openStream(MIC_FORMAT, this.#streamAbort.signal);
       // If the lease aborts while openStream is pending, close any late-resolving stream.
       openPromise.then(
@@ -318,7 +332,6 @@ export class MicInjector {
         opened = stream;
         this.#stream = stream;
         // Fail immediately if the emulator rejects or closes injectAudio during attachment.
-        let streamClosedError: Error | null = null;
         const streamEnded = stream.done.then(
           () => {
             streamClosedError = new Error("injectAudio: stream ended during mic priming");
@@ -352,6 +365,12 @@ export class MicInjector {
           stream.end().catch(() => {});
         }
         opened = null;
+        if (!(error instanceof MicPrimerError)) {
+          // Flush one microtask so an already-rejected `stream.done` populates `streamClosedError`
+          // instead of being masked by a generic `stream.write` "call has ended" error.
+          if (!streamClosedError) await Promise.resolve();
+          if (streamClosedError) throw streamClosedError;
+        }
         throw error;
       }
     }, signal);
@@ -361,7 +380,11 @@ export class MicInjector {
 
   async #loop(): Promise<void> {
     const signal = this.#abort.signal;
+    let primeGrpcFailures = 0;
     while (!signal.aborted) {
+      let retryDelayMs = RECORDING_POLL_MS;
+      let primedThisIteration = false;
+      let wroteInSend = false;
       try {
         this.#state = "waiting";
         await this.#prepareStream(signal);
@@ -375,18 +398,39 @@ export class MicInjector {
           } catch (primeError) {
             if (signal.aborted) return;
             // Helper or lease errors (including premature helper exit after READY) fall back to
-            // waiting for an app recording; gRPC open/write errors go through normal retry + boot
-            // verification.
-            if (helperReady && !(primeError instanceof MicPrimerError)) throw primeError;
-            const message = primeError instanceof Error ? primeError.message : String(primeError);
-            this.#log(
-              `${this.serial}: mic priming failed (${message}); falling back to recording wait`,
-            );
-            this.#primingDisabled = true;
-            this.#state = "waiting";
+            // waiting for an app recording; gRPC open/write errors go through busy detection or
+            // bounded backoff + boot verification.
+            if (helperReady && !(primeError instanceof MicPrimerError)) {
+              if (isMicBusyError(primeError)) throw primeError;
+              primeGrpcFailures++;
+              if (primeGrpcFailures < MAX_PRIME_GRPC_RETRIES) {
+                retryDelayMs = RECORDING_POLL_MS * 4 ** (primeGrpcFailures - 1);
+                throw primeError;
+              }
+              const message = primeError instanceof Error ? primeError.message : String(primeError);
+              this.#log(
+                `${this.serial}: mic priming failed after ${primeGrpcFailures} attempts (${message}); falling back to recording wait`,
+              );
+              this.#lastError = message;
+              this.#primingDisabled = true;
+              this.#state = "waiting";
+              this.#stream = null;
+              this.#resetStream();
+            } else {
+              const message = primeError instanceof Error ? primeError.message : String(primeError);
+              this.#log(
+                `${this.serial}: mic priming failed (${message}); falling back to recording wait`,
+              );
+              this.#primingDisabled = true;
+              this.#state = "waiting";
+            }
           }
           if (primed) {
-            await this.#sendAudio(signal, primed);
+            primedThisIteration = true;
+            await this.#sendAudio(signal, primed, () => {
+              wroteInSend = true;
+              primeGrpcFailures = 0;
+            });
             continue;
           }
         }
@@ -394,7 +438,30 @@ export class MicInjector {
         await this.#sendAudio(signal);
       } catch (error) {
         if (signal.aborted) return;
+        if (isMicBusyError(error)) {
+          if (this.#lastError !== MIC_BUSY_ERROR) {
+            this.#log(`${this.serial}: ${MIC_BUSY_ERROR}`);
+          }
+          this.#lastError = MIC_BUSY_ERROR;
+          this.#source = null;
+          this.#state = "idle";
+          this.#stream = null;
+          this.#resetStream();
+          this.#run = null;
+          return;
+        }
         const message = error instanceof Error ? error.message : String(error);
+        if (primedThisIteration && !wroteInSend) {
+          primeGrpcFailures++;
+          if (primeGrpcFailures >= MAX_PRIME_GRPC_RETRIES) {
+            this.#log(
+              `${this.serial}: mic priming failed after ${primeGrpcFailures} attempts (${message}); falling back to recording wait`,
+            );
+            this.#primingDisabled = true;
+          } else {
+            retryDelayMs = RECORDING_POLL_MS * 4 ** (primeGrpcFailures - 1);
+          }
+        }
         // A broken emulator fails every attempt. Log each new error once.
         if (message !== this.#lastError) this.#log(`${this.serial}: ${message}`);
         this.#lastError = message;
@@ -419,7 +486,7 @@ export class MicInjector {
           }
         }
         // Wait a little before the next attempt, so a broken emulator does not spin.
-        await this.#wait(RECORDING_POLL_MS, signal).catch(() => {});
+        await this.#wait(retryDelayMs, signal).catch(() => {});
       }
     }
   }
@@ -454,7 +521,11 @@ export class MicInjector {
   }
 
   /** Opens the call (or reuses a primed one) and sends paced packets until it fails or stops. */
-  async #sendAudio(signal: AbortSignal, primedStream?: AudioInjectionStream): Promise<void> {
+  async #sendAudio(
+    signal: AbortSignal,
+    primedStream?: AudioInjectionStream,
+    onWrite?: () => void,
+  ): Promise<void> {
     let stream: AudioInjectionStream;
     let recording: boolean;
     let lastConfirmedRecordingAt: number;
@@ -559,7 +630,14 @@ export class MicInjector {
         () => {
           sawInactive = false;
         },
+        onWrite,
       );
+    } catch (error) {
+      // Flush one microtask so an already-rejected `stream.done` populates `failure`
+      // instead of being masked by a generic `stream.write` "call has ended" error.
+      if (!failure) await Promise.resolve();
+      if (failure) throw failure;
+      throw error;
     } finally {
       watchAbort.abort();
       wake();
@@ -577,6 +655,7 @@ export class MicInjector {
     lastConfirmedRecordingAt: () => number,
     sawInactive: () => boolean,
     clearSawInactive: () => void,
+    onWrite?: () => void,
   ): Promise<void> {
     let startedAt = this.#now();
     let sentMs = 0;
@@ -641,6 +720,7 @@ export class MicInjector {
       }
       await stream.write(this.#nextPacket());
       hasWritten = true;
+      onWrite?.();
       sentMs += PACKET_MS;
     }
   }

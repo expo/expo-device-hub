@@ -7,10 +7,14 @@ and include enough verification detail for reviewers to reproduce your results.
 
 ## Development Setup
 
-Required for the device-free development and CI checks:
+Required for device-free tests (`test`, `coverage`, `typecheck`):
 
 - Bun 1.3.14 (the version pinned by the repository)
 - Node.js 18+
+
+Required for `setup`, `build`, and `check` (compiles `dist/mic-primer.dex` from `MicPrimer.java`):
+
+- JDK (`javac`) and an Android SDK with a platform `android.jar` and `d8` (`ANDROID_HOME` or `ANDROID_SDK_ROOT`)
 
 Optional prerequisites for manual runtime validation:
 
@@ -80,12 +84,13 @@ Run the same aggregate check used by CI before requesting review:
 bun run --filter serve-emu check
 ```
 
-The aggregate check verifies generated documentation, runs package coverage,
-checks the server, browser, and test TypeScript projects, builds the production
-UI, and exercises the packed package. The default CI suite is entirely
-device-free: fake clocks, timers, sockets, processes, and sessions exercise
-lifecycle and protocol behavior without an Android SDK, ADB, an emulator, or a
-connected device.
+The aggregate check verifies generated documentation, builds the production UI,
+library, and `dist/mic-primer.dex`, runs package coverage, checks the server,
+browser, and test TypeScript projects, and exercises the packed package. The
+unit test, coverage, and typecheck suites are entirely device-free: fake clocks,
+timers, sockets, processes, and sessions exercise lifecycle and protocol
+behavior without ADB, an emulator, or a connected device (while `build` and
+`check` compile `dist/mic-primer.dex` using `javac` and the Android SDK).
 
 The package smoke check verifies the CLI and the `serve-emu`,
 `serve-emu/middleware`, `serve-emu/stream-socket`, and

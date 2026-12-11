@@ -96,7 +96,7 @@ bun run --filter serve-emu start
 # -> http://localhost:3300
 ```
 
-`setup` downloads the pinned `scrcpy-server-v4.0` into `packages/serve-emu/vendor/` and builds the browser UI. The CLI also runs the scrcpy setup lazily on first start, so you can skip the setup step for a quick local run.
+`setup` downloads the pinned `scrcpy-server-v4.0` into `packages/serve-emu/vendor/`, builds the browser UI, and compiles `dist/mic-primer.dex` from `MicPrimer.java` (using `javac` and the Android SDK's `android.jar` / `d8`). The CLI also runs the scrcpy setup lazily on first start, so you can skip the setup step for a quick local run (without `dist/mic-primer.dex`, microphone injection falls back to waiting 1 s after an app starts recording).
 
 The download comes from the scrcpy GitHub release. To use a mirror, set `SERVE_EMU_SCRCPY_BASE_URL` to a base URL that keeps the release layout (`<base>/v4.0/scrcpy-server-v4.0`). A download that fails with a server or network error is tried up to 3 times. If the mirror fails, the download falls back to the GitHub release.
 
