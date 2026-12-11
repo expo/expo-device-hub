@@ -369,6 +369,10 @@ function estimateFreqHz(pcmStereo: Int16Array, frameCount: number): number {
 
 interface HelperReply {
   ok: boolean;
+  protocol?: number;
+  helperRevision?: number;
+  streamSelection?: number;
+  initialError?: string;
   connected?: boolean;
   source?: string;
   playbackState?: string;
@@ -396,7 +400,7 @@ interface HelperReply {
 
 function sendRawLine(socketPath: string, line: string, timeoutMs = 3000): Promise<HelperReply> {
   return new Promise((resolve, reject) => {
-    const c = net.createConnection(socketPath);
+    const c = new net.Socket();
     let buf = "";
     let settled = false;
     const timer = setTimeout(() => {
@@ -436,7 +440,10 @@ function sendRawLine(socketPath: string, line: string, timeoutMs = 3000): Promis
         reject(new Error("socket closed before reply"));
       }
     });
-    c.write(line);
+    c.on("connect", () => {
+      c.write(line);
+    });
+    c.connect(socketPath);
   });
 }
 
@@ -450,11 +457,11 @@ function sendHelperCommand(
 
 function openAudioStream(
   socketPath: string,
-  opts: { sampleRate?: number; channels?: number } = {},
+  opts: { sampleRate?: number; channels?: number; selection?: unknown } = {},
   timeoutMs = 3000,
 ): Promise<{ socket: net.Socket; reply: HelperReply; closed: Promise<void> }> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
+    const socket = new net.Socket();
     let buf = "";
     let settled = false;
     let resolveClosed!: () => void;
@@ -501,7 +508,10 @@ function openAudioStream(
         reject(new Error("socket closed before audio handshake reply"));
       }
     });
-    socket.write(JSON.stringify({ action: "audio", ...opts }) + "\n");
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ action: "audio", ...opts }) + "\n");
+    });
+    socket.connect(socketPath);
   });
 }
 
@@ -525,6 +535,25 @@ async function waitFor(
   return false;
 }
 
+async function waitForHelperReady(
+  socketPath: string,
+  proc: ChildProcess,
+  budgetMs = 5000,
+): Promise<HelperReply | null> {
+  const deadline = Date.now() + budgetMs;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null || proc.signalCode !== null) return null;
+    try {
+      const reply = await sendHelperCommand(socketPath, { action: "status" }, 500);
+      if (reply.ok) return reply;
+    } catch {
+      // Retry ENOENT / ECONNREFUSED until the helper finishes listening.
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return null;
+}
+
 const describeIf = shouldRun ? describe : describe.skip;
 
 describeIf("SimMicHelper integration", () => {
@@ -537,6 +566,7 @@ describeIf("SimMicHelper integration", () => {
   let tinyTone30msPath = "";
   let twoTonePath = "";
   let corruptWavPath = "";
+  let emptyWavPath = "";
   let helper: ChildProcess | null = null;
   let helperStderr = "";
 
@@ -547,6 +577,7 @@ describeIf("SimMicHelper integration", () => {
     tinyTone30msPath = join(tempDir, "tone-1000-30ms-48k.wav");
     twoTonePath = join(tempDir, "two-tone-1000-500-48k.wav");
     corruptWavPath = join(tempDir, "corrupt.wav");
+    emptyWavPath = join(tempDir, "empty.wav");
 
     // 0.5 s @ 44.1 kHz with 440 Hz = 220.0 exact cycles so loop wrap is click-free.
     writeSineWav(tone440Path, {
@@ -580,6 +611,13 @@ describeIf("SimMicHelper integration", () => {
       amplitude: 0.5,
     });
     writeFileSync(corruptWavPath, "not a valid wav file");
+    writeSineWav(emptyWavPath, {
+      sampleRate: 48000,
+      channels: 1,
+      freqHz: 440,
+      durationSec: 0,
+      amplitude: 0.5,
+    });
 
     helper = spawn(HELPER_PATH, ["--shm", SHM_NAME, "--socket", SOCKET_PATH], {
       stdio: ["ignore", "ignore", "pipe"],
@@ -588,10 +626,10 @@ describeIf("SimMicHelper integration", () => {
       helperStderr += chunk.toString("utf8");
     });
 
-    const ok = await waitFor(() => existsSync(SOCKET_PATH), 5000);
-    if (!ok) {
+    const ready = await waitForHelperReady(SOCKET_PATH, helper, 5000);
+    if (!ready) {
       throw new Error(
-        `SimMicHelper never bound socket ${SOCKET_PATH}\n` +
+        `SimMicHelper never responded to status on ${SOCKET_PATH}\n` +
           `stderr:\n${helperStderr.slice(0, 800)}`,
       );
     }
@@ -1412,6 +1450,254 @@ describeIf("SimMicHelper integration", () => {
       expect(client4Evicted).toBe(true);
     } finally {
       await closeShm(handle);
+    }
+  });
+
+  test("reports protocol, helperRevision, and incrementing streamSelection, and rejects stale audio selection without evicting active owner", async () => {
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    let activeClient: { socket: net.Socket; reply: HelperReply; closed: Promise<void> } | null =
+      null;
+    try {
+      const silenceStatus = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "silence",
+      });
+      expect(silenceStatus.ok).toBe(true);
+      expect(silenceStatus.protocol).toBe(SIMMIC_RING_VERSION);
+      expect(silenceStatus.helperRevision).toBe(1);
+      expect(silenceStatus.streamSelection).toBeUndefined();
+
+      const sw1 = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" });
+      expect(sw1.ok).toBe(true);
+      expect(sw1.protocol).toBe(SIMMIC_RING_VERSION);
+      expect(sw1.helperRevision).toBe(1);
+      expect(typeof sw1.streamSelection).toBe("number");
+      const sel1 = sw1.streamSelection!;
+      expect(sel1).toBeGreaterThan(0);
+
+      const sw2 = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" });
+      expect(sw2.ok).toBe(true);
+      const sel2 = sw2.streamSelection!;
+      expect(sel2).toBeGreaterThan(sel1);
+
+      const statusInStream = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(statusInStream.ok).toBe(true);
+      expect(statusInStream.protocol).toBe(SIMMIC_RING_VERSION);
+      expect(statusInStream.helperRevision).toBe(1);
+      expect(statusInStream.streamSelection).toBe(sel2);
+
+      // Claim stream with current selection.
+      activeClient = await openAudioStream(SOCKET_PATH, {
+        sampleRate: 48000,
+        channels: 1,
+        selection: sel2,
+      });
+      expect(activeClient.reply.ok).toBe(true);
+      expect(activeClient.reply.audio).toBe(true);
+
+      // Stale selection (sel1) and invalid selection types must be rejected WITHOUT evicting activeClient.
+      const staleClaim = await sendHelperCommand(SOCKET_PATH, {
+        action: "audio",
+        sampleRate: 48000,
+        channels: 1,
+        selection: sel1,
+      });
+      expect(staleClaim.ok).toBe(false);
+      expect(staleClaim.error).toContain("selected again");
+
+      const boolSelection = await sendHelperCommand(SOCKET_PATH, {
+        action: "audio",
+        sampleRate: 48000,
+        channels: 1,
+        selection: true,
+      });
+      expect(boolSelection.ok).toBe(false);
+
+      const activeWasEvicted = await Promise.race([
+        activeClient.closed.then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 120)),
+      ]);
+      expect(activeWasEvicted).toBe(false);
+
+      // Confirm activeClient still owns the stream and can push PCM frames into SHM.
+      const wStart = readHeader(handle.buffer).writeFrame;
+      const pushFrames = 1920; // 40 ms >= 30 ms prefill
+      const pcm = Buffer.alloc(pushFrames * 2);
+      for (let i = 0; i < pushFrames; i++) pcm.writeInt16LE(7777, i * 2);
+      activeClient.socket.write(framePcmChunk(pcm));
+
+      const wrote = await waitFor(
+        () =>
+          readHeader(handle.buffer).active === 1 &&
+          readHeader(handle.buffer).writeFrame >= wStart + BigInt(pushFrames),
+        1500,
+      );
+      expect(wrote).toBe(true);
+      const frames = readRingFrames(handle.buffer, wStart, pushFrames);
+      expect(frames[0]).toBe(7777);
+      expect(frames[1]).toBe(7777);
+    } finally {
+      if (activeClient) {
+        activeClient.socket.end();
+        await activeClient.closed;
+      }
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  });
+
+  test("rejects embedded NUL path and empty 0-frame WAV without crashing or disrupting active source", async () => {
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const switched = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: tone440Path,
+        loop: true,
+      });
+      expect(switched.ok).toBe(true);
+      const started = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(started.ok).toBe(true);
+      expect(started.connected).toBe(true);
+
+      // Embedded NUL byte must return an error reply without throwing NSCharacterConversionException.
+      const nulReply = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: `${tone440Path}\u0000.wav`,
+      });
+      expect(nulReply.ok).toBe(false);
+      expect(nulReply.source).toBe("file");
+      expect(nulReply.connected).toBe(true);
+
+      // Empty 0-frame WAV must be rejected before stopping the current source.
+      const emptyReply = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: emptyWavPath,
+      });
+      expect(emptyReply.ok).toBe(false);
+      expect(emptyReply.error).toContain("empty");
+      expect(emptyReply.source).toBe("file");
+      expect(emptyReply.connected).toBe(true);
+
+      // Verify the previous looping file is still actively writing frames.
+      const wBefore = readHeader(handle.buffer).writeFrame;
+      expect(await waitFor(() => readHeader(handle.buffer).writeFrame > wBefore, 1000)).toBe(true);
+    } finally {
+      await closeShm(handle);
+    }
+  });
+
+  test("switching to a file right after a reader heartbeat stops stays armed until a newer heartbeat arrives", async () => {
+    const handle = await openExistingShm(SHM_NAME, true);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+
+      // Simulate a recording app whose lastReadNs heartbeat arrived immediately before the switch
+      // (well within the 200 ms reader-active window).
+      writeLastReadNs(handle.buffer, await nowNs());
+      const wBefore = readHeader(handle.buffer).writeFrame;
+
+      const switched = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: twoTonePath,
+        loop: false,
+      });
+      expect(switched.ok).toBe(true);
+      expect(switched.playbackState).toBe("armed");
+      expect(switched.connected).toBe(false);
+
+      // Must stay armed and not write frames despite the stale recent heartbeat.
+      await new Promise((r) => setTimeout(r, 120));
+      const stillArmed = readHeader(handle.buffer);
+      expect(stillArmed.active).toBe(0);
+      expect(stillArmed.writeFrame).toBe(wBefore);
+
+      // A newer heartbeat arriving after arming must wake playback immediately.
+      writeLastReadNs(handle.buffer, await nowNs());
+      const woke = await waitFor(() => readHeader(handle.buffer).active === 1, 1000);
+      expect(woke).toBe(true);
+    } finally {
+      writeLastReadNs(handle.buffer, 0n);
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  });
+
+  test("startup with missing --source file falls back to silence, reports initialError, and clears it after valid switch", async () => {
+    const initShm = `/ssmic-init-${TAG}`;
+    const initSock = `/tmp/ssmic-init-${TAG}.sock`;
+    const missingFile = join(tempDir, "startup-missing.wav");
+    let stderr = "";
+    const proc = spawn(
+      HELPER_PATH,
+      ["--shm", initShm, "--socket", initSock, "--source", "file", "--arg", missingFile],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    try {
+      const status = await waitForHelperReady(initSock, proc, 5000);
+      expect(status).not.toBeNull();
+      if (!status) {
+        throw new Error(`fallback helper failed to start\nstderr:\n${stderr.slice(0, 800)}`);
+      }
+      expect(status.ok).toBe(true);
+      expect(status.protocol).toBe(SIMMIC_RING_VERSION);
+      expect(status.helperRevision).toBe(1);
+      expect(status.source).toBe("silence");
+      expect(status.connected).toBe(false);
+      expect(typeof status.initialError).toBe("string");
+      expect(status.initialError!.length).toBeGreaterThan(0);
+
+      const recovered = await sendHelperCommand(initSock, {
+        action: "switch",
+        source: "file",
+        arg: tone440Path,
+        loop: false,
+      });
+      expect(recovered.ok).toBe(true);
+      expect(recovered.source).toBe("file");
+      expect(recovered.initialError).toBeUndefined();
+
+      const afterStatus = await sendHelperCommand(initSock, { action: "status" });
+      expect(afterStatus.ok).toBe(true);
+      expect(afterStatus.initialError).toBeUndefined();
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          proc.once("exit", () => resolve());
+        });
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+        const clean = await Promise.race([
+          exited.then(() => true),
+          new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
+        ]);
+        if (!clean && proc.exitCode === null && proc.signalCode === null) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {}
+        }
+      }
+      try {
+        const sys = await loadFfi();
+        sys.shm_unlink(Buffer.from(`${initShm}\0`));
+      } catch {}
+      try {
+        rmSync(initSock, { force: true });
+      } catch {}
     }
   });
 
