@@ -65,17 +65,29 @@ func emit(_ event: Event) {
   var offset = 0
   while offset < bytes.count {
     let written = bytes[offset...].withUnsafeBytes { write(2, $0.baseAddress, $0.count) }
-    if written < 0 {
-      if errno == EINTR { continue }
-      return
-    }
+    if written < 0 && errno == EINTR { continue }
+    if written <= 0 { return }
     offset += written
   }
 }
 
+private let exitLatch: UnsafeMutablePointer<UInt64> = {
+  let latch = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+  latch.initialize(to: 0)
+  return latch
+}()
+
+/// True for the first caller only. Every exit path claims it, so a signal during
+/// teardown or a timeout that fires late cannot change the exit code or add an event.
+func claimExit() -> Bool { simaudio_exchange(exitLatch, 1) == 0 }
+
 /// Reports a failure and exits without teardown. Use only where teardown could block,
 /// or where nothing needs it: the tap and aggregate device are private to this process.
+/// If another exit is already under way, this thread waits for it instead.
 func fail(_ exitCode: ExitCode, _ code: ErrorCode, _ message: String) -> Never {
+  guard claimExit() else {
+    while true { pause() }
+  }
   emit(.error(code, message))
   _exit(exitCode.rawValue)
 }

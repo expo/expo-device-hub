@@ -23,11 +23,15 @@ case .failure(let error): fail(.usage, .usage, "\(error.message)\n\(usageText)")
 }
 
 let control = DispatchQueue(label: "serve-sim-audio-tap.control")
+// Signals get their own queue, so a blocked Core Audio call on `control` cannot hold them.
+let signalQueue = DispatchQueue(label: "serve-sim-audio-tap.signals")
 let ring = AudioRing(capacityFrames: 65_536)
 var writer: FrameWriter?
 
-/// Clean stop on `control`. If the stop blocks, the timer exits anyway.
+/// Clean stop on `control`. If the stop blocks, the timer exits anyway. Only the first
+/// exit request counts.
 func shutdown(_ code: ExitCode, error: (ErrorCode, String)? = nil) {
+  guard claimExit() else { return }
   if let error { emit(.error(error.0, error.1)) }
   DispatchQueue.global().asyncAfter(deadline: .now() + teardownTimeout) { _exit(code.rawValue) }
   control.async {
@@ -39,7 +43,7 @@ func shutdown(_ code: ExitCode, error: (ErrorCode, String)? = nil) {
 var signalSources: [DispatchSourceSignal] = []
 for number in [SIGTERM, SIGINT] {
   signal(number, SIG_IGN)
-  let source = DispatchSource.makeSignalSource(signal: number, queue: control)
+  let source = DispatchSource.makeSignalSource(signal: number, queue: signalQueue)
   source.setEventHandler { shutdown(.clean) }
   source.resume()
   signalSources.append(source)

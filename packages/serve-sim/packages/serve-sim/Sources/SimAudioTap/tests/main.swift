@@ -74,7 +74,7 @@ func readAll(_ ring: AudioRing, maxBacklog: Int = 1_000, keep: Int = 500) -> ([F
 }
 
 do {
-  let ring = AudioRing(capacityFrames: 1_024)
+  let ring = AudioRing(capacityFrames: 65_536)
   let stereo: [Float] = [1, -1, 2, -2, 3, -3]
   ring.write(interleaved: stereo, frames: 3, channels: 2)
   let (out, dropped) = readAll(ring)
@@ -96,7 +96,7 @@ do {
 
 do {
   // The reader fell behind by more than the backlog limit: only the newest `keep` frames remain.
-  let ring = AudioRing(capacityFrames: 1_024)
+  let ring = AudioRing(capacityFrames: 65_536)
   let frames = (0..<800).flatMap { [Float($0), Float($0)] }
   ring.write(interleaved: frames, frames: 800, channels: 2)
   let (out, dropped) = readAll(ring, maxBacklog: 600, keep: 300)
@@ -105,12 +105,93 @@ do {
 }
 
 do {
-  // The producer lapped the reader: never return frames it wrote over.
-  let ring = AudioRing(capacityFrames: 1_024)
-  let frames = (0..<3_000).flatMap { [Float($0), Float($0)] }
-  ring.write(interleaved: frames, frames: 3_000, channels: 2)
-  let (out, _) = readAll(ring, maxBacklog: 1_000, keep: 500)
-  check(out.first == 2_500 && out.last == 2_999, "ring after a lap returns only the newest frames")
+  // A reader far behind (more than a whole lap) gets only the newest frames.
+  let ring = AudioRing(capacityFrames: 65_536)
+  let piece = (0..<8_000).flatMap { [Float($0), Float($0)] }
+  for _ in 0..<10 { ring.write(interleaved: piece, frames: 8_000, channels: 2) }
+  let (out, dropped) = readAll(ring, maxBacklog: 1_000, keep: 500)
+  check(out.count == 1_000 && out.first == 7_500 && out.last == 7_999, "ring after a lap returns only the newest frames")
+  check(dropped == 79_500, "ring counts every frame it skipped (\(dropped))")
+}
+
+do {
+  // One write over the cap keeps only its newest frames.
+  let ring = AudioRing(capacityFrames: 65_536)
+  let big = (0..<10_000).flatMap { [Float($0), Float($0)] }
+  ring.write(interleaved: big, frames: 10_000, channels: 2)
+  let (out, _) = readAll(ring, maxBacklog: 20_000, keep: 20_000)
+  check(out.count == AudioRing.maxWriteFrames * 2 && out.first == Float(10_000 - AudioRing.maxWriteFrames),
+        "a write over maxWriteFrames keeps its newest frames")
+}
+
+do {
+  // The producer laps the copy while the reader is "preempted": the copied frames are dropped.
+  let ring = AudioRing(capacityFrames: 65_536)
+  var position = 0
+  func produce(_ frames: Int) {
+    let values = (position..<position + frames).flatMap { [Float($0), Float($0)] }
+    ring.write(interleaved: values, frames: frames, channels: 2)
+    position += frames
+  }
+  for _ in 0..<8 { produce(8_000) }
+  let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 65_536 * 2)
+  let lapped = ring.read(
+    into: buffer, maxFrames: 65_536, maxBacklog: ring.safeSpan, keep: ring.safeSpan,
+    afterCopy: { for _ in 0..<3 { produce(8_000) } })
+  check(lapped.frames == 0 && lapped.dropped > 0, "a read lapped during its copy returns no frames")
+  let next = ring.read(into: buffer, maxFrames: 65_536, maxBacklog: ring.safeSpan, keep: ring.safeSpan)
+  let inOrder = (0..<next.frames).allSatisfy { buffer[$0 * 2] == Float(position - next.frames + $0) }
+  check(next.frames > 0 && inOrder, "the next read resumes at the newest frames, in order")
+  buffer.deallocate()
+}
+
+do {
+  // Smoke test: a producer thread and a reader thread at full speed. Equal speeds do not
+  // force a lap (the test above does); this checks ordering and that nothing crashes. Each frame holds its own position, so a torn
+  // read (a slot written over during the copy) shows up as a value out of sequence.
+  let ring = AudioRing(capacityFrames: 65_536)
+  let stop = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+  stop.initialize(to: 0)
+  let producerDone = DispatchSemaphore(value: 0)
+  let producer = Thread {
+    var position = 0
+    let chunk = UnsafeMutablePointer<Float>.allocate(capacity: 512 * 2)
+    while simaudio_load_acquire(stop) == 0 && position < 16_000_000 {
+      for frame in 0..<512 {
+        chunk[frame * 2] = Float(position + frame)
+        chunk[frame * 2 + 1] = Float(position + frame)
+      }
+      ring.write(interleaved: chunk, frames: 512, channels: 2)
+      position += 512
+    }
+    chunk.deallocate()
+    producerDone.signal()
+  }
+  producer.start()
+  let readFrames = 32_768
+  let buffer = UnsafeMutablePointer<Float>.allocate(capacity: readFrames * 2)
+  var torn = 0
+  var returned = 0
+  var previous: Float = -1
+  let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+  while DispatchTime.now().uptimeNanoseconds < deadline {
+    // Each read starts a whole safe span behind and copies a lot, so the producer laps it often.
+    let result = ring.read(into: buffer, maxFrames: readFrames, maxBacklog: ring.safeSpan, keep: ring.safeSpan)
+    for frame in 0..<result.frames {
+      let left = buffer[frame * 2]
+      let right = buffer[frame * 2 + 1]
+      // Within one read, positions must rise by exactly one; across a drop they jump forward.
+      if left != right || left <= previous || (frame > 0 && left != previous + 1) { torn += 1 }
+      previous = left
+    }
+    returned += result.frames
+  }
+  simaudio_store_release(stop, 1)
+  producerDone.wait()
+  buffer.deallocate()
+  stop.deallocate()
+  check(returned > 10_000, "concurrent reader got frames (\(returned))")
+  check(torn == 0, "concurrent reader never returns a torn or reordered frame (\(torn) bad)")
 }
 
 // MARK: ChunkBuffer
@@ -174,6 +255,35 @@ do {
   check(abs(frames - 48_000) < 256, "resampler turns 1 s at 44.1 kHz into about 48,000 frames (\(frames))")
   let left = stride(from: 2_000, to: output.count, by: 2).map { output[$0] }
   check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 5, "resampler keeps the 1,000 Hz pitch")
+}
+
+do {
+  // Downsampling: 1 s at 96 kHz becomes about 48,000 frames at the same pitch.
+  guard let resampler = Resampler(inputRate: 96_000) else {
+    check(false, "resampler for 96 kHz")
+    exit(1)
+  }
+  var output: [Float] = []
+  let chunkFrames = 4_096
+  let input = UnsafeMutablePointer<Float>.allocate(capacity: chunkFrames * 2)
+  var phase = 0.0
+  var fed = 0
+  while fed < 96_000 {
+    let frames = min(chunkFrames, 96_000 - fed)
+    for frame in 0..<frames {
+      let value = Float(0.25 * sin(phase))
+      input[frame * 2] = value
+      input[frame * 2 + 1] = value
+      phase += 2 * .pi * 1_000 / 96_000
+    }
+    resampler.process(input, frames: frames, appendingTo: &output)
+    fed += frames
+  }
+  input.deallocate()
+  let frames = output.count / 2
+  check(abs(frames - 48_000) < 256, "resampler turns 1 s at 96 kHz into about 48,000 frames (\(frames))")
+  let left = stride(from: 2_000, to: output.count, by: 2).map { output[$0] }
+  check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 5, "downsampling keeps the 1,000 Hz pitch")
 }
 
 // MARK: FrameWriter

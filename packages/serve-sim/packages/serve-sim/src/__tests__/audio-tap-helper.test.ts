@@ -70,8 +70,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     [["--udid", MISSING_UDID, "--extra"]],
   ])("usage error %j exits 2 with a JSON error line", async (args) => {
     const run = startAudioTap(args);
-    expect(await run.proc.exited).toBe(2);
-    await Bun.sleep(50);
+    expect(await run.finished()).toBe(2);
     expect(run.events()).toEqual([
       expect.objectContaining({ event: "error", code: "usage" }) as never,
     ]);
@@ -94,7 +93,6 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       await Bun.sleep(1_500);
       const elapsed = (Date.now() - readyAt) / 1_000;
       expect(await run.stop(signal)).toBe(0);
-      await Bun.sleep(50);
 
       const audio = run.audio();
       // Whole 10 ms chunks only, even when stopped mid-stream.
@@ -114,6 +112,15 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       expect(run.events()).toEqual([{ event: "ready" }]);
     },
   );
+
+  test("tap mode is not in this build: exits 5 with tap-failed", async () => {
+    const run = startAudioTap(["--udid", MISSING_UDID]);
+    expect(await run.finished()).toBe(5);
+    expect(run.events()).toEqual([
+      expect.objectContaining({ event: "error", code: "tap-failed" }) as never,
+    ]);
+    expect(run.audio().length).toBe(0);
+  });
 
   test("tone mode defaults to 440 Hz", async () => {
     const run = startAudioTap(["--udid", MISSING_UDID, "--source", "tone"]);
@@ -155,15 +162,27 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     };
     try {
       await Bun.sleep(300);
-      let total = drain();
+      drain();
       // Two seconds without reading: 768 KB of audio would be waiting if none were dropped.
       await Bun.sleep(2_000);
       let burst = drain();
       await Bun.sleep(30);
       burst += drain();
-      // The pipe buffer (64 KB) plus the helper's 100 ms backlog, not the whole 2 s.
+      // At most the pipe buffer (16 to 64 KB) plus the helper's 100 ms backlog, not the whole 2 s.
+      expect(burst).toBeGreaterThan(0);
       expect(burst / BYTES_PER_SECOND).toBeLessThan(0.6);
-      total += burst;
+
+      // After the stall, new audio keeps flowing at real-time pace.
+      const resumedAt = Date.now();
+      let resumed = 0;
+      while (Date.now() - resumedAt < 1_000) {
+        await Bun.sleep(20);
+        resumed += drain();
+      }
+      const resumedSeconds = resumed / BYTES_PER_SECOND;
+      const elapsed = (Date.now() - resumedAt) / 1_000;
+      expect(resumedSeconds).toBeGreaterThan(elapsed * 0.8);
+      expect(resumedSeconds).toBeLessThan(elapsed * 1.2 + 0.05);
 
       // Fill the pipe again so the writer is stuck in write() when the signal arrives.
       await Bun.sleep(1_000);
@@ -172,9 +191,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       expect(await exited).toBe(0);
       expect(Date.now() - started).toBeLessThan(3_000);
       // The writer was stuck in write(), so the last chunk can be cut short: a reader
-      // that stops reading gets no whole-chunk promise at exit. Everything before it was whole.
-      total += drain();
-      expect(total).toBeGreaterThan(0);
+      // that stops reading gets no whole-chunk promise at exit.
     } finally {
       child.kill("SIGKILL");
       closeSync(reader);

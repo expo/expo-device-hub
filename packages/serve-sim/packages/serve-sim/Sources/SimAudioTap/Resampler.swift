@@ -57,9 +57,10 @@ final class Resampler {
           converter, resamplerInput, Unmanaged.passUnretained(self).toOpaque(), &produced,
           &list, nil)
       }
-      destination.append(contentsOf: output[0..<Int(produced) * 2])
-      // `inputConsumed` means the converter wants more than this call has; keep its state and return.
-      if status != noErr || produced < UInt32(room) || pendingFrames == 0 { return }
+      // `inputConsumed` means the converter wants more input than this call has; it keeps its state.
+      guard status == noErr || status == inputConsumed else { return }
+      destination.append(contentsOf: output[0..<min(Int(produced), room) * 2])
+      if status == inputConsumed || produced == 0 || (pendingFrames == 0 && produced < UInt32(room)) { return }
     }
   }
 }

@@ -11,18 +11,22 @@ export const audioTapBuilt = (): boolean => existsSync(AUDIO_TAP);
 export type AudioTapEvent =
   | { event: "ready" }
   | { event: "processes"; names: string[] }
-  | { event: "error"; code: string; message: string };
+  | { event: "error"; code: string; message: string }
+  /** A stderr line that was not a JSON object. It makes `toEqual` checks fail. */
+  | { event: "invalid"; line: string };
 
 export interface AudioTapRun {
   proc: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
   /** Every stdout byte so far. */
   audio(): Buffer;
-  /** Every stderr line so far, parsed. A line that is not JSON fails the test. */
+  /** Every stderr line so far, parsed. */
   events(): AudioTapEvent[];
   /** Resolves when `match` sees an event, or rejects after `timeoutMs`. */
   waitForEvent(match: (event: AudioTapEvent) => boolean, timeoutMs: number): Promise<AudioTapEvent>;
-  /** Sends `signal` and resolves with the exit code. */
+  /** Sends `signal` and resolves with the exit code once stdout and stderr are fully read. */
   stop(signal?: NodeJS.Signals): Promise<number>;
+  /** Resolves with the exit code once the helper exits and its output is fully read. */
+  finished(): Promise<number>;
 }
 
 export function startAudioTap(args: string[]): AudioTapRun {
@@ -33,22 +37,35 @@ export function startAudioTap(args: string[]): AudioTapRun {
   });
   const chunks: Buffer[] = [];
   const events: AudioTapEvent[] = [];
-  let pendingLine = "";
-  void (async () => {
+  const parse = (line: string): AudioTapEvent => {
+    try {
+      const value = JSON.parse(line) as unknown;
+      if (value && typeof value === "object" && "event" in value) return value as AudioTapEvent;
+    } catch {}
+    return { event: "invalid", line };
+  };
+  const readStdout = (async () => {
     for await (const chunk of proc.stdout) chunks.push(Buffer.from(chunk));
   })();
-  void (async () => {
+  const readStderr = (async () => {
     const decoder = new TextDecoder();
+    let pendingLine = "";
     for await (const chunk of proc.stderr) {
       pendingLine += decoder.decode(chunk, { stream: true });
       let newline: number;
       while ((newline = pendingLine.indexOf("\n")) >= 0) {
-        const line = pendingLine.slice(0, newline);
+        events.push(parse(pendingLine.slice(0, newline)));
         pendingLine = pendingLine.slice(newline + 1);
-        events.push(JSON.parse(line) as AudioTapEvent);
       }
     }
+    // Every event ends with a newline; anything left is a broken line.
+    if (pendingLine.length > 0) events.push({ event: "invalid", line: pendingLine });
   })();
+  const finished = async (): Promise<number> => {
+    const code = await proc.exited;
+    await Promise.all([readStdout, readStderr]);
+    return code;
+  };
   return {
     proc,
     audio: () => Buffer.concat(chunks),
@@ -67,8 +84,9 @@ export function startAudioTap(args: string[]): AudioTapRun {
     },
     async stop(signal = "SIGTERM") {
       if (proc.exitCode === null) proc.kill(signal);
-      return await proc.exited;
+      return await finished();
     },
+    finished,
   };
 }
 
