@@ -368,6 +368,87 @@ describe("EmulatorAudioCapture", () => {
     expect(capture.snapshot().silentFrames).toBe(5);
   });
 
+  for (const [name, bytesPerTick] of [
+    ["leads", (OPUS_FRAME_BYTES * 3) / 2],
+    ["trails", OPUS_FRAME_BYTES / 2],
+  ] as const) {
+    test(`goes idle without a gap or a burst after the emulator ${name} the host clock`, async () => {
+      const { clock, streams, encoders, capture } = setup();
+      capture.subscribe(() => {});
+      // 40 ticks at 1.5 or 0.5 frames per tick: about 20 frames of drift.
+      for (let step = 0; step < 40; step++) {
+        streams.last.send({ audio: pcm(3, bytesPerTick) });
+        await clock.advance(20);
+      }
+      const counts: number[] = [];
+      for (let step = 0; step < 12; step++) {
+        const before = encoders.last.frames.length;
+        await clock.advance(20);
+        counts.push(encoders.last.frames.length - before);
+      }
+      // At most one tick without a packet while the idle detection waits, never more than the
+      // idle-detection time (4 frames) at once, then one frame each tick.
+      expect(counts.join(",")).not.toContain("0,0");
+      expect(Math.max(...counts)).toBeLessThanOrEqual(4);
+      expect(counts.slice(3)).toEqual(Array(9).fill(1));
+    });
+  }
+
+  test("handles an encoder that fails before createEncoder returns", async () => {
+    const clock = new FakeClock();
+    const streams = new FakeStreams();
+    let creates = 0;
+    const capture = new EmulatorAudioCapture({
+      serial: "emulator-5554",
+      openStream: streams.open,
+      clock,
+      createEncoder: (options) => {
+        creates++;
+        if (creates === 1) options.onExit("spawn failed");
+        if (creates === 2) throw new Error("no ffmpeg");
+        return { write: () => true, close: async () => {} };
+      },
+    });
+    capture.subscribe(() => {});
+    expect(capture.snapshot().lastError).toBe("Opus encoder: spawn failed");
+    await clock.advance(1_000);
+    expect(creates).toBe(2);
+    expect(capture.snapshot().lastError).toBe("Opus encoder: no ffmpeg");
+    await clock.advance(1_000);
+    expect(creates).toBe(3);
+    expect(capture.snapshot().encoderRestarts).toBe(2);
+  });
+
+  test("forgets a blocked encoder when capture stops and starts again", async () => {
+    const { clock, encoders, capture } = setup();
+    const unsubscribe = capture.subscribe(() => {});
+    encoders.last.accept = false;
+    await clock.advance(400);
+    unsubscribe();
+    capture.subscribe(() => {});
+    encoders.last.accept = false;
+    await clock.advance(200);
+    expect(encoders.instances).toHaveLength(2);
+    expect(capture.snapshot().lastError).toBeNull();
+  });
+
+  test("an empty packet does not reset the reconnect delay", async () => {
+    const { clock, streams, capture } = setup();
+    capture.subscribe(() => {});
+    streams.last.send({ audio: Buffer.alloc(0) });
+    streams.last.end(new Error("grpc-status 14"));
+    await settle();
+    await clock.advance(250);
+    expect(streams.calls).toHaveLength(2);
+    streams.last.send({ audio: Buffer.alloc(0) });
+    streams.last.end(new Error("grpc-status 14"));
+    await settle();
+    await clock.advance(250);
+    expect(streams.calls).toHaveLength(2);
+    await clock.advance(250);
+    expect(streams.calls).toHaveLength(3);
+  });
+
   test("counts each subscribe call, also of the same function, and ignores stale removers", () => {
     const { capture } = setup();
     const listener = () => {};

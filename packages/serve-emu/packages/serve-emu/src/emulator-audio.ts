@@ -33,6 +33,11 @@ const IDLE_AFTER_MS = 60;
  * when the encoded time moves this far from the host clock: it drops or adds one frame.
  */
 const MAX_DRIFT_FRAMES = 400 / OPUS_FRAME_MS;
+/**
+ * Frames that capture encodes at most when the emulator goes idle: the idle-detection time, plus
+ * one because the tick that sees it can come up to one frame later.
+ */
+const MAX_IDLE_FILL_FRAMES = Math.ceil(IDLE_AFTER_MS / OPUS_FRAME_MS) + 1;
 /** After a longer stall of the event loop, restart the clock instead of catching up. */
 const MAX_CATCH_UP_FRAMES = 50;
 const RETRY_MIN_MS = 250;
@@ -171,6 +176,8 @@ export class EmulatorAudioCapture {
   /** Frames encoded since the clock started: the encoded time, in frames. */
   #frames = 0;
   #lastPcmAtMs = Number.NEGATIVE_INFINITY;
+  /** True while the emulator sends nothing, so the 20 ms clock encodes silence. */
+  #idle = true;
   #packetsEncoded = 0;
   #silentFrames = 0;
   #droppedFrames = 0;
@@ -232,6 +239,7 @@ export class EmulatorAudioCapture {
     this.#clockStartMs = this.#clock.now();
     this.#frames = 0;
     this.#lastPcmAtMs = Number.NEGATIVE_INFINITY;
+    this.#idle = true;
     this.#startEncoder();
     this.#scheduleTick();
     void this.#readLoop(abort.signal);
@@ -255,8 +263,8 @@ export class EmulatorAudioCapture {
   #startEncoder(): void {
     this.#encoderBlockedSinceMs = null;
     let encoder: OpusEncoderLike | null = null;
+    let exitDuringCreate: string | null = null;
     try {
-      // OpusEncoder reports output and exits asynchronously, after it is assigned below.
       encoder = this.#createEncoder({
         onPacket: (packet) => {
           if (!encoder || this.#encoder !== encoder) return;
@@ -268,11 +276,17 @@ export class EmulatorAudioCapture {
           }
         },
         onExit: (reason) => {
-          if (!encoder || this.#encoder !== encoder) return;
+          if (!encoder) {
+            // A failure before createEncoder returned: handled after the assignment below.
+            exitDuringCreate ??= reason;
+            return;
+          }
+          if (this.#encoder !== encoder) return;
           this.#encoderFailed(reason);
         },
       });
       this.#encoder = encoder;
+      if (exitDuringCreate !== null) this.#encoderFailed(exitDuringCreate);
     } catch (error) {
       this.#encoderFailed(error instanceof Error ? error.message : String(error));
     }
@@ -306,7 +320,8 @@ export class EmulatorAudioCapture {
           if (packet.audio.length % PCM_FRAME_BYTES !== 0) {
             throw new Error(`streamAudio sent ${packet.audio.length} bytes, not whole frames`);
           }
-          received = true;
+          // Only audio counts as delivered: an empty packet must not reset the backoff.
+          if (packet.audio.length) received = true;
           this.#receivePcm(packet.audio);
         }, signal);
         if (!signal.aborted) this.#lastError = "streamAudio ended";
@@ -343,6 +358,7 @@ export class EmulatorAudioCapture {
     if (!audio.length) return;
     const now = this.#clock.now();
     this.#lastPcmAtMs = now;
+    this.#idle = false;
     this.#queue.push(audio);
     while (this.#queue.bytes >= OPUS_FRAME_BYTES) {
       const frame = this.#queue.take(OPUS_FRAME_BYTES);
@@ -372,7 +388,16 @@ export class EmulatorAudioCapture {
       behind = 1;
     }
     if (now - this.#lastPcmAtMs >= IDLE_AFTER_MS) {
-      // The emulator is idle. Flush the end of the last sound, then fill with silence up to now.
+      if (!this.#idle) {
+        // The emulator just went idle. Continue from the encoded time, which may lead or trail
+        // the host clock by up to MAX_DRIFT_FRAMES: fill only the idle-detection time, and
+        // count the clock from here. Snapping back to the host clock would leave a gap or send
+        // a burst of up to 400 ms.
+        this.#idle = true;
+        behind = Math.min(Math.max(behind, 1), MAX_IDLE_FILL_FRAMES);
+        this.#clockStartMs = now - (this.#frames + behind) * OPUS_FRAME_MS;
+      }
+      // Flush the end of the last sound, then fill with silence up to now.
       if (this.#queue.bytes > 0) {
         this.#encode(this.#queue.take(OPUS_FRAME_BYTES));
         behind--;
