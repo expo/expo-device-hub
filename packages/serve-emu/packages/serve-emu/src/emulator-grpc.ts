@@ -729,6 +729,9 @@ function decodeAudioOutputFormat(buffer: Buffer): AudioOutputFormat {
   ).find((name) => AUDIO_SAMPLE_FORMAT[name] === sampleFormat);
   if (!channelName) throw new Error(`unknown audio channels value ${channels}`);
   if (!formatName) throw new Error(`unknown audio sample format value ${sampleFormat}`);
+  if (!Number.isSafeInteger(samplingRate) || samplingRate > MAX_AUDIO_SAMPLING_RATE) {
+    throw new Error(`audio sampling rate ${samplingRate} is out of range`);
+  }
   return {
     samplingRate: samplingRate || DEFAULT_AUDIO_SAMPLING_RATE,
     channels: channelName,

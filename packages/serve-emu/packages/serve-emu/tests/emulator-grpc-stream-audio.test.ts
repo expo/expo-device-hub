@@ -54,6 +54,14 @@ describe("decodeAudioPacket", () => {
     expect(() => decodeAudioPacket(Buffer.from([0x0a, 0x02, 0x18, 0x05]))).toThrow(
       "unknown audio sample format value 5",
     );
+    // samplingRate 96000 (varint 80 ee 05), and a 10-byte varint (2^64 - 1).
+    expect(() => decodeAudioPacket(Buffer.from([0x0a, 0x04, 0x08, 0x80, 0xee, 0x05]))).toThrow(
+      "audio sampling rate 96000 is out of range",
+    );
+    const huge = [0x08, ...Array(9).fill(0xff), 0x01];
+    expect(() => decodeAudioPacket(Buffer.from([0x0a, huge.length, ...huge]))).toThrow(
+      "is out of range",
+    );
   });
 });
 

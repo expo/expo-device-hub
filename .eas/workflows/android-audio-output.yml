@@ -55,9 +55,16 @@ jobs:
           echo no | "$AVDMANAGER" create avd -n AudioOut-CI -k "system-images;android-35;google_apis;x86_64" --force
           # The same audio and window flags as Device Hub (packages/@expo/hub-android-utils/src/emulator.ts).
           nohup "$SDK/emulator/emulator" -avd AudioOut-CI -no-audio -no-window -no-metrics -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5554 > /tmp/android-audio-emulator.log 2>&1 &
-          adb -s emulator-5554 wait-for-device
+          EMULATOR_PID=$!
+          # No `adb wait-for-device`: it would wait forever for an emulator that exited at launch.
           for attempt in $(seq 1 180); do
-            if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then break; fi
+            # The launcher may exec qemu or start it as a child: check both.
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null && ! pgrep -f 'qemu-system.*-avd AudioOut-CI' > /dev/null; then
+              echo "The emulator exited during boot." >&2
+              tail -n 100 /tmp/android-audio-emulator.log >&2 || true
+              exit 1
+            fi
+            if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then break; fi
             sleep 2
           done
           if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" != "1" ]; then
