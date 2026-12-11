@@ -106,8 +106,7 @@ sends the token.
 ### Turn off a simulator capability
 
 The Hub sets up the in-app `clipboard` reader on iOS simulators it opens. Clipboard reads fall
-back to this reader when `simctl pbpaste` fails. In a local loopback preview without
-`--require-token`, the Hub also sets up `keychain` for writing values inside apps. Pass
+back to this reader when `simctl pbpaste` fails. In loopback or token-gated previews, the Hub also sets up `keychain` for writing values inside apps. Pass
 `--disable <capability>` to leave one off. You can repeat the flag.
 
 ```sh

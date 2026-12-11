@@ -2014,13 +2014,15 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           // @ref LLP 0010#reading-when-simctl-pbpaste-fails — explicit Clipboard opt-out removes an existing reader.
           preserveForeignOwnerOnDisable: false,
         });
-  // @ref LLP 0020#where-the-capability-starts — a preview bearer is not Keychain authority.
-  const trustedLocalKeychain =
-    options?.loopbackOnly === true && !requirePreviewToken && !allowAnyHostWhenInsecure;
+  // @ref LLP 0020#where-the-capability-starts — Keychain and network capture share the listener policy.
+  const protectedPreview = requirePreviewToken || options?.loopbackOnly === true;
   let keychainClosed = false;
-  const allowKeychainControls = () => trustedLocalKeychain && !shareUrl && !keychainClosed;
+  const keychainAllowed = () =>
+    protectedPreview && (requirePreviewToken || (!allowAnyHostWhenInsecure && !shareUrl));
+  const allowKeychainControls = (host: SimReq["headers"]["host"] | null) =>
+    !keychainClosed && keychainAllowed() && (requirePreviewToken || isLoopbackHostHeader(host));
   // An embedder that cannot attest its mount leaves any existing helper with its owner.
-  const keychainOption = options?.keychain ?? (allowKeychainControls() ? true : undefined);
+  const keychainOption = options?.keychain ?? (keychainAllowed() ? true : undefined);
   const keychainAvailable = locateKeychainDylib() !== null;
   const keychain =
     keychainOption === undefined ||
@@ -2034,8 +2036,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     for (const listener of configListeners) listener();
   });
   const keychainAdvertised = (udid: string, host: SimReq["headers"]["host"]) =>
-    allowKeychainControls() &&
-    isLoopbackHostHeader(host) &&
+    allowKeychainControls(host) &&
     keychainAvailable &&
     (keychainOption === "unmanaged"
       ? isCapabilityEnabled(udid, keychainCapability.name)
@@ -2055,7 +2056,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   // Every host that mounts this middleware gets the same rule, so capture never runs on an ungated
   // preview that others can reach. The refusal covers the panel, the exec socket, and the CLI.
   captureRuntime.refuseCapture(
-    requirePreviewToken || options?.loopbackOnly
+    protectedPreview
       ? null
       : "Network capture needs a token-gated preview when the preview is reachable beyond loopback. " +
           "Without the gate, anyone who can load the preview could read captured traffic. Serve on " +

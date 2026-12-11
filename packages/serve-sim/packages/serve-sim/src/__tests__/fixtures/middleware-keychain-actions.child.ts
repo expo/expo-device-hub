@@ -69,7 +69,7 @@ test.each([
   },
   { scenario: "an ungated non-loopback listener", options: { loopbackOnly: false } },
   { scenario: "an insecure tunnel", options: { allowAnyHostWhenInsecure: true } },
-  { scenario: "a shared preview", options: { shareUrl: "https://example.test/preview" } },
+  { scenario: "an ungated shared preview", options: { shareUrl: "https://example.test/preview" } },
   { scenario: "a non-loopback request", options: {}, host: "192.0.2.15:3200" },
   {
     scenario: "a cross-origin request",
@@ -90,7 +90,8 @@ test.each([
   const middleware = simMiddleware({ ...OPTIONS, ...options, keychain: true });
   try {
     const request = connection(middleware, { host, origin });
-    const message = "Keychain Controls are available only in a local preview.";
+    const message =
+      "Keychain Controls require a same-origin request to a local or token-gated preview.";
     expect((await request("keychain.set", { values: { token: "fixture" } })).error).toBe(message);
     expect((await request("keychain.list")).error).toBe(message);
     const refused = await request("capabilities.set", { name: "keychain", enabled: false });
@@ -260,7 +261,9 @@ test("unmanaged keychain actions leave setup to the owning process", async () =>
     });
     expect(result.exitCode).toBe(0);
     await middleware.dispose();
-    expect((await connection(middleware)("keychain.list")).error).toContain("local preview");
+    expect((await connection(middleware)("keychain.list")).error).toContain(
+      "local or token-gated preview",
+    );
     expect(create).not.toHaveBeenCalled();
     expect(set).toHaveBeenCalledTimes(1);
   } finally {

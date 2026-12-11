@@ -321,6 +321,10 @@ Sources:
 
 ### Keychain
 
+Like network capture, Keychain Controls work in local and token-gated previews. Anyone
+with the preview token can list key names, set values, and delete entries. Use
+`--disable keychain` before sharing a preview if you want to prevent those changes.
+
 `serve-sim keychain set` writes values into an installed app's keychain, so a preview can start
 signed in without app code that imports tokens. The default format matches
 [`expo-secure-store`](https://docs.expo.dev/versions/latest/sdk/securestore/), so

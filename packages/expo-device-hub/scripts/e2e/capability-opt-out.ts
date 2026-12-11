@@ -85,7 +85,6 @@ async function verifyHub(hubPackage: string, mode: "default" | "disabled"): Prom
   try {
     const { url } = await waitForHub(hub, hubStateDir);
     const preview = new URL("/vendor/serve-sim/", url);
-    // Keychain setup defaults on only in a local preview without a Hub session token.
     const headers = { Origin: preview.origin };
     // The device-start route waits for capability setup before it publishes the preview.
     const start = await fetch(new URL("grid/api/start", preview), {

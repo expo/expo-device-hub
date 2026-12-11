@@ -811,9 +811,9 @@ in one access group.
   A missing key counts as deleted with `ok: true` and a "not found" message.
 - `keychain.list` returns `{keys}`. Values stay in the app's Keychain.
 
-Controls require the usual `/exec-ws` token and a same-origin loopback request
-on a loopback-only listener. Token-gated or shared previews and listeners that
-allow insecure hosts refuse these actions before setup. The preview config
+Controls require the usual `/exec-ws` token and the same origin check as network capture.
+Token-gated previews allow shared viewers to use Keychain. Ungated previews require a
+loopback-only listener and loopback Host, with no share URL or insecure host override. The preview config
 advertises `keychain: true` when the listener permits the actions, the helper is available, and
 the capability is enabled for that device. Values stay in-process and out of the event log.
 
@@ -859,8 +859,8 @@ normal expiry ([LLP 0020](0020-serve-sim-keychain.explainer.md)).
 
 `capabilities.list` takes `{udid}`. Both actions return `{capabilities: [{name, enabled}]}`.
 `enabled` requires both permission from this server and setup in the device launch state.
-Clipboard follows the usual Controls policy. Keychain is listed and can be switched only in a local
-preview that permits Keychain actions. A capability disabled at startup stays off. An unmanaged capability is omitted. A refused
+Clipboard follows the usual Controls policy. Keychain is listed and can be switched only when the
+preview permits Keychain actions. A capability disabled at startup stays off. An unmanaged capability is omitted. A refused
 switch returns a nonzero `exitCode` and `stderr` [observed: `createCapabilityController` in `src/capability-session.ts`,
 `capabilityReply` in `src/host-actions.ts`].
 
