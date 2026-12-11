@@ -174,8 +174,17 @@ export async function releaseSession(
       // launchd's environment died with the device; only local ownership files remain.
       writeManagedStartupDylibs(udid, []);
       rmSync(capabilityConfigPath(udid), { force: true });
-    } else if (!othersRemain) removeCapabilityLoaderSync(udid);
-    else removeReleasedStartupSync(udid, previousStartup);
+    } else if (!othersRemain) {
+      try {
+        await removeCapabilityLoader(udid);
+      } catch (error) {
+        if (!isDeviceNotBooted(error)) throw error;
+        writeManagedStartupDylibs(udid, []);
+        rmSync(capabilityConfigPath(udid), { force: true });
+      }
+    } else {
+      removeReleasedStartupSync(udid, previousStartup);
+    }
     armedHere.delete(udid);
   });
 }
@@ -576,7 +585,12 @@ export async function disarmStaleCapabilityLoader(udid: string): Promise<boolean
 
 export async function removeCapabilityLoader(udid: string): Promise<void> {
   if (retainResidentEnrollment(udid)) return;
-  await simctl(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000).catch(() => undefined);
+  let configUnsetError: unknown;
+  try {
+    await simctl(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);
+  } catch (error) {
+    configUnsetError = error;
+  }
   const rest = withoutOurs(await readInsert(udid), managedStartupDylibs(udid)).join(":");
   const clear =
     rest === ""
@@ -587,6 +601,7 @@ export async function removeCapabilityLoader(udid: string): Promise<void> {
   try {
     unlinkSync(capabilityConfigPath(udid));
   } catch {}
+  if (configUnsetError !== undefined) throw configUnsetError;
   armedHere.delete(udid);
 }
 

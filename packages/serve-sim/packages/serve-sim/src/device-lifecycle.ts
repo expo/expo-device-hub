@@ -35,6 +35,7 @@ export async function startDeviceInProcess(
   await onBoot?.();
   signal?.throwIfAborted();
   if (resident) await checkResidentEgressBoot(udid, resident);
+  signal?.throwIfAborted();
   writeServeSimState(gridDeviceState(udid, port, base, streamSettings, sessionToken));
 }
 

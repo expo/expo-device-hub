@@ -248,4 +248,89 @@ describe("exec-ws control channel", () => {
     channel.send({ unsub: 9 });
     channel.close();
   });
+
+  test("refuses a queued camera action if the session becomes unavailable while waiting", async () => {
+    let unavailableReason: string | undefined;
+    const pendingActions = new Set<Promise<unknown>>();
+    const handleWebSocket = createExecWebSocketHandler({
+      path: "/exec-ws",
+      execToken: TOKEN,
+      serveSimBinPath: "serve-sim-test",
+      pendingActions,
+      get unavailableReason() {
+        return unavailableReason;
+      },
+    });
+    const queueServer = await servePreview({
+      port: 0,
+      middleware: Object.assign(() => new Response(null, { status: 404 }), { handleWebSocket }),
+    });
+    const udid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    const otherUdid = "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF";
+    const firstStarted = Promise.withResolvers<void>();
+    const otherDeviceRan = Promise.withResolvers<void>();
+    const finishFirst = Promise.withResolvers<void>();
+    const invoke = spyOn(hostActionUtils, "runInvocation").mockImplementation(
+      async (invocation) => {
+        if (invocation.args.includes(otherUdid)) {
+          otherDeviceRan.resolve();
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        firstStarted.resolve();
+        await finishFirst.promise;
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    );
+    let channel: Awaited<ReturnType<typeof connect>> | undefined;
+    try {
+      channel = await connect(TOKEN, queueServer.port);
+      await channel.next();
+      channel.send({
+        id: 1,
+        action: "camera.inject",
+        params: { udid, source: "stream", mirror: "off" },
+      });
+      await Promise.race([
+        firstStarted.promise,
+        Bun.sleep(3000).then(() => {
+          throw new Error("first camera action did not start");
+        }),
+      ]);
+      channel.send({
+        id: 2,
+        action: "camera.inject",
+        params: { udid, source: "stream", mirror: "off" },
+      });
+      // `cameraAdmission` resolves targets serially in arrival order, so once a later action for
+      // another device starts running, action 2 has passed admission and is waiting on `udid`'s queue.
+      channel.send({
+        id: 3,
+        action: "camera.inject",
+        params: { udid: otherUdid, source: "stream", mirror: "off" },
+      });
+      await Promise.race([
+        otherDeviceRan.promise,
+        Bun.sleep(3000).then(() => {
+          throw new Error("barrier camera action did not start");
+        }),
+      ]);
+      expect(await channel.next()).toMatchObject({ id: 3, exitCode: 0 });
+      unavailableReason = "The Simulator session is stopping";
+      finishFirst.resolve();
+
+      const replies = [await channel.next(), await channel.next()];
+      expect(replies.find((r) => r.id === 1)).toMatchObject({ id: 1, exitCode: 0 });
+      expect(replies.find((r) => r.id === 2)).toEqual({
+        id: 2,
+        error: "The Simulator session is stopping",
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+    } finally {
+      finishFirst.resolve();
+      channel?.close();
+      await Promise.allSettled(pendingActions);
+      invoke.mockRestore();
+      queueServer.stop(true);
+    }
+  });
 });
