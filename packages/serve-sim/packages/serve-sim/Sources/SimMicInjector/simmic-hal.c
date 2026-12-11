@@ -45,7 +45,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -95,6 +97,7 @@ extern OSStatus AudioDeviceCreateIOProcID(AudioObjectID, AudioDeviceIOProc, void
                                           AudioDeviceIOProcID *) REAL_IMPORT;
 extern OSStatus AudioDeviceCreateIOProcIDWithBlock(AudioDeviceIOProcID *, AudioObjectID,
                                                    dispatch_queue_t, AudioDeviceIOBlock) REAL_IMPORT;
+extern OSStatus AudioDeviceDestroyIOProcID(AudioObjectID, AudioDeviceIOProcID) REAL_IMPORT;
 extern OSStatus AudioDeviceStart(AudioObjectID, AudioDeviceIOProcID) REAL_IMPORT;
 extern OSStatus AudioDeviceStop(AudioObjectID, AudioDeviceIOProcID) REAL_IMPORT;
 
@@ -137,9 +140,15 @@ extern OSStatus AudioDeviceStop(AudioObjectID, AudioDeviceIOProcID) REAL_IMPORT;
 // 0 until simmic_hal_start(): every hook then calls the real function and
 // logs nothing. Set once, never cleared.
 static _Atomic int g_fake;
+// Set if simmic_hal_start() fails inside a scoped process: IOProc creation
+// fails closed rather than passing host microphone input through.
+static _Atomic int g_fail_closed;
 static int g_trace;
 
 static inline int faking(void) { return atomic_load_explicit(&g_fake, memory_order_acquire); }
+static inline int fail_closed(void) {
+  return atomic_load_explicit(&g_fail_closed, memory_order_acquire);
+}
 
 static void note_stream_usage(AudioObjectID dev, const void *data, UInt32 size);
 static void refresh_wrap_format(AudioObjectID dev);
@@ -190,7 +199,10 @@ static double nominal_rate(AudioObjectID dev) {
   AudioObjectPropertyAddress a = {SEL_NOMINAL_RATE, SCOPE_GLOBAL, 0};
   Float64 rate = 0;
   UInt32 size = sizeof(rate);
-  if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &rate) != 0 || !(rate > 0)) rate = 48000;
+  if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &rate) != 0 || size != sizeof(rate) ||
+      !isfinite(rate) || rate <= 0.0) {
+    rate = 48000;
+  }
   return rate;
 }
 
@@ -233,6 +245,7 @@ static int load_cf(void) {
   }
   // The publishing thread only copies a struct: wait for it.
   while (atomic_load_explicit(&g_cf_state, memory_order_acquire) != 2) {
+    sched_yield();
   }
   return 1;
 }
@@ -717,10 +730,12 @@ static void trace(const char *what, AudioObjectID obj, const AudioObjectProperty
   if (!g_trace) return;
   char s1[12], s2[12], vals[200] = "";
   if (err == 0 && data && size) {
-    const UInt32 *u = data;
+    const uint8_t *bytes = data;
     size_t n = 0;
     for (UInt32 i = 0; i < size / 4 && i < 8 && n < sizeof(vals); i++) {
-      int m = snprintf(vals + n, sizeof(vals) - n, " %u", u[i]);
+      UInt32 val;
+      memcpy(&val, bytes + (size_t)i * 4, sizeof(val));
+      int m = snprintf(vals + n, sizeof(vals) - n, " %u", val);
       if (m < 0) break;
       n += (size_t)m;
     }
@@ -748,7 +763,10 @@ static OSStatus hook_GetData(AudioObjectID obj, const AudioObjectPropertyAddress
   }
   e = AudioObjectGetPropertyData(obj, a, qs, q, ioSize, out);
   trace("get", obj, a, e, ioSize ? *ioSize : 0, out, 0);
-  if (e == 0 && out && ioSize && a->mScope == SCOPE_GLOBAL) note_format(obj, a->mSelector, out, *ioSize);
+  if (e == 0 && out && ioSize &&
+      (a->mScope == SCOPE_GLOBAL || a->mScope == SCOPE_INPUT || a->mScope == SCOPE_OUTPUT)) {
+    note_format(obj, a->mSelector, out, *ioSize);
+  }
   return e;
 }
 
@@ -886,19 +904,31 @@ static const AudioBufferList *fake_input(Wrap *w, const AudioBufferList *out) {
 static void replace_input(Wrap *w, const AudioBufferList *in) {
   if (in == NULL || in->mNumberBuffers == 0) return;
   UInt32 frames = 0;
-  if (atomic_load_explicit(&w->input_on, memory_order_relaxed)) {
-    frames = io_frames(in, atomic_load_explicit(&w->buffer_frames, memory_order_relaxed));
+  if (atomic_load_explicit(&w->input_on, memory_order_acquire)) {
+    for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
+      if (in->mBuffers[b].mData == NULL || in->mBuffers[b].mDataByteSize == 0) continue;
+      UInt32 ch = in->mBuffers[b].mNumberChannels ? in->mBuffers[b].mNumberChannels : 1;
+      size_t stride = (size_t)ch * sizeof(float);
+      UInt32 n = (UInt32)(in->mBuffers[b].mDataByteSize / stride);
+      if (n > frames) frames = n;
+    }
     if (frames > MAX_FRAMES) frames = MAX_FRAMES;
-    read_source(w, frames);
+    if (frames > 0) read_source(w, frames);
   }
   for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
     float *dst = in->mBuffers[b].mData;
     if (dst == NULL) continue;
     UInt32 ch = in->mBuffers[b].mNumberChannels ? in->mBuffers[b].mNumberChannels : 1;
-    UInt32 n = in->mBuffers[b].mDataByteSize / (ch * 4);
+    size_t stride = (size_t)ch * sizeof(float);
+    UInt32 byte_size = in->mBuffers[b].mDataByteSize;
+    UInt32 n = (UInt32)(byte_size / stride);
     for (UInt32 i = 0; i < n; i++) {
       float v = i < frames ? w->data[i] : 0.0f;
-      for (UInt32 c = 0; c < ch; c++) dst[i * ch + c] = v;
+      for (UInt32 c = 0; c < ch; c++) dst[(size_t)i * ch + c] = v;
+    }
+    size_t rem = byte_size % stride;
+    if (rem > 0) {
+      memset((uint8_t *)dst + (size_t)n * stride, 0, rem);
     }
   }
 }
@@ -911,7 +941,7 @@ static const AudioBufferList *wrap_input(Wrap *w, const AudioBufferList *in,
     replace_input(w, in);
     return in;
   }
-  if (w->fake_streams > 0 && atomic_load_explicit(&w->input_on, memory_order_relaxed)) {
+  if (w->fake_streams > 0 && atomic_load_explicit(&w->input_on, memory_order_acquire)) {
     return fake_input(w, out);
   }
   return in;
@@ -924,18 +954,29 @@ static OSStatus wrap_proc(AudioObjectID dev, const AudioTimeStamp *now, const Au
   return w->proc(dev, now, wrap_input(w, in, out), inTime, out, outTime, w->client);
 }
 
-// Wraps are never freed once the HAL has them: it can call an IOProc until
-// it is destroyed, and AudioDeviceDestroyIOProcID is not hooked. This list
-// maps 'suse' sets and format changes to wraps, so it keeps the newest ones.
-#define MAX_WRAPS 32
+// Active IOProc wrappers, keyed by (dev, id) for 'suse' sets, format changes,
+// and teardown in hook_DestroyIOProc(). Freed once AudioDeviceDestroyIOProcID
+// returns 0. If more than MAX_WRAPS live IOProcs exist simultaneously, circular
+// eviction drops only the tracking slot (never frees a live Wrap).
+#define MAX_WRAPS 64
 static pthread_mutex_t g_wrap_lock = PTHREAD_MUTEX_INITIALIZER;  // memory only
 static Wrap *g_wraps[MAX_WRAPS];
 static int g_wrap_next;
 
 static void register_wrap(Wrap *w) {
   pthread_mutex_lock(&g_wrap_lock);
-  g_wraps[g_wrap_next] = w;
-  g_wrap_next = (g_wrap_next + 1) % MAX_WRAPS;
+  int slot = -1;
+  for (int i = 0; i < MAX_WRAPS; i++) {
+    if (g_wraps[i] == NULL) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    slot = g_wrap_next;
+    g_wrap_next = (g_wrap_next + 1) % MAX_WRAPS;
+  }
+  g_wraps[slot] = w;
   pthread_mutex_unlock(&g_wrap_lock);
   simmic_health_set(SIMMIC_HEALTH_IOPROC_WRAPPED);
   simmic_health_count_ioproc_wrap();
@@ -964,7 +1005,7 @@ static void note_format(AudioObjectID dev, UInt32 sel, const void *data, UInt32 
   if (sel == SEL_NOMINAL_RATE && size == sizeof(Float64)) {
     Float64 v;
     memcpy(&v, data, sizeof(v));
-    if (!(v > 0)) return;
+    if (!isfinite(v) || v <= 0.0) return;
     rate = v;
   } else if (sel == SEL_BUFFER_FRAMES && size == sizeof(UInt32)) {
     memcpy(&frames, data, sizeof(frames));
@@ -1011,7 +1052,7 @@ static void note_stream_usage(AudioObjectID dev, const void *data, UInt32 size) 
   pthread_mutex_lock(&g_wrap_lock);
   for (int i = 0; i < MAX_WRAPS; i++) {
     Wrap *w = g_wraps[i];
-    if (w == NULL || (void *)w->id != id) continue;
+    if (w == NULL || w->dev != dev || (void *)w->id != id) continue;
     // A live mic does not replay old sound: drop ring data when input starts.
     if (any && !atomic_load(&w->input_on)) simmic_reader_resync(&w->reader);
     atomic_store(&w->input_on, any);
@@ -1056,7 +1097,7 @@ static Wrap *new_wrap(AudioObjectID dev, int *refuse) {
 
 static OSStatus hook_CreateIOProc(AudioObjectID dev, AudioDeviceIOProc proc, void *client,
                                   AudioDeviceIOProcID *outID) {
-  if (!AudioDeviceCreateIOProcID) return ERR_UNSPECIFIED;
+  if (!AudioDeviceCreateIOProcID || fail_closed()) return ERR_UNSPECIFIED;
   if (!active() || proc == NULL || outID == NULL) {
     return AudioDeviceCreateIOProcID(dev, proc, client, outID);
   }
@@ -1079,7 +1120,7 @@ static OSStatus hook_CreateIOProc(AudioObjectID dev, AudioDeviceIOProc proc, voi
 
 static OSStatus hook_CreateIOProcBlock(AudioDeviceIOProcID *outID, AudioObjectID dev,
                                        dispatch_queue_t q, AudioDeviceIOBlock block) {
-  if (!AudioDeviceCreateIOProcIDWithBlock) return ERR_UNSPECIFIED;
+  if (!AudioDeviceCreateIOProcIDWithBlock || fail_closed()) return ERR_UNSPECIFIED;
   if (!active() || block == NULL || outID == NULL) {
     return AudioDeviceCreateIOProcIDWithBlock(outID, dev, q, block);
   }
@@ -1101,6 +1142,33 @@ static OSStatus hook_CreateIOProcBlock(AudioDeviceIOProcID *outID, AudioObjectID
     free(w);
   }
   simmic_log("createIOProcBlock dev=%u err=%d", dev, (int)e);
+  return e;
+}
+
+static OSStatus hook_DestroyIOProc(AudioObjectID dev, AudioDeviceIOProcID id) {
+  if (!AudioDeviceDestroyIOProcID) return ERR_UNSPECIFIED;
+  OSStatus e = AudioDeviceDestroyIOProcID(dev, id);
+  if (!active() || e != 0) return e;
+  Wrap *destroyed = NULL;
+  if (id != NULL) {
+    pthread_mutex_lock(&g_wrap_lock);
+    for (int i = 0; i < MAX_WRAPS; i++) {
+      Wrap *w = g_wraps[i];
+      if (w != NULL && w->dev == dev && w->id == id) {
+        g_wraps[i] = NULL;
+        destroyed = w;
+        break;
+      }
+    }
+    pthread_mutex_unlock(&g_wrap_lock);
+  }
+  // CoreAudio guarantees the IOProc is stopped and no callback is running or
+  // will ever run again once AudioDeviceDestroyIOProcID returns 0. For block
+  // IOProcs, the wrapping block captures only the raw C pointer `Wrap *w` and
+  // dereferences it only inside the callback (releasing the block never
+  // touches `w`), so freeing `w` here is safe for both IOProc kinds.
+  free(destroyed);
+  simmic_log("destroyIOProc dev=%u err=%d%s", dev, (int)e, destroyed ? " (freed)" : "");
   return e;
 }
 
@@ -1142,14 +1210,16 @@ void simmic_hal_start(void) {
   if (!AudioObjectGetPropertyData || !AudioObjectGetPropertyDataSize || !AudioObjectHasProperty ||
       !AudioObjectIsPropertySettable || !AudioObjectSetPropertyData ||
       !AudioObjectAddPropertyListener || !AudioObjectRemovePropertyListener ||
-      !AudioDeviceCreateIOProcID || !AudioDeviceCreateIOProcIDWithBlock || !AudioDeviceStart ||
-      !AudioDeviceStop) {
+      !AudioDeviceCreateIOProcID || !AudioDeviceCreateIOProcIDWithBlock ||
+      !AudioDeviceDestroyIOProcID || !AudioDeviceStart || !AudioDeviceStop) {
+    atomic_store_explicit(&g_fail_closed, 1, memory_order_release);
     simmic_health_set(SIMMIC_HEALTH_MISSING_SYMBOL);
-    simmic_log("CoreAudio HAL functions missing: hooks stay off");
+    simmic_log("CoreAudio HAL functions missing: failing closed");
     return;
   }
   if (pthread_key_create(&g_probe_key, NULL) != 0) {
-    simmic_log("no thread-specific key: hooks stay off");
+    atomic_store_explicit(&g_fail_closed, 1, memory_order_release);
+    simmic_log("no thread-specific key: failing closed");
     return;
   }
   simmic_health_set(SIMMIC_HEALTH_HOOKS_BOUND);
@@ -1195,6 +1265,7 @@ __attribute__((used, section("__DATA,__interpose"))) static const Interpose g_in
     INTERPOSE(hook_RemoveListener, AudioObjectRemovePropertyListener),
     INTERPOSE(hook_CreateIOProc, AudioDeviceCreateIOProcID),
     INTERPOSE(hook_CreateIOProcBlock, AudioDeviceCreateIOProcIDWithBlock),
+    INTERPOSE(hook_DestroyIOProc, AudioDeviceDestroyIOProcID),
     INTERPOSE(hook_DevStart, AudioDeviceStart),
     INTERPOSE(hook_DevStop, AudioDeviceStop),
 };

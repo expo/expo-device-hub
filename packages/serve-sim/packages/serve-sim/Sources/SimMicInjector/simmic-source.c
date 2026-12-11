@@ -109,7 +109,7 @@ static int g_draining;  // the last swap's old epoch still has readers
 static SimMicRingHeader *g_retired;  // unmapped when it drains; NULL after a swap from no ring
 static uint32_t g_retired_slot;
 static uint64_t g_retired_ns;
-static uint32_t g_flushed_reads, g_flushed_wraps;
+static uint32_t g_flushed_health, g_flushed_reads, g_flushed_wraps;
 static uint64_t g_stale_check_ns;
 static mach_timebase_info_data_t g_tb;
 static dispatch_source_t g_timer;
@@ -134,7 +134,6 @@ static SimMicRingHeader *map_ring(void) {
     munmap(mem, SIMMIC_SHM_SIZE);
     return NULL;
   }
-  atomic_thread_fence(memory_order_acquire);  // the header fields after magic
   return mem;
 }
 
@@ -165,13 +164,18 @@ static int same_object(SimMicRingHeader *a, SimMicRingHeader *b) {
 static void attach_health(SimMicRingHeader *h) {
   atomic_fetch_add_explicit(&h->hookAppCount, 1, memory_order_relaxed);
   atomic_store_explicit(&h->lastHookPid, (uint32_t)getpid(), memory_order_relaxed);
+  g_flushed_health = 0;
   g_flushed_reads = 0;
   g_flushed_wraps = 0;
 }
 
 static void sync_health(SimMicRingHeader *h) {
   if (h == NULL) return;
-  atomic_fetch_or_explicit(&h->hookFlags, atomic_load(&g_health), memory_order_relaxed);
+  uint32_t health = atomic_load_explicit(&g_health, memory_order_relaxed);
+  if ((health & ~g_flushed_health) != 0) {
+    atomic_fetch_or_explicit(&h->hookFlags, health, memory_order_relaxed);
+    g_flushed_health |= health;
+  }
   uint32_t r = atomic_load_explicit(&g_fake_reads, memory_order_relaxed);
   uint32_t w = atomic_load_explicit(&g_wraps, memory_order_relaxed);
   if (r != g_flushed_reads) {
@@ -195,8 +199,9 @@ static void tick(void *ctx) {
   SimMicRingHeader *cur = atomic_load(&g_ring);
   int lost = cur == NULL || !SimMicRingHeaderValid(cur) || !owner_alive(cur);
   int stale = 0;
-  if (!lost && writer_stale(cur, now, REOPEN_STALE_NS) && now - g_stale_check_ns > REOPEN_STALE_NS) {
-    stale = 1;  // the helper is alive but silent: maybe a new helper made a new ring
+  if (!lost && atomic_load_explicit(&cur->active, memory_order_relaxed) != 0 &&
+      writer_stale(cur, now, REOPEN_STALE_NS) && now - g_stale_check_ns > REOPEN_STALE_NS) {
+    stale = 1;  // the helper is alive and active, but silent: maybe a new helper made a new ring
     g_stale_check_ns = now;
   }
   // One swap at a time: the old epoch must drain before the next swap.
@@ -231,7 +236,9 @@ void simmic_reader_resync(SimMicReader *r) {
 
 static inline float ring_mono(const int16_t *s, uint64_t frame) {
   const int16_t *p = s + (frame % SIMMIC_CAPACITY_FRAMES) * SIMMIC_CHANNELS;
-  return ((float)p[0] + (float)p[1]) * (0.5f / 32768.0f);
+  int16_t l = __atomic_load_n(&p[0], __ATOMIC_RELAXED);
+  int16_t r = __atomic_load_n(&p[1], __ATOMIC_RELAXED);
+  return ((float)l + (float)r) * (0.5f / 32768.0f);
 }
 
 static void silence(float *out, uint32_t frames) { memset(out, 0, frames * sizeof(float)); }
@@ -264,11 +271,19 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   }
 
   double step = (double)SIMMIC_SAMPLE_RATE / rate;  // ring frames per output frame
-  // Linear interpolation reads frame floor(pos) and the one after it, and pos
-  // starts below 1.
-  uint64_t need = (uint64_t)(1.0 + (double)(frames - 1) * step) + 2;
-  uint64_t target = need + CUSHION_FRAMES;
-  if (target > SAFE_SPAN) target = SAFE_SPAN;
+  // Linear interpolation reads frame floor(pos) and the one after it, and
+  // advancing `r->read` consumes floor(frac + frames * step) frames. Both
+  // stay within `need_d` since frac < 1.
+  double need_d =
+      fmax(1.0 + (double)(frames - 1) * step + 2.0, 1.0 + (double)frames * step);
+  if (!isfinite(step) || !isfinite(need_d) || need_d > (double)SAFE_SPAN) {
+    r->synced = 0;
+    r->pinned = 0;
+    silence(out, frames);
+    return;
+  }
+  uint64_t need = (uint64_t)need_d;
+  uint64_t target = need <= SAFE_SPAN - CUSHION_FRAMES ? need + CUSHION_FRAMES : SAFE_SPAN;
   if (need > target) {  // a callback longer than the ring can hold
     r->synced = 0;
     r->pinned = 0;
@@ -347,7 +362,7 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   }
   // Seqlock check: if the writer started a new stream or came close enough to
   // overwrite what was just read, drop the block.
-  atomic_thread_fence(memory_order_acquire);
+  atomic_thread_fence(memory_order_acq_rel);
   uint64_t w2 = atomic_load_explicit(&h->writeFrame, memory_order_acquire);
   uint32_t gen2 = atomic_load_explicit(&h->streamGen, memory_order_acquire);
   if (gen2 != gen || w2 < r->read || w2 - r->read > SAFE_SPAN) {
@@ -364,16 +379,19 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
 // No allocation, locks, logging, or I/O.
 void simmic_source_read(SimMicReader *r, float *out, uint32_t frames, double rate) {
   if (frames == 0) return;
-  if (!(rate > 0)) {
+  if (!isfinite(rate) || rate <= 0.0) {
     silence(out, frames);
     return;
   }
   if (g_tone) {
     double step = 2.0 * M_PI * g_tone_hz / rate;
+    if (!isfinite(step)) {
+      silence(out, frames);
+      return;
+    }
     for (uint32_t i = 0; i < frames; i++) {
       out[i] = (float)(0.5 * sin(r->phase));
-      r->phase += step;
-      if (r->phase > 2.0 * M_PI) r->phase -= 2.0 * M_PI;
+      r->phase = fmod(r->phase + step, 2.0 * M_PI);
     }
     return;
   }
@@ -393,7 +411,10 @@ void simmic_source_init(void) {
   mach_timebase_info(&g_tb);
   const char *src = getenv("SIMMIC_SOURCE");
   const char *hz = getenv("SIMMIC_TONE_HZ");
-  if (hz && atof(hz) > 0) g_tone_hz = atof(hz);
+  if (hz) {
+    double parsed = atof(hz);
+    if (isfinite(parsed) && parsed > 0.0) g_tone_hz = parsed;
+  }
   g_tone = src && strcmp(src, "tone") == 0;
   const char *name = getenv("SIMMIC_SHM_NAME");
   if (name == NULL || *name == 0 || strlen(name) >= sizeof(g_name)) name = DEFAULT_SHM_NAME;
