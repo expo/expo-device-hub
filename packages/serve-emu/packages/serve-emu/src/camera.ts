@@ -102,8 +102,40 @@ export {
 export { CameraFeedEngine, type CameraFeedEngineOptions } from "./camera-feed-engine.ts";
 export {
   CameraEngineRegistry,
+  type CameraActivitySnapshot,
   type CameraEngineRegistryOptions,
+  type CameraWatcherLease,
 } from "./camera-engine-registry.ts";
+export {
+  CAMERA_WATCHER_ADB_TIMEOUT_MS,
+  CAMERA_WATCHER_DEX_PATH,
+  CAMERA_WATCHER_EXIT_TIMEOUT_MS,
+  CAMERA_WATCHER_FALLBACK_POLL_MS,
+  CAMERA_WATCHER_IN_USE_DROP_DEBOUNCE_MS,
+  CAMERA_WATCHER_MAIN_CLASS,
+  CAMERA_WATCHER_MAX_RESTARTS,
+  CAMERA_WATCHER_READY_TIMEOUT_MS,
+  CAMERA_WATCHER_STABLE_UPTIME_MS,
+  CameraWatcher,
+  classifyAccelerometerRotation,
+  parseCameraWatcherEvent,
+  parseDumpsysMediaCamera,
+  readCameraUsageOnce,
+  resolveCameraFacing,
+  type ActiveCamera,
+  type CameraMetadata,
+  type CameraUsageReadResult,
+  type CameraWatcherAdbResult,
+  type CameraWatcherChild,
+  type CameraWatcherEvent,
+  type CameraWatcherMode,
+  type CameraWatcherOptions,
+  type CameraWatcherRuntime,
+  type CameraWatcherSensorMode,
+  type CameraWatcherSnapshot,
+  type DisplayMetadata,
+  type PhysicalRotation,
+} from "./camera-watcher.ts";
 
 export const MAX_CAMERA_IMAGE_BYTES = 32 * 1024 * 1024;
 

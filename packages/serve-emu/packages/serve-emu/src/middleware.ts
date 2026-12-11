@@ -75,6 +75,8 @@ import {
   recordEmulatorLaunchCameraState,
   type CameraEngineRegistry,
   type CameraMode,
+  type CameraWatcher,
+  type CameraWatcherRuntime,
 } from "./camera.ts";
 import {
   clearAppData,
@@ -2480,6 +2482,8 @@ export type RouterDependencies = {
   readCameraInstanceId?: (serial: string) => string | null | Promise<string | null>;
   readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
   cameraRegistry?: CameraEngineRegistry;
+  cameraWatcherRuntime?: CameraWatcherRuntime;
+  createCameraWatcher?: (serial: string) => CameraWatcher;
   createApp?: (opts: AppOptions) => Promise<EmuApp>;
   getHardwareEncoderError?: typeof getHardwareEncoderError;
   /** The emulator capture agent's recording consumer, for an independent recording. */
@@ -2541,6 +2545,12 @@ export function createRouter(
         : {}),
       ...(dependencies.readEmulatorVersion
         ? { readVersion: dependencies.readEmulatorVersion }
+        : {}),
+      ...(dependencies.cameraWatcherRuntime
+        ? { watcherRuntime: dependencies.cameraWatcherRuntime }
+        : {}),
+      ...(dependencies.createCameraWatcher
+        ? { createWatcher: dependencies.createCameraWatcher }
         : {}),
     });
   const readMode = (serial: string) =>
@@ -3758,6 +3768,8 @@ export function createRouter(
     handleRequest,
     authorizeUpgrade,
     attachWebSocket,
+    acquireCameraWatcher: (serial: string) => cameraRegistry.acquireWatcher(serial),
+    readCameraActivity: (serial: string) => cameraRegistry.readCameraActivity(serial),
     disposeCamera: disposeCameraForSerial,
     stopAll,
   };
