@@ -1,0 +1,92 @@
+name: Android audio output
+
+# Device e2e for serve-emu audio output (gRPC streamAudio, then Opus). It boots a Linux emulator
+# with -no-audio, as Device Hub does, plays a tone and a system click, and checks the capture.
+# @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — proof on the EAS Linux image with -no-audio
+on:
+  pull_request:
+    paths:
+      - packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts
+      - packages/serve-emu/packages/serve-emu/src/opus-encoder.ts
+      - packages/serve-emu/packages/serve-emu/tests/emulator-grpc-stream-audio*.ts
+      - packages/serve-emu/packages/serve-emu/tests/opus-encoder.test.ts
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/android-device.ts
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/android-tone/**
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/audio.ts
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/opus.ts
+      - .eas/workflows/android-audio-output.yml
+  pull_request_labeled:
+    labels: [eas-approved]
+
+concurrency:
+  cancel_in_progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ workflow.filename }}-${{ github.ref }}
+
+defaults:
+  tools:
+    node: 24
+    bun: 1.3.14
+
+jobs:
+  linux-emulator:
+    name: Android audio output (Linux emulator, -no-audio)
+    runs_on: linux-medium-nested-virtualization
+    steps:
+      - uses: eas/checkout
+
+      - name: LLP references
+        run: python3 .llp/ref-check --root .
+
+      - name: Install dependencies and ffmpeg with libopus
+        run: |
+          bun install --frozen-lockfile
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg
+          ffmpeg -hide_banner -version | head -1
+          ffmpeg -hide_banner -encoders | grep -E '^ A\S* +libopus '
+
+      - name: Start an emulator with -no-audio
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "system-images;android-35;google_apis;x86_64" "platform-tools" "emulator" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+          echo no | "$AVDMANAGER" create avd -n AudioOut-CI -k "system-images;android-35;google_apis;x86_64" --force
+          # The same audio and window flags as Device Hub (packages/@expo/hub-android-utils/src/emulator.ts).
+          nohup "$SDK/emulator/emulator" -avd AudioOut-CI -no-audio -no-window -no-metrics -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5554 > /tmp/android-audio-emulator.log 2>&1 &
+          EMULATOR_PID=$!
+          # No `adb wait-for-device`: it would wait forever for an emulator that exited at launch.
+          for attempt in $(seq 1 180); do
+            # The launcher may exec qemu or start it as a child: check both.
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null && ! pgrep -f '[q]emu-system.*-avd AudioOut-CI' > /dev/null; then
+              echo "The emulator exited during boot." >&2
+              tail -n 100 /tmp/android-audio-emulator.log >&2 || true
+              exit 1
+            fi
+            if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then break; fi
+            sleep 2
+          done
+          if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" != "1" ]; then
+            echo "The emulator did not finish booting in 6 minutes." >&2
+            exit 1
+          fi
+          # Not `emulator -version`: it loads libpulse, which this image does not have.
+          grep Pkg.Revision "$SDK/emulator/source.properties"
+          # [q]: the pattern must not match the shell that runs this step.
+          pgrep -af '[q]emu-system' | grep -- '-no-audio'
+
+      - name: Capture a tone and a system click
+        working_directory: packages/serve-emu/packages/serve-emu
+        env:
+          SERVE_EMU_AUDIO_E2E_SERIAL: emulator-5554
+        run: bun test tests/emulator-grpc-stream-audio.e2e.test.ts tests/opus-encoder.test.ts
+
+      - name: Upload the emulator log
+        uses: eas/upload_artifact
+        if: ${{ always() }}
+        with:
+          type: other
+          name: android-audio-output-emulator-log
+          path: /tmp/android-audio-emulator.log
+          ignore_error: true
