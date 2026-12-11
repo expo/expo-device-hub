@@ -5,6 +5,8 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } 
 import { tmpdir } from "os";
 import { join } from "path";
 
+import { simctlListShim } from "./helpers";
+
 const cli = join(import.meta.dir, "../../dist/serve-sim.js");
 const udid = "record-video-interruption-test";
 
@@ -31,13 +33,12 @@ async function interruptedStart(
   const xcrun = join(bin, "xcrun");
   writeFileSync(
     xcrun,
-    `#!/bin/sh
-case "$*" in
-  "simctl list devices booted -j") ;;
-  *) echo "unexpected xcrun call: $*" >&2; exit 1 ;;
-esac
-printf '%s\\n' '{"devices":{"test":[{"udid":"${udid}","state":"Booted"}]}}'
-`,
+    simctlListShim({
+      devices: { test: [{ udid, state: "Booted" }] },
+      allowedArgs: ["simctl list devices booted -j"],
+      otherExit: 1,
+      otherStderr: '"unexpected xcrun call: $*"',
+    }),
   );
   chmodSync(xcrun, 0o755);
   let postArrived: () => void = () => {};

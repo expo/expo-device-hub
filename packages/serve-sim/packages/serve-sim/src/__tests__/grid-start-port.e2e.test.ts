@@ -5,7 +5,7 @@ import { request } from "http";
 import { join } from "path";
 
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
-import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
+import { freePortAsync, killHelpersForDevice, useTempStateDir, waitFor } from "./helpers";
 
 const CLI = join(import.meta.dir, "../..", "dist/serve-sim.js");
 // A tunnel forwards the public host, which carries no port.
@@ -17,10 +17,8 @@ requireE2E("grid start behind a tunnel", ready);
 
 const describeOrSkip = ready ? describe : describe.skip;
 
-async function waitForAsync(check: () => boolean, timeoutMs = 90_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check() && Date.now() < deadline) await Bun.sleep(250);
-  expect(check()).toBe(true);
+function waitForAsync(check: () => boolean, timeoutMs = 90_000): Promise<void> {
+  return waitFor(check, { timeoutMs, intervalMs: 250 });
 }
 
 // fetch cannot set Host, so this sends the tunnel's Host header with http.request.

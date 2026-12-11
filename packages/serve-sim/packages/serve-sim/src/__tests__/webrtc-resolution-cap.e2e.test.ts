@@ -5,7 +5,7 @@ import { existsSync } from "fs";
 import { join } from "path";
 import { RTCPeerConnection, RTCRtpCodecParameters } from "werift";
 
-import { freePortAsync } from "./helpers";
+import { freePortAsync, pollUntil } from "./helpers";
 
 // The assertion is the cap, not an exact size: libwebrtc lowers resolution further under CPU or
 // bandwidth pressure, so two sessions on a loaded machine legitimately differ.
@@ -21,16 +21,8 @@ const PKG_DIR = join(import.meta.dir, "../..");
 const CLI = join(PKG_DIR, "dist/serve-sim.js");
 const MAX_DIMENSION = 1280;
 
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  budgetMs: number,
-): Promise<boolean> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return false;
+function waitFor(check: () => boolean | Promise<boolean>, budgetMs: number): Promise<boolean> {
+  return pollUntil(check, budgetMs, 100);
 }
 
 function readKeyframeDimensions(payload: Buffer): { width: number; height: number } | null {

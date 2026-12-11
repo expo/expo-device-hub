@@ -4,7 +4,7 @@ import { join } from "path";
 
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
 import { capabilityConfigPath } from "../capabilities/runtime/config";
-import { UDID, installShims, useTempStateDir } from "./helpers";
+import { EXIT_0_SHIM, UDID, installShims, useTempStateDir } from "./helpers";
 import { readLaunchState, writeLaunchState } from "../capabilities/runtime/state";
 
 describe("app.launch", () => {
@@ -287,7 +287,7 @@ if(process.argv.includes('defaults')) setTimeout(()=>{},100);
 
 test("the largest accepted argument vector fits a real macOS child process", async () => {
   const state = useTempStateDir();
-  const shims = installShims({ xcrun: "#!/bin/sh\nexit 0\n" });
+  const shims = installShims({ xcrun: EXIT_0_SHIM });
   try {
     const launchArgs = Array(128).fill("a".repeat(1023));
     expect(

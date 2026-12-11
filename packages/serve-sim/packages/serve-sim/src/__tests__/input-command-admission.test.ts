@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type WebSocket from "ws";
 import { onCliInputReady } from "../socket/cli-input";
+import { EXIT_1_SHIM, simctlListShim } from "./helpers";
 
 const CLI = join(import.meta.dir, "../index.ts");
 
@@ -32,17 +33,12 @@ async function runInput(args: string[], admit: boolean, legacy = false, target?:
   writeFileSync(
     join(shim, "xcrun"),
     target
-      ? `#!/bin/sh
-case "$*" in
-  "simctl list devices -j"|"simctl list devices booted -j")
-    cat <<'DEVICES'
-${JSON.stringify({ devices: target.devices })}
-DEVICES
-    ;;
-  *) exit 1 ;;
-esac
-`
-      : "#!/bin/sh\nexit 1\n",
+      ? simctlListShim({
+          devices: target.devices,
+          allowedArgs: ["simctl list devices -j", "simctl list devices booted -j"],
+          otherExit: 1,
+        })
+      : EXIT_1_SHIM,
     { mode: 0o755 },
   );
   const messages: number[] = [];

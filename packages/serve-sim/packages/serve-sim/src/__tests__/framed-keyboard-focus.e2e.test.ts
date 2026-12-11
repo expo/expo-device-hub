@@ -1,15 +1,22 @@
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "child_process";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { spawnSync } from "child_process";
+import { existsSync } from "fs";
 import { parseDetachState } from "./detach-state";
-import { freePortAsync } from "./helpers";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  runServeSimCli,
+  simctl as simctlExec,
+} from "./e2e-helpers";
+import { freePortAsync, waitForValue } from "./helpers";
 import type { ServeSimDeviceState } from "../state";
 
-const CLI_PATH = join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI_PATH = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 import { CHROME, Cdp, startTestBrowser } from "./browser-e2e";
 
 const udid = e2eDevice();
@@ -21,15 +28,11 @@ requireE2E(
 const describeWithSim = ready ? describe : describe.skip;
 
 function cli(...args: string[]): string {
-  return execFileSync("node", [CLI_PATH, ...args], { encoding: "utf8", timeout: 15_000 });
+  return runServeSimCli(args, { cliPath: CLI_PATH, timeoutMs: 15_000 });
 }
 
 function simctl(...args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: 30_000,
-  });
+  return simctlExec(args, { timeoutMs: 30_000 });
 }
 
 const STREAM_LAYER = `[...document.querySelectorAll("div")].find((d) => d.style.touchAction === "none" && d.getBoundingClientRect().width > 100)`;
@@ -40,27 +43,18 @@ const PASTE_MENU_ITEM = `[...document.querySelectorAll('[role="menuitem"]')].fin
 
 describeWithSim(`desktop keyboard focus (sim ${udid ?? "<skipped>"})`, () => {
   let state: ServeSimDeviceState;
-  let fixtureLog: string;
+  const fixtureLog = udid ? createFixtureLogReader(udid) : null;
   let browser: Awaited<ReturnType<typeof startTestBrowser>>;
   let cdp: Cdp;
   let parent: ReturnType<typeof Bun.serve>;
   let simUrl: string;
 
   function fixtureLines(): string[] {
-    try {
-      return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-    } catch {
-      return [];
-    }
+    return fixtureLog!.lines(APP);
   }
 
-  async function waitFor<T>(read: () => T, expected: T, timeoutMs = 10_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (read() === expected) return;
-      await Bun.sleep(100);
-    }
-    expect(read()).toBe(expected);
+  function waitFor<T>(read: () => T, expected: T, timeoutMs = 10_000): Promise<void> {
+    return waitForValue(read, expected as Awaited<T>, { timeoutMs, intervalMs: 100 });
   }
 
   /** Reads until `done` accepts the value or the time is up, and returns the last value read. */
@@ -289,10 +283,7 @@ describeWithSim(`desktop keyboard focus (sim ${udid ?? "<skipped>"})`, () => {
       simctl("uninstall", udid!, APP);
     } catch {}
     simctl("install", udid!, FIXTURE);
-    fixtureLog = join(
-      simctl("get_app_container", udid!, APP, "data").trim(),
-      "Documents/launches.tsv",
-    );
+    fixtureLog?.invalidate(APP);
 
     const port = await freePortAsync();
     const detach = spawnSync("node", [CLI_PATH, "--detach", "-p", String(port), udid!], {

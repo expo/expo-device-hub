@@ -1,3 +1,4 @@
+import { SERVE_SIM_CLI, runServeSimCli } from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "child_process";
@@ -15,7 +16,7 @@ import { randomUUID } from "crypto";
 import { join } from "path";
 
 const PKG = join(import.meta.dir, "../..");
-const CLI = join(PKG, "dist/serve-sim.js");
+const CLI = SERVE_SIM_CLI;
 const APP = join(PKG, "dist/simperm/SimPermissionsFixture.app");
 const BUNDLE = "dev.expo.serve-sim.permissions-fixture";
 const udid = e2eDevice();
@@ -26,10 +27,7 @@ function sim(...args: string[]) {
   return execFileSync("xcrun", ["simctl", ...args], { encoding: "utf8", timeout: 30_000 });
 }
 function cli(...args: string[]) {
-  return execFileSync("node", [CLI, "permissions", ...args, "-d", udid!], {
-    encoding: "utf8",
-    timeout: 120_000,
-  });
+  return runServeSimCli(["permissions", ...args, "-d", udid!], { timeoutMs: 120_000 });
 }
 function list() {
   return JSON.parse(cli("list", BUNDLE));

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
 import { inProcessServeSimState, writeServeSimState } from "../state";
-import { UDID, installShims, useTempStateDir } from "./helpers";
+import { EXIT_1_SHIM, UDID, installShims, useTempStateDir } from "./helpers";
 
 const CLI = join(import.meta.dir, "../index.ts");
 const TOKEN = "input-action-test";
@@ -20,7 +20,7 @@ let timers: ReturnType<typeof setTimeout>[];
 beforeEach(() => {
   state = useTempStateDir();
   // A synthetic state uses our PID; a real simctl lookup must never mark it stale and kill us.
-  shims = installShims({ xcrun: "#!/bin/sh\nexit 1\n" });
+  shims = installShims({ xcrun: EXIT_1_SHIM });
   timers = [];
 });
 afterEach(() => {

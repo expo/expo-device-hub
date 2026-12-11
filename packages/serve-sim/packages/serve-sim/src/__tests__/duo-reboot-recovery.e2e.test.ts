@@ -5,7 +5,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { parseDetachState } from "./detach-state";
-import { freePortAsync } from "./helpers";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  simctl as simctlExec,
+} from "./e2e-helpers";
+import { freePortAsync, waitFor as waitForHelper } from "./helpers";
 import type { ServeSimDeviceState } from "../state";
 
 // Covers a reboot through the preview's shutdown and start controls, and a
@@ -18,16 +25,12 @@ import type { ServeSimDeviceState } from "../state";
 //   packages/serve-sim/src/__tests__/duo-reboot-recovery.e2e.test.ts
 const enabled = process.env.SERVE_SIM_DUO_REBOOT_E2E === "1";
 const udid = process.env.SERVE_SIM_TEST_UDID?.trim();
-const CLI = join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 
 function simctl(...args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: args[0] === "bootstatus" ? 180_000 : 60_000,
-  });
+  return simctlExec(args);
 }
 
 function bootedDuo(device: string): boolean {
@@ -39,17 +42,12 @@ function bootedDuo(device: string): boolean {
     .some((sim) => sim.udid === device && sim.name.includes("iPhone Duo"));
 }
 
-async function waitFor(
+function waitFor(
   check: () => boolean | Promise<boolean>,
   timeoutMs: number,
   message: string,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await check()) return;
-    await Bun.sleep(250);
-  }
-  throw new Error(message);
+  return waitForHelper(check, { timeoutMs, intervalMs: 250, message });
 }
 
 async function gridPost(
@@ -172,20 +170,11 @@ async function expectRecoveryAfter(reboot: Reboot): Promise<void> {
       stdio: "pipe",
       timeout: 120_000,
     });
-  let fixtureLog = "";
-  const lines = () => {
-    try {
-      return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-    } catch {
-      return [];
-    }
-  };
+  const fixtureLog = createFixtureLogReader(udid);
+  const lines = () => fixtureLog.lines(APP);
   try {
     simctl("install", udid, FIXTURE);
-    fixtureLog = join(
-      simctl("get_app_container", udid, APP, "data").trim(),
-      "Documents/launches.tsv",
-    );
+    fixtureLog.invalidate(APP);
     const launchFixture = async () => {
       const start = lines().length;
       try {

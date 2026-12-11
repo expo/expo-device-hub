@@ -1,20 +1,26 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { execFile, execFileSync, spawnSync } from "child_process";
+import { execFile, spawnSync } from "child_process";
 import { existsSync, readFileSync } from "fs";
-import { join } from "path";
 import { promisify } from "util";
 import WebSocket from "ws";
 import { WS_MSG_INPUT_ADMITTED } from "../socket/input-protocol";
 import { stateFileForDevice, type ServeSimDeviceState } from "../state";
 import { parseDetachState } from "./detach-state";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  runServeSimCli,
+  simctl as simctlExec,
+} from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
-import { freePortAsync, useTempStateDir } from "./helpers";
+import { freePortAsync, useTempStateDir, waitFor as waitForHelper } from "./helpers";
 
 // Reuse this fixture against an immutable previous runtime for a failing control.
-const CLI_PATH =
-  process.env.SERVE_SIM_TEST_CLI_PATH?.trim() || join(import.meta.dir, "../../dist/serve-sim.js");
-const FIXTURE = join(import.meta.dir, "../../dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI_PATH = process.env.SERVE_SIM_TEST_CLI_PATH?.trim() || SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const execFileAsync = promisify(execFile);
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(CLI_PATH) && existsSync(FIXTURE);
@@ -35,25 +41,17 @@ type ScrollTouch = { phase: string; x: number; y: number; row: number | null };
 
 describeWithSim(`wheel-to-touch handoff (sim ${udid ?? "<skipped>"})`, () => {
   let state: ServeSimDeviceState;
-  let fixtureLog: string;
+  const fixtureLog = udid ? createFixtureLogReader(udid) : null;
   let fixturePid = 0;
   let tempState: ReturnType<typeof useTempStateDir> | undefined;
   const sockets: WebSocket[] = [];
 
   function cli(...args: string[]): string {
-    return execFileSync("node", [CLI_PATH, ...args], {
-      encoding: "utf8",
-      timeout: 105_000,
-      env: { ...process.env },
-    });
+    return runServeSimCli(args, { cliPath: CLI_PATH, timeoutMs: 105_000 });
   }
 
   function simctl(...args: string[]): string {
-    return execFileSync("xcrun", ["simctl", ...args], {
-      encoding: "utf8",
-      stdio: "pipe",
-      timeout: 30_000,
-    });
+    return simctlExec(args, { timeoutMs: 30_000 });
   }
 
   // The server closes an input socket that misses pongs for 10 s, and a synchronous
@@ -68,11 +66,7 @@ describeWithSim(`wheel-to-touch handoff (sim ${udid ?? "<skipped>"})`, () => {
   }
 
   function lines(): string[] {
-    try {
-      return readFileSync(fixtureLog, "utf8").split("\n").filter(Boolean);
-    } catch {
-      return [];
-    }
+    return fixtureLog!.lines(APP);
   }
 
   function events(start: number, kind: string): string[] {
@@ -91,10 +85,8 @@ describeWithSim(`wheel-to-touch handoff (sim ${udid ?? "<skipped>"})`, () => {
     return events(start, "scroll-touch").map((value) => JSON.parse(value) as ScrollTouch);
   }
 
-  async function waitFor(read: () => boolean, what: string): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    while (!read() && Date.now() < deadline) await Bun.sleep(5);
-    expect(read(), what).toBe(true);
+  function waitFor(read: () => boolean, what: string): Promise<void> {
+    return waitForHelper(read, { timeoutMs: 10_000, intervalMs: 5, message: what });
   }
 
   async function launch(): Promise<number> {
@@ -193,10 +185,7 @@ describeWithSim(`wheel-to-touch handoff (sim ${udid ?? "<skipped>"})`, () => {
   beforeAll(async () => {
     tempState = useTempStateDir();
     simctl("install", udid!, FIXTURE);
-    fixtureLog = join(
-      simctl("get_app_container", udid!, APP, "data").trim(),
-      "Documents/launches.tsv",
-    );
+    fixtureLog?.invalidate(APP);
     const detach = spawnSync(
       "node",
       [CLI_PATH, "--detach", "-p", String(await freePortAsync()), udid!],

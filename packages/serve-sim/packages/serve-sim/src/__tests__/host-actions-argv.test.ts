@@ -15,7 +15,7 @@ import { dirname, join } from "path";
 
 import { runHostActionAsync } from "../host-actions";
 import { stagedUploadPath } from "../upload-store";
-import { UDID, installShims, withActionTimeoutAsync, withShimsAsync } from "./helpers";
+import { EXIT_1_SHIM, UDID, installShims, withActionTimeoutAsync, withShimsAsync } from "./helpers";
 
 // Every CLI-backed action builds an argument vector by hand, and a wrong flag or a swapped
 // positional would still exit 0 against a real tool. These shims report the argv they were handed,
@@ -365,7 +365,7 @@ describe("procedures that shell out", () => {
     const staged = join(dirname(STAGED), fileName);
     const before = loggedArgv().length;
     try {
-      await withShimsAsync({ xcrun: "#!/bin/sh\nexit 1\n" }, async () => {
+      await withShimsAsync({ xcrun: EXIT_1_SHIM }, async () => {
         const result = await runHostActionAsync(
           { action: "screenshot.capture", params: { display: 1, udid: UDID, fileName } },
           serveSimBin,

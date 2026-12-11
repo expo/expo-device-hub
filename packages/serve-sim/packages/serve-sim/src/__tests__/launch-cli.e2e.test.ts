@@ -9,13 +9,25 @@ import { removeCapabilityLoaderSync } from "../capabilities/runtime/manager";
 import { readLaunchState } from "../capabilities/runtime/state";
 import { launchApp } from "../launch-app";
 import { parseDetachState } from "./detach-state";
-import { freePortAsync, killHelpersForDevice, useTempStateDir } from "./helpers";
+import {
+  LAUNCH_FIXTURE_APP,
+  LAUNCH_FIXTURE_BUNDLE_ID,
+  SERVE_SIM_CLI,
+  createFixtureLogReader,
+  simctl,
+} from "./e2e-helpers";
+import {
+  freePortAsync,
+  isProcessAlive,
+  killHelpersForDevice,
+  pollUntil,
+  useTempStateDir,
+} from "./helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 
-const PKG_DIR = join(import.meta.dir, "../..");
-const CLI = join(PKG_DIR, "dist/serve-sim.js");
-const FIXTURE = join(PKG_DIR, "dist/capability-loader/ServeSimLaunchFixture.app");
-const APP = "dev.expo.serve-sim.launch-fixture";
+const CLI = SERVE_SIM_CLI;
+const FIXTURE = LAUNCH_FIXTURE_APP;
+const APP = LAUNCH_FIXTURE_BUNDLE_ID;
 const INSTALL_APP = "dev.expo.serve-sim.install-fixture";
 
 const udid = e2eDevice();
@@ -26,32 +38,14 @@ requireE2E("serve-sim launch flags", ready);
 let server: ChildProcess | undefined;
 let installFixtureDirectory: string | undefined;
 
-function simctl(args: string[]): string {
-  return execFileSync("xcrun", ["simctl", ...args], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 60_000,
-  });
-}
+const fixtureLog = udid ? createFixtureLogReader(udid) : null;
 
 function fixtureLines(bundleId = APP): string[] {
-  try {
-    const container = simctl(["get_app_container", udid!, bundleId, "data"]).trim();
-    return readFileSync(join(container, "Documents/launches.tsv"), "utf-8")
-      .split("\n")
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
+  return fixtureLog!.lines(bundleId);
 }
 
-async function waitFor(check: () => boolean, budgetMs: number): Promise<boolean> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    if (check()) return true;
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  return false;
+function waitFor(check: () => boolean, budgetMs: number): Promise<boolean> {
+  return pollUntil(check, budgetMs, 250);
 }
 
 beforeAll(() => {
@@ -175,7 +169,11 @@ describe.skipIf(!ready)("serve-sim launch flags", () => {
       try {
         simctl(["uninstall", udid!, INSTALL_APP]);
       } catch {}
-      if (bundleId) simctl(["install", udid!, FIXTURE]);
+      fixtureLog?.invalidate(INSTALL_APP);
+      if (bundleId) {
+        simctl(["install", udid!, FIXTURE]);
+        fixtureLog?.invalidate(APP);
+      }
       const previousLaunches = fixtureLines().filter((line) => line.startsWith("launch\t")).length;
       const port = await freePortAsync();
       server = spawn(
@@ -225,6 +223,7 @@ describe.skipIf(!ready)("serve-sim launch flags", () => {
         try {
           simctl(["uninstall", udid!, INSTALL_APP]);
         } catch {}
+        fixtureLog?.invalidate(INSTALL_APP);
       }
     },
     180_000,
@@ -233,14 +232,7 @@ describe.skipIf(!ready)("serve-sim launch flags", () => {
   test("exiting a session disconnects its default camera and stops its helper", async () => {
     const temp = useTempStateDir();
     const port = await freePortAsync();
-    const alive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    const alive = isProcessAlive;
     let output = "";
     try {
       await launchApp(udid!, { bundleId: APP });
