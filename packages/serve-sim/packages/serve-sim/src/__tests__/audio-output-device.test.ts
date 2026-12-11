@@ -1,0 +1,345 @@
+import { describe, expect, test } from "bun:test";
+
+import type { AudioOutputConfig } from "../audio-output/config";
+import { DeviceAudioOutput, type AudioCaptureTarget } from "../audio-output/device-audio";
+import type { AudioTapProcessOptions } from "../audio-output/helper";
+
+class FakeTarget implements AudioCaptureTarget {
+  enabled: boolean[] = [];
+  pushed = 0;
+  onPeers?: (count: number) => void;
+  unsubscribed = false;
+
+  setAudioOutputEnabled(enabled: boolean): void {
+    this.enabled.push(enabled);
+  }
+
+  pushAudio(): boolean {
+    this.pushed += 1;
+    return true;
+  }
+
+  constructor(private readonly unsubscribeDelayMs = 0) {}
+
+  async subscribeAudioPeers(onChange: (count: number) => void): Promise<() => Promise<void>> {
+    this.onPeers = onChange;
+    return async () => {
+      if (this.unsubscribeDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, this.unsubscribeDelayMs));
+      }
+      this.unsubscribed = true;
+    };
+  }
+
+  peers(count: number): void {
+    this.onPeers!(count);
+  }
+}
+
+class FakeProcess {
+  started = false;
+  stopped = false;
+  droppedChunks = 0;
+  constructor(readonly options: AudioTapProcessOptions) {}
+  start(): void {
+    this.started = true;
+  }
+  async stop(): Promise<void> {
+    this.stopped = true;
+  }
+}
+
+const enabled: AudioOutputConfig = { enabled: true, helperPath: "/h" };
+
+function setup(config: AudioOutputConfig = enabled) {
+  let now = 1_000;
+  const processes: FakeProcess[] = [];
+  const timers: { callback: () => void; ms: number; cancelled: boolean }[] = [];
+  const logs: string[] = [];
+  const audio = new DeviceAudioOutput("UDID", config, {
+    now: () => now,
+    setTimer: (callback, ms) => {
+      const timer = { callback, ms, cancelled: false };
+      timers.push(timer);
+      return { cancel: () => (timer.cancelled = true) };
+    },
+    createProcess: (options) => {
+      const process = new FakeProcess(options);
+      processes.push(process);
+      return process;
+    },
+    log: (message) => logs.push(message),
+  });
+  return {
+    audio,
+    processes,
+    timers,
+    logs,
+    advance: (ms: number) => (now += ms),
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const chunk = Buffer.alloc(3_840);
+
+describe("DeviceAudioOutput", () => {
+  test("starts the helper for the first audio peer and stops it after the last", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    const panel = new FakeTarget();
+    audio.attach(main);
+    audio.attach(panel);
+    expect(main.enabled).toEqual([true]);
+    expect(processes).toHaveLength(0);
+
+    main.peers(1);
+    expect(processes).toHaveLength(1);
+    expect(processes[0]!.started).toBe(true);
+    expect(processes[0]!.options.args).toEqual(["--udid", "UDID"]);
+    expect(audio.status()).toMatchObject({ state: "starting", peers: 1 });
+
+    // A second peer, on another capture of the same device, shares the helper.
+    panel.peers(1);
+    main.peers(2);
+    expect(processes).toHaveLength(1);
+    expect(audio.status().peers).toBe(3);
+
+    main.peers(0);
+    expect(processes[0]!.stopped).toBe(false);
+    panel.peers(0);
+    expect(processes[0]!.stopped).toBe(true);
+    await flush();
+    expect(audio.status()).toMatchObject({ state: "idle", peers: 0 });
+  });
+
+  test("a connected peer keeps capture running until it closes, whether or not it listens", () => {
+    // Muting happens in the browser. The server counts every connected peer that accepted audio.
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onChunks([chunk]);
+    expect(main.pushed).toBe(1);
+    expect(processes[0]!.stopped).toBe(false);
+  });
+
+  test("feeds only captures that have audio peers", () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    const panel = new FakeTarget();
+    audio.attach(main);
+    audio.attach(panel);
+    main.peers(1);
+    processes[0]!.options.onEvent?.({ event: "ready" });
+    processes[0]!.options.onEvent?.({ event: "processes", names: ["App"] });
+    processes[0]!.options.onChunks([chunk, chunk]);
+    expect([main.pushed, panel.pushed]).toEqual([2, 0]);
+    expect(audio.status()).toMatchObject({ state: "running", processes: ["App"] });
+  });
+
+  test("restarts when a peer arrives while the previous helper is stopping", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    main.peers(0);
+    main.peers(1);
+    expect(processes).toHaveLength(1);
+    await flush();
+    expect(processes).toHaveLength(2);
+    expect(processes[1]!.started).toBe(true);
+  });
+
+  test("a helper failure turns audio off for new offers, keeps the targets, and retries later", async () => {
+    const { audio, processes, timers, logs, advance } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onExit({
+      failure: { code: "permission-required", message: "approve it" },
+      exitCode: 3,
+      signal: null,
+    });
+    expect(main.enabled).toEqual([true, false]);
+    expect(audio.status()).toMatchObject({
+      state: "unavailable",
+      reason: "permission-required",
+      message: "approve it",
+      retryAt: 31_000,
+    });
+    expect(logs.join("\n")).toContain("Audio output unavailable for UDID: permission-required");
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000]);
+
+    // Peers come and go during the wait: no restart before the timer.
+    main.peers(0);
+    main.peers(1);
+    expect(processes).toHaveLength(1);
+
+    advance(30_000);
+    timers[0]!.callback();
+    expect(main.enabled).toEqual([true, false, true]);
+    expect(processes).toHaveLength(2);
+
+    // A second failure in a row waits twice as long.
+    processes[1]!.options.onExit({
+      failure: { code: "tap-failed", message: "" },
+      exitCode: 5,
+      signal: null,
+    });
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000, 60_000]);
+  });
+
+  test("a long healthy run resets the wait", () => {
+    const { audio, processes, timers, advance } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    const fail = (index: number) =>
+      processes[index]!.options.onExit({
+        failure: { code: "exited", message: "" },
+        exitCode: 1,
+        signal: null,
+      });
+    fail(0);
+    advance(30_000);
+    timers[0]!.callback();
+    advance(120_000);
+    fail(1);
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000, 30_000]);
+  });
+
+  test("a stop that serve-sim asked for is not a failure", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    main.peers(0);
+    // The exit of a stopped helper arrives after serve-sim let it go.
+    processes[0]!.options.onExit({ failure: null, exitCode: 0, signal: null });
+    await flush();
+    expect(audio.status()).toMatchObject({ state: "idle" });
+  });
+
+  test("leaves the capture alone when audio output is off", () => {
+    const { audio, processes } = setup({ enabled: false, reason: "disabled" });
+    const main = new FakeTarget();
+    audio.attach(main);
+    // The native publisher starts with audio off, so it answers audio m-lines inactive.
+    expect(main.enabled).toEqual([]);
+    expect(main.onPeers).toBeUndefined();
+    expect(processes).toHaveLength(0);
+    expect(audio.status()).toMatchObject({ state: "off", reason: "disabled", peers: 0 });
+  });
+
+  test("close stops the helper, unsubscribes, and ignores later peers", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    await audio.close();
+    expect(processes[0]!.stopped).toBe(true);
+    expect(main.unsubscribed).toBe(true);
+    main.peers(1);
+    audio.attach(new FakeTarget());
+    expect(processes).toHaveLength(1);
+  });
+
+  test("detaching a capture drops its peers", async () => {
+    const { audio, processes } = setup();
+    const panel = new FakeTarget();
+    audio.attach(panel);
+    panel.peers(1);
+    audio.detach(panel);
+    expect(processes[0]!.stopped).toBe(true);
+    await flush();
+    expect(panel.unsubscribed).toBe(true);
+    expect(audio.status().peers).toBe(0);
+  });
+
+  test("counts dropped chunks across helper runs", async () => {
+    const { audio, processes, timers } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.droppedChunks = 3;
+    expect(audio.status().droppedChunks).toBe(3);
+    processes[0]!.options.onExit({
+      failure: { code: "exited", message: "" },
+      exitCode: 1,
+      signal: null,
+    });
+    expect(audio.status().droppedChunks).toBe(3);
+    timers[0]!.callback();
+    processes[1]!.droppedChunks = 2;
+    expect(audio.status().droppedChunks).toBe(5);
+    main.peers(0);
+    await flush();
+    expect(audio.status().droppedChunks).toBe(5);
+  });
+
+  test("forgets the helper's process list when the helper stops", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onEvent?.({ event: "processes", names: ["App"] });
+    main.peers(0);
+    await flush();
+    expect(audio.status()).not.toHaveProperty("processes");
+  });
+
+  test("an error event makes audio unavailable without waiting for the exit", async () => {
+    const { audio, processes, timers } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onEvent?.({ event: "error", code: "permission-required", message: "m" });
+    expect(audio.status()).toMatchObject({ state: "unavailable", reason: "permission-required" });
+    expect(main.enabled).toEqual([true, false]);
+    expect(processes[0]!.stopped).toBe(true);
+    // The exit that follows is the same failure, not a second one.
+    processes[0]!.options.onExit({
+      failure: { code: "permission-required", message: "m" },
+      exitCode: 3,
+      signal: null,
+    });
+    await flush();
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000]);
+    expect(audio.status()).toMatchObject({ state: "unavailable" });
+  });
+
+  test("an error event with an unknown code waits for the exit", () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onEvent?.({ event: "error", code: "later-code", message: "m" });
+    expect(audio.status().state).toBe("starting");
+    expect(processes[0]!.stopped).toBe(false);
+  });
+
+  test("explains an invalid config", () => {
+    const { audio, logs } = setup({
+      enabled: false,
+      reason: "invalid-config",
+      detail: "SERVE_SIM_AUDIO_TAP_BIN must be absolute",
+    });
+    expect(audio.status()).toMatchObject({
+      state: "off",
+      reason: "invalid-config",
+      message: "SERVE_SIM_AUDIO_TAP_BIN must be absolute",
+    });
+    expect(logs).toEqual([
+      "[serve-sim] Audio output is off for UDID: SERVE_SIM_AUDIO_TAP_BIN must be absolute",
+    ]);
+  });
+
+  test("close waits for every capture to unsubscribe", async () => {
+    const { audio } = setup();
+    const main = new FakeTarget(50);
+    audio.attach(main);
+    await flush();
+    await audio.close();
+    expect(main.unsubscribed).toBe(true);
+  });
+});

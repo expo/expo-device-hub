@@ -1,0 +1,271 @@
+import { audioTapCommand, type AudioOutputConfig } from "./config";
+import {
+  AudioTapProcess,
+  type AudioTapExit,
+  type AudioTapFailureCode,
+  type AudioTapProcessOptions,
+} from "./helper";
+
+/** One native capture (the main screen or a fixed panel) whose WebRTC peers can receive audio. */
+export interface AudioCaptureTarget {
+  setAudioOutputEnabled(enabled: boolean): void;
+  pushAudio(chunk: Uint8Array): boolean;
+  /** Calls `onChange` with the number of connected peers that accepted audio. */
+  subscribeAudioPeers(onChange: (count: number) => void): Promise<() => Promise<void>>;
+}
+
+export type DeviceAudioState = "off" | "idle" | "starting" | "running" | "unavailable";
+
+export type DeviceAudioStatus = {
+  state: DeviceAudioState;
+  /** Why audio is off or unavailable: a config reason or a helper error code. */
+  reason?: string;
+  message?: string;
+  /** Connected WebRTC peers that accepted audio, muted or not. */
+  peers: number;
+  /** When an unavailable helper may start again, in ms since the epoch. */
+  retryAt?: number;
+  processes?: string[];
+  droppedChunks: number;
+};
+
+type Timer = { cancel(): void };
+type TapProcess = Pick<AudioTapProcess, "start" | "stop" | "droppedChunks">;
+
+const IMMEDIATE_FAILURES = new Set<string>([
+  "permission-required",
+  "device-not-found",
+  "tap-failed",
+]);
+
+export type DeviceAudioOutputOptions = {
+  now?: () => number;
+  setTimer?: (callback: () => void, ms: number) => Timer;
+  createProcess?: (options: AudioTapProcessOptions) => TapProcess;
+  log?: (message: string) => void;
+  /** First wait after a failure. Each failure in a row doubles it, up to `maxRetryDelayMs`. */
+  retryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  /** A run at least this long resets the failure count. */
+  healthyRunMs?: number;
+};
+
+const DEFAULT_RETRY_DELAY_MS = 30_000;
+const DEFAULT_MAX_RETRY_DELAY_MS = 10 * 60_000;
+const DEFAULT_HEALTHY_RUN_MS = 60_000;
+
+/**
+ * Device audio for one simulator. Every capture of the simulator shares one helper.
+ * @ref LLP 0032#capture-lifetime — the helper runs only while a peer that accepted audio is connected.
+ */
+export class DeviceAudioOutput {
+  private readonly peers = new Map<AudioCaptureTarget, number>();
+  private readonly unsubscribes = new Map<AudioCaptureTarget, Promise<() => Promise<void>>>();
+  private process?: TapProcess;
+  private processStartedAt = 0;
+  private stopping?: Promise<void>;
+  private state: DeviceAudioState;
+  private failure?: { code: AudioTapFailureCode; message: string };
+  private failuresInRow = 0;
+  private retryAt?: number;
+  private retryTimer?: Timer;
+  private processes?: string[];
+  private droppedChunks = 0;
+  private closed = false;
+  private readonly now: () => number;
+  private readonly setTimer: (callback: () => void, ms: number) => Timer;
+  private readonly log: (message: string) => void;
+
+  constructor(
+    private readonly udid: string,
+    private readonly config: AudioOutputConfig,
+    private readonly options: DeviceAudioOutputOptions = {},
+  ) {
+    this.now = options.now ?? Date.now;
+    this.setTimer =
+      options.setTimer ??
+      ((callback, ms) => {
+        const handle = setTimeout(callback, ms);
+        handle.unref?.();
+        return { cancel: () => clearTimeout(handle) };
+      });
+    this.log = options.log ?? ((message) => console.error(message));
+    this.state = config.enabled ? "idle" : "off";
+    if (!config.enabled && config.reason === "invalid-config" && config.detail) {
+      this.log(`[serve-sim] Audio output is off for ${udid}: ${config.detail}`);
+    }
+  }
+
+  /** Starts counting the target's audio peers and tells it whether to accept audio. */
+  attach(target: AudioCaptureTarget): void {
+    // Off for the whole session: a capture starts with audio off and answers it inactive.
+    if (!this.config.enabled || this.closed || this.unsubscribes.has(target)) return;
+    this.peers.set(target, 0);
+    target.setAudioOutputEnabled(this.available());
+    const unsubscribe = target.subscribeAudioPeers((count) => {
+      if (!this.peers.has(target)) return;
+      this.peers.set(target, count);
+      this.reconcile();
+    });
+    this.unsubscribes.set(target, unsubscribe);
+    unsubscribe.catch((error) => {
+      this.log(`[serve-sim] audio peer watch failed for ${this.udid}: ${String(error)}`);
+    });
+  }
+
+  /** Resolves after the capture stopped reporting peers. */
+  detach(target: AudioCaptureTarget): Promise<void> {
+    const unsubscribe = this.unsubscribes.get(target);
+    this.unsubscribes.delete(target);
+    this.peers.delete(target);
+    this.reconcile();
+    return unsubscribe ? unsubscribe.then((stop) => stop()).catch(() => {}) : Promise.resolve();
+  }
+
+  status(): DeviceAudioStatus {
+    return {
+      state: this.state,
+      ...(this.config.enabled
+        ? {}
+        : {
+            reason: this.config.reason,
+            ...(this.config.detail ? { message: this.config.detail } : {}),
+          }),
+      ...(this.failure && this.state === "unavailable"
+        ? { reason: this.failure.code, message: this.failure.message }
+        : {}),
+      peers: this.totalPeers(),
+      ...(this.retryAt !== undefined && this.state === "unavailable"
+        ? { retryAt: this.retryAt }
+        : {}),
+      ...(this.processes ? { processes: this.processes } : {}),
+      droppedChunks: this.droppedChunks + (this.process?.droppedChunks ?? 0),
+    };
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.retryTimer?.cancel();
+    this.retryTimer = undefined;
+    const detached = [...this.unsubscribes.keys()].map((target) => this.detach(target));
+    await Promise.all([...detached, this.stopProcess()]);
+    if (this.state !== "off") this.state = "idle";
+  }
+
+  private available(): boolean {
+    return this.config.enabled && !this.closed && this.retryAt === undefined;
+  }
+
+  private totalPeers(): number {
+    let total = 0;
+    for (const count of this.peers.values()) total += count;
+    return total;
+  }
+
+  private reconcile(): void {
+    if (this.stopping) return;
+    const wanted = this.available() && this.totalPeers() > 0;
+    if (wanted && !this.process) this.startProcess();
+    else if (!wanted && this.process) void this.stopProcess();
+  }
+
+  private startProcess(): void {
+    if (!this.config.enabled) return;
+    const { command, args } = audioTapCommand(this.config, this.udid);
+    this.state = "starting";
+    this.processes = undefined;
+    this.processStartedAt = this.now();
+    const create = this.options.createProcess ?? ((options) => new AudioTapProcess(options));
+    let process: TapProcess | undefined;
+    process = create({
+      command,
+      args,
+      onChunks: (chunks) => {
+        if (this.process !== process) return;
+        if (this.state === "starting") this.state = "running";
+        for (const [target, count] of this.peers) {
+          if (count === 0) continue;
+          for (const chunk of chunks) target.pushAudio(chunk);
+        }
+      },
+      onEvent: (event) => {
+        if (this.process !== process) return;
+        if (event.event === "ready" && this.state === "starting") this.state = "running";
+        else if (event.event === "processes") this.processes = event.names;
+        else if (event.event === "error" && IMMEDIATE_FAILURES.has(event.code)) {
+          // The helper exits after this event. Do not offer audio until then.
+          const failed = process!;
+          this.handleExit({
+            failure: { code: event.code as AudioTapFailureCode, message: event.message },
+            exitCode: null,
+            signal: null,
+          });
+          void failed.stop().catch(() => {});
+        }
+      },
+      onExit: (exit) => {
+        if (process && this.process === process) this.handleExit(exit);
+      },
+    });
+    this.process = process;
+    process.start();
+  }
+
+  private handleExit(exit: AudioTapExit): void {
+    const ranFor = this.now() - this.processStartedAt;
+    this.droppedChunks += this.process?.droppedChunks ?? 0;
+    this.process = undefined;
+    this.processes = undefined;
+    if (!exit.failure) {
+      this.state = "idle";
+      this.reconcile();
+      return;
+    }
+    // @ref LLP 0032#ios-capture-permission — a failed tap leaves video running and retries later.
+    if (ranFor >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) this.failuresInRow = 0;
+    this.failuresInRow += 1;
+    const delay = Math.min(
+      (this.options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS) * 2 ** (this.failuresInRow - 1),
+      this.options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    this.failure = exit.failure;
+    this.state = "unavailable";
+    this.retryAt = this.now() + delay;
+    this.log(
+      `[serve-sim] Audio output unavailable for ${this.udid}: ${exit.failure.code}` +
+        `${exit.failure.message ? ` (${exit.failure.message})` : ""}; video continues. ` +
+        `Retrying in ${Math.round(delay / 1000)} s.`,
+    );
+    this.setTargetsEnabled(false);
+    this.retryTimer?.cancel();
+    this.retryTimer = this.setTimer(() => {
+      this.retryTimer = undefined;
+      this.retryAt = undefined;
+      if (this.closed) return;
+      this.state = "idle";
+      this.setTargetsEnabled(true);
+      this.reconcile();
+    }, delay);
+  }
+
+  private setTargetsEnabled(enabled: boolean): void {
+    for (const target of this.peers.keys()) target.setAudioOutputEnabled(enabled);
+  }
+
+  private stopProcess(): Promise<void> {
+    const process = this.process;
+    if (!process) return this.stopping ?? Promise.resolve();
+    this.droppedChunks += process.droppedChunks;
+    this.process = undefined;
+    this.processes = undefined;
+    this.stopping = process
+      .stop()
+      .catch(() => {})
+      .finally(() => {
+        this.stopping = undefined;
+        if (this.state === "starting" || this.state === "running") this.state = "idle";
+        this.reconcile();
+      });
+    return this.stopping;
+  }
+}
