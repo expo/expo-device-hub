@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
 import { basename, isAbsolute } from "path";
+import { createKeychainMailbox } from "./native";
 import {
   capabilitiesToApply,
   capabilityDefinition,
@@ -65,6 +66,20 @@ const TERMINATE_TIMEOUT_MS = 15_000;
 // @ref LLP 0011#boot-is-a-readiness-barrier — a just-booted iOS 27 simulator can take more than 15 s per spawn.
 const LAUNCHCTL_TIMEOUT_MS = 30_000;
 
+// @ref LLP 0020#running-and-closed-apps — only unlink exact, still-unclaimed requests.
+function withdrawQueuedRequests(record: RecordedCapability) {
+  if (!Array.isArray(record.queuedRequests)) return;
+  for (const item of record.queuedRequests) {
+    try {
+      createKeychainMailbox(item.container).withdrawSync(item.name);
+    } catch {
+      console.warn(
+        "Could not withdraw a queued Keychain request. It may still apply before expiry.",
+      );
+    }
+  }
+}
+
 function releaseLaunchStateUnlocked(
   udid: string,
   ownerPid: number,
@@ -80,7 +95,10 @@ function releaseLaunchStateUnlocked(
   if (exclusivePid === ownerPid || (exclusivePid !== undefined && ownerIsGone(exclusivePid)))
     delete previous.exclusivePid;
   for (const record of Object.values(previous.capabilities)) {
-    if (record.ownerPid === ownerPid) onRelease?.(record);
+    if (record.ownerPid === ownerPid) {
+      withdrawQueuedRequests(record);
+      onRelease?.(record);
+    }
   }
   if (
     Object.keys(kept).length === 0 &&
@@ -718,13 +736,14 @@ async function publishPreparations(
   armSession = false,
 ): Promise<void> {
   const previous = readLaunchState(udid);
+  let publication;
   try {
     const capabilities = preparations.map(({ capability }) => capability);
-    await enableCapabilitiesUnlocked(
+    publication = await enableCapabilitiesUnlocked(
       udid,
       bundleId,
       capabilities,
-      { relaunch: false, ownerPid },
+      ownerPid,
       armSession,
     );
   } catch (error) {
@@ -760,6 +779,8 @@ async function publishPreparations(
     await rollbackPreparations(udid, preparations, error, observerErrors);
     throw error;
   }
+  // A failed commit above restores the previous owner, including its pending requests.
+  publication?.displaced.forEach(withdrawQueuedRequests);
 }
 
 export async function applyDefaultCapabilities(
@@ -821,18 +842,22 @@ export async function enableCapabilities(
   capabilities: Capability[],
   options: EnableOptions = {},
 ): Promise<void> {
-  await withLaunchStateLock(udid, () =>
-    enableCapabilitiesUnlocked(udid, bundleId, capabilities, options),
-  );
+  const { relaunch = true, ownerPid = process.pid } = options;
+  await withLaunchStateLock(udid, async () => {
+    const publication = await enableCapabilitiesUnlocked(udid, bundleId, capabilities, ownerPid);
+    if (!publication) return;
+    publication.displaced.forEach(withdrawQueuedRequests);
+    if (relaunch) await relaunchTarget(udid, bundleId, publication.state);
+  });
 }
 
 async function enableCapabilitiesUnlocked(
   udid: string,
   bundleId: string | null,
   capabilities: Capability[],
-  { relaunch = true, ownerPid = process.pid }: EnableOptions = {},
+  ownerPid: number | null,
   armSession = false,
-): Promise<void> {
+): Promise<{ state: LaunchState; displaced: RecordedCapability[] } | undefined> {
   if (capabilities.length === 0 && !armSession) return;
   const dylib = capabilityLoaderPath();
   if (!existsSync(dylib)) {
@@ -843,8 +868,17 @@ async function enableCapabilitiesUnlocked(
   }
 
   const previous = readLaunchState(udid);
+  const displaced: RecordedCapability[] = [];
   const added = Object.fromEntries(
-    capabilities.map((capability) => [capability.name, { ...capability, bundleId, ownerPid }]),
+    capabilities.map((capability) => {
+      const current = previous?.capabilities[capability.name];
+      if (current && current.ownerPid !== ownerPid) displaced.push(current);
+      const queuedRequests = current?.ownerPid === ownerPid ? current.queuedRequests : undefined;
+      return [
+        capability.name,
+        { ...capability, bundleId, ownerPid, ...(queuedRequests ? { queuedRequests } : {}) },
+      ];
+    }),
   );
   const state: LaunchState = {
     ...(previous ?? { launchArgs: [], capabilities: {} }),
@@ -855,7 +889,7 @@ async function enableCapabilitiesUnlocked(
   };
   if (armSession) armedHere.add(udid);
   await publishLaunchState(udid, state);
-  if (relaunch) await relaunchTarget(udid, bundleId, state);
+  return { state, displaced };
 }
 
 /** null when the check itself failed, which is not the same as "not running". */
@@ -1005,6 +1039,8 @@ async function disableCapabilityUnlocked(
       : {}),
   };
   const booted = await withdrawLaunchState(udid, state);
+  const removed = previous.capabilities[name];
+  if (removed) withdrawQueuedRequests(removed);
   // The saved session still needs its loader when capture reboots an offline device.
   if (armSession && !booted) armedHere.add(udid);
   if (relaunch && booted) await relaunchTarget(udid, bundleId, state);

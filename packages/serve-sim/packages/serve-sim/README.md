@@ -333,7 +333,7 @@ serve-sim keychain delete com.example.app refreshToken
 ```
 
 - A running app can apply the change immediately. Expo SecureStore sets and Generic password
-  or KeychainAccess sets and deletes can wait up to an hour for a closed app to open. SecureStore
+  or KeychainAccess sets and deletes can wait up to an hour for a closed app to open. Turning off Keychain or stopping the owning session removes unclaimed requests. SecureStore
   deletes and React Native Keychain or KeychainSwift sets and deletes need a reply from the helper.
   Open the app or use `--relaunch` to restart it and wait for the reply.
   Early native launch callbacks can read before the write; an app that caches that read needs

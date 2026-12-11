@@ -91,7 +91,7 @@ function report(
     console.log(JSON.stringify({ udid: target.udid, bundleId: target.bundleId, ...summary }));
   } else if (!summary.applied) {
     console.log(
-      `${target.bundleId} did not answer. The request is queued for up to one hour. ` +
+      `${target.bundleId} did not answer. The request is queued for up to one hour in this session. ` +
         "Open the app to apply it, or pass --relaunch.",
     );
   } else {
