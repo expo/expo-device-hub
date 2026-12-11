@@ -11,6 +11,7 @@ import { WEBRTC_ICE_TRANSPORT_POLICY, type IceServer } from "../webrtc-ice";
 import { raiseH264OfferLevel } from "../webrtc-sdp-level";
 import {
   extractInboundAudioActive,
+  hasActiveAudioSyncSource,
   sdpAnswerAcceptsAudio,
   transceiverAcceptsAudio,
   type InboundAudioEnergySample,
@@ -251,7 +252,7 @@ export function useWebRtcStream({
       if (activePublishedAudioTrack && videoStream) {
         const result = extractInboundAudioActive(report, prevAudioEnergy);
         prevAudioEnergy = result.energy;
-        setStreamAudioStatsActive(videoStream, result.active);
+        setStreamAudioStatsActive(videoStream, result.active || hasActiveAudioSyncSource(pc));
       }
     };
     const readable = () => !stopped && pc !== null && document.visibilityState === "visible";

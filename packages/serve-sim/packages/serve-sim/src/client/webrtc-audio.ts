@@ -126,3 +126,33 @@ export function extractInboundAudioActive(
   }
   return { active, energy: nextEnergy };
 }
+
+/**
+ * Checks RTCRtpReceiver.getSynchronizationSources() for an audible RFC 6464 audio level.
+ * Chrome populates this even before a user gesture, when AudioContext is suspended and
+ * inbound-rtp audioLevel stays zero on a muted receiver.
+ */
+export function hasActiveAudioSyncSource(
+  peer: Pick<RTCPeerConnection, "getReceivers"> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  const receivers = peer?.getReceivers?.();
+  if (!receivers) return false;
+  for (const receiver of receivers) {
+    if (receiver.track?.kind !== "audio") continue;
+    for (const source of receiver.getSynchronizationSources?.() ?? []) {
+      if (
+        typeof source.audioLevel === "number" &&
+        source.audioLevel >= AUDIO_ACTIVITY_RMS_THRESHOLD &&
+        !(
+          typeof source.timestamp === "number" &&
+          source.timestamp > 1e12 &&
+          nowMs - source.timestamp > 2_500
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}

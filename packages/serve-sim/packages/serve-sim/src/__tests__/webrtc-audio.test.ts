@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   extractInboundAudioActive,
+  hasActiveAudioSyncSource,
   sdpAnswerAcceptsAudio,
   transceiverAcceptsAudio,
 } from "../client/webrtc-audio";
@@ -113,5 +114,48 @@ describe("audio stats helpers", () => {
       ["in-v", { type: "inbound-rtp", kind: "video", framesDecoded: 10 }],
     ]) as unknown as RTCStatsReport;
     expect(readStreamStats(report, 1000).codec).toBe("video/H264");
+  });
+
+  test("hasActiveAudioSyncSource detects recent audible RFC 6464 audio levels and ignores stale/video/silent", () => {
+    const now = 1_800_000_000_000;
+    const makePeer = (
+      receivers: Array<{
+        kind: string;
+        sources: Array<{ audioLevel?: number; timestamp?: number }>;
+      }>,
+    ) =>
+      ({
+        getReceivers: () =>
+          receivers.map((r) => ({
+            track: { kind: r.kind },
+            getSynchronizationSources: () => r.sources,
+          })),
+      }) as unknown as RTCPeerConnection;
+
+    expect(hasActiveAudioSyncSource(null, now)).toBe(false);
+    expect(
+      hasActiveAudioSyncSource(
+        makePeer([{ kind: "video", sources: [{ audioLevel: 0.9, timestamp: now }] }]),
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      hasActiveAudioSyncSource(
+        makePeer([{ kind: "audio", sources: [{ audioLevel: 0.002, timestamp: now }] }]),
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      hasActiveAudioSyncSource(
+        makePeer([{ kind: "audio", sources: [{ audioLevel: 0.5, timestamp: now - 5_000 }] }]),
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      hasActiveAudioSyncSource(
+        makePeer([{ kind: "audio", sources: [{ audioLevel: 0.5, timestamp: now - 500 }] }]),
+        now,
+      ),
+    ).toBe(true);
   });
 });
