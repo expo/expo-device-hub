@@ -7,7 +7,7 @@ import { create } from "tar";
 import { APP_NOT_OPENED } from "../../../../../@expo/hub-client/src/app-drop/format";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
 import { UPLOAD_DIR } from "../host-paths";
-import { readLaunchState } from "../launch-state";
+import { readLaunchState } from "../capabilities/runtime/state";
 import { UDID, installShims, useTempStateDir, withActionTimeoutAsync } from "./helpers";
 
 const BIN = fileURLToPath(new URL("../../dist/serve-sim.js", import.meta.url));

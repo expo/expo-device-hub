@@ -651,7 +651,7 @@ bound it, so `app.install` with `launch: true` can reply after `actionTimeoutMs`
 the launch waits up to 90 s for the device's launch-state lock, `simctl launch`
 has a 30 s time limit, and a `simctl` timeout gets one retry that can wait both
 times again. Clients set no deadline for `app.install` [observed: `host-actions.ts`,
-`launchWithOneRetry`; `launch-state-lock.ts` `LOCK_TIMEOUT_MS`; `simctl.ts`
+`launchWithOneRetry`; `capabilities/runtime/lock.ts` `LOCK_TIMEOUT_MS`; `simctl.ts`
 `DEFAULT_TIMEOUT_MS`; `exec-ws.ts`; `client-control.ts`]. A failed
 launch keeps any install warning, such as a cleanup failure, after the cause
 [observed: `host-actions.ts`, `app-install.ts`, `app-install-launch.test.ts`].
