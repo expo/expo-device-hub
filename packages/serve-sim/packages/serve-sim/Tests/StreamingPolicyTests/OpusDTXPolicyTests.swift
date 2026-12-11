@@ -17,6 +17,14 @@ final class OpusDTXPolicyTests: XCTestCase {
         XCTAssertTrue(rewritten.contains("a=fmtp:0 usedtx=1\r\n"))
     }
 
+    func testDropsAnOpusFmtpLineThatOnlyAskedForDTX() {
+        let offer = "m=audio 9 RTP 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 usedtx=1\r\na=sendrecv\r\n"
+        XCTAssertEqual(
+            OpusDTXPolicy.removingDTX(fromOffer: offer),
+            "m=audio 9 RTP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n"
+        )
+    }
+
     func testLeavesOffersWithoutDTXUnchanged() {
         let offer = "m=audio 9 RTP 111\na=rtpmap:111 OPUS/48000/2\na=fmtp:111 minptime=10\n"
         XCTAssertEqual(OpusDTXPolicy.removingDTX(fromOffer: offer), offer)

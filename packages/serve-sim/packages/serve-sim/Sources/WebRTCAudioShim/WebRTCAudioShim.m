@@ -70,6 +70,9 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
 @interface SSPushAudioDevice () <LKRTCAudioDevice>
 @end
 
+// One second. It bounds the mono buffer and keeps the byte size within a UInt32.
+static const NSUInteger SSMaxPushFrames = 48000;
+
 @implementation SSPushAudioDevice {
   // Guards every field below. Delivery holds it, so stopRecording and
   // terminateDevice wait for an in-flight delivery before libwebrtc tears down.
@@ -79,14 +82,11 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
   BOOL _initialized;
   BOOL _playoutInitialized;
   BOOL _playing;
-  BOOL _playoutRequested;
   BOOL _recordingInitialized;
   BOOL _recording;
   int16_t *_mono;
   NSUInteger _monoCapacity;
   Float64 _sampleTime;
-  uint64_t _deliveredFrames;
-  uint64_t _droppedFrames;
 }
 
 - (instancetype)initWithSampleRate:(double)sampleRate {
@@ -106,17 +106,15 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
 - (BOOL)pushInterleavedFloat32:(const float *)samples
                     frameCount:(NSUInteger)frameCount
                   channelCount:(NSUInteger)channelCount {
-  if (frameCount == 0 || channelCount == 0 || frameCount > UINT32_MAX) return NO;
+  if (frameCount == 0 || channelCount == 0 || frameCount > SSMaxPushFrames) return NO;
   [_lock lock];
   if (!_recording || _delegate == nil) {
-    _droppedFrames += frameCount;
     [_lock unlock];
     return NO;
   }
   if (_monoCapacity < frameCount) {
     int16_t *grown = realloc(_mono, frameCount * sizeof(int16_t));
     if (grown == NULL) {
-      _droppedFrames += frameCount;
       [_lock unlock];
       return NO;
     }
@@ -146,11 +144,6 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
   OSStatus status = _delegate.deliverRecordedData(&flags, &timestamp, 1, (UInt32)frameCount, &list,
                                                   NULL, nil);
   _sampleTime += frameCount;
-  if (status == noErr) {
-    _deliveredFrames += frameCount;
-  } else {
-    _droppedFrames += frameCount;
-  }
   [_lock unlock];
   return status == noErr;
 }
@@ -158,27 +151,6 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
 - (BOOL)recording {
   [_lock lock];
   BOOL value = _recording;
-  [_lock unlock];
-  return value;
-}
-
-- (BOOL)playoutRequested {
-  [_lock lock];
-  BOOL value = _playoutRequested;
-  [_lock unlock];
-  return value;
-}
-
-- (uint64_t)deliveredFrames {
-  [_lock lock];
-  uint64_t value = _deliveredFrames;
-  [_lock unlock];
-  return value;
-}
-
-- (uint64_t)droppedFrames {
-  [_lock lock];
-  uint64_t value = _droppedFrames;
   [_lock unlock];
   return value;
 }
@@ -268,7 +240,6 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
 - (BOOL)startPlayout {
   [_lock lock];
   _playing = YES;
-  _playoutRequested = YES;
   [_lock unlock];
   return YES;
 }

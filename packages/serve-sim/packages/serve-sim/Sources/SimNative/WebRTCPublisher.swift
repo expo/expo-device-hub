@@ -572,7 +572,9 @@ final class WebRTCPublisher: @unchecked Sendable {
         kind: String
     ) -> LKRTCStatistics? {
         let ofType = byId.values.filter { $0.type == type }
-        return ofType.first { statsString($0, "kind") == kind } ?? ofType.first
+        // Audio has entries of the same types. Only an entry without a kind may stand in.
+        return ofType.first { statsString($0, "kind") == kind }
+            ?? ofType.first { statsString($0, "kind") == nil }
     }
 
     private static func selectedCandidatePair(
@@ -1442,8 +1444,12 @@ final class WebRTCPublisher: @unchecked Sendable {
     /// it carries sound. Nil when the offer has no audio m-line, as from a browser before audio.
     // @ref LLP 0032#negotiation — without audio for this device, answer inactive and keep video.
     private func answerAudio(on peerConnection: LKRTCPeerConnection) -> LKRTCRtpTransceiver? {
-        guard let transceiver = peerConnection.transceivers.first(where: { $0.mediaType == .audio }) else {
-            return nil
+        let audio = peerConnection.transceivers.filter { $0.mediaType == .audio }
+        guard let transceiver = audio.first else { return nil }
+        // One track per peer: any further audio m-line is answered inactive.
+        for extra in audio.dropFirst() {
+            var extraError: NSError?
+            extra.setDirection(.inactive, error: &extraError)
         }
         var directionError: NSError?
         if audioFeed.isEnabled {

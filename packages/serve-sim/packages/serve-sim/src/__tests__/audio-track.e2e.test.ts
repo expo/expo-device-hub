@@ -104,10 +104,34 @@ describe.skipIf(!udid)("WebRTC audio track", () => {
       expect(stats.audio).toMatchObject({ enabled: true, peers: 1, recording: true });
       // This process holds libwebrtc. Its audio device module must not run host IO.
       expect(probe.hostAudioIo([process.pid])).toEqual([
-        expect.objectContaining({ pid: process.pid, input: false, output: false }),
+        { pid: process.pid, halClient: false, input: false, output: false },
       ]);
     } finally {
       await viewer.close();
+    }
+    expect(await pollUntil(() => peerCounts.at(-1) === 0, 15_000, 50)).toBe(true);
+  }, 60_000);
+
+  test("every audio peer receives the shared track", async () => {
+    capture.setAudioOutputEnabled(true);
+    const first = await connectViewer(signaling, { audio: true });
+    const second = await connectViewer(signaling, { audio: true });
+    try {
+      expectSendingAnswer(first.answerSdp);
+      expectSendingAnswer(second.answerSdp);
+      expect(await pollUntil(() => peerCounts.at(-1) === 2, 15_000, 50)).toBe(true);
+      const bothHear = () => first.audioPackets().length > 20 && second.audioPackets().length > 20;
+      expect(await pollUntil(bothHear, 20_000, 50)).toBe(true);
+      expect((await capture.webRTCSenderStats()).audio).toMatchObject({ peers: 2 });
+      await first.close();
+      expect(await pollUntil(() => peerCounts.at(-1) === 1, 15_000, 50)).toBe(true);
+      const heard = second.audioPackets().length;
+      expect(await pollUntil(() => second.audioPackets().length > heard + 20, 5_000, 50)).toBe(
+        true,
+      );
+    } finally {
+      await first.close();
+      await second.close();
     }
     expect(await pollUntil(() => peerCounts.at(-1) === 0, 15_000, 50)).toBe(true);
   }, 60_000);

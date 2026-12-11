@@ -86,12 +86,13 @@ final class WebRTCAudioFeed: @unchecked Sendable {
     }
 
     /// Called with the current count now and on every change.
+    /// The observer runs under the feed's lock, so counts reach it in order. It must not call
+    /// back into the feed.
     func setPeerObserver(_ observer: (@Sendable (Int) -> Void)?) {
         lock.lock()
+        defer { lock.unlock() }
         peerObserver = observer
-        let count = peers
-        lock.unlock()
-        observer?(count)
+        observer?(peers)
     }
 
     func reportPeers(_ count: Int) {
@@ -101,9 +102,8 @@ final class WebRTCAudioFeed: @unchecked Sendable {
             return
         }
         peers = count
-        let observer = peerObserver
+        peerObserver?(count)
         lock.unlock()
-        observer?(count)
     }
 
     func status() -> WebRTCAudioStatus {

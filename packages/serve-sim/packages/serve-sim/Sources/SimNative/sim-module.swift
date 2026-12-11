@@ -313,16 +313,22 @@ private func u32(_ v: Int) -> UInt32 {
     /// Calls `onChange(count)` now and whenever the number of connected peers that accepted
     /// audio changes.
     @NodeMethod func subscribeAudioPeers(_ onChange: NodeFunction) async throws -> NodeFunction {
-        let feed = engine.audioFeed
-        feed.setPeerObserver { [weak self] count in
-            guard let self else { return }
-            Task {
-                try? await self.queue.run {
-                    _ = try? await onChange.call([count]).as(NodePromise.self)?.value
-                }
+        // Its own unbounded queue: a full frame queue must not drop a count. One delivery runs at
+        // a time with the latest count, so a stale count never lands last.
+        let peersQueue = try NodeAsyncQueue(label: "simCapture.audioPeers")
+        let delivery = LatestValueDelivery<Int> { count, delivery in
+            try? await peersQueue.run { () async throws -> Void in
+                guard delivery.isActive, !Task.isCancelled else { return }
+                _ = try? onChange.call([count])
             }
         }
-        return try NodeFunction { feed.setPeerObserver(nil) }
+        let feed = engine.audioFeed
+        feed.setPeerObserver { delivery.submit($0) }
+        let unsubscribe: @Sendable () async -> Void = {
+            feed.setPeerObserver(nil)
+            await delivery.cancel()?.value
+        }
+        return try NodeFunction { await unsubscribe() }
     }
 
     @NodeMethod func activeScreenId() async throws -> Int {

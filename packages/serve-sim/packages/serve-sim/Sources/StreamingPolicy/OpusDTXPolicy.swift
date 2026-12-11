@@ -15,7 +15,7 @@ public enum OpusDTXPolicy {
         }
         guard !opusPayloadTypes.isEmpty else { return sdp }
         var changed = false
-        let rewritten = lines.map { line -> String in
+        let rewritten = lines.compactMap { line -> String? in
             guard line.hasPrefix("a=fmtp:") else { return line }
             let body = line.dropFirst("a=fmtp:".count)
             guard let space = body.firstIndex(of: " "),
@@ -26,7 +26,8 @@ public enum OpusDTXPolicy {
             }
             guard kept.count != parameters.count else { return line }
             changed = true
-            return "a=fmtp:\(body[..<space]) \(kept.joined(separator: ";"))"
+            // An fmtp line needs at least one parameter.
+            return kept.isEmpty ? nil : "a=fmtp:\(body[..<space]) \(kept.joined(separator: ";"))"
         }
         return changed ? rewritten.joined(separator: separator) : sdp
     }

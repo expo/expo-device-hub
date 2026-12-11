@@ -16,17 +16,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 
 /// Delivers interleaved float32 frames to libwebrtc on the calling thread.
-/// Returns NO and drops the frames when libwebrtc is not recording.
+/// Returns NO and drops the frames when libwebrtc is not recording, or for more than
+/// one second of frames.
 - (BOOL)pushInterleavedFloat32:(const float *)samples
                     frameCount:(NSUInteger)frameCount
                   channelCount:(NSUInteger)channelCount;
 
 /// True between libwebrtc's startRecording and stopRecording calls.
 @property(nonatomic, readonly) BOOL recording;
-/// True after libwebrtc asked to start playout. Playout reads nothing either way.
-@property(nonatomic, readonly) BOOL playoutRequested;
-@property(nonatomic, readonly) uint64_t deliveredFrames;
-@property(nonatomic, readonly) uint64_t droppedFrames;
 
 @end
 

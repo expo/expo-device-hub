@@ -142,10 +142,12 @@ export async function connectViewer(
   };
 }
 
+type HostAudioIo = { pid: number; halClient: boolean; input: boolean; output: boolean };
+
 export type AudioProbe = {
   decodeOpus(packets: Buffer[]): Float32Array;
-  /** Whether each process runs Core Audio input or output IO. */
-  hostAudioIo(pids: number[]): { pid: number; input: boolean; output: boolean }[];
+  /** Whether each process is a Core Audio client, and whether it runs input or output IO. */
+  hostAudioIo(pids: number[]): HostAudioIo[];
 };
 
 export function buildAudioProbe(dir: string): AudioProbe {
@@ -182,7 +184,7 @@ export function buildAudioProbe(dir: string): AudioProbe {
       return out
         .trim()
         .split("\n")
-        .map((line) => JSON.parse(line) as { pid: number; input: boolean; output: boolean });
+        .map((line) => JSON.parse(line) as HostAudioIo);
     },
   };
 }
@@ -202,11 +204,14 @@ export async function expectContinuousTone(viewer: Viewer, probe: AudioProbe): P
   const count = 150;
   expect(await pollUntil(() => viewer.audioPackets().length >= count, 30_000, 50)).toBe(true);
   const packets = viewer.audioPackets().slice(0, count);
-  // 960 ticks of the 48 kHz RTP clock is one 20 ms Opus frame. DTX would skip ahead.
-  const steps = new Set(
-    packets.slice(1).map((packet, index) => (packet.timestamp - packets[index]!.timestamp) >>> 0),
-  );
-  expect([...steps]).toEqual([960]);
+  // 960 ticks of the 48 kHz RTP clock is one 20 ms Opus frame. DTX skips at least 400 ms
+  // (19,200 ticks) of silence. A few lost UDP packets skip 1,920 or 2,880.
+  const steps = packets
+    .slice(1)
+    .map((packet, index) => (packet.timestamp - packets[index]!.timestamp) >>> 0);
+  expect(steps.filter((step) => step !== 960).length).toBeLessThanOrEqual(3);
+  expect(Math.max(...steps)).toBeLessThanOrEqual(960 * 3);
+  expect(Math.min(...steps)).toBe(960);
 
   const pcm = probe.decodeOpus(packets.map((packet) => packet.payload));
   expect(pcm.length).toBeGreaterThan(48_000 * 2);
