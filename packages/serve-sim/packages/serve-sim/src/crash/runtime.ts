@@ -8,12 +8,13 @@ import { join } from "node:path";
 import { isSimulatorAppCrash, parseCrashReport, parseIpsHeader, type CrashReport } from "./report";
 import {
   logBufferCache,
-  logLineTimestamp,
+  logLineTimestampUs,
   POLL_IDLE_MS,
   pruneByUdid,
   type LogBufferCache,
   type LogLine,
 } from "../log-buffer";
+import { parseLogTimestampUs } from "../log-timestamp";
 import { CrashStore, type CrashEvent, type CrashRecord, type LogTailSource } from "./store";
 
 const DEFAULT_REPORTS_DIR = join(homedir(), "Library", "Logs", "DiagnosticReports");
@@ -83,8 +84,8 @@ function pickTail(userApps: TailResult | null, all: TailResult | null): TailResu
   const allRank = tailRank(all);
   if (allRank !== userAppsRank) return allRank > userAppsRank ? all : userApps;
   if (userAppsRank === 3) {
-    const userAppsNewest = logLineTimestamp(userApps.lines[userApps.lines.length - 1]!);
-    const allNewest = logLineTimestamp(all.lines[all.lines.length - 1]!);
+    const userAppsNewest = logLineTimestampUs(userApps.lines[userApps.lines.length - 1]!);
+    const allNewest = logLineTimestampUs(all.lines[all.lines.length - 1]!);
     if (allNewest !== userAppsNewest) return allNewest > userAppsNewest ? all : userApps;
     if (all.lines.length > userApps.lines.length) return all;
   }
@@ -174,12 +175,13 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
   };
 
   const logTailFor = (
-    report: Pick<CrashReport, "deviceUdid" | "capturedAtMs" | "procName" | "pid">,
+    report: Pick<CrashReport, "deviceUdid" | "capturedAt" | "capturedAtMs" | "procName" | "pid">,
   ): { logTail: string[]; logTailSource: LogTailSource } => {
     const none = { logTail: [], logTailSource: "none" as const };
     if (!report.deviceUdid || report.capturedAtMs === null || !report.procName) return none;
     const query = {
       at: report.capturedAtMs,
+      atUs: parseLogTimestampUs(report.capturedAt) ?? report.capturedAtMs * 1_000,
       count: LOG_TAIL_LINES,
       processName: report.procName,
       processId: report.pid,

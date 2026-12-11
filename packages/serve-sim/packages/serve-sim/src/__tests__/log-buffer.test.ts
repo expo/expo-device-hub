@@ -3,6 +3,7 @@ import { EventEmitter } from "events";
 import type { ChildProcess } from "child_process";
 import { createLogBufferCache, DeviceLogBuffer } from "../log-buffer";
 import type { LogLine } from "../log-buffer";
+import { parseLogTimestampUs } from "../log-timestamp";
 import { findUserAppProcesses } from "../metrics-sampler";
 
 class FakeChild extends EventEmitter {
@@ -478,13 +479,27 @@ describe("DeviceLogBuffer", () => {
     return `${new Date(ms - 8 * 3_600_000).toISOString().slice(0, -1).replace("T", " ")}000-0800`;
   }
 
+  function makeScopeCache(maxBytes = 4096) {
+    return createLogBufferCache({
+      spawnLogStream: () => {
+        const child = new FakeChild();
+        spawned.push(child);
+        return child as unknown as ChildProcess;
+      },
+      maxBytes,
+      restartDelayMs: 5,
+      now: () => clock,
+      idleAfterMs: 0,
+    });
+  }
+
   test("windows by the NDJSON record timestamp even when stdout delivers lines after captureTime", () => {
     const buffer = makeBuffer(1 << 20);
     buffer.start();
     const child = spawned[0]!;
     const crashAt = Date.parse("2026-12-10 14:30:23.3198 -0800");
     const appPath =
-      "/Users/USER/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application/11111111/DemoProbe.app/DemoProbe";
+      "/x/Devices/UDID-1/data/Containers/Bundle/Application/1111/DemoProbe.app/DemoProbe";
     const mkEntry = (
       processImagePath: string,
       processID: number,
@@ -498,11 +513,10 @@ describe("DeviceLogBuffer", () => {
         "/RuntimeRoot/usr/libexec/SpringBoard",
         1136,
         "2026-12-10 14:30:22.100000-0800",
-        "scene update",
+        "scene",
       ) + "\n",
     );
 
-    // Emit lines with microsecond Apple timestamps delivered over stdout 400 ms after captureTime.
     clock = crashAt + 400;
     const nslog = mkEntry(appPath, 4242, "2026-12-10 14:30:22.482217-0800", "MARKER_NSLOG");
     const oslog = mkEntry(appPath, 4242, "2026-12-10 14:30:22.483434-0800", "MARKER_OSLOG");
@@ -525,34 +539,69 @@ describe("DeviceLogBuffer", () => {
     buffer.stop();
   });
 
-  test("ranks matches by event timestamp instead of truncating on arrival order", () => {
+  test("preserves sub-millisecond cutoffs and ranks matches by event timestamp", () => {
     const buffer = makeBuffer(1 << 20);
     buffer.start();
-    const child = spawned[0]!;
-    const crashAt = 100_000;
-    clock = crashAt - 200;
-    const recentMarker = JSON.stringify({
+    const crashUs = parseLogTimestampUs("2026-12-10 14:30:23.3198 -0800")!;
+    const crashAt = Math.floor(crashUs / 1_000);
+    clock = crashAt;
+    const olderSubMs = JSON.stringify({
       processImagePath: "/x/Demo.app/Demo",
       processID: 42,
-      timestamp: oslogTs(crashAt - 150),
-      eventMessage: "recent-marker",
+      timestamp: "2026-12-10 14:30:23.319001-0800",
+      eventMessage: "older-subms",
     });
-    child.emitLines(recentMarker + "\n");
+    const newerSubMs = JSON.stringify({
+      processImagePath: "/x/Demo.app/Demo",
+      processID: 42,
+      timestamp: "2026-12-10 14:30:23.319700-0800",
+      eventMessage: "newer-subms",
+    });
+    const postCrashSubMs = JSON.stringify({
+      processImagePath: "/x/Demo.app/Demo",
+      processID: 42,
+      timestamp: "2026-12-10 14:30:23.319999-0800",
+      eventMessage: "post-subms",
+    });
+    spawned[0]!.emitLines(newerSubMs + "\n" + olderSubMs + "\n" + postCrashSubMs + "\n");
 
+    expect(
+      buffer
+        .tailBefore({ at: crashAt, atUs: crashUs, count: 1, processName: "Demo", processId: 42 })
+        .lines.map((l) => JSON.parse(l.raw).eventMessage),
+    ).toEqual(["newer-subms"]);
+    expect(
+      buffer
+        .tailBefore({ at: crashAt, atUs: crashUs, count: 10, processName: "Demo", processId: 42 })
+        .lines.map((l) => JSON.parse(l.raw).eventMessage),
+    ).toEqual(["older-subms", "newer-subms"]);
+
+    // Arrival-order truncation must not discard a newer event when 60 delayed older lines arrive later.
+    const countBuf = makeBuffer(1 << 20);
+    countBuf.start();
+    countBuf.read();
+    clock = 99_800;
+    spawned[1]!.emitLines(
+      JSON.stringify({
+        processImagePath: "/x/Demo.app/Demo",
+        processID: 42,
+        timestamp: oslogTs(99_850),
+        eventMessage: "recent-marker",
+      }) + "\n",
+    );
     for (let i = 0; i < 60; i += 1) {
-      clock = crashAt - 100 + i;
-      child.emitLines(
+      clock = 99_900 + i;
+      spawned[1]!.emitLines(
         JSON.stringify({
           processImagePath: "/x/Demo.app/Demo",
           processID: 42,
-          timestamp: oslogTs(crashAt - 11_000 + i),
-          eventMessage: `delayed-old-${i}`,
+          timestamp: oslogTs(89_000 + i),
+          eventMessage: `delayed-${i}`,
         }) + "\n",
       );
     }
-
-    const byCount = buffer.tailBefore({
-      at: crashAt,
+    const byCount = countBuf.tailBefore({
+      at: 100_000,
       count: 60,
       processName: "Demo",
       processId: 42,
@@ -560,30 +609,30 @@ describe("DeviceLogBuffer", () => {
     });
     expect(byCount.reason).toBe("app-windowed");
     expect(byCount.lines).toHaveLength(60);
-    expect(JSON.parse(byCount.lines[byCount.lines.length - 1]!.raw).eventMessage).toBe(
-      "recent-marker",
+    expect(JSON.parse(byCount.lines.at(-1)!.raw).eventMessage).toBe("recent-marker");
+
+    // Byte cap also applies from newest event timestamp downwards.
+    const byteBuf = makeBuffer(1 << 20);
+    byteBuf.start();
+    clock = 99_850;
+    spawned[2]!.emitLines(
+      JSON.stringify({
+        processImagePath: "/x/Demo.app/Demo",
+        processID: 42,
+        timestamp: oslogTs(99_850),
+        eventMessage: "recent-fits",
+      }) +
+        "\n" +
+        JSON.stringify({
+          processImagePath: "/x/Demo.app/Demo",
+          processID: 42,
+          timestamp: oslogTs(89_000),
+          eventMessage: `old-${"x".repeat(220)}`,
+        }) +
+        "\n",
     );
-
-    const byteBuffer = makeBuffer(1 << 20);
-    byteBuffer.start();
-    const byteChild = spawned[1]!;
-    clock = crashAt - 150;
-    const smallRecent = JSON.stringify({
-      processImagePath: "/x/Demo.app/Demo",
-      processID: 42,
-      timestamp: oslogTs(crashAt - 150),
-      eventMessage: "recent-fits",
-    });
-    const bigDelayed = JSON.stringify({
-      processImagePath: "/x/Demo.app/Demo",
-      processID: 42,
-      timestamp: oslogTs(crashAt - 11_000),
-      eventMessage: `old-${"x".repeat(220)}`,
-    });
-    byteChild.emitLines(smallRecent + "\n" + bigDelayed + "\n");
-
-    const byBytes = byteBuffer.tailBefore({
-      at: crashAt,
+    const byBytes = byteBuf.tailBefore({
+      at: 100_000,
       count: 60,
       processName: "Demo",
       processId: 42,
@@ -593,26 +642,17 @@ describe("DeviceLogBuffer", () => {
     expect(byBytes.reason).toBe("app-windowed");
     expect(byBytes.lines.map((l) => JSON.parse(l.raw).eventMessage)).toEqual(["recent-fits"]);
     buffer.stop();
-    byteBuffer.stop();
+    countBuf.stop();
+    byteBuf.stop();
   });
 
-  test("distinguishes post-crash, partial pre-crash, and stale evictions", () => {
+  test("distinguishes post-crash, partial pre-crash, stale, and late-start windows", () => {
     const appPath = "/x/Devices/UDID-1/data/Containers/Bundle/Application/1111/Demo.app/Demo";
     const otherApp =
       "/x/Devices/UDID-1/data/Containers/Bundle/Application/2222/OtherApp.app/OtherApp";
-    const cache = createLogBufferCache({
-      spawnLogStream: () => {
-        const child = new FakeChild();
-        spawned.push(child);
-        return child as unknown as ChildProcess;
-      },
-      maxBytes: 500,
-      restartDelayMs: 5,
-      now: () => clock,
-      idleAfterMs: 0,
-    });
+    const cache = makeScopeCache(400);
 
-    // Post-crash-only eviction does not turn a silent crash into buffer-rolled-past.
+    // 1. Post-crash-only eviction does not turn a silent crash into buffer-rolled-past.
     const postEvict = cache.ensure("UDID-1", "user-apps");
     for (const t of [1_000, 10_000, 20_000, 25_000]) {
       clock = t;
@@ -641,7 +681,7 @@ describe("DeviceLogBuffer", () => {
       }),
     ).toEqual({ lines: [], reason: "no-app-lines" });
 
-    // Partial pre-crash eviction (another app evicts the crashed app before capture) reports rolled-past.
+    // 2. Partial pre-crash eviction (another app evicts the crashed app inside window) reports rolled-past.
     const partialEvict = cache.ensure("UDID-2", "user-apps");
     clock = 18_000;
     spawned[1]!.emitLines(
@@ -649,12 +689,12 @@ describe("DeviceLogBuffer", () => {
     );
     clock = 19_000;
     spawned[1]!.emitLines(
-      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "a".repeat(260) }) +
+      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "a".repeat(180) }) +
         "\n",
     );
     clock = 19_500;
     spawned[1]!.emitLines(
-      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "b".repeat(260) }) +
+      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "b".repeat(180) }) +
         "\n",
     );
     expect(
@@ -667,25 +707,28 @@ describe("DeviceLogBuffer", () => {
       }),
     ).toEqual({ lines: [], reason: "buffer-rolled-past" });
 
-    // Eviction strictly before `at - maxGapMs` leaves a silent crash as no-app-lines.
-    const oldEvict = cache.ensure("UDID-3", "user-apps");
-    clock = 1_000;
-    spawned[2]!.emitLines(
-      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "a".repeat(180) }) +
-        "\n",
-    );
-    clock = 2_000;
-    spawned[2]!.emitLines(
-      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "b".repeat(80) }) +
-        "\n",
-    );
-    clock = 55_000;
-    spawned[2]!.emitLines(
-      JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: "c".repeat(80) }) +
-        "\n",
-    );
+    // 3. Stale evictions (-59s, -58s) with no old line retained must not poison a silent crash in [-10s, 0].
+    const staleEvict = cache.ensure("UDID-3", "user-apps");
+    for (const [t, msg] of [
+      [1_000, "a".repeat(120)],
+      [2_000, "b".repeat(120)],
+      [55_000, "c".repeat(120)],
+    ] as const) {
+      clock = t;
+      spawned[2]!.emitLines(
+        JSON.stringify({ processImagePath: otherApp, processID: 99, eventMessage: msg }) + "\n",
+      );
+    }
+    for (const t of [1_000, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000]) {
+      clock = t;
+      spawned[2]!.emitLines(
+        JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "tick" }) +
+          "\n",
+      );
+    }
+    expect(staleEvict.read().map((l) => JSON.parse(l.raw).eventMessage)).toEqual(["c".repeat(120)]);
     expect(
-      oldEvict.tailBefore({
+      staleEvict.tailBefore({
         at: 60_000,
         count: 10,
         processName: "Demo",
@@ -694,31 +737,75 @@ describe("DeviceLogBuffer", () => {
       }),
     ).toEqual({ lines: [], reason: "no-app-lines" });
 
+    // 4. Stream that only started inside the pre-crash window cannot claim no-app-lines.
+    const lateStart = cache.ensure("UDID-4", "user-apps");
+    clock = 19_000;
+    spawned[3]!.emitLines(
+      JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "late" }) + "\n",
+    );
+    expect(
+      lateStart.tailBefore({
+        at: 20_000,
+        count: 10,
+        processName: "Demo",
+        processId: 42,
+        maxGapMs: 10_000,
+      }),
+    ).toEqual({ lines: [], reason: "buffer-rolled-past" });
+
     cache.stopAll();
   });
 
-  test("does not fabricate coverage across gaps or stopped intervals", () => {
-    const cache = createLogBufferCache({
-      spawnLogStream: () => {
-        const child = new FakeChild();
-        spawned.push(child);
-        return child as unknown as ChildProcess;
-      },
-      maxBytes: 4096,
-      restartDelayMs: 5,
-      now: () => clock,
-      idleAfterMs: 0,
-    });
+  test("preserves bucket observation boundaries without fabricating gaps or ignoring stop intervals", () => {
+    const cache = makeScopeCache(4096);
+    const appPath = "/x/Devices/UDID-1/data/Containers/Bundle/Application/1111/Demo.app/Demo";
+
+    // +100ms before -100ms in the same 500ms bucket still preserves the -100ms boundary for at=100_250.
+    const outOfOrderObs = cache.ensure("UDID-1", "user-apps");
+    clock = 80_250;
+    const earlyLine = JSON.stringify({ processImagePath: appPath, eventMessage: "early" });
+    spawned[0]!.emitLines(earlyLine + "\n");
+    clock = 100_350;
+    spawned[0]!.emitLines(
+      JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "+100" }) + "\n",
+    );
+    clock = 100_150;
+    spawned[0]!.emitLines(
+      JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "-100" }) + "\n",
+    );
+    expect(
+      outOfOrderObs.tailBefore({ at: 100_250, count: 10, processName: "Demo", maxGapMs: 10_000 })
+        .lines,
+    ).toHaveLength(1);
+
+    // Chronological -10,100ms and -9,900ms in the same 500ms bucket preserves -9,900ms coverage.
+    const windowEdge = cache.ensure("UDID-2", "user-apps");
+    clock = 80_250;
+    spawned[1]!.emitLines(earlyLine + "\n");
+    clock = 90_150;
+    spawned[1]!.emitLines(
+      JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "-10100" }) +
+        "\n",
+    );
+    clock = 90_350;
+    spawned[1]!.emitLines(
+      JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "-9900" }) +
+        "\n",
+    );
+    expect(
+      windowEdge.tailBefore({ at: 100_250, count: 10, processName: "Demo", maxGapMs: 10_000 })
+        .reason,
+    ).toBe("app-windowed");
 
     // Records at -700ms and +200ms must not fabricate coverage for a 500ms window.
-    const gapBuffer = cache.ensure("UDID-1", "user-apps");
+    const gapBuffer = cache.ensure("UDID-3", "user-apps");
     clock = 9_300;
-    spawned[0]!.emitLines(
+    spawned[2]!.emitLines(
       JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "before" }) +
         "\n",
     );
     clock = 10_200;
-    spawned[0]!.emitLines(
+    spawned[2]!.emitLines(
       JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "after" }) +
         "\n",
     );
@@ -726,10 +813,10 @@ describe("DeviceLogBuffer", () => {
       gapBuffer.tailBefore({ at: 10_000, count: 10, processName: "Demo", maxGapMs: 500 }),
     ).toEqual({ lines: [], reason: "buffer-rolled-past" });
 
-    // Stopping before capture invalidates coverage even within maxGapMs.
-    const stoppedBefore = cache.ensure("UDID-2", "all");
+    // Stopping before capture invalidates coverage; stopping after capture preserves pre-stop crashes.
+    const stoppedBefore = cache.ensure("UDID-4", "all");
     clock = 1_000;
-    spawned[1]!.emitLines(
+    spawned[3]!.emitLines(
       JSON.stringify({ processImagePath: "/x/Demo", eventMessage: "old" }) + "\n",
     );
     clock = 5_000;
@@ -738,11 +825,10 @@ describe("DeviceLogBuffer", () => {
       stoppedBefore.tailBefore({ at: 10_000, count: 10, processName: "Demo", maxGapMs: 10_000 }),
     ).toEqual({ lines: [], reason: "buffer-rolled-past" });
 
-    // Stopping after capture still serves crashes that occurred while running.
-    const stoppedAfter = cache.ensure("UDID-3", "all");
+    const stoppedAfter = cache.ensure("UDID-5", "all");
     clock = 9_200;
     const preStop = JSON.stringify({ processImagePath: "/x/Demo", eventMessage: "pre-stop" });
-    spawned[2]!.emitLines(preStop + "\n");
+    spawned[4]!.emitLines(preStop + "\n");
     clock = 19_000;
     stoppedAfter.stop();
     const afterTail = stoppedAfter.tailBefore({
@@ -755,17 +841,17 @@ describe("DeviceLogBuffer", () => {
     expect(afterTail.lines.map((l) => l.raw)).toEqual([preStop]);
 
     // Stopping and restarting inside the pre-crash window turns a silent crash into rolled-past.
-    const restarted = cache.ensure("UDID-4", "user-apps");
+    const restarted = cache.ensure("UDID-6", "user-apps");
     clock = 1_000;
-    spawned[3]!.emitLines(
+    spawned[5]!.emitLines(
       JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "t1" }) + "\n",
     );
     clock = 5_000;
     restarted.stop();
     clock = 12_000;
-    cache.ensure("UDID-4", "user-apps");
+    cache.ensure("UDID-6", "user-apps");
     clock = 13_000;
-    spawned[4]!.emitLines(
+    spawned[6]!.emitLines(
       JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "t2" }) + "\n",
     );
     expect(
@@ -875,12 +961,19 @@ describe("DeviceLogBuffer", () => {
     const evictedBuffer = cache.ensure("UDID-2", "user-apps");
     const appPath =
       "/Users/USER/Library/Developer/CoreSimulator/Devices/UDID-2/data/Containers/Bundle/Application/11111111-2222-3333-4444-555555555555/Demo.app/Demo";
-    clock = 1_000;
+    for (const t of [1_000, 5_000, 10_000]) {
+      clock = t;
+      children[1]!.emitLines(
+        JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "tick" }) +
+          "\n",
+      );
+    }
+    clock = 15_000;
     children[1]!.emitLines(
-      JSON.stringify({ processImagePath: appPath, processID: 42, eventMessage: "early-line" }) +
+      JSON.stringify({ processImagePath: appPath, processID: 42, eventMessage: "in-window-line" }) +
         "\n",
     );
-    for (const t of [5_000, 10_000, 15_000, 20_000, 25_000]) {
+    for (const t of [15_000, 20_000, 25_000]) {
       clock = t;
       children[1]!.emitLines(
         JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "tick" }) +
