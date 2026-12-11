@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlInputQueue } from "../src/control-input-queue.ts";
 import {
   CameraEngineError,
   cameraFeedPath,
+  cameraPlaceholderPath,
+  createCameraEngineRegistry,
   placeholderCameraImage,
+  prepareEnvironmentCameraLaunch,
   readCameraFeed,
 } from "../src/camera.ts";
 import { solidPng } from "./fixtures/png.ts";
@@ -329,5 +332,412 @@ describe("standalone server camera image API", () => {
         },
       },
     );
+  });
+
+  test("POST /api/avds/start disposes stale engine and UNIMPLEMENTED flag on serial reuse after crash", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-server-restart-avd-"));
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => true,
+        close: () => {},
+      }),
+    });
+    try {
+      await withServer(
+        async (captured) => {
+          const customPng = solidPng(24, 18, [11, 22, 33]);
+          expect((await postImage(captured, Uint8Array.from(customPng))).status).toBe(200);
+          const oldEngine = registry.get(SERIAL)!;
+          expect(oldEngine).toBeDefined();
+          registry.markUnimplemented(SERIAL);
+
+          const restartRes = await request(captured, "/api/avds/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ avd: "Pixel_8", camera: true, select: false }),
+          });
+          expect(restartRes.status).toBe(200);
+          expect(oldEngine.isDisposed()).toBe(true);
+          expect(registry.get(SERIAL)).toBeUndefined();
+          expect(registry.isUnimplemented(SERIAL)).toBe(false);
+          expect(await Bun.file(cameraPlaceholderPath(SERIAL, root)).exists()).toBe(true);
+
+          const imgRes = await request(captured, "/api/camera/image?facing=back");
+          expect(imgRes.status).toBe(200);
+          expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(
+            Uint8Array.from(placeholderCameraImage().png),
+          );
+        },
+        {
+          readCameraMode: async () => "environment",
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry,
+          startEmulator: async ({ camera }) => {
+            if (camera) {
+              await prepareEnvironmentCameraLaunch(SERIAL, avdDir);
+            }
+            return {
+              serial: SERIAL,
+              proc: null,
+              ownsProcess: true,
+              cameraFeed: Boolean(camera),
+              cameraMode: camera ? "environment" : null,
+              stop: () => {},
+            };
+          },
+        },
+      );
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST and DELETE /api/camera/image reject superseded sessions when a device switch happens during an uncached mode lookup", async () => {
+    const OTHER_SERIAL = "emulator-5556";
+
+    // Test both imagefile and environment modes for both POST and DELETE.
+    for (const mode of ["imagefile", "environment"] as const) {
+      const initialPng = solidPng(24, 24, [1, 2, 3]);
+      const replacementPng = solidPng(32, 32, [9, 8, 7]);
+
+      // --- DELETE with delayed uncached lookup ---
+      {
+        let releaseLookup!: () => void;
+        let lookupStarted!: () => void;
+        const lookupStartedPromise = new Promise<void>((resolve) => {
+          lookupStarted = resolve;
+        });
+        const reloads: string[] = [];
+        const registry = createCameraEngineRegistry({
+          feedRoot: () => root,
+          readModeDetailed: async () => {
+            lookupStarted();
+            await new Promise<void>((resolve) => {
+              releaseLookup = resolve;
+            });
+            return { mode, authoritative: true };
+          },
+          isVersionSupported: async () => true,
+          openGrpcClient: async () => ({
+            reloadEnvironment: async (config) => {
+              reloads.push(config);
+              return true;
+            },
+            close: () => {},
+          }),
+        });
+
+        let seededPath: string;
+        if (mode === "imagefile") {
+          await Bun.write(cameraFeedPath(SERIAL, "back"), initialPng);
+          seededPath = cameraFeedPath(SERIAL, "back");
+        } else {
+          await Bun.write(cameraPlaceholderPath(SERIAL, root), placeholderCameraImage().png);
+          seededPath = join(root, `${SERIAL}-image-1-seeded01.png`);
+          await Bun.write(seededPath, initialPng);
+        }
+
+        try {
+          await withServer(
+            async (captured) => {
+              const deletePromise = request(captured, "/api/camera/image?facing=back", {
+                method: "DELETE",
+              });
+              await lookupStartedPromise;
+
+              const switchRes = await request(captured, "/api/devices/select", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ serial: OTHER_SERIAL }),
+              });
+              expect(switchRes.status).toBe(200);
+
+              releaseLookup();
+              const deleteRes = await deletePromise;
+              expect(deleteRes.status).toBe(409);
+              expect(await deleteRes.json()).toMatchObject({ ok: false, code: "session_changed" });
+              expect(reloads).toEqual([]);
+              expect(new Uint8Array(await Bun.file(seededPath).arrayBuffer())).toEqual(
+                Uint8Array.from(initialPng),
+              );
+            },
+            {
+              listDevices: async () => [
+                { serial: SERIAL, state: "device" },
+                { serial: OTHER_SERIAL, state: "device" },
+              ],
+              readEmulatorVersion: async () => [37, 2, 13],
+              cameraRegistry: registry,
+            },
+          );
+        } finally {
+          await registry.disposeAll();
+          await rm(cameraFeedPath(SERIAL, "back"), { force: true });
+          await rm(seededPath, { force: true });
+        }
+      }
+
+      // --- POST with delayed uncached lookup ---
+      {
+        let releaseLookup!: () => void;
+        let lookupStarted!: () => void;
+        const lookupStartedPromise = new Promise<void>((resolve) => {
+          lookupStarted = resolve;
+        });
+        const reloads: string[] = [];
+        const registry = createCameraEngineRegistry({
+          feedRoot: () => root,
+          readModeDetailed: async () => {
+            lookupStarted();
+            await new Promise<void>((resolve) => {
+              releaseLookup = resolve;
+            });
+            return { mode, authoritative: true };
+          },
+          isVersionSupported: async () => true,
+          openGrpcClient: async () => ({
+            reloadEnvironment: async (config) => {
+              reloads.push(config);
+              return true;
+            },
+            close: () => {},
+          }),
+        });
+
+        let seededPath: string;
+        if (mode === "imagefile") {
+          await Bun.write(cameraFeedPath(SERIAL, "back"), initialPng);
+          seededPath = cameraFeedPath(SERIAL, "back");
+        } else {
+          await Bun.write(cameraPlaceholderPath(SERIAL, root), placeholderCameraImage().png);
+          seededPath = join(root, `${SERIAL}-image-1-seeded02.png`);
+          await Bun.write(seededPath, initialPng);
+        }
+
+        try {
+          await withServer(
+            async (captured) => {
+              const postPromise = postImage(captured, Uint8Array.from(replacementPng));
+              await lookupStartedPromise;
+
+              const switchRes = await request(captured, "/api/devices/select", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ serial: OTHER_SERIAL }),
+              });
+              expect(switchRes.status).toBe(200);
+
+              releaseLookup();
+              const postRes = await postPromise;
+              expect(postRes.status).toBe(409);
+              expect(await postRes.json()).toMatchObject({ ok: false, code: "session_changed" });
+              expect(reloads).toEqual([]);
+              expect(new Uint8Array(await Bun.file(seededPath).arrayBuffer())).toEqual(
+                Uint8Array.from(initialPng),
+              );
+            },
+            {
+              listDevices: async () => [
+                { serial: SERIAL, state: "device" },
+                { serial: OTHER_SERIAL, state: "device" },
+              ],
+              readEmulatorVersion: async () => [37, 2, 13],
+              cameraRegistry: registry,
+            },
+          );
+        } finally {
+          await registry.disposeAll();
+          await rm(cameraFeedPath(SERIAL, "back"), { force: true });
+          await rm(seededPath, { force: true });
+        }
+      }
+    }
+  });
+
+  test("queued environment-mode POST and DELETE reject at the commit point if the session switches while waiting", async () => {
+    const OTHER_SERIAL = "emulator-5556";
+    const firstPng = solidPng(20, 20, [10, 20, 30]);
+    const queuedPng = solidPng(36, 36, [90, 80, 70]);
+
+    let firstReloadStarted!: () => void;
+    const firstReloadStartedPromise = new Promise<void>((resolve) => {
+      firstReloadStarted = resolve;
+    });
+    let releaseFirstReload!: () => void;
+    const reloads: string[] = [];
+
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async (config) => {
+          reloads.push(config);
+          if (reloads.length === 1) {
+            firstReloadStarted();
+            await new Promise<void>((resolve) => {
+              releaseFirstReload = resolve;
+            });
+          }
+          return true;
+        },
+        close: () => {},
+      }),
+    });
+
+    try {
+      await Bun.write(cameraPlaceholderPath(SERIAL, root), placeholderCameraImage().png);
+      await withServer(
+        async (captured) => {
+          // 1. Start an in-flight POST that blocks on gRPC reload.
+          const firstPost = postImage(captured, Uint8Array.from(firstPng));
+          await firstReloadStartedPromise;
+
+          // 2. Queue both a POST and a DELETE behind it on the same session.
+          const queuedPost = postImage(captured, Uint8Array.from(queuedPng));
+          const queuedDelete = request(captured, "/api/camera/image?facing=back", {
+            method: "DELETE",
+          });
+          // Let both queued requests pass mode lookup and enter the engine's source queue.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+
+          // 3. Switch sessions while both queued mutations are waiting behind the in-flight reload.
+          const switchRes = await request(captured, "/api/devices/select", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ serial: OTHER_SERIAL }),
+          });
+          expect(switchRes.status).toBe(200);
+
+          // 4. Release the first reload. The queued POST and DELETE must fail at their commit point.
+          releaseFirstReload();
+          const [res1, res2, res3] = await Promise.all([firstPost, queuedPost, queuedDelete]);
+          expect(res1.status).toBe(200);
+          expect(res2.status).toBe(409);
+          expect(await res2.json()).toMatchObject({ ok: false, code: "session_changed" });
+          expect(res3.status).toBe(409);
+          expect(await res3.json()).toMatchObject({ ok: false, code: "session_changed" });
+
+          // Only the first reload ever ran, and no orphan image from the rejected queued POST remains.
+          expect(reloads).toHaveLength(1);
+          const remainingImages = (await readdir(root)).filter((name) =>
+            name.startsWith(`${SERIAL}-image-`),
+          );
+          expect(remainingImages).toHaveLength(1);
+          expect(
+            new Uint8Array(await Bun.file(join(root, remainingImages[0]!)).arrayBuffer()),
+          ).toEqual(Uint8Array.from(firstPng));
+        },
+        {
+          listDevices: async () => [
+            { serial: SERIAL, state: "device" },
+            { serial: OTHER_SERIAL, state: "device" },
+          ],
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry,
+        },
+      );
+    } finally {
+      await registry.disposeAll();
+    }
+  });
+
+  test("POST /api/avds/start disposes owned launch camera files on switchSession failure, POST /api/avds/stop preserves files if killEmulator rejects, and startup failure disposes cameraRegistry", async () => {
+    const avdDir = await mkdtemp(join(tmpdir(), "serve-emu-server-abort-avd-"));
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => "environment",
+      isVersionSupported: async () => true,
+      openGrpcClient: async () => ({
+        reloadEnvironment: async () => true,
+        close: () => {},
+      }),
+    });
+    try {
+      // 1. Owned launch aborted when switchSession fails -> placeholder file is cleaned up and registry cleared.
+      let stopCalled = 0;
+      await withServer(
+        async (captured) => {
+          const res = await request(captured, "/api/avds/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ avd: "Pixel_8", camera: true, select: true }),
+          });
+          expect(res.status).toBe(400);
+          expect(stopCalled).toBe(1);
+          expect(registry.hasState("emulator-5558")).toBe(false);
+          expect(await Bun.file(cameraPlaceholderPath("emulator-5558", root)).exists()).toBe(false);
+
+          // 2. POST /api/avds/stop preserves files if killEmulator rejects.
+          const uploaded = await postImage(captured, Uint8Array.from(solidPng(16, 16, [1, 2, 3])));
+          expect(uploaded.status).toBe(200);
+          const storedPath = registry.get(SERIAL)!.getStoredImagePath()!;
+          expect(await Bun.file(storedPath).exists()).toBe(true);
+
+          const stopRes = await request(captured, "/api/avds/stop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ serial: SERIAL }),
+          });
+          expect(stopRes.status).toBe(400);
+          expect(await Bun.file(storedPath).exists()).toBe(true);
+        },
+        {
+          listDevices: async () => [{ serial: SERIAL, state: "device" }],
+          readCameraMode: async () => "environment",
+          readEmulatorVersion: async () => [37, 2, 13],
+          cameraRegistry: registry,
+          openSession: async (options) => {
+            if (options.serial === "emulator-5558") throw new Error("session open failed");
+            return fakeSession(options.serial);
+          },
+          startEmulator: async ({ camera }) => {
+            if (camera) {
+              await prepareEnvironmentCameraLaunch("emulator-5558", avdDir, registry);
+            }
+            return {
+              serial: "emulator-5558",
+              proc: null,
+              ownsProcess: true,
+              cameraFeed: Boolean(camera),
+              cameraMode: camera ? "environment" : null,
+              stop: () => {
+                stopCalled++;
+              },
+            };
+          },
+          stopEmulator: async () => {
+            throw new Error("adb emu kill failed");
+          },
+        },
+      );
+
+      // 3. Startup failure disposes cameraRegistry.
+      const startupRegistry = createCameraEngineRegistry({
+        feedRoot: () => root,
+        readMode: async () => "environment",
+      });
+      startupRegistry.setMode(SERIAL, "environment");
+      await expect(
+        startServer(
+          { serial: SERIAL, port: 3300 },
+          {
+            openSession: async (options) => fakeSession(options.serial),
+            serve: (() => {
+              throw new Error("EADDRINUSE");
+            }) as unknown as typeof Bun.serve,
+            cameraRegistry: startupRegistry,
+          },
+        ),
+      ).rejects.toThrow("EADDRINUSE");
+      expect(startupRegistry.hasState(SERIAL)).toBe(false);
+    } finally {
+      await registry.disposeAll();
+      await rm(avdDir, { recursive: true, force: true });
+    }
   });
 });

@@ -502,6 +502,34 @@ export async function readCameraWiring(
   return (await readCameraMode(serial, runExec)) !== null;
 }
 
+/**
+ * Record camera mode and launched emulator binary version into `registry` for
+ * a newly spawned emulator process, leaving other serials independent.
+ */
+export function recordEmulatorLaunchCameraState(
+  registry: CameraEngineRegistry,
+  launch: {
+    serial: string;
+    ownsProcess: boolean;
+    cameraMode?: CameraMode;
+    avdDir?: string;
+    emulatorVersion?: EmulatorVersion | null;
+  },
+): void {
+  if (!launch.ownsProcess) return;
+  if (launch.cameraMode !== undefined && launch.cameraMode !== null) {
+    registry.setMode(launch.serial, launch.cameraMode);
+  }
+  if (launch.emulatorVersion !== undefined) {
+    registry.setVersionSupported(
+      launch.serial,
+      launch.emulatorVersion !== null
+        ? emulatorVersionSupportsEnvironment(launch.emulatorVersion)
+        : launch.cameraMode === "environment",
+    );
+  }
+}
+
 /** Create a `CameraEngineRegistry` wired to serve-emu's feed root and mode/version checks. */
 export function createCameraEngineRegistry(
   overrides: Partial<CameraEngineRegistryOptions> & {
