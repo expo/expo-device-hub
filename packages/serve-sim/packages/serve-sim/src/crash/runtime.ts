@@ -8,10 +8,11 @@ import { join } from "node:path";
 import { isSimulatorAppCrash, parseCrashReport, parseIpsHeader, type CrashReport } from "./report";
 import {
   logBufferCache,
+  logLineTimestamp,
   POLL_IDLE_MS,
   pruneByUdid,
-  type DeviceLogBuffer,
   type LogBufferCache,
+  type LogLine,
 } from "../log-buffer";
 import { CrashStore, type CrashEvent, type CrashRecord, type LogTailSource } from "./store";
 
@@ -63,6 +64,31 @@ export type CrashRuntime = ReturnType<typeof createCrashRuntime>;
 function isFinalCrashReportName(filename: string): boolean {
   // Skip ReportCrash's in-progress `.`-prefixed temp file.
   return filename.endsWith(".ips") && !filename.startsWith(".");
+}
+
+type TailResult = {
+  lines: LogLine[];
+  reason: "app-windowed" | "buffer-rolled-past" | "no-app-lines";
+};
+
+function tailRank(tail: TailResult): number {
+  if (tail.reason === "app-windowed") return tail.lines.length > 0 ? 3 : 2;
+  return tail.reason === "no-app-lines" ? 1 : 0;
+}
+
+function pickTail(userApps: TailResult | null, all: TailResult | null): TailResult | null {
+  if (!userApps) return all;
+  if (!all) return userApps;
+  const userAppsRank = tailRank(userApps);
+  const allRank = tailRank(all);
+  if (allRank !== userAppsRank) return allRank > userAppsRank ? all : userApps;
+  if (userAppsRank === 3) {
+    const userAppsNewest = logLineTimestamp(userApps.lines[userApps.lines.length - 1]!);
+    const allNewest = logLineTimestamp(all.lines[all.lines.length - 1]!);
+    if (allNewest !== userAppsNewest) return allNewest > userAppsNewest ? all : userApps;
+    if (all.lines.length > userApps.lines.length) return all;
+  }
+  return userApps;
 }
 
 export function isMissingFile(error: unknown): boolean {
@@ -152,31 +178,21 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
   ): { logTail: string[]; logTailSource: LogTailSource } => {
     const none = { logTail: [], logTailSource: "none" as const };
     if (!report.deviceUdid || report.capturedAtMs === null || !report.procName) return none;
-    const candidates: DeviceLogBuffer[] = [];
-    for (const scope of ["user-apps", "all"] as const) {
-      const buffer = logBuffers.peek(report.deviceUdid, scope);
-      if (buffer && !candidates.includes(buffer)) candidates.push(buffer);
-    }
-    if (candidates.length === 0) return none;
-
-    let fallback: LogTailSource | null = null;
-    for (const buffer of candidates) {
-      const tail = buffer.tailBefore({
-        at: report.capturedAtMs,
-        count: LOG_TAIL_LINES,
-        processName: report.procName,
-        processId: report.pid,
-        maxBytes: LOG_TAIL_MAX_BYTES,
-        maxGapMs: MAX_TAIL_GAP_MS,
-      });
-      if (tail.reason === "app-windowed") {
-        return { logTail: tail.lines.map((line) => line.raw), logTailSource: tail.reason };
-      }
-      if (fallback === null || tail.reason === "no-app-lines") {
-        fallback = tail.reason;
-      }
-    }
-    return { logTail: [], logTailSource: fallback ?? "none" };
+    const query = {
+      at: report.capturedAtMs,
+      count: LOG_TAIL_LINES,
+      processName: report.procName,
+      processId: report.pid,
+      maxBytes: LOG_TAIL_MAX_BYTES,
+      maxGapMs: MAX_TAIL_GAP_MS,
+    };
+    const userAppsBuffer = logBuffers.peek(report.deviceUdid, "user-apps");
+    const allBuffer = logBuffers.peek(report.deviceUdid, "all");
+    const userApps = userAppsBuffer ? userAppsBuffer.tailBefore(query) : null;
+    const all = allBuffer && allBuffer !== userAppsBuffer ? allBuffer.tailBefore(query) : null;
+    const chosen = pickTail(userApps, all);
+    if (!chosen) return none;
+    return { logTail: chosen.lines.map((line) => line.raw), logTailSource: chosen.reason };
   };
 
   const ingest = async (
