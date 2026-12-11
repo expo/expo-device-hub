@@ -323,9 +323,9 @@ private func u32(_ v: Int) -> UInt32 {
             }
         }
         let feed = engine.audioFeed
-        feed.setPeerObserver { delivery.submit($0) }
+        let observer = feed.addPeerObserver { delivery.submit($0) }
         let unsubscribe: @Sendable () async -> Void = {
-            feed.setPeerObserver(nil)
+            feed.removePeerObserver(observer)
             await delivery.cancel()?.value
         }
         return try NodeFunction { await unsubscribe() }

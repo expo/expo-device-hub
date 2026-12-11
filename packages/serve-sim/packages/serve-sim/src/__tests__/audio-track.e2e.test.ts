@@ -6,6 +6,7 @@ import { join } from "path";
 import { NativeCapture, type NativeUnsubscribe } from "../native";
 import { DEFAULT_STREAM_ENCODER_SETTINGS } from "../stream-settings";
 import {
+  audioSections,
   buildAudioProbe,
   connectViewer,
   expectContinuousTone,
@@ -132,6 +133,23 @@ describe.skipIf(!udid)("WebRTC audio track", () => {
     } finally {
       await first.close();
       await second.close();
+    }
+    expect(await pollUntil(() => peerCounts.at(-1) === 0, 15_000, 50)).toBe(true);
+  }, 60_000);
+
+  test("answers a second audio m-line inactive", async () => {
+    capture.setAudioOutputEnabled(true);
+    const viewer = await connectViewer(signaling, { audio: true, extraAudio: true });
+    try {
+      const [first, second, ...rest] = audioSections(viewer.answerSdp);
+      expect(rest).toEqual([]);
+      expect(first).toMatchObject({ direction: "sendonly", ssrc: true });
+      expect(second!.port === 0 || second!.direction === "inactive").toBe(true);
+      expect(second!.ssrc).toBe(false);
+      expect(await pollUntil(() => viewer.audioPackets().length > 20, 15_000, 50)).toBe(true);
+      expect(await pollUntil(() => peerCounts.at(-1) === 1, 15_000, 50)).toBe(true);
+    } finally {
+      await viewer.close();
     }
     expect(await pollUntil(() => peerCounts.at(-1) === 0, 15_000, 50)).toBe(true);
   }, 60_000);

@@ -84,7 +84,7 @@ interface SimCaptureHandle {
   webRTCSenderStats(sessionId: string): Promise<string>;
   setAudioOutputEnabled(enabled: boolean): void;
   pushAudio(pcm: Uint8Array): boolean;
-  subscribeAudioPeers(onChange: (count: number) => Promise<void>): Promise<NativeUnsubscribe>;
+  subscribeAudioPeers(onChange: (count: number) => void): Promise<NativeUnsubscribe>;
   screenSize(): Promise<NativeScreenInfo>;
   activeScreenId(): Promise<number>;
   subscribeScreenChanges(onChange: () => Promise<void>): Promise<NativeUnsubscribe>;
@@ -526,7 +526,14 @@ export class NativeCapture {
 
   /** Calls `onChange` with the number of connected peers that accepted audio, now and on change. */
   async subscribeAudioPeers(onChange: (count: number) => void): Promise<NativeUnsubscribe> {
-    return this.handle.subscribeAudioPeers(async (count) => onChange(count));
+    // Synchronous, so a throwing callback cannot become an unhandled rejection.
+    return this.handle.subscribeAudioPeers((count) => {
+      try {
+        onChange(count);
+      } catch (error) {
+        console.error(`[serve-sim] audio peer callback failed: ${String(error)}`);
+      }
+    });
   }
 
   screenSize(): Promise<NativeScreenInfo> {

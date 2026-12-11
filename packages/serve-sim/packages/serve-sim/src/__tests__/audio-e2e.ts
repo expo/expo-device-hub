@@ -13,9 +13,18 @@ export const TONE_HZ = 1_000;
 type AudioSection = { port: number; direction: string; ssrc: boolean; fmtp: string[] } | null;
 
 export function audioSection(sdp: string): AudioSection {
-  const sections = sdp.split(/\r?\nm=/).slice(1);
-  const audio = sections.find((section) => section.startsWith("audio "));
-  if (!audio) return null;
+  return audioSections(sdp)[0] ?? null;
+}
+
+export function audioSections(sdp: string): NonNullable<AudioSection>[] {
+  return sdp
+    .split(/\r?\nm=/)
+    .slice(1)
+    .filter((section) => section.startsWith("audio "))
+    .map(parseAudioSection);
+}
+
+function parseAudioSection(audio: string): NonNullable<AudioSection> {
   const lines = audio.split(/\r?\n/);
   const direction =
     lines.find((line) => /^a=(sendonly|recvonly|sendrecv|inactive)$/.test(line))?.slice(2) ?? "";
@@ -78,7 +87,7 @@ export type Signaling = {
 /** A receive-only peer. `audio: false` makes the offer of a browser from before audio. */
 export async function connectViewer(
   signaling: Signaling,
-  options: { audio: boolean; offerDtx?: boolean },
+  options: { audio: boolean; offerDtx?: boolean; extraAudio?: boolean },
 ): Promise<Viewer> {
   const pc = new RTCPeerConnection({
     codecs: {
@@ -111,6 +120,8 @@ export async function connectViewer(
       });
     });
   }
+  // A second audio m-line, which a well-behaved browser never sends.
+  if (options.extraAudio) pc.addTransceiver("audio", { direction: "recvonly" });
   await pc.setLocalDescription(await pc.createOffer());
   let sdp = pc.localDescription!.sdp;
   // Ask for DTX, as a receiver may: the server must still send packets during silence.

@@ -578,6 +578,7 @@ actor CaptureEngine {
         let subscriptions = Array(deviceStateSubscriptions.values)
         deviceStateSubscriptions.removeAll()
         for unsubscribe in subscriptions { await unsubscribe() }
+        audioFeed.removeAllPeerObservers()
         nativeFrameDeliveryGeneration &+= 1
         nativeFrameDeliveryPending = false
         nativeFrameDeliveryActive = false

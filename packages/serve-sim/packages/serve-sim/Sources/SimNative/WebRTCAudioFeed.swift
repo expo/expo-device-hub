@@ -15,7 +15,8 @@ final class WebRTCAudioFeed: @unchecked Sendable {
     /// The device of the live publisher. A new publisher gets a new device.
     private var device: SSPushAudioDevice?
     private var peers = 0
-    private var peerObserver: (@Sendable (Int) -> Void)?
+    private var peerObservers: [UInt64: @Sendable (Int) -> Void] = [:]
+    private var nextObserverID: UInt64 = 0
     private var pushedFrames: UInt64 = 0
     private var droppedFrames: UInt64 = 0
 
@@ -86,13 +87,28 @@ final class WebRTCAudioFeed: @unchecked Sendable {
     }
 
     /// Called with the current count now and on every change.
-    /// The observer runs under the feed's lock, so counts reach it in order. It must not call
-    /// back into the feed.
-    func setPeerObserver(_ observer: (@Sendable (Int) -> Void)?) {
+    /// Calls `observer` with the count now and on each change. Observers run under the feed's
+    /// lock, so counts reach them in order. They must not call back into the feed.
+    func addPeerObserver(_ observer: @escaping @Sendable (Int) -> Void) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
-        peerObserver = observer
-        observer?(peers)
+        nextObserverID &+= 1
+        peerObservers[nextObserverID] = observer
+        observer(peers)
+        return nextObserverID
+    }
+
+    func removePeerObserver(_ id: UInt64) {
+        lock.lock()
+        peerObservers[id] = nil
+        lock.unlock()
+    }
+
+    /// A stopped capture reports nothing more.
+    func removeAllPeerObservers() {
+        lock.lock()
+        peerObservers.removeAll()
+        lock.unlock()
     }
 
     func reportPeers(_ count: Int) {
@@ -102,7 +118,7 @@ final class WebRTCAudioFeed: @unchecked Sendable {
             return
         }
         peers = count
-        peerObserver?(count)
+        for observer in peerObservers.values { observer(count) }
         lock.unlock()
     }
 
