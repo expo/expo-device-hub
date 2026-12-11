@@ -52,7 +52,8 @@ jobs:
             sleep 2
           done
           adb -s emulator-5554 shell getprop sys.boot_completed
-          "$SDK/emulator/emulator" -version | head -1
+          # Not `emulator -version`: it loads libpulse, which this image does not have.
+          grep Pkg.Revision "$SDK/emulator/source.properties"
           pgrep -af qemu-system | grep -- '-no-audio'
 
       - name: Capture a tone and a system click
