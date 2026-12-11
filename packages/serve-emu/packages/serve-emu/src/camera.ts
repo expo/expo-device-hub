@@ -86,6 +86,7 @@ export {
   sanitizeCameraSerial,
   writeEnvironmentIni,
 } from "./camera-feed-files.ts";
+export { CameraFeedEngine, type CameraFeedEngineOptions } from "./camera-feed-engine.ts";
 
 export const MAX_CAMERA_IMAGE_BYTES = 32 * 1024 * 1024;
 
