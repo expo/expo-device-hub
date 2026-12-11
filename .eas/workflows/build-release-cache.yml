@@ -61,7 +61,9 @@ jobs:
 
       - name: Build packages
         # Always rebuild on the pinned image before the Ubuntu reader uses this cache.
-        run: bun run build --force
+        # Skip serve-emu (and expo-device-hub, which vendors it) because serve-emu compiles
+        # dist/mic-primer.dex using JDK + Android SDK in the Linux job below.
+        run: bun run build --filter='!serve-emu' --filter='!expo-device-hub' --only --force
 
   build-linux-agent:
     name: Build the Linux capture agent and write the remote cache
@@ -101,7 +103,10 @@ jobs:
       - name: Summarize versions
         run: ./scripts/summarize-versions.ts
 
-      # Only this task: the generic build task of expo-emulator-capture is the
-      # macOS agent, which the macOS job writes.
-      - name: Build both Linux agents and FFmpeg source archive
-        run: bunx turbo run build:linux-x64 --filter=expo-emulator-capture --force
+      # Build serve-emu here too (this image has JDK 17 + Android SDK for dist/mic-primer.dex),
+      # and build both Linux capture agents + FFmpeg source archive (the generic build task of
+      # expo-emulator-capture is the macOS agent, which the macOS job writes).
+      - name: Build serve-emu and Linux capture agents
+        run: |
+          bunx turbo run build --filter=serve-emu --force
+          bunx turbo run build:linux-x64 --filter=expo-emulator-capture --force

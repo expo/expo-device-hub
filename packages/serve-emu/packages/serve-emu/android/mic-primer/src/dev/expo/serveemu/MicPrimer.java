@@ -48,10 +48,33 @@ public final class MicPrimer {
       }
     }
 
+    final long watchdogMs = timeoutMs;
+    Thread watchdog = new Thread(() -> {
+      try {
+        Thread.sleep(watchdogMs);
+      } catch (InterruptedException ignored) {
+        return;
+      }
+      System.err.println("ERROR: mic primer timed out after " + watchdogMs + " ms");
+      System.err.flush();
+      System.exit(6);
+    }, "mic-primer-watchdog");
+    watchdog.setDaemon(true);
+    watchdog.start();
+
+    int exitCode = run(timeoutMs);
+    if (exitCode == 0) {
+      System.out.println("DONE");
+      System.out.flush();
+    }
+    System.exit(exitCode);
+  }
+
+  private static int run(long timeoutMs) {
     int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
     if (minBuf <= 0) {
       System.err.println("ERROR: getMinBufferSize failed: " + minBuf);
-      System.exit(2);
+      return 2;
     }
     int bufSize = Math.max(minBuf * 2, CHUNK_BYTES * 2);
 
@@ -69,7 +92,7 @@ public final class MicPrimer {
 
       if (record.getState() != AudioRecord.STATE_INITIALIZED) {
         System.err.println("ERROR: AudioRecord not initialized (state=" + record.getState() + ")");
-        System.exit(3);
+        return 3;
       }
 
       AtomicBoolean stopRequested = new AtomicBoolean(false);
@@ -100,7 +123,7 @@ public final class MicPrimer {
         int n = record.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
         if (n < 0) {
           System.err.println("ERROR: AudioRecord.read failed: " + n);
-          System.exit(4);
+          return 4;
         }
         if (n > 0) {
           ready = true;
@@ -111,7 +134,7 @@ public final class MicPrimer {
 
       if (!ready) {
         System.err.println("ERROR: stopped or timed out before reading any frames");
-        System.exit(5);
+        return 5;
       }
 
       // Keep the capture voice open and drain incoming silence until the host closes stdin,
@@ -120,7 +143,7 @@ public final class MicPrimer {
         int n = record.read(buf, 0, buf.length, AudioRecord.READ_NON_BLOCKING);
         if (n < 0) {
           System.err.println("ERROR: AudioRecord.read failed: " + n);
-          System.exit(4);
+          return 4;
         }
         if (n == 0) {
           try {
@@ -131,11 +154,10 @@ public final class MicPrimer {
         }
       }
 
-      System.out.println("DONE");
-      System.out.flush();
+      return 0;
     } catch (Throwable t) {
       t.printStackTrace(System.err);
-      System.exit(1);
+      return 1;
     } finally {
       if (record != null) {
         try {

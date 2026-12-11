@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   MIC_PRIMER_DEX_PATH,
@@ -42,13 +44,40 @@ class FakePrimerChild extends EventEmitter implements MicPrimerChild {
 }
 
 describe("primeEmulatorMic", () => {
-  test("ships a valid prebuilt DEX artifact", () => {
-    expect(existsSync(MIC_PRIMER_DEX_PATH)).toBe(true);
-    const bytes = readFileSync(MIC_PRIMER_DEX_PATH);
-    // Standard DEX magic header: "dex\n035\0" or newer (e.g. 037/038/039/040).
-    expect(bytes.subarray(0, 4).toString("ascii")).toBe("dex\n");
-    expect(bytes.byteLength).toBeGreaterThan(512);
-    expect(bytes.byteLength).toBeLessThan(64 * 1024);
+  let fixtureDir = "";
+  let fixtureDexPath = "";
+
+  beforeAll(() => {
+    fixtureDir = mkdtempSync(join(tmpdir(), "serve-emu-mic-primer-test-"));
+    fixtureDexPath = join(fixtureDir, "mic-primer.dex");
+    writeFileSync(fixtureDexPath, Buffer.from("dex\n039\0fake-mic-primer-dex"));
+  });
+
+  afterAll(() => {
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+  });
+
+  test("resolves the built DEX artifact under dist/mic-primer.dex", () => {
+    expect(MIC_PRIMER_DEX_PATH.replaceAll("\\", "/")).toMatch(/\/dist\/mic-primer\.dex$/);
+    if (existsSync(MIC_PRIMER_DEX_PATH)) {
+      const bytes = readFileSync(MIC_PRIMER_DEX_PATH);
+      // Standard DEX magic header: "dex\n035\0" or newer (e.g. 037/038/039/040).
+      expect(bytes.subarray(0, 4).toString("ascii")).toBe("dex\n");
+      expect(bytes.byteLength).toBeGreaterThan(512);
+      expect(bytes.byteLength).toBeLessThan(64 * 1024);
+    }
+  });
+
+  test("rejects with MicPrimerError when the DEX artifact is missing", async () => {
+    await expect(
+      primeEmulatorMic("emulator-5554", async () => {}, {
+        runtime: {
+          dexPath: join(fixtureDir, "missing.dex"),
+          runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
+          spawnAdb: () => new FakePrimerChild(),
+        },
+      }),
+    ).rejects.toThrow(MicPrimerError);
   });
 
   test("pushes dex once, waits for READY, runs onReady, and stops cleanly", async () => {
@@ -67,6 +96,7 @@ describe("primeEmulatorMic", () => {
         },
         {
           runtime: {
+            dexPath: fixtureDexPath,
             runAdb: async (_serial, args) => {
               adbCalls.push(args);
               if (args[0] === "shell" && args[1] === "test") {
@@ -105,6 +135,7 @@ describe("primeEmulatorMic", () => {
     await expect(
       primeEmulatorMic("emulator-5554", async () => {}, {
         runtime: {
+          dexPath: fixtureDexPath,
           runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
           spawnAdb: () => {
             queueMicrotask(() => {
@@ -126,6 +157,7 @@ describe("primeEmulatorMic", () => {
         readyTimeoutMs: 20,
         exitTimeoutMs: 20,
         runtime: {
+          dexPath: fixtureDexPath,
           runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
           spawnAdb: () => hung,
         },
@@ -144,6 +176,7 @@ describe("primeEmulatorMic", () => {
         },
         {
           runtime: {
+            dexPath: fixtureDexPath,
             runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
             spawnAdb: () => {
               queueMicrotask(() => child.stdout.write("READY\n"));
@@ -165,6 +198,7 @@ describe("primeEmulatorMic", () => {
       readyTimeoutMs: 5_000,
       exitTimeoutMs: 20,
       runtime: {
+        dexPath: fixtureDexPath,
         runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
         spawnAdb: () => {
           queueMicrotask(() => controller.abort(new Error("disposed")));
@@ -197,6 +231,7 @@ describe("primeEmulatorMic", () => {
       },
       {
         runtime: {
+          dexPath: fixtureDexPath,
           runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
           spawnAdb: () => {
             queueMicrotask(() => child.stdout.write("READY\n"));
@@ -231,6 +266,7 @@ describe("primeEmulatorMic", () => {
         helperTimeoutMs: 1_000,
         setupTimeoutMs: 25,
         runtime: {
+          dexPath: fixtureDexPath,
           runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
           spawnAdb: () => {
             queueMicrotask(() => child.stdout.write("READY\n"));

@@ -25,7 +25,18 @@ const javaSource = join(
   "serveemu",
   "MicPrimer.java",
 );
-const outputDex = join(packageRoot, "vendor", "mic-primer.dex");
+const outputDex = join(packageRoot, "dist", "mic-primer.dex");
+
+function compareVersionsDesc(a: string, b: string): number {
+  const partsA = a.split(/[^0-9]+/).map(Number);
+  const partsB = b.split(/[^0-9]+/).map(Number);
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (partsB[i] ?? 0) - (partsA[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
 
 function findAndroidSdk(): string {
   const candidates = [
@@ -33,6 +44,8 @@ function findAndroidSdk(): string {
     process.env.ANDROID_SDK_ROOT,
     join(homedir(), "Library", "Android", "sdk"),
     join(homedir(), "Android", "Sdk"),
+    "/usr/local/lib/android/sdk",
+    "/opt/android-sdk",
   ].filter((value): value is string => Boolean(value));
   for (const candidate of candidates) {
     if (existsSync(join(candidate, "platforms"))) return candidate;
@@ -44,11 +57,7 @@ function findAndroidJar(sdkRoot: string): string {
   const platformsDir = join(sdkRoot, "platforms");
   const platforms = readdirSync(platformsDir)
     .filter((entry) => entry.startsWith("android-"))
-    .sort((a, b) => {
-      const numA = parseFloat(a.slice("android-".length)) || 0;
-      const numB = parseFloat(b.slice("android-".length)) || 0;
-      return numB - numA;
-    });
+    .sort((a, b) => compareVersionsDesc(a.slice("android-".length), b.slice("android-".length)));
   for (const platform of platforms) {
     const jar = join(platformsDir, platform, "android.jar");
     if (existsSync(jar)) return jar;
@@ -61,7 +70,7 @@ function findD8(sdkRoot: string): string {
   const candidates = [join(sdkRoot, "cmdline-tools", "latest", "bin", `d8${ext}`)];
   const buildToolsDir = join(sdkRoot, "build-tools");
   if (existsSync(buildToolsDir)) {
-    const versions = readdirSync(buildToolsDir).sort().reverse();
+    const versions = readdirSync(buildToolsDir).sort(compareVersionsDesc);
     for (const version of versions) {
       candidates.push(join(buildToolsDir, version, `d8${ext}`));
     }
@@ -72,6 +81,19 @@ function findD8(sdkRoot: string): string {
   const onPath = Bun.which("d8");
   if (onPath) return onPath;
   throw new Error(`d8 not found under ${sdkRoot} or on PATH`);
+}
+
+function collectClassFiles(directory: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const fullPath = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectClassFiles(fullPath));
+    } else if (entry.isFile() && entry.name.endsWith(".class")) {
+      files.push(fullPath);
+    }
+  }
+  return files.sort();
 }
 
 function main(): void {
@@ -88,10 +110,17 @@ function main(): void {
     execFileSync("javac", ["--release", "8", "-cp", androidJar, "-d", classesDir, javaSource], {
       stdio: "inherit",
     });
-    const classFile = join(classesDir, "dev", "expo", "serveemu", "MicPrimer.class");
-    execFileSync(d8, ["--min-api", "26", "--lib", androidJar, "--output", dexOutDir, classFile], {
-      stdio: "inherit",
-    });
+    const classFiles = collectClassFiles(classesDir);
+    if (classFiles.length === 0) {
+      throw new Error(`javac produced no .class files for ${javaSource}`);
+    }
+    execFileSync(
+      d8,
+      ["--min-api", "26", "--lib", androidJar, "--output", dexOutDir, ...classFiles],
+      {
+        stdio: "inherit",
+      },
+    );
     mkdirSync(dirname(outputDex), { recursive: true });
     copyFileSync(join(dexOutDir, "classes.dex"), outputDex);
     const bytes = readFileSync(outputDex);

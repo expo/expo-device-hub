@@ -30,9 +30,8 @@ import type { MicrophoneStatus, MicrophoneStreamState } from "./shared/api-contr
  * - It writes only while an app records. Packets that nothing reads corrupt the next recording.
  * - It uses `MODE_REAL_TIME` and paces the audio itself, at most {@link MAX_AHEAD_MS} ahead.
  *
- * The injector does nothing until the first {@link MicInjector.play} (or an explicit
- * {@link MicInjector.prime}), so opening video preview on an emulator whose microphone is never
- * used never opens a call or activates a host microphone.
+ * The injector does nothing until the first {@link MicInjector.play}, so opening video preview on
+ * an emulator whose microphone is never used never opens a call or activates a host microphone.
  */
 
 /**
@@ -147,8 +146,6 @@ export class MicInjector {
   #state: MicrophoneStreamState = "idle";
   #lastError: string | null = null;
   #stream: AudioInjectionStream | null = null;
-  #primedStream: AudioInjectionStream | null = null;
-  #primeTask: Promise<void> | null = null;
   #primingDisabled = false;
   #run: Promise<void> | null = null;
 
@@ -173,65 +170,6 @@ export class MicInjector {
     this.#log = dependencies.log ?? ((message) => console.warn(`serve-emu mic: ${message}`));
     this.#openAfterRecordingMs = dependencies.openAfterRecordingMs ?? OPEN_AFTER_RECORDING_MS;
     this.#recordingStaleMs = dependencies.recordingStaleMs ?? RECORDING_STALE_MS;
-  }
-
-  /**
-   * Eagerly primes the emulator's virtual microphone in the background so `injectAudio` is
-   * already open and attached before the first app records. Safe to call repeatedly; no-op when
-   * priming is disabled, already done, or already running.
-   *
-   * Only call this explicitly when microphone use was requested or the emulator was booted with
-   * `-no-audio` (on a host-audio emulator, recording before `injectAudio` attaches can briefly
-   * activate the host microphone).
-   */
-  prime(): void {
-    if (
-      this.#abort.signal.aborted ||
-      !this.#primeStream ||
-      this.#primingDisabled ||
-      this.#run ||
-      this.#stream ||
-      this.#primedStream ||
-      this.#primeTask
-    ) {
-      return;
-    }
-    const signal = this.#abort.signal;
-    this.#primeTask = (async () => {
-      try {
-        await this.#prepareStream(signal);
-        const stream = await this.#primeAndOpen(signal);
-        if (signal.aborted) return;
-        this.#primedStream = stream;
-        if (!this.#run) this.#state = "paused";
-        this.#lastError = null;
-        // If the primed stream drops before play() consumes it, clear it so play() reopens cleanly.
-        const onDrop = () => {
-          if (this.#primedStream !== stream) return;
-          this.#primedStream = null;
-          if (this.#stream === stream) this.#stream = null;
-          this.#resetStream();
-          if (!this.#run && !signal.aborted) this.#state = "idle";
-        };
-        stream.done.then(onDrop, onDrop);
-      } catch (error) {
-        if (signal.aborted) return;
-        const message = error instanceof Error ? error.message : String(error);
-        if (message !== this.#lastError) {
-          this.#log(`${this.serial}: mic priming failed (${message})`);
-        }
-        this.#lastError = message;
-        if (this.#stream && !this.#primedStream) {
-          const orphan = this.#stream;
-          this.#stream = null;
-          orphan.end().catch(() => {});
-        }
-        this.#resetStream();
-        if (!this.#run) this.#state = "idle";
-      }
-    })().finally(() => {
-      this.#primeTask = null;
-    });
   }
 
   /**
@@ -284,9 +222,8 @@ export class MicInjector {
   async dispose(): Promise<void> {
     if (this.#abort.signal.aborted) return;
     this.#abort.abort(new Error("microphone injector disposed"));
-    const tasks = [this.#primeTask, this.#run].filter(Boolean) as Promise<void>[];
-    if (tasks.length > 0) {
-      const active = Promise.allSettled(tasks).then(() => {});
+    if (this.#run) {
+      const active = this.#run.catch(() => {});
       if (!(await this.#settlesWithin(active, END_TIMEOUT_MS))) {
         // A write that waits for an HTTP/2 drain wakes only when the call settles. An emulator
         // that runs but stops reading would otherwise hold dispose, and server shutdown, forever.
@@ -294,9 +231,8 @@ export class MicInjector {
         await active;
       }
     }
-    const stream = this.#stream ?? this.#primedStream;
+    const stream = this.#stream;
     this.#stream = null;
-    this.#primedStream = null;
     if (stream && !this.#streamAbort.signal.aborted) {
       // End the call cleanly when possible, then cancel it.
       const ended = stream.end().catch(() => {});
@@ -323,7 +259,7 @@ export class MicInjector {
 
   #start(): void {
     if (this.#run) return;
-    if (!this.#primedStream) this.#state = "waiting";
+    this.#state = "waiting";
     this.#run = this.#loop().finally(() => {
       this.#run = null;
     });
@@ -427,16 +363,6 @@ export class MicInjector {
     const signal = this.#abort.signal;
     while (!signal.aborted) {
       try {
-        if (this.#primeTask) {
-          await this.#primeTask.catch(() => {});
-          if (signal.aborted) return;
-        }
-        if (this.#primedStream) {
-          const stream = this.#primedStream;
-          this.#primedStream = null;
-          await this.#sendAudio(signal, stream);
-          continue;
-        }
         this.#state = "waiting";
         await this.#prepareStream(signal);
         if (this.#primeStream && !this.#primingDisabled) {
@@ -474,7 +400,6 @@ export class MicInjector {
         this.#lastError = message;
         this.#state = "waiting";
         this.#stream = null;
-        this.#primedStream = null;
         this.#resetStream();
         if (this.#verifyBoot) {
           let sameBoot = true;
@@ -917,15 +842,6 @@ export class MicInjectors {
       }
     }
     return injector;
-  }
-
-  /**
-   * Eagerly primes an emulator's virtual microphone in the background so `injectAudio` is open
-   * and attached before the first app records. No-op for physical devices.
-   */
-  prime(serial: string): void {
-    if (!isEmulatorSerial(serial)) return;
-    this.get(serial).prime();
   }
 
   /** The status of a serial's injector, without creating one. */
