@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, realpathSync } from "fs";
-import { tmpdir } from "os";
+import { homedir, tmpdir } from "os";
 import { join } from "path";
 
 import { InvalidHostActionError, describeHostActions, runHostActionAsync } from "../host-actions";
@@ -268,6 +268,69 @@ describe("mic actions in a single-device session", () => {
       expect(() => policy.scopeAction(action, { udid: OTHER_UDID, source: "silence" })).toThrow(
         "This single-device session cannot access another device.",
       );
+    }
+  });
+});
+
+describe("mic action stdout sanitization", () => {
+  test("sanitizes non-upload file paths in mic.play, mic.enable, and mic.switch JSON output", async () => {
+    const jsonShim = `#!/bin/sh
+printf '%s\\n' "$TEST_MIC_JSON"
+`;
+    const localShims = installShims({ "serve-sim": jsonShim });
+    const bin = join(localShims.dir, "serve-sim");
+    const orig = process.env.TEST_MIC_JSON;
+    try {
+      const simPath = join(
+        homedir(),
+        "Library",
+        "Developer",
+        "CoreSimulator",
+        "Devices",
+        UDID,
+        "data",
+        "secret.wav",
+      );
+      process.env.TEST_MIC_JSON = JSON.stringify({
+        ok: true,
+        source: "file",
+        playbackState: "playing",
+        arg: "/Users/example/Music/private-clip.wav",
+        udid: UDID,
+      });
+      const playRes = await runHostActionAsync({ action: "mic.play", params: { udid: UDID } }, bin);
+      expect(playRes.exitCode).toBe(0);
+      expect(JSON.parse(playRes.stdout)).toMatchObject({ arg: "private-clip.wav" });
+
+      process.env.TEST_MIC_JSON = JSON.stringify({
+        ok: true,
+        source: "file",
+        arg: simPath,
+        udid: UDID,
+      });
+      const simRes = await runHostActionAsync(
+        { action: "mic.switch", params: { udid: UDID, source: "file", target: STAGED } },
+        bin,
+      );
+      expect(simRes.exitCode).toBe(0);
+      expect(JSON.parse(simRes.stdout)).toMatchObject({ arg: "secret.wav" });
+
+      process.env.TEST_MIC_JSON = JSON.stringify({
+        ok: true,
+        source: "file",
+        arg: STAGED,
+        udid: UDID,
+      });
+      const stagedRes = await runHostActionAsync(
+        { action: "mic.enable", params: { udid: UDID, source: "file", target: STAGED } },
+        bin,
+      );
+      expect(stagedRes.exitCode).toBe(0);
+      expect(JSON.parse(stagedRes.stdout)).toMatchObject({ arg: STAGED });
+    } finally {
+      if (orig === undefined) delete process.env.TEST_MIC_JSON;
+      else process.env.TEST_MIC_JSON = orig;
+      localShims.restore();
     }
   });
 });

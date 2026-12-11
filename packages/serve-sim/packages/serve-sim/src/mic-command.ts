@@ -11,6 +11,7 @@ import {
   type MicHelperReply,
 } from "./mic-helper";
 import { micCapability, micShmNameForUdid, type MicSourceKind } from "./mic-runtime";
+import { ensureStateDir } from "./state-paths";
 
 // The host microphone is never a source: the feed is silence, a file, or client-sent audio.
 const SOURCES: readonly MicSourceKind[] = ["silence", "file", "stream"];
@@ -251,6 +252,8 @@ export async function mic(args: string[], globalQuiet = false) {
 
   try {
     validatedAdditionalDylibs();
+    // Check the state directory before any notice, so --quiet prints only the JSON error.
+    ensureStateDir();
   } catch (error) {
     if (quiet) console.log(JSON.stringify({ error: errorMessage(error) }));
     else console.error(errorMessage(error));
@@ -282,6 +285,20 @@ export async function mic(args: string[], globalQuiet = false) {
   const helperRelaunched =
     !wasAlive || forceBuild || (helperPid !== null && helperPid !== prevHelperPid);
 
+  // Read the active stream selection so the preview relay can send it with its audio handshake.
+  let streamSelection: number | undefined;
+  if (source === "stream") {
+    try {
+      const status = await sendMicHelperCommand(udid, { action: "status" });
+      if (
+        typeof status.streamSelection === "number" &&
+        Number.isSafeInteger(status.streamSelection)
+      ) {
+        streamSelection = status.streamSelection;
+      }
+    } catch {}
+  }
+
   if (quiet) {
     console.log(
       JSON.stringify({
@@ -293,6 +310,7 @@ export async function mic(args: string[], globalQuiet = false) {
         shm,
         helperPid,
         helperRelaunched,
+        ...(streamSelection !== undefined ? { streamSelection } : {}),
       }),
     );
   } else {

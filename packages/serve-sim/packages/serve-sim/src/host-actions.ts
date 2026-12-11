@@ -2,7 +2,7 @@ import { ScreenshotImageOptions } from "./screenshot-options";
 import { screenshotMetadata } from "./screenshot-metadata";
 import { timeStartup } from "./startup-timing";
 import { rm, stat } from "fs/promises";
-import { join, parse, resolve } from "path";
+import { basename, join, parse, resolve, sep } from "path";
 import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
@@ -19,7 +19,7 @@ import {
   redactHostPaths,
   actionTimeoutMs,
 } from "./host-actions-utils";
-import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
+import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR, UPLOAD_ROOT } from "./host-paths";
 import {
   ScreenshotDisplay,
   ScreenshotName,
@@ -1181,6 +1181,49 @@ async function runProcedureAsync(
   }
 }
 
+/**
+ * Keep full paths only for preview-staged files under UPLOAD_ROOT; external CLI paths and other
+ * host roots (such as simulator containers) are reduced to their basename so host directory
+ * structure and usernames never leak over the preview HTTP or exec-ws APIs.
+ */
+export function sanitizeMicArgForPreview(arg: string): string {
+  if (!arg) return arg;
+  const parsed = ConfinedPath.safeParse(arg);
+  if (parsed.success && parsed.data.startsWith(UPLOAD_ROOT + sep)) {
+    return parsed.data;
+  }
+  return basename(arg);
+}
+
+const MIC_ACTIONS_WITH_ARG_OUTPUT = new Set<HostActionName>([
+  "mic.play",
+  "mic.enable",
+  "mic.switch",
+]);
+
+function sanitizeMicActionStdout(stdout: string): string {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith("{")) return stdout;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      typeof parsed.arg !== "string" ||
+      parsed.arg.length === 0
+    ) {
+      return stdout;
+    }
+    const sanitized = sanitizeMicArgForPreview(parsed.arg);
+    if (sanitized === parsed.arg) return stdout;
+    const trailingNewline = stdout.endsWith("\n") ? "\n" : "";
+    return `${JSON.stringify({ ...parsed, arg: sanitized })}${trailingNewline}`;
+  } catch {
+    return stdout;
+  }
+}
+
 async function runHostActionUnqueuedAsync(
   action: UnqueuedAction,
   params: unknown,
@@ -1197,9 +1240,13 @@ async function runHostActionUnqueuedAsync(
       { deviceName: deviceName?.(p.udid), isSuccessful: (value) => value.exitCode === 0 },
     );
   }
-  return isProcedureAction(action)
-    ? runProcedureAsync(action, params, streamSettings, binPath, deviceName)
-    : runInvocation(buildInvocation(action, params, binPath));
+  const result = isProcedureAction(action)
+    ? await runProcedureAsync(action, params, streamSettings, binPath, deviceName)
+    : await runInvocation(buildInvocation(action, params, binPath));
+  if (MIC_ACTIONS_WITH_ARG_OUTPUT.has(action) && result.stdout) {
+    return { ...result, stdout: sanitizeMicActionStdout(result.stdout) };
+  }
+  return result;
 }
 
 function publicActionResult(result: HostActionResult): HostActionResult {
