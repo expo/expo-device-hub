@@ -13,6 +13,7 @@ import {
   RECORDING_POLL_MS,
   RECORDING_STALE_MS,
 } from "../src/mic-injector.ts";
+import { MicPrimerError } from "../src/mic-primer.ts";
 
 const PACKET_BYTES = 1_764;
 
@@ -691,9 +692,9 @@ describe("MicInjector", () => {
       wait: clock.wait,
       openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
       isRecording: async () => recording,
-      primeStream: async (onReady) => {
+      primeStream: async (onReady, signal) => {
         primeCalls++;
-        await onReady();
+        await onReady(signal);
       },
       openStream: async () => {
         const stream = fakeStream();
@@ -737,9 +738,9 @@ describe("MicInjector", () => {
         recordingChecks++;
         return recording;
       },
-      primeStream: async (onReady) => {
+      primeStream: async (onReady, signal) => {
         primeCalls++;
-        await onReady();
+        await onReady(signal);
       },
       openStream: async () => {
         const stream = fakeStream();
@@ -834,6 +835,71 @@ describe("MicInjector", () => {
     await injector.dispose();
     expect(aborted).toBe(true);
     expect(injector.status().stream).toBe("idle");
+  });
+
+  test("cleans up stream and falls back to recording wait when primer lease aborts after READY", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    const streams: FakeStream[] = [];
+    const logs: string[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => recording,
+      primeStream: async (onReady) => {
+        const lease = new AbortController();
+        // Simulate helper dying mid-drain after READY and openStream.
+        const running = onReady(lease.signal);
+        await clock.wait(PRIME_DRAIN_MS / 2, new AbortController().signal);
+        lease.abort(new MicPrimerError("mic primer exited before attachment completed"));
+        await running;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: (message) => logs.push(message),
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(PRIME_DRAIN_MS);
+    // The aborted priming stream was ended, and the injector fell back to waiting for a recording.
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.ended).toBe(true);
+    expect(injector.status().stream).toBe("waiting");
+    expect(logs.some((line) => line.includes("falling back to recording wait"))).toBe(true);
+
+    recording = true;
+    await clock.advance(OPEN_AFTER_RECORDING_MS + RECORDING_POLL_MS);
+    expect(streams.length).toBe(2);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("credits resume drain so a short second recording after an idle poll still gets the new clip", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    injector.play(constantPcm(2_000, 100), { label: "clip1", loop: true });
+    await clock.advance(500);
+    const stream = streams[0]!;
+
+    // Stop recording right before a poll so carryover estimate reaches lead + poll (~350 ms).
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS * 2);
+    expect(injector.status().stream).toBe("paused");
+    const paused = stream.packets.length;
+
+    // Upload a new clip while idle, then start a short 400 ms second recording immediately after
+    // an idle poll (detected 250 ms later, leaving 150 ms before the recording ends).
+    injector.play(constantPcm(1_000, 200), { label: "clip2", loop: true });
+    setRecording(true);
+    await clock.advance(400);
+    const newPackets = stream.packets.slice(paused);
+    expect(newPackets.length).toBeGreaterThan(0);
+    expect(newPackets[0]!.readInt16LE(0)).toBe(100); // attenuated 200 / 2
+    await injector.dispose();
   });
 });
 

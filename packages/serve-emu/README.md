@@ -662,14 +662,14 @@ rules are in LLP 0026, and serve-emu follows them for you:
   receive `injectAudio` while avoiding host microphone activation and speaker
   playback (LLP 0026). Only disabling virtual input (`hw.audioInput = no`) blocks
   capture.
-- **Audio flows only while an app records.** serve-emu primes the emulator's
-  `injectAudio` stream at session start (or on first play) using a tiny
-  on-device `app_process` helper (`vendor/mic-primer.dex`), then polls
+- **Audio flows only while an app records.** On the first microphone request,
+  serve-emu primes the emulator's `injectAudio` stream using a tiny on-device
+  `app_process` helper (`vendor/mic-primer.dex`), then polls
   `dumpsys media.audio_policy` every 250 ms and streams audio only while an app
   records. That avoids the ~1 s cold-boot open delay so even the first
-  recording gets audio within about one poll (~150–250 ms). If priming fails on
-  an unsupported image, serve-emu falls back to waiting 1 s after an app starts
-  recording.
+  recording gets audio within about one poll (~150–250 ms), while keeping
+  video-only sessions completely hands-off. If priming fails on an unsupported
+  image, serve-emu falls back to waiting 1 s after an app starts recording.
 - **The call stays open for the life of the emulator.** A call that ends while
   nothing records makes later calls record silence until the emulator
   restarts. If serve-emu stops while the emulator keeps running, restart the

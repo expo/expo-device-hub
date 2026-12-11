@@ -5,6 +5,7 @@ import { PassThrough } from "node:stream";
 import {
   MIC_PRIMER_DEX_PATH,
   MIC_PRIMER_MAIN_CLASS,
+  MicPrimerError,
   primeEmulatorMic,
   type MicPrimerChild,
 } from "../src/mic-primer.ts";
@@ -173,5 +174,75 @@ describe("primeEmulatorMic", () => {
     });
     await expect(pending).rejects.toThrow("disposed");
     expect(child.killedWith).toBe("SIGKILL");
+  });
+
+  test("aborts leaseSignal and rejects with MicPrimerError when helper exits after READY", async () => {
+    const child = new FakePrimerChild(false);
+    let leaseAborted = false;
+    let releaseCallback!: () => void;
+    const callbackStarted = new Promise<void>((resolve) => {
+      releaseCallback = resolve;
+    });
+
+    const pending = primeEmulatorMic(
+      "emulator-5554",
+      async (leaseSignal) => {
+        leaseSignal.addEventListener("abort", () => {
+          leaseAborted = true;
+        });
+        releaseCallback();
+        await new Promise<void>((_resolve, reject) => {
+          leaseSignal.addEventListener("abort", () => reject(leaseSignal.reason), { once: true });
+        });
+      },
+      {
+        runtime: {
+          runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
+          spawnAdb: () => {
+            queueMicrotask(() => child.stdout.write("READY\n"));
+            return child;
+          },
+        },
+      },
+    );
+
+    await callbackStarted;
+    child.stderr.write("ERROR: AudioRecord.read failed: -3\n");
+    child.finish(4);
+
+    await expect(pending).rejects.toThrow(MicPrimerError);
+    await expect(pending).rejects.toThrow("exited before attachment completed");
+    expect(leaseAborted).toBe(true);
+  });
+
+  test("aborts leaseSignal and rejects when host setup exceeds the bounded lease window", async () => {
+    const child = new FakePrimerChild(true);
+    let leaseAborted = false;
+
+    const pending = primeEmulatorMic(
+      "emulator-5554",
+      async (leaseSignal) => {
+        leaseSignal.addEventListener("abort", () => {
+          leaseAborted = true;
+        });
+        await new Promise<void>(() => {});
+      },
+      {
+        helperTimeoutMs: 1_000,
+        setupTimeoutMs: 25,
+        runtime: {
+          runAdb: async () => ({ status: 0, stdout: "", stderr: "" }),
+          spawnAdb: () => {
+            queueMicrotask(() => child.stdout.write("READY\n"));
+            return child;
+          },
+        },
+      },
+    );
+
+    await expect(pending).rejects.toThrow(MicPrimerError);
+    await expect(pending).rejects.toThrow("lease expired");
+    expect(leaseAborted).toBe(true);
+    expect(child.stdinData).toContain("STOP\n");
   });
 });

@@ -7,7 +7,7 @@ import {
   findEmulatorBootIdentity,
 } from "./emulator-grpc.ts";
 import { MIC_BYTES_PER_SECOND, MIC_FORMAT, type MicPcm } from "./mic-audio.ts";
-import { primeEmulatorMic } from "./mic-primer.ts";
+import { MicPrimerError, primeEmulatorMic } from "./mic-primer.ts";
 import { isMicRecording, readMicRecordingClients } from "./mic-recording.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import type { MicrophoneStatus, MicrophoneStreamState } from "./shared/api-contracts.ts";
@@ -18,17 +18,21 @@ import type { MicrophoneStatus, MicrophoneStreamState } from "./shared/api-contr
  * The emulator's `injectAudio` call is fragile, so the injector follows the stream rules of
  * LLP 0026 (Android rules 2 to 5):
  *
- * - By default, it primes the stream with our on-device `app_process` helper
- *   ({@link primeEmulatorMic}) which briefly records from the microphone and signals once the
- *   guest capture path is active, allowing `injectAudio` to open and attach with
- *   {@link PRIME_SILENCE_PACKETS} silence packets before any user app records. If priming fails
- *   or is disabled, it falls back to opening the call only after an app has recorded for
- *   {@link OPEN_AFTER_RECORDING_MS}.
+ * - By default, on the first microphone use ({@link MicInjector.play}) it primes the stream with
+ *   our on-device `app_process` helper ({@link primeEmulatorMic}), which briefly records from the
+ *   microphone and signals once the guest capture path is active, allowing `injectAudio` to open
+ *   and attach with {@link PRIME_SILENCE_PACKETS} silence packet(s) before any user app records.
+ *   If priming fails or is disabled, it falls back to opening the call only after an app has
+ *   recorded for {@link OPEN_AFTER_RECORDING_MS}.
  * - It keeps one call open for the life of the emulator, and sends silence when there is no
  *   source. A call that ends while nothing records breaks later calls until the emulator
  *   restarts. So the injector never ends the call on its own, except in {@link dispose}.
  * - It writes only while an app records. Packets that nothing reads corrupt the next recording.
  * - It uses `MODE_REAL_TIME` and paces the audio itself, at most {@link MAX_AHEAD_MS} ahead.
+ *
+ * The injector does nothing until the first {@link MicInjector.play} (or an explicit
+ * {@link MicInjector.prime}), so opening video preview on an emulator whose microphone is never
+ * used never opens a call or activates a host microphone.
  */
 
 /**
@@ -88,10 +92,14 @@ export type MicInjectorDependencies = {
   /**
    * Primes the emulator's virtual microphone by briefly recording with our on-device helper
    * while `onReady` opens `injectAudio` and writes {@link PRIME_SILENCE_PACKETS} silence packets.
-   * Defaults to {@link primeEmulatorMic} when using default gRPC streams; pass `null` (or omit
-   * when providing a custom `openStream`) to wait for an app recording instead.
+   * `onReady` receives a lease `AbortSignal` that aborts if the helper exits or expires before
+   * attachment finishes. Defaults to {@link primeEmulatorMic} when using default gRPC streams;
+   * pass `null` (or omit when providing a custom `openStream`) to wait for an app recording
+   * instead.
    */
-  primeStream?: ((onReady: () => Promise<void>, signal: AbortSignal) => Promise<void>) | null;
+  primeStream?:
+    | ((onReady: (leaseSignal: AbortSignal) => Promise<void>, signal: AbortSignal) => Promise<void>)
+    | null;
   /** Called when a call fails, so the next open can find the emulator again. */
   resetStream?(): void;
   /** Returns false if the emulator behind `serial` stopped or restarted on a new boot. */
@@ -122,7 +130,7 @@ export class MicInjector {
     signal: AbortSignal,
   ) => Promise<AudioInjectionStream>;
   readonly #primeStream:
-    | ((onReady: () => Promise<void>, signal: AbortSignal) => Promise<void>)
+    | ((onReady: (leaseSignal: AbortSignal) => Promise<void>, signal: AbortSignal) => Promise<void>)
     | null;
   readonly #resetStream: () => void;
   readonly #verifyBoot: ((signal: AbortSignal) => Promise<boolean>) | null;
@@ -171,6 +179,10 @@ export class MicInjector {
    * Eagerly primes the emulator's virtual microphone in the background so `injectAudio` is
    * already open and attached before the first app records. Safe to call repeatedly; no-op when
    * priming is disabled, already done, or already running.
+   *
+   * Only call this explicitly when microphone use was requested or the emulator was booted with
+   * `-no-audio` (on a host-audio emulator, recording before `injectAudio` attaches can briefly
+   * activate the host microphone).
    */
   prime(): void {
     if (
@@ -319,7 +331,9 @@ export class MicInjector {
 
   /**
    * Uses the on-device primer helper to open `injectAudio` while a live capture stream is active
-   * and writes {@link PRIME_SILENCE_PACKETS} silence packets so QEMU attaches its audio forwarder.
+   * and writes {@link PRIME_SILENCE_PACKETS} silence packet(s) so QEMU attaches its audio
+   * forwarder. Treats the helper's `READY` state as a lease (`leaseSignal`): if the helper exits
+   * or expires before attachment and drain complete, aborts setup and cleans up any opened stream.
    */
   async #primeAndOpen(
     signal: AbortSignal,
@@ -328,23 +342,81 @@ export class MicInjector {
     if (!this.#primeStream) throw new Error("mic priming is disabled");
     this.#state = "starting";
     let opened: AudioInjectionStream | null = null;
-    await this.#primeStream(async () => {
-      onHelperReady?.();
-      if (signal.aborted) return;
-      const stream = await this.#openStream(MIC_FORMAT, this.#streamAbort.signal);
-      opened = stream;
-      this.#stream = stream;
-      for (let i = 0; i < PRIME_SILENCE_PACKETS; i++) {
-        if (signal.aborted) return;
-        await stream.write(SILENCE);
-        if (i + 1 < PRIME_SILENCE_PACKETS) {
-          await this.#wait(PACKET_MS, signal);
-        }
+    const raceLease = <T>(promise: Promise<T>, leaseSignal: AbortSignal): Promise<T> => {
+      if (leaseSignal.aborted) {
+        promise.catch(() => {});
+        return Promise.reject(leaseSignal.reason);
       }
-      // Let the primer drain the silence packet(s) before stopping so QEMU's RingStreambuf
-      // starts the first real recording empty.
-      if (!signal.aborted && PRIME_DRAIN_MS > 0) {
-        await this.#wait(PRIME_DRAIN_MS, signal);
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(leaseSignal.reason);
+        leaseSignal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (value) => {
+            leaseSignal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (error) => {
+            leaseSignal.removeEventListener("abort", onAbort);
+            reject(error);
+          },
+        );
+      });
+    };
+    await this.#primeStream(async (leaseSignal) => {
+      onHelperReady?.();
+      if (leaseSignal.aborted) throw leaseSignal.reason;
+      let stream: AudioInjectionStream | null = null;
+      const openPromise = this.#openStream(MIC_FORMAT, this.#streamAbort.signal);
+      // If the lease aborts while openStream is pending, close any late-resolving stream.
+      openPromise.then(
+        (lateStream) => {
+          if (leaseSignal.aborted && this.#stream !== lateStream) {
+            lateStream.end().catch(() => {});
+          }
+        },
+        () => {},
+      );
+      try {
+        stream = await raceLease(openPromise, leaseSignal);
+        if (leaseSignal.aborted) throw leaseSignal.reason;
+        opened = stream;
+        this.#stream = stream;
+        // Fail immediately if the emulator rejects or closes injectAudio during attachment.
+        let streamClosedError: Error | null = null;
+        const streamEnded = stream.done.then(
+          () => {
+            streamClosedError = new Error("injectAudio: stream ended during mic priming");
+            throw streamClosedError;
+          },
+          (error: unknown) => {
+            streamClosedError = error instanceof Error ? error : new Error(String(error));
+            throw streamClosedError;
+          },
+        );
+        streamEnded.catch(() => {});
+
+        for (let i = 0; i < PRIME_SILENCE_PACKETS; i++) {
+          if (leaseSignal.aborted) throw leaseSignal.reason;
+          if (streamClosedError) throw streamClosedError;
+          await raceLease(Promise.race([stream.write(SILENCE), streamEnded]), leaseSignal);
+          if (i + 1 < PRIME_SILENCE_PACKETS) {
+            await Promise.race([this.#wait(PACKET_MS, leaseSignal), streamEnded]);
+          }
+        }
+        // Hold the helper open while QEMU receives and drains the silence packet(s) so
+        // RingStreambuf starts the first real recording empty and attachment is confirmed.
+        if (PRIME_DRAIN_MS > 0) {
+          await Promise.race([this.#wait(PRIME_DRAIN_MS, leaseSignal), streamEnded]);
+        }
+        if (streamClosedError) throw streamClosedError;
+        if (leaseSignal.aborted) throw leaseSignal.reason;
+      } catch (error) {
+        if (stream) {
+          if (this.#stream === stream) this.#stream = null;
+          stream.end().catch(() => {});
+        }
+        opened = null;
+        throw error;
       }
     }, signal);
     if (!opened) throw new Error("mic priming finished without opening injectAudio");
@@ -376,11 +448,10 @@ export class MicInjector {
             });
           } catch (primeError) {
             if (signal.aborted) return;
-            // Once the helper is ready, errors belong to gRPC open/write and go through the
-            // normal retry + boot-verification path.
-            if (helperReady) throw primeError;
-            // Otherwise the on-device helper failed (for example an unsupported ROM). Log once
-            // and fall back to waiting for an app recording.
+            // Helper or lease errors (including premature helper exit after READY) fall back to
+            // waiting for an app recording; gRPC open/write errors go through normal retry + boot
+            // verification.
+            if (helperReady && !(primeError instanceof MicPrimerError)) throw primeError;
             const message = primeError instanceof Error ? primeError.message : String(primeError);
             this.#log(
               `${this.serial}: mic priming failed (${message}); falling back to recording wait`,
@@ -494,6 +565,7 @@ export class MicInjector {
     }
     this.#state = recording ? "streaming" : "paused";
     this.#lastError = null;
+    let lastInactiveAt = recording ? Number.NEGATIVE_INFINITY : this.#now();
     let failure: unknown = null;
     const isRecordingFresh = () =>
       recording && this.#now() - lastConfirmedRecordingAt <= this.#recordingStaleMs;
@@ -542,6 +614,7 @@ export class MicInjector {
             wake();
           } else {
             recording = false;
+            lastInactiveAt = this.#now();
           }
         } catch {
           // Keep the last positive read only until RECORDING_STALE_MS expires.
@@ -557,6 +630,7 @@ export class MicInjector {
         () => failure,
         () => recording,
         () => lastConfirmedRecordingAt,
+        () => lastInactiveAt,
       );
     } finally {
       watchAbort.abort();
@@ -573,6 +647,7 @@ export class MicInjector {
     failure: () => unknown,
     isRecordingFlag: () => boolean,
     lastConfirmedRecordingAt: () => number,
+    lastInactiveAt: () => number,
   ): Promise<void> {
     let startedAt = this.#now();
     let sentMs = 0;
@@ -606,7 +681,13 @@ export class MicInjector {
         paused = false;
         this.#state = "streaming";
         startedAt = this.#now();
-        sentMs = carryoverMs;
+        // Credit audio the guest already drained between the last inactive poll and the poll
+        // that detected the new recording, so short recordings are not skipped while still
+        // draining carryover across repeated recordings.
+        const inactiveAt = lastInactiveAt();
+        const resumeLagMs = Number.isFinite(inactiveAt) ? Math.max(0, startedAt - inactiveAt) : 0;
+        const resumeDrainCreditMs = Math.floor(resumeLagMs * 0.75);
+        sentMs = Math.max(0, carryoverMs - resumeDrainCreditMs);
         carryoverMs = 0;
       }
       if (sentMs - (this.#now() - startedAt) < -MAX_AHEAD_MS) {
