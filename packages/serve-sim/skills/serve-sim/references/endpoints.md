@@ -113,9 +113,11 @@ authoritative `list` (`{type, crashes}`) on every connection, then `crash` or
 local list on `list`; remove the matching id on `evicted`. A changed collection
 status is sent in another `meta` frame on a heartbeat.
 
-Pass `?tail=1` to an SSE request to keep the device log buffer running for that
-connection. The preview opts in while its Crashes section is expanded. JSON
-requests and requests without `tail` do not hold this long-lived lease.
+Pass `?tail=1` to an SSE request to keep the `user-apps` device log buffer running
+for that connection so system daemon bursts cannot evict app logs (non-container
+executables are captured only if the `all` buffer is also active). The preview
+opts in while its Crashes section is expanded. JSON requests and requests
+without `tail` do not hold this long-lived lease.
 
 `meta` contains `schemaVersion`, `status` (`idle`, `watching`, or `unavailable`),
 `statusError`, `reportsDir`, and `reportDelaySeconds` (an estimate, not a delivery
@@ -174,12 +176,14 @@ not running when the crash happened), `no-app-lines` (the window was there but
 that process logged nothing), or `none` (nothing buffered for that device, or the
 report carried no device, process name, or parsable crash time).
 
-The device log only runs while something holds it: a `/crashes` stream opened
-with `?tail=1`, or a `/logs?follow` poller that polls at least every 8 seconds.
-It stops 8 seconds after the last reader lets go. A JSON `/crashes` request does
-not start it, so a crash seen only through JSON polling, or through a slower
-poller, has no tail lines (`none` or `buffer-rolled-past`) unless one of those
-is open when it happens.
+Crash tails inspect both the `user-apps` and `all` buffers when available
+(preferring the richer or newer tail, with `user-apps` winning ties). The
+`user-apps` buffer stays running while held by `/crashes?tail=1` or
+`/logs?scope=user-apps&follow`, and the `all` buffer stays running while held by
+`/logs?follow`; each stops 8 seconds after its last reader lets go. A JSON
+`/crashes` request does not start either buffer, so a crash seen only through
+JSON polling, or through a slower poller, has no tail lines (`none` or
+`buffer-rolled-past`) unless one of those is open when it happens.
 
 Prefer `npx @expo/serve-sim --list -q` over reading state files directly. The state
 format is internal and may also contain short-lived TURN credentials.

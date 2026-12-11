@@ -5,8 +5,22 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { isSimulatorAppCrash, parseCrashReport, parseIpsHeader, type CrashReport } from "./report";
-import { logBufferCache, POLL_IDLE_MS, pruneByUdid, type LogBufferCache } from "../log-buffer";
+import {
+  isSimulatorAppCrash,
+  parseCrashReportDetails,
+  parseIpsHeader,
+  type CrashReport,
+} from "./report";
+import {
+  isUserAppImagePath,
+  logBufferCache,
+  logLineTimestampUs,
+  POLL_IDLE_MS,
+  pruneByUdid,
+  type LogBufferCache,
+  type LogLine,
+} from "../log-buffer";
+import { parseLogTimestampUs } from "../log-timestamp";
 import { CrashStore, type CrashEvent, type CrashRecord, type LogTailSource } from "./store";
 
 const DEFAULT_REPORTS_DIR = join(homedir(), "Library", "Logs", "DiagnosticReports");
@@ -57,6 +71,31 @@ export type CrashRuntime = ReturnType<typeof createCrashRuntime>;
 function isFinalCrashReportName(filename: string): boolean {
   // Skip ReportCrash's in-progress `.`-prefixed temp file.
   return filename.endsWith(".ips") && !filename.startsWith(".");
+}
+
+type TailResult = {
+  lines: LogLine[];
+  reason: "app-windowed" | "buffer-rolled-past" | "no-app-lines";
+};
+
+function tailRank(tail: TailResult): number {
+  if (tail.reason === "app-windowed") return tail.lines.length > 0 ? 3 : 2;
+  return tail.reason === "no-app-lines" ? 1 : 0;
+}
+
+function pickTail(userApps: TailResult | null, all: TailResult | null): TailResult | null {
+  if (!userApps) return all;
+  if (!all) return userApps;
+  const userAppsRank = tailRank(userApps);
+  const allRank = tailRank(all);
+  if (allRank !== userAppsRank) return allRank > userAppsRank ? all : userApps;
+  if (userAppsRank === 3) {
+    const userAppsNewest = logLineTimestampUs(userApps.lines[userApps.lines.length - 1]!);
+    const allNewest = logLineTimestampUs(all.lines[all.lines.length - 1]!);
+    if (allNewest !== userAppsNewest) return allNewest > userAppsNewest ? all : userApps;
+    if (all.lines.length > userApps.lines.length) return all;
+  }
+  return userApps;
 }
 
 export function isMissingFile(error: unknown): boolean {
@@ -142,21 +181,29 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
   };
 
   const logTailFor = (
-    report: Pick<CrashReport, "deviceUdid" | "capturedAtMs" | "procName" | "pid">,
+    report: Pick<CrashReport, "deviceUdid" | "capturedAt" | "capturedAtMs" | "procName" | "pid">,
+    procPath: string | null,
   ): { logTail: string[]; logTailSource: LogTailSource } => {
     const none = { logTail: [], logTailSource: "none" as const };
     if (!report.deviceUdid || report.capturedAtMs === null || !report.procName) return none;
-    const buffer = logBuffers.peek(report.deviceUdid);
-    if (!buffer) return none;
-    const tail = buffer.tailBefore({
+    const query = {
       at: report.capturedAtMs,
+      atUs: parseLogTimestampUs(report.capturedAt) ?? report.capturedAtMs * 1_000,
       count: LOG_TAIL_LINES,
       processName: report.procName,
       processId: report.pid,
       maxBytes: LOG_TAIL_MAX_BYTES,
       maxGapMs: MAX_TAIL_GAP_MS,
-    });
-    return { logTail: tail.lines.map((line) => line.raw), logTailSource: tail.reason };
+    };
+    const userAppsBuffer = isUserAppImagePath(procPath)
+      ? logBuffers.peek(report.deviceUdid, "user-apps")
+      : null;
+    const allBuffer = logBuffers.peek(report.deviceUdid, "all");
+    const userApps = userAppsBuffer ? userAppsBuffer.tailBefore(query) : null;
+    const all = allBuffer && allBuffer !== userAppsBuffer ? allBuffer.tailBefore(query) : null;
+    const chosen = pickTail(userApps, all);
+    if (!chosen) return none;
+    return { logTail: chosen.lines.map((line) => line.raw), logTailSource: chosen.reason };
   };
 
   const ingest = async (
@@ -184,7 +231,8 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
 
     if (!isSimulatorAppCrash(parseIpsHeader(raw))) return;
 
-    const report = parseCrashReport(raw);
+    const parsed = parseCrashReportDetails(raw);
+    const report = parsed?.report ?? null;
     if (!report?.deviceUdid) {
       reportError(
         `could not read the crash out of ${filename}`,
@@ -198,7 +246,7 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
     }
     claim.udid = report.deviceUdid;
 
-    const tail = logTailFor(report);
+    const tail = logTailFor(report, parsed!.procPath);
     storeFor(report.deviceUdid).record(report, path, tail.logTail, tail.logTailSource);
   };
 

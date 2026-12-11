@@ -236,8 +236,10 @@ describe("handleCrashesRequest", () => {
 
   function countingBuffers() {
     let readers = 0;
+    const scopes: (string | undefined)[] = [];
     const buffers = {
-      ensure: () => {
+      ensure: (_udid: string, scope?: string) => {
+        scopes.push(scope);
         readers += 1;
         return {
           subscribeBatch: () => () => {
@@ -246,7 +248,7 @@ describe("handleCrashesRequest", () => {
         };
       },
     } as unknown as LogBufferCache;
-    return { buffers, readers: () => readers };
+    return { buffers, readers: () => readers, scopes };
   }
 
   test("keeps no device tail for a stream that did not ask to watch", async () => {
@@ -269,7 +271,7 @@ describe("handleCrashesRequest", () => {
     const runtime = await runtimeWithCrash();
     const res = fakeRes();
     const req = fakeReq({ accept: "text/event-stream" });
-    const { buffers, readers } = countingBuffers();
+    const { buffers, readers, scopes } = countingBuffers();
     const started = Promise.withResolvers<void>();
 
     const serving = handleCrashesRequestAfter(
@@ -285,6 +287,8 @@ describe("handleCrashesRequest", () => {
     started.resolve();
     await serving;
     expect(readers()).toBe(1);
+    expect(scopes.length).toBeGreaterThan(0);
+    expect(scopes.every((scope) => scope === "user-apps")).toBe(true);
 
     req.emit("close");
     expect(readers()).toBe(0);
