@@ -1,7 +1,6 @@
 export const AUDIO_VOLUME_STORAGE_KEY = "serve-sim:audio-volume";
 export const DEFAULT_AUDIO_VOLUME = 1;
 export const AUDIO_ACTIVITY_RMS_THRESHOLD = 0.01;
-export const AUDIO_ACTIVITY_HOLD_MS = 600;
 
 type SdpDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive";
 

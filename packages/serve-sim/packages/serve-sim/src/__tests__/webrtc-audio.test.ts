@@ -10,6 +10,7 @@ import {
   sdpAnswerAcceptsAudio,
   transceiverAcceptsAudio,
 } from "../client/webrtc-audio";
+import { readStreamStats } from "../client/utils/webrtc-stats";
 
 const VIDEO_SECTION = [
   "v=0",
@@ -146,5 +147,14 @@ describe("audio activity measurement", () => {
       ],
     ]) as unknown as RTCStatsReport;
     expect(extractInboundAudioActive(loud, first.energy).active).toBe(true);
+  });
+
+  test("readStreamStats keeps video codec fallback when audio/opus codec stat is also present", () => {
+    const report = new Map<string, Record<string, unknown>>([
+      ["c-v", { type: "codec", id: "c-v", mimeType: "video/H264" }],
+      ["c-a", { type: "codec", id: "c-a", mimeType: "audio/opus" }],
+      ["in-v", { type: "inbound-rtp", kind: "video", framesDecoded: 10 }],
+    ]) as unknown as RTCStatsReport;
+    expect(readStreamStats(report, 1000).codec).toBe("video/H264");
   });
 });

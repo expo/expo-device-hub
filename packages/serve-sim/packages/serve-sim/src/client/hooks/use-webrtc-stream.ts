@@ -105,7 +105,6 @@ export function useWebRtcStream({
 }) {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [audioTrack, setAudioTrack] = useState<MediaStreamTrack | null>(null);
-  const [audioStatsActive, setAudioStatsActive] = useState(false);
   const [failure, setFailure] = useState<WebRtcStreamFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retryGeneration, setRetryGeneration] = useState(0);
@@ -175,7 +174,6 @@ export function useWebRtcStream({
     setSessionId(sessionId);
     setStream(null);
     setAudioTrack(null);
-    setAudioStatsActive(false);
     setFailure(null);
     setError(null);
     firstFrameDecodedRef.current = false;
@@ -214,7 +212,6 @@ export function useWebRtcStream({
         setAudioTrack(nextTrack);
         if (!nextTrack) {
           prevAudioEnergy = null;
-          setAudioStatsActive(false);
         }
       }
       if (videoStream) {
@@ -254,11 +251,10 @@ export function useWebRtcStream({
     let firstFrameGeneration = 0;
     const publishStats = (report: RTCStatsReport, at: number) => {
       for (const listener of statsListenersRef.current) listener(report, at);
-      if (activePublishedAudioTrack) {
+      if (activePublishedAudioTrack && videoStream) {
         const result = extractInboundAudioActive(report, prevAudioEnergy);
         prevAudioEnergy = result.energy;
-        setAudioStatsActive(result.active);
-        if (videoStream) setStreamAudioStatsActive(videoStream, result.active);
+        setStreamAudioStatsActive(videoStream, result.active);
       }
     };
     const readable = () => !stopped && pc !== null && document.visibilityState === "visible";
@@ -303,7 +299,6 @@ export function useWebRtcStream({
       }
       setStream(null);
       setAudioTrack(null);
-      setAudioStatsActive(false);
       pc?.close();
       // Readers of `peerConnection` would otherwise keep polling a closed connection for the whole
       // retry backoff, and report its last values as if the stream were still live.
@@ -394,17 +389,17 @@ export function useWebRtcStream({
           ]);
         }
 
-        // @ref LLP 0032#negotiation — video m-line stays first so older servers keep sending video
+        // @ref LLP 0032#negotiation — video m-line stays first; gate audio on answer a=ssrc:, track, and first unmute
         audioTransceiver = pc.addTransceiver("audio", { direction: "recvonly" });
 
         pc.ontrack = (event) => {
           if (stopped) return;
           if (event.track?.kind === "audio") {
-            // @ref LLP 0032#negotiation — expose audio only after answer acceptance, track, and first unmute
             detachAudioTrackListeners();
             const track = event.track;
             receivedAudioTrack = track;
-            audioTrackUnmuted = track.muted === false;
+            // Require an actual unmute event (RTP arrival) before exposing audio.
+            audioTrackUnmuted = false;
             track.addEventListener?.("unmute", onAudioTrackUnmute);
             track.addEventListener?.("ended", onAudioTrackEnded);
             syncAudioAvailability();
@@ -565,7 +560,6 @@ export function useWebRtcStream({
       if (videoStream) clearStreamAudioState(videoStream);
       setStream(null);
       setAudioTrack(null);
-      setAudioStatsActive(false);
       setPeerConnection(null);
       setSessionId(null);
       pc?.close();
@@ -576,7 +570,6 @@ export function useWebRtcStream({
     stream,
     audioTrack,
     audioAvailable: audioTrack !== null,
-    audioStatsActive,
     failure,
     error,
     markFrameDecoded,

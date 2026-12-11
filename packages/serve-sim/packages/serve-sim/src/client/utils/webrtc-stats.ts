@@ -156,8 +156,14 @@ export function readStreamStats(report: RTCStatsReport, now: number): StreamStat
   }
 
   // A codec entry can arrive without an inbound-rtp codecId on some browsers.
-  if (sample.codec === null && codecsById.size === 1) {
-    sample.codec = [...codecsById.values()][0] ?? null;
+  // Filter to video codecs so an audio codec entry (e.g. audio/opus) does not mask the video codec.
+  if (sample.codec === null) {
+    const videoCodecs = [...codecsById.values()].filter((mime) =>
+      mime.toLowerCase().startsWith("video/"),
+    );
+    if (videoCodecs.length === 1) {
+      sample.codec = videoCodecs[0] ?? null;
+    }
   }
   return sample;
 }

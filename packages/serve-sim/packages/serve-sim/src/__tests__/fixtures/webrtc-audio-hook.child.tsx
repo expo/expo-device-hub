@@ -194,11 +194,14 @@ test("exposes audio when first unmute fires during setRemoteDescription", async 
   expect(latest!.audioAvailable).toBe(true);
 });
 
-test("rejects audio when answer lacks a=ssrc:, is inactive, or uses port 0", async () => {
+test("rejects audio from SDP alone (no a=ssrc:, inactive, port 0) and from transceiver direction alone", async () => {
+  // Keep transceiver direction accepted so SDP checks are exercised independently.
   for (const [sdp, dir] of [
     [AUDIO_NO_SSRC_SDP, "recvonly"],
-    [AUDIO_INACTIVE_SDP, "inactive"],
-    [AUDIO_PORT_ZERO_SDP, null],
+    [AUDIO_INACTIVE_SDP, "recvonly"],
+    [AUDIO_PORT_ZERO_SDP, "recvonly"],
+    // Accepted SDP paired with inactive transceiver exercises transceiverAcceptsAudio independently.
+    [AUDIO_ACCEPTED_SDP, "inactive"],
   ] as const) {
     answerSdp = sdp;
     answerAudioDir = dir;
@@ -217,6 +220,28 @@ test("rejects audio when answer lacks a=ssrc:, is inactive, or uses port 0", asy
     expect(latest!.stream).not.toBeNull();
     expect(latest!.audioAvailable).toBe(false);
     expect(getStreamAudioState(latest!.stream).track).toBeNull();
+  }
+});
+
+test("waits for an actual unmute event even if track.muted starts false", async () => {
+  const origSetRemote = FakePeer.prototype.setRemoteDescription;
+  FakePeer.prototype.setRemoteDescription = async function (desc: RTCSessionDescriptionInit) {
+    this.audioTrack.muted = false;
+    return origSetRemote.call(this, desc);
+  };
+  try {
+    await act(async () => {
+      root.render(<Harness />);
+      await flush();
+    });
+    expect(latest!.audioAvailable).toBe(false);
+    await act(async () => {
+      peers[0]!.audioTrack.receiveRtp();
+      await flush();
+    });
+    expect(latest!.audioAvailable).toBe(true);
+  } finally {
+    FakePeer.prototype.setRemoteDescription = origSetRemote;
   }
 });
 
