@@ -473,4 +473,45 @@ describe("middleware microphone routes", () => {
     });
     await router.stopAll();
   });
+
+  test("does not prime the microphone when starting a video session", async () => {
+    let primeCalls = 0;
+    const devices: Device[] = [{ serial: SERIAL, state: "device" }];
+    const injectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          isRecording: async () => false,
+          primeStream: async () => {
+            primeCalls++;
+          },
+          openStream: async () => {
+            throw new Error("no call expected");
+          },
+          log: () => {},
+        }),
+    });
+    const fakeApp = {
+      serial: SERIAL,
+      isStreaming: () => true,
+      handleRequest: async () => Response.json({ ok: true }),
+      stop: async () => {},
+    } as unknown as EmuApp;
+    const router = createRouter(
+      {},
+      {
+        micInjectors: injectors,
+        listDevices: async () => devices,
+        listAllDevices: async () => devices,
+        createApp: async () => fakeApp,
+      },
+    );
+
+    const res = await router.handleRequest(
+      new Request(`http://router.test/health?device=${SERIAL}`),
+    );
+    expect(res!.status).toBe(200);
+    expect(primeCalls).toBe(0);
+    expect(injectors.status(SERIAL)).toMatchObject({ stream: "idle", source: { kind: "silence" } });
+    await router.stopAll();
+  });
 });

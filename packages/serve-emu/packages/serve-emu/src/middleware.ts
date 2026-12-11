@@ -2532,7 +2532,6 @@ export function createRouter(
   const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
   const micInjectors =
     dependencies.micInjectors ?? new MicInjectors({ readBootId: dependencies.readBootId });
-  const primeMicrophones = !dependencies.createApp || dependencies.micInjectors !== undefined;
   const pruneOfflineMicrophones = async (devices: Device[]): Promise<void> => {
     const online = new Set(devices.filter((d) => d.state === "device").map((d) => d.serial));
     await micInjectors.pruneOffline(online);
@@ -2737,7 +2736,6 @@ export function createRouter(
         signal: combineAbortSignals(defaults.signal, operation.signal),
       });
       throwIfAborted(operation.signal, `app startup for ${serial} was aborted`);
-      if (primeMicrophones) micInjectors.prime(serial);
       return created;
     } catch (error) {
       if (created) await initiateAppStop(created);

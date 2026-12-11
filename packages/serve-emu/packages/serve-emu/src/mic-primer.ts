@@ -19,6 +19,11 @@ import { execText } from "./exec.ts";
  * {@code app_process}. The helper opens an {@code AudioRecord}, waits until real frames arrive
  * from the guest capture path, prints {@code READY}, and keeps draining frames until the host
  * signals {@code STOP} after opening {@code injectAudio} and writing initial silence packets.
+ *
+ * Readiness is treated as a lease: if the helper exits prematurely or the bounded setup window
+ * (strictly inside the helper's own deadline) expires before `onReady` completes, the lease
+ * `AbortSignal` aborts immediately and {@link primeEmulatorMic} rejects with
+ * {@link MicPrimerError}.
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,10 +35,25 @@ export const MIC_PRIMER_MAIN_CLASS = "dev.expo.serveemu.MicPrimer";
 export const PRIME_READY_TIMEOUT_MS = 5_000;
 /** Upper bound passed to the on-device helper so it can never keep recording if the host dies. */
 export const PRIME_HELPER_TIMEOUT_MS = 8_000;
+/** Maximum host setup window after `READY`, strictly bounded inside the guest deadline. */
+export const PRIME_SETUP_TIMEOUT_MS = 2_000;
+/** Safety margin before the guest helper's own deadline expires. */
+const PRIME_LEASE_MARGIN_MS = 500;
 /** Timeout for individual `adb` file-staging commands. */
 const PRIME_ADB_TIMEOUT_MS = 5_000;
 /** How long to wait for the helper to exit cleanly after sending `STOP`. */
 const PRIME_EXIT_TIMEOUT_MS = 1_500;
+
+/**
+ * Error originating from the on-device priming helper or its lease (distinct from gRPC errors
+ * thrown inside `onReady`), allowing callers to fall back to the recording-wait path cleanly.
+ */
+export class MicPrimerError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MicPrimerError";
+  }
+}
 
 let cachedDex: Promise<{ path: string; remotePath: string }> | null = null;
 let tempCounter = 0;
@@ -85,12 +105,14 @@ export type MicPrimerRuntime = {
   ) => Promise<MicPrimerAdbResult>;
   spawnAdb?: (serial: string, args: string[]) => MicPrimerChild;
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now?: () => number;
 };
 
 export type PrimeEmulatorMicOptions = {
   signal?: AbortSignal;
   readyTimeoutMs?: number;
   helperTimeoutMs?: number;
+  setupTimeoutMs?: number;
   exitTimeoutMs?: number;
   runtime?: MicPrimerRuntime;
 };
@@ -116,12 +138,12 @@ function defaultSpawnAdb(serial: string, args: string[]): MicPrimerChild {
   return child;
 }
 
-function adbFailure(serial: string, args: string[], result: MicPrimerAdbResult): Error {
+function adbFailure(serial: string, args: string[], result: MicPrimerAdbResult): MicPrimerError {
   const detail =
     result.stderr.trim() ||
     result.error?.message ||
     (result.timedOut ? "timed out" : `exit status ${result.status ?? "none"}`);
-  return new Error(`adb ${args[0] ?? ""} failed on ${serial}: ${detail}`);
+  return new MicPrimerError(`adb ${args[0] ?? ""} failed on ${serial}: ${detail}`);
 }
 
 async function ensureRemoteDex(
@@ -156,12 +178,15 @@ async function ensureRemoteDex(
 
 /**
  * Starts the on-device `MicPrimer` helper, waits until it has read its first real PCM frames
- * (`READY`), runs `onReady` while the helper keeps reading from the mic, and then stops the
- * helper cleanly.
+ * (`READY`), runs `onReady(leaseSignal)` while the helper keeps reading from the mic, and then
+ * stops the helper cleanly.
+ *
+ * `leaseSignal` aborts immediately if the caller aborts, if the helper exits before `onReady`
+ * finishes, or if the bounded host setup window expires before the guest deadline.
  */
 export async function primeEmulatorMic(
   serial: string,
-  onReady: () => Promise<void>,
+  onReady: (leaseSignal: AbortSignal) => Promise<void>,
   options: PrimeEmulatorMicOptions = {},
 ): Promise<void> {
   const { signal } = options;
@@ -170,19 +195,29 @@ export async function primeEmulatorMic(
   const runtime = options.runtime ?? {};
   const runAdb = runtime.runAdb ?? defaultRunAdb;
   const spawnAdb = runtime.spawnAdb ?? defaultSpawnAdb;
+  const now = runtime.now ?? (() => performance.now());
   const wait =
     runtime.wait ??
     ((ms, waitSignal) => sleep(ms, undefined, waitSignal ? { signal: waitSignal } : undefined));
   const readyTimeoutMs = options.readyTimeoutMs ?? PRIME_READY_TIMEOUT_MS;
   const helperTimeoutMs = options.helperTimeoutMs ?? PRIME_HELPER_TIMEOUT_MS;
+  const setupTimeoutMs = options.setupTimeoutMs ?? PRIME_SETUP_TIMEOUT_MS;
   const exitTimeoutMs = options.exitTimeoutMs ?? PRIME_EXIT_TIMEOUT_MS;
 
-  const { path: localDexPath, remotePath } = await resolveDexInfo(
-    runtime.dexPath ?? MIC_PRIMER_DEX_PATH,
-  );
+  let localDexPath: string;
+  let remotePath: string;
+  try {
+    const info = await resolveDexInfo(runtime.dexPath ?? MIC_PRIMER_DEX_PATH);
+    localDexPath = info.path;
+    remotePath = info.remotePath;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new MicPrimerError(`unable to load mic primer DEX: ${detail}`);
+  }
   await ensureRemoteDex(serial, localDexPath, remotePath, runAdb, signal);
   if (signal?.aborted) throw signal.reason ?? new Error("mic priming aborted");
 
+  const helperStartedAt = now();
   const child = spawnAdb(serial, [
     "shell",
     `CLASSPATH=${remotePath}`,
@@ -199,6 +234,7 @@ export async function primeEmulatorMic(
   });
 
   let exited = false;
+  let stopping = false;
   let exitCode: number | null = null;
   let exitSignal: NodeJS.Signals | null = null;
   let spawnError: Error | null = null;
@@ -206,6 +242,11 @@ export async function primeEmulatorMic(
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve;
   });
+  const exitDetail = () =>
+    spawnError?.message ||
+    stderr.trim() ||
+    `exit ${exitCode ?? "none"}${exitSignal ? ` (${exitSignal})` : ""}`;
+
   child.once("error", (error) => {
     spawnError = error;
     exited = true;
@@ -219,6 +260,7 @@ export async function primeEmulatorMic(
   });
 
   const stopChild = () => {
+    stopping = true;
     if (exited) return;
     try {
       child.stdin.write("STOP\n");
@@ -264,20 +306,72 @@ export async function primeEmulatorMic(
       signal?.addEventListener("abort", onReadyAbort, { once: true });
       void exitPromise.then(() => {
         if (settled) return;
-        const detail =
-          spawnError?.message ||
-          stderr.trim() ||
-          `exit ${exitCode ?? "none"}${exitSignal ? ` (${exitSignal})` : ""}`;
-        finish(new Error(`mic primer exited before READY: ${detail}`));
+        finish(new MicPrimerError(`mic primer exited before READY: ${exitDetail()}`));
       });
       void wait(readyTimeoutMs, timeoutAbort.signal).then(
         () =>
-          finish(new Error(`mic primer timed out after ${readyTimeoutMs} ms waiting for READY`)),
+          finish(
+            new MicPrimerError(`mic primer timed out after ${readyTimeoutMs} ms waiting for READY`),
+          ),
         () => {},
       );
     });
 
-    await onReady();
+    if (exited) {
+      throw new MicPrimerError(`mic primer exited before attachment started: ${exitDetail()}`);
+    }
+
+    const remainingGuestMs = helperTimeoutMs - (now() - helperStartedAt) - PRIME_LEASE_MARGIN_MS;
+    if (remainingGuestMs <= 0) {
+      throw new MicPrimerError("mic primer lease expired before attachment started");
+    }
+    const leaseWindowMs = Math.min(setupTimeoutMs, remainingGuestMs);
+
+    const leaseAbort = new AbortController();
+    const leaseTimerAbort = new AbortController();
+    const leaseSignal = signal ? AbortSignal.any([signal, leaseAbort.signal]) : leaseAbort.signal;
+
+    const leaseFailure = new Promise<never>((_resolve, reject) => {
+      const failLease = (error: MicPrimerError) => {
+        if (!leaseAbort.signal.aborted) leaseAbort.abort(error);
+        reject(error);
+      };
+      void exitPromise.then(() => {
+        if (stopping) return;
+        failLease(
+          new MicPrimerError(`mic primer exited before attachment completed: ${exitDetail()}`),
+        );
+      });
+      void wait(leaseWindowMs, leaseTimerAbort.signal).then(
+        () => {
+          if (stopping) return;
+          failLease(
+            new MicPrimerError(
+              `mic primer lease expired after ${Math.round(leaseWindowMs)} ms before attachment completed`,
+            ),
+          );
+        },
+        () => {},
+      );
+    });
+    // Prevent unhandled rejection if onReady settles first.
+    leaseFailure.catch(() => {});
+
+    try {
+      const callbackPromise = onReady(leaseSignal);
+      // Avoid unhandled rejection if leaseFailure wins the race while onReady finishes cleanup.
+      callbackPromise.catch(() => {});
+      await Promise.race([callbackPromise, leaseFailure]);
+      if (exited) {
+        throw new MicPrimerError(`mic primer exited before attachment completed: ${exitDetail()}`);
+      }
+      if (leaseAbort.signal.aborted) {
+        throw leaseAbort.signal.reason;
+      }
+    } finally {
+      stopping = true;
+      leaseTimerAbort.abort();
+    }
   } finally {
     signal?.removeEventListener("abort", onAbort);
     stopChild();
