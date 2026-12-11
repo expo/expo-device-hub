@@ -1,9 +1,15 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, describe, expect, test } from "bun:test";
-import type { ExecResult } from "../src/exec.ts";
-import { decodeMicAudioFile, decodeWav, floatToPcm16, resampleLinear } from "../src/mic-audio.ts";
+import { truncateSync, writeFileSync } from "node:fs";
+import { describe, expect, test } from "bun:test";
+import { ExecError, type ExecResult } from "../src/exec.ts";
+import {
+  decodeMicAudio,
+  decodeWav,
+  floatToPcm16,
+  MIC_BYTES_PER_SECOND,
+  MIC_FFMPEG_DEMUXERS,
+  MicAudioError,
+  resampleLinear,
+} from "../src/mic-audio.ts";
 
 type WavOptions = {
   tag?: number;
@@ -121,9 +127,7 @@ describe("resampleLinear and floatToPcm16", () => {
   });
 });
 
-describe("decodeMicAudioFile", () => {
-  const directory = mkdtempSync(join(tmpdir(), "serve-emu-mic-test-"));
-  afterAll(() => rmSync(directory, { recursive: true, force: true }));
+describe("decodeMicAudio", () => {
   const result = <T extends string | Buffer>(
     overrides: Partial<ExecResult<T>> & { stdout: T },
   ): ExecResult<T> => ({
@@ -135,12 +139,11 @@ describe("decodeMicAudioFile", () => {
     ...overrides,
   });
 
-  test("decodes a WAV file without a converter", async () => {
-    const path = join(directory, "tone.wav");
+  test("decodes a WAV upload without a converter", async () => {
     const data = Buffer.alloc(4);
     data.writeInt16LE(42, 0);
-    writeFileSync(path, wav({ channels: 1, sampleRate: 44_100, bitsPerSample: 16, data }));
-    const pcm = await decodeMicAudioFile(path, undefined, {
+    const bytes = wav({ channels: 1, sampleRate: 44_100, bitsPerSample: 16, data });
+    const pcm = await decodeMicAudio(bytes, undefined, {
       runBuffer: (async () => {
         throw new Error("no converter expected");
       }) as never,
@@ -149,10 +152,8 @@ describe("decodeMicAudioFile", () => {
   });
 
   test("asks ffmpeg for 44.1 kHz mono 16-bit PCM", async () => {
-    const path = join(directory, "voice.m4a");
-    writeFileSync(path, "fake m4a");
     let call: { binary: string; args: string[] } | null = null;
-    const pcm = await decodeMicAudioFile(path, undefined, {
+    const pcm = await decodeMicAudio(Buffer.from("fake m4a"), undefined, {
       resolveFfmpeg: () => "/opt/ffmpeg",
       runBuffer: (async (binary: string, args: string[]) => {
         call = { binary, args };
@@ -160,17 +161,138 @@ describe("decodeMicAudioFile", () => {
       }) as never,
     });
     expect(call!.binary).toBe("/opt/ffmpeg");
-    expect(call!.args).toContain(path);
     expect(call!.args.join(" ")).toContain("-ac 1 -ar 44100 -f s16le pipe:1");
+    // The input may be any upload, so ffmpeg reads only the local file and only audio formats.
+    const input = call!.args.indexOf("-i");
+    expect(call!.args[input + 1]).toContain("serve-emu-mic-");
+    const before = call!.args.slice(0, input).join(" ");
+    expect(before).toContain("-protocol_whitelist file");
+    expect(before).toContain(`-format_whitelist ${MIC_FFMPEG_DEMUXERS.join(",")}`);
+    expect(MIC_FFMPEG_DEMUXERS).not.toContain("hls" as never);
+    expect(MIC_FFMPEG_DEMUXERS).not.toContain("concat" as never);
     // A torn last byte is dropped.
     expect(samples(pcm)).toEqual([1, 2]);
   });
 
+  test("rejects a WAV with no samples as the caller's fault", async () => {
+    const empty = wav({
+      channels: 1,
+      sampleRate: 44_100,
+      bitsPerSample: 16,
+      data: Buffer.alloc(0),
+    });
+    const error = await decodeMicAudio(empty).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio has no samples");
+  });
+
+  test("rejects converted audio longer than 10 minutes, and keeps audio at the limit", async () => {
+    const limit = 600 * MIC_BYTES_PER_SECOND;
+    let args: string[] = [];
+    const decode = (bytes: number) =>
+      decodeMicAudio(Buffer.from("fake mp3"), undefined, {
+        runBuffer: (async (_binary: string, callArgs: string[]) => {
+          args = callArgs;
+          return result({ stdout: Buffer.alloc(bytes) });
+        }) as never,
+      });
+
+    expect((await decode(limit)).length).toBe(limit);
+    // No -t: it counts the container's timeline, and cut audio tracks that start late.
+    expect(args).not.toContain("-t");
+    const error = await decode(limit + 2).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+  });
+
+  test("reports audio as too long when ffmpeg passes the output limit", async () => {
+    let maxBuffer = 0;
+    let afconvert = false;
+    const error = await decodeMicAudio(Buffer.from("fake mp3"), undefined, {
+      platform: "darwin",
+      runBuffer: (async (_binary: string, _args: string[], options: { maxBuffer: number }) => {
+        maxBuffer = options.maxBuffer;
+        return result({
+          stdout: Buffer.alloc(0),
+          status: null,
+          error: new ExecError("output-limit", "combined stdout and stderr exceed the limit"),
+        });
+      }) as never,
+      runExec: (async () => {
+        afconvert = true;
+        return result({ stdout: "" });
+      }) as never,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+    // The limit holds the longest audio and one more sample, and the other converter is not tried.
+    expect(maxBuffer).toBeGreaterThan(600 * MIC_BYTES_PER_SECOND);
+    expect(maxBuffer).toBeLessThan(601 * MIC_BYTES_PER_SECOND);
+    expect(afconvert).toBe(false);
+  });
+
+  test("rejects oversized afconvert fallback output before reading it into memory", async () => {
+    const oversizeBytes = 600 * MIC_BYTES_PER_SECOND + 128 * 1024;
+    const error = await decodeMicAudio(Buffer.from("fake m4a"), undefined, {
+      platform: "darwin",
+      runBuffer: (async () =>
+        result({
+          stdout: Buffer.alloc(0),
+          status: null,
+          error: new Error("spawn ffmpeg ENOENT"),
+        })) as never,
+      runExec: (async (_binary: string, args: string[]) => {
+        const outPath = args[args.length - 1]!;
+        writeFileSync(outPath, "");
+        truncateSync(outPath, oversizeBytes);
+        return result({ stdout: "", status: 0 });
+      }) as never,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+  });
+
+  test("aborts afconvert mid-conversion when temporary output grows past the limit", async () => {
+    const oversizeBytes = 600 * MIC_BYTES_PER_SECOND + 128 * 1024;
+    let aborted = false;
+    const error = await decodeMicAudio(Buffer.from("fake m4a"), undefined, {
+      platform: "darwin",
+      runBuffer: (async () =>
+        result({
+          stdout: Buffer.alloc(0),
+          status: null,
+          error: new Error("spawn ffmpeg ENOENT"),
+        })) as never,
+      runExec: (async (_binary: string, args: string[], options?: { signal?: AbortSignal }) => {
+        const outPath = args[args.length - 1]!;
+        writeFileSync(outPath, "");
+        truncateSync(outPath, oversizeBytes);
+        await new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) {
+            aborted = true;
+            resolve();
+            return;
+          }
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return result({ stdout: "", status: null, error: new Error("aborted") });
+      }) as never,
+    }).catch((caught: unknown) => caught);
+    expect(aborted).toBe(true);
+    expect(error).toBeInstanceOf(MicAudioError);
+    expect((error as MicAudioError).message).toBe("audio is longer than 600 s");
+  });
+
   test("names both converters when neither can decode the file", async () => {
-    const path = join(directory, "voice.mp3");
-    writeFileSync(path, "fake mp3");
     await expect(
-      decodeMicAudioFile(path, undefined, {
+      decodeMicAudio(Buffer.from("fake mp3"), undefined, {
         platform: "darwin",
         runBuffer: (async () =>
           result({

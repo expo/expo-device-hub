@@ -7,3 +7,4 @@ dist
 coverage
 packages/serve-emu/vendor/scrcpy-server-v*
 package-lock.json
+bun.lock

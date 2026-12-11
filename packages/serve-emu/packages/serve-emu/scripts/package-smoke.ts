@@ -30,6 +30,7 @@ const REQUIRED_PACKAGE_FILES = [
   "README.md",
   "dist/ui/index.html",
   "dist/grpc-mmap.js",
+  "dist/mic-primer.dex",
   "dist/middleware.js",
   "dist/middleware.d.ts",
   "dist/stream-settings.js",
@@ -319,6 +320,15 @@ async function main(): Promise<void> {
     );
     await expectImportSuccess("serve-emu/stream-socket", "fromBunSocket", consumerDirectory);
     await expectNodeMmapRegionSuccess(consumerDirectory);
+    const dexBytes = await readFile(
+      join(consumerDirectory, "node_modules", "serve-emu", "dist", "mic-primer.dex"),
+    );
+    invariant(
+      dexBytes.subarray(0, 4).toString("ascii") === "dex\n" &&
+        dexBytes.byteLength > 512 &&
+        dexBytes.byteLength < 64 * 1024,
+      `Installed dist/mic-primer.dex is not a valid DEX artifact (${dexBytes.byteLength} bytes)`,
+    );
     await expectImportFailure("serve-emu/src/adb.ts", consumerDirectory);
 
     console.log(
