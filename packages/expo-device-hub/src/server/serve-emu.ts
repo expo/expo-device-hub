@@ -2,6 +2,7 @@
 import {
   cameraLaunchArgs,
   createRouter,
+  fromWsMicSocket,
   fromWsSocket,
   seedCameraFeeds,
   SESSION_TOKEN_SUBPROTOCOL_PREFIX,
@@ -88,6 +89,10 @@ export const finishAndroidScreenRecording = (): Promise<RecordingFinish> =>
 
 export const shutdownAndroid = (): Promise<void> => androidSession.shutdown();
 
+/** Releases any microphone injector and live socket bound to a stopped Android emulator serial. */
+export const disposeAndroidMicrophone = (serial: string): Promise<void> =>
+  router.disposeMicrophone(serial);
+
 // Preserve embedded-host cleanup. The CLI awaits the same shutdown promise before exiting.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
@@ -137,4 +142,35 @@ async function attachEmuSocket(socket: EmuSocket, request: Request): Promise<voi
 
 export const emuWebSocketHandler = (socket: EmuSocket, request: Request): void => {
   void attachEmuSocket(socket, request);
+};
+
+/**
+ * `/ws/microphone`: live PCM into the emulator's microphone. It never calls `ensure`, because the
+ * microphone needs no video session. serve-emu resolves the device and refuses a physical one.
+ */
+export const emuMicWebSocketHandler = (socket: EmuSocket, request: Request): void => {
+  // Always guard against protocol errors (e.g. unmasked frames) even when SESSION_TOKEN is unset.
+  socket.on("error", () => {
+    try {
+      socket.close();
+    } catch {}
+  });
+  const scoped = scopeEmuRequest(request);
+  if (!scoped) {
+    refuseSingleDeviceSocket(socket);
+    return;
+  }
+  if (!router.authorizeUpgrade(scoped)) {
+    socket.close(1008, "Unauthorized");
+    return;
+  }
+  const device = new URL(scoped.url).searchParams.get("device");
+  // The router checks the token again and closes the socket without it.
+  void router
+    .attachMicrophoneWebSocket(fromWsMicSocket(socket), { serial: device, request: scoped })
+    .catch(() => {
+      try {
+        socket.close(1011, "microphone unavailable");
+      } catch {}
+    });
 };

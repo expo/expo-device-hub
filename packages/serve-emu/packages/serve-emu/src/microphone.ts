@@ -134,7 +134,7 @@ export type MicrophoneRequestContext = {
   /** Optional operation id captured before async serial resolution, for strict ordering. */
   operationId?: number;
   /** Runs before a change, so a host can refuse a request for a device session that ended. */
-  beforeMutation?: () => void;
+  beforeMutation?: () => void | Promise<void>;
   errorResponse?: (error: unknown) => Response;
   decode?: (bytes: Uint8Array, signal: AbortSignal) => Promise<MicPcm>;
 };
@@ -194,7 +194,7 @@ export async function handleMicrophoneRequest(
     try {
       const options = parseMicrophoneReplayOptions(url.searchParams);
       await injectors.syncBoot(serial);
-      context.beforeMutation?.();
+      await context.beforeMutation?.();
       if (!injectors.isOperationCurrent(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
       }
@@ -213,7 +213,7 @@ export async function handleMicrophoneRequest(
   try {
     if (request.method === "DELETE") {
       await injectors.syncBoot(serial);
-      context.beforeMutation?.();
+      await context.beforeMutation?.();
       if (!injectors.commitOperation(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
       }
@@ -222,7 +222,7 @@ export async function handleMicrophoneRequest(
     if (request.method === "PATCH") {
       const { loop } = parseMicrophoneLoopOption(url.searchParams);
       await injectors.syncBoot(serial);
-      context.beforeMutation?.();
+      await context.beforeMutation?.();
       if (!injectors.isOperationCurrent(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
       }
@@ -240,7 +240,7 @@ export async function handleMicrophoneRequest(
     if (initialBootId !== null && currentBootId !== initialBootId) {
       throw new MicrophoneInputError("emulator restarted during audio upload", 409);
     }
-    context.beforeMutation?.();
+    await context.beforeMutation?.();
     if (!injectors.commitOperation(serial, operationId)) {
       throw new MicrophoneInputError("microphone request was superseded", 409);
     }

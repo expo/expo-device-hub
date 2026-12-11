@@ -133,14 +133,21 @@ function errorList(error: SerializableError | null): SerializableError[] {
 
 const ANDROID_EXIT_TIMEOUT_MS = 30_000;
 
-async function shutdownAndroidHubDevice(serial: string): Promise<DeviceActionResult> {
+async function shutdownAndroidHubDevice(
+  serial: string,
+  onAndroidShutdown?: (serial: string) => Promise<void>,
+): Promise<DeviceActionResult> {
   const shutdown = await shutdownAndroidDevice({ serial });
   if (shutdown.error || !shutdown.value) {
     return { ok: false, errors: errorList(toSerializableError(shutdown.error)) };
   }
 
   const offline = await waitForAdbOffline(serial, ANDROID_EXIT_TIMEOUT_MS);
-  if (offline.value) return { ok: true, errors: [] };
+  if (offline.value) {
+    // A later emulator boot can reuse this serial; dispose any live microphone injector/socket now.
+    await onAndroidShutdown?.(serial).catch(() => {});
+    return { ok: true, errors: [] };
+  }
 
   const timedOut = {
     message: `${serial} did not exit within ${ANDROID_EXIT_TIMEOUT_MS / 1000}s of the shutdown`,
@@ -150,16 +157,16 @@ async function shutdownAndroidHubDevice(serial: string): Promise<DeviceActionRes
 }
 
 /** Shut a running simulator/emulator down. Resolves to whether it succeeded. */
-export async function shutdownHubDevice({
-  platform,
-  id,
-}: DeviceActionRequest): Promise<DeviceActionResult> {
+export async function shutdownHubDevice(
+  { platform, id }: DeviceActionRequest,
+  onAndroidShutdown?: (serial: string) => Promise<void>,
+): Promise<DeviceActionResult> {
   if (platform === "ios") {
     const result = await shutdownAppleDevice({ udid: id });
     return { ok: result.value, errors: errorList(toSerializableError(result.error)) };
   }
 
-  return shutdownAndroidHubDevice(id);
+  return shutdownAndroidHubDevice(id, onAndroidShutdown);
 }
 
 /**
@@ -167,11 +174,10 @@ export async function shutdownHubDevice({
  * cleanly deleted, so shut it down first and then delete: iOS by udid, Android
  * by AVD name. A shutdown error stops the operation before deletion.
  */
-export async function removeHubDevice({
-  platform,
-  id,
-  name,
-}: DeviceActionRequest): Promise<DeviceActionResult> {
+export async function removeHubDevice(
+  { platform, id, name }: DeviceActionRequest,
+  onAndroidShutdown?: (serial: string) => Promise<void>,
+): Promise<DeviceActionResult> {
   if (platform === "ios") {
     const shutdown = await shutdownAppleDevice({ udid: id });
     if (shutdown.error || !shutdown.value) {
@@ -188,7 +194,7 @@ export async function removeHubDevice({
     };
   }
 
-  const shutdown = await shutdownAndroidHubDevice(id);
+  const shutdown = await shutdownAndroidHubDevice(id, onAndroidShutdown);
   if (!shutdown.ok) return shutdown;
 
   const removed = await removeAndroidDevice({ name });

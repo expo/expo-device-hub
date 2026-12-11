@@ -17,10 +17,18 @@ import {
 import { MicAudioError } from "./mic-audio.ts";
 import { MicInjectors } from "./mic-injector.ts";
 import {
+  assertMicrophoneSupported,
   handleMicrophoneRequest,
   MAX_MIC_AUDIO_UPLOAD_BYTES,
   MicrophoneInputError,
 } from "./microphone.ts";
+import {
+  attachMicSocket,
+  type BunMicSocketHandlers,
+  fromBunMicSocket,
+  MAX_MIC_WS_FRAME_BYTES,
+  parseMicSocketOptions,
+} from "./mic-ws.ts";
 import { getExecSnapshot } from "./exec.ts";
 import { permissionQueueErrorResponse } from "./permission-requests.ts";
 import { applyFoldRequest, getFoldStatus } from "./fold.ts";
@@ -268,13 +276,27 @@ type DeviceGridResponse = {
   devices: GridDevice[];
 };
 
-type WsData = {
+/** A video and gesture socket on `/ws`. */
+type StreamWsData = {
+  kind: "stream";
   id: number;
   frameMeta: boolean;
   video: boolean;
   context: DeviceContext;
   handle?: Client;
 };
+
+/** A live microphone socket on `/ws/microphone`. It needs no stream session. */
+type MicrophoneWsData = {
+  kind: "microphone";
+  serial: string;
+  operationId: number;
+  sampleRate: number;
+  label: string;
+  handlers?: BunMicSocketHandlers;
+};
+
+type WsData = StreamWsData | MicrophoneWsData;
 
 type Client = {
   touches: ClientTouchState;
@@ -306,6 +328,11 @@ type WebRtcPublisherLike = Pick<
 >;
 
 const MAX_WS_MESSAGE_BYTES = 16 * 1024;
+/**
+ * Bun's limit for any WebSocket message. Bun drops a larger message with 1006, so it sits above
+ * the microphone frame limit, and each socket kind closes a message over its own limit with 1009.
+ */
+const MAX_WS_PAYLOAD_BYTES = 2 * MAX_MIC_WS_FRAME_BYTES;
 const DROP_FRAME_BUFFERED_BYTES = 512 * 1024;
 const CLOSE_CLIENT_BUFFERED_BYTES = 16 * 1024 * 1024;
 const VIDEO_RESET_COOLDOWN_MS = 500;
@@ -402,6 +429,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const availableAvds = dependencies.listAvds ?? listAvds;
   const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
   const micInjectors = dependencies.micInjectors ?? new MicInjectors();
+  const stoppedEmulatorSerials = new Set<string>();
   const loadAccessibility =
     dependencies.loadAccessibility ??
     ((serial: string, signal: AbortSignal) => getAccessibilitySnapshot(serial, signal));
@@ -1622,6 +1650,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     console.log(
       `${context.stream.mode} ready: ${context.stream.meta.deviceName} • ${context.stream.meta.codecId} • ${context.stream.meta.width}×${context.stream.meta.height}`,
     );
+    stoppedEmulatorSerials.delete(context.serial);
     streamModes.set(context.serial, context.stream.mode);
     grpcImageModes.set(context.serial, grpcImageModeForContext(context));
     encoders.set(context.serial, encoderForContext(context));
@@ -1844,7 +1873,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       // CSRF / cross-origin guard: reject upgrades and state-changing requests
       // whose Origin does not match the host. Applied even without auth so the
       // control channel is never open to arbitrary cross-origin pages.
-      if (url.pathname === "/ws" || (req.method !== "GET" && req.method !== "HEAD")) {
+      if (
+        url.pathname === "/ws" ||
+        url.pathname === "/ws/microphone" ||
+        (req.method !== "GET" && req.method !== "HEAD")
+      ) {
         if (!originAllowed(req)) {
           return new Response(JSON.stringify({ ok: false, error: "forbidden origin" }), {
             status: 403,
@@ -2121,6 +2154,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           }
           const camera = requestedCamera === true;
           const launch = await launchEmulator({ avd: avd.trim(), camera });
+          stoppedEmulatorSerials.delete(launch.serial);
           if (camera && !(await cameraLaunchIsWired(launch, readWiring))) {
             throw new Error(
               `AVD "${avd.trim()}" is already running, so its camera source cannot be changed; ` +
@@ -2169,10 +2203,16 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           }
           if (!serial) throw new Error("serial or running avd is required");
           if (!isEmulatorSerial(serial)) throw new Error(`${serial} is not an emulator`);
+          stoppedEmulatorSerials.add(serial);
           if (serial === requestContext.serial) {
             await stopCurrentSession(requestContext, "current emulator stopped");
           }
-          await killEmulator(serial);
+          try {
+            await killEmulator(serial);
+          } catch (err) {
+            stoppedEmulatorSerials.delete(serial);
+            throw err;
+          }
           // A new boot can get the same serial. It must not record this emulator's audio.
           await micInjectors.delete(serial);
           sessions.assertPublished(requestContext);
@@ -2891,14 +2931,63 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       });
       if (cameraResponse) return cameraResponse;
 
+      const assertMicrophoneAvailable = async (
+        context: DeviceContext,
+        options: { requireOnline?: boolean } = {},
+      ): Promise<void> => {
+        const checkPublished = () => {
+          if (stopRequested) throw new SessionChangedError(context.generation, null);
+          // Video capture errors abort `context.signal` without changing the selected emulator,
+          // so check publication rather than video liveness.
+          sessions.assertPublished(context);
+          if (stoppedEmulatorSerials.has(context.serial)) {
+            throw new MicrophoneInputError(`emulator ${context.serial} is stopped`, 409);
+          }
+        };
+        checkPublished();
+        // When video capture is terminal, verify the emulator is still online before accepting a
+        // new socket or playback mutation so an externally closed emulator cannot queue audio.
+        // DELETE only clears local state, so allow it even while the emulator is offline.
+        if ((options.requireOnline ?? true) && context.signal.aborted) {
+          const devices = await listDevices();
+          checkPublished();
+          const online = devices.some(
+            (device) => device.serial === context.serial && device.state === "device",
+          );
+          if (!online) {
+            throw new MicrophoneInputError(`emulator ${context.serial} is not connected`, 409);
+          }
+        }
+      };
+
       const microphoneResponse = await handleMicrophoneRequest(req, url, {
         serial: requestContext.serial,
         injectors: micInjectors,
         operationId: micInjectors.beginOperation(),
-        beforeMutation: () => sessions.assertCurrent(requestContext),
+        beforeMutation: () =>
+          assertMicrophoneAvailable(requestContext, { requireOnline: req.method !== "DELETE" }),
         errorResponse: (err) => errorResponse(err, 500),
       });
       if (microphoneResponse) return microphoneResponse;
+
+      // The microphone outlives a stream session, so this socket does not need one to stream.
+      if (url.pathname === "/ws/microphone") {
+        let options: { sampleRate: number; label: string };
+        const operationId = micInjectors.beginOperation();
+        try {
+          options = parseMicSocketOptions(url.searchParams);
+          assertMicrophoneSupported(requestContext.serial);
+          await micInjectors.syncBoot(requestContext.serial);
+          await assertMicrophoneAvailable(requestContext);
+        } catch (err) {
+          return errorResponse(err);
+        }
+        const ok = srv.upgrade(req, {
+          data: { kind: "microphone", serial: requestContext.serial, operationId, ...options },
+        });
+        if (ok) return undefined as unknown as Response;
+        return new Response("upgrade failed", { status: 400 });
+      }
 
       if (url.pathname === "/ws") {
         if (requestContext.status !== "streaming") {
@@ -2917,6 +3006,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
         const ok = srv.upgrade(req, {
           data: {
+            kind: "stream",
             id: nextId++,
             frameMeta,
             video,
@@ -2934,8 +3024,30 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       return new Response("not found", { status: 404 });
     },
     websocket: {
-      maxPayloadLength: MAX_WS_MESSAGE_BYTES,
+      maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
       open(ws) {
+        if (ws.data.kind === "microphone") {
+          // The injectors are already disposed, and a new one would outlive the server.
+          if (stopRequested || stoppedEmulatorSerials.has(ws.data.serial)) {
+            ws.close(1001, "shutdown");
+            return;
+          }
+          const { serial, operationId, sampleRate, label } = ws.data;
+          if (!micInjectors.commitOperation(serial, operationId)) {
+            ws.close(
+              micInjectors.isOperationDisposed(serial, operationId) ? 1001 : 1000,
+              micInjectors.isOperationDisposed(serial, operationId) ? "shutdown" : "replaced",
+            );
+            return;
+          }
+          attachMicSocket(fromBunMicSocket(ws as ServerWebSocket<MicrophoneWsData>), {
+            injectors: micInjectors,
+            serial,
+            sampleRate,
+            label,
+          });
+          return;
+        }
         const context = ws.data.context;
         if (!sessions.isCurrent(context)) {
           sendJson(ws, {
@@ -2969,13 +3081,24 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
       },
       message(ws, raw) {
+        if (ws.data.kind === "microphone") {
+          const handlers = ws.data.handlers;
+          if (typeof raw === "string") handlers?.text?.(raw);
+          else handlers?.binary?.(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+          return;
+        }
         const context = ws.data.context;
         if (!sessions.isCurrent(context)) {
           ws.close(1012, "device session changed");
           return;
         }
-        if (typeof raw !== "string") return;
-        if (raw.length > MAX_WS_MESSAGE_BYTES) {
+        if (typeof raw !== "string") {
+          if (raw.byteLength > MAX_WS_MESSAGE_BYTES) {
+            ws.close(1009, "message too large");
+          }
+          return;
+        }
+        if (raw.length > MAX_WS_MESSAGE_BYTES || Buffer.byteLength(raw) > MAX_WS_MESSAGE_BYTES) {
           ws.close(1009, "message too large");
           return;
         }
@@ -3022,6 +3145,10 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
       },
       close(ws) {
+        if (ws.data.kind === "microphone") {
+          ws.data.handlers?.close?.();
+          return;
+        }
         if (ws.data.handle) {
           void ws.data.handle.touches.close().catch(() => {});
           ws.data.context.clients.delete(ws.data.handle);
@@ -3049,6 +3176,8 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
   const stop = (): Promise<void> => {
     if (stopTask) return stopTask;
     stopRequested = true;
+    // Before the listener stops, so a live microphone socket hears a `shutdown` first.
+    const micDisposal = micInjectors.disposeAll();
     server.stop(true);
     const context = sessions.current;
     const error = new UploadManagerError("closed", "server is stopping", {
@@ -3058,7 +3187,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     stopTask = Promise.all([
       sessions.close("server stopping"),
       uploads.close(error),
-      micInjectors.disposeAll(),
+      micDisposal,
     ]).then(() => {});
     return stopTask;
   };

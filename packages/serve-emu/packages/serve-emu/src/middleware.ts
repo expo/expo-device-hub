@@ -79,7 +79,22 @@ import {
   readCameraWiring,
 } from "./camera.ts";
 import { MicInjectors } from "./mic-injector.ts";
-import { handleMicrophoneRequest, isMicrophonePath, MicrophoneInputError } from "./microphone.ts";
+import {
+  assertMicrophoneSupported,
+  handleMicrophoneRequest,
+  isMicrophonePath,
+  MicrophoneInputError,
+} from "./microphone.ts";
+import {
+  attachMicSocket,
+  type EarlyMicMessage,
+  MAX_MIC_WS_FRAME_BYTES,
+  MAX_MIC_WS_TEXT_BYTES,
+  type MicSocket,
+  parseMicSocketOptions,
+  refuseMicSocket,
+} from "./mic-ws.ts";
+import { parseWsMicClientJson } from "./shared/websocket-contracts.ts";
 import {
   clearAppData,
   forceStopApp,
@@ -204,6 +219,15 @@ import {
 
 export { fromBunSocket, fromWsSocket } from "./stream-socket.ts";
 export type { StreamSocket, WsWebSocketLike } from "./stream-socket.ts";
+export {
+  decodeMicPcmFrame,
+  encodeMicPcmFrame,
+  fromBunMicSocket,
+  fromWsMicSocket,
+  MAX_MIC_WS_FRAME_BYTES,
+  MAX_MIC_WS_TEXT_BYTES,
+} from "./mic-ws.ts";
+export type { MicSocket, WsMicWebSocketLike } from "./mic-ws.ts";
 export { pickDevice } from "./adb.ts";
 export type { ScrcpySession } from "./scrcpy.ts";
 export type {
@@ -2674,6 +2698,37 @@ export function createRouter(
     return first.serial;
   };
 
+  // Microphone sockets must not guess between multiple connected devices when neither `?device=`
+  // nor a prior selection names one (packages/serve-emu/AGENTS.md device-selection rule).
+  const resolveMicrophoneSerial = async (requested?: string | null): Promise<string> => {
+    const discovered = await readOnlineDevices();
+    for (const serial of stoppingSerials) {
+      if (!discovered.some((device) => device.serial === serial)) {
+        stoppingSerials.delete(serial);
+      }
+    }
+    const online = discovered.filter((device) => !stoppingSerials.has(device.serial));
+    if (requested) {
+      if (!online.some((d) => d.serial === requested)) {
+        throw new Error(`device ${requested} is not connected`);
+      }
+      return requested;
+    }
+    if (selectedSerial && online.some((device) => device.serial === selectedSerial)) {
+      return selectedSerial;
+    }
+    if (online.length === 0) {
+      throw new Error("No booted Android device found. Start an emulator or attach a device.");
+    }
+    if (online.length > 1) {
+      throw new Error(
+        `Multiple Android devices are connected (${online.map((d) => d.serial).join(", ")}). Specify ?device=<serial>.`,
+      );
+    }
+    selectedSerial = online[0]!.serial;
+    return selectedSerial;
+  };
+
   const defaultStreamModeFor = (serial: string): StreamMode => {
     const configured = isEmulatorSerial(serial) ? defaults.streamMode : undefined;
     // @ref LLP 0031#integration — the capture default needs an agent; other emulators use gRPC
@@ -3692,6 +3747,132 @@ export function createRouter(
     app.attachWebSocket(socket, { frameMeta: opts.frameMeta, video: opts.video });
   };
 
+  // `/ws/microphone`. The injector lives as long as the emulator, not a stream session, so this
+  // never calls `ensure`: a client can stream audio while no video plays. With a token,
+  // `request` is the upgrade, and a socket without the token is closed, as `attachWebSocket` does.
+  const attachMicrophoneWebSocket = async (
+    socket: MicSocket,
+    opts: { serial?: string | null; request?: Request; sampleRate?: number; label?: string } = {},
+  ): Promise<void> => {
+    if (sessionToken && !(opts.request && upgradeHasSessionToken(opts.request, sessionToken))) {
+      socket.close(1008, "Unauthorized");
+      return;
+    }
+    if (opts.request && !isAllowedMutationOrigin(opts.request, defaults)) {
+      refuseMicSocket(
+        socket,
+        "Browser origin is not allowed to mutate serve-emu state",
+        1008,
+        "forbidden origin",
+      );
+      return;
+    }
+    if (stopped) {
+      refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
+      return;
+    }
+    const operationId = micInjectors.beginOperation();
+    // The client can go away or send frames while the serial resolves.
+    let closed = false;
+    let earlyStop = false;
+    let earlyBinaryCount = 0;
+    let earlyTextCount = 0;
+    const earlyMessages: EarlyMicMessage[] = [];
+    const MAX_EARLY_MIC_MESSAGES = 16;
+    socket.onClose(() => {
+      closed = true;
+    });
+    socket.onBinaryMessage((data) => {
+      if (closed || earlyStop) return;
+      if (data.byteLength > MAX_MIC_WS_FRAME_BYTES) {
+        closed = true;
+        try {
+          socket.close(1009, "message too large");
+        } catch {}
+        return;
+      }
+      if (earlyBinaryCount >= MAX_EARLY_MIC_MESSAGES) {
+        const oldestBinary = earlyMessages.findIndex((entry) => entry.kind === "binary");
+        if (oldestBinary >= 0) {
+          earlyMessages.splice(oldestBinary, 1);
+          earlyBinaryCount--;
+        }
+      }
+      earlyMessages.push({ kind: "binary", data });
+      earlyBinaryCount++;
+    });
+    socket.onTextMessage((text) => {
+      if (closed || earlyStop) return;
+      if (text.length > MAX_MIC_WS_TEXT_BYTES || Buffer.byteLength(text) > MAX_MIC_WS_TEXT_BYTES) {
+        closed = true;
+        try {
+          socket.close(1009, "message too large");
+        } catch {}
+        return;
+      }
+      let isStop = false;
+      try {
+        parseWsMicClientJson(text);
+        isStop = true;
+      } catch {}
+      if (isStop) {
+        // Acknowledge early stop immediately without taking ownership or replacing an active clip.
+        earlyStop = true;
+        closed = true;
+        try {
+          socket.close(1000, "stopped");
+        } catch {}
+        return;
+      }
+      if (earlyTextCount < MAX_EARLY_MIC_MESSAGES) {
+        earlyMessages.push({ kind: "text", text });
+        earlyTextCount++;
+      }
+    });
+    const url = opts.request ? new URL(opts.request.url) : null;
+    let serial: string;
+    let options: { sampleRate: number; label: string };
+    try {
+      // Explicit options win over the upgrade's query, and pass the same checks.
+      const params = new URLSearchParams(url?.search ?? "");
+      if (opts.sampleRate !== undefined) params.set("sampleRate", String(opts.sampleRate));
+      if (opts.label !== undefined) params.set("label", opts.label);
+      options = parseMicSocketOptions(params);
+    } catch (err) {
+      refuseMicSocket(socket, errMsg(err), 1008, "invalid microphone options");
+      return;
+    }
+    try {
+      serial = await resolveMicrophoneSerial(opts.serial ?? url?.searchParams.get("device"));
+    } catch (err) {
+      if (!closed) refuseMicSocket(socket, errMsg(err), 1008, "device unavailable");
+      return;
+    }
+    try {
+      assertMicrophoneSupported(serial);
+    } catch (err) {
+      if (!closed)
+        refuseMicSocket(socket, errMsg(err), 1008, "microphone needs an Android emulator");
+      return;
+    }
+    if (closed || earlyStop) return;
+    if (stopped || stoppingSerials.has(serial)) {
+      refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
+      return;
+    }
+    await micInjectors.syncBoot(serial);
+    if (closed || earlyStop) return;
+    if (!micInjectors.commitOperation(serial, operationId)) {
+      if (micInjectors.isOperationDisposed(serial, operationId)) {
+        refuseMicSocket(socket, `emulator ${serial} was disposed`, 1001, "shutdown");
+      } else {
+        refuseMicSocket(socket, "microphone connection was superseded", 1000, "replaced");
+      }
+      return;
+    }
+    attachMicSocket(socket, { injectors: micInjectors, serial, ...options, earlyMessages });
+  };
+
   const stopAll = (): Promise<void> => {
     if (stopAllTask) return stopAllTask;
     stopped = true;
@@ -3744,6 +3925,8 @@ export function createRouter(
     handleRequest,
     authorizeUpgrade,
     attachWebSocket,
+    attachMicrophoneWebSocket,
+    disposeMicrophone: (serial: string) => micInjectors.delete(serial),
     stopAll,
   };
 }
