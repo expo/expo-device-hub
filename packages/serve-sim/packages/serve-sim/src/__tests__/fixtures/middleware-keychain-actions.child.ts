@@ -62,7 +62,11 @@ function connection(
 const allowedOrigins = ["https://example.test"];
 
 test.each([
-  { scenario: "a preview bearer", options: { requirePreviewToken: true } },
+  {
+    scenario: "a cross-origin token-gated preview",
+    options: { requirePreviewToken: true, loopbackOnly: false, corsOrigins: allowedOrigins },
+    origin: "https://example.test",
+  },
   { scenario: "an ungated non-loopback listener", options: { loopbackOnly: false } },
   { scenario: "an insecure tunnel", options: { allowAnyHostWhenInsecure: true } },
   { scenario: "a shared preview", options: { shareUrl: "https://example.test/preview" } },
@@ -184,8 +188,9 @@ test("the first Controls action can disable Keychain on an opened standalone dev
 
 test.each([
   { name: "the first keychain action waits for middleware setup", failSetup: false },
+  { name: "a token-gated shared preview waits for Keychain setup", failSetup: false, hosted: true },
   { name: "failed middleware setup refuses the keychain action", failSetup: true },
-])("$name", async ({ failSetup }) => {
+])("$name", async ({ failSetup, hosted }) => {
   const state = useTempStateDir();
   let ready!: () => void;
   const setup = new Promise<void>((resolve) => {
@@ -205,8 +210,21 @@ test.each([
   );
   const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
   const set = spyOn(keychain, "setKeychainValues").mockResolvedValue({ applied: true, keys: [] });
-  const middleware = simMiddleware(OPTIONS);
-  const pending = connection(middleware)("keychain.set", { values: { token: "test-value" } });
+  const middleware = simMiddleware(
+    hosted
+      ? {
+          ...OPTIONS,
+          loopbackOnly: false,
+          requirePreviewToken: true,
+          shareUrl: "https://preview.test",
+        }
+      : OPTIONS,
+  );
+  const request = connection(
+    middleware,
+    hosted ? { host: "preview.test", origin: "https://preview.test" } : {},
+  );
+  const pending = request("keychain.set", { values: { token: "test-value" } });
   try {
     await Bun.sleep(0);
     expect(initialized).toHaveBeenCalledWith(UDID);

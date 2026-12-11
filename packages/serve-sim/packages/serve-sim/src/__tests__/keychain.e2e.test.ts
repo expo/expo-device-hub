@@ -200,11 +200,14 @@ describeOrSkip("keychain round trip", () => {
     simctl(["install", udid!, FIXTURE]);
     const port = await freePortAsync();
     // The built npm entry point must arm the real helper without a capability flag.
-    server = Bun.spawn(["node", CLI, "--single-device", udid!, "--port", String(port), "--quiet"], {
-      env: { ...process.env },
-      stdout: "inherit",
-      stderr: "inherit",
-    });
+    server = Bun.spawn(
+      ["node", CLI, "--single-device", udid!, "--port", String(port), "--require-token", "--quiet"],
+      {
+        env: { ...process.env },
+        stdout: "inherit",
+        stderr: "inherit",
+      },
+    );
     const deadline = Date.now() + 60_000;
     const stateFile = stateFileForDevice(udid!);
     while (server.exitCode === null && server.signalCode === null && Date.now() < deadline) {
