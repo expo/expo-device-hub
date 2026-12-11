@@ -51,6 +51,7 @@ export function parseAudioTapEvent(line: string): AudioTapEvent | null {
 }
 
 const KNOWN_ERROR_CODES = new Set<AudioTapFailureCode>([
+  "usage",
   "permission-required",
   "device-not-found",
   "tap-failed",
@@ -112,7 +113,9 @@ export class AudioTapProcess {
   private readonly reader = new PcmChunkReader();
   private lastError?: { code: string; message: string };
   private stopRequested = false;
+  private reported = false;
   private exited?: Promise<void>;
+  private pipeTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: AudioTapProcessOptions) {}
 
@@ -141,12 +144,11 @@ export class AudioTapProcess {
     }
     this.child = child;
     trackHelper(child);
-    let reported = false;
     let resolveExited!: () => void;
     this.exited = new Promise((resolve) => (resolveExited = resolve));
     const report = (exit: AudioTapExit) => {
-      if (reported) return;
-      reported = true;
+      if (this.reported) return;
+      this.reported = true;
       liveHelpers.delete(child);
       resolveExited();
       this.options.onExit(exit);
@@ -179,17 +181,19 @@ export class AudioTapProcess {
         signal: null,
       });
     });
-    let pipeTimer: ReturnType<typeof setTimeout> | undefined;
     child.once("exit", () => {
+      // A requested stop owns the escalation: its timeout sends SIGKILL to the whole group.
+      if (this.stopRequested) return;
       // "close" waits for the pipes, which a leftover child of the helper can hold open.
-      pipeTimer = setTimeout(() => {
+      this.pipeTimer = setTimeout(() => {
+        this.signal(child, "SIGKILL");
         child.stdout?.destroy();
         child.stderr?.destroy();
       }, 1_000);
-      pipeTimer.unref?.();
+      this.pipeTimer.unref?.();
     });
     child.once("close", (exitCode, signal) => {
-      clearTimeout(pipeTimer);
+      clearTimeout(this.pipeTimer);
       // Destroyed pipes skip "end", so read a last line without a newline here too.
       if (pending) this.handleLine(pending);
       pending = "";
@@ -229,7 +233,9 @@ export class AudioTapProcess {
     this.stopRequested = true;
     const child = this.child;
     if (!child || !this.exited) return;
-    if (child.exitCode === null && child.signalCode === null) this.signal(child, "SIGTERM");
+    clearTimeout(this.pipeTimer);
+    // Also after the leader exited: the rest of its group may still hold the pipes.
+    if (!this.reported) this.signal(child, "SIGTERM");
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = await Promise.race([
       this.exited.then(() => false),

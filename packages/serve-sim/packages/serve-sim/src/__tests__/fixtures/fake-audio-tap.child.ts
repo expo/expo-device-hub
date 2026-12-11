@@ -7,6 +7,8 @@
 // FAKE_AUDIO_TAP_PATTERN: `tone` (default) or `alternate`: 500 ms tone, 500 ms of zeros.
 // FAKE_AUDIO_TAP_STUBBORN=1: ignore SIGTERM, and start a child that holds stdout and stderr.
 // FAKE_AUDIO_TAP_UNTERMINATED: an error code to write without a newline, then exit with 5.
+// FAKE_AUDIO_TAP_STUBBORN_CHILD=1: exit on SIGTERM, but start a child that ignores SIGTERM and
+// holds stdout and stderr, like a launcher whose helper is slow to stop.
 // FAKE_AUDIO_TAP_NO_OUTPUT=1: write nothing to stdout, like a helper waiting on a permission prompt.
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
@@ -44,6 +46,12 @@ const unterminated = process.env.FAKE_AUDIO_TAP_UNTERMINATED;
 const stubborn = process.env.FAKE_AUDIO_TAP_STUBBORN === "1";
 if (stubborn) {
   const child = spawn("sleep", ["30"], { stdio: ["ignore", "inherit", "inherit"] });
+  log("grandchild", child.pid);
+}
+if (process.env.FAKE_AUDIO_TAP_STUBBORN_CHILD === "1") {
+  const child = spawn("sh", ["-c", 'trap "" TERM; exec sleep 30'], {
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   log("grandchild", child.pid);
 }
 if (unterminated) {

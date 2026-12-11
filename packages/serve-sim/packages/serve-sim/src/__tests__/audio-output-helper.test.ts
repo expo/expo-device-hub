@@ -145,7 +145,10 @@ function runFake(env: Record<string, string>, stopAfterMs?: number, stopTimeoutM
 
 describe("AudioTapProcess", () => {
   test("delivers whole 10 ms chunks and a clean stop on SIGTERM", async () => {
-    const run = runFake({}, 400);
+    const run = runFake({});
+    const enough = () => run.chunks.length > 10 && run.events.includes("processes");
+    expect(await pollUntil(enough, 5_000, 10)).toBe(true);
+    void run.tap.stop();
     const exit = await run.exited;
     expect(exit).toMatchObject({ failure: null });
     expect(run.chunks.length).toBeGreaterThan(10);
@@ -157,6 +160,13 @@ describe("AudioTapProcess", () => {
     const run = runFake({ FAKE_AUDIO_TAP_FAIL: "permission-required" });
     expect((await run.exited).failure).toEqual({ code: "permission-required", message: "fake" });
     expect((await run.exited).exitCode).toBe(3);
+  }, 10_000);
+
+  test("a usage error event wins over a generic exit code", async () => {
+    // The fake exits with 5 for a code it does not map, as a launcher might.
+    const run = runFake({ FAKE_AUDIO_TAP_FAIL: "usage" });
+    expect((await run.exited).failure).toEqual({ code: "usage", message: "fake" });
+    expect((await run.exited).exitCode).toBe(5);
   }, 10_000);
 
   test("maps an exit code without an event", async () => {
@@ -203,10 +213,13 @@ describe("AudioTapProcess", () => {
         command: process.execPath,
         args: [${JSON.stringify(FAKE_HELPER)}, "--udid", "UDID"],
         onChunks: () => {},
+        // The fake handles SIGTERM from the same tick in which it writes "ready".
+        onEvent: (event) => {
+          if (event.event === "ready") process.exit(0);
+        },
         onExit: () => {},
       });
       tap.start();
-      setTimeout(() => process.exit(0), 500);
     `;
     const host = spawn(process.execPath, ["-e", script], {
       env: { ...process.env, FAKE_AUDIO_TAP_LOG: log, FAKE_AUDIO_TAP_NO_OUTPUT: "1" },
@@ -230,6 +243,35 @@ describe("AudioTapProcess", () => {
     const run = runFake({ FAKE_AUDIO_TAP_UNTERMINATED: "device-not-found" });
     expect((await run.exited).failure).toEqual({ code: "device-not-found", message: "fake" });
   }, 10_000);
+
+  test("a helper that exits on SIGTERM cannot end the stop before its group is killed", async () => {
+    const log = join(mkdtempSync(join(tmpdir(), "audio-tap-")), "log.ndjson");
+    // Longer than the 1 s pipe timer that follows an exit.
+    const run = runFake(
+      { FAKE_AUDIO_TAP_STUBBORN_CHILD: "1", FAKE_AUDIO_TAP_LOG: log },
+      undefined,
+      2_000,
+    );
+    const grandchild = async () =>
+      existsSync(log) && readFileSync(log, "utf8").includes('"grandchild"');
+    expect(await pollUntil(grandchild, 5_000, 20)).toBe(true);
+    const pid = readFileSync(log, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { event: string; pid: number })
+      .find((entry) => entry.event === "grandchild")!.pid;
+    await run.tap.stop();
+    expect((await run.exited).failure).toBeNull();
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(await pollUntil(() => !alive(), 2_000, 20)).toBe(true);
+  }, 15_000);
 
   test("kills the helper's process group when SIGTERM is not enough", async () => {
     const log = join(mkdtempSync(join(tmpdir(), "audio-tap-")), "log.ndjson");
