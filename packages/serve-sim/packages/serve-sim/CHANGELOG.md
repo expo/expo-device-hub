@@ -1,5 +1,13 @@
 # @expo/serve-sim
 
+## 0.15.1
+
+### Patch Changes
+
+- d8e9e30: Show Duo playback recovery in a translucent card so the 3D preview remains visible.
+  Start playback on both Duo screens with one click so the card stays dismissed when unfolding.
+- 57b206b: Show a Start live view button when Safari blocks autoplay, including in Low Power Mode. Starting playback no longer sends a touch to the Simulator.
+
 ## 0.15.0
 
 ### Minor Changes

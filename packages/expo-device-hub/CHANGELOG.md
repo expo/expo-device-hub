@@ -1,5 +1,20 @@
 # expo-device-hub
 
+## 0.28.0
+
+### Minor Changes
+
+- eca3c19: Android screenshots take an optional `{"automation": true}` JSON body, as iOS screenshots do. An automated capture returns the same image and metadata but does not save a session artifact. `GET /api/screenshot` on serve-emu lists the supported options, so a client can check for automation before its first capture.
+
+### Patch Changes
+
+- 76c4037: Several Hubs can now stream and record the same emulator through the emulator capture agent. The agent (protocol 4) gives each consumer its own encoder and settings, up to four consumers for each emulator (hello reports `maxConsumers`), and still copies each frame once for all of them. No consumer replaces another. When every slot is in use, the agent refuses the new consumer: that Hub streams with gRPC, and its recording takes the stream's packets instead of failing.
+- 90062b6: Add an opt-in Linux NVIDIA capture agent with CUDA frame copies and transforms and NVENC encoding, sharing the existing streaming and independent recording protocol. Enable it with `EXPO_EMULATOR_CAPTURE_BACKEND=nvidia npx expo-device-hub --experimental-emulator-capture`.
+- 12f6d6d: Show Duo playback recovery in a translucent card so the 3D preview remains visible.
+- c19fd74: Expose WebRTC playback state and an immediate resume action so consumers can present recovery before the first frame. Device Hub shows recovery above flat and Duo previews when autoplay is blocked, without sending device input.
+
+  Consumers that render `DeviceScreen` directly must use `usePlaybackRecovery(client)` and present recovery outside hidden or inert media wrappers. `DeviceScreen` does not render playback notices.
+
 ## 0.27.0
 
 ### Minor Changes
