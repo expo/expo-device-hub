@@ -277,9 +277,11 @@ export function createLibopusProbe(
       signal,
       lane: "background",
     });
-    if (result.error || result.timedOut || result.status === null) return false;
+    // `ffmpeg -encoders` exits 0 when it runs. Any other exit (a loader error, or a wrapper
+    // script before ffmpeg is installed) is a probe that failed to run.
+    if (result.error || result.timedOut || result.status !== 0) return false;
     // A line such as " A....D libopus    libopus Opus (codec opus)".
-    const available = result.status === 0 && /^\s*A\S*\s+libopus\s/m.test(result.stdout);
+    const available = /^\s*A\S*\s+libopus\s/m.test(result.stdout);
     answers.set(binary, available);
     return available;
   };

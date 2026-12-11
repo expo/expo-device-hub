@@ -100,16 +100,21 @@ describe("createLibopusProbe", () => {
   });
 
   test("does not cache a probe that failed to run", async () => {
+    // No exit status (a signal), then a non-zero exit (a loader error), then a good run.
     let runs = 0;
     const probe = createLibopusProbe({
       resolveBinary: () => "ffmpeg-test",
       runExec: async () => {
         runs++;
-        return runs === 1 ? execResult("", null) : execResult(" A....D libopus  libopus\n");
+        if (runs === 1) return execResult("", null);
+        if (runs === 2) return execResult(" A....D libopus  libopus\n", 127);
+        return execResult(" A....D libopus  libopus\n");
       },
     });
     expect(await probe()).toBe(false);
+    expect(await probe()).toBe(false);
     expect(await probe()).toBe(true);
+    expect(runs).toBe(3);
   });
 });
 
