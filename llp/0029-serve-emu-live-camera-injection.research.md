@@ -5,7 +5,7 @@
 **Systems:** ServeEmu, Hub, AndroidUtils, CI
 **Author:** Claude Opus 5.5 and Gemini 4 Neon (spike, cross-checks, and CI probe), directed by Eric Dauenhauer
 **Date:** 2026-12-07
-**Revised:** 2026-12-08 (Linux CI probe and CPU benchmark results; clearer cost tables; moved into the corpus with LLP 0030, Claude Code)
+**Revised:** 2026-12-11 (`CameraWatcher` DEX helper benchmarks and rejected DEX alternatives, Gemini 4 Neon); 2026-12-08 (Linux CI probe and CPU benchmark results; clearer cost tables; moved into the corpus with LLP 0030, Claude Code)
 **Related:** LLP 0008, LLP 0030; LLP 0020 (iOS camera decision) and LLP 0026 (device audio input) are on unmerged branches
 
 > File paths such as `src/…` are relative to `packages/serve-emu/packages/serve-emu`, unless the text gives a path from the repository root.
@@ -132,6 +132,42 @@ All rules are `[observed]`.
 - `adb shell dumpsys media.camera` works in every mode. Its `Active Camera Clients` list shows Camera ID 10 or 11 and the package name. The list changes within 1–7 ms of the CameraService log line. One call takes about 20 ms. Polling at 1 Hz costs about 2 % of one core in adb client processes and nothing measurable in qemu. [observed]
 - When an app changes from one camera to the other, the old and new clients change in the same second. The poll saw no empty state between them. [observed]
 - gRPC `CameraNotification` fires only for 3D scenes (`mesh3d`, `image360`). It does not fire for `imagefile:`, `videofile:`, or `webcam:`. Do not use it. [observed]
+
+### CameraWatcher DEX benchmark
+
+Tested on 2026-12-11 on macOS Apple Silicon, Android Emulator 37.3.10.0 (`-gpu host -camera-back environment -camera-front environment`), on both a non-root Play Store `user`/`release-keys` AVD (`Medium_Phone_API_37.0`, `android-37.0; google_apis_playstore; arm64-v8a`) and a `userdebug`/`dev-keys` AVD (`Mic_Root_API_37`, `android-37.0; google_apis; arm64-v8a`). All results below are `[observed]`.
+
+#### What worked (`CameraWatch` DEX prototype: 11,496 bytes, `javac --release 8` + `d8 --min-api 26`)
+
+- **Startup:** guest initialization took 15–26 ms; host `adb shell` spawn to `ready` NDJSON line took 111.8 ms (Play Store `user`) and 121.7 ms (`userdebug`).
+- **Cross-app `AvailabilityCallback` on non-root Play Store `user`:** bootstrapped via `ActivityThread.systemMain().getSystemContext()` as shell UID 2000 with zero root and zero extra permissions; received instant `onCameraUnavailable` / `onCameraAvailable` events for other apps (`com.android.camera2`, UID 10167). Mid-session attach emitted current camera availability before `ready`. Front↔back switching (`"10"` → `"11"`) arrived with 0 ms gap. 16/16 open/close cycles were detected across both AVDs (100%).
+- **Open/close detection lag (1 Hz `dumpsys` vs DEX, 8 cycles each):**
+  - `dumpsys media.camera` single-call latency (20 calls): 21.3 ms mean / 31.8 ms p95 (Play Store `user`); 19.8 ms mean / 21.8 ms p95 (`userdebug`).
+  - Baseline 1 Hz `dumpsys` open lag over DEX: **+527.7 ms mean** (p50 +570.7, p95 +944.1) on Play Store `user`; **+485.6 ms mean** (p50 +602.7, p95 +912.3) on `userdebug`.
+  - Baseline 1 Hz `dumpsys` close lag over DEX: **+348.8 ms mean** (p50 +449.6, p95 +662.8) on Play Store `user`; **+360.6 ms mean** on `userdebug`.
+- **End-to-end first live frame latency** (camera opens → `inUse: true` → `VirtualSceneService/reloadEnvironment` succeeds, 6 trials, Play Store `user`):
+  - Baseline (1 Hz `dumpsys`): **487.1 ms mean / 557.0 ms p50 / 900.1 ms p95** (RPC 4.3 ms mean).
+  - Prototype (`CameraWatch` DEX): **3.1 ms mean / 3.1 ms p50 / 3.3 ms p95** (RPC 3.0 ms mean) — **~157× faster mean / ~273× faster p95**.
+- **`SensorManager` (`TYPE_ACCELEROMETER`) + `DisplayManager.DisplayListener`:** worked as shell UID 2000 on non-root Play Store `user`; fired **357–373 ms ahead of `DisplayManager` UI rotation** and detected all 4 quadrants (`0/1/2/3`) even when auto-rotate was locked (`accelerometer_rotation = 0`).
+- **`CameraCharacteristics` introspection:** 7–15 ms at startup; returned `id`, `facing`, `sensorOrientation` (`90`), `activeArray` (`1280×960`), `fpsRanges` (`[[2,15],[15,15],[2,30],[30,30]]`), supported sizes, `physicalIds`, and `displayMode` (`1080×2400` / `320×640`).
+
+#### Steady-state CPU and FPS (15 s windows after 3 s warm-up, Play Store `user`, 1280×960 JPEG)
+
+| State                                              | Reloads/s (fails) | `qemu` CPU | Delta vs floor | Host sender | Guest notes                                                |
+| -------------------------------------------------- | ----------------- | ---------- | -------------- | ----------- | ---------------------------------------------------------- |
+| Idle floor (no poll, 0 fps)                        | 0                 | 5.1%       | —              | 0.18%       | `cameraserver 0% / adbd 0.07% / system_server 0.39%`       |
+| Idle + 1 Hz `dumpsys` (`media.camera` + `display`) | 0                 | 7.2%       | +2.1%          | 0.70%       | `cameraserver 0.13% / adbd 0.13% / system_server 0.73%`    |
+| Idle + `CameraWatch` DEX (4 Hz accel)              | 0                 | 5.7%       | +0.6% (−71%)   | 0.22%       | `CameraWatch 0.20%`                                        |
+| Idle + `CameraWatch` DEX (no sensor)               | 0                 | 5.5%       | +0.4% (−81%)   | 0.21%       | `CameraWatch 0.00%`                                        |
+| Idle + ungated 15 fps reloads                      | 14.83 (0)         | 13.1%      | +8.0%          | 3.88%       | RPC 5.3 / 6.3 ms                                           |
+| Active camera + still image                        | 0                 | 32.5%      | —              | 0.14%       | —                                                          |
+| Active camera + 15 fps + 1 Hz `dumpsys`            | 14.90 (0)         | 38.2%      | —              | —           | RPC 3.8 / 4.8 ms; guest system 1.98%                       |
+| Active camera + 15 fps + `CameraWatch` DEX (4 Hz)  | 14.89 (0)         | 36.6%      | −1.6% vs poll  | —           | RPC 4.0 / 4.9 ms; guest system 1.26% (`CameraWatch 0.07%`) |
+
+#### Rejected DEX alternatives
+
+- **Camera2 pipeline priming from `app_process`:** rejected by Android `AppOps` on both Play Store `user` and `userdebug` (both `getSystemContext()` and `createPackageContext("com.android.shell", 0)`): `Cannot startOperation: non-application UID 2000` / `Error starting camera streaming ops: -1` → `ERROR_CAMERA_DEVICE (4)` + forced `cameraserver` process trace dump. Also unnecessary: cold-boot open already yielded a valid placeholder frame (no black/green frame) in 158–277 ms.
+- **Frame transport / injection from DEX:** blocked by exclusive Camera2 ownership (`CAMERA_IN_USE (4): Higher-priority client using camera`), Binder/HAL isolation, and host-loopback gRPC. Host `reloadEnvironment` already sustains 14.9 fps at 3.8–4.0 ms mean RPC with +4.1% `qemu` CPU over static preview.
 
 ## Framing in apps
 
