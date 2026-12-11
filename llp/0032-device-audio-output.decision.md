@@ -1,0 +1,150 @@
+# LLP 0032: Device audio output: host process tap on iOS, gRPC streamAudio on Android
+
+**Type:** Decision
+**Status:** Draft
+**Systems:** ServeSim, ServeEmu, HubClient, CI
+**Author:** Eric Dauenhauer (with Claude Code)
+**Date:** 2026-12-11
+**Revised:** 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
+**Related:** LLP 0002, LLP 0007, LLP 0026
+
+> File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
+
+## Summary
+
+A viewer hears the sound that a hosted device plays. The sound goes to the browser on the WebRTC connection that already carries the video. The browser always starts muted.
+
+- **iOS Simulator: a Core Audio process tap on the host.** A helper program, `SimAudioTap`, taps the processes of one simulator and sends PCM to serve-sim. serve-sim encodes it as Opus on the WebRTC peer connection.
+- **Android emulator: gRPC `EmulatorController.streamAudio`.** serve-emu reads the emulator's own output stream, encodes it as Opus, and sends it on the WebRTC peer connection.
+- **Both platforms send the same audio:** app audio, system sounds, web content, and screen reader speech.
+
+This changes [LLP 0002](0002-serve-sim-webrtc-architecture.explainer.md) Decision 1 ("WebRTC carries video only").
+
+## Context
+
+- **Request.** A viewer turned on VoiceOver in a hosted simulator and saw the focus box, but heard no speech (ENG-26528). Viewers also cannot hear app sound, web audio, or system sounds on either platform.
+- **Today, nothing sends device audio.** serve-sim's WebRTC carries video only (LLP 0002). serve-emu runs scrcpy with `audio=false`. Each browser `<video>` element is `muted`.
+- **Device Hub keeps `-no-audio`.** Device Hub starts emulators with `-no-audio` [observed: `packages/@expo/hub-android-utils/src/emulator.ts`]. LLP 0026 keeps the flag for microphone input. This decision keeps it too: with the flag, the host plays no sound, and gRPC `streamAudio` still works.
+
+### Where iOS Simulator audio plays
+
+Spike on iOS 27.2, 2026-12-08 to 2026-12-10 [observed: spike tone app and `log stream`]:
+
+| Source                                                    | Process that plays it    |
+| --------------------------------------------------------- | ------------------------ |
+| App `AVAudioPlayer`, `AVSpeechSynthesizer`                | The app                  |
+| `AudioServicesPlaySystemSound`, also when an app calls it | `systemsoundserver-simd` |
+| Safari, and `WKWebView` inside an app                     | `com.apple.WebKit.GPU`   |
+| VoiceOver speech                                          | `vot`                    |
+
+### Android spike results
+
+Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [observed: spike capture scripts]:
+
+- gRPC `streamAudio` gave 48 kHz stereo 16-bit PCM. It captured app media, system clicks, Chrome Web Audio, and Chrome `<audio>` at full level. It worked with `-no-audio`, and the Mac played nothing.
+- Chrome audio needs a working GPU process. Headless (`-no-window`) Chrome failed. With a window and `-gpu host`, it worked.
+- node-datachannel 0.33.4 sent Opus RTP with `Audio.addOpusCodec` and a generic `RtpPacketizer` (loopback test).
+
+## Options considered
+
+### iOS
+
+| Option                                                | App audio  | System sounds                    | Web audio  | VoiceOver  | Needs a macOS permission |
+| ----------------------------------------------------- | ---------- | -------------------------------- | ---------- | ---------- | ------------------------ |
+| **A: host process tap (chosen)**                      | Yes        | Yes                              | Yes        | Yes        | Yes                      |
+| B: in-process tap (extend `SimMicInjector` to output) | Yes        | Only with the all-process insert | No         | Not tested | No                       |
+| C: virtual output device                              | Not tested | Not tested                       | Not tested | Not tested | Needs root and a driver  |
+
+- **Option B misses web audio.** `com.apple.WebKit.GPU` never loads a `DYLD_INSERT_LIBRARIES` insert, so an in-process tap cannot hear Safari or any `WKWebView` [observed: 2026-12-08, the spike dylib's log in WebKit.GPU was empty].
+- **Option C changes the host.** One host `SimAudioProcessorService` serves every simulator [observed: 2026-12-08, process list], so a host device would mix all simulators. LLP 0026 rejected a host driver for the same reasons.
+- **Option A keeps simulators apart.** A tap of one simulator's processes heard nothing from a second simulator that played a different tone at the same time [observed: 2026-12-08, two-simulator spike].
+
+### Android
+
+| Option                                 | System sounds | Level                                         | Works with `-no-audio` |
+| -------------------------------------- | ------------- | --------------------------------------------- | ---------------------- |
+| **gRPC `streamAudio` (chosen)**        | Yes           | Full                                          | Yes                    |
+| scrcpy `audio=true`, `playback` source | No            | Full                                          | Not tested             |
+| scrcpy `audio=true`, `output` source   | Yes           | 33 dB lower, and it takes the audio from gRPC | Not tested             |
+
+## Decision
+
+### iOS capture with a host process tap
+
+1. **One tap for each simulator.** `SimAudioTap` builds a `CATapDescription` with a stereo mixdown of the HAL process objects whose PID descends from the simulator's `launchd_sim`. It reads the tap through a private aggregate device.
+2. **Follow process changes.** Processes start and stop during a session. The helper updates the tap's process list when `kAudioHardwarePropertyProcessObjectList` changes, and also checks every 250 ms. The spike used only the 250 ms check, and the start of a short sound can fall in the gap [inferred].
+3. **Never tap other simulators or the host.** A process that does not descend from this simulator's `launchd_sim` is never in the list. A test plays two tones in two simulators and checks that each tap hears only its own.
+4. **PCM to serve-sim.** The helper sends 48 kHz, 2-channel, 32-bit float PCM in 10 ms frames. The IPC is the helper's choice, but it must drop old frames when serve-sim reads slowly, and it must never block the tap's IOProc.
+5. **A tone source for tests.** `SimAudioTap --source tone --frequency <Hz>` sends a sine wave with the same format and timing, without a tap and without the macOS permission.
+
+### iOS capture permission
+
+1. **The tap needs "System Audio Recording Only"** (`kTCCServiceAudioCapture`). The first IOProc call blocks until the user answers the prompt [observed: 2026-12-08].
+2. **The helper owns the permission.** At start, the helper starts itself again with `responsibility_spawnattrs_setdisclaim`, the same as `turtle-tcc-fda` (`infra/vm-images/tcc-fda` in turtle-v2). macOS then asks about the helper, not about the terminal or Node [observed: 2026-12-10, the prompt named the spike helper].
+3. **A launcher for EAS.** serve-sim takes an optional launcher path (option name chosen by the serve-sim layer). When it is set, serve-sim starts the helper through that launcher. The plan for EAS is a launcher approved by hand in the base image. The image work is outside this repository.
+4. **Never hang.** If the IOProc does not start in 5 s, the helper stops and reports `permission-required`. serve-sim reports audio as unavailable for that device, and video continues.
+5. **Grant scope is not fully known.** After approval, a second run and a rebuilt binary at the same path needed no new prompt [observed: 2026-12-10]. A different path, a restart, and which TCC database stores the grant were not tested.
+
+### iOS audio track
+
+1. **In `WebRTCPublisher`.** serve-sim adds one audio track to each peer connection whose offer has an audio m-line. The same source feeds every peer of a simulator.
+2. **Never use host audio devices.** The audio device module of the `LKRTCPeerConnectionFactory` must not open the Mac's microphone or speakers, and must not cause a macOS microphone prompt. A test must prove this.
+
+### Android capture with gRPC streamAudio
+
+1. **One stream for each emulator.** serve-emu reads `streamAudio` on its existing authenticated gRPC connection. It does not use the `-grpc` insecure port.
+2. **Keep `-no-audio`.** Do not change the emulator start flags for audio output.
+3. **Check the EAS Linux image.** The spike ran on macOS only. The serve-emu layer must show `streamAudio` working on the EAS Linux image with `-no-audio`.
+
+### Android audio track
+
+1. **In `src/webrtc-publisher.ts`.** serve-emu adds a send-only Opus track (`Audio.addOpusCodec`) to each peer connection whose offer has an audio m-line. It encodes the PCM to Opus on the host. The encoder must work on macOS hosts and on the EAS Linux image.
+
+### Negotiation
+
+1. **The browser always offers audio.** It adds `addTransceiver("audio", { direction: "recvonly" })` after the video transceiver, so the video m-line stays first.
+2. **The server decides.** A server that sends audio for the device answers the audio m-line `sendonly`, with an `a=ssrc:` line for the audio track. A new server that does not send audio (audio turned off, permission missing) answers the audio m-line `inactive` or rejected (port 0). Video must work in every case.
+3. **Old serve-emu answers `sendonly` with no audio.** serve-emu before this change answers the audio m-line `sendonly` on a non-zero port, with no `a=ssrc:` line, and sends no audio RTP. Chrome then fires `ontrack` with an audio track that stays muted. node-datachannel reciprocates every `recvonly` m-line on `setRemoteDescription`, and `track.close()` does not change the answer [observed: 2026-12-11, `src/webrtc-publisher.ts` on `main` with headless Chrome]. So a new serve-emu must set the audio m-line to `inactive` or port 0 itself when it does not send audio.
+4. **Old servers.** The browser layers must show that serve-sim and serve-emu from `main` before this change still send video when the offer has an audio m-line, and that the audio control stays hidden.
+5. **Audio state.** The browser shows the audio control only when all of these are true:
+   - The answer's audio m-line has a non-zero port, direction `sendonly` or `sendrecv`, and an `a=ssrc:` line.
+   - An audio track arrived.
+   - The track has received RTP (its first `unmute` event).
+
+   The control hides again when the peer restarts or closes. The last check also hides the control when a server accepts audio but then cannot capture, for example when the iOS permission is missing.
+
+6. **Send audio packets without gaps.** While capture runs, a server sends Opus packets continuously, also during silence. It does not use Opus DTX. The browser needs packets for check 5 and for the "device is playing sound" sign.
+
+### Browser playback
+
+1. **Always start muted.** A new preview never plays device sound before the viewer acts. This holds even when the device is playing sound.
+2. **Obvious controls.** While audio is available, a mute button and a volume slider are visible on the device view. While muted and the device plays sound, the view shows that the device is playing sound.
+3. **Unmute only from a viewer action.** The click on the mute button starts playback in that gesture, so browser autoplay rules allow it.
+4. **Remember volume, not mute.** The browser remembers the volume level for each browser. Mute always starts on.
+5. **No audio control without WebRTC.** MJPEG and H.264 previews carry no audio, so the control is hidden.
+6. **Where the UI lives.** Device Hub shows the control in `@expo/hub-client` for iOS and Android. The serve-sim standalone preview has its own control. The serve-emu standalone preview gets no audio UI.
+
+### Capture lifetime
+
+1. **Capture only while someone listens.** A server starts capture for a device when the first peer that accepted audio connects. It stops capture after the last such peer closes.
+2. **Muted viewers still count.** A muted viewer keeps capture running, so the "device is playing sound" sign works.
+
+## Testing
+
+Each layer adds unit tests and at least one end-to-end test:
+
+- **iOS tap helper.** A real simulator plays a tone, and the helper captures that frequency. A second simulator's tone is not captured. These tests need the macOS permission, so they run locally and are skipped on CI with a stated reason until an approved launcher is in the CI image.
+- **iOS and Android audio tracks.** A real server, and a node-datachannel test peer that receives the Opus RTP. ffmpeg decodes it, and the test checks the frequency. iOS uses the tone source, so it runs on CI.
+- **Browser controls.** Component tests cover muted start, the volume slider, unmute from a click, the hidden control without WebRTC, and the negotiation with servers that do not send audio. Each PR documents a manual test in Chrome, Safari, and Firefox.
+
+## Out of scope
+
+- Audio in recordings and session artifacts.
+- Audio in the serve-emu standalone preview.
+- Audio for MJPEG and H.264 previews.
+
+## Open questions
+
+- Can an approved launcher in the EAS macOS base image hold "System Audio Recording Only" through image cloning, and does the grant follow the path or the code signature?
+- Does the 250 ms check plus the change listener catch the start of every short sound?
+- What is the end-to-end audio delay on each platform, and does it stay in sync with the video?
