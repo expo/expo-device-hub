@@ -5,7 +5,7 @@ import { parseLogTimestampUs } from "./log-timestamp";
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const USER_APP_CONTAINER_RE = /\/containers\/bundle\/application\/[^/]+\/[^/]+\.app\//i;
 // Per-500ms-bucket min/max timestamps (~1 hour retention at 2 buckets/sec).
-// Never fabricates timestamps, and guarantees exact coverage/eviction queries for windows >= 500ms.
+// Never fabricates timestamps; exact coverage/eviction queries assume maxGapMs >= 500ms (crash runtime uses 10s).
 const BUCKET_US = 500_000;
 const MAX_BUCKETS = 7_200;
 const MAX_STOPPED_RANGES = 256;
@@ -18,10 +18,12 @@ interface ParsedLogMeta {
 }
 
 class TimestampBuckets {
-  private readonly buckets = new Map<number, { min: number; max: number }>();
+  private readonly buckets = new Map<string, { min: number; max: number }>();
+  private expiredMinUs: number | null = null;
+  private expiredMaxUs: number | null = null;
 
-  record(us: number): void {
-    const key = Math.floor(us / BUCKET_US);
+  record(us: number, partition = ""): void {
+    const key = `${partition}:${Math.floor(us / BUCKET_US)}`;
     const existing = this.buckets.get(key);
     if (existing) {
       if (us < existing.min) existing.min = us;
@@ -30,8 +32,17 @@ class TimestampBuckets {
     }
     this.buckets.set(key, { min: us, max: us });
     if (this.buckets.size > MAX_BUCKETS) {
-      const oldest = this.buckets.keys().next().value;
-      if (oldest !== undefined) this.buckets.delete(oldest);
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        const dropped = this.buckets.get(oldestKey)!;
+        this.buckets.delete(oldestKey);
+        if (this.expiredMinUs === null || dropped.min < this.expiredMinUs) {
+          this.expiredMinUs = dropped.min;
+        }
+        if (this.expiredMaxUs === null || dropped.max > this.expiredMaxUs) {
+          this.expiredMaxUs = dropped.max;
+        }
+      }
     }
   }
 
@@ -46,6 +57,9 @@ class TimestampBuckets {
   }
 
   hasInRange(startUs: number, endUs: number): boolean {
+    if (this.expiredMinUs !== null && this.expiredMinUs <= endUs && this.expiredMaxUs! >= startUs) {
+      return true;
+    }
     for (const bucket of this.buckets.values()) {
       if (bucket.min <= endUs && bucket.max >= startUs) return true;
     }
@@ -72,12 +86,16 @@ function parseLogMeta(raw: string): ParsedLogMeta | null {
   }
 }
 
+export function isUserAppImagePath(path: string | null | undefined): boolean {
+  return path != null && USER_APP_CONTAINER_RE.test(path);
+}
+
 function isUserAppMeta(meta: ParsedLogMeta | null): boolean {
   // Like metrics-sampler's parseUserAppRows, classify by the emitting executable's
   // app container. Unlike metrics, do not narrow to the currently foreground PID:
   // background/terminated processes still have useful records in the replay ring.
   // simctl already scopes this source to one device; paths may be device-relative.
-  return meta?.processImagePath != null && USER_APP_CONTAINER_RE.test(meta.processImagePath);
+  return isUserAppImagePath(meta?.processImagePath);
 }
 
 const LINE_BUFFER_LIMIT = 1024 * 1024;
@@ -136,7 +154,9 @@ export class DeviceLogBuffer {
   private readonly observed = new TimestampBuckets();
   private readonly evicted = new TimestampBuckets();
   private earliestSeenUs: number | null = null;
-  private hasStarted = false;
+  private firstStartedAtUs: number | null = null;
+  private streamGeneration = 0;
+  private sessionStartUs = 0;
   private stoppedRanges: { startUs: number; endUs: number | null }[] = [];
   private stopped = false;
   private readonly batchListeners = new Set<(lines: readonly LogLine[]) => void>();
@@ -187,7 +207,7 @@ export class DeviceLogBuffer {
 
   stop(): void {
     this.stopped = true;
-    if (this.hasStarted) this.markStopped();
+    if (this.firstStartedAtUs !== null) this.markStopped();
     this.clearIdle();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -283,7 +303,11 @@ export class DeviceLogBuffer {
             ? this.earliestSeenUs
             : Math.min(this.earliestSeenUs, oldestRetainedBeforeUs);
       const startedAfterWindow =
-        maxGapUs !== undefined && (earliestUs === null || earliestUs > windowStartUs);
+        maxGapUs !== undefined &&
+        (this.firstStartedAtUs === null ||
+          this.firstStartedAtUs > windowStartUs ||
+          earliestUs === null ||
+          earliestUs > windowStartUs);
       const windowLost =
         startedAfterWindow ||
         this.evicted.hasInRange(windowStartUs, cutoffUs) ||
@@ -346,7 +370,9 @@ export class DeviceLogBuffer {
       return;
     }
     this.child = child;
-    this.hasStarted = true;
+    this.streamGeneration += 1;
+    this.sessionStartUs = this.deps.now() * 1_000;
+    if (this.firstStartedAtUs === null) this.firstStartedAtUs = this.sessionStartUs;
     this.closeStoppedRange();
     this.decoder = new StringDecoder("utf8");
     this.partial = "";
@@ -407,7 +433,8 @@ export class DeviceLogBuffer {
           const meta = parseLogMeta(raw);
           if (meta) {
             const seenUs = meta.timestampUs ?? this.deps.now() * 1_000;
-            this.observed.record(seenUs);
+            const partition = `${this.streamGeneration}:${seenUs < this.sessionStartUs ? 0 : 1}`;
+            this.observed.record(seenUs, partition);
             this.recordEarliestSeen(seenUs);
           }
           if (isUserAppMeta(meta)) batch.push(this.append(raw));

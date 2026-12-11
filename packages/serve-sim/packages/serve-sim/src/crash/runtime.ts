@@ -5,8 +5,15 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { isSimulatorAppCrash, parseCrashReport, parseIpsHeader, type CrashReport } from "./report";
 import {
+  isSimulatorAppCrash,
+  parseCrashReport,
+  parseIpsHeader,
+  parseIpsProcPath,
+  type CrashReport,
+} from "./report";
+import {
+  isUserAppImagePath,
   logBufferCache,
   logLineTimestampUs,
   POLL_IDLE_MS,
@@ -176,6 +183,7 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
 
   const logTailFor = (
     report: Pick<CrashReport, "deviceUdid" | "capturedAt" | "capturedAtMs" | "procName" | "pid">,
+    procPath: string | null,
   ): { logTail: string[]; logTailSource: LogTailSource } => {
     const none = { logTail: [], logTailSource: "none" as const };
     if (!report.deviceUdid || report.capturedAtMs === null || !report.procName) return none;
@@ -188,7 +196,9 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
       maxBytes: LOG_TAIL_MAX_BYTES,
       maxGapMs: MAX_TAIL_GAP_MS,
     };
-    const userAppsBuffer = logBuffers.peek(report.deviceUdid, "user-apps");
+    const userAppsBuffer = isUserAppImagePath(procPath)
+      ? logBuffers.peek(report.deviceUdid, "user-apps")
+      : null;
     const allBuffer = logBuffers.peek(report.deviceUdid, "all");
     const userApps = userAppsBuffer ? userAppsBuffer.tailBefore(query) : null;
     const all = allBuffer && allBuffer !== userAppsBuffer ? allBuffer.tailBefore(query) : null;
@@ -236,7 +246,7 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
     }
     claim.udid = report.deviceUdid;
 
-    const tail = logTailFor(report);
+    const tail = logTailFor(report, parseIpsProcPath(raw));
     storeFor(report.deviceUdid).record(report, path, tail.logTail, tail.logTailSource);
   };
 
