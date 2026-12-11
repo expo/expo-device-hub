@@ -501,10 +501,14 @@ static OSStatus InputProc(void *ref, AudioUnitRenderActionFlags *flags,
 static OSStatus SilenceProc(__unused void *ref, AudioUnitRenderActionFlags *flags,
                             __unused const AudioTimeStamp *ts, __unused UInt32 bus,
                             __unused UInt32 frames, AudioBufferList *io) {
-  for (UInt32 i = 0; i < io->mNumberBuffers; i++) {
-    memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
+  if (io != NULL) {
+    for (UInt32 i = 0; i < io->mNumberBuffers; i++) {
+      if (io->mBuffers[i].mData != NULL && io->mBuffers[i].mDataByteSize > 0) {
+        memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
+      }
+    }
   }
-  *flags |= kAudioUnitRenderAction_OutputIsSilence;
+  if (flags != NULL) *flags |= kAudioUnitRenderAction_OutputIsSilence;
   return noErr;
 }
 
