@@ -55,6 +55,7 @@
     "src/capabilities/camera/media.ts",
     "src/capabilities/runtime/assets.ts",
     "src/capabilities/mic/helper.ts",
+    "src/mic-frames.ts",
     "src/process-utils.ts",
     "src/connect-to-fetch.ts",
     "src/middleware.ts",
