@@ -28,6 +28,11 @@ class FakeClock implements EmulatorAudioClock {
     this.#timers.delete(handle as number);
   }
 
+  /** Timers that have not run yet. */
+  get pending(): number {
+    return this.#timers.size;
+  }
+
   /** Moves time forward without running timers, as a blocked event loop does. */
   jump(ms: number): void {
     this.#now += ms;
@@ -357,6 +362,62 @@ describe("EmulatorAudioCapture", () => {
     expect(encoders.last.frames.length).toBeLessThan(15);
   });
 
+  test("drops a stall's queued PCM past the drift bound, in either order", async () => {
+    for (const tickFirst of [true, false]) {
+      const { clock, streams, encoders, capture } = setup();
+      capture.subscribe(() => {});
+      clock.jump(5_000);
+      if (tickFirst) await clock.advance(0);
+      const before = encoders.last.frames.length;
+      // 4.2 s of PCM that queued during the stall arrives at once.
+      streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 210) });
+      await clock.advance(0);
+      const burst = encoders.last.frames.length - before;
+      const silent = capture.snapshot().silentFrames;
+      for (let step = 0; step < 10; step++) {
+        streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES) });
+        await clock.advance(20);
+      }
+      // At most the drift bound (20 frames, 400 ms) goes out at once, and the late tick adds no
+      // silence between the frames of sound.
+      expect(burst).toBeLessThanOrEqual(21);
+      expect(capture.snapshot().droppedFrames).toBeGreaterThanOrEqual(189);
+      expect(capture.snapshot().silentFrames).toBe(silent);
+      capture.close();
+    }
+  });
+
+  test("a listener that stops capture during a silent tick leaves no timer", async () => {
+    const { clock, encoders, capture } = setup();
+    const unsubscribe = capture.subscribe(() => unsubscribe());
+    await clock.advance(20);
+    expect(encoders.last.frames).toHaveLength(1);
+    expect(clock.pending).toBe(0);
+    expect(capture.running).toBe(false);
+  });
+
+  test("a listener that stops and starts capture during a packet leaves one clock", async () => {
+    const { clock, encoders, capture } = setup();
+    let restarted = false;
+    let unsubscribe = () => {};
+    const listener = () => {
+      if (restarted) return;
+      restarted = true;
+      unsubscribe();
+      unsubscribe = capture.subscribe(listener);
+    };
+    unsubscribe = capture.subscribe(listener);
+    await clock.advance(20);
+    expect(restarted).toBe(true);
+    expect(encoders.instances).toHaveLength(2);
+    // One tick timer only, and none after the last listener goes.
+    expect(clock.pending).toBe(1);
+    await clock.advance(200);
+    expect(encoders.last.frames).toHaveLength(10);
+    unsubscribe();
+    expect(clock.pending).toBe(0);
+  });
+
   test("an empty packet does not keep capture out of its idle state", async () => {
     const { clock, streams, encoders, capture } = setup();
     capture.subscribe(() => {});
@@ -375,22 +436,26 @@ describe("EmulatorAudioCapture", () => {
     test(`goes idle without a gap or a burst after the emulator ${name} the host clock`, async () => {
       const { clock, streams, encoders, capture } = setup();
       capture.subscribe(() => {});
-      // 40 ticks at 1.5 or 0.5 frames per tick: about 20 frames of drift.
-      for (let step = 0; step < 40; step++) {
+      // 40 packets at 1.5 or 0.5 frames per tick: about 20 frames of drift.
+      for (let step = 0; step < 39; step++) {
         streams.last.send({ audio: pcm(3, bytesPerTick) });
         await clock.advance(20);
       }
+      streams.last.send({ audio: pcm(3, bytesPerTick) });
+      // Count from the tick right after the last packet.
       const counts: number[] = [];
-      for (let step = 0; step < 12; step++) {
+      for (let step = 0; step < 13; step++) {
         const before = encoders.last.frames.length;
         await clock.advance(20);
         counts.push(encoders.last.frames.length - before);
       }
-      // At most one tick without a packet while the idle detection waits, never more than the
-      // idle-detection time (4 frames) at once, then one frame each tick.
-      expect(counts.join(",")).not.toContain("0,0");
+      // The idle detection (60 ms) waits at most two ticks without a packet. Then capture fills
+      // what the encoded time trails the clock by, at most 4 frames at once (none when it
+      // leads, because the stream is already ahead), then one frame each tick.
+      expect(counts.join(",")).not.toContain("0,0,0");
       expect(Math.max(...counts)).toBeLessThanOrEqual(4);
-      expect(counts.slice(3)).toEqual(Array(9).fill(1));
+      expect(counts.slice(3)).toEqual(Array(10).fill(1));
+      expect(counts.slice(0, 3)).toEqual(name === "leads" ? [0, 0, 1] : [0, 1, 4]);
     });
   }
 

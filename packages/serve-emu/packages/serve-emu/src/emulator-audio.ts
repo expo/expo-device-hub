@@ -158,7 +158,9 @@ export class PcmQueue {
  * While the emulator sends PCM, capture encodes each complete 20 ms frame when it arrives. While
  * the emulator sends nothing (the device is silent, the call reconnects, or the emulator
  * restarts), a 20 ms clock encodes silence. So listeners get a packet every 20 ms while capture
- * runs, and the packet count stays within {@link MAX_DRIFT_FRAMES} of the host clock.
+ * runs. While the emulator sends PCM, the encoded time stays within {@link MAX_DRIFT_FRAMES} of
+ * the host clock; when it goes idle or after a stall, the clock starts again from the encoded
+ * time.
  */
 export class EmulatorAudioCapture {
   readonly serial: string;
@@ -353,14 +355,27 @@ export class EmulatorAudioCapture {
     return Math.floor((now - this.#clockStartMs) / OPUS_FRAME_MS);
   }
 
+  /**
+   * After a stall (for example, the host slept), skips the lost time instead of catching up.
+   * Both the tick and arriving PCM check, so the result does not depend on which runs first.
+   */
+  #skipStall(now: number): void {
+    if (this.#clockFrames(now) - this.#frames > MAX_CATCH_UP_FRAMES) {
+      this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
+    }
+  }
+
   #receivePcm(audio: Buffer): void {
     // An empty packet is not sound: it must not keep capture out of its idle state.
     if (!audio.length) return;
+    const abort = this.#abort;
     const now = this.#clock.now();
+    this.#skipStall(now);
     this.#lastPcmAtMs = now;
     this.#idle = false;
     this.#queue.push(audio);
-    while (this.#queue.bytes >= OPUS_FRAME_BYTES) {
+    // A listener can stop capture while it gets a packet (an encoder may deliver at once).
+    while (this.#queue.bytes >= OPUS_FRAME_BYTES && this.#abort === abort) {
       const frame = this.#queue.take(OPUS_FRAME_BYTES);
       if (this.#frames - this.#clockFrames(now) >= MAX_DRIFT_FRAMES) {
         // The emulator ran ahead of the host clock by MAX_DRIFT_FRAMES: drop one frame.
@@ -379,20 +394,18 @@ export class EmulatorAudioCapture {
 
   #tick(): void {
     this.#tickTimer = null;
-    if (!this.#abort) return;
+    const abort = this.#abort;
+    if (!abort) return;
     const now = this.#clock.now();
+    this.#skipStall(now);
     let behind = this.#clockFrames(now) - this.#frames;
-    if (behind > MAX_CATCH_UP_FRAMES) {
-      // The process stalled (for example, the host slept), idle or not. Skip the lost time.
-      this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
-      behind = 1;
-    }
     if (now - this.#lastPcmAtMs >= IDLE_AFTER_MS) {
       if (!this.#idle) {
-        // The emulator just went idle. Continue from the encoded time, which may lead or trail
-        // the host clock by up to MAX_DRIFT_FRAMES: fill only the idle-detection time, and
-        // count the clock from here. Snapping back to the host clock would leave a gap or send
-        // a burst of up to 400 ms.
+        // The emulator just went idle. The encoded time may lead or trail the host clock by up
+        // to MAX_DRIFT_FRAMES. Fill what the encoded time trails the clock by, but at least one
+        // frame and at most the idle-detection time (MAX_IDLE_FILL_FRAMES), then count the
+        // clock from the encoded time. Snapping to the host clock would leave a gap or send a
+        // burst of up to 400 ms.
         this.#idle = true;
         behind = Math.min(Math.max(behind, 1), MAX_IDLE_FILL_FRAMES);
         this.#clockStartMs = now - (this.#frames + behind) * OPUS_FRAME_MS;
@@ -402,7 +415,7 @@ export class EmulatorAudioCapture {
         this.#encode(this.#queue.take(OPUS_FRAME_BYTES));
         behind--;
       }
-      for (; behind > 0; behind--) {
+      for (; behind > 0 && this.#abort === abort; behind--) {
         this.#silentFrames++;
         this.#encode(Buffer.alloc(OPUS_FRAME_BYTES));
       }
@@ -411,7 +424,9 @@ export class EmulatorAudioCapture {
       this.#silentFrames++;
       this.#encode(Buffer.alloc(OPUS_FRAME_BYTES));
     }
-    this.#scheduleTick();
+    // A listener stopped capture during a packet, or stopped and started it again: that run
+    // has its own timer.
+    if (this.#abort === abort) this.#scheduleTick();
   }
 
   #encode(frame: Buffer): void {
