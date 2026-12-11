@@ -134,6 +134,40 @@ describe("getForegroundApp", () => {
     expect(commands.slice(0, 2)).toEqual(["dumpsys window", "dumpsys activity activities"]);
   });
 
+  test.each(["com.google.android.permissioncontroller", "com.android.permissioncontroller"])(
+    "reports the requesting app under a %s permission prompt",
+    async (controller) => {
+      const prompt = `${controller}/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity`;
+      const runExec = (async (_command, args) => {
+        switch (shellCommand(args)) {
+          case "dumpsys window":
+            return textResult(`mCurrentFocus=Window{42 u0 ${prompt}}`);
+          case "dumpsys activity activities":
+            return textResult(
+              [
+                `    topResumedActivity=ActivityRecord{cafe u0 ${prompt} t8}`,
+                `    * Hist  #1: ActivityRecord{cafe u0 ${prompt} t8}`,
+                "      resultTo=ActivityRecord{abc u0 com.example.app/.MainActivity t8} resultWho=@android:requestPermissions: resultCode=1",
+                "    * Hist  #0: ActivityRecord{abc u0 com.example.app/.MainActivity t8}",
+              ].join("\n"),
+            );
+          case "dumpsys package com.example.app":
+            return textResult("versionCode=42 minSdk=23\nversionName=1.2.3");
+          case "pidof com.example.app":
+            return textResult("123");
+          default:
+            throw new Error(`unexpected command: ${shellCommand(args)}`);
+        }
+      }) as typeof execText;
+
+      expect(await getForegroundApp("emulator-5554", runExec)).toMatchObject({
+        packageName: "com.example.app",
+        activity: "com.example.app.MainActivity",
+        pid: 123,
+      });
+    },
+  );
+
   test("returns an empty snapshot when neither window nor activity dumps identify an app", async () => {
     const commands: string[] = [];
     const runExec = (async (_command, args) => {
