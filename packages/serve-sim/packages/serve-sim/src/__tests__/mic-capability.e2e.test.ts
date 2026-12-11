@@ -33,9 +33,9 @@ const TONE_DB = -9.0;
 const RECORDER = ["-mode", "recorder", "-format", "aac", "-rate", "44100"];
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(CLI) && existsSync(FIXTURE);
-const scratch = mkdtempSync(join(tmpdir(), "serve-sim-mic-lifecycle-"));
+let scratch = "";
 // The loader env, helper socket, and shm name are per simulator: pin a free device.
-const stateDir = useTempStateDir();
+let stateDir: ReturnType<typeof useTempStateDir> | undefined;
 requireE2E("mic lifecycle", ready);
 
 function simctl(args: string[]): string {
@@ -79,9 +79,9 @@ function tone(hz: number): string {
   writeFileSync(path, wav);
   return path;
 }
-// Whole cycles in 2 s, so a looped file has no seam.
-const wav1000 = tone(1000);
-const wav660 = tone(660);
+// Whole cycles in 2 s, so a looped file has no seam. Populated in beforeAll when ready.
+let wav1000 = "";
+let wav660 = "";
 
 /** Two-segment 44.1 kHz mono WAV for verifying frame-0 trigger and pause/resume position. */
 function twoTone(firstHz: number, firstSec: number, secondHz: number, secondSec: number): string {
@@ -114,7 +114,7 @@ function twoTone(firstHz: number, firstSec: number, secondHz: number, secondSec:
   writeFileSync(path, wav);
   return path;
 }
-const wavTwoTone = twoTone(1000, 1.8, 500, 3.0);
+let wavTwoTone = "";
 
 // get_app_container blocks for ~0.5s, so look each container up once.
 const containers = new Map<string, string>();
@@ -231,6 +231,11 @@ let springboard = "";
 
 beforeAll(async () => {
   if (!ready) return;
+  scratch = mkdtempSync(join(tmpdir(), "serve-sim-mic-lifecycle-"));
+  stateDir = useTempStateDir();
+  wav1000 = tone(1000);
+  wav660 = tone(660);
+  wavTwoTone = twoTone(1000, 1.8, 500, 3.0);
   cli(["disable"]);
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
@@ -279,8 +284,8 @@ afterAll(() => {
       expect(readInsert(udid!)).toBe("");
     }
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
-    stateDir.restore();
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+    stateDir?.restore();
   }
 }, 120_000);
 
@@ -310,8 +315,11 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         await releaseCapabilityOwnership(udid!, "mic", process.pid);
       } finally {
         clearRegisteredCapabilities();
-        cli(["disable"]);
-        terminate(APP);
+        try {
+          cli(["disable"]);
+        } finally {
+          terminate(APP);
+        }
       }
     }
   }, 90_000);
@@ -325,8 +333,11 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       expectTone(await record(APP, ["-mode", "engine", "-seconds", "2.5"]), 1000);
       expectHealthyHooks(APP);
     } finally {
-      cli(["disable"]);
-      terminate(APP);
+      try {
+        cli(["disable"]);
+      } finally {
+        terminate(APP);
+      }
     }
   }, 90_000);
 
@@ -335,10 +346,10 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
     try {
       expect(await applyDefaultCapabilities(udid!, null)).toContain("mic");
       cli(["enable", "--file", wav1000, "--loop"]);
-      // Each change lands during a 4.5 s buffer run that is not checked, leaving room on CI
-      // for `mic enable` (which checks launchd env) and the injector's 250 ms ring-remap tick.
+      // Each change lands during an 8 s buffer run that is not checked, leaving headroom on CI
+      // for cold `node dist/serve-sim.js` + `simctl` + `waitFor(appCount >= 1)` and ring remap.
       // Checked runs: 1 at 1000 Hz, 3 at 660 Hz, 5 silent, 7 at 1000 Hz again.
-      const pid = launch(APP, [...RECORDER, "-seconds", "4.5", "-repeat", "7"]);
+      const pid = launch(APP, [...RECORDER, "-seconds", "8.0", "-repeat", "7"]);
       const started = (run: number) =>
         lines(APP).some((line) => line.kind === "start" && line.values.run === String(run));
       const change = async (after: number, args: string[], afterChange?: () => Promise<void>) => {
@@ -366,7 +377,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
           () => "expected running app to re-attach to the new mic helper ring",
         );
       });
-      await waitForDone(APP, pid, 60_000);
+      await waitForDone(APP, pid, 90_000);
 
       const runs = results(APP);
       expect(runs).toHaveLength(7);
@@ -386,11 +397,14 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         await releaseCapabilityOwnership(udid!, "mic", process.pid);
       } finally {
         clearRegisteredCapabilities();
-        cli(["disable"]);
-        terminate(APP);
+        try {
+          cli(["disable"]);
+        } finally {
+          terminate(APP);
+        }
       }
     }
-  }, 120_000);
+  }, 150_000);
 
   test("two apps that record at once both get the whole feed", async () => {
     try {
@@ -412,9 +426,12 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       expect(status.hookHealthError).toBeUndefined();
       expect(springboardPid()).toBe(springboard);
     } finally {
-      cli(["disable"]);
-      terminate(APP);
-      terminate(SECOND_APP);
+      try {
+        cli(["disable"]);
+      } finally {
+        terminate(APP);
+        terminate(SECOND_APP);
+      }
     }
   }, 90_000);
 
@@ -475,8 +492,11 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         () => "expected mic play to advance writeFrame",
       );
     } finally {
-      cli(["disable"]);
-      terminate(APP);
+      try {
+        cli(["disable"]);
+      } finally {
+        terminate(APP);
+      }
     }
   }, 90_000);
 
@@ -497,8 +517,11 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       expect((await readMicStatus(udid!)).source).toBe("silence");
       expectSilence(await record(APP, [...RECORDER, "-seconds", "2.0"]));
     } finally {
-      cli(["disable"]);
-      terminate(APP);
+      try {
+        cli(["disable"]);
+      } finally {
+        terminate(APP);
+      }
     }
   }, 90_000);
 });
