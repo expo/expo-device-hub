@@ -41,7 +41,9 @@ describe.skipIf(!udid)("WebRTC audio track", () => {
   };
 
   beforeAll(async () => {
-    probe = buildAudioProbe(mkdtempSync(join(tmpdir(), "serve-sim-audio-track-")));
+    // Under the run's state folder, which e2e.sh removes after the run.
+    const parent = process.env.SERVE_SIM_STATE_DIR ?? tmpdir();
+    probe = buildAudioProbe(mkdtempSync(join(parent, "audio-track-")));
     capture = new NativeCapture(udid!, DEFAULT_STREAM_ENCODER_SETTINGS);
     await capture.start();
     unsubscribe = await capture.subscribeAudioPeers((count) => peerCounts.push(count));

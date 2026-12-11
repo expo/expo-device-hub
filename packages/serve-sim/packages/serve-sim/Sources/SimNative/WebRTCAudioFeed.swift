@@ -15,8 +15,14 @@ final class WebRTCAudioFeed: @unchecked Sendable {
     /// The device of the live publisher. A new publisher gets a new device.
     private var device: SSPushAudioDevice?
     private var peers = 0
-    private var peerObservers: [UInt64: @Sendable (Int) -> Void] = [:]
+    private struct PeerObserver {
+        let notify: @Sendable (Int) -> Void
+        let detach: @Sendable () async -> Void
+    }
+
+    private var peerObservers: [UInt64: PeerObserver] = [:]
     private var nextObserverID: UInt64 = 0
+    private var observersClosed = false
     private var pushedFrames: UInt64 = 0
     private var droppedFrames: UInt64 = 0
 
@@ -87,28 +93,37 @@ final class WebRTCAudioFeed: @unchecked Sendable {
     }
 
     /// Called with the current count now and on every change.
-    /// Calls `observer` with the count now and on each change. Observers run under the feed's
+    /// Calls `notify` with the count now and on each change. Observers run under the feed's
     /// lock, so counts reach them in order. They must not call back into the feed.
-    func addPeerObserver(_ observer: @escaping @Sendable (Int) -> Void) -> UInt64 {
+    /// Nil after `closePeerObservers()`: a stopped capture reports nothing more.
+    func addPeerObserver(
+        _ notify: @escaping @Sendable (Int) -> Void,
+        onDetach detach: @escaping @Sendable () async -> Void = {}
+    ) -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
+        guard !observersClosed else { return nil }
         nextObserverID &+= 1
-        peerObservers[nextObserverID] = observer
-        observer(peers)
+        peerObservers[nextObserverID] = PeerObserver(notify: notify, detach: detach)
+        notify(peers)
         return nextObserverID
     }
 
+    /// The caller ends its own delivery.
     func removePeerObserver(_ id: UInt64) {
         lock.lock()
         peerObservers[id] = nil
         lock.unlock()
     }
 
-    /// A stopped capture reports nothing more.
-    func removeAllPeerObservers() {
+    /// Removes every observer and waits for each one's delivery to end.
+    func closePeerObservers() async {
         lock.lock()
+        observersClosed = true
+        let observers = Array(peerObservers.values)
         peerObservers.removeAll()
         lock.unlock()
+        for observer in observers { await observer.detach() }
     }
 
     func reportPeers(_ count: Int) {
@@ -118,7 +133,7 @@ final class WebRTCAudioFeed: @unchecked Sendable {
             return
         }
         peers = count
-        for observer in peerObservers.values { observer(count) }
+        for observer in peerObservers.values { observer.notify(count) }
         lock.unlock()
     }
 
