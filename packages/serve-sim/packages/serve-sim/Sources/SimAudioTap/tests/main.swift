@@ -1,0 +1,246 @@
+// Host tests for the parts of serve-sim-audio-tap that need no simulator and no
+// macOS permission. run.sh compiles them with every source file except main.swift.
+import Darwin
+import Foundation
+
+// A closed pipe must return EPIPE to the writer, not stop the test run.
+signal(SIGPIPE, SIG_IGN)
+var failures = 0
+func check(_ condition: @autoclosure () -> Bool, _ name: String, line: Int = #line) {
+  if condition() {
+    print("ok   \(name)")
+  } else {
+    failures += 1
+    print("FAIL \(name) (line \(line))")
+  }
+}
+
+let udid = "2A7F27FD-2859-4016-9819-7AA5BA773844"
+
+// MARK: Options
+
+check(
+  parseOptions(["--udid", udid]) == .success(Options(udid: udid)),
+  "defaults: tap, 440 Hz, disclaim")
+check(
+  parseOptions(["--udid", udid.lowercased(), "--source", "tone", "--frequency", "1000.5", "--no-disclaim"])
+    == .success(Options(udid: udid, source: .tone, frequency: 1000.5, disclaim: false)),
+  "every flag, and the UDID in upper case")
+for (arguments, name) in [
+  ([], "no --udid"),
+  (["--udid"], "--udid without a value"),
+  (["--udid", "booted"], "a UDID that is not a UUID"),
+  (["--udid", udid, "--source", "mic"], "an unknown source"),
+  (["--udid", udid, "--frequency", "0"], "frequency 0"),
+  (["--udid", udid, "--frequency", "20001"], "frequency above 20 kHz"),
+  (["--udid", udid, "--frequency", "nan"], "frequency NaN"),
+  (["--udid", udid, "--frequency", "abc"], "frequency that is not a number"),
+  (["--udid", udid, "--verbose"], "an unknown flag"),
+] {
+  if case .failure = parseOptions(arguments) { check(true, "usage error: \(name)") } else {
+    check(false, "usage error: \(name)")
+  }
+}
+
+// MARK: Events
+
+check(Event.ready.jsonLine == #"{"event":"ready"}"#, "ready event")
+check(
+  Event.processes(["SpringBoard", "a\"b"]).jsonLine
+    == #"{"event":"processes","names":["SpringBoard","a\"b"]}"#,
+  "processes event escapes quotes")
+check(
+  Event.error(.permissionRequired, "line\none\u{1}").jsonLine
+    == #"{"event":"error","code":"permission-required","message":"line\none\u0001"}"#,
+  "error event escapes control characters")
+for event in [Event.ready, .processes(["é", "\\"]), .error(.tapFailed, "x")] {
+  let parsed = try? JSONSerialization.jsonObject(with: Data(event.jsonLine.utf8))
+  check(parsed is [String: Any], "valid JSON: \(event.jsonLine)")
+}
+
+// MARK: AudioRing
+
+func readAll(_ ring: AudioRing, maxBacklog: Int = 1_000, keep: Int = 500) -> ([Float], UInt64) {
+  let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 8_192)
+  defer { buffer.deallocate() }
+  var samples: [Float] = []
+  var dropped: UInt64 = 0
+  while true {
+    let result = ring.read(into: buffer, maxFrames: 4_096, maxBacklog: maxBacklog, keep: keep)
+    dropped += result.dropped
+    if result.frames == 0 { return (samples, dropped) }
+    samples += UnsafeBufferPointer(start: buffer, count: result.frames * 2)
+  }
+}
+
+do {
+  let ring = AudioRing(capacityFrames: 1_024)
+  let stereo: [Float] = [1, -1, 2, -2, 3, -3]
+  ring.write(interleaved: stereo, frames: 3, channels: 2)
+  let (out, dropped) = readAll(ring)
+  check(out == stereo && dropped == 0, "ring returns stereo frames in order")
+
+  let mono: [Float] = [5, 6]
+  ring.write(interleaved: mono, frames: 2, channels: 1)
+  check(readAll(ring).0 == [5, 5, 6, 6], "ring copies mono to both channels")
+
+  let quad: [Float] = [1, 2, 3, 4, 5, 6, 7, 8]
+  ring.write(interleaved: quad, frames: 2, channels: 4)
+  check(readAll(ring).0 == [1, 2, 5, 6], "ring keeps the first two of four channels")
+
+  let left: [Float] = [1, 2]
+  let right: [Float] = [-1, -2]
+  ring.write(left: left, right: right, frames: 2)
+  check(readAll(ring).0 == [1, -1, 2, -2], "ring interleaves one buffer per channel")
+}
+
+do {
+  // The reader fell behind by more than the backlog limit: only the newest `keep` frames remain.
+  let ring = AudioRing(capacityFrames: 1_024)
+  let frames = (0..<800).flatMap { [Float($0), Float($0)] }
+  ring.write(interleaved: frames, frames: 800, channels: 2)
+  let (out, dropped) = readAll(ring, maxBacklog: 600, keep: 300)
+  check(dropped == 500, "ring reports the dropped frames")
+  check(out.first == 500 && out.last == 799 && out.count == 600, "ring drops the oldest frames, not the newest")
+}
+
+do {
+  // The producer lapped the reader: never return frames it wrote over.
+  let ring = AudioRing(capacityFrames: 1_024)
+  let frames = (0..<3_000).flatMap { [Float($0), Float($0)] }
+  ring.write(interleaved: frames, frames: 3_000, channels: 2)
+  let (out, _) = readAll(ring, maxBacklog: 1_000, keep: 500)
+  check(out.first == 2_500 && out.last == 2_999, "ring after a lap returns only the newest frames")
+}
+
+// MARK: ChunkBuffer
+
+do {
+  var chunks = ChunkBuffer()
+  chunks.append([Float](repeating: 1, count: 1_000 * 2))
+  let first = chunks.takeChunks()
+  check(first.count == 2 && first.allSatisfy { $0.count == 960 }, "two whole 480-frame chunks from 1,000 frames")
+  chunks.append([Float](repeating: 2, count: 440 * 2))
+  let second = chunks.takeChunks()
+  check(second.count == 1 && second[0].prefix(80) == ArraySlice(repeating: 1, count: 80), "the remainder leads the next chunk")
+  check(chunks.samples.isEmpty, "no frames left over")
+}
+
+// MARK: SineOscillator and Resampler
+
+func zeroCrossingFrequency(_ left: [Float], rate: Double) -> Double {
+  var crossings = 0
+  for index in 1..<left.count where (left[index] >= 0) != (left[index - 1] >= 0) { crossings += 1 }
+  return Double(crossings) / 2 / (Double(left.count) / rate)
+}
+
+do {
+  var oscillator = SineOscillator(frequency: 1_000)
+  var samples: [Float] = []
+  let chunk = UnsafeMutablePointer<Float>.allocate(capacity: 960)
+  for _ in 0..<100 {
+    oscillator.fill(chunk, frames: 480)
+    samples += UnsafeBufferPointer(start: chunk, count: 960)
+  }
+  chunk.deallocate()
+  let left = stride(from: 0, to: samples.count, by: 2).map { samples[$0] }
+  let jumps = (1..<left.count).map { abs(left[$0] - left[$0 - 1]) }.max() ?? 1
+  check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 2, "tone is 1,000 Hz")
+  // A 1 kHz sine at amplitude 0.25 moves at most 0.033 per sample at 48 kHz; a phase break moves more.
+  check(jumps < 0.04, "tone phase is continuous across chunks")
+  check(samples.allSatisfy { abs($0) <= 0.25 }, "tone stays at amplitude 0.25")
+}
+
+do {
+  guard let resampler = Resampler(inputRate: 44_100) else {
+    check(false, "resampler for 44.1 kHz")
+    exit(1)
+  }
+  var output: [Float] = []
+  let chunkFrames = 441
+  let input = UnsafeMutablePointer<Float>.allocate(capacity: chunkFrames * 2)
+  var phase = 0.0
+  for _ in 0..<100 {  // 1 s at 44.1 kHz in 10 ms chunks
+    for frame in 0..<chunkFrames {
+      let value = Float(0.25 * sin(phase))
+      input[frame * 2] = value
+      input[frame * 2 + 1] = value
+      phase += 2 * .pi * 1_000 / 44_100
+    }
+    resampler.process(input, frames: chunkFrames, appendingTo: &output)
+  }
+  input.deallocate()
+  let frames = output.count / 2
+  check(abs(frames - 48_000) < 256, "resampler turns 1 s at 44.1 kHz into about 48,000 frames (\(frames))")
+  let left = stride(from: 2_000, to: output.count, by: 2).map { output[$0] }
+  check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 5, "resampler keeps the 1,000 Hz pitch")
+}
+
+// MARK: FrameWriter
+
+/// Reads everything currently in a non-blocking pipe.
+func drain(_ fd: Int32) -> Int {
+  var total = 0
+  var buffer = [UInt8](repeating: 0, count: 65_536)
+  while true {
+    let count = read(fd, &buffer, buffer.count)
+    if count <= 0 { return total }
+    total += count
+  }
+}
+
+do {
+  var fds: [Int32] = [0, 0]
+  _ = pipe(&fds)
+  _ = fcntl(fds[0], F_SETFL, O_NONBLOCK)
+  let ring = AudioRing(capacityFrames: 65_536)
+  var readyCount = 0
+  let writer = FrameWriter(
+    ring: ring, inputRate: 48_000, fd: fds[1], onFirstAudio: { readyCount += 1 }, onClosed: {})!
+  writer.start()
+  usleep(100_000)
+  check(drain(fds[0]) == 0, "writer writes nothing before the first audio")
+
+  // 25 ms of audio, then the producer stops: the writer keeps real-time pace with silence.
+  let audio = [Float](repeating: 0.5, count: 1_200 * 2)
+  ring.write(interleaved: audio, frames: 1_200, channels: 2)
+  writer.notify()
+  // Drain often: 0.5 s of output is larger than the pipe's 64 KB buffer.
+  let begin = DispatchTime.now().uptimeNanoseconds
+  var bytes = 0
+  for _ in 0..<25 {
+    usleep(20_000)
+    bytes += drain(fds[0])
+  }
+  let elapsedChunks = Int((DispatchTime.now().uptimeNanoseconds - begin) / 10_000_000)
+  check(bytes % OutputFormat.bytesPerChunk == 0, "writer writes whole 3,840-byte chunks (\(bytes))")
+  let chunks = bytes / OutputFormat.bytesPerChunk
+  // 2 chunks of audio, then one silent chunk for each 10 ms that passed.
+  check(
+    abs(chunks - 2 - elapsedChunks) <= 6,
+    "a stalled producer gets silence at 10 ms per chunk (\(chunks) chunks, \(elapsedChunks) expected)")
+  check(readyCount == 1, "first audio is reported once")
+  check(writer.stop(), "writer stops")
+
+  close(fds[0])
+  close(fds[1])
+}
+
+do {
+  var fds: [Int32] = [0, 0]
+  _ = pipe(&fds)
+  close(fds[0])
+  let ring = AudioRing(capacityFrames: 65_536)
+  let closed = DispatchSemaphore(value: 0)
+  let writer = FrameWriter(
+    ring: ring, inputRate: 48_000, fd: fds[1], onFirstAudio: {}, onClosed: { closed.signal() })!
+  writer.start()
+  let audio = [Float](repeating: 0.5, count: 480 * 2)
+  ring.write(interleaved: audio, frames: 480, channels: 2)
+  writer.notify()
+  check(closed.wait(timeout: .now() + 2) == .success, "a closed stdout ends the writer")
+  close(fds[1])
+}
+
+print(failures == 0 ? "all passed" : "\(failures) failed")
+exit(failures == 0 ? 0 : 1)

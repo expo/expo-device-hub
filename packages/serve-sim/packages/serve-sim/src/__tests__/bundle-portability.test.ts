@@ -39,6 +39,7 @@ const ARM64_MACH_O_ARTIFACTS = [
   "dist/simpb/libSimPasteboardReader.dylib",
   "dist/simpb/serve-sim-pasteboard",
   "dist/capability-loader/libServeSimCapabilityLoader.dylib",
+  "dist/simaudio/serve-sim-audio-tap",
 ] as const;
 
 // CI builds dist before running this directory; locally, run
