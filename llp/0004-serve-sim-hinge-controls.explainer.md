@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient, HubComponents
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Szymon Dziedzic, Krystof Woldrich, Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-11-17 (the 3D preview moves into `@expo/hub-client/models`, LLP 0019; Claude Code, directed by Krystof Woldrich); 2026-11-17 (the iPhone Duo's matte black borders reflect less; Claude Code, directed by Krystof Woldrich); 2026-11-17 (the model frames an observed physical pose as the flat view does, a press keeps an open mobile keyboard, camera glass is transparent instead of transmissive, and hit tests use a triangle index; Claude Code, directed by Krystof Woldrich); 2026-11-12 (the black glass around a display reflects a quarter of the room; Claude Code, directed by Krystof Woldrich); 2026-11-12 (the reboot pause is not shown to fix the Xcode 27 reboot failure); 2026-11-11 (pose observation pauses during capture reboots, Claude Code, directed by Gabe Debes); 2026-11-06 (the rendered fold settles on its target, a bend error falls back to the flat view, and the scene skips an unchanged Android canvas and ignores a non-finite view; Claude Code, directed by Krystof Woldrich); 2026-11-05 (an emulator without profile metadata gets no 3D model; Claude Code, directed by Krystof Woldrich); 2026-11-05 (settle ambiguous Android sensor readback, Codex gpt-6.1-sol); 2026-11-04 (the foldables bend with the models repository's tighter-fold runtimes, which keep the display's spacing over the hinge; Claude Code, directed by Krystof Woldrich); 2026-11-04 (the 3D scene draws an MJPEG `<img>` on every frame; Claude Code, directed by Krystof Woldrich); 2026-11-04 (Android angle commands and range checks, Codex gpt-6.1-sol); 2026-11-03 (the 3D scene turns its environment so that a device facing the camera does not mirror its brightest panel; Claude Code, directed by Krystof Woldrich); 2026-11-03 (the Hub draws Expo's device models instead of Xcode's, also for the iPhone 18 Pro, Pixel 9 Pro, and Pixel 9 Pro Fold; Claude Code, directed by Krystof Woldrich); 2026-11-03 (the Hub reads the native observation; a Rotate ends at its chosen orientation or after the readback grace); 2026-10-30 (the Hub's 3D stage is capped at the flat Duo's size; Claude Code, directed by Krystof Woldrich); 2026-10-21 (the Hub's 3D preview as a hub-client consumer; hub-client's generic fold contract in LLP 0016; its stage fills the stream area; Claude Code, directed by Krystof Woldrich); 2026-10-16 (ordinary iOS CoreDevice HID routing); 2026-10-13 (native recording and live preview observations); 2026-10-06 (hinge state at startup and the `serve-sim hinge` read, #139); 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/hinge-controls.md`; links and paths updated)
+**Revised:** 2026-12-10 (ordinary iOS retries CoreDevice HID after a legacy fallback; Claude Code, directed by Szymon Dziedzic); 2026-11-17 (the 3D preview moves into `@expo/hub-client/models`, LLP 0019; Claude Code, directed by Krystof Woldrich); 2026-11-17 (the iPhone Duo's matte black borders reflect less; Claude Code, directed by Krystof Woldrich); 2026-11-17 (the model frames an observed physical pose as the flat view does, a press keeps an open mobile keyboard, camera glass is transparent instead of transmissive, and hit tests use a triangle index; Claude Code, directed by Krystof Woldrich); 2026-11-12 (the black glass around a display reflects a quarter of the room; Claude Code, directed by Krystof Woldrich); 2026-11-12 (the reboot pause is not shown to fix the Xcode 27 reboot failure); 2026-11-11 (pose observation pauses during capture reboots, Claude Code, directed by Gabe Debes); 2026-11-06 (the rendered fold settles on its target, a bend error falls back to the flat view, and the scene skips an unchanged Android canvas and ignores a non-finite view; Claude Code, directed by Krystof Woldrich); 2026-11-05 (an emulator without profile metadata gets no 3D model; Claude Code, directed by Krystof Woldrich); 2026-11-05 (settle ambiguous Android sensor readback, Codex gpt-6.1-sol); 2026-11-04 (the foldables bend with the models repository's tighter-fold runtimes, which keep the display's spacing over the hinge; Claude Code, directed by Krystof Woldrich); 2026-11-04 (the 3D scene draws an MJPEG `<img>` on every frame; Claude Code, directed by Krystof Woldrich); 2026-11-04 (Android angle commands and range checks, Codex gpt-6.1-sol); 2026-11-03 (the 3D scene turns its environment so that a device facing the camera does not mirror its brightest panel; Claude Code, directed by Krystof Woldrich); 2026-11-03 (the Hub draws Expo's device models instead of Xcode's, also for the iPhone 18 Pro, Pixel 9 Pro, and Pixel 9 Pro Fold; Claude Code, directed by Krystof Woldrich); 2026-11-03 (the Hub reads the native observation; a Rotate ends at its chosen orientation or after the readback grace); 2026-10-30 (the Hub's 3D stage is capped at the flat Duo's size; Claude Code, directed by Krystof Woldrich); 2026-10-21 (the Hub's 3D preview as a hub-client consumer; hub-client's generic fold contract in LLP 0016; its stage fills the stream area; Claude Code, directed by Krystof Woldrich); 2026-10-16 (ordinary iOS CoreDevice HID routing); 2026-10-13 (native recording and live preview observations); 2026-10-06 (hinge state at startup and the `serve-sim hinge` read, #139); 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/hinge-controls.md`; links and paths updated)
 **Related:** LLP 0001, LLP 0016, LLP 0019
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -535,7 +535,7 @@ guest HID delivery; the missing-key-encoder regression verifies actual UIKit
 touch receipts. If the digitizer opens but the keyboard service itself cannot
 be opened, setup fails and the session reports input as unavailable: CoreDevice
 then owns guest input, so legacy sends would be acknowledged without reaching
-UIKit [observed: `setupCoreDeviceHID`, `HIDInjector.setup`, `NativeHid.setScreen`]
+UIKit [observed: `openCoreDeviceHID`, `HIDInjector.setup`, `NativeHid.setScreen`]
 [confirmed: Gabe Debes, 2026-10-17]. If keys cannot be encoded, native
 setup reports that capability separately: `NativeHid` logs and rejects keyboard requests, config publishes
 `keyboardUnavailable`, and the preview shows a keyboard-only warning while
@@ -560,7 +560,7 @@ The local preview keeps streaming with the keyboard-only warning visible
 Duo keeps its existing requirement for both transports
 instead of falling back to its disconnected inner service.
 Nonfoldable orientation stays on the legacy rotation path, and buttons continue
-to use Indigo [observed: `HIDInjector.setup`, `setupCoreDeviceHID`, `sendKey`, and
+to use Indigo [observed: `HIDInjector.setup`, `openCoreDeviceHID`, `sendKey`, and
 `sendOrientation`].
 
 When capture omits its optional screen ID, ordinary iOS uses the sole integrated
@@ -579,6 +579,65 @@ notification. Serve-sim never restarts BackBoard to repair input; only the
 explicitly opted-in, dedicated-device regression does so [observed:
 `src/__tests__/hid-ownership.e2e.test.ts`; local published 0.9.0 middleware
 reproduction, 2026-10-16].
+
+A failed CoreDevice capability lookup does not keep an ordinary iPhone on legacy
+input for the rest of the boot. Legacy touches can be dropped once CoreDevice
+owns guest input (see the reproduction above), so a lookup that fails at startup
+and succeeds later must still move input to CoreDevice. On a production iOS 27
+worker Simulator, preview taps stopped after the first Appium session and came
+back only after a capture reboot; Appium taps and the Home button still worked
+[observed: production session, 2026-12-10]. The worker logs did not record the
+transport, so the cause of that case is not known. This change covers one
+possible cause: a lookup that fails at startup.
+
+After a capability lookup failure (code 8) on a setup that otherwise succeeds,
+the injector looks the services up again in the background. It waits 1, 2, 4,
+8, and 15 seconds, then 30 seconds between lookups. No lookup starts more than
+10 minutes after the first fallback, so a runtime that never provides the
+capability is not polled for the whole session. The 10 minutes include the
+lookups themselves: one lookup can take about 50 seconds when it waits for
+CoreDevice readiness on each of its tries. A missing CoreDevice shim (codes 6
+and 7) stops the retry. A missing capability symbol is a lookup failure and is
+retried; the e2e fixture hides one this way. The session disposes the HID when
+it suspends for a reboot or closes. That stops the retry, also when setup is
+still waiting for CoreDevice at that time. A lookup call already in progress
+finishes, but no further service opens after dispose [observed: `HIDInjector.setup`,
+`retryCoreDeviceHID`, `CoreDeviceHIDRetry`, `CoreDeviceHIDServices.open`,
+`CoreDeviceBridge.capability`, `DeviceSession.suspendForReboot`].
+
+A keyboard service that cannot be opened (code 9) during the retry is handled
+differently from the same failure at setup. Setup reports input as unavailable,
+because CoreDevice then owns guest input (see above). The retry keeps legacy
+input and tries again, so it can still move input to CoreDevice when the
+keyboard service opens later. Until then, legacy touches can be dropped without
+an error, as they could before the retry existed. Whether a digitizer lookup
+alone moves guest input to CoreDevice is not known [observed:
+`retryCoreDeviceHID`; not tested].
+
+When the services open, input moves to CoreDevice at once if no touch,
+two-finger gesture, scroll drag, legacy key press, or legacy contact is in
+progress. Otherwise the move waits for the next touch begin, Home swipe, scroll
+drag, or key press that starts with nothing in progress, so each one ends on the
+transport it started on. A legacy contact counts while it is down even when its
+gesture target has ended, because viewers share one single-finger target. The
+move can change keyboard availability, because CoreDevice key encoding is
+optional. Touch and key calls therefore return keyboard availability from the
+same actor turn as the send, `NativeHid` updates `keyboardUnavailable`, and the
+session broadcasts the new config. A checked key fails when its call reports
+keyboard input unavailable, and a key down whose call reports this rejects, so
+the session does not record it as held. A key whose send fails while keys are
+reported available still resolves, as before this change. A move while input is idle, or at a
+scroll drag or Home swipe, is reported only with the next touch, or with the
+next key when keys were available before the move. So
+the first key after such a move can be dropped before the preview shows the
+keyboard warning. When keys were unavailable before the move, `NativeHid`
+rejects keys without calling native code, so keys stay rejected until the next
+touch reports the change. Setup writes the chosen transport to stderr
+without `SERVE_SIM_DEBUG_HID`, so `--quiet` stdout stays JSON [observed:
+`adoptPendingCoreDeviceHID`, `CoreDeviceHIDHandoff`, `SimHID.touch`,
+`SimHID.key`, `NativeHid`, `DeviceSession.createHid`;
+`preview-late-coredevice` case in `hid-ownership.e2e.test.ts`, iPhone 17,
+iOS 27.0, 2026-12-10].
 
 CoreDevice capabilities belong to a boot. Every new main capture resets its
 device's boot-bound cache, including ordinary devices; fixed-panel feeds share

@@ -6,6 +6,9 @@ public struct HIDTargetPolicy: Sendable {
 
     public init() {}
 
+    /// True from a gesture's begin until its end.
+    public var isGestureActive: Bool { gestureIsActive }
+
     public mutating func setScreen(_ screenID: UInt32?, universalHID: Bool = false) {
         // Universal HID assigns touchscreen services 0x100 + display ID.
         // Wait for capture to identify the panel instead of guessing a default.
