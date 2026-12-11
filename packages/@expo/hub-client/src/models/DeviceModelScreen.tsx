@@ -19,8 +19,10 @@ import {
   useState,
 } from "react";
 
+import { AudioControls } from "../AudioControls";
 import { listenForInputCancellation } from "../input-cancellation";
 import { type DeviceClient, type DeviceDisplay } from "../types";
+import { useDeviceAudio } from "../useDeviceAudio";
 import { useDeviceKeyboard } from "../useDeviceKeyboard";
 
 import { type DeviceModelDescription, modelDisplay } from "./device-models";
@@ -169,11 +171,14 @@ export function DeviceModelScreen({
     displays,
     screen,
     framePresented,
+    videoKind,
+    audioTrack,
     cancelInput,
     sendTouch,
     sendMultiTouch,
     sendScroll,
   } = client;
+  const audio = useDeviceAudio(videoKind === "video" ? audioTrack : null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   // A non-finite angle, from a custom client, is an unknown angle. Views and
   // the scene's spring built from it would stay non-finite for good.
@@ -258,7 +263,11 @@ export function DeviceModelScreen({
       aria-hidden={hidden || undefined}
       inert={hidden || undefined}
       style={hidden ? { ...HOST_STYLE, opacity: 0, pointerEvents: "none" } : HOST_STYLE}
-      onPointerDownCapture={() => {
+      onPointerDownCapture={(event) => {
+        const target = event?.target as { closest?: (selector: string) => unknown } | null;
+        if (typeof target?.closest === "function" && target.closest("[data-audio-controls]")) {
+          return;
+        }
         if (!preserveKeyboardFocus) hostRef.current?.focus({ preventScroll: true });
       }}
       onBlur={releasePressedKeys}
@@ -302,6 +311,7 @@ export function DeviceModelScreen({
           <ScreenSource client={client} />
         )}
       </DuoModelView>
+      <AudioControls audio={audio} />
     </div>
   );
 }

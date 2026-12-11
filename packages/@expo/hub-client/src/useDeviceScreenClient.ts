@@ -5,6 +5,7 @@ import type { DeviceClient, DeviceScreenClient } from "./types";
 export function selectDeviceScreenClient(client: DeviceClient): DeviceScreenClient {
   const {
     playback,
+    audioTrack,
     videoKind,
     attachVideo,
     sendTouch,
@@ -23,6 +24,7 @@ export function selectDeviceScreenClient(client: DeviceClient): DeviceScreenClie
   } = client;
   return {
     playback,
+    audioTrack,
     videoKind,
     attachVideo,
     sendTouch,
