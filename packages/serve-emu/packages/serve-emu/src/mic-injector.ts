@@ -61,7 +61,7 @@ export const PRIME_SILENCE_PACKETS = 1;
 /** How long the primer keeps reading after the silence packet so QEMU's ring buffer drains. */
 export const PRIME_DRAIN_MS = 60;
 /** Cap on estimated unread audio left in QEMU's ring buffer when a recording stops. */
-const MAX_CARRYOVER_MS = 500;
+const MAX_CARRYOVER_MS = RECORDING_STALE_MS;
 
 const PACKET_BYTES = (MIC_BYTES_PER_SECOND * PACKET_MS) / 1_000;
 const SILENCE = Buffer.alloc(PACKET_BYTES);
@@ -565,7 +565,7 @@ export class MicInjector {
     }
     this.#state = recording ? "streaming" : "paused";
     this.#lastError = null;
-    let lastInactiveAt = recording ? Number.NEGATIVE_INFINITY : this.#now();
+    let sawInactive = !recording;
     let failure: unknown = null;
     const isRecordingFresh = () =>
       recording && this.#now() - lastConfirmedRecordingAt <= this.#recordingStaleMs;
@@ -614,7 +614,7 @@ export class MicInjector {
             wake();
           } else {
             recording = false;
-            lastInactiveAt = this.#now();
+            sawInactive = true;
           }
         } catch {
           // Keep the last positive read only until RECORDING_STALE_MS expires.
@@ -630,7 +630,10 @@ export class MicInjector {
         () => failure,
         () => recording,
         () => lastConfirmedRecordingAt,
-        () => lastInactiveAt,
+        () => sawInactive,
+        () => {
+          sawInactive = false;
+        },
       );
     } finally {
       watchAbort.abort();
@@ -647,29 +650,42 @@ export class MicInjector {
     failure: () => unknown,
     isRecordingFlag: () => boolean,
     lastConfirmedRecordingAt: () => number,
-    lastInactiveAt: () => number,
+    sawInactive: () => boolean,
+    clearSawInactive: () => void,
   ): Promise<void> {
     let startedAt = this.#now();
     let sentMs = 0;
     let paused = false;
     let hasWritten = false;
     let carryoverMs = 0;
+    let staleCarryoverMs = 0;
     while (!signal.aborted) {
       if (failure()) throw failure();
       if (!isRecording()) {
         // LLP 0026 (Android) — realtime packets that nothing reads accumulate in QEMU's
         // RingStreambuf (~743 ms at 44.1 kHz); an overflow shifts its read pointer by 1 byte
         // (odd offset), corrupting all later 16-bit samples into broadband noise. When a
-        // recording actually stops (not merely a stale poll while still recording), account for
-        // packets written since the last confirmed read so the next recording drains them first.
+        // recording stops, keep the full unread estimate so the next recording drains it before
+        // new writes begin; polling cannot prove how early a new recording started, so we never
+        // credit unverified idle-poll time as drained audio.
         if (!paused) {
-          if (hasWritten && !isRecordingFlag()) {
+          if (hasWritten) {
             const now = this.#now();
             const leadMs = Math.max(0, sentMs - (now - startedAt));
             const unconfirmedMs = Math.max(0, now - lastConfirmedRecordingAt());
-            carryoverMs = Math.min(MAX_CARRYOVER_MS, leadMs + unconfirmedMs);
+            const estimateMs = Math.min(MAX_CARRYOVER_MS, leadMs + unconfirmedMs);
+            if (!isRecordingFlag()) {
+              carryoverMs = estimateMs;
+              staleCarryoverMs = 0;
+            } else {
+              // Paused because polls went stale; only charge if a subsequent poll confirms the
+              // recording actually stopped before resuming.
+              carryoverMs = 0;
+              staleCarryoverMs = estimateMs;
+            }
           } else {
             carryoverMs = 0;
+            staleCarryoverMs = 0;
           }
           paused = true;
         }
@@ -681,14 +697,10 @@ export class MicInjector {
         paused = false;
         this.#state = "streaming";
         startedAt = this.#now();
-        // Credit audio the guest already drained between the last inactive poll and the poll
-        // that detected the new recording, so short recordings are not skipped while still
-        // draining carryover across repeated recordings.
-        const inactiveAt = lastInactiveAt();
-        const resumeLagMs = Number.isFinite(inactiveAt) ? Math.max(0, startedAt - inactiveAt) : 0;
-        const resumeDrainCreditMs = Math.floor(resumeLagMs * 0.75);
-        sentMs = Math.max(0, carryoverMs - resumeDrainCreditMs);
+        sentMs = sawInactive() ? Math.max(carryoverMs, staleCarryoverMs) : carryoverMs;
         carryoverMs = 0;
+        staleCarryoverMs = 0;
+        clearSawInactive();
       }
       if (sentMs - (this.#now() - startedAt) < -MAX_AHEAD_MS) {
         // The event loop stalled. A burst to catch up would overwrite itself in realtime

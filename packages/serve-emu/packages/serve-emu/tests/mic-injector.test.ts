@@ -878,27 +878,146 @@ describe("MicInjector", () => {
     await injector.dispose();
   });
 
-  test("credits resume drain so a short second recording after an idle poll still gets the new clip", async () => {
-    const { clock, injector, streams, setRecording } = setup();
-    setRecording(true);
-    injector.play(constantPcm(2_000, 100), { label: "clip1", loop: true });
-    await clock.advance(500);
-    const stream = streams[0]!;
+  test("bounds emulated RingStreambuf occupancy across repeated adversarial start/stop cycles", async () => {
+    const QEMU_RING_CAPACITY_MS = 743;
+    const clock = new FakeClock();
+    let recording = false;
+    let bufferedMs = 0;
+    let peakBufferedMs = 0;
+    let lastUpdateAt = 0;
+    const syncDrain = () => {
+      const dt = clock.now - lastUpdateAt;
+      if (dt > 0) {
+        if (recording) bufferedMs = Math.max(0, bufferedMs - dt);
+        lastUpdateAt = clock.now;
+      }
+    };
+    const advance = async (ms: number) => {
+      // Advance in 1 ms steps so drain tracks exact write timestamps.
+      for (let i = 0; i < ms; i++) {
+        await clock.advance(1);
+        syncDrain();
+      }
+    };
+    let cyclePeak = 0;
+    const streams: FakeStream[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: 0,
+      isRecording: async () => recording,
+      primeStream: async (onReady, signal) => {
+        // Primer actively records while priming, draining the initial silence packet.
+        recording = true;
+        await onReady(signal);
+        recording = false;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        const origWrite = stream.write;
+        stream.write = async (packet) => {
+          syncDrain();
+          bufferedMs += PACKET_MS;
+          if (bufferedMs > peakBufferedMs) peakBufferedMs = bufferedMs;
+          if (bufferedMs > cyclePeak) cyclePeak = bufferedMs;
+          await origWrite(packet);
+        };
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
 
-    // Stop recording right before a poll so carryover estimate reaches lead + poll (~350 ms).
-    setRecording(false);
-    await clock.advance(RECORDING_POLL_MS * 2);
+    injector.play(constantPcm(2_000, 100), { label: "tone", loop: true });
+    // Complete priming (60 ms drain) and wait until just before the first idle poll boundary.
+    await advance(PRIME_DRAIN_MS);
+    expect(streams.length).toBe(1);
     expect(injector.status().stream).toBe("paused");
-    const paused = stream.packets.length;
+    expect(bufferedMs).toBe(0);
 
-    // Upload a new clip while idle, then start a short 400 ms second recording immediately after
-    // an idle poll (detected 250 ms later, leaving 150 ms before the recording ends).
-    injector.play(constantPcm(1_000, 200), { label: "clip2", loop: true });
-    setRecording(true);
+    // Run 10 consecutive adversarial cycles: each recording starts 5 ms before a 250 ms poll
+    // and stops 5 ms after a poll ~1 s later, minimizing real drain during resume lag and
+    // maximizing post-stop writes.
+    const cyclePeaks: number[] = [];
+    for (let cycle = 0; cycle < 10; cycle++) {
+      const writesBefore = streams[0]!.packets.length;
+      cyclePeak = bufferedMs;
+
+      // Idle until 5 ms before the next 250 ms poll (poll fires at +250 ms from cycle start).
+      const idleUntilPrePoll =
+        cycle === 0 ? RECORDING_POLL_MS - 5 : RECORDING_POLL_MS - PACKET_MS - 5;
+      await advance(idleUntilPrePoll);
+      recording = true;
+      await advance(5); // positive poll fires here; guest has drained only 5 ms
+
+      // Record across 4 poll intervals (1_000 ms), then stop 5 ms after the last positive poll.
+      await advance(RECORDING_POLL_MS * 4 + 5);
+      recording = false;
+
+      // Remaining 245 ms until the negative poll detects stop, plus PACKET_MS for the active
+      // pacing wait to observe the pause without writing another packet.
+      await advance(RECORDING_POLL_MS - 5 + PACKET_MS);
+      expect(injector.status().stream).toBe("paused");
+      expect(streams[0]!.packets.length).toBeGreaterThan(writesBefore);
+      cyclePeaks.push(cyclePeak);
+    }
+
+    // Ring buffer occupancy must stay far below QEMU's ~743 ms overflow threshold and never drift up.
+    expect(peakBufferedMs).toBeLessThan(400);
+    expect(peakBufferedMs).toBeLessThan(QEMU_RING_CAPACITY_MS);
+    expect(cyclePeaks.at(-1)!).toBeLessThanOrEqual(cyclePeaks[0]! + PACKET_MS);
+    await injector.dispose();
+  });
+
+  test("charges carryover after a stale pause once a poll confirms recording stopped", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    let pollCount = 0;
+    let releaseStall: ((value: boolean) => void) | null = null;
+    let recording = true;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: 0,
+      isRecording: async () => {
+        pollCount++;
+        if (pollCount === 2) {
+          return await new Promise<boolean>((resolve) => {
+            releaseStall = resolve;
+          });
+        }
+        return recording;
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(60_000, 100), { label: "tone" });
+    await clock.advance(RECORDING_POLL_MS);
+    expect(releaseStall).not.toBeNull();
+
+    // Advance past staleness while the second poll is stalled and the app actually stopped.
+    recording = false;
+    await clock.advance(RECORDING_STALE_MS);
+    expect(injector.status().stream).toBe("paused");
+    const pausedCount = streams[0]!.packets.length;
+
+    // Stalled poll resolves false (confirming stop), then a new recording starts before the next poll.
+    releaseStall!(false);
+    await clock.advance(RECORDING_POLL_MS - 5);
+    recording = true;
+    await clock.advance(5);
+    expect(injector.status().stream).toBe("streaming");
+
+    // Full stale carryover (~750 ms) must drain before new packets are written (~650 ms wait).
     await clock.advance(400);
-    const newPackets = stream.packets.slice(paused);
-    expect(newPackets.length).toBeGreaterThan(0);
-    expect(newPackets[0]!.readInt16LE(0)).toBe(100); // attenuated 200 / 2
+    expect(streams[0]!.packets.length).toBe(pausedCount);
+    await clock.advance(400);
+    expect(streams[0]!.packets.length).toBeGreaterThan(pausedCount);
     await injector.dispose();
   });
 });
