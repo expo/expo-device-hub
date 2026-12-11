@@ -10,6 +10,22 @@ runs:
     - name: Install Chrome for Testing
       run: bunx @puppeteer/browsers@3.2.3 install chrome@154.0.8037.57 --path "$HOME/.cache/chrome-for-testing" --format '{{path}}' > /tmp/chrome-path
 
+    # On an Xcode 27 runtime job, the first Chrome launch (preview-drop, right after it booted its
+    # own Simulator) stalled through both 15 s attempts, while a later launch in the same job
+    # passed. Launch Chrome once here, before the Simulator boots, through the suites' own launcher,
+    # and log the time it took. A failure here is only a warning: the suites still check the launch.
+    - name: Warm the first Chrome launch
+      working_directory: packages/serve-sim
+      run: |
+        start=$SECONDS
+        if SERVE_SIM_CHROME="$(cat /tmp/chrome-path)" SERVE_SIM_BROWSER_STARTUP_TEST_MS=60000 \
+          perl -e 'alarm 300; exec @ARGV' \
+          bun packages/serve-sim/src/__tests__/fixtures/browser-startup.child.ts; then
+          echo "Chrome first launch took $((SECONDS - start)) s"
+        else
+          echo "warning: Chrome first launch failed or took more than 300 s"
+        fi
+
     - name: Start iOS Simulator
       uses: eas/start_ios_simulator
 
