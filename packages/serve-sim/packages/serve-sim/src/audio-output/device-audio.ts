@@ -34,6 +34,7 @@ type Timer = { cancel(): void };
 type TapProcess = Pick<AudioTapProcess, "start" | "stop" | "droppedChunks">;
 
 const IMMEDIATE_FAILURES = new Set<string>([
+  "usage",
   "permission-required",
   "device-not-found",
   "tap-failed",
@@ -119,7 +120,11 @@ export class DeviceAudioOutput {
       // Without a peer count, serve-sim could not start the helper for this capture's peers.
       this.unsubscribes.delete(target);
       this.peers.delete(target);
-      target.setAudioOutputEnabled(false);
+      try {
+        target.setAudioOutputEnabled(false);
+      } catch {
+        // The capture is already gone; it sends no audio either way.
+      }
       this.reconcile();
     });
   }

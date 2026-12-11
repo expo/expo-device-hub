@@ -433,4 +433,28 @@ describe("DeviceAudioOutput", () => {
     main.peers(1);
     expect(processes).toHaveLength(1);
   });
+
+  test("a usage error event stops at once and does not retry", () => {
+    const { audio, processes, timers } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onEvent?.({ event: "error", code: "usage", message: "--frequency" });
+    expect(audio.status()).toMatchObject({ state: "unavailable", reason: "usage" });
+    expect(processes[0]!.stopped).toBe(true);
+    expect(timers).toEqual([]);
+  });
+
+  test("a peer watch failure survives a capture that is already gone", async () => {
+    const { audio } = setup();
+    const main = new FailingTarget();
+    main.setAudioOutputEnabled = (enabled: boolean) => {
+      main.enabled.push(enabled);
+      if (!enabled) throw new Error("capture released");
+    };
+    audio.attach(main);
+    await flush();
+    expect(main.enabled).toEqual([true, false]);
+    expect(audio.status().peers).toBe(0);
+  });
 });
