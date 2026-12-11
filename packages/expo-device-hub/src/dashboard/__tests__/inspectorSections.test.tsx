@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type DeviceClient, type DevicePlatform } from "@expo/hub-client";
+import { type DeviceCameraStatus, type DeviceClient, type DevicePlatform } from "@expo/hub-client";
 import {
   type Device,
   NO_DEVICE_SHAPE_DESCRIPTION,
@@ -466,13 +466,27 @@ test("renders Android stream options while omitting unsupported and iOS-only sec
   }
 });
 
+const STILL_CAMERA: DeviceCameraStatus = {
+  wiredAtLaunch: true,
+  feeds: [],
+  mode: "imagefile",
+  liveSupported: false,
+  emulatorRestartRequired: false,
+  source: "placeholder",
+  webcamId: null,
+  streaming: false,
+  inUse: null,
+  activeCameras: [],
+  physicalRotation: null,
+};
+
 test("shows the Camera section only when the client reports camera feeds", () => {
   const android = inspectorClient("android");
   const html = renderToStaticMarkup(
     <InspectorSections
       client={{
         ...android,
-        camera: { wiredAtLaunch: true, feeds: [] },
+        camera: STILL_CAMERA,
         capabilities: { ...android.capabilities, camera: true },
       }}
     />,
@@ -494,7 +508,7 @@ test("shows the Location section between Camera and Events, with Clear only wher
   const android = inspectorClient("android");
   const client = {
     ...android,
-    camera: { wiredAtLaunch: true, feeds: [] },
+    camera: STILL_CAMERA,
     capabilities: { ...android.capabilities, camera: true, location: {} as const },
   } satisfies DeviceClient;
   const html = renderToStaticMarkup(<InspectorSections client={client} />);

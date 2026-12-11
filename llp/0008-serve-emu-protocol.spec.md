@@ -434,6 +434,7 @@ Other rules:
 - `feeds[]` describes the stored still image, not the current source. In `environment` mode, both entries describe the one stored image, with the same `digest` and `path`. The stored image is the placeholder test card until `POST /api/camera/image`, and again after `DELETE`. `start`, `stop`, and `select-source` do not change it. `placeholder: true` keeps its meaning on `main`: no custom image is stored.
 - When `supported` is `false` (not an emulator), serve-emu runs no `dumpsys` and no gRPC. The new fields are `mode: null`, `liveSupported: false`, `emulatorRestartRequired: false`, `source: "placeholder"`, `webcamId: null`, `streaming: false`, `inUse: null`, `activeCameras: []`, and `physicalRotation: null`.
 - A client must accept a response without the new fields, from an older serve-emu. It uses `mode: wiredAtLaunch ? "imagefile" : null`, `liveSupported: false`, `emulatorRestartRequired: false`, `source: "image"` when a `feeds[]` entry has `present: true` and `placeholder: false` (else `"placeholder"`), `webcamId: null`, `streaming: false`, `inUse: null`, `activeCameras: []`, and `physicalRotation: null`.
+- A client tells an older serve-emu from an older emulator by the missing `mode` field: a serve-emu with this contract always sends `mode`, also as `null`. So a client can ask the user to update serve-emu (or the Hub) instead of the emulator.
 
 ### Still-image routes
 

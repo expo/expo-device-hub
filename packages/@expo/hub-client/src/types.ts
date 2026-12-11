@@ -343,11 +343,40 @@ export interface DeviceCameraFeed {
   imageUrl: string | null;
 }
 
-/** Host-side still-image camera feeds for an Android emulator. */
+/** How a running Android emulator's cameras are wired. `null`: not wired by the backend. */
+export type DeviceCameraMode = "environment" | "imagefile" | null;
+
+/** What the emulator cameras show now. Both cameras show the same source. */
+export type DeviceCameraSourceKind = "placeholder" | "image" | "video" | "browser" | "webcam";
+
+/** A camera that an app has open. Camera `"10"` is `back`, and `"11"` is `front`. */
+export interface DeviceActiveCamera {
+  cameraId: string;
+  facing: DeviceCameraFacing;
+}
+
+/** The emulator camera feeds of an Android emulator: still images and the live source. */
 export interface DeviceCameraStatus {
   /** True when the emulator was launched with the feed files attached. False means images are stored but never shown. */
   wiredAtLaunch: boolean;
+  /** The stored still image, not the current source. In `environment` mode both entries describe one image. */
   feeds: readonly DeviceCameraFeed[];
+  /** How the running emulator's cameras are wired. Only `environment` takes live sources. */
+  mode: DeviceCameraMode;
+  /** The emulator version can change its camera source at runtime. */
+  liveSupported: boolean;
+  /** A restart of the emulator from the Hub enables the live sources. No app relaunch is needed. */
+  emulatorRestartRequired: boolean;
+  source: DeviceCameraSourceKind;
+  /** The host webcam ID when `source` is `webcam`, else null. */
+  webcamId: string | null;
+  /** True while a browser owns the feed and the backend applied a frame less than 2 s ago. */
+  streaming: boolean;
+  /** True while an app has a camera open. Null when the backend cannot tell. */
+  inUse: boolean | null;
+  activeCameras: readonly DeviceActiveCamera[];
+  /** The emulator's physical rotation in quarter turns, or null when not known. */
+  physicalRotation: 0 | 1 | 2 | 3 | null;
 }
 
 /** One live CPU, memory, and network sample for the foreground iOS app. */
