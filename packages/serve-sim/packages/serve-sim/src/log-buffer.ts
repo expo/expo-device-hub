@@ -2,25 +2,53 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+const USER_APP_CONTAINER_RE = /\/containers\/bundle\/application\/[^/]+\/[^/]+\.app\//i;
+const COVERAGE_MERGE_MS = 1_000;
+const MAX_COVERAGE_SPANS = 512;
 export type LogScope = "all" | "user-apps";
 
-function isUserAppLog(raw: string): boolean {
+interface ParsedLogMeta {
+  processImagePath: string | null;
+  processId: number | null;
+  timestampMs: number | null;
+}
+
+function parseLogTimestamp(timestamp: unknown): number | null {
+  if (typeof timestamp !== "string" || !timestamp) return null;
+  const normalized = timestamp
+    .trim()
+    .replace(" ", "T")
+    .replace(/(\.\d{3})\d+/, "$1")
+    .replace(/\s*([+-]\d{2}):?(\d{2})$/, "$1:$2");
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function parseLogMeta(raw: string): ParsedLogMeta | null {
+  try {
+    const entry: unknown = JSON.parse(raw);
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const record = entry as Record<string, unknown>;
+    return {
+      processImagePath:
+        typeof record.processImagePath === "string" ? record.processImagePath : null,
+      processId:
+        typeof record.processID === "number" && Number.isFinite(record.processID)
+          ? record.processID
+          : null,
+      timestampMs: parseLogTimestamp(record.timestamp),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isUserAppMeta(meta: ParsedLogMeta | null): boolean {
   // Like metrics-sampler's parseUserAppRows, classify by the emitting executable's
   // app container. Unlike metrics, do not narrow to the currently foreground PID:
   // background/terminated processes still have useful records in the replay ring.
   // simctl already scopes this source to one device; paths may be device-relative.
-  try {
-    const entry: unknown = JSON.parse(raw);
-    return (
-      !!entry &&
-      typeof entry === "object" &&
-      "processImagePath" in entry &&
-      typeof entry.processImagePath === "string" &&
-      /\/containers\/bundle\/application\/[^/]+\/[^/]+\.app\//i.test(entry.processImagePath)
-    );
-  } catch {
-    return false;
-  }
+  return meta?.processImagePath != null && USER_APP_CONTAINER_RE.test(meta.processImagePath);
 }
 
 const LINE_BUFFER_LIMIT = 1024 * 1024;
@@ -34,16 +62,15 @@ export interface LogLine {
   raw: string;
 }
 
-function emittedBy(raw: string, processName: string, processId: number | null): boolean {
-  try {
-    const entry = JSON.parse(raw) as { processImagePath?: unknown; processID?: unknown };
-    const path = entry.processImagePath;
-    if (typeof path !== "string" || path.slice(path.lastIndexOf("/") + 1) !== processName)
-      return false;
-    return processId === null || entry.processID === processId;
-  } catch {
-    return false;
-  }
+function matchesProcess(
+  meta: ParsedLogMeta | null,
+  processName: string,
+  processId: number | null,
+): boolean {
+  if (!meta?.processImagePath) return false;
+  const path = meta.processImagePath;
+  if (path.slice(path.lastIndexOf("/") + 1) !== processName) return false;
+  return processId === null || meta.processId === processId;
 }
 
 function spawnDeviceLogStream(udid: string): ChildProcess {
@@ -73,6 +100,9 @@ export class DeviceLogBuffer {
   private head = 0;
   private bytes = 0;
   private seq = 0;
+  private evicted = false;
+  private coverage: { start: number; end: number }[] = [];
+  private coverageBreak = false;
   private stopped = false;
   private readonly batchListeners = new Set<(lines: readonly LogLine[]) => void>();
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -122,6 +152,7 @@ export class DeviceLogBuffer {
 
   stop(): void {
     this.stopped = true;
+    this.coverageBreak = true;
     this.clearIdle();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -172,12 +203,16 @@ export class DeviceLogBuffer {
     const kept: LogLine[] = [];
     let bytes = 0;
     let sawAppLine = false;
-    let newestBefore: LogLine | undefined;
+    let newestRetainedBefore: number | null = null;
     for (let i = this.lines.length - 1; i >= this.head && kept.length < count; i -= 1) {
       const line = this.lines[i]!;
-      if (line.at > at) continue;
-      newestBefore ??= line;
-      if (!emittedBy(line.raw, processName, processId)) continue;
+      const meta = parseLogMeta(line.raw);
+      const lineAt = meta?.timestampMs ?? line.at;
+      if (lineAt > at) continue;
+      if (newestRetainedBefore === null || lineAt > newestRetainedBefore) {
+        newestRetainedBefore = lineAt;
+      }
+      if (!matchesProcess(meta, processName, processId)) continue;
       sawAppLine = true;
       const size = Buffer.byteLength(line.raw);
       if (maxBytes === undefined || bytes + size <= maxBytes) {
@@ -191,9 +226,19 @@ export class DeviceLogBuffer {
       kept.push({ ...line, raw: fitted });
       break;
     }
-    if (!newestBefore) return { lines: [], reason: "buffer-rolled-past" };
+    if (this.evicted && newestRetainedBefore === null) {
+      return { lines: [], reason: "buffer-rolled-past" };
+    }
+    const observedBefore = this.scope === "user-apps" ? this.newestObservedBefore(at) : null;
+    const newestBefore =
+      newestRetainedBefore === null
+        ? observedBefore
+        : observedBefore === null
+          ? newestRetainedBefore
+          : Math.max(newestRetainedBefore, observedBefore);
+    if (newestBefore === null) return { lines: [], reason: "buffer-rolled-past" };
     // The ring can hold lines from after the gap, so measure it from the newest line before `at`.
-    if (maxGapMs !== undefined && newestBefore.at < at - maxGapMs) {
+    if (maxGapMs !== undefined && newestBefore < at - maxGapMs) {
       return { lines: [], reason: "buffer-rolled-past" };
     }
     if (!sawAppLine) return { lines: [], reason: "no-app-lines" };
@@ -258,6 +303,7 @@ export class DeviceLogBuffer {
 
   private onChildGone(): void {
     this.child = null;
+    this.coverageBreak = true;
     this.consecutiveFailures += 1;
     this.scheduleRestart();
   }
@@ -286,7 +332,15 @@ export class DeviceLogBuffer {
         this.dropping = false;
         continue;
       }
-      if (raw && (this.scope === "all" || isUserAppLog(raw))) batch.push(this.append(raw));
+      if (raw) {
+        if (this.scope === "all") {
+          batch.push(this.append(raw));
+        } else {
+          const meta = parseLogMeta(raw);
+          if (meta) this.recordCoverage(meta.timestampMs ?? this.deps.now());
+          if (isUserAppMeta(meta)) batch.push(this.append(raw));
+        }
+      }
     }
     if (this.partial.length > LINE_BUFFER_LIMIT) {
       this.partial = "";
@@ -308,10 +362,42 @@ export class DeviceLogBuffer {
     return line;
   }
 
+  private recordCoverage(at: number): void {
+    const last = this.coverage[this.coverage.length - 1];
+    if (
+      !this.coverageBreak &&
+      last &&
+      at >= last.start - COVERAGE_MERGE_MS &&
+      at <= last.end + COVERAGE_MERGE_MS
+    ) {
+      if (at < last.start) last.start = at;
+      if (at > last.end) last.end = at;
+      return;
+    }
+    this.coverageBreak = false;
+    this.coverage.push({ start: at, end: at });
+    if (this.coverage.length > MAX_COVERAGE_SPANS) {
+      this.coverage.splice(0, this.coverage.length - MAX_COVERAGE_SPANS);
+    }
+  }
+
+  private newestObservedBefore(at: number): number | null {
+    let newest: number | null = null;
+    for (let i = this.coverage.length - 1; i >= 0; i -= 1) {
+      const span = this.coverage[i]!;
+      if (span.start > at) continue;
+      const candidate = span.end >= at ? at : span.end;
+      if (newest === null || candidate > newest) newest = candidate;
+      if (newest === at) break;
+    }
+    return newest;
+  }
+
   private evictOverflow(): void {
     while (this.bytes > this.deps.maxBytes && this.lines.length - this.head > 1) {
       this.bytes -= Buffer.byteLength(this.lines[this.head]!.raw);
       this.head += 1;
+      this.evicted = true;
     }
     if (this.head > 0 && (this.head > 2048 || this.head * 2 >= this.lines.length)) {
       this.lines = this.lines.slice(this.head);

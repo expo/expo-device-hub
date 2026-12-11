@@ -6,7 +6,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { isSimulatorAppCrash, parseCrashReport, parseIpsHeader, type CrashReport } from "./report";
-import { logBufferCache, POLL_IDLE_MS, pruneByUdid, type LogBufferCache } from "../log-buffer";
+import {
+  logBufferCache,
+  POLL_IDLE_MS,
+  pruneByUdid,
+  type DeviceLogBuffer,
+  type LogBufferCache,
+} from "../log-buffer";
 import { CrashStore, type CrashEvent, type CrashRecord, type LogTailSource } from "./store";
 
 const DEFAULT_REPORTS_DIR = join(homedir(), "Library", "Logs", "DiagnosticReports");
@@ -146,17 +152,31 @@ export function createCrashRuntime(options: CrashRuntimeOptions = {}) {
   ): { logTail: string[]; logTailSource: LogTailSource } => {
     const none = { logTail: [], logTailSource: "none" as const };
     if (!report.deviceUdid || report.capturedAtMs === null || !report.procName) return none;
-    const buffer = logBuffers.peek(report.deviceUdid);
-    if (!buffer) return none;
-    const tail = buffer.tailBefore({
-      at: report.capturedAtMs,
-      count: LOG_TAIL_LINES,
-      processName: report.procName,
-      processId: report.pid,
-      maxBytes: LOG_TAIL_MAX_BYTES,
-      maxGapMs: MAX_TAIL_GAP_MS,
-    });
-    return { logTail: tail.lines.map((line) => line.raw), logTailSource: tail.reason };
+    const candidates: DeviceLogBuffer[] = [];
+    for (const scope of ["user-apps", "all"] as const) {
+      const buffer = logBuffers.peek(report.deviceUdid, scope);
+      if (buffer && !candidates.includes(buffer)) candidates.push(buffer);
+    }
+    if (candidates.length === 0) return none;
+
+    let fallback: LogTailSource | null = null;
+    for (const buffer of candidates) {
+      const tail = buffer.tailBefore({
+        at: report.capturedAtMs,
+        count: LOG_TAIL_LINES,
+        processName: report.procName,
+        processId: report.pid,
+        maxBytes: LOG_TAIL_MAX_BYTES,
+        maxGapMs: MAX_TAIL_GAP_MS,
+      });
+      if (tail.reason === "app-windowed") {
+        return { logTail: tail.lines.map((line) => line.raw), logTailSource: tail.reason };
+      }
+      if (fallback === null || tail.reason === "no-app-lines") {
+        fallback = tail.reason;
+      }
+    }
+    return { logTail: [], logTailSource: fallback ?? "none" };
   };
 
   const ingest = async (

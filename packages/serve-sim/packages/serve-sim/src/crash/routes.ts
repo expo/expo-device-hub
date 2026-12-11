@@ -16,7 +16,9 @@ function wantsTail(rawUrl: string): boolean {
 }
 
 function holdDeviceTail(buffers: LogBufferCache, udid: string): () => void {
-  return buffers.ensure(udid).subscribeBatch(() => {});
+  // Hold user-app logs so system daemon chatter cannot evict the crashed app's lines
+  // during ReportCrash's write delay, and share the ring with user-apps log collectors.
+  return buffers.ensure(udid, "user-apps").subscribeBatch(() => {});
 }
 
 export async function handleCrashesRequestAfter(
