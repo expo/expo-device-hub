@@ -13,6 +13,8 @@ import {
   recordEmulatorLaunchCameraState,
   type CameraEngineRegistry,
   type CameraMode,
+  type CameraWatcher,
+  type CameraWatcherRuntime,
 } from "./camera.ts";
 import { captureScreenshot, screenshotResponse } from "./screenshot-response.ts";
 import { getExecSnapshot } from "./exec.ts";
@@ -340,6 +342,8 @@ export type ServerDependencies = {
   readCameraInstanceId?: (serial: string) => string | null | Promise<string | null>;
   readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
   cameraRegistry?: CameraEngineRegistry;
+  cameraWatcherRuntime?: CameraWatcherRuntime;
+  createCameraWatcher?: (serial: string) => CameraWatcher;
   loadAccessibility?: (serial: string, signal: AbortSignal) => Promise<AccessibilitySnapshot>;
   setLocation?: (serial: string, fix: GeoFix, signal: AbortSignal) => Promise<void>;
   /** Read the display pose, like `setLocation`, for each device's state; adb by default. */
@@ -416,6 +420,12 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         : {}),
       ...(dependencies.readEmulatorVersion
         ? { readVersion: dependencies.readEmulatorVersion }
+        : {}),
+      ...(dependencies.cameraWatcherRuntime
+        ? { watcherRuntime: dependencies.cameraWatcherRuntime }
+        : {}),
+      ...(dependencies.createCameraWatcher
+        ? { createWatcher: dependencies.createCameraWatcher }
         : {}),
     });
   const readMode = (serial: string) =>

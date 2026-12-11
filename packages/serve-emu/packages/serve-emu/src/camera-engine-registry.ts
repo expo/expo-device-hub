@@ -22,6 +22,33 @@ import {
   type EmulatorVersion,
   type RemoveEngineFilesOptions,
 } from "./camera-feed-validation.ts";
+import {
+  CameraWatcher,
+  readCameraUsageOnce,
+  type ActiveCamera,
+  type CameraMetadata,
+  type CameraUsageReadResult,
+  type CameraWatcherRuntime,
+  type CameraWatcherSnapshot,
+  type DisplayMetadata,
+  type PhysicalRotation,
+} from "./camera-watcher.ts";
+import type { CameraFacing } from "./shared/api-contracts.ts";
+
+export type CameraWatcherLease = {
+  watcher: CameraWatcher;
+  release: () => Promise<void>;
+};
+
+export type CameraActivitySnapshot = {
+  inUse: boolean | null;
+  activeCameraIds: readonly string[];
+  activeCameras: readonly ActiveCamera[];
+  activeFacing: CameraFacing | null;
+  physicalRotation: PhysicalRotation | null;
+  cameras: readonly CameraMetadata[];
+  display: DisplayMetadata | null;
+};
 
 export type CameraEngineRegistryOptions = {
   feedRoot: () => string;
@@ -56,11 +83,23 @@ export type CameraEngineRegistryOptions = {
   readFallbackInstanceId?: (serial: string) => string | null | Promise<string | null>;
   isVersionSupported?: (mode: CameraMode) => Promise<boolean>;
   removeFiles?: (serial: string, root: string, options?: RemoveEngineFilesOptions) => Promise<void>;
+  /** Optional factory for per-serial `CameraWatcher` instances (tests / custom runtimes). */
+  createWatcher?: (serial: string) => CameraWatcher;
+  /** Optional runtime overrides passed to default `CameraWatcher` instances and one-shot reads. */
+  watcherRuntime?: CameraWatcherRuntime;
+  /** Optional one-shot `dumpsys media.camera` reader when no `CameraWatcher` is active. */
+  readCameraUsageOnce?: (serial: string) => Promise<CameraUsageReadResult>;
 };
 
 type CachedInstanceIdentity = {
   primary: string | null;
   fallback: string | null;
+};
+
+type ManagedWatcher = {
+  watcher: CameraWatcher;
+  refCount: number;
+  engineUnsubscribe: (() => void) | null;
 };
 
 /**
@@ -72,6 +111,7 @@ type CachedInstanceIdentity = {
 export class CameraEngineRegistry {
   readonly #options: CameraEngineRegistryOptions;
   readonly #engines = new Map<string, CameraFeedEngine>();
+  readonly #watchers = new Map<string, ManagedWatcher>();
   readonly #unimplementedSerials = new Set<string>();
   readonly #modeCache = new Map<string, CameraMode>();
   readonly #avdDirs = new Map<string, string>();
@@ -91,10 +131,111 @@ export class CameraEngineRegistry {
     return this.#engines.get(serial);
   }
 
-  /** Whether this registry holds any live engine, cached mode/AVD dir, version override, or UNIMPLEMENTED flag for `serial`. */
+  /** Return the active `CameraWatcher` for `serial`, if any consumer currently holds a lease. */
+  getWatcher(serial: string): CameraWatcher | undefined {
+    const entry = this.#watchers.get(serial);
+    return entry && !entry.watcher.isDisposed() ? entry.watcher : undefined;
+  }
+
+  /** Return the current snapshot of `serial`'s active `CameraWatcher`, or `null` if none is running. */
+  getWatcherSnapshot(serial: string): CameraWatcherSnapshot | null {
+    return this.getWatcher(serial)?.getSnapshot() ?? null;
+  }
+
+  /**
+   * Acquire a reference-counted `CameraWatcher` lease for `serial`. Starts the
+   * on-device DEX watcher (with automatic `dumpsys` fallback) on the first
+   * lease, wires its updates into `serial`'s `CameraFeedEngine` (driving rule
+   * 14 pause/resume and rotation/metadata propagation), and disposes the
+   * watcher when the last lease is released or when `serial` is disposed.
+   * @ref LLP 0030#detection-of-an-app-that-uses-the-camera — run watcher while consumers watch the emulator
+   */
+  acquireWatcher(serial: string): CameraWatcherLease {
+    let entry = this.#watchers.get(serial);
+    if (!entry || entry.watcher.isDisposed()) {
+      const watcher =
+        this.#options.createWatcher?.(serial) ??
+        new CameraWatcher({
+          serial,
+          runtime: this.#options.watcherRuntime,
+        });
+      entry = {
+        watcher,
+        refCount: 0,
+        engineUnsubscribe: null,
+      };
+      this.#watchers.set(serial, entry);
+      this.#ensureInstanceCaptured(serial);
+      const engine = this.#engines.get(serial);
+      if (engine && !engine.isDisposed()) {
+        entry.engineUnsubscribe = engine.attachWatcher(watcher);
+      }
+      watcher.start();
+    }
+
+    entry.refCount += 1;
+    const leasedEntry = entry;
+    let released = false;
+    return {
+      watcher: leasedEntry.watcher,
+      release: async () => {
+        if (released) return;
+        released = true;
+        leasedEntry.refCount = Math.max(0, leasedEntry.refCount - 1);
+        if (leasedEntry.refCount === 0 && this.#watchers.get(serial) === leasedEntry) {
+          this.#watchers.delete(serial);
+          leasedEntry.engineUnsubscribe?.();
+          leasedEntry.engineUnsubscribe = null;
+          const engine = this.#engines.get(serial);
+          if (engine && !engine.isDisposed()) {
+            engine.setInUse(null);
+          }
+          await leasedEntry.watcher.dispose();
+        }
+      },
+    };
+  }
+
+  /**
+   * Read current camera usage, active cameras, physical rotation, and camera
+   * metadata for `serial`. Uses the active `CameraWatcher` snapshot with zero
+   * adb calls when running; otherwise performs a one-shot `dumpsys media.camera`
+   * read (and runs zero adb commands for non-emulator serials).
+   * @ref LLP 0030#detection-of-an-app-that-uses-the-camera — live watcher or one-shot read
+   */
+  async readCameraActivity(serial: string): Promise<CameraActivitySnapshot> {
+    await this.syncInstance(serial);
+    const snapshot = this.getWatcherSnapshot(serial);
+    if (snapshot) {
+      return {
+        inUse: snapshot.inUse,
+        activeCameraIds: snapshot.activeCameraIds,
+        activeCameras: snapshot.activeCameras,
+        activeFacing: snapshot.activeFacing,
+        physicalRotation: snapshot.physicalRotation,
+        cameras: snapshot.cameras,
+        display: snapshot.display,
+      };
+    }
+    const usage = this.#options.readCameraUsageOnce
+      ? await this.#options.readCameraUsageOnce(serial)
+      : await readCameraUsageOnce(serial, this.#options.watcherRuntime);
+    return {
+      inUse: usage.inUse,
+      activeCameraIds: usage.activeCameraIds,
+      activeCameras: usage.activeCameras,
+      activeFacing: usage.activeFacing,
+      physicalRotation: null,
+      cameras: [],
+      display: null,
+    };
+  }
+
+  /** Whether this registry holds any live engine, watcher, cached mode/AVD dir, version override, or UNIMPLEMENTED flag for `serial`. */
   hasState(serial: string): boolean {
     return (
       this.#engines.has(serial) ||
+      this.#watchers.has(serial) ||
       this.#unimplementedSerials.has(serial) ||
       this.#modeCache.has(serial) ||
       this.#avdDirs.has(serial) ||
@@ -404,6 +545,11 @@ export class CameraEngineRegistry {
       },
     });
     this.#engines.set(serial, engine);
+    const watcherEntry = this.#watchers.get(serial);
+    if (watcherEntry && !watcherEntry.watcher.isDisposed()) {
+      watcherEntry.engineUnsubscribe?.();
+      watcherEntry.engineUnsubscribe = engine.attachWatcher(watcherEntry.watcher);
+    }
     return engine;
   }
 
@@ -442,11 +588,17 @@ export class CameraEngineRegistry {
     }
     const engine = this.#engines.get(serial);
     this.#engines.delete(serial);
+    const watcherEntry = this.#watchers.get(serial);
+    this.#watchers.delete(serial);
+    watcherEntry?.engineUnsubscribe?.();
+    const watcherDispose = watcherEntry
+      ? watcherEntry.watcher.dispose().catch(() => {})
+      : Promise.resolve();
     const previous = this.#pendingDisposes.get(serial);
     const removeFiles = this.#options.removeFiles ?? removeEngineFiles;
 
     // If an engine exists, kick off its synchronous teardown immediately before awaiting prior cleanup.
-    const work = engine
+    const engineWork = engine
       ? engine.dispose({ ...options, waitBeforeCleanup: previous })
       : (async () => {
           if (previous) {
@@ -456,6 +608,7 @@ export class CameraEngineRegistry {
             await removeFiles(serial, this.#options.feedRoot(), options);
           }
         })();
+    const work = Promise.all([engineWork, watcherDispose]).then(() => {});
 
     const tracked = work.finally(() => {
       if (this.#pendingDisposes.get(serial) === tracked) {
@@ -537,6 +690,7 @@ export class CameraEngineRegistry {
     return Array.from(
       new Set([
         ...this.#engines.keys(),
+        ...this.#watchers.keys(),
         ...this.#unimplementedSerials,
         ...this.#modeCache.keys(),
         ...this.#avdDirs.keys(),

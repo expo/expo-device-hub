@@ -50,8 +50,17 @@ import {
   type LiveFrame,
   type SourceOperation,
 } from "./camera-reload-queue.ts";
+import type {
+  ActiveCamera,
+  CameraMetadata,
+  CameraWatcher,
+  CameraWatcherSnapshot,
+  DisplayMetadata,
+  PhysicalRotation,
+} from "./camera-watcher.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import { listHostWebcams } from "./emulator.ts";
+import type { CameraFacing } from "./shared/api-contracts.ts";
 
 export type CameraFeedEngineOptions = {
   serial: string;
@@ -121,6 +130,12 @@ export class CameraFeedEngine {
   #lastFrameAppliedAt: number | null = null;
   #streamingTimer: unknown = null;
   #inUse: boolean | null = null;
+  #activeCameras: ActiveCamera[] = [];
+  #activeFacing: CameraFacing | null = null;
+  #physicalRotation: PhysicalRotation | null = null;
+  #cameras: CameraMetadata[] = [];
+  #display: DisplayMetadata | null = null;
+  #watcherUnsubscribe: (() => void) | null = null;
   #storedImagePath: string | null = null;
   #activeSceneImagePath: string | null = null;
   readonly #retiredImagePaths = new Set<string>();
@@ -232,6 +247,119 @@ export class CameraFeedEngine {
   }
 
   /**
+   * Apply a `CameraWatcher` snapshot to this engine, updating `inUse` (driving
+   * rule 14 pause/resume), active cameras/facing, physical rotation, camera
+   * characteristics metadata, and display geometry in a single state update.
+   * @ref LLP 0030#detection-of-an-app-that-uses-the-camera — feed watcher events into the engine
+   * @ref LLP 0030#feed-engine-rules — rule 14: pause reloads while no app uses the camera
+   */
+  applyWatcherSnapshot(snapshot: CameraWatcherSnapshot): void {
+    if (this.#disposed) return;
+    const previousInUse = this.#currentInUse();
+    let changed = false;
+
+    if (this.#inUse !== snapshot.inUse) {
+      this.#inUse = snapshot.inUse;
+    }
+    if (previousInUse !== this.#currentInUse()) {
+      changed = true;
+    }
+
+    const nextActiveCameras = snapshot.activeCameras.map((camera) => ({ ...camera }));
+    if (
+      nextActiveCameras.length !== this.#activeCameras.length ||
+      nextActiveCameras.some(
+        (camera, index) =>
+          camera.cameraId !== this.#activeCameras[index]!.cameraId ||
+          camera.facing !== this.#activeCameras[index]!.facing,
+      )
+    ) {
+      this.#activeCameras = nextActiveCameras;
+      changed = true;
+    }
+
+    if (this.#activeFacing !== snapshot.activeFacing) {
+      this.#activeFacing = snapshot.activeFacing;
+      changed = true;
+    }
+
+    if (this.#physicalRotation !== snapshot.physicalRotation) {
+      this.#physicalRotation = snapshot.physicalRotation;
+      changed = true;
+    }
+
+    const nextCameras = snapshot.cameras.map((camera) => ({
+      ...camera,
+      activeArray: camera.activeArray ? { ...camera.activeArray } : null,
+      fpsRanges: camera.fpsRanges.map(([lo, hi]) => [lo, hi] as const),
+    }));
+    if (
+      nextCameras.length !== this.#cameras.length ||
+      nextCameras.some((camera, index) => {
+        const prev = this.#cameras[index]!;
+        return (
+          camera.id !== prev.id ||
+          camera.facing !== prev.facing ||
+          camera.sensorOrientation !== prev.sensorOrientation ||
+          camera.activeArray?.width !== prev.activeArray?.width ||
+          camera.activeArray?.height !== prev.activeArray?.height ||
+          camera.fpsRanges.length !== prev.fpsRanges.length ||
+          camera.fpsRanges.some(
+            (range, rangeIdx) =>
+              range[0] !== prev.fpsRanges[rangeIdx]![0] ||
+              range[1] !== prev.fpsRanges[rangeIdx]![1],
+          )
+        );
+      })
+    ) {
+      this.#cameras = nextCameras;
+      changed = true;
+    }
+
+    const nextDisplay = snapshot.display ? { ...snapshot.display } : null;
+    if (
+      (nextDisplay === null) !== (this.#display === null) ||
+      (nextDisplay !== null &&
+        this.#display !== null &&
+        (nextDisplay.width !== this.#display.width ||
+          nextDisplay.height !== this.#display.height ||
+          nextDisplay.rotation !== this.#display.rotation))
+    ) {
+      this.#display = nextDisplay;
+      changed = true;
+    }
+
+    if (changed) {
+      this.#emitStateChange();
+    }
+    this.notifyInUseChange();
+  }
+
+  /**
+   * Attach a `CameraWatcher` to this engine so camera availability, physical
+   * rotation, and metadata changes propagate automatically. Automatically
+   * detaches when the engine closes or disposes.
+   */
+  attachWatcher(watcher: CameraWatcher): () => void {
+    if (this.#disposed) return () => {};
+    this.#watcherUnsubscribe?.();
+    this.#watcherUnsubscribe = null;
+
+    const unsubscribe = watcher.subscribe((snapshot) => {
+      this.applyWatcherSnapshot(snapshot);
+    });
+    const detach = () => {
+      unsubscribe();
+      if (this.#watcherUnsubscribe === detach) {
+        this.#watcherUnsubscribe = null;
+      }
+    };
+    this.#watcherUnsubscribe = detach;
+    this.applyWatcherSnapshot(watcher.getSnapshot());
+    return detach;
+  }
+
+  /**
    * Notify the engine that the external `getInUse` provider's value may have
    * changed, waking the reload pump so a waiting frame is applied immediately
    * when `inUse` transitions from `false` to `true` or `null` (rule 14).
@@ -254,6 +382,15 @@ export class CameraFeedEngine {
       streaming: this.isStreaming(),
       liveSupported: !this.#unimplemented && isEmulatorSerial(this.serial),
       inUse: this.#currentInUse(),
+      activeCameras: this.#activeCameras.map((camera) => ({ ...camera })),
+      activeFacing: this.#activeFacing,
+      physicalRotation: this.#physicalRotation,
+      cameras: this.#cameras.map((camera) => ({
+        ...camera,
+        activeArray: camera.activeArray ? { ...camera.activeArray } : null,
+        fpsRanges: camera.fpsRanges.map(([lo, hi]) => [lo, hi] as const),
+      })),
+      display: this.#display ? { ...this.#display } : null,
       storedImagePath: this.#storedImagePath,
       storedVideoPath: this.#storedVideoPath,
     };
@@ -835,6 +972,8 @@ export class CameraFeedEngine {
     void (async () => {
       try {
         try {
+          this.#watcherUnsubscribe?.();
+          this.#watcherUnsubscribe = null;
           this.#queue.clearWaitingFrame();
           this.#clearStreamingTimer();
           this.#storedImagePath = null;

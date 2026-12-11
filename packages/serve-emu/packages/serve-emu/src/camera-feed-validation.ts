@@ -5,6 +5,14 @@
  * @ref LLP 0008#webcam-ids — host webcam ID syntax validation
  */
 
+import type {
+  ActiveCamera,
+  CameraMetadata,
+  DisplayMetadata,
+  PhysicalRotation,
+} from "./camera-watcher.ts";
+import type { CameraFacing } from "./shared/api-contracts.ts";
+
 export type EmulatorVersion = readonly [number, number, number];
 
 /**
@@ -72,6 +80,11 @@ export type CameraEngineState = {
   streaming: boolean;
   liveSupported: boolean;
   inUse: boolean | null;
+  activeCameras: readonly ActiveCamera[];
+  activeFacing: CameraFacing | null;
+  physicalRotation: PhysicalRotation | null;
+  cameras: readonly CameraMetadata[];
+  display: DisplayMetadata | null;
   storedImagePath: string | null;
   storedVideoPath: string | null;
 };
