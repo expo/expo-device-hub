@@ -39,10 +39,7 @@ beforeAll(() => {
     "--sdk",
     "macosx",
     "clang",
-    "-std=c11",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
+    ...flags,
     "-Dproc_listpids=eg_test_listpids",
     "-Dproc_pidinfo=eg_test_pidinfo",
     "-Dproc_pidpath=eg_test_pidpath",
@@ -117,18 +114,132 @@ test("probe ignores unrelated unavailable paths but rejects an unreadable Simula
 });
 
 test("probe skips a Simulator that exits during the argument read", () => {
-  expect(
-    run(visibilityProbe, [uid], { ...process.env, EG_TEST_PROBE_ERROR: "ARGS_EXITED" }).trim(),
-  ).toBe("null");
+  for (const mode of ["ARGS_EXITED", "ARGS_EXITED_EACCES"]) {
+    expect(run(visibilityProbe, [uid], { ...process.env, EG_TEST_PROBE_ERROR: mode }).trim()).toBe(
+      "null",
+    );
+  }
 });
 
 test("probe preserves the argument read error when candidate identity remains visible", () => {
   let failure: unknown;
   try {
-    run(visibilityProbe, [uid], { ...process.env, EG_TEST_PROBE_ERROR: "ARGS_UNREADABLE" });
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_UNREADABLE",
+      EG_TEST_PROBE_UDID: uid,
+    });
   } catch (error) {
     failure = error;
   }
   expect(failure).toBeDefined();
   expect(String((failure as { stderr: string }).stderr)).toContain("Permission denied");
+});
+
+test("probe skips pre-exec posix_spawn children of launchd_sim and finds the Simulator boot", () => {
+  const result = JSON.parse(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "PRE_EXEC_CHILD",
+      EG_TEST_PROBE_UDID: uid,
+    }),
+  );
+  expect(result).toEqual({ pid: 424243, startedAt: "1000:100" });
+});
+
+test("probe retries transient EINVAL on a live launchd_sim candidate while identity holds", () => {
+  const result = JSON.parse(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_TRANSIENT_EINVAL",
+      EG_TEST_PROBE_UDID: uid,
+    }),
+  );
+  expect(result).toEqual({ pid: 424242, startedAt: "1000:100" });
+});
+
+test("probe rejects persistent EINVAL or a changed process identity on argument read", () => {
+  for (const mode of [
+    "ARGS_PERSISTENT_EINVAL",
+    "ARGS_REUSED_PID_EINVAL",
+    "ARGS_EINVAL_PAST_BUDGET",
+    "ARGS_CHANGED_COMM_EINVAL",
+  ]) {
+    let failure: unknown;
+    try {
+      run(visibilityProbe, [uid], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: mode,
+        EG_TEST_PROBE_UDID: uid,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeDefined();
+    expect(String((failure as { stderr: string }).stderr)).toContain("424242");
+    expect(String((failure as { stderr: string }).stderr)).toContain("Invalid argument");
+  }
+});
+
+test("probe succeeds on the last EINVAL retry and skips a candidate that exits on retry", () => {
+  const result = JSON.parse(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_EINVAL_LAST_RETRY",
+      EG_TEST_PROBE_UDID: uid,
+    }),
+  );
+  expect(result).toEqual({ pid: 424242, startedAt: "1000:100" });
+  expect(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_EXITED_ON_RETRY_EINVAL",
+      EG_TEST_PROBE_UDID: uid,
+    }).trim(),
+  ).toBe("null");
+});
+
+test("probe skips a renamed exec child once its path leaves launchd_sim", () => {
+  for (const mode of ["ARGS_RENAMED_EXEC_CHILD", "ARGS_RENAMED_NONMATCH"]) {
+    const result = JSON.parse(
+      run(visibilityProbe, [uid], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: mode,
+        EG_TEST_PROBE_UDID: uid,
+      }),
+    );
+    expect(result).toEqual({ pid: 424243, startedAt: "1000:100" });
+  }
+});
+
+test("probe enforces post-read identity checks on matching and nonmatching argument reads", () => {
+  expect(
+    run(visibilityProbe, [uid], {
+      ...process.env,
+      EG_TEST_PROBE_ERROR: "ARGS_NONMATCH_EXITED",
+      EG_TEST_PROBE_UDID: uid,
+    }).trim(),
+  ).toBe("null");
+  for (const [mode, extra] of [
+    ["ARGS_RETRY_REUSED_NONMATCH", "cannot confirm Simulator boot candidate identity"],
+    ["ARGS_NONMATCH_CHANGED_COMM_SAME_PATH", "cannot confirm Simulator boot candidate identity"],
+    ["ARGS_MATCH_EXITED", "No such process"],
+    ["ARGS_MATCH_CHANGED_COMM", "cannot confirm Simulator boot candidate identity"],
+  ] as const) {
+    let failure: unknown;
+    try {
+      run(visibilityProbe, [uid], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: mode,
+        EG_TEST_PROBE_UDID: uid,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeDefined();
+    const stderr = String((failure as { stderr: string }).stderr);
+    expect(stderr).toContain("424242");
+    expect(stderr).toContain("cannot confirm Simulator boot candidate identity");
+    expect(stderr).toContain(extra);
+  }
 });
