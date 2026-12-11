@@ -619,6 +619,20 @@ npx --yes eas-cli@latest simulator:start --platform ios --type web-preview-only 
 
 EAS installs and launches the app before serve-sim starts. After the preview is up, drop an `.ipa` on the page to install another app. The page takes an `.ipa` or media, not an `.app` bundle or a build archive, so pass `--build-id` or `--application-archive-url` for those. Stop with `npx --yes eas-cli@latest simulator:stop`.
 
+### EAS preview of a branch canary
+
+A branch canary is a second way to preview unmerged changes. Run the Release workflow on the branch with **canary** on, as [Canary from a branch](../../../../RELEASING.md#canary-from-a-branch) describes. It publishes `@expo/serve-sim` and the other public packages to npm. Then pass the exact canary version as `--package-version`:
+
+```sh
+npm view @expo/serve-sim versions --json | grep <short-sha>
+
+npx --yes eas-cli@latest simulator:start --platform ios --type web-preview-only --non-interactive \
+  --name "serve-sim preview" \
+  --package-version <canary-version>
+```
+
+Compared with the CI package above, a branch canary works for any branch, does not expire, and gives an Android preview from the same run. It needs a manual run of the Release workflow, and it moves the npm `canary` dist-tag to the branch until the next push to `main`.
+
 ## Origin and attribution
 
 `serve-sim` was created and open-sourced by [Evan Bacon](https://github.com/EvanBacon) in the [original serve-sim project](https://github.com/EvanBacon/serve-sim). This repository is an Expo-maintained fork. We are grateful to Evan for creating the project and making it available to the community.

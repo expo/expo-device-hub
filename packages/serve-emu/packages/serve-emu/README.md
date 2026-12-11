@@ -963,7 +963,21 @@ npx --yes eas-cli@latest simulator:start --platform android --type web-preview-o
   --package-version '<download-url>'
 ```
 
-To preview `main` without a PR build, pass `--package-version canary`.
+### EAS preview of a branch canary
+
+A branch canary is a second way to preview unmerged changes. Run the Release workflow on the branch with **canary** on, as [Canary from a branch](https://github.com/expo/expo-device-hub/blob/main/RELEASING.md#canary-from-a-branch) describes. It publishes `expo-device-hub` and the other public packages to npm. Then pass the exact canary version as `--package-version`:
+
+```sh
+npm view expo-device-hub versions --json | grep <short-sha>
+
+npx --yes eas-cli@latest simulator:start --platform android --type web-preview-only --non-interactive \
+  --name "serve-emu preview" \
+  --package-version <canary-version>
+```
+
+Compared with the CI package above, a branch canary works for any branch, does not expire, and includes the native serve-sim build, so the same run also gives an iOS preview. It needs a manual run of the Release workflow, and it moves the npm `canary` dist-tag to the branch until the next push to `main`.
+
+To preview the latest canary, which is usually `main`, pass `--package-version canary`.
 
 ## Package Identity
 
