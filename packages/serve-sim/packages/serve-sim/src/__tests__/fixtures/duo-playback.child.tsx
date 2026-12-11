@@ -116,6 +116,65 @@ function recovery() {
   return button;
 }
 
+test("flat playback recovery centers its message with horizontal clearance and resumes without input", async () => {
+  await act(async () =>
+    root.render(
+      <SimulatorView
+        url="http://localhost"
+        streamMode="webrtc"
+        webRtcStream={stream}
+        onStreamTouch={input}
+        hideControls
+      />,
+    ),
+  );
+
+  const video = container.querySelector("video")!;
+  const button = recovery();
+  const card = button.parentElement!;
+  const overlay = card.parentElement!;
+  expect(card.style.textAlign).toBe("center");
+  expect(card.style.backgroundColor).toBe("");
+  expect(overlay.style.boxSizing).toBe("border-box");
+  expect(overlay.style.backgroundColor).toBe("rgba(0, 0, 0, 0.8)");
+  expect(Number.parseFloat(overlay.style.paddingLeft)).toBeGreaterThan(0);
+  expect(overlay.style.paddingRight).toBe(overlay.style.paddingLeft);
+
+  allowed.add(video);
+  input.mockClear();
+  await act(async () => button.click());
+  expect(input).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain("Start live view");
+  expect(container.querySelector("video")).toBe(video);
+});
+
+test("Duo playback recovery keeps centered translucent card styling", async () => {
+  const appliedPaddings: string[] = [];
+  const origSetProperty = dom.CSSStyleDeclaration.prototype.setProperty;
+  dom.CSSStyleDeclaration.prototype.setProperty = function (name, value, priority) {
+    if (name === "padding" && value) appliedPaddings.push(value);
+    return origSetProperty.call(this, name, value, priority);
+  };
+  try {
+    await render(1);
+  } finally {
+    dom.CSSStyleDeclaration.prototype.setProperty = origSetProperty;
+  }
+
+  const button = recovery();
+  const card = button.parentElement!;
+  const overlay = card.parentElement!;
+  expect(card.style.textAlign).toBe("center");
+  expect(card.style.boxSizing).toBe("border-box");
+  expect(card.style.borderRadius).toBe("16px");
+  expect(card.style.maxWidth).toBe("320px");
+  expect(card.style.backgroundColor).toBe("rgba(0, 0, 0, 0.72)");
+  expect(overlay.style.boxSizing).toBe("border-box");
+  expect(overlay.style.backgroundColor).toBe("transparent");
+  // Happy-DOM drops CSS clamp() values when parsing padding, so record the values React wrote.
+  expect(appliedPaddings).toEqual(["clamp(8px, 5%, 24px)", "clamp(8px, 5%, 24px)"]);
+});
+
 test("one recovery click starts both panels before the inner panel has a frame", async () => {
   await render(1);
   const videos = [...container.querySelectorAll("video")];
