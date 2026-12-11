@@ -1,0 +1,234 @@
+// Shared by the device audio e2e suites (LLP 0032). A werift peer receives the Opus RTP,
+// and a small C probe decodes it with AudioToolbox, so the runs need no ffmpeg.
+import { expect } from "bun:test";
+import { execFileSync, spawnSync } from "child_process";
+import { join } from "path";
+import { RTCPeerConnection, RTCRtpCodecParameters } from "werift";
+
+import { pollUntil } from "./helpers";
+
+const PROBE_SOURCE = join(import.meta.dir, "fixtures/audio-probe.c");
+export const TONE_HZ = 1_000;
+
+type AudioSection = { port: number; direction: string; ssrc: boolean; fmtp: string[] } | null;
+
+export function audioSection(sdp: string): AudioSection {
+  const sections = sdp.split(/\r?\nm=/).slice(1);
+  const audio = sections.find((section) => section.startsWith("audio "));
+  if (!audio) return null;
+  const lines = audio.split(/\r?\n/);
+  const direction =
+    lines.find((line) => /^a=(sendonly|recvonly|sendrecv|inactive)$/.test(line))?.slice(2) ?? "";
+  return {
+    port: Number(lines[0]!.split(" ")[1]),
+    direction,
+    ssrc: lines.some((line) => line.startsWith("a=ssrc:")),
+    fmtp: lines.filter((line) => line.startsWith("a=fmtp:")),
+  };
+}
+
+/** LLP 0032 negotiation: a server that sends audio answers sendonly with an SSRC and no DTX. */
+export function expectSendingAnswer(sdp: string): void {
+  const audio = audioSection(sdp);
+  expect(audio).not.toBeNull();
+  expect(audio!.port).toBeGreaterThan(0);
+  expect(audio!.direction).toBe("sendonly");
+  expect(audio!.ssrc).toBe(true);
+  expect(audio!.fmtp.join("\n")).not.toContain("usedtx=1");
+}
+
+/** A server that does not send audio answers inactive or rejects the m-line. */
+export function expectSilentAnswer(sdp: string): void {
+  const audio = audioSection(sdp);
+  expect(audio).not.toBeNull();
+  expect(audio!.port === 0 || audio!.direction === "inactive").toBe(true);
+  expect(audio!.ssrc).toBe(false);
+}
+
+/** Power of `hz` in `samples`, by the Goertzel algorithm. */
+function tonePower(samples: Float32Array, hz: number): number {
+  const coefficient = 2 * Math.cos((2 * Math.PI * hz) / 48_000);
+  let previous = 0;
+  let beforePrevious = 0;
+  for (const sample of samples) {
+    const current = sample + coefficient * previous - beforePrevious;
+    beforePrevious = previous;
+    previous = current;
+  }
+  return (
+    previous * previous + beforePrevious * beforePrevious - coefficient * previous * beforePrevious
+  );
+}
+
+type ReceivedAudio = { timestamp: number; payload: Buffer };
+
+export type Viewer = {
+  sessionId: string;
+  answerSdp: string;
+  videoPackets(): number;
+  audioPackets(): ReceivedAudio[];
+  close(): Promise<void>;
+};
+
+export type Signaling = {
+  offer(body: { type: "offer"; sdp: string; sessionId: string; codec: "vp8" }): Promise<string>;
+  close(sessionId: string): Promise<void>;
+};
+
+/** A receive-only peer. `audio: false` makes the offer of a browser from before audio. */
+export async function connectViewer(
+  signaling: Signaling,
+  options: { audio: boolean; offerDtx?: boolean },
+): Promise<Viewer> {
+  const pc = new RTCPeerConnection({
+    codecs: {
+      video: [
+        new RTCRtpCodecParameters({ mimeType: "video/VP8", clockRate: 90000, payloadType: 96 }),
+      ],
+      audio: [
+        new RTCRtpCodecParameters({
+          mimeType: "audio/opus",
+          clockRate: 48000,
+          channels: 2,
+          payloadType: 111,
+          // What browsers offer, so the fmtp line exists for `offerDtx`.
+          parameters: "minptime=10;useinbandfec=1",
+        }),
+      ],
+    },
+  });
+  let video = 0;
+  const audio: ReceivedAudio[] = [];
+  pc.addTransceiver("video", { direction: "recvonly" }).onTrack.subscribe((track) => {
+    track.onReceiveRtp.subscribe(() => {
+      video += 1;
+    });
+  });
+  if (options.audio) {
+    pc.addTransceiver("audio", { direction: "recvonly" }).onTrack.subscribe((track) => {
+      track.onReceiveRtp.subscribe((rtp) => {
+        audio.push({ timestamp: rtp.header.timestamp, payload: Buffer.from(rtp.payload) });
+      });
+    });
+  }
+  await pc.setLocalDescription(await pc.createOffer());
+  let sdp = pc.localDescription!.sdp;
+  // Ask for DTX, as a receiver may: the server must still send packets during silence.
+  if (options.offerDtx) {
+    sdp = sdp.replace(/(a=fmtp:111 [^\r\n]*)/, "$1;usedtx=1");
+    if (!sdp.includes("usedtx=1")) throw new Error("the offer has no Opus fmtp line for usedtx");
+  }
+  const sessionId = crypto.randomUUID();
+  let answerSdp: string;
+  try {
+    answerSdp = await signaling.offer({ type: "offer", sdp, sessionId, codec: "vp8" });
+  } catch (error) {
+    await pc.close();
+    throw error;
+  }
+  await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+  let closed = false;
+  return {
+    sessionId,
+    answerSdp,
+    videoPackets: () => video,
+    audioPackets: () => audio,
+    async close() {
+      if (closed) return;
+      closed = true;
+      await signaling.close(sessionId);
+      await pc.close();
+    },
+  };
+}
+
+export type AudioProbe = {
+  decodeOpus(packets: Buffer[]): Float32Array;
+  /** Whether each process runs Core Audio input or output IO. */
+  hostAudioIo(pids: number[]): { pid: number; input: boolean; output: boolean }[];
+};
+
+export function buildAudioProbe(dir: string): AudioProbe {
+  const probe = join(dir, "audio-probe");
+  execFileSync(
+    "xcrun",
+    [
+      "clang",
+      "-O2",
+      "-o",
+      probe,
+      PROBE_SOURCE,
+      "-framework",
+      "CoreAudio",
+      "-framework",
+      "AudioToolbox",
+    ],
+    { stdio: "pipe" },
+  );
+  return {
+    decodeOpus(packets) {
+      const framed = Buffer.concat(
+        packets.flatMap((payload) => {
+          const length = Buffer.alloc(4);
+          length.writeUInt32LE(payload.length);
+          return [length, payload];
+        }),
+      );
+      const pcm = execFileSync(probe, ["decode-opus"], { input: framed, maxBuffer: 64 << 20 });
+      return new Float32Array(pcm.buffer, pcm.byteOffset, Math.floor(pcm.length / 4));
+    },
+    hostAudioIo(pids) {
+      const out = execFileSync(probe, ["process", ...pids.map(String)], { encoding: "utf8" });
+      return out
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { pid: number; input: boolean; output: boolean });
+    },
+  };
+}
+
+export function descendantPids(pid: number): number[] {
+  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  const children = out.split("\n").filter(Boolean).map(Number);
+  return [pid, ...children.flatMap(descendantPids)];
+}
+
+/**
+ * Three seconds of a source that alternates 500 ms of a 0.5-amplitude TONE_HZ sine with
+ * 500 ms of zeros: a packet for every 20 ms, also in the silence, and the tone decodes intact.
+ * RTP timestamps measure the sender. Arrival times would measure the test process instead.
+ */
+export async function expectContinuousTone(viewer: Viewer, probe: AudioProbe): Promise<void> {
+  const count = 150;
+  expect(await pollUntil(() => viewer.audioPackets().length >= count, 30_000, 50)).toBe(true);
+  const packets = viewer.audioPackets().slice(0, count);
+  // 960 ticks of the 48 kHz RTP clock is one 20 ms Opus frame. DTX would skip ahead.
+  const steps = new Set(
+    packets.slice(1).map((packet, index) => (packet.timestamp - packets[index]!.timestamp) >>> 0),
+  );
+  expect([...steps]).toEqual([960]);
+
+  const pcm = probe.decodeOpus(packets.map((packet) => packet.payload));
+  expect(pcm.length).toBeGreaterThan(48_000 * 2);
+  const peak = pcm.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+  // Gain control or noise suppression would change the level.
+  expect(peak).toBeGreaterThan(0.3);
+  expect(peak).toBeLessThan(0.7);
+  const tone = tonePower(pcm, TONE_HZ);
+  for (const other of [500, 750, 1_250, 1_500, 2_000]) {
+    expect(tone).toBeGreaterThan(tonePower(pcm, other) * 50);
+  }
+}
+
+/** Interleaved float32 stereo, 480 frames, matching the helper contract. */
+export function toneChunk(index: number, alternate: boolean): Buffer {
+  const buffer = Buffer.alloc(480 * 8);
+  for (let frame = 0; frame < 480; frame += 1) {
+    const sample = index * 480 + frame;
+    const silent = alternate && Math.floor(sample / 24_000) % 2 === 1;
+    const value = silent ? 0 : 0.5 * Math.sin((2 * Math.PI * TONE_HZ * sample) / 48_000);
+    buffer.writeFloatLE(value, frame * 8);
+    buffer.writeFloatLE(value, frame * 8 + 4);
+  }
+  return buffer;
+}

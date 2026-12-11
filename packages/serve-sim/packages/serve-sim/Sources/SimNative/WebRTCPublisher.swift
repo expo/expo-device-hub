@@ -6,6 +6,7 @@ import Accelerate
 import VideoToolbox
 import LiveKitWebRTC
 import StreamingPolicy
+import WebRTCAudioShim
 
 private let webRTCDebugEnabled: Bool = {
     switch ProcessInfo.processInfo.environment["SERVE_SIM_WEBRTC_DEBUG"]?
@@ -151,6 +152,7 @@ struct WebRTCSenderStatsReport: Codable {
     let viewerResize: ViewerResizeCounters?
     let sharedCanvas: WebRTCSharedCanvas?
     let sharedEncoderPeers: [SharedEncoderPeerStats]?
+    let audio: WebRTCAudioStatus?
 }
 
 private final class WebRTCSignalingCompletion: @unchecked Sendable {
@@ -220,6 +222,10 @@ final class WebRTCPublisher: @unchecked Sendable {
     private let videoSource: LKRTCVideoSource
     private let videoTrack: LKRTCVideoTrack
     private let capturer: LKRTCVideoCapturer
+    private let audioFeed: WebRTCAudioFeed
+    private let audioDevice: SSPushAudioDevice
+    /// One track for every peer: the device feeds all of the factory's audio senders.
+    private let audioTrack: LKRTCAudioTrack
     private var sessions: [String: WebRTCSession] = [:]
     private var pendingOffer: PendingWebRTCOffer?
     private var cancelledSessionIds = Set<String>()
@@ -287,8 +293,10 @@ final class WebRTCPublisher: @unchecked Sendable {
     private var panelCadence: PanelFrameCadence?
     private let fixedPanel: Bool
 
-    init(maxFps: Int, targetBitrate: Int, maxDimension: Int, encodeCanvas: Dimensions, fixedPanel: Bool = false) {
+    init(maxFps: Int, targetBitrate: Int, maxDimension: Int, encodeCanvas: Dimensions, fixedPanel: Bool = false,
+         audioFeed: WebRTCAudioFeed = WebRTCAudioFeed()) {
         self.fixedPanel = fixedPanel
+        self.audioFeed = audioFeed
         self.panelCadence = fixedPanel ? PanelFrameCadence() : nil
         let frameRatePolicy = WebRTCFrameRatePolicy(configuredFramesPerSecond: maxFps)
         let normalizedMaxFps = frameRatePolicy.outputFramesPerSecond
@@ -318,10 +326,24 @@ final class WebRTCPublisher: @unchecked Sendable {
         )
         sharedEncoderFactory = encoderFactory
         let decoderFactory = LKRTCDefaultVideoDecoderFactory()
-        factory = LKRTCPeerConnectionFactory(
-            encoderFactory: encoderFactory,
-            decoderFactory: decoderFactory
-        )
+        // @ref LLP 0032#ios-audio-track — the factory's audio device never opens a host device.
+        // The default module is Core Audio: an audio sender would record from the Mac's microphone.
+        let audioDevice = audioFeed.makeDevice()
+        self.audioDevice = audioDevice
+        factory = SSMakePeerConnectionFactory(encoderFactory, decoderFactory, audioDevice)
+        // Device audio is already mixed. Echo cancellation, noise suppression, and gain control
+        // would treat app sound and speech as a microphone signal and change it.
+        let audioSource = factory.audioSource(with: LKRTCMediaConstraints(
+            mandatoryConstraints: [
+                "googEchoCancellation": "false",
+                "googAutoGainControl": "false",
+                "googNoiseSuppression": "false",
+                "googHighpassFilter": "false",
+            ],
+            optionalConstraints: nil
+        ))
+        audioTrack = factory.audioTrack(with: audioSource, trackId: "simulator-audio")
+        audioTrack.isEnabled = true
         videoSource = factory.videoSource(forScreenCast: false)
         videoTrack = factory.videoTrack(with: videoSource, trackId: "simulator-video")
         videoTrack.isEnabled = true
@@ -964,6 +986,8 @@ final class WebRTCPublisher: @unchecked Sendable {
             }
             sessions.removeAll()
             setFrameAcceptance(false)
+            refreshAudioPeers()
+            audioFeed.releaseDevice(audioDevice)
             pumpTimer?.cancel()
             pumpTimer = nil
             if let activityToken {
@@ -1145,6 +1169,12 @@ final class WebRTCPublisher: @unchecked Sendable {
 
     private func refreshFrameAcceptance() {
         setFrameAcceptance(!captureSuspended && sessions.values.contains(where: \.isConnected))
+        refreshAudioPeers()
+    }
+
+    // @ref LLP 0032#capture-lifetime — a connected peer whose answer sends audio counts, muted or not.
+    private func refreshAudioPeers() {
+        audioFeed.reportPeers(sessions.values.filter { $0.isConnected && $0.audioAccepted }.count)
     }
 
     private func createAnswer(
@@ -1187,7 +1217,10 @@ final class WebRTCPublisher: @unchecked Sendable {
         delegate.peerConnection = peerConnection
         pendingOffer = PendingWebRTCOffer(session: session, completion: completion)
 
-        let remoteDescription = LKRTCSessionDescription(type: .offer, sdp: request.sdp)
+        // @ref LLP 0032#negotiation — packets must keep flowing during silence, so no Opus DTX.
+        let remoteDescription = LKRTCSessionDescription(
+            type: .offer, sdp: OpusDTXPolicy.removingDTX(fromOffer: request.sdp)
+        )
         peerConnection.setRemoteDescription(remoteDescription) { error in
             self.queue.async {
                 if let error {
@@ -1210,6 +1243,7 @@ final class WebRTCPublisher: @unchecked Sendable {
                 }
                 self.attachVideoTrack(to: peerConnection, session: session,
                                       codec: lowLevelOffer ? "VP8" : request.codec)
+                let audioTransceiver = self.answerAudio(on: peerConnection)
                 peerConnection.answer(for: constraints) { answer, error in
                     self.queue.async {
                         if let error {
@@ -1267,6 +1301,7 @@ final class WebRTCPublisher: @unchecked Sendable {
                                 session.h264LevelIdc = StreamCodecPolicy.isH264(session.codecName)
                                     ? H264LevelPolicy.negotiatedLevel(offer: request.sdp, answer: answer.sdp)
                                     : nil
+                                session.audioAccepted = audioTransceiver.map(Self.sendsAudio) ?? false
                                 self.refreshEncodeCanvas()
                                 self.applySenderParameters(to: session)
                                 session.waitForIceGathering { completed in
@@ -1401,6 +1436,49 @@ final class WebRTCPublisher: @unchecked Sendable {
         session.codecName = applyVideoCodecPreference(codec, to: transceiver)
         session.videoSender = transceiver.sender
         applySenderParameters(to: session)
+    }
+
+    /// The browser's offer decides whether an audio m-line exists; serve-sim decides whether
+    /// it carries sound. Nil when the offer has no audio m-line, as from a browser before audio.
+    // @ref LLP 0032#negotiation — without audio for this device, answer inactive and keep video.
+    private func answerAudio(on peerConnection: LKRTCPeerConnection) -> LKRTCRtpTransceiver? {
+        guard let transceiver = peerConnection.transceivers.first(where: { $0.mediaType == .audio }) else {
+            return nil
+        }
+        var directionError: NSError?
+        if audioFeed.isEnabled {
+            transceiver.sender.track = audioTrack
+            transceiver.sender.streamIds = ["stream0"]
+            let codecs = factory.rtpSenderCapabilities(forKind: "audio").codecs
+            let opus = codecs.filter { $0.name.caseInsensitiveCompare("opus") == .orderedSame }
+            if !opus.isEmpty {
+                do {
+                    try transceiver.setCodecPreferences(
+                        opus + codecs.filter { codec in !opus.contains { $0 === codec } }, error: ()
+                    )
+                } catch {
+                    streamLog("[webrtc] Could not prefer Opus: \(error.localizedDescription)")
+                }
+            }
+            transceiver.setDirection(.sendOnly, error: &directionError)
+        } else {
+            transceiver.setDirection(.inactive, error: &directionError)
+        }
+        if let directionError {
+            streamLog("[webrtc] Failed to set audio transceiver direction: \(directionError.localizedDescription)")
+        }
+        return transceiver
+    }
+
+    /// An offer that cannot receive audio leaves the answer inactive even when serve-sim offers it.
+    private static func sendsAudio(_ transceiver: LKRTCRtpTransceiver) -> Bool {
+        var direction = LKRTCRtpTransceiverDirection.inactive
+        guard transceiver.currentDirection(&direction) else { return false }
+        return direction == .sendOnly || direction == .sendRecv
+    }
+
+    func audioStatus() -> WebRTCAudioStatus {
+        audioFeed.status()
     }
 
     private func createFallbackVideoTransceiver(on peerConnection: LKRTCPeerConnection) -> LKRTCRtpTransceiver? {
@@ -2242,6 +2320,8 @@ private final class WebRTCSession {
     var videoSender: LKRTCRtpSender?
     var codecName = "H264"
     var isConnected = false
+    /// The applied answer sends audio to this peer.
+    var audioAccepted = false
     /// `level_idc` the peer advertised for H.264.
     var h264LevelIdc: Int?
     /// Long edge the negotiated H.264 level allowed at the last apply, nil when none bound.

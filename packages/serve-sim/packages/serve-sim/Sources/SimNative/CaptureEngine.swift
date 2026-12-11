@@ -118,6 +118,8 @@ actor CaptureEngine {
     private(set) var screenSize = Dimensions(width: 0, height: 0)
     private var consumers = [UUID: CaptureConsuming]()
     private var webRTCPublisher: WebRTCPublisher?
+    /// Outlives each publisher, so JS keeps one feed for the capture.
+    nonisolated let audioFeed = WebRTCAudioFeed()
     private var webRTCConsumerId: UUID?
     private var webRTCEncodeCanvas = Dimensions(width: 0, height: 0)
     /// The shared H.264 canvas the publisher encodes at, as last reported.
@@ -467,7 +469,8 @@ actor CaptureEngine {
             ),
             viewerResize: webRTCPublisher?.viewerResizeCounters(),
             sharedCanvas: webRTCPublisher?.sharedCanvasStatus(),
-            sharedEncoderPeers: webRTCPublisher?.sharedEncoderPeerStats()
+            sharedEncoderPeers: webRTCPublisher?.sharedEncoderPeerStats(),
+            audio: audioFeed.status()
         ))
         return String(decoding: data, as: UTF8.self)
     }
@@ -684,7 +687,8 @@ actor CaptureEngine {
             targetBitrate: options.h264Bitrate,
             maxDimension: options.maxDimension,
             encodeCanvas: webRTCEncodeCanvas,
-            fixedPanel: screenID != nil
+            fixedPanel: screenID != nil,
+            audioFeed: audioFeed
         )
         let consumerId = UUID()
         consumers[consumerId] = WebRTCConsumer(publisher: publisher)

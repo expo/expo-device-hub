@@ -299,6 +299,32 @@ private func u32(_ v: Int) -> UInt32 {
         try await engine.webRTCSenderStats(sessionId: sessionId.isEmpty ? nil : sessionId)
     }
 
+    /// New WebRTC offers accept audio only while this is on.
+    @NodeMethod func setAudioOutputEnabled(_ enabled: Bool) {
+        engine.audioFeed.setEnabled(enabled)
+    }
+
+    /// Interleaved float32 48 kHz stereo. Synchronous: the copy into libwebrtc is short, and
+    /// JS bounds the queue in front of it. False when no audio sender is live.
+    @NodeMethod func pushAudio(_ pcm: NodeTypedArray<UInt8>) throws -> Bool {
+        try pcm.withUnsafeMutableRawBytes { engine.audioFeed.push(UnsafeRawBufferPointer($0)) }
+    }
+
+    /// Calls `onChange(count)` now and whenever the number of connected peers that accepted
+    /// audio changes.
+    @NodeMethod func subscribeAudioPeers(_ onChange: NodeFunction) async throws -> NodeFunction {
+        let feed = engine.audioFeed
+        feed.setPeerObserver { [weak self] count in
+            guard let self else { return }
+            Task {
+                try? await self.queue.run {
+                    _ = try? await onChange.call([count]).as(NodePromise.self)?.value
+                }
+            }
+        }
+        return try NodeFunction { feed.setPeerObserver(nil) }
+    }
+
     @NodeMethod func activeScreenId() async throws -> Int {
         Int(try await engine.activeScreenID())
     }
