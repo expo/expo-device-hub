@@ -1,9 +1,11 @@
+import { isEmulatorSerial } from "./device-capabilities.ts";
 import {
   EmulatorGrpcClient,
   ensureEmulatorGrpcEndpoint,
   type AudioOutputFormat,
   type EmulatorAudioPacket,
 } from "./emulator-grpc.ts";
+import type { WebRtcAudioSource } from "./webrtc-publisher.ts";
 import {
   OPUS_CHANNELS,
   OPUS_FRAME_BYTES,
@@ -11,6 +13,7 @@ import {
   OPUS_SAMPLE_RATE,
   OpusEncoder,
   type OpusEncoderOptions,
+  supportsLibopus,
 } from "./opus-encoder.ts";
 
 /** The format that serve-emu asks `streamAudio` for: what Opus encodes without resampling. */
@@ -445,4 +448,25 @@ export class EmulatorAudioCapture {
       this.#encoderFailed(`ffmpeg did not read its input for ${ENCODER_STUCK_MS} ms`);
     }
   }
+}
+
+/**
+ * The WebRTC audio source of one device: its emulator capture. Audio is available only for an
+ * emulator, and only when ffmpeg has libopus; otherwise the answer turns audio off.
+ */
+export function createEmulatorAudioSource(
+  serial: string,
+  options: {
+    capture?: EmulatorAudioCapture;
+    canEncode?: (signal?: AbortSignal) => Promise<boolean>;
+  } = {},
+): WebRtcAudioSource {
+  const capture = options.capture ?? new EmulatorAudioCapture({ serial });
+  const canEncode = options.canEncode ?? supportsLibopus;
+  return {
+    available: async (signal) => isEmulatorSerial(serial) && (await canEncode(signal)),
+    subscribe: (listener) => capture.subscribe(listener),
+    close: () => capture.close(),
+    snapshot: () => capture.snapshot(),
+  };
 }

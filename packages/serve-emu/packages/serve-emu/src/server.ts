@@ -87,6 +87,7 @@ import { parseGesture, type Gesture } from "./input.ts";
 import { ClientTouchState, replayTouchInput } from "./client-touch-state.ts";
 import { ControlInputError, ControlInputQueue } from "./control-input-queue.ts";
 import { availableStreamModesForSerial, isEmulatorSerial } from "./device-capabilities.ts";
+import { createEmulatorAudioSource } from "./emulator-audio.ts";
 import { parseGeoFix, setEmulatorLocationAsync, type GeoFix } from "./location.ts";
 import { parseRoutePlaybackRequest } from "./route-playback.ts";
 import { parseSessionReplayMultiplier, SessionReplayConflictError } from "./session-recorder.ts";
@@ -1255,6 +1256,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
 
     const task = openWebRtcPublisher({
       settings: webRtcStreamSettings,
+      audio: createEmulatorAudioSource(context.serial),
       onKeyframeRequest: (reason) => {
         const recovery = recoveries.get(context);
         const webRtcState = webRtcRecoveryStates.get(context);

@@ -1,0 +1,453 @@
+import { describe, expect, test } from "bun:test";
+import type nodeDataChannel from "node-datachannel";
+import { createEmulatorAudioSource } from "../src/emulator-audio.ts";
+import {
+  deactivateAudioSections,
+  injectVideoSsrc,
+  selectOpusMedia,
+  type WebRtcAudioSource,
+  WebRtcPublisher,
+} from "../src/webrtc-publisher.ts";
+
+const SESSION = "00000000-0000-4000-8000-000000000000";
+const SESSION_2 = "00000000-0000-4000-8000-000000000001";
+
+const VIDEO_OFFER = [
+  "v=0",
+  "a=group:BUNDLE 0 1",
+  "m=video 9 UDP/TLS/RTP/SAVPF 102",
+  "a=mid:0",
+  "a=recvonly",
+  "a=rtpmap:102 H264/90000",
+  "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+];
+// What a browser adds with addTransceiver("audio", { direction: "recvonly" }) after video.
+const AUDIO_OFFER = [
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9",
+  "a=mid:1",
+  "a=recvonly",
+  "a=rtpmap:111 opus/48000/2",
+  "a=fmtp:111 minptime=10;useinbandfec=1",
+  "a=rtpmap:63 red/48000/2",
+  "a=rtpmap:9 G722/8000",
+];
+const OFFER_WITH_AUDIO = [...VIDEO_OFFER, ...AUDIO_OFFER].join("\r\n");
+const OFFER_VIDEO_ONLY = VIDEO_OFFER.join("\r\n").replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0");
+
+// node-datachannel reciprocates every recvonly m-line as sendonly, without a=ssrc.
+const ANSWER_VIDEO = ["m=video 9 UDP/TLS/RTP/SAVPF 102", "a=mid:0", "a=sendonly"];
+const ANSWER_AUDIO = ["m=audio 9 UDP/TLS/RTP/SAVPF 111", "a=mid:1", "a=sendonly"];
+const ANSWER_WITH_AUDIO = ["v=0", "a=group:BUNDLE 0 1", ...ANSWER_VIDEO, ...ANSWER_AUDIO].join(
+  "\r\n",
+);
+const ANSWER_VIDEO_ONLY = ["v=0", "a=group:BUNDLE 0", ...ANSWER_VIDEO].join("\r\n");
+
+class FakeHandler {
+  readonly chain: FakeHandler[] = [];
+  addToChain(handler: FakeHandler): void {
+    this.chain.push(handler);
+  }
+}
+
+class FakeConfig {
+  timestamp = 0;
+  constructor(
+    readonly ssrc: number,
+    readonly cname: string,
+    readonly payloadType: number,
+    readonly clockRate: number,
+  ) {}
+}
+
+class FakeRtpPacketizer extends FakeHandler {
+  constructor(readonly config: FakeConfig) {
+    super();
+  }
+}
+
+class FakeTrack {
+  handler: FakeHandler | null = null;
+  readonly sent: { bytes: number[]; timestamp: number | null }[] = [];
+  sendResult = true;
+  closed = false;
+  #onOpen: (() => void) | null = null;
+  #onClosed: (() => void) | null = null;
+  #onError: ((err: string) => void) | null = null;
+
+  constructor(readonly trackMid: string) {}
+
+  mid(): string {
+    return this.trackMid;
+  }
+  close(): void {
+    this.closed = true;
+  }
+  sendMessageBinary(message: Buffer): boolean {
+    const config = (this.handler as FakeRtpPacketizer | null)?.config;
+    this.sent.push({ bytes: [...message], timestamp: config?.timestamp ?? null });
+    return this.sendResult;
+  }
+  isOpen(): boolean {
+    return !this.closed;
+  }
+  onOpen(cb: () => void): void {
+    this.#onOpen = cb;
+  }
+  onClosed(cb: () => void): void {
+    this.#onClosed = cb;
+  }
+  onError(cb: (err: string) => void): void {
+    this.#onError = cb;
+  }
+  setMediaHandler(handler: FakeHandler): void {
+    this.handler = handler;
+  }
+  open(): void {
+    this.#onOpen?.();
+  }
+  fireClosed(): void {
+    this.closed = true;
+    this.#onClosed?.();
+  }
+  fireError(err: string): void {
+    this.#onError?.(err);
+  }
+}
+
+class FakePeerConnection {
+  static instances: FakePeerConnection[] = [];
+  static answer = ANSWER_WITH_AUDIO;
+  readonly tracks: FakeTrack[] = [];
+  closed = false;
+  #onTrack: ((track: FakeTrack) => void) | null = null;
+  #onLocalDescription: ((sdp: string, type: string) => void) | null = null;
+
+  constructor() {
+    FakePeerConnection.instances.push(this);
+  }
+  onTrack(cb: (track: FakeTrack) => void): void {
+    this.#onTrack = cb;
+  }
+  onStateChange(): void {}
+  onIceStateChange(): void {}
+  onGatheringStateChange(): void {}
+  onLocalDescription(cb: (sdp: string, type: string) => void): void {
+    this.#onLocalDescription = cb;
+  }
+  setRemoteDescription(sdp: string): void {
+    for (const mid of sdp.match(/^a=mid:\S+$/gm) ?? []) {
+      const track = new FakeTrack(mid.slice(6));
+      this.tracks.push(track);
+      this.#onTrack?.(track);
+    }
+  }
+  setLocalDescription(type: string): void {
+    setTimeout(() => this.#onLocalDescription?.(FakePeerConnection.answer, type), 0);
+  }
+  gatheringState(): string {
+    return "complete";
+  }
+  localDescription() {
+    return { type: "answer", sdp: FakePeerConnection.answer };
+  }
+  getSelectedCandidatePair() {
+    return null;
+  }
+  close(): void {
+    this.closed = true;
+  }
+  track(mid: string): FakeTrack {
+    return this.tracks.find((track) => track.trackMid === mid)!;
+  }
+}
+
+const fakeNdc = {
+  PeerConnection: FakePeerConnection,
+  RtpPacketizationConfig: FakeConfig,
+  H264RtpPacketizer: class extends FakeHandler {},
+  RtpPacketizer: FakeRtpPacketizer,
+  RtcpSrReporter: FakeHandler,
+  RtcpNackResponder: FakeHandler,
+} as unknown as typeof nodeDataChannel;
+
+class FakeAudioSource implements WebRtcAudioSource {
+  availableCalls = 0;
+  listeners = new Set<(packet: Buffer) => void>();
+  subscribeCalls = 0;
+  closed = false;
+  constructor(readonly answer: boolean | Error | Promise<boolean> = true) {}
+
+  async available(): Promise<boolean> {
+    this.availableCalls++;
+    if (this.answer instanceof Error) throw this.answer;
+    return this.answer;
+  }
+  subscribe(listener: (packet: Buffer) => void): () => void {
+    this.subscribeCalls++;
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  close(): void {
+    this.closed = true;
+  }
+  snapshot() {
+    return { listeners: this.listeners.size };
+  }
+  emit(packet: Buffer): void {
+    for (const listener of this.listeners) listener(packet);
+  }
+}
+
+function publisherWith(audio?: WebRtcAudioSource) {
+  FakePeerConnection.instances = [];
+  FakePeerConnection.answer = ANSWER_WITH_AUDIO;
+  return new WebRtcPublisher(fakeNdc, {
+    settings: { transport: "webrtc", codec: "h264", iceServers: [], iceTransportPolicy: "all" },
+    onKeyframeRequest: () => {},
+    ...(audio ? { audio } : {}),
+  });
+}
+
+function section(sdp: string, kind: "video" | "audio"): string[] {
+  const lines = sdp.split("\r\n");
+  const start = lines.findIndex((line) => line.startsWith(`m=${kind} `));
+  const end = lines.findIndex((line, index) => index > start && line.startsWith("m="));
+  return lines.slice(start, end === -1 ? undefined : end);
+}
+
+const frame = (isKey: boolean) => ({
+  type: "frame" as const,
+  data: Buffer.from([isKey ? 1 : 0]),
+  pts: 0n,
+  isConfig: false,
+  isKey,
+});
+
+describe("selectOpusMedia", () => {
+  test("picks the browser's Opus payload type on a receivable audio m-line", () => {
+    expect(selectOpusMedia(OFFER_WITH_AUDIO)).toEqual({ payloadType: 111, mid: "1" });
+  });
+
+  test("returns null without a usable audio m-line", () => {
+    expect(selectOpusMedia(OFFER_VIDEO_ONLY)).toBeNull();
+    expect(selectOpusMedia(OFFER_WITH_AUDIO.replace("m=audio 9", "m=audio 0"))).toBeNull();
+    for (const direction of ["sendonly", "inactive"]) {
+      const offer = OFFER_WITH_AUDIO.replace(/(a=mid:1\r\n)a=recvonly/, `$1a=${direction}`);
+      expect(selectOpusMedia(offer)).toBeNull();
+    }
+    // An Opus rtpmap for a payload type that the m-line does not list.
+    expect(selectOpusMedia(OFFER_WITH_AUDIO.replace("111 63 9", "63 9"))).toBeNull();
+    expect(selectOpusMedia(OFFER_WITH_AUDIO.replace("opus/48000/2", "opus/48000/1"))).toBeNull();
+  });
+
+  test("skips an audio m-line without Opus and takes the next one", () => {
+    const offer = [
+      ...VIDEO_OFFER,
+      "m=audio 9 UDP/TLS/RTP/SAVPF 9",
+      "a=mid:1",
+      "a=recvonly",
+      "a=rtpmap:9 G722/8000",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 96",
+      "a=mid:2",
+      "a=sendrecv",
+      "a=rtpmap:96 opus/48000/2",
+    ].join("\r\n");
+    expect(selectOpusMedia(offer)).toEqual({ payloadType: 96, mid: "2" });
+  });
+});
+
+describe("deactivateAudioSections", () => {
+  test("marks every audio section inactive except the kept mid, and leaves video alone", () => {
+    const answer = [...ANSWER_VIDEO, ...ANSWER_AUDIO, "m=audio 9 RTP 0", "a=mid:2"].join("\r\n");
+    const result = deactivateAudioSections(answer);
+    expect(result).toBe(
+      [
+        ...ANSWER_VIDEO,
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+        "a=mid:1",
+        "a=inactive",
+        "m=audio 9 RTP 0",
+        "a=mid:2",
+        "a=inactive",
+      ].join("\r\n"),
+    );
+    expect(deactivateAudioSections(answer, "1")).toContain("a=mid:1\r\na=sendonly");
+  });
+
+  test("keeps the line endings of the answer", () => {
+    expect(deactivateAudioSections(ANSWER_AUDIO.join("\n"))).toBe(
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111\na=mid:1\na=inactive",
+    );
+  });
+});
+
+describe("WebRtcPublisher audio", () => {
+  test("answers an offer without audio exactly as before, and never asks the source", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    FakePeerConnection.answer = ANSWER_VIDEO_ONLY;
+    const answer = await publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_VIDEO_ONLY,
+      sessionId: SESSION,
+    });
+    const pc = FakePeerConnection.instances[0]!;
+    const videoSsrc = Number(/a=ssrc:(\d+) /.exec(answer.sdp)![1]);
+    expect(answer.sdp).toBe(injectVideoSsrc(ANSWER_VIDEO_ONLY, "0", videoSsrc));
+    expect(source.availableCalls).toBe(0);
+    expect(pc.tracks).toHaveLength(1);
+    publisher.close();
+  });
+
+  for (const [name, source] of [
+    ["no audio source", undefined],
+    ["a source that is unavailable", new FakeAudioSource(false)],
+    ["a source whose check throws", new FakeAudioSource(new Error("probe failed"))],
+  ] as const) {
+    test(`answers audio inactive with ${name}, and video still sends`, async () => {
+      const publisher = publisherWith(source);
+      const answer = await publisher.handleOffer({
+        type: "offer",
+        sdp: OFFER_WITH_AUDIO,
+        sessionId: SESSION,
+      });
+      expect(section(answer.sdp, "audio")).toEqual([
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+        "a=mid:1",
+        "a=inactive",
+      ]);
+      expect(section(answer.sdp, "video")).toContain("a=sendonly");
+      expect(answer.sdp).toMatch(/a=mid:0\r\na=ssrc:\d+ cname:serve-emu/);
+      const pc = FakePeerConnection.instances[0]!;
+      expect(pc.track("1").closed).toBe(true);
+      pc.track("0").open();
+      expect(publisher.sendFrame(frame(true), null).accepted).toBe(true);
+      publisher.close();
+    });
+  }
+
+  test("answers audio sendonly with its own SSRC, and sends Opus with 48 kHz timestamps", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    const answer = await publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_WITH_AUDIO,
+      sessionId: SESSION,
+    });
+    const audioLines = section(answer.sdp, "audio");
+    expect(audioLines).toContain("a=sendonly");
+    const audioSsrc = Number(/^a=ssrc:(\d+) cname:serve-emu$/m.exec(audioLines.join("\n"))?.[1]);
+    const videoSsrc = Number(/a=ssrc:(\d+)/.exec(section(answer.sdp, "video").join("\n"))![1]);
+    expect(audioSsrc).toBeGreaterThan(0);
+    expect(audioSsrc).not.toBe(videoSsrc);
+
+    const pc = FakePeerConnection.instances[0]!;
+    const audioTrack = pc.track("1");
+    const packetizer = audioTrack.handler as FakeRtpPacketizer;
+    expect(packetizer).toBeInstanceOf(FakeRtpPacketizer);
+    expect(packetizer.config).toMatchObject({
+      ssrc: audioSsrc,
+      payloadType: 111,
+      clockRate: 48_000,
+    });
+    expect(packetizer.chain).toHaveLength(1);
+
+    // Capture starts when the audio track opens, not when the answer is sent.
+    expect(source.subscribeCalls).toBe(0);
+    audioTrack.open();
+    expect(source.subscribeCalls).toBe(1);
+    source.emit(Buffer.from([1]));
+    source.emit(Buffer.from([2]));
+    source.emit(Buffer.from([3]));
+    const timestamps = audioTrack.sent.map((sent) => sent.timestamp!);
+    expect(audioTrack.sent.map((sent) => sent.bytes)).toEqual([[1], [2], [3]]);
+    expect([timestamps[1]! - timestamps[0]!, timestamps[2]! - timestamps[1]!]).toEqual([960, 960]);
+
+    pc.track("0").open();
+    expect(publisher.sendFrame(frame(true), null).accepted).toBe(true);
+    expect(publisher.snapshot()).toMatchObject({
+      audio: { listeners: 1 },
+      detail: [{ audio: { mid: "1", subscribed: true, sentPackets: 3, droppedPackets: 0 } }],
+    });
+    publisher.close();
+    expect(source.listeners.size).toBe(0);
+    expect(source.closed).toBe(true);
+  });
+
+  test("each peer holds the source while it is open; the last close releases it", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    await publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION });
+    await publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION_2 });
+    const [first, second] = FakePeerConnection.instances;
+    first!.track("1").open();
+    second!.track("1").open();
+    expect(source.listeners.size).toBe(2);
+    publisher.closeSession(SESSION);
+    expect(source.listeners.size).toBe(1);
+    publisher.closeSession(SESSION_2);
+    expect(source.listeners.size).toBe(0);
+    expect(source.closed).toBe(false);
+    publisher.close();
+  });
+
+  test("a failed audio track stops audio and keeps the video peer", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    await publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION });
+    const pc = FakePeerConnection.instances[0]!;
+    pc.track("1").open();
+    pc.track("1").fireError("SRTP failure");
+    expect(source.listeners.size).toBe(0);
+    expect(pc.closed).toBe(false);
+    pc.track("0").open();
+    expect(publisher.sendFrame(frame(true), null).accepted).toBe(true);
+    expect(publisher.snapshot().detail[0]).toMatchObject({
+      lastError: "audio track: SRTP failure",
+    });
+    pc.track("1").fireClosed();
+    expect(source.listeners.size).toBe(0);
+    publisher.close();
+  });
+
+  test("counts audio packets that the track refuses", async () => {
+    const source = new FakeAudioSource();
+    const publisher = publisherWith(source);
+    await publisher.handleOffer({ type: "offer", sdp: OFFER_WITH_AUDIO, sessionId: SESSION });
+    const track = FakePeerConnection.instances[0]!.track("1");
+    track.open();
+    track.sendResult = false;
+    source.emit(Buffer.from([1]));
+    expect(publisher.snapshot().detail[0]).toMatchObject({
+      audio: { sentPackets: 0, droppedPackets: 1 },
+    });
+    publisher.close();
+  });
+
+  test("rejects an offer whose session closed while the audio check ran", async () => {
+    let answerCheck!: (value: boolean) => void;
+    const source = new FakeAudioSource(new Promise<boolean>((resolve) => (answerCheck = resolve)));
+    const publisher = publisherWith(source);
+    const pending = publisher.handleOffer({
+      type: "offer",
+      sdp: OFFER_WITH_AUDIO,
+      sessionId: SESSION,
+    });
+    await Promise.resolve();
+    publisher.closeSession(SESSION);
+    answerCheck(true);
+    await expect(pending).rejects.toMatchObject({ code: "webrtc_session_cancelled" });
+    expect(FakePeerConnection.instances).toHaveLength(0);
+    publisher.close();
+  });
+});
+
+describe("createEmulatorAudioSource", () => {
+  test("offers audio only for an emulator whose ffmpeg has libopus", async () => {
+    const canEncode = async () => true;
+    expect(await createEmulatorAudioSource("emulator-5554", { canEncode }).available()).toBe(true);
+    expect(await createEmulatorAudioSource("R5CT1234567", { canEncode }).available()).toBe(false);
+    const noOpus = createEmulatorAudioSource("emulator-5554", { canEncode: async () => false });
+    expect(await noOpus.available()).toBe(false);
+  });
+});
