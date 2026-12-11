@@ -736,13 +736,14 @@ async function publishPreparations(
   armSession = false,
 ): Promise<void> {
   const previous = readLaunchState(udid);
+  let publication;
   try {
     const capabilities = preparations.map(({ capability }) => capability);
-    await enableCapabilitiesUnlocked(
+    publication = await enableCapabilitiesUnlocked(
       udid,
       bundleId,
       capabilities,
-      { relaunch: false, ownerPid },
+      ownerPid,
       armSession,
     );
   } catch (error) {
@@ -778,6 +779,8 @@ async function publishPreparations(
     await rollbackPreparations(udid, preparations, error, observerErrors);
     throw error;
   }
+  // A failed commit above restores the previous owner, including its pending requests.
+  publication?.displaced.forEach(withdrawQueuedRequests);
 }
 
 export async function applyDefaultCapabilities(
@@ -839,18 +842,22 @@ export async function enableCapabilities(
   capabilities: Capability[],
   options: EnableOptions = {},
 ): Promise<void> {
-  await withLaunchStateLock(udid, () =>
-    enableCapabilitiesUnlocked(udid, bundleId, capabilities, options),
-  );
+  const { relaunch = true, ownerPid = process.pid } = options;
+  await withLaunchStateLock(udid, async () => {
+    const publication = await enableCapabilitiesUnlocked(udid, bundleId, capabilities, ownerPid);
+    if (!publication) return;
+    publication.displaced.forEach(withdrawQueuedRequests);
+    if (relaunch) await relaunchTarget(udid, bundleId, publication.state);
+  });
 }
 
 async function enableCapabilitiesUnlocked(
   udid: string,
   bundleId: string | null,
   capabilities: Capability[],
-  { relaunch = true, ownerPid = process.pid }: EnableOptions = {},
+  ownerPid: number | null,
   armSession = false,
-): Promise<void> {
+): Promise<{ state: LaunchState; displaced: RecordedCapability[] } | undefined> {
   if (capabilities.length === 0 && !armSession) return;
   const dylib = capabilityLoaderPath();
   if (!existsSync(dylib)) {
@@ -861,9 +868,12 @@ async function enableCapabilitiesUnlocked(
   }
 
   const previous = readLaunchState(udid);
+  const displaced: RecordedCapability[] = [];
   const added = Object.fromEntries(
     capabilities.map((capability) => {
-      const queuedRequests = previous?.capabilities[capability.name]?.queuedRequests;
+      const current = previous?.capabilities[capability.name];
+      if (current && current.ownerPid !== ownerPid) displaced.push(current);
+      const queuedRequests = current?.ownerPid === ownerPid ? current.queuedRequests : undefined;
       return [
         capability.name,
         { ...capability, bundleId, ownerPid, ...(queuedRequests ? { queuedRequests } : {}) },
@@ -879,7 +889,7 @@ async function enableCapabilitiesUnlocked(
   };
   if (armSession) armedHere.add(udid);
   await publishLaunchState(udid, state);
-  if (relaunch) await relaunchTarget(udid, bundleId, state);
+  return { state, displaced };
 }
 
 /** null when the check itself failed, which is not the same as "not running". */

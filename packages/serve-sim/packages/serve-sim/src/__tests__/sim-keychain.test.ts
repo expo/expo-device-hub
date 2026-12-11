@@ -16,7 +16,7 @@ import {
   runKeychainOperations,
   type KeychainOperation,
 } from "../sim-keychain";
-import { useTempStateDir } from "./helpers";
+import { useTempStateDir, withShimsAsync } from "./helpers";
 
 const created: { dir: string; canonical: string }[] = [];
 function container(): string {
@@ -538,6 +538,76 @@ test("only the owning session withdraws its unclaimed CLI requests", async () =>
     await fs.rename(join(dir, claimed), join(dir, claimedName));
     launchManager.releaseLaunchState(udid, process.pid);
     expect(readdirSync(dir).sort()).toEqual([...unrelated, claimedName].sort());
+  } finally {
+    simctl.mockRestore();
+    state.restore();
+  }
+});
+
+test("only a successful Keychain owner change retires the previous queue", async () => {
+  const state = useTempStateDir();
+  const root = container();
+  const udid = "QUEUE-TAKEOVER";
+  const keychain = { name: "keychain", scope: "userApps", dylib: "/test.dylib" } as const;
+  const enable = (ownerPid: number) =>
+    launchManager.enableCapabilities(udid, null, [keychain], { ownerPid, relaunch: false });
+  const simctl = spyOn(simctlModule, "simctl").mockImplementation(async ([action]) =>
+    action === "get_app_container" ? root : "",
+  );
+  try {
+    await enable(process.pid);
+    const queue = () => runKeychainOperations(udid, "dev.test.app", [SET], { keepQueued: true });
+    await queue();
+    const dir = mailbox(root).requests;
+    const original = readdirSync(dir);
+    expect(original).toHaveLength(1);
+    await enable(process.pid);
+    expect(readdirSync(dir)).toEqual(original);
+    expect(readLaunchState(udid)?.capabilities.keychain?.queuedRequests).toHaveLength(1);
+
+    // Run the standalone startup path in a second preview process. Its first commit
+    // fails after publication, when rollback must still be able to restore the queue.
+    const takeover = (fail: boolean) =>
+      promisify(execFile)(
+        process.execPath,
+        [
+          "-e",
+          `
+      import { registerCapability } from "./capabilities";
+      import { applyDefaultCapabilities, readLaunchState } from "./launch-manager";
+      import { keychainCapability } from "./sim-keychain";
+      registerCapability({
+        ...keychainCapability,
+        async setEnabled() {
+          return { dylib: "/test.dylib", committed() {
+            if (${fail}) throw new Error("commit failed");
+          }};
+        },
+      });
+      const device = ${JSON.stringify(udid)};
+      await applyDefaultCapabilities(device, null);
+      const owner = readLaunchState(device)?.capabilities.keychain;
+      if (owner?.ownerPid !== process.pid || owner.queuedRequests) throw new Error("queue transferred");
+    `,
+        ],
+        { cwd: join(import.meta.dir, ".."), timeout: 10000 },
+      );
+    await withShimsAsync({ xcrun: "#!/bin/sh\nexit 0\n" }, async () => {
+      await expect(takeover(true)).rejects.toThrow("commit failed");
+      expect(readLaunchState(udid)?.capabilities.keychain?.ownerPid).toBe(process.pid);
+      expect(readdirSync(dir)).toEqual(original);
+      await takeover(false);
+    });
+    expect(readdirSync(dir)).toEqual([]);
+    await enable(process.pid);
+    await queue();
+    await enable(process.ppid);
+    expect(readdirSync(dir)).toEqual([]);
+    await queue();
+    launchManager.releaseLaunchState(udid, process.pid);
+    expect(readdirSync(dir)).toHaveLength(1);
+    launchManager.releaseLaunchState(udid, process.ppid);
+    expect(readdirSync(dir)).toEqual([]);
   } finally {
     simctl.mockRestore();
     state.restore();
