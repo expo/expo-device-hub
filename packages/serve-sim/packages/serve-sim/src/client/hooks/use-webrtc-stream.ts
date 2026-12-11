@@ -104,7 +104,6 @@ export function useWebRtcStream({
   transportLocked?: boolean;
 }) {
   const [stream, setStream] = useState<MediaStream | null>(null);
-  const [audioTrack, setAudioTrack] = useState<MediaStreamTrack | null>(null);
   const [failure, setFailure] = useState<WebRtcStreamFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retryGeneration, setRetryGeneration] = useState(0);
@@ -173,7 +172,6 @@ export function useWebRtcStream({
     const servers = iceServers?.length ? iceServers : DEFAULT_ICE_SERVERS;
     setSessionId(sessionId);
     setStream(null);
-    setAudioTrack(null);
     setFailure(null);
     setError(null);
     firstFrameDecodedRef.current = false;
@@ -209,7 +207,6 @@ export function useWebRtcStream({
       const nextTrack = accepted ? receivedAudioTrack : null;
       if (nextTrack !== activePublishedAudioTrack) {
         activePublishedAudioTrack = nextTrack;
-        setAudioTrack(nextTrack);
         if (!nextTrack) {
           prevAudioEnergy = null;
         }
@@ -298,7 +295,6 @@ export function useWebRtcStream({
         videoStream = null;
       }
       setStream(null);
-      setAudioTrack(null);
       pc?.close();
       // Readers of `peerConnection` would otherwise keep polling a closed connection for the whole
       // retry backoff, and report its last values as if the stream were still live.
@@ -559,7 +555,6 @@ export function useWebRtcStream({
       detachAudioTrackListeners();
       if (videoStream) clearStreamAudioState(videoStream);
       setStream(null);
-      setAudioTrack(null);
       setPeerConnection(null);
       setSessionId(null);
       pc?.close();
@@ -568,8 +563,6 @@ export function useWebRtcStream({
 
   return {
     stream,
-    audioTrack,
-    audioAvailable: audioTrack !== null,
     failure,
     error,
     markFrameDecoded,

@@ -1,12 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  AUDIO_VOLUME_STORAGE_KEY,
-  DEFAULT_AUDIO_VOLUME,
-  clampAudioVolume,
   extractInboundAudioActive,
-  loadSavedAudioVolume,
-  measureTimeDomainRms,
-  saveAudioVolume,
   sdpAnswerAcceptsAudio,
   transceiverAcceptsAudio,
 } from "../client/webrtc-audio";
@@ -79,45 +73,8 @@ describe("transceiverAcceptsAudio", () => {
   });
 });
 
-describe("audio volume persistence", () => {
-  test("clamps volume, remembers per browser without storing mute, and ignores throwing storage", () => {
-    expect(clampAudioVolume(-0.5)).toBe(0);
-    expect(clampAudioVolume(1.5)).toBe(1);
-    expect(clampAudioVolume(Number.NaN)).toBe(DEFAULT_AUDIO_VOLUME);
-
-    const backing = new Map<string, string>();
-    const storage = {
-      getItem: (key: string) => backing.get(key) ?? null,
-      setItem: (key: string, value: string) => {
-        backing.set(key, value);
-      },
-    };
-    expect(loadSavedAudioVolume(storage)).toBe(DEFAULT_AUDIO_VOLUME);
-    saveAudioVolume(0.42, storage);
-    expect(loadSavedAudioVolume(storage)).toBe(0.42);
-    expect([...backing.keys()]).toEqual([AUDIO_VOLUME_STORAGE_KEY]);
-
-    backing.set(AUDIO_VOLUME_STORAGE_KEY, "bad");
-    expect(loadSavedAudioVolume(storage)).toBe(DEFAULT_AUDIO_VOLUME);
-
-    const broken = {
-      getItem() {
-        throw new Error("SecurityError");
-      },
-      setItem() {
-        throw new Error("QuotaExceededError");
-      },
-    };
-    expect(loadSavedAudioVolume(broken)).toBe(DEFAULT_AUDIO_VOLUME);
-    expect(() => saveAudioVolume(0.5, broken)).not.toThrow();
-  });
-});
-
-describe("audio activity measurement", () => {
-  test("computes RMS and extracts inbound WebRTC audio stats", () => {
-    expect(measureTimeDomainRms(new Float32Array(0))).toBe(0);
-    expect(measureTimeDomainRms(new Float32Array([0.5, -0.5, 0.5, -0.5]))).toBeCloseTo(0.5, 5);
-
+describe("audio stats helpers", () => {
+  test("extracts inbound WebRTC audio activity from audioLevel and totalAudioEnergy", () => {
     const silent = new Map([
       ["v", { type: "inbound-rtp", kind: "video", audioLevel: 0.9 }],
       [

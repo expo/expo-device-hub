@@ -53,7 +53,9 @@ class FakeMediaStream extends EventTarget {
 let answerSdp = "";
 let answerAudioDir: RTCRtpTransceiverDirection | null = "recvonly";
 let emitAudioTrack = true;
+let audioBeforeVideo = false;
 let unmuteDuringSetRemote = false;
+let statsAudioLevel = 0;
 let peers: FakePeer[] = [];
 
 class FakePeer {
@@ -84,14 +86,26 @@ class FakePeer {
   async setLocalDescription() {}
   async setRemoteDescription(desc: RTCSessionDescriptionInit) {
     if (this.audioTransceiver) this.audioTransceiver.currentDirection = answerAudioDir;
-    this.ontrack?.({ track: this.videoTrack, streams: [new FakeMediaStream([this.videoTrack])] });
-    if (emitAudioTrack && desc.sdp !== undefined) {
+    const emitVideo = () =>
+      this.ontrack?.({ track: this.videoTrack, streams: [new FakeMediaStream([this.videoTrack])] });
+    const emitAudio = () => {
+      if (!emitAudioTrack || desc.sdp === undefined) return;
       this.ontrack?.({ track: this.audioTrack, streams: [] });
       if (unmuteDuringSetRemote) this.audioTrack.receiveRtp();
+    };
+    if (audioBeforeVideo) {
+      emitAudio();
+      emitVideo();
+    } else {
+      emitVideo();
+      emitAudio();
     }
   }
   async getStats() {
-    return new Map();
+    return new Map<string, Record<string, unknown>>([
+      ["v", { id: "v", type: "inbound-rtp", kind: "video", framesReceived: 10, framesDecoded: 10 }],
+      ["a", { id: "a", type: "inbound-rtp", kind: "audio", audioLevel: statsAudioLevel }],
+    ]);
   }
   close() {
     this.closed = true;
@@ -114,8 +128,10 @@ let dom: Window;
 let root: Root;
 let latest: ReturnType<typeof useWebRtcStream> | null = null;
 let streamRefs: Array<MediaStream | null> = [];
+let renderCount = 0;
 
 function Harness({ enabled = true }: { enabled?: boolean }) {
+  renderCount += 1;
   latest = useWebRtcStream({
     offerUrl: "http://127.0.0.1:9999/webrtc/offer",
     closeUrl: "http://127.0.0.1:9999/webrtc/close",
@@ -133,10 +149,13 @@ beforeEach(() => {
   answerSdp = AUDIO_ACCEPTED_SDP;
   answerAudioDir = "recvonly";
   emitAudioTrack = true;
+  audioBeforeVideo = false;
   unmuteDuringSetRemote = false;
+  statsAudioLevel = 0;
   peers = [];
   latest = null;
   streamRefs = [];
+  renderCount = 0;
   dom = new Window();
   Object.assign(globalThis, {
     window: dom,
@@ -162,7 +181,7 @@ afterEach(async () => {
   await dom.happyDOM.close();
 });
 
-test("offers audio recvonly AFTER video and exposes audio only after first unmute (RTP)", async () => {
+test("offers audio recvonly AFTER video, gates on first unmute, and avoids host re-renders", async () => {
   await act(async () => {
     root.render(<Harness />);
     await flush();
@@ -172,35 +191,38 @@ test("offers audio recvonly AFTER video and exposes audio only after first unmut
     { kind: "audio", init: { direction: "recvonly" } },
   ]);
   expect(latest!.stream).not.toBeNull();
-  expect(latest!.audioAvailable).toBe(false);
   expect(getStreamAudioState(latest!.stream).track).toBeNull();
 
+  const rendersBeforeUnmute = renderCount;
   await act(async () => {
     peers[0]!.audioTrack.receiveRtp();
     await flush();
   });
-  expect(latest!.audioAvailable).toBe(true);
-  expect(latest!.audioTrack).toBe(peers[0]!.audioTrack as unknown as MediaStreamTrack);
+  expect(getStreamAudioState(latest!.stream).track).toBe(
+    peers[0]!.audioTrack as unknown as MediaStreamTrack,
+  );
+  // WeakMap update does not re-render the host App component or change the video MediaStream ref.
+  expect(renderCount).toBe(rendersBeforeUnmute);
   expect(streamRefs.filter(Boolean)).toHaveLength(1);
-  expect(getStreamAudioState(latest!.stream).track).toBe(latest!.audioTrack);
 });
 
-test("exposes audio when first unmute fires during setRemoteDescription", async () => {
+test("handles audio ontrack arriving before video ontrack and unmute during setRemoteDescription", async () => {
+  audioBeforeVideo = true;
   unmuteDuringSetRemote = true;
   await act(async () => {
     root.render(<Harness />);
     await flush();
   });
-  expect(latest!.audioAvailable).toBe(true);
+  expect(getStreamAudioState(latest!.stream).track).toBe(
+    peers[0]!.audioTrack as unknown as MediaStreamTrack,
+  );
 });
 
 test("rejects audio from SDP alone (no a=ssrc:, inactive, port 0) and from transceiver direction alone", async () => {
-  // Keep transceiver direction accepted so SDP checks are exercised independently.
   for (const [sdp, dir] of [
     [AUDIO_NO_SSRC_SDP, "recvonly"],
     [AUDIO_INACTIVE_SDP, "recvonly"],
     [AUDIO_PORT_ZERO_SDP, "recvonly"],
-    // Accepted SDP paired with inactive transceiver exercises transceiverAcceptsAudio independently.
     [AUDIO_ACCEPTED_SDP, "inactive"],
   ] as const) {
     answerSdp = sdp;
@@ -218,12 +240,19 @@ test("rejects audio from SDP alone (no a=ssrc:, inactive, port 0) and from trans
       await flush();
     });
     expect(latest!.stream).not.toBeNull();
-    expect(latest!.audioAvailable).toBe(false);
     expect(getStreamAudioState(latest!.stream).track).toBeNull();
   }
 });
 
-test("waits for an actual unmute event even if track.muted starts false", async () => {
+test("waits for an actual unmute event even if track.muted starts false, and keeps hidden without track", async () => {
+  emitAudioTrack = false;
+  await act(async () => {
+    root.render(<Harness />);
+    await flush();
+  });
+  expect(getStreamAudioState(latest!.stream).track).toBeNull();
+
+  emitAudioTrack = true;
   const origSetRemote = FakePeer.prototype.setRemoteDescription;
   FakePeer.prototype.setRemoteDescription = async function (desc: RTCSessionDescriptionInit) {
     this.audioTrack.muted = false;
@@ -231,28 +260,37 @@ test("waits for an actual unmute event even if track.muted starts false", async 
   };
   try {
     await act(async () => {
-      root.render(<Harness />);
+      latest!.retry();
       await flush();
     });
-    expect(latest!.audioAvailable).toBe(false);
+    expect(getStreamAudioState(latest!.stream).track).toBeNull();
     await act(async () => {
-      peers[0]!.audioTrack.receiveRtp();
+      peers.at(-1)!.audioTrack.receiveRtp();
       await flush();
     });
-    expect(latest!.audioAvailable).toBe(true);
+    expect(getStreamAudioState(latest!.stream).track).toBe(
+      peers.at(-1)!.audioTrack as unknown as MediaStreamTrack,
+    );
   } finally {
     FakePeer.prototype.setRemoteDescription = origSetRemote;
   }
 });
 
-test("keeps audio unavailable when accepted answer emits no audio track", async () => {
-  emitAudioTrack = false;
+test("publishes inbound-rtp audio stats activity to WeakMap without re-rendering host", async () => {
   await act(async () => {
     root.render(<Harness />);
     await flush();
   });
-  expect(latest!.stream).not.toBeNull();
-  expect(latest!.audioAvailable).toBe(false);
+  await act(async () => {
+    peers[0]!.audioTrack.receiveRtp();
+    await flush();
+  });
+  const rendersBefore = renderCount;
+  statsAudioLevel = 0.3;
+  // Wait for the stall watchdog's 1s stats tick to poll getStats() and publish audio activity.
+  await act(async () => new Promise((r) => setTimeout(r, 1150)));
+  expect(getStreamAudioState(latest!.stream).statsActive).toBe(true);
+  expect(renderCount).toBe(rendersBefore);
 });
 
 test("hides audio on peer restart, audio track end (without retrying video), and unmount", async () => {
@@ -264,36 +302,33 @@ test("hides audio on peer restart, audio track end (without retrying video), and
     peers[0]!.audioTrack.receiveRtp();
     await flush();
   });
-  expect(latest!.audioAvailable).toBe(true);
   const firstStream = latest!.stream!;
+  expect(getStreamAudioState(firstStream).track).not.toBeNull();
 
-  // Peer restart hides audio until new peer receives RTP.
   await act(async () => {
     latest!.retry();
     await flush();
   });
   expect(peers[0]!.closed).toBe(true);
   expect(getStreamAudioState(firstStream).track).toBeNull();
-  expect(latest!.audioAvailable).toBe(false);
+  expect(getStreamAudioState(latest!.stream).track).toBeNull();
 
   await act(async () => {
     peers[1]!.audioTrack.receiveRtp();
     await flush();
   });
-  expect(latest!.audioAvailable).toBe(true);
   const secondStream = latest!.stream!;
+  expect(getStreamAudioState(secondStream).track).not.toBeNull();
 
-  // Audio track ending clears audio without retrying video.
   await act(async () => {
     peers[1]!.audioTrack.end();
     await flush();
   });
-  expect(latest!.audioAvailable).toBe(false);
+  expect(getStreamAudioState(secondStream).track).toBeNull();
   expect(latest!.stream).toBe(secondStream);
   expect(peers[1]!.closed).toBe(false);
   expect(peers[1]!.audioTrack.listeners).toEqual({ ended: 0, unmute: 0 });
 
-  // Unmount closes peer and cleans up listeners.
   await act(async () => {
     latest!.retry();
     await flush();

@@ -1,5 +1,3 @@
-export const AUDIO_VOLUME_STORAGE_KEY = "serve-sim:audio-volume";
-export const DEFAULT_AUDIO_VOLUME = 1;
 export const AUDIO_ACTIVITY_RMS_THRESHOLD = 0.01;
 
 type SdpDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive";
@@ -80,61 +78,6 @@ export function transceiverAcceptsAudio(
 ): boolean {
   if (direction === undefined) return true;
   return direction === "recvonly" || direction === "sendrecv";
-}
-
-export function clampAudioVolume(value: number): number {
-  if (!Number.isFinite(value)) return DEFAULT_AUDIO_VOLUME;
-  return Math.min(1, Math.max(0, value));
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage !== "undefined" ? localStorage : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Loads the remembered volume per browser. Never reads or stores mute state.
- * @ref LLP 0032#browser-playback — remember volume per browser, never remember unmuted
- */
-export function loadSavedAudioVolume(
-  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
-): number {
-  if (!storage) return DEFAULT_AUDIO_VOLUME;
-  try {
-    const raw = storage.getItem(AUDIO_VOLUME_STORAGE_KEY);
-    if (raw === null) return DEFAULT_AUDIO_VOLUME;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? clampAudioVolume(parsed) : DEFAULT_AUDIO_VOLUME;
-  } catch {
-    return DEFAULT_AUDIO_VOLUME;
-  }
-}
-
-/** Persists volume per browser, ignoring storage errors in restricted environments. */
-export function saveAudioVolume(
-  volume: number,
-  storage: Pick<Storage, "setItem"> | null = defaultStorage(),
-): void {
-  if (!storage) return;
-  const clamped = clampAudioVolume(volume);
-  try {
-    storage.setItem(AUDIO_VOLUME_STORAGE_KEY, String(clamped));
-  } catch {
-    /* Viewer storage is optional. */
-  }
-}
-
-export function measureTimeDomainRms(samples: Float32Array): number {
-  if (samples.length === 0) return 0;
-  let sumSquares = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i]!;
-    sumSquares += s * s;
-  }
-  return Math.sqrt(sumSquares / samples.length);
 }
 
 export interface InboundAudioEnergySample {

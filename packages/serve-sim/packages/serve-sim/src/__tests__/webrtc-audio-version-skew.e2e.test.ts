@@ -155,6 +155,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       expect(videoReady, `WebRTC video never played (${mode})\nserver:\n${serverOutput}`).toBe(
         true,
       );
+      // Wait briefly past first video frame so any delayed audio negotiation or stats tick settles.
+      await Bun.sleep(1_500);
 
       const state = await cdp.evaluate<{
         negotiations: Array<{ status: number; offerSdp: string; answerSdp: string }>;
