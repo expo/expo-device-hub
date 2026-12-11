@@ -1,16 +1,19 @@
 name: Android audio output
 
-# Device e2e for serve-emu audio output (gRPC streamAudio). It boots a Linux emulator with
-# -no-audio, as Device Hub does, plays a tone and a system click, and checks the capture.
+# Device e2e for serve-emu audio output (gRPC streamAudio, then Opus). It boots a Linux emulator
+# with -no-audio, as Device Hub does, plays a tone and a system click, and checks the capture.
 # @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — proof on the EAS Linux image with -no-audio
 on:
   pull_request:
     paths:
       - packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts
+      - packages/serve-emu/packages/serve-emu/src/opus-encoder.ts
       - packages/serve-emu/packages/serve-emu/tests/emulator-grpc-stream-audio*.ts
+      - packages/serve-emu/packages/serve-emu/tests/opus-encoder.test.ts
       - packages/serve-emu/packages/serve-emu/tests/fixtures/android-device.ts
       - packages/serve-emu/packages/serve-emu/tests/fixtures/android-tone/**
       - packages/serve-emu/packages/serve-emu/tests/fixtures/audio.ts
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/opus.ts
       - .eas/workflows/android-audio-output.yml
   pull_request_labeled:
     labels: [eas-approved]
@@ -34,8 +37,13 @@ jobs:
       - name: LLP references
         run: python3 .llp/ref-check --root .
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Install dependencies and ffmpeg with libopus
+        run: |
+          bun install --frozen-lockfile
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg
+          ffmpeg -hide_banner -version | head -1
+          ffmpeg -hide_banner -encoders | grep -E '^ A\S* +libopus '
 
       - name: Start an emulator with -no-audio
         run: |
@@ -64,7 +72,7 @@ jobs:
         working_directory: packages/serve-emu/packages/serve-emu
         env:
           SERVE_EMU_AUDIO_E2E_SERIAL: emulator-5554
-        run: bun test tests/emulator-grpc-stream-audio.e2e.test.ts
+        run: bun test tests/emulator-grpc-stream-audio.e2e.test.ts tests/opus-encoder.test.ts
 
       - name: Upload the emulator log
         uses: eas/upload_artifact

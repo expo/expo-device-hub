@@ -1,0 +1,291 @@
+import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import type { spawn } from "node:child_process";
+import type { ExecResult } from "../src/exec.ts";
+import {
+  createLibopusProbe,
+  OggOpusPacketReader,
+  OPUS_FRAME_BYTES,
+  OpusEncoder,
+  opusEncoderArgs,
+  supportsLibopus,
+} from "../src/opus-encoder.ts";
+import { dominantFrequency } from "./fixtures/audio.ts";
+import { decodeOggOpus, oggOpusFile, oggPage, sineFrames } from "./fixtures/opus.ts";
+
+const OPUS_HEAD = Buffer.concat([Buffer.from("OpusHead", "latin1"), Buffer.alloc(11)]);
+const OPUS_TAGS = Buffer.concat([Buffer.from("OpusTags", "latin1"), Buffer.alloc(8)]);
+
+describe("OggOpusPacketReader", () => {
+  test("returns audio packets and skips the OpusHead and OpusTags packets", () => {
+    const reader = new OggOpusPacketReader();
+    const stream = Buffer.concat([
+      oggPage([OPUS_HEAD]),
+      oggPage([OPUS_TAGS]),
+      oggPage([Buffer.from([1, 2, 3])]),
+      oggPage([Buffer.from([4]), Buffer.from([5, 6])]),
+    ]);
+    expect(reader.push(stream)).toEqual([
+      Buffer.from([1, 2, 3]),
+      Buffer.from([4]),
+      Buffer.from([5, 6]),
+    ]);
+  });
+
+  test("joins a packet that spans pages and chunks split at any byte", () => {
+    const large = Buffer.alloc(600, 7);
+    const pages = Buffer.concat([
+      oggPage([large.subarray(0, 510)], { continued: true }),
+      oggPage([large.subarray(510)]),
+      oggPage([Buffer.from([9])]),
+    ]);
+    const reader = new OggOpusPacketReader();
+    const packets: Buffer[] = [];
+    for (const byte of pages) packets.push(...reader.push(Buffer.from([byte])));
+    expect(packets).toEqual([large, Buffer.from([9])]);
+  });
+
+  test("rejects bytes that are not an Ogg page", () => {
+    expect(() => new OggOpusPacketReader().push(Buffer.alloc(40, 1))).toThrow("not an Ogg page");
+  });
+
+  test("rejects a packet that grows past the bound", () => {
+    const reader = new OggOpusPacketReader();
+    const segment = Buffer.alloc(255 * 255, 1);
+    expect(() => {
+      for (let page = 0; page < 3; page++) {
+        reader.push(oggPage([segment], { continued: true }));
+      }
+    }).toThrow("Opus packet exceeds");
+  });
+});
+
+describe("opusEncoderArgs", () => {
+  test("encodes 48 kHz stereo s16le to 20 ms libopus packets with a page per packet", () => {
+    const args = opusEncoderArgs().join(" ");
+    expect(args).toContain("-probesize 32 -f s16le -ar 48000 -ac 2 -i pipe:0");
+    expect(args).toContain("-c:a libopus");
+    expect(args).toContain("-frame_duration 20");
+    expect(args).toContain("-page_duration 20000");
+    expect(args).not.toContain("dtx");
+  });
+});
+
+function execResult(stdout: string, status: number | null = 0): ExecResult<string> {
+  return { status, signal: null, stdout, stderr: "", timedOut: false, error: null };
+}
+
+describe("createLibopusProbe", () => {
+  test("finds the libopus encoder line, and caches the answer per binary", async () => {
+    let runs = 0;
+    const probe = createLibopusProbe({
+      resolveBinary: () => "ffmpeg-test",
+      runExec: async () => {
+        runs++;
+        return execResult(" V....D libx264  H.264\n A....D libopus  libopus Opus (codec opus)\n");
+      },
+    });
+    expect(await probe()).toBe(true);
+    expect(await probe()).toBe(true);
+    expect(runs).toBe(1);
+  });
+
+  test("answers false for an ffmpeg without libopus, or the built-in opus encoder only", async () => {
+    const probe = createLibopusProbe({
+      resolveBinary: () => "ffmpeg-test",
+      runExec: async () => execResult(" A..X.D opus  Opus\n A....D aac  AAC\n"),
+    });
+    expect(await probe()).toBe(false);
+  });
+
+  test("does not cache a probe that failed to run", async () => {
+    let runs = 0;
+    const probe = createLibopusProbe({
+      resolveBinary: () => "ffmpeg-test",
+      runExec: async () => {
+        runs++;
+        return runs === 1 ? execResult("", null) : execResult(" A....D libopus  libopus\n");
+      },
+    });
+    expect(await probe()).toBe(false);
+    expect(await probe()).toBe(true);
+  });
+});
+
+type FakeProcess = EventEmitter & {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  stderr: PassThrough;
+  exitCode: number | null;
+  signalCode: string | null;
+  kills: string[];
+  kill(signal: string): boolean;
+};
+
+/** A fake ffmpeg. By default it exits when its stdin ends; `ignore` lists what it does not obey. */
+function fakeSpawn(ignore: ("stdin end" | "SIGTERM")[] = []): {
+  spawnProcess: typeof spawn;
+  proc: FakeProcess;
+} {
+  const exit = (code: number | null, signal: string | null) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    proc.exitCode = code;
+    proc.signalCode = signal;
+    proc.emit("close", code, signal);
+  };
+  const proc = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough({ highWaterMark: OPUS_FRAME_BYTES }),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    exitCode: null,
+    signalCode: null,
+    kills: [] as string[],
+    kill(signal: string) {
+      proc.kills.push(signal);
+      if (!ignore.includes(signal as "SIGTERM")) exit(null, signal);
+      return true;
+    },
+  }) as FakeProcess;
+  proc.stdin.on("finish", () => {
+    if (!ignore.includes("stdin end")) exit(0, null);
+  });
+  return { spawnProcess: (() => proc) as unknown as typeof spawn, proc };
+}
+
+describe("OpusEncoder process", () => {
+  test("rejects a frame of the wrong size", async () => {
+    const { spawnProcess } = fakeSpawn();
+    const encoder = new OpusEncoder({ onPacket: () => {}, onExit: () => {}, spawnProcess });
+    expect(() => encoder.write(Buffer.alloc(100))).toThrow(RangeError);
+    await encoder.close();
+  });
+
+  test("drops frames while ffmpeg has not read the last write, and resumes after drain", async () => {
+    const { spawnProcess, proc } = fakeSpawn();
+    const encoder = new OpusEncoder({ onPacket: () => {}, onExit: () => {}, spawnProcess });
+    // The fake stdin buffers one frame; nothing reads it yet.
+    expect(encoder.write(Buffer.alloc(OPUS_FRAME_BYTES))).toBe(true);
+    expect(encoder.write(Buffer.alloc(OPUS_FRAME_BYTES))).toBe(false);
+    proc.stdin.read();
+    await Bun.sleep(0);
+    expect(encoder.write(Buffer.alloc(OPUS_FRAME_BYTES))).toBe(true);
+    await encoder.close();
+  });
+
+  test("survives repeated stream errors, reports one, and stops ffmpeg", async () => {
+    const { spawnProcess, proc } = fakeSpawn();
+    const reasons: string[] = [];
+    new OpusEncoder({ onPacket: () => {}, onExit: (reason) => reasons.push(reason), spawnProcess });
+    proc.stdin.emit("error", new Error("EPIPE"));
+    proc.stdin.emit("error", new Error("EPIPE"));
+    proc.stdout.emit("error", new Error("closed"));
+    proc.stderr.emit("error", new Error("closed"));
+    expect(reasons).toEqual(["ffmpeg stdin failed: EPIPE"]);
+    // The failed encoder ends ffmpeg's input without a close() from the caller.
+    await Bun.sleep(0);
+    expect(proc.exitCode).toBe(0);
+  });
+
+  test("reports an unexpected exit once, with the stderr tail", () => {
+    const { spawnProcess, proc } = fakeSpawn();
+    const reasons: string[] = [];
+    new OpusEncoder({ onPacket: () => {}, onExit: (reason) => reasons.push(reason), spawnProcess });
+    proc.stderr.write("Unknown encoder 'libopus'\n");
+    proc.stderr.emit("data", Buffer.from("Unknown encoder 'libopus'\n"));
+    proc.exitCode = 1;
+    proc.emit("close", 1, null);
+    proc.emit("close", 1, null);
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain("ffmpeg exited with code 1");
+    expect(reasons[0]).toContain("Unknown encoder 'libopus'");
+  });
+
+  test("reports bad output and does not deliver packets after it", () => {
+    const { spawnProcess, proc } = fakeSpawn();
+    const reasons: string[] = [];
+    const packets: Buffer[] = [];
+    new OpusEncoder({
+      onPacket: (packet) => packets.push(packet),
+      onExit: (reason) => reasons.push(reason),
+      spawnProcess,
+    });
+    proc.stdout.emit("data", Buffer.alloc(40, 1));
+    proc.stdout.emit("data", oggPage([Buffer.from([1])]));
+    expect(reasons).toEqual(["Opus encoder output is not an Ogg page"]);
+    expect(packets).toEqual([]);
+  });
+
+  test("close escalates to SIGTERM when ffmpeg does not exit after stdin ends", async () => {
+    const { spawnProcess, proc } = fakeSpawn(["stdin end"]);
+    const reasons: string[] = [];
+    const encoder = new OpusEncoder({
+      onPacket: () => {},
+      onExit: (reason) => reasons.push(reason),
+      spawnProcess,
+    });
+    await encoder.close();
+    expect(proc.kills).toEqual(["SIGTERM"]);
+    expect(reasons).toEqual([]);
+  });
+
+  test("close escalates to SIGKILL when ffmpeg ignores SIGTERM", async () => {
+    const { spawnProcess, proc } = fakeSpawn(["stdin end", "SIGTERM"]);
+    const encoder = new OpusEncoder({ onPacket: () => {}, onExit: () => {}, spawnProcess });
+    await encoder.close();
+    expect(proc.kills).toEqual(["SIGTERM", "SIGKILL"]);
+  }, 5_000);
+});
+
+const ffmpegHasLibopus = await supportsLibopus();
+
+describe("OpusEncoder with ffmpeg", () => {
+  // Needs ffmpeg with libopus, which the Linux checks job may not have. The Android audio output
+  // EAS workflow installs it and runs this file.
+  test.skipIf(!ffmpegHasLibopus)(
+    "encodes 20 ms frames to packets that decode to the same tone",
+    async () => {
+      const packets: Buffer[] = [];
+      const reasons: string[] = [];
+      const encoder = new OpusEncoder({
+        onPacket: (packet) => packets.push(packet),
+        onExit: (reason) => reasons.push(reason),
+      });
+      const frames = sineFrames(440, 50);
+      for (const frame of frames) {
+        while (!encoder.write(frame)) await Bun.sleep(1);
+      }
+      // Packets start within about 100 ms (`-probesize 32`); the deadline is for slow CI hosts.
+      const deadline = Date.now() + 5_000;
+      while (packets.length < 45 && Date.now() < deadline) await Bun.sleep(10);
+      await encoder.close();
+      expect(reasons).toEqual([]);
+      // libopus holds back its lookahead until more input or the end of the stream.
+      expect(packets.length).toBeGreaterThanOrEqual(45);
+      const samples = decodeOggOpus(oggOpusFile(packets));
+      expect(dominantFrequency(samples.subarray(4_800, 4_800 + 19_200))).toBe(440);
+    },
+    15_000,
+  );
+
+  test.skipIf(!ffmpegHasLibopus)(
+    "encodes a packet for every frame of silence (no DTX)",
+    async () => {
+      const packets: Buffer[] = [];
+      const encoder = new OpusEncoder({
+        onPacket: (packet) => packets.push(packet),
+        onExit: () => {},
+      });
+      for (let index = 0; index < 50; index++) {
+        while (!encoder.write(Buffer.alloc(OPUS_FRAME_BYTES))) await Bun.sleep(1);
+      }
+      const deadline = Date.now() + 5_000;
+      while (packets.length < 45 && Date.now() < deadline) await Bun.sleep(10);
+      await encoder.close();
+      expect(packets.length).toBeGreaterThanOrEqual(45);
+      // DTX would send nothing, or 1-2 byte packets, for most frames of silence.
+      expect(packets.every((packet) => packet.length >= 3)).toBe(true);
+    },
+    15_000,
+  );
+});
