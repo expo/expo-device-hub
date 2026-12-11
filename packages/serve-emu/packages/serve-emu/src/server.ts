@@ -1605,7 +1605,6 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     console.log(
       `${context.stream.mode} ready: ${context.stream.meta.deviceName} • ${context.stream.meta.codecId} • ${context.stream.meta.width}×${context.stream.meta.height}`,
     );
-    streamModes.set(context.serial, context.stream.mode);
     grpcImageModes.set(context.serial, grpcImageModeForContext(context));
     encoders.set(context.serial, encoderForContext(context));
     return {
@@ -1630,8 +1629,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     if (!availableStreamModesForSerial(active.serial).includes(mode)) {
       throw new Error("grpc-screenshot is available only for Android Emulator devices");
     }
+    const selectedInputSource = (serial: string) =>
+      mode === "grpc-screenshot" && requestedInputSource !== undefined
+        ? requestedInputSource
+        : inputSourceForSerial(serial, mode);
     let grpcImageMode: GrpcImageMode | undefined;
-    let inputSource: InputSource | undefined;
     let encoder: GrpcEncoder | undefined;
     const context = await sessions.replace(
       (current, generation, signal) => {
@@ -1639,15 +1641,6 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           grpcImageMode ?? requestedGrpcImageMode ?? grpcImageModeForContext(current);
         grpcImageMode = selectedGrpcImageMode;
         encoder = encoder ?? requestedEncoder ?? encoderForContext(current);
-        const selectedInputSource =
-          mode === "grpc-screenshot"
-            ? (inputSource ??
-              requestedInputSource ??
-              (current.stream.mode === "grpc-screenshot"
-                ? current.stream.inputSource
-                : inputSourceForSerial(current.serial, mode)))
-            : "scrcpy";
-        inputSource = selectedInputSource;
         return prepareContext(
           current.serial,
           generation,
@@ -1656,7 +1649,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           current.signal.aborted ? undefined : current.deviceState,
           encoderSettingsForSerial(current.serial),
           selectedGrpcImageMode,
-          selectedInputSource,
+          selectedInputSource(current.serial),
           encoder,
         );
       },
@@ -1668,18 +1661,11 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
         encoder = requestedEncoder ?? encoderForContext(current);
         grpcImageMode = requestedGrpcImageMode ?? grpcImageModeForContext(current);
-        inputSource =
-          mode === "grpc-screenshot"
-            ? (requestedInputSource ??
-              (current.stream.mode === "grpc-screenshot"
-                ? current.stream.inputSource
-                : inputSourceForSerial(current.serial, mode)))
-            : "scrcpy";
         return (
-          current.stream.mode !== mode ||
+          modeForSerial(current.serial) !== mode ||
           grpcImageModeForContext(current) !== grpcImageMode ||
           encoderForContext(current) !== encoder ||
-          current.stream.inputSource !== inputSource
+          inputSourceForSerial(current.serial, mode) !== selectedInputSource(current.serial)
         );
       },
     );
@@ -1688,7 +1674,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
     grpcImageModes.set(context.serial, appliedGrpcImageMode);
     encoders.set(context.serial, encoder ?? encoderForContext(context));
     if (mode === "grpc-screenshot") {
-      inputSources.set(context.serial, inputSource ?? context.stream.inputSource);
+      inputSources.set(context.serial, selectedInputSource(context.serial));
     }
     if (context.generation !== active.generation) {
       console.log(
@@ -1710,7 +1696,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         prepareContext(
           current.serial,
           generation,
-          current.stream.mode,
+          modeForSerial(current.serial),
           signal,
           current.deviceState,
           nextSettings ?? encoderSettingsForSerial(current.serial),
