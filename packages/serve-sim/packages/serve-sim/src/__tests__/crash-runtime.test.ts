@@ -1331,6 +1331,251 @@ describe("createCrashRuntime log tail", () => {
     expect(runtime.listFor(UDID_A)[0]?.logTailSource).toBe("none");
     runtime.stop();
   });
+
+  function demoProbeIps(captureTime = "2026-12-10 14:30:23.3198 -0800"): string {
+    const appBinary =
+      `/Users/USER/Library/Developer/CoreSimulator/Devices/${UDID_A}` +
+      "/data/Containers/Bundle/Application/11111111-2222-3333-4444-555555555555/DemoProbe.app/DemoProbe";
+    const header = {
+      app_name: "DemoProbe",
+      timestamp: "2026-12-10 14:30:24.00 -0800",
+      app_version: "1.0",
+      build_version: "1",
+      platform: 7,
+      bundleID: "com.example.demoprobe",
+      bug_type: "309",
+      incident_id: "INC-DEMO-PROBE-1",
+    };
+    const body = {
+      procName: "DemoProbe",
+      procPath: appBinary,
+      pid: 4242,
+      captureTime,
+      exception: { type: "EXC_CRASH", signal: "SIGABRT" },
+      termination: { indicator: "Abort trap: 6", byProc: "DemoProbe", byPid: 4242 },
+      faultingThread: 0,
+      legacyInfo: { threadTriggered: { queue: "com.apple.main-thread" } },
+      usedImages: [
+        { name: "DemoProbe", path: appBinary, uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" },
+      ],
+      threads: [
+        { triggered: true, frames: [{ imageIndex: 0, imageOffset: 1824, symbol: "main" }] },
+      ],
+    };
+    return `${JSON.stringify(header)}\n${JSON.stringify(body)}\n`;
+  }
+
+  function demoProbeNdjson(
+    timestamp: string,
+    eventMessage: string,
+    messageType: "Default" | "Error",
+  ) {
+    const appBinary =
+      `/Users/USER/Library/Developer/CoreSimulator/Devices/${UDID_A}` +
+      "/data/Containers/Bundle/Application/11111111-2222-3333-4444-555555555555/DemoProbe.app/DemoProbe";
+    return JSON.stringify({
+      eventType: "logEvent",
+      messageType,
+      timestamp,
+      processImagePath: appBinary,
+      senderImagePath: appBinary,
+      processID: 4242,
+      formatString: eventMessage,
+      eventMessage,
+      subsystem: messageType === "Error" ? "com.example.demoprobe" : "",
+      category: messageType === "Error" ? "qa" : "",
+      backtrace: {
+        frames: [{ imageOffset: 1656, imageUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE" }],
+      },
+    });
+  }
+
+  test("preserves pre-crash app lines from user-apps when system daemon chatter evicts the all ring", async () => {
+    const children: FakeLogChild[] = [];
+    let ringClock = Date.parse("2026-12-10 14:30:22.482 -0800");
+    const cache = createLogBufferCache({
+      spawnLogStream: () => {
+        const child = new FakeLogChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      },
+      maxBytes: 4096,
+      restartDelayMs: 1000,
+      now: () => ringClock,
+    });
+    cache.ensure(UDID_A, "all");
+    cache.ensure(UDID_A, "user-apps");
+
+    const nslog = demoProbeNdjson(
+      "2026-12-10 14:30:22.482217-0800",
+      "DEMO_CRASH_MARKER_NSLOG",
+      "Default",
+    );
+    const oslog = demoProbeNdjson(
+      "2026-12-10 14:30:22.483434-0800",
+      "DEMO_CRASH_MARKER_OSLOG",
+      "Error",
+    );
+    for (const child of children) child.emitLines(nslog + "\n" + oslog + "\n");
+
+    // Flood with > 4096 bytes of system daemon logs before and after captureTime so `all` evicts
+    // the DemoProbe lines while still holding newer system lines before captureTime.
+    for (let i = 0; i < 20; i++) {
+      const preCrash = i < 16;
+      ringClock = Date.parse("2026-12-10 14:30:22.700 -0800") + i * 40;
+      const line = JSON.stringify({
+        eventType: "logEvent",
+        messageType: "Info",
+        timestamp: preCrash
+          ? `2026-12-10 14:30:22.${700 + i * 30}000-0800`
+          : `2026-12-10 14:30:23.${400 + i * 10}000-0800`,
+        processImagePath: "/RuntimeRoot/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        processID: 1136,
+        eventMessage: `SpringBoard noise ${i} ${"z".repeat(180)}`,
+      });
+      for (const child of children) child.emitLines(line + "\n");
+    }
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", demoProbeIps());
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    const detail = runtime.getFor(UDID_A, record.id)!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(detail.occurrences[0]!.logTail).toEqual([nslog, oslog]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("reads pre-crash lines when only the user-apps ring was warmed", async () => {
+    const children: FakeLogChild[] = [];
+    let ringClock = Date.parse("2026-12-10 14:30:22.482 -0800");
+    const cache = createLogBufferCache({
+      spawnLogStream: () => {
+        const child = new FakeLogChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      },
+      maxBytes: 1 << 20,
+      restartDelayMs: 1000,
+      now: () => ringClock,
+    });
+    cache.ensure(UDID_A, "user-apps");
+
+    const nslog = demoProbeNdjson(
+      "2026-12-10 14:30:22.482217-0800",
+      "DEMO_CRASH_MARKER_NSLOG",
+      "Default",
+    );
+    const oslog = demoProbeNdjson(
+      "2026-12-10 14:30:22.483434-0800",
+      "DEMO_CRASH_MARKER_OSLOG",
+      "Error",
+    );
+    children[0]!.emitLines(nslog + "\n" + oslog + "\n");
+    ringClock = Date.parse("2026-12-10 14:30:23.100 -0800");
+    children[0]!.emitLines(
+      JSON.stringify({
+        eventType: "logEvent",
+        timestamp: "2026-12-10 14:30:23.100000-0800",
+        processImagePath: "/usr/libexec/SpringBoard",
+        processID: 1136,
+        eventMessage: "system chatter",
+      }) + "\n",
+    );
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", demoProbeIps());
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([nslog, oslog]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("keeps pre-crash NDJSON lines whose stdout chunk arrived after captureTime", async () => {
+    const probeMs = Date.parse("2026-12-10 14:30:23.3198 -0800");
+    const nslog = demoProbeNdjson(
+      "2026-12-10 14:30:22.482217-0800",
+      "DEMO_CRASH_MARKER_NSLOG",
+      "Default",
+    );
+    const oslog = demoProbeNdjson(
+      "2026-12-10 14:30:22.483434-0800",
+      "DEMO_CRASH_MARKER_OSLOG",
+      "Error",
+    );
+    const cache = warmRing([
+      { at: probeMs - 500, raw: daemonLine("pre-crash daemon") },
+      { at: probeMs + 500, raw: nslog },
+      { at: probeMs + 500, raw: oslog },
+    ]);
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", demoProbeIps());
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([nslog, oslog]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("falls back to the all ring when user-apps missed the crash window", async () => {
+    const probeMs = Date.parse("2026-12-10 14:30:23.3198 -0800");
+    const children: FakeLogChild[] = [];
+    let ringClock = probeMs - 800;
+    const cache = createLogBufferCache({
+      spawnLogStream: () => {
+        const child = new FakeLogChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      },
+      maxBytes: 1 << 20,
+      restartDelayMs: 1000,
+      now: () => ringClock,
+    });
+    cache.ensure(UDID_A, "all");
+    cache.ensure(UDID_A, "user-apps");
+
+    const marker = demoProbeNdjson(
+      "2026-12-10 14:30:22.482217-0800",
+      "DEMO_CRASH_MARKER_NSLOG",
+      "Default",
+    );
+    children[0]!.emitLines(marker + "\n");
+
+    ringClock = probeMs + 9_000;
+    children[1]!.emitLines(
+      demoProbeNdjson("2026-12-10 14:30:32.319800-0800", "LATER_APP_LINE", "Default") + "\n",
+    );
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", demoProbeIps());
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([marker]);
+    runtime.stop();
+    cache.stopAll();
+  });
 });
 
 test("a report read from a stopped generation cannot enter the replacement store", async () => {

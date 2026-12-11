@@ -329,6 +329,36 @@ describe("handleCrashesRequest", () => {
     expect(res.statusCode_).toBe(0);
     expect(res.body_).toBe("");
   });
+
+  test("holds the user-apps log scope when tail=1 is requested", async () => {
+    const runtime = await runtimeWithCrash();
+    const calls: { udid: string; scope: string | undefined }[] = [];
+    const buffers = {
+      ensure: (udid: string, scope?: string) => {
+        calls.push({ udid, scope });
+        return {
+          subscribeBatch: () => () => {},
+        };
+      },
+    } as unknown as LogBufferCache;
+
+    const req = fakeReq({ accept: "text/event-stream" });
+    await handleCrashesRequestAfter(
+      async () => {},
+      req,
+      fakeRes(),
+      state,
+      "?tail=1",
+      runtime,
+      buffers,
+    );
+    req.emit("close");
+
+    expect(calls).toEqual([
+      { udid: UDID, scope: "user-apps" },
+      { udid: UDID, scope: "user-apps" },
+    ]);
+  });
 });
 
 describe("handleCrashReportRequest", () => {
