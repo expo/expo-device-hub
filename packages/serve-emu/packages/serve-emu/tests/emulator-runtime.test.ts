@@ -210,7 +210,7 @@ describe("emulator lifecycle", () => {
       [
         "/sdk/emulator",
         ["@Pixel_8", "-port", "5558", "-no-metrics", "-gpu", "host"],
-        { stdio: ["ignore", "inherit", "inherit"] },
+        { stdio: "ignore" },
       ],
     ]);
     launch.stop();

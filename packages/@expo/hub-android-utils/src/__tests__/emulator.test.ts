@@ -1,12 +1,31 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildEmulatorArgs,
   emulatorSerial,
+  emulatorVersionSupportsEnvironment,
+  ENVIRONMENT_CAMERA_ARGS,
   formatEmulatorCommand,
+  formatEnvironmentIni,
+  parseEmulatorVersion,
+  prepareEmulatorCameraLaunch,
+  readEmulatorVersion,
+  resolveAvdDirectory,
+  resolveAvdHome,
   spawnEmulator,
+  writeEnvironmentIni,
 } from "../emulator";
 
 // Keep the default `process.env` from picking up a developer's own extra args.
@@ -226,5 +245,342 @@ describe("spawnEmulator", () => {
     });
     await new Promise<void>((resolve) => spawned.value!.once("exit", () => resolve()));
     expect(readFileSync(output, "utf8")).toBe(`capture ${process.env.HOME}`);
+  });
+});
+
+describe("environment camera launch preparation", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "hub-emulator-cam-test-")));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("parses emulator versions and enforces >= 36.6.11 threshold", () => {
+    expect(
+      parseEmulatorVersion("INFO | Android emulator version 37.2.13.0 (build_id 16740729)\n"),
+    ).toEqual([37, 2, 13]);
+    expect(parseEmulatorVersion("Android emulator version 36.6.11")).toEqual([36, 6, 11]);
+    expect(parseEmulatorVersion("no version")).toBeNull();
+
+    expect(emulatorVersionSupportsEnvironment([36, 6, 11])).toBe(true);
+    expect(emulatorVersionSupportsEnvironment([37, 0, 0])).toBe(true);
+    expect(emulatorVersionSupportsEnvironment([36, 6, 10])).toBe(false);
+    expect(emulatorVersionSupportsEnvironment([36, 1, 9])).toBe(false);
+    expect(emulatorVersionSupportsEnvironment(null)).toBe(false);
+  });
+
+  test("readEmulatorVersion passes bounded timeout and maxBuffer to execSdkTool", async () => {
+    const calls: unknown[][] = [];
+    const version = await readEmulatorVersion("/sdk/emulator", async (tool, args, options) => {
+      calls.push([tool, args, options]);
+      return { stdout: "Android emulator version 37.1.0.0\n", stderr: "" };
+    });
+    expect(version).toEqual([37, 1, 0]);
+    expect(calls).toEqual([
+      ["/sdk/emulator", ["-version"], { timeout: 5_000, maxBuffer: 64 * 1024 }],
+    ]);
+  });
+
+  test("resolves AVD home and directory with full Android SDK precedence and directory checks", async () => {
+    expect(resolveAvdHome({ ANDROID_AVD_HOME: "/a/avd" }, "/home/u")).toBe("/a/avd");
+    expect(resolveAvdHome({ ANDROID_EMULATOR_HOME: "/a/emu" }, "/home/u")).toBe(
+      join("/a/emu", "avd"),
+    );
+    expect(resolveAvdHome({ ANDROID_USER_HOME: "/a/user" }, "/home/u")).toBe(
+      join("/a/user", "avd"),
+    );
+    expect(resolveAvdHome({ ANDROID_SDK_HOME: "/a/sdk" }, "/home/u")).toBe(
+      join("/a/sdk", ".android", "avd"),
+    );
+    expect(resolveAvdHome({}, "/home/u")).toBe(join("/home/u", ".android", "avd"));
+
+    const avdDir = join(dir, "Pixel..9.avd");
+    mkdirSync(avdDir, { recursive: true });
+    writeFileSync(join(dir, "Pixel..9.ini"), `path=${avdDir}\n`, "utf8");
+    expect(await resolveAvdDirectory("Pixel..9", { env: { ANDROID_AVD_HOME: dir } })).toBe(avdDir);
+    expect(await resolveAvdDirectory("../bad", { env: { ANDROID_AVD_HOME: dir } })).toBeNull();
+    expect(await resolveAvdDirectory("..", { env: { ANDROID_AVD_HOME: dir } })).toBeNull();
+    expect(await resolveAvdDirectory(".", { env: { ANDROID_AVD_HOME: dir } })).toBeNull();
+
+    // Missing `path` falls back to existing `path.rel`, and missing `path.rel` returns null.
+    const userHome = join(dir, "android-user");
+    const userAvdHome = join(userHome, "avd");
+    const mediumAvdDir = join(userAvdHome, "Medium_Phone.avd");
+    mkdirSync(mediumAvdDir, { recursive: true });
+    writeFileSync(
+      join(userAvdHome, "Medium_Phone.ini"),
+      `path=${join(dir, "deleted-old-location")}\npath.rel=avd/Medium_Phone.avd\n`,
+      "utf8",
+    );
+    writeFileSync(join(userAvdHome, "Missing.ini"), "path.rel=avd/Missing.avd\n", "utf8");
+    expect(
+      await resolveAvdDirectory("Medium_Phone", { env: { ANDROID_USER_HOME: userHome } }),
+    ).toBe(mediumAvdDir);
+    expect(
+      await resolveAvdDirectory("Medium_Phone", { env: { ANDROID_AVD_HOME: userAvdHome } }),
+    ).toBe(mediumAvdDir);
+    expect(
+      await resolveAvdDirectory("Missing", { env: { ANDROID_USER_HOME: userHome } }),
+    ).toBeNull();
+    expect(
+      await resolveAvdDirectory("Medium_Phone", {
+        env: {},
+        homeDir: "/fake/home",
+        readText: async () => "path.rel=avd/Medium_Phone.avd\n",
+        isDirectory: async (candidate) =>
+          candidate === join("/fake/home", ".android", "avd", "Medium_Phone.avd"),
+      }),
+    ).toBe(join("/fake/home", ".android", "avd", "Medium_Phone.avd"));
+  });
+
+  test("resolves path.rel against dirname(ANDROID_AVD_HOME) instead of an unrelated ANDROID_USER_HOME", async () => {
+    const customAvdHome = join(dir, "custom", "avd");
+    const customDemoDir = join(customAvdHome, "Demo.avd");
+    const userHome = join(dir, "user", ".android");
+    const userDemoDir = join(userHome, "avd", "Demo.avd");
+    const userOnlyDir = join(userHome, "avd", "OnlyInUser.avd");
+    mkdirSync(customDemoDir, { recursive: true });
+    mkdirSync(userDemoDir, { recursive: true });
+    mkdirSync(userOnlyDir, { recursive: true });
+
+    const stalePath = join(dir, "stale-old-location", "Demo.avd");
+    writeFileSync(
+      join(customAvdHome, "Demo.ini"),
+      `path=${stalePath}\npath.rel=avd/Demo.avd\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(customAvdHome, "OnlyInUser.ini"),
+      `path=${join(dir, "stale-old-location", "OnlyInUser.avd")}\npath.rel=avd/OnlyInUser.avd\n`,
+      "utf8",
+    );
+
+    const env = {
+      ANDROID_AVD_HOME: customAvdHome,
+      ANDROID_USER_HOME: userHome,
+    };
+    expect(await resolveAvdDirectory("Demo", { env })).toBe(customDemoDir);
+    expect(await resolveAvdDirectory("OnlyInUser", { env })).toBeNull();
+
+    const prep = await prepareEmulatorCameraLaunch({
+      emulatorPath: "/sdk/emulator",
+      avdName: "Demo",
+      placeholderImagePath: "/tmp/placeholder.png",
+      env,
+      readVersion: async () => [37, 2, 13],
+    });
+    expect(prep).toEqual({ mode: "environment", args: [...ENVIRONMENT_CAMERA_ARGS] });
+    expect(readFileSync(join(customDemoDir, "environment.ini"), "utf8")).toBe(
+      "version = 1\nscene.mode = imagefile:/tmp/placeholder.png\n",
+    );
+    expect(readdirSync(userDemoDir)).toEqual([]);
+  });
+
+  test("resolves path.rel against the symlink target's parent on POSIX when ANDROID_AVD_HOME is a symlink", async () => {
+    const storageAvdHome = join(dir, "storage", ".android", "avd");
+    const targetAvdDir = join(storageAvdHome, "Demo.avd");
+    const workDir = join(dir, "work");
+    const symlinkAvdHome = join(workDir, "registry");
+    mkdirSync(targetAvdDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    symlinkSync(storageAvdHome, symlinkAvdHome, process.platform === "win32" ? "junction" : "dir");
+
+    writeFileSync(
+      join(storageAvdHome, "Demo.ini"),
+      `path=${join(dir, "nonexistent", "Demo.avd")}\npath.rel=avd/Demo.avd\n`,
+      "utf8",
+    );
+
+    // Also verify the target's parent wins over an identically named sibling beside the link.
+    const targetShadowedDir = join(storageAvdHome, "Shadowed.avd");
+    const linkSiblingDir = join(workDir, "avd", "Shadowed.avd");
+    mkdirSync(targetShadowedDir, { recursive: true });
+    mkdirSync(linkSiblingDir, { recursive: true });
+    writeFileSync(
+      join(storageAvdHome, "Shadowed.ini"),
+      `path=${join(dir, "nonexistent", "Shadowed.avd")}\npath.rel=avd/Shadowed.avd\n`,
+      "utf8",
+    );
+
+    const env = { ANDROID_AVD_HOME: symlinkAvdHome };
+    expect(await resolveAvdDirectory("Demo", { env, platform: "darwin" })).toBe(targetAvdDir);
+    expect(await resolveAvdDirectory("Shadowed", { env, platform: "darwin" })).toBe(
+      targetShadowedDir,
+    );
+
+    const prep = await prepareEmulatorCameraLaunch({
+      emulatorPath: "/sdk/emulator",
+      avdName: "Shadowed",
+      placeholderImagePath: "/tmp/placeholder.png",
+      env,
+      platform: "darwin",
+      readVersion: async () => [37, 2, 13],
+    });
+    expect(prep).toEqual({ mode: "environment", args: [...ENVIRONMENT_CAMERA_ARGS] });
+    expect(readFileSync(join(targetShadowedDir, "environment.ini"), "utf8")).toBe(
+      "version = 1\nscene.mode = imagefile:/tmp/placeholder.png\n",
+    );
+    expect(readdirSync(linkSiblingDir)).toEqual([]);
+  });
+
+  test("resolves path.rel against the lexical parent on Windows when ANDROID_AVD_HOME is a junction", async () => {
+    const storageAvdHome = join(dir, "storage", ".android", "avd");
+    const targetDemoDir = join(storageAvdHome, "Demo.avd");
+    const targetOnlyDir = join(storageAvdHome, "TargetOnly.avd");
+    const workDir = join(dir, "work");
+    const lexicalDemoDir = join(workDir, "avd", "Demo.avd");
+    const lexicalOnlyDir = join(workDir, "avd", "LexicalOnly.avd");
+    const junctionAvdHome = join(workDir, "registry");
+    mkdirSync(targetDemoDir, { recursive: true });
+    mkdirSync(targetOnlyDir, { recursive: true });
+    mkdirSync(lexicalDemoDir, { recursive: true });
+    mkdirSync(lexicalOnlyDir, { recursive: true });
+    symlinkSync(storageAvdHome, junctionAvdHome, process.platform === "win32" ? "junction" : "dir");
+
+    writeFileSync(
+      join(storageAvdHome, "Demo.ini"),
+      `path=${join(dir, "nonexistent", "Demo.avd")}\npath.rel=avd/Demo.avd\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(storageAvdHome, "TargetOnly.ini"),
+      `path=${join(dir, "nonexistent", "TargetOnly.avd")}\npath.rel=avd/TargetOnly.avd\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(storageAvdHome, "LexicalOnly.ini"),
+      `path=${join(dir, "nonexistent", "LexicalOnly.avd")}\npath.rel=avd/LexicalOnly.avd\n`,
+      "utf8",
+    );
+
+    const env = { ANDROID_AVD_HOME: junctionAvdHome };
+    // Windows collapses `..` lexically before traversing the junction.
+    expect(await resolveAvdDirectory("Demo", { env, platform: "win32" })).toBe(lexicalDemoDir);
+    expect(await resolveAvdDirectory("LexicalOnly", { env, platform: "win32" })).toBe(
+      lexicalOnlyDir,
+    );
+    expect(await resolveAvdDirectory("TargetOnly", { env, platform: "win32" })).toBeNull();
+
+    // POSIX follows the symlink before traversing `..`.
+    expect(await resolveAvdDirectory("Demo", { env, platform: "darwin" })).toBe(targetDemoDir);
+    expect(await resolveAvdDirectory("TargetOnly", { env, platform: "darwin" })).toBe(
+      targetOnlyDir,
+    );
+    expect(await resolveAvdDirectory("LexicalOnly", { env, platform: "darwin" })).toBeNull();
+
+    const prep = await prepareEmulatorCameraLaunch({
+      emulatorPath: "/sdk/emulator",
+      avdName: "Demo",
+      placeholderImagePath: "/tmp/placeholder.png",
+      env,
+      platform: "win32",
+      readVersion: async () => [37, 2, 13],
+    });
+    expect(prep).toEqual({ mode: "environment", args: [...ENVIRONMENT_CAMERA_ARGS] });
+    expect(readFileSync(join(lexicalDemoDir, "environment.ini"), "utf8")).toBe(
+      "version = 1\nscene.mode = imagefile:/tmp/placeholder.png\n",
+    );
+    expect(readdirSync(targetDemoDir)).toEqual([]);
+  });
+
+  test("formats and atomically writes environment.ini while refusing control characters and padded values", async () => {
+    expect(formatEnvironmentIni()).toBe("version = 1\n");
+    expect(formatEnvironmentIni("imagefile:/tmp/p.png")).toBe(
+      "version = 1\nscene.mode = imagefile:/tmp/p.png\n",
+    );
+    expect(() => formatEnvironmentIni("")).toThrow("empty or padded");
+    expect(() => formatEnvironmentIni(" imagefile:/tmp/p.png")).toThrow("empty or padded");
+    expect(() => formatEnvironmentIni("imagefile:/tmp/p.png ")).toThrow("empty or padded");
+    expect(() => formatEnvironmentIni("imagefile:/tmp/p\nscene.mode = color:#000000")).toThrow(
+      "control characters",
+    );
+
+    await writeEnvironmentIni(dir, "imagefile:/tmp/placeholder.png");
+    expect(readFileSync(join(dir, "environment.ini"), "utf8")).toBe(
+      "version = 1\nscene.mode = imagefile:/tmp/placeholder.png\n",
+    );
+    expect(readdirSync(dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("selects environment mode for >= 36.6.11 and falls back to imagefile for old or unreadable versions", async () => {
+    const avdDir = join(dir, "Pixel_9.avd");
+    mkdirSync(avdDir, { recursive: true });
+    writeFileSync(join(dir, "Pixel_9.ini"), `path=${avdDir}\n`, "utf8");
+    const fallback = [
+      "-camera-back",
+      "imagefile:/tmp/back.png",
+      "-camera-front",
+      "imagefile:/tmp/front.png",
+    ];
+
+    const modern = await prepareEmulatorCameraLaunch({
+      emulatorPath: "/sdk/emulator",
+      avdName: "Pixel_9",
+      placeholderImagePath: "/tmp/placeholder.png",
+      fallbackArgs: fallback,
+      env: { ANDROID_AVD_HOME: dir },
+      readVersion: async () => [36, 6, 11],
+    });
+    expect(modern).toEqual({ mode: "environment", args: [...ENVIRONMENT_CAMERA_ARGS] });
+    expect(readFileSync(join(avdDir, "environment.ini"), "utf8")).toBe(
+      "version = 1\nscene.mode = imagefile:/tmp/placeholder.png\n",
+    );
+
+    const old = await prepareEmulatorCameraLaunch({
+      emulatorPath: "/sdk/emulator",
+      avdName: "Pixel_9",
+      placeholderImagePath: "/tmp/placeholder.png",
+      fallbackArgs: fallback,
+      env: { ANDROID_AVD_HOME: dir },
+      readVersion: async () => [36, 1, 9],
+    });
+    expect(old).toEqual({ mode: "imagefile", args: fallback });
+
+    const unreadable = await prepareEmulatorCameraLaunch({
+      emulatorPath: "/sdk/emulator",
+      avdName: "Pixel_9",
+      placeholderImagePath: "/tmp/placeholder.png",
+      fallbackArgs: fallback,
+      env: { ANDROID_AVD_HOME: dir },
+      readVersion: async () => null,
+    });
+    expect(unreadable).toEqual({ mode: "imagefile", args: fallback });
+
+    await expect(
+      prepareEmulatorCameraLaunch({
+        emulatorPath: "/sdk/emulator",
+        avdName: "Pixel_9",
+        placeholderImagePath: "   ",
+        fallbackArgs: fallback,
+        env: { ANDROID_AVD_HOME: dir },
+        readVersion: async () => [36, 6, 11],
+      }),
+    ).rejects.toThrow("placeholderImagePath is required");
+
+    await expect(
+      prepareEmulatorCameraLaunch({
+        emulatorPath: "/sdk/emulator",
+        avdName: "Pixel_9",
+        placeholderImagePath: " /tmp/placeholder.png",
+        fallbackArgs: fallback,
+        env: { ANDROID_AVD_HOME: dir },
+        readVersion: async () => [36, 6, 11],
+      }),
+    ).rejects.toThrow("leading or trailing whitespace");
+
+    await expect(
+      prepareEmulatorCameraLaunch({
+        emulatorPath: "/sdk/emulator",
+        avdName: "Pixel_9",
+        placeholderImagePath: "relative/placeholder.png",
+        fallbackArgs: fallback,
+        env: { ANDROID_AVD_HOME: dir },
+        readVersion: async () => [36, 6, 11],
+      }),
+    ).rejects.toThrow("absolute path");
   });
 });
