@@ -121,7 +121,7 @@ export function micActionParams(
   return { source: source === "browser" ? "stream" : "silence" };
 }
 
-// CoreAudio AVAudioFile containers; WebM/Matroska is excluded because CoreAudio cannot decode it.
+// CoreAudio AVAudioFile containers; WebM/Matroska and Ogg are excluded because CoreAudio cannot decode them.
 const AUDIO_EXTENSIONS = new Set([
   "wav",
   "mp3",
@@ -131,9 +131,15 @@ const AUDIO_EXTENSIONS = new Set([
   "aiff",
   "aif",
   "flac",
-  "ogg",
   "opus",
   "mp4",
+]);
+
+const UNSUPPORTED_AUDIO_TYPES = new Set([
+  "audio/webm",
+  "audio/x-matroska",
+  "audio/matroska",
+  "audio/ogg",
 ]);
 
 function extensionOf(name: string | undefined): string {
@@ -143,8 +149,8 @@ function extensionOf(name: string | undefined): string {
 }
 
 export function isAudioFile(file: { type?: string; name?: string }): boolean {
-  const type = (file.type ?? "").toLowerCase();
-  if (type === "audio/webm" || type.startsWith("audio/webm;")) return false;
+  const type = (file.type ?? "").toLowerCase().split(";", 1)[0]!.trim();
+  if (UNSUPPORTED_AUDIO_TYPES.has(type)) return false;
   if (type.startsWith("audio/")) return true;
   return AUDIO_EXTENSIONS.has(extensionOf(file.name));
 }
