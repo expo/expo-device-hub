@@ -691,6 +691,64 @@ export function encodeAudioPacket(packet: AudioPacketRequest): Buffer {
   return Buffer.concat([Buffer.from(header), packet.audio]);
 }
 
+/** The output format to request from `streamAudio`. The delivery mode is input-only. */
+export type AudioOutputFormat = Omit<AudioFormatRequest, "mode">;
+
+/** The emulator's default when `AudioFormat.samplingRate` is 0. */
+const DEFAULT_AUDIO_SAMPLING_RATE = 48_000;
+
+/**
+ * The largest `streamAudio` message that serve-emu accepts. The emulator sizes a packet for
+ * 30 ms; this bound leaves room for late bursts and stops a bad length from growing a buffer.
+ */
+const MAX_AUDIO_STREAM_MESSAGE_BYTES = 256 * 1024;
+
+/** One decoded `AudioPacket` from `streamAudio`. */
+export type EmulatorAudioPacket = {
+  format: AudioOutputFormat;
+  /** Unix epoch in microseconds when the emulator captured the audio; 0n when absent. */
+  timestampUs: bigint;
+  audio: Buffer;
+};
+
+function decodeAudioOutputFormat(buffer: Buffer): AudioOutputFormat {
+  let samplingRate = 0;
+  let channels = 0;
+  let sampleFormat = 0;
+  for (const field of protoFields(buffer)) {
+    if (field.wire !== 0) continue;
+    if (field.fieldNo === 1) samplingRate = Number(field.varint);
+    else if (field.fieldNo === 2) channels = Number(field.varint);
+    else if (field.fieldNo === 3) sampleFormat = Number(field.varint);
+  }
+  const channelName = (Object.keys(AUDIO_CHANNELS) as (keyof typeof AUDIO_CHANNELS)[]).find(
+    (name) => AUDIO_CHANNELS[name] === channels,
+  );
+  const formatName = (
+    Object.keys(AUDIO_SAMPLE_FORMAT) as (keyof typeof AUDIO_SAMPLE_FORMAT)[]
+  ).find((name) => AUDIO_SAMPLE_FORMAT[name] === sampleFormat);
+  if (!channelName) throw new Error(`unknown audio channels value ${channels}`);
+  if (!formatName) throw new Error(`unknown audio sample format value ${sampleFormat}`);
+  return {
+    samplingRate: samplingRate || DEFAULT_AUDIO_SAMPLING_RATE,
+    channels: channelName,
+    sampleFormat: formatName,
+  };
+}
+
+export function decodeAudioPacket(buffer: Buffer): EmulatorAudioPacket {
+  // proto3 omits a format whose fields all have default values: 48 kHz, mono, unsigned 8-bit.
+  let format = decodeAudioOutputFormat(Buffer.alloc(0));
+  let timestampUs = 0n;
+  let audio: Buffer = Buffer.alloc(0);
+  for (const field of protoFields(buffer)) {
+    if (field.fieldNo === 1 && field.wire === 2) format = decodeAudioOutputFormat(field.bytes);
+    else if (field.fieldNo === 2 && field.wire === 0) timestampUs = field.varint;
+    else if (field.fieldNo === 3 && field.wire === 2) audio = field.bytes;
+  }
+  return { format, timestampUs, audio };
+}
+
 /** A client-streaming `injectAudio` call. Create it with {@link EmulatorGrpcClient.injectAudio}. */
 export type AudioInjectionStream = {
   /**
@@ -1401,6 +1459,32 @@ export class EmulatorGrpcClient {
           const posture = decodePostureNotification(message);
           if (posture) onPosture(posture);
         },
+      });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+  }
+
+  /**
+   * Reads the emulator's audio output with the server-streaming `streamAudio` call, and calls
+   * `onPacket` for each packet. Resolves when the emulator ends the call with grpc-status 0 or
+   * `signal` aborts; rejects on another status or a transport error.
+   *
+   * The call has no inactivity timeout: the emulator sends nothing while the device plays
+   * nothing, for as long as that lasts.
+   */
+  async streamAudio(
+    format: AudioOutputFormat,
+    onPacket: (packet: EmulatorAudioPacket) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // The delivery mode is input-only, so leave it at its default (omitted on the wire).
+    const request = encodeAudioFormat({ ...format, mode: "blocking" });
+    try {
+      await this.#request("streamAudio", request, {
+        signal,
+        maxMessageBytes: MAX_AUDIO_STREAM_MESSAGE_BYTES,
+        onMessage: (message) => onPacket(decodeAudioPacket(message)),
       });
     } catch (error) {
       if (!signal.aborted) throw error;
