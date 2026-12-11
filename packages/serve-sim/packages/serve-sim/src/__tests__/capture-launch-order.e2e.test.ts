@@ -145,7 +145,42 @@ describeOrSkip("capture arms before launch", () => {
     expect(entries.some((entry) => entry.request.url.includes(PATH_MARKER))).toBe(true);
   }, 180_000);
 
-  test("keeps stdout to the JSON payload --quiet promises", () => {
+  test("keeps stdout to the JSON payload --quiet promises", async () => {
+    // @ref LLP 0011#startup-order — state and the first request can precede native capture startup.
+    const deadline = Date.now() + 60_000;
+    let lastStatus: number | string = "no response";
+    let lastBody = "";
+    for (;;) {
+      try {
+        const ready = await fetch(`http://127.0.0.1:${port}/readyz`, {
+          signal: AbortSignal.timeout(Math.max(1_000, deadline - Date.now())),
+        });
+        lastStatus = ready.status;
+        lastBody = await ready.text();
+        if (ready.status === 200) {
+          expect(JSON.parse(lastBody), stderr).toMatchObject({ status: "ready", device: udid });
+          break;
+        }
+      } catch (error) {
+        lastStatus = error instanceof Error ? error.message : String(error);
+        lastBody = "";
+      }
+      const exited = server !== null && (server.exitCode !== null || server.signalCode !== null);
+      if (exited || Date.now() >= deadline) {
+        throw new Error(
+          `/readyz did not become ready (status=${lastStatus}, body=${lastBody}, ` +
+            `exitCode=${server?.exitCode}, signal=${server?.signalCode})\n` +
+            `stdout: ${stdout}\nstderr: ${stderr}`,
+        );
+      }
+      await Bun.sleep(250);
+    }
+
+    // Drain pipe chunks flushed around the 200 response before inspecting logs.
+    await waitFor(
+      () => stderr.includes("[capture] Frame callbacks registered") && stdout.trim().length > 0,
+      5_000,
+    );
     expect(stderr).toContain("[capture] Frame callbacks registered");
     // An empty stdout would make the loop below vacuous.
     expect(stdout.trim().length).toBeGreaterThan(0);
@@ -153,5 +188,5 @@ describeOrSkip("capture arms before launch", () => {
       expect(() => JSON.parse(line)).not.toThrow();
     }
     expect(stderr).not.toContain("Network capture could not start");
-  });
+  }, 90_000);
 });
