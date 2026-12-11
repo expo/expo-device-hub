@@ -143,4 +143,8 @@ export type ApiDependencies = {
   ) => Promise<MicrophoneStatus>;
   /** Sends silence. */
   stopMicrophoneAudio: () => MicrophoneStatus;
+  /** Plays the loaded file again from its start. Throws a 409 error when none is loaded. */
+  replayMicrophoneAudio: (options: { loop?: boolean }) => MicrophoneStatus;
+  /** Changes the loaded file's loop flag. Throws a 409 error when none is loaded. */
+  setMicrophoneLoop: (loop: boolean) => MicrophoneStatus;
 };
