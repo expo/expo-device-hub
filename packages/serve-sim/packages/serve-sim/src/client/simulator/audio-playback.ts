@@ -88,6 +88,7 @@ export class DeviceAudioController {
   private volume: number;
   private active = false;
   private disposed = false;
+  private resuming = false;
   private gestureAttempt = 0;
 
   private currentTrack: MediaStreamTrack | null = null;
@@ -106,11 +107,14 @@ export class DeviceAudioController {
   private readonly onActivityChange: (active: boolean) => void;
   private readonly onContextStateChange = () => {
     if (this.disposed || !this.audioContext) return;
-    if (this.audioContext.state === "running" && this.muted) this.startAnalyserPoll();
-    else {
-      this.stopAnalyserPoll();
-      this.setActivity(false);
+    if (this.audioContext.state === "running") {
+      if (this.muted) this.startAnalyserPoll();
+      return;
     }
+    this.stopAnalyserPoll();
+    this.setActivity(false);
+    // If iOS Safari interrupts/suspends an active context, revert to muted so one click resumes.
+    if (!this.muted && !this.resuming) this.mute();
   };
 
   constructor(options: DeviceAudioControllerOptions) {
@@ -201,17 +205,23 @@ export class DeviceAudioController {
       this.setMutedState(false);
       this.setActivity(false);
       void this.sink?.play?.()?.catch?.(() => {});
+      this.resuming = true;
       try {
         const resumeResult = this.audioContext.resume();
         if (resumeResult && typeof resumeResult.then === "function") {
           const revertIfStale = () => {
+            if (attempt === this.gestureAttempt) this.resuming = false;
             if (!this.disposed && attempt === this.gestureAttempt) this.mute();
           };
           void resumeResult.then(() => {
+            if (attempt === this.gestureAttempt) this.resuming = false;
             if (this.audioContext?.state !== "running") revertIfStale();
           }, revertIfStale);
+        } else {
+          this.resuming = false;
         }
       } catch {
+        this.resuming = false;
         this.mute();
         return false;
       }
@@ -240,6 +250,7 @@ export class DeviceAudioController {
 
   mute(): void {
     ++this.gestureAttempt;
+    this.resuming = false;
     if (this.gainNode) {
       this.gainNode.gain.value = 0;
       if (this.gainConnected && this.audioContext) {

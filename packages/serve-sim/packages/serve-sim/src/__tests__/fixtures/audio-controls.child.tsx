@@ -143,6 +143,10 @@ const icon = () => qBtn()!.getAttribute("data-audio-icon");
 const connected = (ctx = audioContexts[0]!) => ctx.gains.at(-1)!.connections.has(ctx.destination);
 const placement = (el: ParentNode = container) =>
   qControls(el)!.getAttribute("data-audio-placement");
+const remount = async () => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+};
 const mkEl = (tag: string, attrs: Record<string, string> = {}) => {
   const el = dom.document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
@@ -246,16 +250,11 @@ test("volume persistence clamps, rejects empty/corrupt strings, ignores throwing
     map.set(AUDIO_VOLUME_STORAGE_KEY, bad);
     expect(loadSavedAudioVolume(store)).toBe(DEFAULT_AUDIO_VOLUME);
   }
-  const broken = {
-    getItem: () => {
-      throw new Error();
-    },
-    setItem: () => {
-      throw new Error();
-    },
+  const boom = () => {
+    throw new Error("storage blocked");
   };
-  expect(loadSavedAudioVolume(broken)).toBe(DEFAULT_AUDIO_VOLUME);
-  expect(() => saveAudioVolume(0.5, broken)).not.toThrow();
+  expect(loadSavedAudioVolume({ getItem: boom })).toBe(DEFAULT_AUDIO_VOLUME);
+  expect(() => saveAudioVolume(0.5, { setItem: boom })).not.toThrow();
 });
 
 test("starts muted, unmutes synchronously on click, keeps video muted, and isolates surface events", async () => {
@@ -308,6 +307,16 @@ test("reverts to muted when resume rejects or resolves non-running, and resets m
   resumeMode = "ok";
   await act(async () => qBtn()!.click());
   expect(pressed()).toBe("true");
+  // iOS Safari interrupting an active AudioContext reverts UI to muted so one click resumes.
+  await act(async () => {
+    const ctx = audioContexts[0]!;
+    ctx.state = "interrupted" as AudioContextState;
+    ctx.dispatchEvent(new Event("statechange"));
+  });
+  expect(pressed()).toBe("false");
+  expect(connected()).toBe(false);
+  await act(async () => qBtn()!.click());
+  expect(pressed()).toBe("true");
   await renderSim(makeAudioStream(), "webrtc", "http://localhost:3102");
   expect(pressed()).toBe("false");
   expect(connected()).toBe(false);
@@ -331,8 +340,7 @@ test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers vo
   await act(async () => setSlider(qSlider()!, "60"));
   expect(icon()).toBe("high");
 
-  await act(async () => root.unmount());
-  root = createRoot(container);
+  await remount();
   await renderSim(stream);
   expect(pressed()).toBe("false");
   expect(qSlider()!.value).toBe("60");
@@ -408,10 +416,9 @@ test("shows playing-sound indicator while muted via AnalyserNode or stats fallba
   await act(async () => qBtn()!.click());
   expect(qIndicator()).toBeNull();
 
-  await act(async () => root.unmount());
+  await remount();
   audioContexts = [];
   initialCtxState = "suspended";
-  root = createRoot(container);
   await renderSim(stream);
   expect(audioContexts[0]!.resumeCalls).toBe(0);
   await act(async () => setStreamAudioStatsActive(stream, true));
@@ -430,11 +437,10 @@ test("cleans up nodes/sink/AudioContext on stream restart and unmount, and falls
 
   await renderSim(makeAudioStream());
   const ctxB = audioContexts[1]!;
-  await act(async () => root.unmount());
+  Object.assign(globalThis, { AudioContext: undefined, webkitAudioContext: undefined });
+  await remount();
   expect([ctxB.sources[0]!.disconnectCalls > 0, ctxB.closeCalls]).toEqual([true, 1]);
 
-  Object.assign(globalThis, { AudioContext: undefined, webkitAudioContext: undefined });
-  root = createRoot(container);
   await renderSim(makeAudioStream());
   expect(audioElements.at(-1)!.muted).toBe(true);
   await act(async () => qBtn()!.click());

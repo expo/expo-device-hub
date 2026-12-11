@@ -182,15 +182,9 @@ export function AudioControls({
       data-audio-placement={placement.kind}
       role="group"
       aria-label="Device audio controls"
+      className="pointer-events-auto inline-flex shrink-0 items-center gap-1.5 rounded-[18px] py-1.5 pl-2 pr-2.5 shadow-sm"
       {...STOP_EVENTS}
       style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 6,
-        flexShrink: 0,
-        pointerEvents: "auto",
-        borderRadius: 18,
-        padding: "6px 10px 6px 8px",
         background:
           placement.kind === "actions-row"
             ? "var(--serve-sim-panel-bg, #181818)"
@@ -198,7 +192,6 @@ export function AudioControls({
         border: playingWhileMuted
           ? "1px solid rgba(165, 180, 252, 0.55)"
           : "1px solid rgba(255, 255, 255, 0.1)",
-        boxShadow: "0 1px 2px rgba(0, 0, 0, 0.25)",
         ...PLACEMENT_STYLES[placement.kind],
       }}
     >
@@ -216,19 +209,10 @@ export function AudioControls({
             : "Mute device audio"
         }
         onClick={handleMuteToggle}
+        className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 p-0"
         style={{
-          width: 28,
-          height: 28,
-          flexShrink: 0,
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          padding: 0,
-          border: "none",
-          borderRadius: 9999,
           background: muted ? "rgba(255, 255, 255, 0.08)" : "rgba(165, 180, 252, 0.22)",
           color: muted ? "#e5e5e7" : "#ffffff",
-          cursor: "pointer",
         }}
       >
         <VolumeIcon size={16} strokeWidth={1.85} aria-hidden="true" />
@@ -256,15 +240,8 @@ export function AudioControls({
         aria-label="Device audio volume"
         aria-valuetext={`${volumePercent}%`}
         onChange={handleVolumeChange}
-        style={{
-          width: 72,
-          minWidth: 44,
-          flexShrink: 1,
-          height: 4,
-          margin: 0,
-          cursor: "pointer",
-          accentColor: "var(--color-accent, #a5b4fc)",
-        }}
+        className="m-0 h-1 w-[72px] min-w-[44px] shrink cursor-pointer"
+        style={{ accentColor: "var(--color-accent, #a5b4fc)" }}
       />
     </div>
   );
