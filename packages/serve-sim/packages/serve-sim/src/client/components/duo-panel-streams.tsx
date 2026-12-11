@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SimulatorView } from "../simulator/simulator-view";
+import { AudioControls } from "./audio-controls";
 import { useMjpegStream } from "../hooks/use-mjpeg-stream";
 import { useWebRtcStream } from "../hooks/use-webrtc-stream";
 import type { StatsSubscriber } from "../hooks/use-stream-stats";
@@ -75,6 +76,12 @@ const PANEL_CONFIG: Record<1 | 3, StreamConfig> = {
 };
 const ignoreSourceTouch = () => {};
 
+type PanelAudio = {
+  track: MediaStreamTrack | null;
+  statsActive: boolean;
+};
+const EMPTY_AUDIO: PanelAudio = { track: null, statsActive: false };
+
 function DuoPanelStream({
   screenId,
   playbackGroup,
@@ -86,6 +93,7 @@ function DuoPanelStream({
   iceServers,
   transportLocked,
   onStatusChange,
+  onAudioChange,
   onAvccError,
   onWebRtcFailure,
   onPeerChange,
@@ -93,6 +101,7 @@ function DuoPanelStream({
   screenId: 1 | 3;
   playbackGroup: Set<() => void>;
   onStatusChange: (screenId: 1 | 3, status: PanelStatus) => void;
+  onAudioChange: (screenId: 1 | 3, audio: PanelAudio) => void;
   onPeerChange: (screenId: 1 | 3, peer: DuoPanelPeer | null) => void;
 }) {
   const url = duoPanelUrl(streamUrl, screenId);
@@ -139,6 +148,16 @@ function DuoPanelStream({
     onPeerChange,
   ]);
 
+  useEffect(() => {
+    onAudioChange(
+      screenId,
+      mode === "webrtc"
+        ? { track: webrtc.audioTrack ?? null, statsActive: webrtc.audioStatsActive ?? false }
+        : EMPTY_AUDIO,
+    );
+    return () => onAudioChange(screenId, EMPTY_AUDIO);
+  }, [mode, screenId, webrtc.audioTrack, webrtc.audioStatsActive, onAudioChange]);
+
   const decoded = useRef(false);
   const onDecodedFrame = useCallback(() => {
     decoded.current = true;
@@ -180,6 +199,7 @@ function DuoPanelStream({
         onStreamingChange={setStreaming}
         onStreamTouch={ignoreSourceTouch}
         hideControls
+        suppressAudioControls
         playbackGroup={playbackGroup}
         playbackOverlayTarget={activeScreenId === screenId ? playbackOverlayTarget : null}
       />
@@ -195,16 +215,35 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
     3: EMPTY_STATUS,
   });
   const [peers, setPeers] = useState<Record<1 | 3, DuoPanelPeer | null>>({ 1: null, 3: null });
+  const [audioByPanel, setAudioByPanel] = useState<Record<1 | 3, PanelAudio>>({
+    1: EMPTY_AUDIO,
+    3: EMPTY_AUDIO,
+  });
   const onPeerChange = useCallback((screenId: 1 | 3, peer: DuoPanelPeer | null) => {
     setPeers((previous) =>
       previous[screenId] === peer ? previous : { ...previous, [screenId]: peer },
     );
+  }, []);
+  const onAudioChange = useCallback((screenId: 1 | 3, audio: PanelAudio) => {
+    setAudioByPanel((previous) => {
+      const current = previous[screenId];
+      if (current.track === audio.track && current.statsActive === audio.statsActive) {
+        return previous;
+      }
+      return { ...previous, [screenId]: audio };
+    });
   }, []);
   const onStatusChange = useCallback((screenId: 1 | 3, status: PanelStatus) => {
     setStatuses((previous) => ({ ...previous, [screenId]: status }));
   }, []);
   const { onStreamingChange, onStreamError, onWebRtcPeerChange, activeScreenId } = props;
   const status = duoPanelStatus(props.mode, activeScreenId, statuses);
+  const activePanel: 1 | 3 = activeScreenId === 1 ? 1 : 3;
+  const otherPanel: 1 | 3 = activePanel === 1 ? 3 : 1;
+  // One shared audio player for both panels of the same Duo simulator so fold/unfold never double-plays.
+  const activeAudio = audioByPanel[activePanel].track
+    ? audioByPanel[activePanel]
+    : audioByPanel[otherPanel];
   useEffect(() => {
     const shown = peers[activeScreenId === 1 ? 1 : 3];
     onWebRtcPeerChange(
@@ -235,9 +274,18 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
           screenId={screenId}
           playbackGroup={playbackGroup}
           onStatusChange={onStatusChange}
+          onAudioChange={onAudioChange}
           onPeerChange={onPeerChange}
         />
       ))}
+      {props.mode === "webrtc" && !status.error && (
+        <AudioControls
+          audioTrack={activeAudio.track}
+          statsAudioActive={activeAudio.statsActive}
+          portalTarget={props.playbackOverlayTarget}
+          resetKey={props.streamUrl}
+        />
+      )}
     </>
   );
 }

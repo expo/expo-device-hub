@@ -25,6 +25,12 @@ import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
 import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
+import { AudioControls } from "../components/audio-controls.js";
+import {
+  getStreamAudioState,
+  subscribeStreamAudioState,
+  type StreamAudioState,
+} from "../webrtc-audio-stream.js";
 
 // Custom round cursor matching the finger dot indicator
 const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='12' cy='12' r='9' fill='rgba(255,255,255,0.45)' stroke='rgba(0,0,0,0.55)' stroke-width='1.25' filter='drop-shadow(0 1px 2px rgba(0,0,0,0.45))'/%3E%3C/svg%3E") 12 12, pointer`;
@@ -112,6 +118,8 @@ export interface SimulatorViewProps {
   onAvccError?: () => void;
   /** Called once after AVCC paints its first decoded H.264 frame. */
   onAvccDecodedFrame?: () => void;
+  /** Suppress built-in WebRTC audio controls when a parent (e.g. DuoPanelStreams) owns them. */
+  suppressAudioControls?: boolean;
 }
 
 /**
@@ -151,6 +159,7 @@ export function SimulatorView({
   streamError,
   onAvccError,
   onAvccDecodedFrame,
+  suppressAudioControls = false,
 }: SimulatorViewProps) {
   const {
     useWebRtc,
@@ -170,6 +179,17 @@ export function SimulatorView({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playbackRef = useRef<ReturnType<typeof observeVideoPlayback> | null>(null);
   const [playbackIssue, setPlaybackIssue] = useState<VideoPlaybackIssue>(null);
+  const [audioState, setAudioState] = useState<StreamAudioState>(() =>
+    getStreamAudioState(useWebRtc ? webRtcStream : null),
+  );
+  useEffect(() => {
+    if (!useWebRtc || suppressAudioControls || !webRtcStream) {
+      setAudioState({ track: null, statsActive: false });
+      return;
+    }
+    setAudioState(getStreamAudioState(webRtcStream));
+    return subscribeStreamAudioState(webRtcStream, setAudioState);
+  }, [useWebRtc, suppressAudioControls, webRtcStream]);
   const relayImgRef = useRef<HTMLImageElement | null>(null);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const inputLayerRef = useRef<HTMLDivElement | null>(null);
@@ -1442,6 +1462,14 @@ export function SimulatorView({
             (playbackOverlayTarget
               ? createPortal(playbackOverlay, playbackOverlayTarget)
               : playbackOverlay)}
+          {useWebRtc && !suppressAudioControls && !error && (
+            <AudioControls
+              audioTrack={audioState.track}
+              statsAudioActive={audioState.statsActive}
+              portalTarget={playbackOverlayTarget}
+              resetKey={url}
+            />
+          )}
           {showSlowOverlay && (
             <div style={slowOverlayStyle}>
               <span style={{ color: "#fbbf24", fontSize: 13, fontFamily: "monospace" }}>
