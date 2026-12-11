@@ -11,8 +11,11 @@
 import Darwin
 import Foundation
 
+/// Time for the first IOProc call. The first call waits while macOS shows its prompt.
+let permissionTimeout = DispatchTimeInterval.seconds(5)
 /// The longest a clean stop may take before the helper exits anyway.
 let teardownTimeout = DispatchTimeInterval.seconds(2)
+let helperPath = executablePath() ?? CommandLine.arguments[0]
 
 signal(SIGPIPE, SIG_IGN)
 
@@ -22,11 +25,19 @@ case .success(let parsed): options = parsed
 case .failure(let error): fail(.usage, .usage, "\(error.message)\n\(usageText)")
 }
 
+if options.source == .tap && options.disclaim && !alreadyDisclaimed() {
+  fail(.failure, .tapFailed, reexecDisclaimed())
+}
+
 let control = DispatchQueue(label: "serve-sim-audio-tap.control")
 // Signals get their own queue, so a blocked Core Audio call on `control` cannot hold them.
 let signalQueue = DispatchQueue(label: "serve-sim-audio-tap.signals")
 let ring = AudioRing(capacityFrames: 65_536)
+var tap: SimulatorTap?
 var writer: FrameWriter?
+// Global, so the source lives as long as the process; a local one is released and never fires.
+var simulatorExit: DispatchSourceProcess?
+let firstAudio = DispatchSemaphore(value: 0)
 
 /// Clean stop on `control`. If the stop blocks, the timer exits anyway. Only the first
 /// exit request counts.
@@ -35,6 +46,7 @@ func shutdown(_ code: ExitCode, error: (ErrorCode, String)? = nil) {
   if let error { emit(.error(error.0, error.1)) }
   DispatchQueue.global().asyncAfter(deadline: .now() + teardownTimeout) { _exit(code.rawValue) }
   control.async {
+    tap?.stop()
     writer?.stop()
     _exit(code.rawValue)
   }
@@ -53,7 +65,10 @@ func makeWriter(rate: Double) -> FrameWriter {
   guard
     let made = FrameWriter(
       ring: ring, inputRate: rate,
-      onFirstAudio: { emit(.ready) },
+      onFirstAudio: {
+        emit(.ready)
+        firstAudio.signal()
+      },
       // The reader closed stdout: nobody listens, so stop quietly.
       onClosed: { shutdown(.clean) })
   else { fail(.failure, .tapFailed, "cannot convert \(rate) Hz audio to 48000 Hz") }
@@ -68,7 +83,51 @@ case .tone:
   ToneSource(frequency: options.frequency, ring: ring, writer: made).start()
 
 case .tap:
-  fail(.failure, .tapFailed, "this build has no Core Audio tap yet; use --source tone")
+  guard let launchdSim = findLaunchdSim(udid: options.udid) else {
+    fail(.deviceNotFound, .deviceNotFound, "no booted simulator has UDID \(options.udid)")
+  }
+  // launchd_sim ends when the simulator shuts down.
+  let exitWatch = DispatchSource.makeProcessSource(identifier: launchdSim, eventMask: .exit, queue: signalQueue)
+  simulatorExit = exitWatch
+  exitWatch.setEventHandler {
+    shutdown(.deviceNotFound, error: (.deviceNotFound, "simulator \(options.udid) shut down"))
+  }
+  exitWatch.resume()
+  if kill(launchdSim, 0) != 0 && errno == ESRCH {
+    fail(.deviceNotFound, .deviceNotFound, "simulator \(options.udid) shut down")
+  }
+
+  if preflightAudioCapture() == .denied {
+    fail(.permissionRequired, .permissionRequired, "macOS denied System Audio Recording for \(helperPath)")
+  }
+
+  // @ref LLP 0032#ios-capture-permission — never hang on the prompt; report and exit
+  // Armed before any Core Audio call, so a call that blocks cannot stop it.
+  DispatchQueue.global().async {
+    if firstAudio.wait(timeout: .now() + permissionTimeout) == .timedOut {
+      fail(
+        .permissionRequired, .permissionRequired,
+        "no audio within 5 s: allow System Audio Recording for \(helperPath)")
+    }
+  }
+
+  control.async {
+    let made = SimulatorTap(launchdSim: launchdSim, queue: control) { message in
+      shutdown(.failure, error: (.tapFailed, message))
+    }
+    tap = made
+    do {
+      try made.create()
+      let madeWriter = makeWriter(rate: made.sampleRate)
+      writer = madeWriter
+      madeWriter.start()
+      try made.start(ring: ring, onAudio: { madeWriter.notify() })
+    } catch let error as TapError {
+      shutdown(.failure, error: (.tapFailed, error.message))
+    } catch {
+      shutdown(.failure, error: (.tapFailed, "\(error)"))
+    }
+  }
 }
 
 dispatchMain()

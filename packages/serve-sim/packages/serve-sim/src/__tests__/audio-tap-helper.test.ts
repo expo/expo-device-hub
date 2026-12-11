@@ -77,6 +77,23 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     expect(run.audio().length).toBe(0);
   });
 
+  // Without --no-disclaim this also runs the self-restart, which must keep the arguments.
+  test.each([[[]], [["--no-disclaim"]]])(
+    "tap mode with no matching simulator exits 4 %j",
+    async (extra) => {
+      const run = startAudioTap(["--udid", MISSING_UDID, ...extra]);
+      expect(await run.finished()).toBe(4);
+      expect(run.events()).toEqual([
+        {
+          event: "error",
+          code: "device-not-found",
+          message: expect.stringContaining(MISSING_UDID),
+        },
+      ] as never);
+      expect(run.audio().length).toBe(0);
+    },
+  );
+
   test.each([["SIGTERM"], ["SIGINT"]] as const)(
     "tone mode streams 48 kHz stereo float at real-time pace and exits 0 on %s",
     async (signal) => {
@@ -112,15 +129,6 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       expect(run.events()).toEqual([{ event: "ready" }]);
     },
   );
-
-  test("tap mode is not in this build: exits 5 with tap-failed", async () => {
-    const run = startAudioTap(["--udid", MISSING_UDID]);
-    expect(await run.finished()).toBe(5);
-    expect(run.events()).toEqual([
-      expect.objectContaining({ event: "error", code: "tap-failed" }) as never,
-    ]);
-    expect(run.audio().length).toBe(0);
-  });
 
   test("tone mode defaults to 440 Hz", async () => {
     const run = startAudioTap(["--udid", MISSING_UDID, "--source", "tone"]);
