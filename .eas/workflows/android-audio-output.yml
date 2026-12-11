@@ -8,7 +8,8 @@ on:
     paths:
       - packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts
       - packages/serve-emu/packages/serve-emu/tests/emulator-grpc-stream-audio*.ts
-      - packages/serve-emu/packages/serve-emu/tests/fixtures/android-*
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/android-device.ts
+      - packages/serve-emu/packages/serve-emu/tests/fixtures/android-tone/**
       - packages/serve-emu/packages/serve-emu/tests/fixtures/audio.ts
       - .eas/workflows/android-audio-output.yml
   pull_request_labeled:
@@ -51,7 +52,10 @@ jobs:
             if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then break; fi
             sleep 2
           done
-          adb -s emulator-5554 shell getprop sys.boot_completed
+          if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" != "1" ]; then
+            echo "The emulator did not finish booting in 6 minutes." >&2
+            exit 1
+          fi
           # Not `emulator -version`: it loads libpulse, which this image does not have.
           grep Pkg.Revision "$SDK/emulator/source.properties"
           pgrep -af qemu-system | grep -- '-no-audio'

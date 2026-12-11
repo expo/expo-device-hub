@@ -24,14 +24,20 @@ function androidSdkRoot(): string {
   return root;
 }
 
+// Only released versions such as `android-35`, `android-36.1` or `35.0.0`; preview names such as
+// `android-Baklava` or `36.0.0-rc1` would not sort.
+const RELEASED_VERSION = /^(?:android-)?\d+(?:\.\d+)*$/;
+
 function newestChild(dir: string, contains: string): string {
   const version = (name: string) =>
     name
       .replace(/^android-/, "")
-      .split(/[.-]/)
+      .split(".")
       .map(Number);
   const names = existsSync(dir)
-    ? readdirSync(dir).filter((name) => existsSync(join(dir, name, contains)))
+    ? readdirSync(dir).filter(
+        (name) => RELEASED_VERSION.test(name) && existsSync(join(dir, name, contains)),
+      )
     : [];
   names.sort((a, b) => {
     const left = version(a);

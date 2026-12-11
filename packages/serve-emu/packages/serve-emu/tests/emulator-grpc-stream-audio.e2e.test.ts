@@ -27,18 +27,25 @@ describe.skipIf(!E2E_SERIAL)("streamAudio on a real emulator", () => {
     const workDir = await mkdtemp(join(tmpdir(), "serve-emu-stream-audio-e2e-"));
     const abort = new AbortController();
     let client: EmulatorGrpcClient | null = null;
+    let call: Promise<void> | null = null;
     try {
       await prepareAudioDevice(serial, buildToneDex(workDir));
       await Bun.sleep(1_500);
       // The authenticated endpoint that serve-emu uses for every gRPC call, not -grpc.
       const endpoint = await ensureEmulatorGrpcEndpoint(serial, abort.signal);
+      expect(endpoint.token).toBeTruthy();
       client = new EmulatorGrpcClient(endpoint);
       const packets: EmulatorAudioPacket[] = [];
-      const call = client.streamAudio(
-        { samplingRate: 48_000, channels: "stereo", sampleFormat: "s16" },
-        (packet) => packets.push(packet),
-        abort.signal,
-      );
+      let streamError: unknown = null;
+      call = client
+        .streamAudio(
+          { samplingRate: 48_000, channels: "stereo", sampleFormat: "s16" },
+          (packet) => packets.push(packet),
+          abort.signal,
+        )
+        .catch((error: unknown) => {
+          streamError = error;
+        });
       await Bun.sleep(500);
       await playTone(serial, 1_000, 1_500);
       await Bun.sleep(1_000);
@@ -47,6 +54,7 @@ describe.skipIf(!E2E_SERIAL)("streamAudio on a real emulator", () => {
       abort.abort();
       await call;
 
+      expect(streamError).toBeNull();
       expect(packets.length).toBeGreaterThan(0);
       for (const packet of packets) {
         expect(packet.format).toEqual({
@@ -59,7 +67,11 @@ describe.skipIf(!E2E_SERIAL)("streamAudio on a real emulator", () => {
       }
       const pcm = Buffer.concat(packets.map((packet) => packet.audio));
       const left = new Int16Array(pcm.length / 4);
-      for (let index = 0; index < left.length; index++) left[index] = pcm.readInt16LE(index * 4);
+      const right = new Int16Array(pcm.length / 4);
+      for (let index = 0; index < left.length; index++) {
+        left[index] = pcm.readInt16LE(index * 4);
+        right[index] = pcm.readInt16LE(index * 4 + 2);
+      }
       const peaks = windowPeaks(left, WINDOW_SAMPLES);
       console.log(`streamAudio e2e: ${packets.length} packets, peaks ${peaks.join(",")}`);
 
@@ -71,10 +83,13 @@ describe.skipIf(!E2E_SERIAL)("streamAudio on a real emulator", () => {
       expect(loud.length).toBeLessThanOrEqual(17);
       const middle = (loud[Math.floor(loud.length / 2)]! - 1) * WINDOW_SAMPLES;
       expect(dominantFrequency(left.subarray(middle, middle + 3 * WINDOW_SAMPLES))).toBe(1_000);
+      // The tone program writes the same sine to both channels.
+      expect(dominantFrequency(right.subarray(middle, middle + 3 * WINDOW_SAMPLES))).toBe(1_000);
       // The system click, after the tone and its fade.
       expect(Math.max(...peaks.slice(loud.at(-1)! + 5))).toBeGreaterThan(100);
     } finally {
       abort.abort();
+      await call;
       client?.close();
       await rm(workDir, { recursive: true, force: true });
     }

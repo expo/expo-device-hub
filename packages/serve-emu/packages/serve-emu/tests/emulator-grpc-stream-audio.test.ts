@@ -65,7 +65,10 @@ type StreamServer = {
 };
 
 /** An HTTP/2 server that reads one request message, then lets `respond` answer the call. */
-async function streamServer(respond: (stream: ServerHttp2Stream) => void): Promise<StreamServer> {
+async function streamServer(
+  respond: (stream: ServerHttp2Stream) => void,
+  clientOptions: { streamInactivityTimeoutMs?: number } = {},
+): Promise<StreamServer> {
   const requests: Buffer[] = [];
   const headers: http2.IncomingHttpHeaders[] = [];
   const server = http2.createServer();
@@ -79,7 +82,10 @@ async function streamServer(respond: (stream: ServerHttp2Stream) => void): Promi
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("missing test port");
-  const client = new EmulatorGrpcClient({ port: address.port, token: "t", avdName: null });
+  const client = new EmulatorGrpcClient(
+    { port: address.port, token: "t", avdName: null },
+    clientOptions,
+  );
   return {
     client,
     requests,
@@ -143,13 +149,18 @@ describe("EmulatorGrpcClient.streamAudio", () => {
   });
 
   test("rejects a packet that it cannot decode, and cancels the call", async () => {
-    const server = await streamServer((stream) =>
-      sendPackets(stream, [Buffer.from([0x0a, 0x02, 0x10, 0x07])], "0"),
-    );
+    let closed!: Promise<void>;
+    const server = await streamServer((stream) => {
+      closed = new Promise((resolve) => stream.on("close", () => resolve()));
+      stream.respond({ ":status": 200, "content-type": "application/grpc" });
+      // The emulator keeps the call open; the client must end it.
+      stream.write(grpcFrame(Buffer.from([0x0a, 0x02, 0x10, 0x07])));
+    });
     try {
       await expect(
         server.client.streamAudio(STEREO_48K, () => {}, new AbortController().signal),
       ).rejects.toThrow("unknown audio channels value 7");
+      await closed;
     } finally {
       await server.close();
     }
@@ -171,10 +182,56 @@ describe("EmulatorGrpcClient.streamAudio", () => {
     }
   });
 
+  test("rejects when the stream ends without a grpc-status", async () => {
+    const server = await streamServer((stream) => {
+      // An emulator that exits mid-call: data, then the stream ends with no trailers.
+      stream.respond({ ":status": 200, "content-type": "application/grpc" });
+      stream.write(grpcFrame(audioPacketBytes([1, 0, 2, 0])));
+      stream.end();
+    });
+    try {
+      const packets: EmulatorAudioPacket[] = [];
+      await expect(
+        server.client.streamAudio(
+          STEREO_48K,
+          (packet) => packets.push(packet),
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow("streamAudio: stream closed without grpc status");
+      expect(packets).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("stays open through silence longer than the stream inactivity timeout", async () => {
+    const server = await streamServer(
+      (stream) => {
+        // The emulator sends nothing while the device plays nothing.
+        stream.respond({ ":status": 200, "content-type": "application/grpc" });
+      },
+      { streamInactivityTimeoutMs: 25 },
+    );
+    try {
+      const abort = new AbortController();
+      let settled = false;
+      const call = server.client.streamAudio(STEREO_48K, () => {}, abort.signal);
+      void call.finally(() => (settled = true));
+      await Bun.sleep(150);
+      expect(settled).toBe(false);
+      abort.abort();
+      await expect(call).resolves.toBeUndefined();
+    } finally {
+      await server.close();
+    }
+  });
+
   test("resolves without an error when the caller aborts an open call", async () => {
     let serverStream: ServerHttp2Stream | null = null;
+    let closed!: Promise<void>;
     const server = await streamServer((stream) => {
       serverStream = stream;
+      closed = new Promise((resolve) => stream.on("close", () => resolve()));
       stream.respond({ ":status": 200, "content-type": "application/grpc" });
       stream.write(grpcFrame(audioPacketBytes([5, 0, 6, 0])));
       // Keep the call open, as the emulator does while the device plays nothing.
@@ -193,6 +250,8 @@ describe("EmulatorGrpcClient.streamAudio", () => {
       await expect(call).resolves.toBeUndefined();
       expect(packets).toHaveLength(1);
       expect(serverStream).not.toBeNull();
+      // The abort cancels the HTTP/2 stream, so the emulator stops sending.
+      await closed;
     } finally {
       await server.close();
     }
