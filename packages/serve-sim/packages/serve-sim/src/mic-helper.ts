@@ -39,6 +39,14 @@ export interface MicHelperReply {
   writeFrame?: number;
   hookHealth?: MicHookHealth;
   error?: string;
+  /** The shm ring header version. */
+  protocol?: number;
+  /** The control protocol and source set; absent from helpers of earlier releases. */
+  helperRevision?: number;
+  /** Set when the helper's first source failed at startup and fell back to silence. */
+  initialError?: string;
+  /** Monotonic ID for the active stream selection, when source === "stream". */
+  streamSelection?: number;
 }
 
 export interface MicStatusReply extends MicHelperReply {

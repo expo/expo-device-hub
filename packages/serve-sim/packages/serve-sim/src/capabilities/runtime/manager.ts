@@ -175,7 +175,7 @@ export async function releaseSession(
       writeManagedStartupDylibs(udid, []);
       rmSync(capabilityConfigPath(udid), { force: true });
     } else if (!othersRemain) removeCapabilityLoaderSync(udid);
-    else removeReleasedStartupSync(udid, previousStartup);
+    else await removeReleasedStartup(udid, previousStartup);
     armedHere.delete(udid);
   });
 }
@@ -480,23 +480,59 @@ async function publishLaunchState(
   }
 }
 
+function nextStartupInsert(current: string, removed: string[]): string {
+  const caller = new Set(additionalDylibs());
+  return current
+    .split(":")
+    .filter((path) => path !== "" && (caller.has(path) || !removed.includes(path)))
+    .join(":");
+}
+
 function removeReleasedStartupSync(udid: string, previousStartup: string[]): void {
   const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
   const removed = previousStartup.filter((path) => !desired.includes(path));
   if (removed.length === 0) return;
-  const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
-  const caller = new Set(additionalDylibs());
-  const next = current
-    .split(":")
-    .filter((path) => caller.has(path) || !removed.includes(path))
-    .join(":");
-  simctlSync(
-    next
-      ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
-      : ["spawn", udid, "launchctl", "unsetenv", INSERT],
-    15_000,
-  );
-  writeManagedStartupDylibs(udid, desired);
+  try {
+    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+    const next = nextStartupInsert(current, removed);
+    simctlSync(
+      next
+        ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
+        : ["spawn", udid, "launchctl", "unsetenv", INSERT],
+      15_000,
+    );
+    writeManagedStartupDylibs(udid, desired);
+  } catch (error) {
+    if (isDeviceNotBooted(error)) {
+      // launchd's environment died with the device; only the tracked startup list remains.
+      writeManagedStartupDylibs(udid, desired);
+      return;
+    }
+    throw error;
+  }
+}
+
+async function removeReleasedStartup(udid: string, previousStartup: string[]): Promise<void> {
+  const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
+  const removed = previousStartup.filter((path) => !desired.includes(path));
+  if (removed.length === 0) return;
+  try {
+    const current = await readInsert(udid);
+    const next = nextStartupInsert(current, removed);
+    await simctl(
+      next
+        ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
+        : ["spawn", udid, "launchctl", "unsetenv", INSERT],
+      15_000,
+    );
+    writeManagedStartupDylibs(udid, desired);
+  } catch (error) {
+    if (isDeviceNotBooted(error)) {
+      writeManagedStartupDylibs(udid, desired);
+      return;
+    }
+    throw error;
+  }
 }
 
 /** Arm the loader and republish the recorded capabilities; rejects if publication fails. */

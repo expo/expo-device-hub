@@ -84,6 +84,16 @@ describeIfBuilt("bundle portability", () => {
     ]);
   });
 
+  test("both published packages include the microphone artifacts", () => {
+    const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));
+    const hub = JSON.parse(
+      readFileSync(join(PKG_DIR, "../../../expo-device-hub/package.json"), "utf8"),
+    );
+    expect(pkg.files).toContain("dist/simmic/libSimMicInjector.dylib");
+    expect(pkg.files).toContain("dist/simmic/serve-sim-mic-helper");
+    expect(hub.files).toContain("vendor/serve-sim/dist/simmic");
+  });
+
   test.each(["package", "vendor"])(
     "the shipped Node middleware dispatches without warnings in %s layout",
     (layout) => {
