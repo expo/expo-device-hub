@@ -23,9 +23,7 @@ test.skipIf(!Bun.version.startsWith(`${pinned}.`))(
 );
 
 test("the bundled source packs a folder in a real Worker", async () => {
-  // Bun resolves a blob Worker URL after construction, so this URL stays alive.
-  const url = URL.createObjectURL(new Blob([APP_DROP_WORKER_SOURCE], { type: "text/javascript" }));
-  const worker = new Worker(url, { type: "module" });
+  const worker = startBundledAppDropWorker();
   const inbox: Array<{ type: string; bytes?: Uint8Array<ArrayBuffer> }> = [];
   let wake: (() => void) | undefined;
   worker.onmessage = (event) => {
@@ -62,42 +60,99 @@ test("the bundled source packs a folder in a real Worker", async () => {
     expect(new Uint8Array(files[1]!.bytes)).toEqual(binary);
   } finally {
     worker.terminate();
-    URL.revokeObjectURL(url);
   }
 }, 10000);
 
-test("the default starter runs the bundled source as a module Worker from a blob URL", async () => {
+function stubWorkerEnv(options?: { throwOnConstruct?: Error }) {
   const created: Array<{ url: string; options?: WorkerOptions; source: string }> = [];
   const revoked: string[] = [];
   const blobs = new Map<string, Blob>();
+  let nextId = 0;
   stubGlobal(
     "URL",
     Object.assign(class extends URL {}, {
       createObjectURL: (blob: Blob) => {
-        blobs.set("blob:app-drop-worker", blob);
-        return "blob:app-drop-worker";
+        const url = `blob:app-drop-worker-${++nextId}`;
+        blobs.set(url, blob);
+        return url;
       },
       revokeObjectURL: (url: string) => revoked.push(url),
     }),
   );
   const pending: Promise<void>[] = [];
-  stubGlobal(
-    "Worker",
-    class {
-      constructor(url: string, options?: WorkerOptions) {
-        pending.push(
-          blobs
-            .get(url)!
-            .text()
-            .then((source) => void created.push({ url, options, source })),
-        );
+  class MockWorker {
+    private listeners = new Map<string, Set<() => void>>();
+    terminated = 0;
+    constructor(url: string, workerOptions?: WorkerOptions) {
+      if (options?.throwOnConstruct) throw options.throwOnConstruct;
+      pending.push(
+        blobs
+          .get(url)!
+          .text()
+          .then((source) => void created.push({ url, options: workerOptions, source })),
+      );
+    }
+    addEventListener(type: string, listener: () => void) {
+      let set = this.listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(type, set);
       }
-    },
-  );
-  startBundledAppDropWorker();
-  await Promise.all(pending);
-  expect(created).toEqual([
-    { url: "blob:app-drop-worker", options: { type: "module" }, source: APP_DROP_WORKER_SOURCE },
+      set.add(listener);
+    }
+    removeEventListener(type: string, listener: () => void) {
+      this.listeners.get(type)?.delete(listener);
+    }
+    emit(type: "message" | "error") {
+      for (const listener of [...(this.listeners.get(type) ?? [])]) listener();
+    }
+    terminate() {
+      this.terminated++;
+    }
+  }
+  stubGlobal("Worker", MockWorker);
+  return {
+    created,
+    revoked,
+    pending,
+    start: () => startBundledAppDropWorker() as unknown as MockWorker,
+  };
+}
+
+test("the default starter revokes the blob URL once after a message, not on construction", async () => {
+  const env = stubWorkerEnv();
+  const worker = env.start();
+  await Promise.all(env.pending);
+  expect(env.created).toEqual([
+    { url: "blob:app-drop-worker-1", options: { type: "module" }, source: APP_DROP_WORKER_SOURCE },
   ]);
-  expect(revoked).toEqual(["blob:app-drop-worker"]);
+  expect(env.revoked).toEqual([]);
+
+  worker.emit("message");
+  expect(env.revoked).toEqual(["blob:app-drop-worker-1"]);
+
+  // Subsequent error or terminate does not double-revoke, and still terminates the worker.
+  worker.emit("error");
+  worker.terminate();
+  expect(env.revoked).toEqual(["blob:app-drop-worker-1"]);
+  expect(worker.terminated).toBe(1);
+});
+
+test("the default starter revokes the blob URL once on error, terminate, or synchronous throw", () => {
+  const errorEnv = stubWorkerEnv();
+  const errorWorker = errorEnv.start();
+  expect(errorEnv.revoked).toEqual([]);
+  errorWorker.emit("error");
+  expect(errorEnv.revoked).toEqual(["blob:app-drop-worker-1"]);
+
+  const termEnv = stubWorkerEnv();
+  const termWorker = termEnv.start();
+  expect(termEnv.revoked).toEqual([]);
+  termWorker.terminate();
+  expect(termEnv.revoked).toEqual(["blob:app-drop-worker-1"]);
+  expect(termWorker.terminated).toBe(1);
+
+  const throwEnv = stubWorkerEnv({ throwOnConstruct: new Error("CSP blocked") });
+  expect(() => throwEnv.start()).toThrow("CSP blocked");
+  expect(throwEnv.revoked).toEqual(["blob:app-drop-worker-1"]);
 });
