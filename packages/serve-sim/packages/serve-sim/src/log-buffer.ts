@@ -430,12 +430,13 @@ export class DeviceLogBuffer {
           batch.push(this.append(raw));
         } else {
           const meta = parseLogMeta(raw);
+          let arrivedAt: number | undefined;
           if (meta) {
-            const seenUs = meta.timestampUs ?? this.deps.now() * 1_000;
+            const seenUs = meta.timestampUs ?? (arrivedAt = this.deps.now()) * 1_000;
             this.observed.record(seenUs, String(this.intervalFor(seenUs)));
             this.recordEarliestSeen(seenUs);
           }
-          if (isUserAppMeta(meta)) batch.push(this.append(raw));
+          if (isUserAppMeta(meta)) batch.push(this.append(raw, arrivedAt));
         }
       }
     }
@@ -451,8 +452,8 @@ export class DeviceLogBuffer {
     }
   }
 
-  private append(raw: string): LogLine {
-    const line: LogLine = { seq: ++this.seq, at: this.deps.now(), raw };
+  private append(raw: string, at = this.deps.now()): LogLine {
+    const line: LogLine = { seq: ++this.seq, at, raw };
     this.lines.push(line);
     this.bytes += Buffer.byteLength(raw);
     this.evictOverflow();

@@ -1224,7 +1224,7 @@ describe("DeviceLogBuffer", () => {
     tickingRestart = true;
     tickCache.ensure("UDID-6", "user-apps");
     tickingRestart = false;
-    for (const t of [20_100, 20_190, 20_300]) {
+    for (const t of [20_091, 20_190, 20_300]) {
       clock = t;
       spawned
         .at(-1)!
@@ -1242,6 +1242,31 @@ describe("DeviceLogBuffer", () => {
     });
     expect(tickTail.reason).toBe("app-windowed");
     expect(tickTail.lines.map((l) => l.raw)).toEqual([marker]);
+
+    // 7. Timestamp-less user-apps records share one arrival clock read between
+    //    observation tracking and line storage.
+    clock = 1_000;
+    const singleClockBuf = tickCache.ensure("UDID-7", "user-apps");
+    spawned
+      .at(-1)!
+      .emitLines(
+        JSON.stringify({ processImagePath: "/usr/libexec/SpringBoard", eventMessage: "boot" }) +
+          "\n",
+      );
+    clock = 19_999;
+    tickingRestart = true;
+    spawned.at(-1)!.emitLines(marker + "\n");
+    tickingRestart = false;
+    const singleClockTail = singleClockBuf.tailBefore({
+      at: 20_000,
+      atUs: 20_000_500,
+      count: 10,
+      processName: "Demo",
+      processId: 42,
+      maxGapMs: 10_000,
+    });
+    expect(singleClockTail.reason).toBe("app-windowed");
+    expect(singleClockTail.lines.map((l) => l.raw)).toEqual([marker]);
     tickCache.stopAll();
 
     cache.stopAll();
