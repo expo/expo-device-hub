@@ -7,9 +7,12 @@ import {
   type SyntheticEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { Volume1, Volume2, VolumeX } from "lucide-react";
-import { DeviceAudioController } from "../simulator/audio-playback";
-import { loadSavedAudioVolume, saveAudioVolume } from "../webrtc-audio";
+import { Volume, Volume1, Volume2, VolumeX } from "lucide-react";
+import {
+  DeviceAudioController,
+  loadSavedAudioVolume,
+  saveAudioVolume,
+} from "../simulator/audio-playback";
 
 export interface AudioControlsProps {
   audioTrack: MediaStreamTrack | null;
@@ -27,27 +30,57 @@ type Placement =
   | { kind: "duo-overlay"; target: HTMLElement }
   | { kind: "inline" };
 
-function resolvePlacement(portalTarget: HTMLElement | null | undefined): Placement {
-  if (typeof document !== "undefined") {
-    // In the standalone serve-sim preview, render beside the Simulator actions pill so audio
-    // controls never cover the simulator touch surface, home-indicator band, or bezel corners.
-    const actionsRow = document.querySelector<HTMLElement>(
+const BLUR: CSSProperties = { backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" };
+const PLACEMENT_STYLES: Partial<Record<Placement["kind"], CSSProperties>> = {
+  presentation: { position: "fixed", bottom: 12, right: 12, zIndex: 50, ...BLUR },
+  "duo-overlay": {
+    position: "absolute",
+    bottom: 8,
+    left: "50%",
+    transform: "translateX(-50%)",
+    zIndex: 2,
+    maxWidth: "calc(100% - 16px)",
+    ...BLUR,
+  },
+  inline: { alignSelf: "center", margin: "6px 0", maxWidth: "calc(100% - 16px)" },
+};
+const STOP_EVENTS = {
+  onPointerDown: stopSurfacePropagation,
+  onMouseDown: stopSurfacePropagation,
+  onTouchStart: stopSurfacePropagation,
+  onWheel: stopSurfacePropagation,
+  onClick: stopSurfacePropagation,
+};
+
+function resolveScopedRoot(anchor: HTMLElement | null): HTMLElement | null {
+  return anchor?.closest<HTMLElement>("[data-input-socket-open]") ?? null;
+}
+
+function resolvePlacement(
+  anchor: HTMLElement | null,
+  portalTarget: HTMLElement | null | undefined,
+): Placement {
+  const previewRoot = resolveScopedRoot(anchor);
+  if (previewRoot) {
+    // Scoped to this preview's own toolbar row so multiple SimulatorViews never collide.
+    const actionsRow = previewRoot.querySelector<HTMLElement>(
       '[data-simulator-toolbar][aria-label="Simulator actions"]',
     )?.parentElement;
     if (actionsRow) return { kind: "actions-row", target: actionsRow };
-
-    if (document.querySelector('[aria-label="Exit full screen"]') && document.body) {
+    if (
+      previewRoot.querySelector('[aria-label="Exit full screen"]') &&
+      typeof document !== "undefined" &&
+      document.body
+    ) {
       return { kind: "presentation", target: document.body };
     }
   }
-  if (portalTarget) return { kind: "duo-overlay", target: portalTarget };
-  return { kind: "inline" };
+  return portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" };
 }
 
 function samePlacement(a: Placement, b: Placement): boolean {
   if (a.kind !== b.kind) return false;
-  if (a.kind === "inline" || b.kind === "inline") return true;
-  return a.target === b.target;
+  return a.kind === "inline" || b.kind === "inline" ? true : a.target === b.target;
 }
 
 function stopSurfacePropagation(event: SyntheticEvent) {
@@ -68,15 +101,16 @@ export function AudioControls({
   const [volume, setVolume] = useState(() => loadSavedAudioVolume());
   const [analyserActive, setAnalyserActive] = useState(false);
 
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
   const controllerRef = useRef<DeviceAudioController | null>(null);
   const volumeRef = useRef(volume);
   volumeRef.current = volume;
   const lastSavedVolumeRef = useRef<number | null>(null);
 
-  const suppressed = portalTarget === null;
-  const activeTrack = suppressed ? null : audioTrack;
-
-  const [placement, setPlacement] = useState<Placement>(() => resolvePlacement(portalTarget));
+  const activeTrack = portalTarget === null ? null : audioTrack;
+  const [placement, setPlacement] = useState<Placement>(() =>
+    portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" },
+  );
 
   useEffect(() => {
     const controller = new DeviceAudioController({
@@ -103,27 +137,34 @@ export function AudioControls({
   useEffect(() => {
     if (!activeTrack) return;
     const sync = () => {
-      const next = resolvePlacement(portalTarget);
+      const next = resolvePlacement(anchorRef.current, portalTarget);
       setPlacement((prev) => (samePlacement(prev, next) ? prev : next));
     };
     sync();
-    if (
-      typeof MutationObserver === "undefined" ||
-      typeof document === "undefined" ||
-      !document.body
-    ) {
-      return;
+    const previewRoot = resolveScopedRoot(anchorRef.current);
+    let observeTarget: HTMLElement | null = anchorRef.current;
+    while (observeTarget?.parentElement && observeTarget.parentElement !== previewRoot) {
+      observeTarget = observeTarget.parentElement;
     }
-    const observer = new MutationObserver(sync);
-    observer.observe(document.body, { childList: true, subtree: true });
+    observeTarget = observeTarget?.parentElement === previewRoot ? observeTarget : previewRoot;
+    const ObserverCtor =
+      typeof MutationObserver !== "undefined"
+        ? MutationObserver
+        : typeof window !== "undefined"
+          ? window.MutationObserver
+          : undefined;
+    if (!observeTarget || !ObserverCtor) return;
+    const observer = new ObserverCtor(sync);
+    observer.observe(observeTarget, { childList: true });
     return () => observer.disconnect();
   }, [activeTrack, portalTarget]);
 
-  if (!activeTrack) return null;
+  if (!activeTrack) return <span ref={anchorRef} style={{ display: "none" }} />;
 
   const playingWhileMuted = muted && (analyserActive || statsAudioActive);
   const volumePercent = Math.round(volume * 100);
-  const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+  // Distinct Volume cone icon when unmuted at 0% so it never looks identical to muted (VolumeX).
+  const VolumeIcon = muted ? VolumeX : volume === 0 ? Volume : volume < 0.5 ? Volume1 : Volume2;
 
   const handleMuteToggle = (event: SyntheticEvent) => {
     event.stopPropagation();
@@ -144,70 +185,37 @@ export function AudioControls({
     }
   };
 
-  const basePillStyle: CSSProperties = {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 6,
-    flexShrink: 0,
-    pointerEvents: "auto",
-    borderRadius: 18,
-    padding: "6px 10px 6px 8px",
-    background:
-      placement.kind === "actions-row"
-        ? "var(--serve-sim-panel-bg, #181818)"
-        : "var(--serve-sim-panel-bg-translucent, rgba(24, 24, 24, 0.84))",
-    border: playingWhileMuted
-      ? "1px solid rgba(165, 180, 252, 0.55)"
-      : "1px solid rgba(255, 255, 255, 0.1)",
-    boxShadow: "0 1px 2px rgba(0, 0, 0, 0.25)",
-  };
-
-  const positioningStyle: CSSProperties =
-    placement.kind === "presentation"
-      ? {
-          position: "fixed",
-          bottom: 12,
-          right: 12,
-          zIndex: 50,
-          backdropFilter: "blur(12px)",
-          WebkitBackdropFilter: "blur(12px)",
-        }
-      : placement.kind === "duo-overlay"
-        ? {
-            position: "absolute",
-            bottom: 8,
-            left: "50%",
-            transform: "translateX(-50%)",
-            zIndex: 2,
-            maxWidth: "calc(100% - 16px)",
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
-          }
-        : placement.kind === "inline"
-          ? {
-              alignSelf: "center",
-              margin: "6px 0",
-              maxWidth: "calc(100% - 16px)",
-            }
-          : {};
-
   const control = (
     <div
       data-testid="audio-controls"
       data-audio-placement={placement.kind}
       role="group"
       aria-label="Device audio controls"
-      onPointerDown={stopSurfacePropagation}
-      onMouseDown={stopSurfacePropagation}
-      onTouchStart={stopSurfacePropagation}
-      onWheel={stopSurfacePropagation}
-      onClick={stopSurfacePropagation}
-      style={{ ...basePillStyle, ...positioningStyle }}
+      {...STOP_EVENTS}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        flexShrink: 0,
+        pointerEvents: "auto",
+        borderRadius: 18,
+        padding: "6px 10px 6px 8px",
+        background:
+          placement.kind === "actions-row"
+            ? "var(--serve-sim-panel-bg, #181818)"
+            : "var(--serve-sim-panel-bg-translucent, rgba(24, 24, 24, 0.84))",
+        border: playingWhileMuted
+          ? "1px solid rgba(165, 180, 252, 0.55)"
+          : "1px solid rgba(255, 255, 255, 0.1)",
+        boxShadow: "0 1px 2px rgba(0, 0, 0, 0.25)",
+        ...PLACEMENT_STYLES[placement.kind],
+      }}
     >
       <button
         type="button"
         data-testid="audio-mute-button"
-        aria-label={muted ? "Unmute device audio" : "Mute device audio"}
+        data-audio-icon={muted ? "muted" : volume === 0 ? "zero" : volume < 0.5 ? "low" : "high"}
+        aria-label="Device audio"
         aria-pressed={!muted}
         title={
           muted
@@ -270,5 +278,10 @@ export function AudioControls({
     </div>
   );
 
-  return placement.kind === "inline" ? control : createPortal(control, placement.target);
+  return (
+    <>
+      <span ref={anchorRef} style={{ display: "none" }} />
+      {placement.kind === "inline" ? control : createPortal(control, placement.target)}
+    </>
+  );
 }

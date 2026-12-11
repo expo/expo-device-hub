@@ -1,12 +1,63 @@
-import {
-  AUDIO_ACTIVITY_RMS_THRESHOLD,
-  clampAudioVolume,
-  measureTimeDomainRms,
-} from "../webrtc-audio";
+import { AUDIO_ACTIVITY_RMS_THRESHOLD } from "../webrtc-audio";
+
+export const AUDIO_VOLUME_STORAGE_KEY = "serve-sim:audio-volume";
+export const DEFAULT_AUDIO_VOLUME = 1;
 
 const ANALYSER_FFT_SIZE = 256;
 const ANALYSER_POLL_MS = 120;
 const AUDIO_ACTIVITY_HOLD_MS = 600;
+
+export function clampAudioVolume(value: number): number {
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : DEFAULT_AUDIO_VOLUME;
+}
+
+function defaultStorage(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads the remembered volume per browser. Never reads or stores mute state.
+ * @ref LLP 0032#browser-playback — remember volume per browser, never remember unmuted
+ */
+export function loadSavedAudioVolume(
+  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): number {
+  if (!storage) return DEFAULT_AUDIO_VOLUME;
+  try {
+    const raw = storage.getItem(AUDIO_VOLUME_STORAGE_KEY);
+    if (raw === null || raw.trim() === "") return DEFAULT_AUDIO_VOLUME;
+    return clampAudioVolume(Number(raw));
+  } catch {
+    return DEFAULT_AUDIO_VOLUME;
+  }
+}
+
+/** Persists volume per browser, ignoring storage errors in restricted environments. */
+export function saveAudioVolume(
+  volume: number,
+  storage: Pick<Storage, "setItem"> | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(AUDIO_VOLUME_STORAGE_KEY, String(clampAudioVolume(volume)));
+  } catch {
+    /* Viewer storage is optional. */
+  }
+}
+
+export function measureTimeDomainRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sumSquares = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]!;
+    sumSquares += s * s;
+  }
+  return Math.sqrt(sumSquares / samples.length);
+}
 
 export interface DeviceAudioControllerOptions {
   initialVolume: number;
@@ -29,11 +80,10 @@ function resolveAudioContextCtor(): AudioContextConstructor | null {
  *
  * Keeps `<video>` muted so LLP 0002 autoplay recovery stays intact. Routes audio through a
  * WebAudio `GainNode` so volume works on iOS Safari (where `HTMLMediaElement.volume` is
- * read-only), paired with a permanently muted `<audio>` sink to work around Chromium's
- * remote WebRTC MediaStreamAudioSource silence bug. Falls back to `<audio>` playback when
- * WebAudio is unavailable.
+ * read-only), paired with a permanently muted `<audio>` sink so Chromium decodes remote
+ * WebRTC audio for `MediaStreamAudioSourceNode`. Falls back to `<audio>` when WebAudio is absent.
  *
- * @ref LLP 0032#browser-playback — muted start, gesture-driven unmute, and volume control
+ * @ref LLP 0032#browser-playback — muted start, synchronous gesture unmute, GainNode volume
  */
 export class DeviceAudioController {
   private muted = true;
@@ -58,9 +108,8 @@ export class DeviceAudioController {
   private readonly onActivityChange: (active: boolean) => void;
   private readonly onContextStateChange = () => {
     if (this.disposed || !this.audioContext) return;
-    if (this.audioContext.state === "running" && this.muted) {
-      this.startAnalyserPoll();
-    } else {
+    if (this.audioContext.state === "running" && this.muted) this.startAnalyserPoll();
+    else {
       this.stopAnalyserPoll();
       this.setActivity(false);
     }
@@ -79,7 +128,6 @@ export class DeviceAudioController {
 
     this.teardownTrackResources();
     this.currentTrack = liveTrack;
-
     if (!liveTrack) {
       this.closeAudioContext();
       this.setMutedState(true);
@@ -103,7 +151,6 @@ export class DeviceAudioController {
         const analyser = ctx.createAnalyser();
         analyser.fftSize = ANALYSER_FFT_SIZE;
         const gain = ctx.createGain();
-
         // Analyser is never connected to destination, so level detection never plays sound.
         source.connect(analyser);
         source.connect(gain);
@@ -123,11 +170,8 @@ export class DeviceAudioController {
           this.gainConnected = false;
           if (!this.muted) this.setMutedState(true);
         }
-
         // Never call ctx.resume() while muted; only analyse if already running and muted.
-        if (ctx.state === "running" && this.muted) {
-          this.startAnalyserPoll();
-        }
+        if (ctx.state === "running" && this.muted) this.startAnalyserPoll();
         return;
       } catch {
         this.teardownWebAudioNodes();
@@ -135,16 +179,12 @@ export class DeviceAudioController {
       }
     }
 
-    // Fallback when WebAudio is unavailable: direct <audio> element (note: volume is read-only on iOS Safari).
     this.usingWebAudio = false;
     this.setMutedState(true);
     if (sink) sink.muted = true;
   }
 
-  /**
-   * Starts audio playback. Must be called synchronously inside a user click gesture
-   * so browser autoplay policies allow AudioContext.resume() / HTMLAudioElement.play().
-   */
+  /** Starts audio playback synchronously inside a user click gesture. */
   unmute(): boolean {
     if (this.disposed || !this.currentTrack) return false;
     const attempt = ++this.gestureAttempt;
@@ -158,16 +198,16 @@ export class DeviceAudioController {
       this.stopAnalyserPoll();
       this.setMutedState(false);
       this.setActivity(false);
-      // Keep the muted sink playing too (in case Safari Low Power Mode paused it).
       void this.sink?.play?.()?.catch?.(() => {});
       try {
         const resumeResult = this.audioContext.resume();
         if (resumeResult && typeof resumeResult.then === "function") {
-          void resumeResult.then(undefined, () => {
-            if (!this.disposed && attempt === this.gestureAttempt) {
-              this.mute();
-            }
-          });
+          const revertIfStale = () => {
+            if (!this.disposed && attempt === this.gestureAttempt) this.mute();
+          };
+          void resumeResult.then(() => {
+            if (this.audioContext?.state !== "running") revertIfStale();
+          }, revertIfStale);
         }
       } catch {
         this.mute();
@@ -176,28 +216,24 @@ export class DeviceAudioController {
       return true;
     }
 
-    if (this.sink) {
-      this.sink.muted = false;
-      try {
-        this.sink.volume = this.volume;
-      } catch {
-        /* Read-only on iOS Safari. */
-      }
-      this.setMutedState(false);
-      this.setActivity(false);
-      const playResult = this.sink.play?.();
-      if (playResult && typeof playResult.then === "function") {
-        void playResult.then(undefined, (err: unknown) => {
-          const name = (err as { name?: string } | null)?.name;
-          if (!this.disposed && attempt === this.gestureAttempt && name !== "AbortError") {
-            this.mute();
-          }
-        });
-      }
-      return true;
+    if (!this.sink) return false;
+    this.sink.muted = false;
+    this.applySinkVolume();
+    this.setMutedState(false);
+    this.setActivity(false);
+    const playResult = this.sink.play?.();
+    if (playResult && typeof playResult.then === "function") {
+      void playResult.then(undefined, (err: unknown) => {
+        if (
+          !this.disposed &&
+          attempt === this.gestureAttempt &&
+          (err as { name?: string } | null)?.name !== "AbortError"
+        ) {
+          this.mute();
+        }
+      });
     }
-
-    return false;
+    return true;
   }
 
   mute(): void {
@@ -215,27 +251,23 @@ export class DeviceAudioController {
         this.gainConnected = false;
       }
     }
-    if (this.sink) {
-      this.sink.muted = true;
-    }
+    if (this.sink) this.sink.muted = true;
     this.setMutedState(true);
-    if (this.usingWebAudio && this.audioContext?.state === "running") {
-      this.startAnalyserPoll();
-    }
+    if (this.usingWebAudio && this.audioContext?.state === "running") this.startAnalyserPoll();
   }
 
   setVolume(nextVolume: number): void {
     this.volume = clampAudioVolume(nextVolume);
     if (this.muted) return;
-    if (this.usingWebAudio && this.gainNode) {
-      this.gainNode.gain.value = this.volume;
-    } else if (this.sink) {
-      try {
-        this.sink.volume = this.volume;
-      } catch {
-        /* Read-only on iOS Safari. */
-      }
-    }
+    if (this.usingWebAudio && this.gainNode) this.gainNode.gain.value = this.volume;
+    else this.applySinkVolume();
+  }
+
+  private applySinkVolume(): void {
+    if (!this.sink) return;
+    try {
+      this.sink.volume = this.volume;
+    } catch {}
   }
 
   resetForNewPreview(): void {
@@ -249,39 +281,30 @@ export class DeviceAudioController {
     ++this.gestureAttempt;
     this.teardownTrackResources();
     this.closeAudioContext();
-    this.clearHoldTimer();
   }
 
   private createMutedSink(stream: MediaStream): HTMLAudioElement | null {
     if (typeof document === "undefined") return null;
-    const audio = document.createElement("audio");
-    audio.muted = true;
-    audio.autoplay = true;
+    const audio = Object.assign(document.createElement("audio"), {
+      muted: true,
+      autoplay: true,
+      srcObject: stream,
+    });
     audio.setAttribute?.("playsinline", "");
-    audio.srcObject = stream;
     void audio.play?.()?.catch?.(() => {});
     return audio;
   }
 
   private startAnalyserPoll(): void {
     if (this.pollTimer !== null || !this.analyserNode || !this.analyserBuffer) return;
-    const sample = () => {
-      if (
-        this.disposed ||
-        !this.analyserNode ||
-        !this.analyserBuffer ||
-        this.audioContext?.state !== "running"
-      ) {
-        return;
-      }
-      if (!this.muted) {
-        this.setActivity(false);
-        return;
-      }
+    this.pollTimer = setInterval(() => {
+      if (this.disposed || !this.analyserNode || !this.analyserBuffer) return;
+      if (this.audioContext?.state !== "running") return;
+      if (!this.muted) return this.setActivity(false);
       this.analyserNode.getFloatTimeDomainData(this.analyserBuffer);
-      const rms = measureTimeDomainRms(this.analyserBuffer);
-      if (rms >= AUDIO_ACTIVITY_RMS_THRESHOLD) {
-        this.clearHoldTimer();
+      if (measureTimeDomainRms(this.analyserBuffer) >= AUDIO_ACTIVITY_RMS_THRESHOLD) {
+        if (this.holdTimer !== null) clearTimeout(this.holdTimer);
+        this.holdTimer = null;
         this.setActivity(true);
       } else if (this.active && this.holdTimer === null) {
         this.holdTimer = setTimeout(() => {
@@ -289,53 +312,35 @@ export class DeviceAudioController {
           this.setActivity(false);
         }, AUDIO_ACTIVITY_HOLD_MS);
       }
-    };
-    this.pollTimer = setInterval(sample, ANALYSER_POLL_MS);
+    }, ANALYSER_POLL_MS);
   }
 
   private stopAnalyserPoll(): void {
-    if (this.pollTimer !== null) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    this.clearHoldTimer();
-  }
-
-  private clearHoldTimer(): void {
-    if (this.holdTimer !== null) {
-      clearTimeout(this.holdTimer);
-      this.holdTimer = null;
-    }
+    if (this.pollTimer !== null) clearInterval(this.pollTimer);
+    if (this.holdTimer !== null) clearTimeout(this.holdTimer);
+    this.pollTimer = null;
+    this.holdTimer = null;
   }
 
   private teardownWebAudioNodes(): void {
     this.stopAnalyserPoll();
-    try {
-      this.sourceNode?.disconnect();
-    } catch {}
-    try {
-      this.analyserNode?.disconnect();
-    } catch {}
-    try {
-      this.gainNode?.disconnect();
-    } catch {}
-    this.sourceNode = null;
-    this.analyserNode = null;
-    this.gainNode = null;
-    this.analyserBuffer = null;
-    this.gainConnected = false;
-    this.usingWebAudio = false;
+    for (const node of [this.sourceNode, this.analyserNode, this.gainNode]) {
+      try {
+        node?.disconnect();
+      } catch {}
+    }
+    this.sourceNode = this.analyserNode = this.gainNode = this.analyserBuffer = null;
+    this.gainConnected = this.usingWebAudio = false;
   }
 
   private teardownTrackResources(): void {
     this.teardownWebAudioNodes();
-    if (this.sink) {
-      try {
-        this.sink.pause?.();
-      } catch {}
-      this.sink.srcObject = null;
-      this.sink = null;
-    }
+    if (!this.sink) return;
+    try {
+      this.sink.pause?.();
+    } catch {}
+    this.sink.srcObject = null;
+    this.sink = null;
   }
 
   private closeAudioContext(): void {
