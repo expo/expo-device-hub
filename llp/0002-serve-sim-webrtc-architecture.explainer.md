@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
+**Revised:** 2026-12-11 (Decision 1 changed for device audio, LLP 0032); 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
 **Related:** LLP 0001
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -28,7 +28,9 @@ are documented in [Video pipeline and recording](0001-serve-sim-video-pipeline.e
 
 ## Decisions
 
-1. WebRTC carries video only.
+1. WebRTC carries video, and device audio when the offer asks for it. Audio
+   was added by [LLP 0032](0032-device-audio-output.decision.md); before it,
+   WebRTC carried video only.
 2. The existing helper WebSocket is the canonical input and metadata channel.
 3. HTTP video remains available for compatibility, automation, and multiple
    viewers.
