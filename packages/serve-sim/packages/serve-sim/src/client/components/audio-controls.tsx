@@ -52,15 +52,11 @@ const STOP_EVENTS = {
   onClick: stopSurfacePropagation,
 };
 
-function resolveScopedRoot(anchor: HTMLElement | null): HTMLElement | null {
-  return anchor?.closest<HTMLElement>("[data-input-socket-open]") ?? null;
-}
-
 function resolvePlacement(
   anchor: HTMLElement | null,
   portalTarget: HTMLElement | null | undefined,
 ): Placement {
-  const previewRoot = resolveScopedRoot(anchor);
+  const previewRoot = anchor?.closest<HTMLElement>("[data-input-socket-open]") ?? null;
   if (previewRoot) {
     // Scoped to this preview's own toolbar row so multiple SimulatorViews never collide.
     const actionsRow = previewRoot.querySelector<HTMLElement>(
@@ -76,11 +72,6 @@ function resolvePlacement(
     }
   }
   return portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" };
-}
-
-function samePlacement(a: Placement, b: Placement): boolean {
-  if (a.kind !== b.kind) return false;
-  return a.kind === "inline" || b.kind === "inline" ? true : a.target === b.target;
 }
 
 function stopSurfacePropagation(event: SyntheticEvent) {
@@ -138,21 +129,23 @@ export function AudioControls({
     if (!activeTrack) return;
     const sync = () => {
       const next = resolvePlacement(anchorRef.current, portalTarget);
-      setPlacement((prev) => (samePlacement(prev, next) ? prev : next));
+      setPlacement((prev) =>
+        prev.kind === next.kind &&
+        (prev.kind === "inline" || next.kind === "inline" || prev.target === next.target)
+          ? prev
+          : next,
+      );
     };
     sync();
-    const previewRoot = resolveScopedRoot(anchorRef.current);
+    const previewRoot = anchorRef.current?.closest<HTMLElement>("[data-input-socket-open]") ?? null;
     let observeTarget: HTMLElement | null = anchorRef.current;
     while (observeTarget?.parentElement && observeTarget.parentElement !== previewRoot) {
       observeTarget = observeTarget.parentElement;
     }
     observeTarget = observeTarget?.parentElement === previewRoot ? observeTarget : previewRoot;
     const ObserverCtor =
-      typeof MutationObserver !== "undefined"
-        ? MutationObserver
-        : typeof window !== "undefined"
-          ? window.MutationObserver
-          : undefined;
+      globalThis.MutationObserver ??
+      (typeof window !== "undefined" ? window.MutationObserver : undefined);
     if (!observeTarget || !ObserverCtor) return;
     const observer = new ObserverCtor(sync);
     observer.observe(observeTarget, { childList: true });
@@ -168,10 +161,8 @@ export function AudioControls({
 
   const handleMuteToggle = (event: SyntheticEvent) => {
     event.stopPropagation();
-    const controller = controllerRef.current;
-    if (!controller) return;
-    if (muted) controller.unmute();
-    else controller.mute();
+    if (muted) controllerRef.current?.unmute();
+    else controllerRef.current?.mute();
   };
 
   const handleVolumeChange = (event: ChangeEvent<HTMLInputElement>) => {

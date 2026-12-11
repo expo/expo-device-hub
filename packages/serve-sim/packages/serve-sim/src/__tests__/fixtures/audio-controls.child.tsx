@@ -139,6 +139,8 @@ const qControls = (el: ParentNode = container) =>
 const qIndicator = (el: ParentNode = container) =>
   el.querySelector('[data-testid="audio-playing-indicator"]');
 const pressed = () => qBtn()!.getAttribute("aria-pressed");
+const icon = () => qBtn()!.getAttribute("data-audio-icon");
+const connected = (ctx = audioContexts[0]!) => ctx.gains.at(-1)!.connections.has(ctx.destination);
 const placement = (el: ParentNode = container) =>
   qControls(el)!.getAttribute("data-audio-placement");
 const mkEl = (tag: string, attrs: Record<string, string> = {}) => {
@@ -246,10 +248,10 @@ test("volume persistence clamps, rejects empty/corrupt strings, ignores throwing
   }
   const broken = {
     getItem: () => {
-      throw new Error("SecurityError");
+      throw new Error();
     },
     setItem: () => {
-      throw new Error("QuotaExceededError");
+      throw new Error();
     },
   };
   expect(loadSavedAudioVolume(broken)).toBe(DEFAULT_AUDIO_VOLUME);
@@ -261,13 +263,11 @@ test("starts muted, unmutes synchronously on click, keeps video muted, and isola
   const video = container.querySelector("video")!;
   const btn = qBtn()!;
   const ctx = audioContexts[0]!;
-  expect([video.muted, btn.getAttribute("aria-label"), pressed(), ctx.resumeCalls]).toEqual([
-    true,
-    "Device audio",
-    "false",
-    0,
-  ]);
-  expect(ctx.gains[0]!.connections.has(ctx.destination)).toBe(false);
+  expect(video.muted).toBe(true);
+  expect(btn.getAttribute("aria-label")).toBe("Device audio");
+  expect(pressed()).toBe("false");
+  expect(ctx.resumeCalls).toBe(0);
+  expect(connected(ctx)).toBe(false);
 
   let syncResumeCalls = -1;
   await act(async () => {
@@ -277,18 +277,17 @@ test("starts muted, unmutes synchronously on click, keeps video muted, and isola
     btn.click();
     syncResumeCalls = ctx.resumeCalls;
   });
-  expect([
-    syncResumeCalls,
-    pressed(),
-    ctx.gains[0]!.connections.has(ctx.destination),
-    video.muted,
-  ]).toEqual([1, "true", true, true]);
+  expect(syncResumeCalls).toBe(1);
+  expect(pressed()).toBe("true");
+  expect(connected(ctx)).toBe(true);
+  expect(video.muted).toBe(true);
   expect(input).not.toHaveBeenCalled();
   expect(placement()).toBe("inline");
   expect(video.parentElement!.contains(qControls()!)).toBe(false);
 
   await act(async () => btn.click());
-  expect([pressed(), ctx.gains[0]!.connections.has(ctx.destination)]).toEqual(["false", false]);
+  expect(pressed()).toBe("false");
+  expect(connected(ctx)).toBe(false);
 });
 
 test("reverts to muted when resume rejects or resolves non-running, and resets mute on device switch", async () => {
@@ -311,33 +310,31 @@ test("reverts to muted when resume rejects or resolves non-running, and resets m
   expect(pressed()).toBe("true");
   await renderSim(makeAudioStream(), "webrtc", "http://localhost:3102");
   expect(pressed()).toBe("false");
-  expect(audioContexts[0]!.gains.at(-1)!.connections.has(audioContexts[0]!.destination)).toBe(
-    false,
-  );
+  expect(connected()).toBe(false);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {
   const stream = makeAudioStream();
   await renderSim(stream);
   await act(async () => setSlider(qSlider()!, "35"));
-  expect(qBtn()!.getAttribute("aria-pressed")).toBe("false");
+  expect(pressed()).toBe("false");
   expect(dom.localStorage.getItem(AUDIO_VOLUME_STORAGE_KEY)).toBe("0.35");
 
   await act(async () => qBtn()!.click());
   expect(audioContexts[0]!.gains[0]!.gain.value).toBeCloseTo(0.35, 3);
-  expect(qBtn()!.getAttribute("data-audio-icon")).toBe("low");
+  expect(icon()).toBe("low");
 
   await act(async () => setSlider(qSlider()!, "0"));
-  expect(qBtn()!.getAttribute("data-audio-icon")).toBe("zero");
+  expect(icon()).toBe("zero");
   expect(audioContexts[0]!.gains[0]!.gain.value).toBe(0);
 
   await act(async () => setSlider(qSlider()!, "60"));
-  expect(qBtn()!.getAttribute("data-audio-icon")).toBe("high");
+  expect(icon()).toBe("high");
 
   await act(async () => root.unmount());
   root = createRoot(container);
   await renderSim(stream);
-  expect(qBtn()!.getAttribute("aria-pressed")).toBe("false");
+  expect(pressed()).toBe("false");
   expect(qSlider()!.value).toBe("60");
 });
 
@@ -473,8 +470,7 @@ test("DuoPanelStreams renders one visible audio control outside hidden sources a
   await renderDuo(1);
   const buttons = container.querySelectorAll('[data-testid="audio-mute-button"]');
   expect(buttons).toHaveLength(1);
-  expect(buttons[0]!.closest('[aria-hidden="true"]')).toBeNull();
-  expect(buttons[0]!.closest("[data-duo-panel]")).toBeNull();
+  expect(buttons[0]!.closest('[aria-hidden="true"], [data-duo-panel]')).toBeNull();
   expect(audioContexts).toHaveLength(1);
 
   await act(async () => (buttons[0] as HTMLButtonElement).click());

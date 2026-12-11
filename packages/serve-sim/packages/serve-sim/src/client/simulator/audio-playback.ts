@@ -67,12 +67,10 @@ export interface DeviceAudioControllerOptions {
 
 type AudioContextConstructor = new () => AudioContext;
 
-function resolveAudioContextCtor(): AudioContextConstructor | null {
-  const g = globalThis as unknown as {
-    AudioContext?: AudioContextConstructor;
-    webkitAudioContext?: AudioContextConstructor;
-  };
-  return g.AudioContext ?? g.webkitAudioContext ?? null;
+function ignoreError(fn: () => void): void {
+  try {
+    fn();
+  } catch {}
 }
 
 /**
@@ -139,7 +137,11 @@ export class DeviceAudioController {
     const sink = this.createMutedSink(audioStream);
     this.sink = sink;
 
-    const AudioCtx = resolveAudioContextCtor();
+    const g = globalThis as unknown as {
+      AudioContext?: AudioContextConstructor;
+      webkitAudioContext?: AudioContextConstructor;
+    };
+    const AudioCtx = g.AudioContext ?? g.webkitAudioContext ?? null;
     if (AudioCtx) {
       try {
         const ctx = this.audioContext ?? new AudioCtx();
@@ -264,10 +266,7 @@ export class DeviceAudioController {
   }
 
   private applySinkVolume(): void {
-    if (!this.sink) return;
-    try {
-      this.sink.volume = this.volume;
-    } catch {}
+    if (this.sink) ignoreError(() => (this.sink!.volume = this.volume));
   }
 
   resetForNewPreview(): void {
@@ -325,9 +324,7 @@ export class DeviceAudioController {
   private teardownWebAudioNodes(): void {
     this.stopAnalyserPoll();
     for (const node of [this.sourceNode, this.analyserNode, this.gainNode]) {
-      try {
-        node?.disconnect();
-      } catch {}
+      ignoreError(() => node?.disconnect());
     }
     this.sourceNode = this.analyserNode = this.gainNode = this.analyserBuffer = null;
     this.gainConnected = this.usingWebAudio = false;
@@ -336,9 +333,7 @@ export class DeviceAudioController {
   private teardownTrackResources(): void {
     this.teardownWebAudioNodes();
     if (!this.sink) return;
-    try {
-      this.sink.pause?.();
-    } catch {}
+    ignoreError(() => this.sink?.pause?.());
     this.sink.srcObject = null;
     this.sink = null;
   }
@@ -348,9 +343,7 @@ export class DeviceAudioController {
     if (!ctx) return;
     this.audioContext = null;
     ctx.removeEventListener?.("statechange", this.onContextStateChange);
-    try {
-      void ctx.close?.()?.catch?.(() => {});
-    } catch {}
+    ignoreError(() => void ctx.close?.()?.catch?.(() => {}));
   }
 
   private setMutedState(next: boolean): void {

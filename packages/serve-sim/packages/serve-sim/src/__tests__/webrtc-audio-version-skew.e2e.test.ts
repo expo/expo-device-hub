@@ -350,6 +350,13 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
           5_000,
         ),
       ).toBe(true);
+      // Confirm unmuted state persists after AudioContext.resume() settles.
+      await Bun.sleep(250);
+      expect(
+        await cdp.evaluate<boolean>(
+          `document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true"`,
+        ),
+      ).toBe(true);
 
       // Reload remembers volume (60%) but restarts muted.
       await connectLoopback(false);
