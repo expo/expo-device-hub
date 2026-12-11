@@ -9,6 +9,7 @@ import {
   requestFramePermission,
   shouldAskFrameForMicrophone,
 } from "./frame-permission";
+import { sameSimulator } from "./sim-endpoint";
 
 const MIC_SAMPLE_RATE = 48_000;
 // The transport refuses rates outside this range.
@@ -58,14 +59,14 @@ function stopHeldBrowserMic(): void {
 }
 
 export function takeBrowserMicFailure(udid: string): string | null {
-  if (failedMic?.udid !== udid) return null;
+  if (!failedMic || !sameSimulator(failedMic.udid, udid)) return null;
   const { message } = failedMic;
   failedMic = null;
   return message;
 }
 
 export function heldBrowserMic(udid: string): HeldBrowserMic | null {
-  return heldMic && heldMic.udid === udid ? heldMic : null;
+  return heldMic && sameSimulator(heldMic.udid, udid) ? heldMic : null;
 }
 
 export function holdBrowserMic(value: HeldBrowserMic): void {
@@ -75,11 +76,11 @@ export function holdBrowserMic(value: HeldBrowserMic): void {
 }
 
 export function releaseBrowserMic(udid: string): void {
-  if (heldMic && heldMic.udid === udid) clearHeld(false);
+  if (heldMic && sameSimulator(heldMic.udid, udid)) clearHeld(false);
 }
 
 export function stopBrowserMicExcept(udid: string | null): void {
-  if (heldMic && heldMic.udid !== udid) clearHeld(true);
+  if (heldMic && !sameSimulator(heldMic.udid, udid)) clearHeld(true);
 }
 
 // A feed can fail while its tool is unmounted, so failures route through here.
@@ -298,11 +299,17 @@ export async function startBrowserMic({
   let stopped = false;
   let started = false;
   let paused = false;
+  let ready = false;
   let context: AudioContext | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
   let capture: Capture | null = null;
   let silent: GainNode | undefined;
   let unsubscribe: (() => void) | undefined;
+  const onStateChange = () => {
+    if (!stopped && context && context.state !== "running" && context.state !== "closed") {
+      void context.resume().catch(() => {});
+    }
+  };
   const stop = () => {
     if (stopped) return;
     stopped = true;
@@ -312,7 +319,12 @@ export async function startBrowserMic({
     capture?.close();
     source?.disconnect();
     silent?.disconnect();
-    if (context) closeAudioContext(context);
+    if (context) {
+      if (typeof context.removeEventListener === "function") {
+        context.removeEventListener("statechange", onStateChange);
+      }
+      closeAudioContext(context);
+    }
     for (const track of stream.getTracks()) {
       track.removeEventListener("ended", ended);
       track.stop();
@@ -321,7 +333,7 @@ export async function startBrowserMic({
   const fail = (message: string) => {
     if (stopped) return;
     stop();
-    onError(message);
+    if (ready) onError(message);
   };
   const ended = () => fail("The microphone stopped. Pick Browser microphone again to reconnect.");
   signal.addEventListener("abort", stop, { once: true });
@@ -341,7 +353,13 @@ export async function startBrowserMic({
       context = new AudioContext();
       source = context.createMediaStreamSource(stream);
     }
-    if (context.state === "suspended") await context.resume();
+    if (context.state !== "running" && context.state !== "closed") {
+      try {
+        await context.resume();
+      } catch (error) {
+        if (!stopped) throw error;
+      }
+    }
     if (stopped) {
       signal.throwIfAborted();
       throw new Error(
@@ -349,6 +367,14 @@ export async function startBrowserMic({
       );
     }
     signal.throwIfAborted();
+    if (context.state !== "running") {
+      throw new Error(
+        `Browser audio capture could not start (AudioContext is ${context.state}). Pick Browser microphone to retry.`,
+      );
+    }
+    if (typeof context.addEventListener === "function") {
+      context.addEventListener("statechange", onStateChange);
+    }
     const sampleRate = Math.round(context.sampleRate);
     if (!(sampleRate >= MIN_SAMPLE_RATE && sampleRate <= MAX_SAMPLE_RATE)) {
       throw new Error(
@@ -382,6 +408,7 @@ export async function startBrowserMic({
     capture.node.connect(silent);
     silent.connect(context.destination);
 
+    ready = true;
     return {
       label: stream.getAudioTracks()[0]?.label || "Browser microphone",
       start() {

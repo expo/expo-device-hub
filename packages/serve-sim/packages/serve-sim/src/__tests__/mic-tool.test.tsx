@@ -271,29 +271,24 @@ describe("isAudioFile", () => {
   });
 
   test("falls back to the extension when the MIME type is missing or generic", () => {
-    for (const ext of [
-      "wav",
-      "mp3",
-      "m4a",
-      "aac",
-      "caf",
-      "aiff",
-      "aif",
-      "flac",
-      "ogg",
-      "opus",
-      "mp4",
-    ]) {
+    for (const ext of ["wav", "mp3", "m4a", "aac", "caf", "aiff", "aif", "flac", "opus", "mp4"]) {
       expect(isAudioFile({ type: "", name: `clip.${ext}` })).toBe(true);
     }
     expect(isAudioFile({ type: "application/octet-stream", name: "CLIP.WAV" })).toBe(true);
     expect(isAudioFile({ type: "video/mp4", name: "clip.mp4" })).toBe(true);
   });
 
-  test("rejects other files and WebM containers that CoreAudio cannot decode", () => {
+  test("rejects other files and WebM/Matroska/Ogg containers that CoreAudio cannot decode", () => {
     expect(isAudioFile({ type: "audio/webm", name: "clip.webm" })).toBe(false);
     expect(isAudioFile({ type: "audio/webm;codecs=opus", name: "clip.webm" })).toBe(false);
     expect(isAudioFile({ type: "", name: "clip.webm" })).toBe(false);
+    expect(isAudioFile({ type: "audio/x-matroska", name: "clip.mka" })).toBe(false);
+    expect(isAudioFile({ type: "audio/x-matroska;codecs=opus", name: "clip.mka" })).toBe(false);
+    expect(isAudioFile({ type: "audio/matroska", name: "clip.mka" })).toBe(false);
+    expect(isAudioFile({ type: "", name: "clip.mka" })).toBe(false);
+    expect(isAudioFile({ type: "audio/ogg", name: "clip.ogg" })).toBe(false);
+    expect(isAudioFile({ type: "audio/ogg; codecs=vorbis", name: "clip.ogg" })).toBe(false);
+    expect(isAudioFile({ type: "", name: "clip.ogg" })).toBe(false);
     expect(isAudioFile({ type: "image/png", name: "photo.png" })).toBe(false);
     expect(isAudioFile({ type: "", name: "notes.txt" })).toBe(false);
     expect(isAudioFile({ type: "", name: "wav" })).toBe(false);

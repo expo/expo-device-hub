@@ -19,6 +19,7 @@ import {
   takeBrowserMicFailure,
 } from "../utils/browser-mic";
 import { framePolicyBlocks, requestFramePermission } from "../utils/frame-permission";
+import { sameSimulator } from "../utils/sim-endpoint";
 import {
   MIC_LARGE_AUDIO_WARNING,
   MIC_POLL_INTERVAL_MS,
@@ -89,11 +90,16 @@ function playbackStateFromStatus(reply: MicStatusResponse): MicPlaybackState {
 export function MicTool({ udid }: { udid: string }) {
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<MicSource>("silence");
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
   const [filePath, setFilePath] = useState<string>("");
+  const filePathRef = useRef(filePath);
+  filePathRef.current = filePath;
   const [droppedFileName, setDroppedFileName] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCountRef = useRef(0);
   const [uploading, setUploading] = useState(false);
+  const uploadSeqRef = useRef(0);
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   // One-shot from frame 0 by default (matching CLI and Android); toggle Loop to repeat.
@@ -201,7 +207,7 @@ export function MicTool({ udid }: { udid: string }) {
   useEffect(
     () =>
       onBrowserMicFailure((failedUdid, abort, message) => {
-        if (failedUdid !== udid || browserAbortRef.current !== abort) return;
+        if (!sameSimulator(failedUdid, udid) || browserAbortRef.current !== abort) return;
         operationRef.current++;
         const ownedHelper = browserOwnsHelperRef.current;
         stopBrowserMic();
@@ -225,14 +231,29 @@ export function MicTool({ udid }: { udid: string }) {
     return endpoint ? requestMicStatus(endpoint) : null;
   }, []);
 
+  const clearExternalCliFile = useCallback(() => {
+    if (sourceRef.current === "file" && !filePathRef.current.startsWith("/")) {
+      setSource("silence");
+      setFilePath("");
+      setDroppedFileName(null);
+      setLoop(false);
+      sourceRef.current = "silence";
+      filePathRef.current = "";
+    }
+  }, []);
+
   const showHelperSource = useCallback((reply: MicStatusResponse): MicSource | null => {
     const key = micStatusSourceKey(reply);
     if (!key) return null;
+    uploadSeqRef.current++;
+    setUploading(false);
     const shown: MicSource =
       reply.source === "stream" ? "browser" : reply.source === "file" ? "file" : "silence";
     const path = shown === "file" ? (reply.arg ?? "") : "";
     setSource(shown);
     setFilePath(path);
+    sourceRef.current = shown;
+    filePathRef.current = path;
     setDroppedFileName(path ? (path.split("/").pop() ?? null) : null);
     if (shown === "file") setLoop(reply.loop === true);
     appliedSourceRef.current = key;
@@ -259,6 +280,7 @@ export function MicTool({ udid }: { udid: string }) {
           setEnabled(false);
           setPlaybackState("idle");
           appliedSourceRef.current = null;
+          clearExternalCliFile();
           stopBrowserMic();
           return;
         }
@@ -307,7 +329,7 @@ export function MicTool({ udid }: { udid: string }) {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [fetchMicStatus, showHelperSource, stopBrowserMic, udid]);
+  }, [clearExternalCliFile, fetchMicStatus, showHelperSource, stopBrowserMic, udid]);
 
   const sourceKey = micSourceKey(source, filePath, loop);
 
@@ -322,6 +344,12 @@ export function MicTool({ udid }: { udid: string }) {
       }
       if (source === "file" && !filePath.trim()) {
         setError("Drop an audio file into the panel or pick another source.");
+        return;
+      }
+      if (source === "file" && !filePath.startsWith("/")) {
+        setError(
+          "This audio file was enabled from the CLI. Re-enable it from the CLI or drop an audio file here.",
+        );
         return;
       }
       const generation = ++operationRef.current;
@@ -409,11 +437,15 @@ export function MicTool({ udid }: { udid: string }) {
         }
         const applyActualStatus = (actual: MicStatusResponse | null) => {
           if (actual) {
-            setEnabled(micStatusEnabled(actual));
-            setPlaybackState(playbackStateFromStatus(actual));
             setPillState((previous) => nextMicPillState(previous, actual));
           }
-          if (!actual?.alive || !showHelperSource(actual)) {
+          if (!actual || !micStatusLanded(actual)) return;
+          setEnabled(micStatusEnabled(actual));
+          setPlaybackState(playbackStateFromStatus(actual));
+          if (!actual.alive) {
+            clearExternalCliFile();
+            appliedSourceRef.current = null;
+          } else if (!showHelperSource(actual)) {
             appliedSourceRef.current = null;
           } else if (actual.source === "stream") {
             setWarning(TAB_NOT_SENDING);
@@ -456,10 +488,9 @@ export function MicTool({ udid }: { udid: string }) {
         stopBrowserMic();
         // A failed switch leaves the helper on its previous source. Without a readback, the next
         // poll shows it.
-        void fetchMicStatus().then((actual) => {
-          if (!current() || busyRef.current) return;
-          applyActualStatus(actual);
-        });
+        const actual = await fetchMicStatus();
+        if (!current()) return;
+        applyActualStatus(actual);
       } finally {
         if (current()) {
           enablingRef.current = false;
@@ -471,6 +502,7 @@ export function MicTool({ udid }: { udid: string }) {
       }
     },
     [
+      clearExternalCliFile,
       fetchMicStatus,
       filePath,
       loop,
@@ -510,6 +542,7 @@ export function MicTool({ udid }: { udid: string }) {
         throw new Error(res.stderr.trim() || `Could not disable microphone (${res.exitCode})`);
       // The helper stopped: the next Enable starts it again with the shown source.
       appliedSourceRef.current = null;
+      clearExternalCliFile();
       setHookError(null);
       setEnabled(false);
       setPlaybackState("idle");
@@ -523,7 +556,7 @@ export function MicTool({ udid }: { udid: string }) {
         setPendingPrimary(null);
       }
     }
-  }, [micAction, stopBrowserMic]);
+  }, [clearExternalCliFile, micAction, stopBrowserMic]);
 
   const playMicFile = useCallback(async () => {
     if (source !== "file" || !filePath.trim()) return;
@@ -579,20 +612,29 @@ export function MicTool({ udid }: { udid: string }) {
         setError(`Unsupported file type: ${file.type || file.name}`);
         return;
       }
+      if (file.size === 0) {
+        setError("Audio file is empty.");
+        return;
+      }
+      const seq = ++uploadSeqRef.current;
       setUploading(true);
       setError(null);
       setWarning(isOversizedMicAudio(file) ? MIC_LARGE_AUDIO_WARNING : null);
       try {
         const tmpPath = await uploadFileToTmp(file, "serve-sim-micsrc", audioFileExtension(file));
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== uploadSeqRef.current) return;
         cancelBrowserRequest();
         setDroppedFileName(file.name);
         setSource("file");
         setFilePath(tmpPath);
       } catch (error) {
-        if (mountedRef.current) setError(error instanceof Error ? error.message : "Upload failed");
+        if (mountedRef.current && seq === uploadSeqRef.current) {
+          setError(error instanceof Error ? error.message : "Upload failed");
+        }
       } finally {
-        if (mountedRef.current) setUploading(false);
+        if (mountedRef.current && seq === uploadSeqRef.current) {
+          setUploading(false);
+        }
       }
     },
     [cancelBrowserRequest],
@@ -613,6 +655,8 @@ export function MicTool({ udid }: { udid: string }) {
   // While a source is enabled, the effect above switches the helper to silence.
   // An ended one-shot file has enabled=false while still loaded on the helper, so clear it there too.
   const clearSource = useCallback(() => {
+    uploadSeqRef.current++;
+    setUploading(false);
     cancelBrowserRequest();
     const clearHelperFile =
       !enabled && appliedSourceRef.current !== null && appliedSourceRef.current !== SILENCE_KEY;
@@ -627,8 +671,9 @@ export function MicTool({ udid }: { udid: string }) {
     setPendingSwitch(true);
     setPlaybackState("idle");
     appliedSourceRef.current = SILENCE_KEY;
-    void micAction("mic.switch", { source: "silence" })
-      .then((res) => {
+    void (async () => {
+      try {
+        const res = await micAction("mic.switch", { source: "silence" });
         if (!mountedRef.current || generation !== operationRef.current) return;
         if (res.exitCode !== 0) {
           throw new Error(
@@ -638,29 +683,39 @@ export function MicTool({ udid }: { udid: string }) {
           );
         }
         setPillState((previous) => (previous === "error" ? "error" : "ready"));
-      })
-      .catch((error) => {
+      } catch (error) {
         if (!mountedRef.current || generation !== operationRef.current) return;
         setError(browserMicErrorMessage(error));
-        void fetchMicStatus().then((actual) => {
-          if (!mountedRef.current || generation !== operationRef.current || busyRef.current) return;
-          if (actual) {
-            setEnabled(micStatusEnabled(actual));
-            setPlaybackState(playbackStateFromStatus(actual));
-            setPillState((previous) => nextMicPillState(previous, actual));
-          }
-          if (!actual?.alive || !showHelperSource(actual)) {
+        const actual = await fetchMicStatus();
+        if (!mountedRef.current || generation !== operationRef.current) return;
+        if (actual) {
+          setPillState((previous) => nextMicPillState(previous, actual));
+        }
+        if (actual && micStatusLanded(actual)) {
+          setEnabled(micStatusEnabled(actual));
+          setPlaybackState(playbackStateFromStatus(actual));
+          if (!actual.alive) {
+            clearExternalCliFile();
+            appliedSourceRef.current = null;
+          } else if (!showHelperSource(actual)) {
             appliedSourceRef.current = null;
           }
-        });
-      })
-      .finally(() => {
+        }
+      } finally {
         if (mountedRef.current && generation === operationRef.current) {
           busyRef.current = false;
           setPendingSwitch(false);
         }
-      });
-  }, [cancelBrowserRequest, enabled, fetchMicStatus, micAction, showHelperSource]);
+      }
+    })();
+  }, [
+    cancelBrowserRequest,
+    clearExternalCliFile,
+    enabled,
+    fetchMicStatus,
+    micAction,
+    showHelperSource,
+  ]);
 
   const openFilePicker = useCallback(() => {
     fileInputRef.current?.click();
@@ -698,6 +753,8 @@ export function MicTool({ udid }: { udid: string }) {
       setError(BROWSER_MIC_FRAME_BLOCKED);
       return;
     }
+    uploadSeqRef.current++;
+    setUploading(false);
     setDroppedFileName(null);
     setSource("browser");
     // Picking it again connects this tab: the source did not change, so no effect runs.
@@ -777,14 +834,14 @@ export function MicTool({ udid }: { udid: string }) {
         <input
           ref={fileInputRef}
           type="file"
-          accept="audio/*,.wav,.mp3,.m4a,.aac,.caf,.aiff,.aif,.flac,.ogg,.opus,.mp4"
+          accept="audio/*,.wav,.mp3,.m4a,.aac,.caf,.aiff,.aif,.flac,.opus,.mp4"
           className="hidden"
           onChange={onFilePicked}
         />
 
         <div
           onClick={(e) => {
-            if (!isSilence) return;
+            if (!isSilence || uploading) return;
             if ((e.target as HTMLElement).closest?.("[data-clear-source]")) return;
             openFilePicker();
           }}
@@ -832,7 +889,7 @@ export function MicTool({ udid }: { udid: string }) {
             <div>
               <button
                 onClick={() => setSourceMenuOpen((value) => !value)}
-                disabled={isBusy}
+                disabled={isBusy || uploading}
                 className="h-full min-h-[36px] px-2 flex items-center justify-center gap-1.5 bg-transparent border border-white/12 text-white/85 rounded-[7px] cursor-pointer hover:bg-white/[0.06] hover:border-white/20 hover:text-white"
                 aria-haspopup="menu"
                 aria-expanded={sourceMenuOpen}

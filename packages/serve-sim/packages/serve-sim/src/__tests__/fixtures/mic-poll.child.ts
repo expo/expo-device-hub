@@ -56,6 +56,7 @@ const calls: Call[] = [];
 const failingActions: string[] = [];
 let failureStderr = "could not open audio file";
 const actionGates = new Map<string, Promise<void>>();
+const actionStdouts = new Map<string, string>();
 const audioStops: string[] = [];
 mock.module("../../socket/client-control", () => ({
   runHostAction: async (action: string, params: Record<string, unknown> = {}) => {
@@ -65,7 +66,7 @@ mock.module("../../socket/client-control", () => ({
       failingActions.shift();
       return { exitCode: 1, stdout: "", stderr: failureStderr };
     }
-    return { exitCode: 0, stdout: "", stderr: "" };
+    return { exitCode: 0, stdout: actionStdouts.get(action) ?? "", stderr: "" };
   },
   stopMicAudio(udid: string) {
     audioStops.push(udid);
@@ -147,11 +148,13 @@ mock.module("../../client/utils/browser-mic", () => ({
   },
 }));
 const uploads: { name: string; prefix: string; ext: string }[] = [];
+const defaultUpload = async (file: File, prefix: string, ext: string) => {
+  uploads.push({ name: file.name, prefix, ext });
+  return `/tmp/${file.name}`;
+};
+let uploadImpl = defaultUpload;
 mock.module("../../client/utils/drop", () => ({
-  uploadFileToTmp: async (file: File, prefix: string, ext: string) => {
-    uploads.push({ name: file.name, prefix, ext });
-    return `/tmp/${file.name}`;
-  },
+  uploadFileToTmp: (file: File, prefix: string, ext: string) => uploadImpl(file, prefix, ext),
 }));
 let frameBlocked = false;
 const frameRequests: string[] = [];
@@ -305,6 +308,7 @@ afterEach(async () => {
   failingActions.length = 0;
   failureStderr = "could not open audio file";
   actionGates.clear();
+  actionStdouts.clear();
   audioStops.length = 0;
   sessionLog.length = 0;
   opens = [];
@@ -314,6 +318,7 @@ afterEach(async () => {
   failedMicMessage = null;
   failureListeners.clear();
   uploads.length = 0;
+  uploadImpl = defaultUpload;
   frameBlocked = false;
   frameRequests.length = 0;
   fetched.length = 0;
@@ -979,4 +984,207 @@ test("external CLI file basename disables Loop and replays via mic.play", async 
   expect(calls).toEqual([{ action: "mic.play", params: { udid: UDID } }]);
   expect(primary()).toBe("Disable");
   expect(pill()).toBe("active");
+});
+
+test("browser mic failing during startup while switching from a playing file restores the file with no retry loop", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(pill()).toBe("active");
+
+  status = { ...PLAYING, loop: false };
+  openMic = async () => {
+    throw new Error(
+      "The microphone stopped before it could start. Pick Browser microphone to retry.",
+    );
+  };
+  await pickBrowser();
+
+  expect(banners("error")).toEqual([
+    "The microphone stopped before it could start. Pick Browser microphone to retry.",
+  ]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(pill()).toBe("active");
+  expect(primary()).toBe("Disable");
+  expect(opens).toHaveLength(1);
+  expect(calls).toHaveLength(1);
+
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(opens).toHaveLength(1);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+});
+
+test("disabling an external CLI file clears its redacted basename so re-Enable asks for a source", async () => {
+  await mount({
+    alive: true,
+    source: "file",
+    playbackState: "playing",
+    arg: "external-clip.wav",
+    loop: true,
+    connected: true,
+  });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "external-clip.wav" });
+  expect(primary()).toBe("Disable");
+
+  await click("aria-label", "Disable");
+  expect(calls).toEqual([{ action: "mic.disable", params: { udid: UDID } }]);
+  expect(preview()?.mode).toBe("silence");
+  expect(loopButton()["aria-pressed"]).toBe(false);
+  expect(primary()).toBe("Enable");
+
+  await click("aria-label", "Enable");
+  expect(calls).toHaveLength(1);
+  expect(banners("warning")).toEqual([
+    "Choose an audio file or Browser microphone, then click Enable.",
+  ]);
+});
+
+test("helper death on an external CLI file clears its redacted basename", async () => {
+  await mount({
+    alive: true,
+    source: "file",
+    playbackState: "playing",
+    arg: "external-clip.wav",
+    loop: true,
+    connected: true,
+  });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "external-clip.wav" });
+
+  await pollStatus({ alive: false });
+  expect(preview()?.mode).toBe("silence");
+  expect(loopButton()["aria-pressed"]).toBe(false);
+  expect(primary()).toBe("Enable");
+
+  await click("aria-label", "Enable");
+  expect(calls).toEqual([]);
+  expect(banners("warning")).toEqual([
+    "Choose an audio file or Browser microphone, then click Enable.",
+  ]);
+});
+
+test("failed mic.switch followed by a transient helper timeout preserves enabled state and recovers on next poll", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(pill()).toBe("active");
+  expect(primary()).toBe("Disable");
+  expect(playButton()?.["aria-label"]).toBe("Replay");
+
+  statusQueue.push({ alive: true, error: "helper timeout" });
+  failingActions.push("mic.switch");
+  await pickFile("broken.wav");
+
+  expect(banners("error")).toEqual(["could not open audio file"]);
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("active");
+  expect(calls).toHaveLength(2);
+
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("active");
+  expect(calls).toHaveLength(2);
+});
+
+test("failed Clear on an ended file followed by a transient helper timeout does not corrupt state", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, playbackState: "ended", loop: false, connected: false });
+  expect(primary()).toBe("Enable");
+
+  statusQueue.push({ alive: true, error: "helper timeout" });
+  failingActions.push("mic.switch");
+  await click("aria-label", "Clear source");
+
+  expect(banners("error")).toEqual(["could not open audio file"]);
+  expect(primary()).toBe("Enable");
+  expect(pill()).toBe("ready");
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+
+  await pollStatus({ ...PLAYING, playbackState: "ended", loop: false, connected: false });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+});
+
+test("0-byte audio file is rejected before upload", async () => {
+  await mount(IDLE);
+  const input = find("type", "file");
+  expect(input).toBeDefined();
+  const empty = new File([], "empty.wav", { type: "audio/wav" });
+  await (input!.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [empty], value: "empty.wav" },
+  });
+  await settle();
+  expect(uploads).toEqual([]);
+  expect(banners("error")).toEqual(["Audio file is empty."]);
+  expect(preview()?.mode).toBe("silence");
+});
+
+test("Source button disables while uploading and stale concurrent uploads are ignored", async () => {
+  await mount(IDLE);
+  let resolveFirst!: (path: string) => void;
+  let resolveSecond!: (path: string) => void;
+  uploadImpl = (file, prefix, ext) => {
+    uploads.push({ name: file.name, prefix, ext });
+    if (file.name === "first.wav") {
+      return new Promise<string>((resolve) => {
+        resolveFirst = resolve;
+      });
+    }
+    return new Promise<string>((resolve) => {
+      resolveSecond = resolve;
+    });
+  };
+
+  const input = find("type", "file")!;
+  const firstFile = new File([new Uint8Array([1, 2])], "first.wav", { type: "audio/wav" });
+  const firstUpload = (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [firstFile], value: "first.wav" },
+  });
+  render();
+  expect(preview()?.mode).toBe("uploading");
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(true);
+
+  const secondFile = new File([new Uint8Array([3, 4])], "second.wav", { type: "audio/wav" });
+  const secondUpload = (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [secondFile], value: "second.wav" },
+  });
+  resolveSecond("/tmp/second.wav");
+  await secondUpload;
+  await settle();
+  expect(preview()).toMatchObject({ mode: "file", fileName: "second.wav" });
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+
+  // Stale first upload resolves later and must not overwrite second.wav.
+  resolveFirst("/tmp/first.wav");
+  await firstUpload;
+  await settle();
+  expect(preview()).toMatchObject({ mode: "file", fileName: "second.wav" });
+  expect(banners("error")).toEqual([]);
+});
+
+test("onBrowserMicFailure matches simulator UDIDs case-insensitively", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const held = heldMic!;
+  reportBrowserMicFailure(UDID.toLowerCase(), held.abort, "The microphone stopped.");
+  await settle();
+  expect(banners("error")).toEqual(["The microphone stopped."]);
+  expect(pill()).toBe("disconnected");
+  expect(primary()).toBe("Enable");
+  expect(audioStops).toEqual([UDID]);
+});
+
+test("mic.enable JSON stdout with playing state marks the pill Active and shows Replay", async () => {
+  await mount(IDLE);
+  actionStdouts.set("mic.enable", JSON.stringify({ playbackState: "playing", connected: true }));
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  expect(pill()).toBe("active");
+  expect(playButton()?.["aria-label"]).toBe("Replay");
+  expect(primary()).toBe("Disable");
 });

@@ -108,7 +108,7 @@ class FakeWorkletNode extends FakeNode {
     workletNodes.push(this);
   }
 }
-class FakeAudioContext {
+class FakeAudioContext extends EventTarget {
   state = contextState;
   sampleRate = contextSampleRate;
   destination = { name: "destination" };
@@ -122,6 +122,7 @@ class FakeAudioContext {
     | ((size: number, inputs: number, outputs: number) => FakeScriptProcessor)
     | undefined;
   constructor(readonly options?: { sampleRate?: number }) {
+    super();
     contexts.push(this);
     if (options && rejectContextOptions) throw new Error("sampleRate is not supported");
     if (workletAvailable) {
@@ -835,7 +836,75 @@ test("track ending while AudioContext.resume() is pending stops without loading 
   track.dispatchEvent(new Event("ended"));
   finishResume();
   await expect(starting).rejects.toThrow("stopped before it could start");
+  expect(errors).toEqual([]);
   expect(addedModules).toHaveLength(0);
   expect(contexts[0]!.closes).toBe(1);
   expect(contexts[0]!.processors).toHaveLength(0);
+});
+
+test("track ending while audioWorklet.addModule is pending rejects without calling onError", async () => {
+  let finishAdd!: () => void;
+  onAddModule = () =>
+    new Promise<void>((resolve) => {
+      finishAdd = resolve;
+    });
+  const starting = begin();
+  await flush();
+  track.dispatchEvent(new Event("ended"));
+  finishAdd();
+  await expect(starting).rejects.toThrow("stopped before it could start");
+  expect(errors).toEqual([]);
+  expect(contexts[0]!.closes).toBe(1);
+  expect(contexts[0]!.processors).toHaveLength(0);
+});
+
+test("startBrowserMic rejects when AudioContext stays suspended after resume()", async () => {
+  contextState = "suspended";
+  resume = async () => {};
+  await expect(begin()).rejects.toThrow("AudioContext is suspended");
+  expect(errors).toEqual([]);
+  expect(track.stops).toBe(1);
+  expect(contexts[0]!.closes).toBe(1);
+  expect(addedModules).toHaveLength(0);
+});
+
+test("AudioContext statechange resumes a suspended or interrupted context until stopped", async () => {
+  const session = await begin();
+  const context = contexts[0]!;
+  expect(context.resumes).toBe(0);
+
+  context.state = "suspended";
+  context.dispatchEvent(new Event("statechange"));
+  await flush();
+  expect(context.resumes).toBe(1);
+  expect(context.state).toBe("running");
+
+  context.state = "interrupted";
+  context.dispatchEvent(new Event("statechange"));
+  await flush();
+  expect(context.resumes).toBe(2);
+  expect(context.state).toBe("running");
+
+  session.stop();
+  context.state = "suspended";
+  context.dispatchEvent(new Event("statechange"));
+  await flush();
+  expect(context.resumes).toBe(2);
+});
+
+test("held session and failure lookups match simulator UDIDs case-insensitively", () => {
+  const counter = { stops: 0 };
+  hold(UDID.toUpperCase(), counter);
+  stopBrowserMicExcept(UDID.toLowerCase());
+  expect(counter.stops).toBe(0);
+  expect(heldBrowserMic(UDID.toLowerCase())).not.toBeNull();
+  releaseBrowserMic(UDID.toLowerCase());
+  expect(counter.stops).toBe(0);
+  expect(heldBrowserMic(UDID.toUpperCase())).toBeNull();
+
+  const abort = new AbortController();
+  holdBrowserMic({ udid: UDID.toUpperCase(), session: fakeSession({ stops: 0 }), abort });
+  reportBrowserMicFailure(UDID.toUpperCase(), abort, "The microphone stopped.");
+  expect(takeBrowserMicFailure(UDID.toLowerCase())).toBe("The microphone stopped.");
+  expect(takeBrowserMicFailure(UDID.toUpperCase())).toBeNull();
 });
