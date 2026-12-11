@@ -1,5 +1,10 @@
 import { simEndpoint } from "../client/utils/sim-endpoint";
-import { MAX_CAMERA_WS_FRAME_BYTES } from "./control-utils";
+import {
+  MAX_CAMERA_WS_FRAME_BYTES,
+  MAX_MIC_PCM_BYTES,
+  MAX_MIC_SAMPLE_RATE,
+  MIN_MIC_SAMPLE_RATE,
+} from "./control-utils";
 
 export interface ExecResult {
   stdout: string;
@@ -275,9 +280,6 @@ export function sendCameraFrame(udid: string, frame: Uint8Array): CameraFrameSen
 // Match camera's 512 KiB ceiling so concurrent camera frames cannot hold bufferedAmount above
 // the mic threshold and starve audio chunks on the shared control socket.
 const MAX_MIC_BUFFERED_BYTES = 512 * 1024;
-const MAX_MIC_PCM_BYTES = 256 * 1024;
-const MIN_MIC_SAMPLE_RATE = 8_000;
-const MAX_MIC_SAMPLE_RATE = 96_000;
 
 export type MicAudioSendResult = "sent" | "dropped" | "disconnected";
 

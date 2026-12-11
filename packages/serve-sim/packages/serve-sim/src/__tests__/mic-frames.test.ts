@@ -454,12 +454,79 @@ test("a helper that refuses the stream marks it lost instead of retrying every c
 
   writeMicAudio(udid, 48_000, chunk, sender);
   await until(() => micAudioStreamLost(udid));
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
   for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
   await Bun.sleep(50);
   expect(handshakes).toBe(1);
 
   claimMicAudioStream(udid, owner());
   expect(micAudioStreamLost(udid)).toBe(false);
+});
+
+test("the handshake names the stream selection of the claim", async () => {
+  let handshake = "";
+  const udid = await helper((socket) => {
+    socket.once("data", (chunk) => {
+      handshake = chunk.toString();
+    });
+  });
+  const sender = owner();
+  claimMicAudioStream(udid, sender, 42);
+  writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender);
+  await until(() => handshake.length > 0);
+  expect(JSON.parse(handshake)).toEqual({
+    action: "audio",
+    sampleRate: 48_000,
+    channels: 1,
+    selection: 42,
+  });
+});
+
+test("stale dropped stream socket events do not poison a replacement stream", async () => {
+  const handshakes: Array<Record<string, unknown>> = [];
+  const sockets: net.Socket[] = [];
+  const received: Buffer[] = [];
+  const udid = await helper((socket) => {
+    sockets.push(socket);
+    const connIndex = sockets.length;
+    socket.once("data", (chunk) => {
+      handshakes.push(JSON.parse(chunk.toString()) as Record<string, unknown>);
+      if (connIndex === 2) {
+        socket.write('{"ok":true,"audio":true}\n');
+        socket.on("data", (data: Buffer) => received.push(data));
+      }
+    });
+  });
+
+  const first = owner();
+  const second = owner();
+  claimMicAudioStream(udid, first, 1);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8, 1), first)).toBe(true);
+  await until(() => handshakes.length === 1);
+
+  // Replace the claim while the first socket's handshake is still pending.
+  claimMicAudioStream(udid, second, 2);
+  const secondChunk = pcmChunk(8, 22);
+  expect(writeMicAudio(udid, 48_000, secondChunk, second)).toBe(true);
+  await until(() => handshakes.length === 2);
+
+  // Late refusal and close on the old socket must not mark the new stream lost or clear its claim.
+  sockets[0]!.write(
+    '{"ok":false,"error":"The stream source was selected again after this claim."}\n',
+  );
+  sockets[0]!.end();
+  await until(() => parseFramedChunks(Buffer.concat(received)).length >= 1);
+  await Bun.sleep(30);
+
+  expect(micAudioStreamLost(udid)).toBe(false);
+  expect(ownsMicAudioStream(udid, second)).toBe(true);
+  const thirdChunk = pcmChunk(8, 33);
+  expect(writeMicAudio(udid, 48_000, thirdChunk, second)).toBe(true);
+  await until(() => parseFramedChunks(Buffer.concat(received)).length >= 2);
+  expect(handshakes).toEqual([
+    { action: "audio", sampleRate: 48_000, channels: 1, selection: 1 },
+    { action: "audio", sampleRate: 48_000, channels: 1, selection: 2 },
+  ]);
 });
 
 test("a non-JSON handshake reply marks the stream lost instead of retrying every chunk", async () => {
@@ -477,6 +544,7 @@ test("a non-JSON handshake reply marks the stream lost instead of retrying every
 
   writeMicAudio(udid, 48_000, chunk, sender);
   await until(() => micAudioStreamLost(udid));
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
   for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
   await Bun.sleep(50);
   expect(handshakes).toBe(1);
@@ -563,6 +631,37 @@ test("applyMicActionResult claims on stream enable/switch and closes on disable 
   applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
+  // A successful stream switch whose sending socket closed (owner === null) clears the old claim.
+  applyMicActionResult("mic.switch", { udid, source: "stream" }, { exitCode: 0 }, null);
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
+  expect(ownsMicAudioStream(udid, first)).toBe(true);
+
   applyMicActionResult("mic.disable", { udid }, { exitCode: 0 }, null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
+});
+
+test("applyMicActionResult forwards streamSelection from stdout to the helper handshake", async () => {
+  let handshake = "";
+  const udid = await helper((socket) => {
+    socket.once("data", (chunk) => {
+      handshake = chunk.toString();
+    });
+  });
+  const sender = owner();
+  applyMicActionResult(
+    "mic.switch",
+    { udid, source: "stream" },
+    { exitCode: 0, stdout: JSON.stringify({ ok: true, source: "stream", streamSelection: 9 }) },
+    sender,
+  );
+  writeMicAudio(udid, 48_000, pcmChunk(8, 5), sender);
+  await until(() => handshake.length > 0);
+  expect(JSON.parse(handshake)).toEqual({
+    action: "audio",
+    sampleRate: 48_000,
+    channels: 1,
+    selection: 9,
+  });
 });
