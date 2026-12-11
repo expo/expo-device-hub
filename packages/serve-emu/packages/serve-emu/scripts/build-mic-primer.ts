@@ -96,10 +96,25 @@ function collectClassFiles(directory: string): string[] {
   return files.sort();
 }
 
+function findJavac(): string {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const candidates = [
+    process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", `javac${ext}`) : null,
+    process.platform === "darwin"
+      ? "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
+      : null,
+  ].filter((value): value is string => Boolean(value));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return `javac${ext}`;
+}
+
 function main(): void {
   const sdkRoot = findAndroidSdk();
   const androidJar = findAndroidJar(sdkRoot);
   const d8 = findD8(sdkRoot);
+  const javac = findJavac();
   const workDir = mkdtempSync(join(tmpdir(), "serve-emu-mic-primer-build-"));
   const classesDir = join(workDir, "classes");
   const dexOutDir = join(workDir, "dex");
@@ -107,7 +122,7 @@ function main(): void {
   mkdirSync(dexOutDir, { recursive: true });
 
   try {
-    execFileSync("javac", ["--release", "8", "-cp", androidJar, "-d", classesDir, javaSource], {
+    execFileSync(javac, ["--release", "8", "-cp", androidJar, "-d", classesDir, javaSource], {
       stdio: "inherit",
     });
     const classFiles = collectClassFiles(classesDir);

@@ -58,9 +58,13 @@ function playMicrophoneAudio(
 
 /** Sends silence. The open call stays open, so the app keeps recording silence, not an error. */
 function stopMicrophoneAudio(injectors: MicInjectors, serial: string): MicrophoneStatus {
-  // An idle injector plays nothing. Do not create one, for example for a physical device.
+  // An untouched idle injector plays nothing and holds no error. Do not create one, for example
+  // for a physical device.
   const status = injectors.status(serial);
-  return status.stream === "idle" ? status : injectors.get(serial).stop();
+  if (status.stream === "idle" && status.source.kind === "silence" && status.lastError === null) {
+    return status;
+  }
+  return injectors.get(serial).stop();
 }
 
 export type MicrophoneRequestContext = {

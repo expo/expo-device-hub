@@ -62,7 +62,7 @@
     }
   },
   "scripts": {
-    "setup": "bun run scripts/fetch-scrcpy.ts && bun run build:ui",
+    "setup": "bun run scripts/fetch-scrcpy.ts && bun run build:ui && bun run build:mic-primer",
     "dev": "bun --watch run src/cli.ts",
     "dev:ui": "vite",
     "start": "bun run src/cli.ts",

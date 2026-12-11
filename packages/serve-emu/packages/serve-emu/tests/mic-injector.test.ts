@@ -4,6 +4,8 @@ import { MIC_FORMAT } from "../src/mic-audio.ts";
 import {
   attenuateMonoPcmForEmulator,
   MAX_AHEAD_MS,
+  MAX_PRIME_GRPC_RETRIES,
+  MIC_BUSY_ERROR,
   MicInjector,
   MicInjectors,
   OPEN_AFTER_RECORDING_MS,
@@ -971,6 +973,195 @@ describe("MicInjector", () => {
     expect(streams[0]!.packets.length).toBe(pausedCount);
     await clock.advance(400);
     expect(streams[0]!.packets.length).toBeGreaterThan(pausedCount);
+    await injector.dispose();
+  });
+
+  test("stops retrying on FAILED_PRECONDITION (grpc-status 9) until play() is called again", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    let busy = true;
+    let primeCalls = 0;
+    const streams: FakeStream[] = [];
+    const logs: string[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => recording,
+      primeStream: async (onReady, signal) => {
+        primeCalls++;
+        await onReady(signal);
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        if (busy) {
+          stream.fail(
+            new Error("injectAudio: grpc-status 9 (There can be only one microphone active)"),
+          );
+        }
+        streams.push(stream);
+        return stream;
+      },
+      log: (message) => logs.push(message),
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(60_000);
+    // Must not spin-restart the primer helper over 60 s when another Hub holds the mic.
+    expect(primeCalls).toBe(1);
+    expect(injector.status()).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+      lastError: MIC_BUSY_ERROR,
+    });
+    expect(logs).toEqual([`emulator-5554: ${MIC_BUSY_ERROR}`]);
+
+    // Once the other Hub releases the mic, a new play() retries priming cleanly.
+    busy = false;
+    injector.play(constantPcm(1_000, 200), { label: "tone2" });
+    await clock.advance(PRIME_DRAIN_MS);
+    expect(primeCalls).toBe(2);
+    expect(injector.status()).toMatchObject({
+      stream: "paused",
+      lastError: null,
+    });
+    recording = true;
+    await clock.advance(RECORDING_POLL_MS);
+    expect(injector.status().stream).toBe("streaming");
+    expect(streams[1]!.packets[PRIME_SILENCE_PACKETS]!.readInt16LE(0)).toBe(100);
+    await injector.dispose();
+  });
+
+  test("backs off and falls back to recording wait after repeated non-busy gRPC failures during priming", async () => {
+    const clock = new FakeClock();
+    let recording = false;
+    let failGrpc = true;
+    let primeCalls = 0;
+    const streams: FakeStream[] = [];
+    const logs: string[] = [];
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => recording,
+      primeStream: async (onReady, signal) => {
+        primeCalls++;
+        await onReady(signal);
+      },
+      openStream: async () => {
+        if (failGrpc) {
+          throw new Error("injectAudio: grpc-status 14 (unavailable)");
+        }
+        const stream = fakeStream();
+        streams.push(stream);
+        return stream;
+      },
+      log: (message) => logs.push(message),
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await flush();
+    expect(primeCalls).toBe(1);
+
+    // 1st backoff is 250 ms.
+    await clock.advance(RECORDING_POLL_MS - 1);
+    expect(primeCalls).toBe(1);
+    await clock.advance(1);
+    expect(primeCalls).toBe(2);
+
+    // 2nd backoff is 1_000 ms (4x).
+    await clock.advance(RECORDING_POLL_MS * 4 - 1);
+    expect(primeCalls).toBe(2);
+    await clock.advance(1);
+    expect(primeCalls).toBe(MAX_PRIME_GRPC_RETRIES);
+
+    // After MAX_PRIME_GRPC_RETRIES consecutive failures, priming is disabled and must never loop.
+    await clock.advance(60_000);
+    expect(primeCalls).toBe(MAX_PRIME_GRPC_RETRIES);
+    expect(injector.status().stream).toBe("waiting");
+    expect(logs.some((line) => line.includes("falling back to recording wait"))).toBe(true);
+
+    // Once gRPC recovers and an app records for OPEN_AFTER_RECORDING_MS, fallback succeeds.
+    failGrpc = false;
+    recording = true;
+    await clock.advance(OPEN_AFTER_RECORDING_MS + RECORDING_POLL_MS);
+    expect(primeCalls).toBe(MAX_PRIME_GRPC_RETRIES);
+    expect(streams.length).toBe(1);
+    expect(injector.status().stream).toBe("streaming");
+    await injector.dispose();
+  });
+
+  test("stops retrying on FAILED_PRECONDITION (grpc-status 9) from non-primed openStream", async () => {
+    const clock = new FakeClock();
+    let busy = true;
+    let openCalls = 0;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: 0,
+      isRecording: async () => true,
+      primeStream: null,
+      openStream: async () => {
+        openCalls++;
+        const stream = fakeStream();
+        if (busy) {
+          stream.fail(
+            new Error("injectAudio: grpc-status 9 (There can be only one microphone active)"),
+          );
+        }
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(60_000);
+    expect(openCalls).toBe(1);
+    expect(injector.status()).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+      lastError: MIC_BUSY_ERROR,
+    });
+
+    busy = false;
+    injector.play(constantPcm(1_000, 200), { label: "tone2" });
+    await clock.advance(100);
+    expect(openCalls).toBe(2);
+    expect(injector.status()).toMatchObject({
+      stream: "streaming",
+      lastError: null,
+    });
+    await injector.dispose();
+  });
+
+  test("disables priming after repeated immediate post-prime stream drops", async () => {
+    const clock = new FakeClock();
+    let primeCalls = 0;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      openAfterRecordingMs: OPEN_AFTER_RECORDING_MS,
+      isRecording: async () => false,
+      primeStream: async (onReady, signal) => {
+        primeCalls++;
+        await onReady(signal);
+      },
+      openStream: async () => {
+        const stream = fakeStream();
+        // Succeed during priming (PRIME_DRAIN_MS), then drop right after entering #sendAudio.
+        void clock.wait(PRIME_DRAIN_MS + 10, new AbortController().signal).then(() => {
+          stream.fail(new Error("injectAudio: grpc-status 14 (stream dropped after prime)"));
+        });
+        return stream;
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(1_000, 100), { label: "tone" });
+    await clock.advance(60_000);
+    // Must stop restarting the primer helper after MAX_PRIME_GRPC_RETRIES consecutive drops.
+    expect(primeCalls).toBe(MAX_PRIME_GRPC_RETRIES);
+    expect(injector.status().stream).toBe("waiting");
     await injector.dispose();
   });
 });
