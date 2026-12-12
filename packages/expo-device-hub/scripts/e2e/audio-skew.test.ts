@@ -10,6 +10,7 @@ const passing: SkewResult = {
   framesDecoded: 3,
   audioPackets: 0,
   audioTrackShown: false,
+  controlShown: false,
   videoMuted: true,
   errors: [],
 };
@@ -28,6 +29,7 @@ describe("audio skew E2E checks", () => {
       [{ videoMuted: false }, "muted"],
       [{ answerAcceptsAudio: true }, "must not send audio"],
       [{ audioTrackShown: true }, "no device audio track"],
+      [{ controlShown: true }, "no audio control"],
       [{ errors: ["boom"] }, "boom"],
     ];
     for (const [change, message] of cases) {
