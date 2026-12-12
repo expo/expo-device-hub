@@ -9,6 +9,18 @@ import type { WebRtcCodec, WebRtcStreamFailure } from "../webrtc-codec-fallback"
 import { offerFailureIsTransient, webRtcFailureDisposition } from "../webrtc-failure-policy";
 import { WEBRTC_ICE_TRANSPORT_POLICY, type IceServer } from "../webrtc-ice";
 import { raiseH264OfferLevel } from "../webrtc-sdp-level";
+import {
+  extractInboundAudioActive,
+  hasActiveAudioSyncSource,
+  sdpAnswerAcceptsAudio,
+  transceiverAcceptsAudio,
+  type InboundAudioEnergySample,
+} from "../webrtc-audio";
+import {
+  clearStreamAudioState,
+  setStreamAudioStatsActive,
+  setStreamAudioTrack,
+} from "../webrtc-audio-stream";
 import { webrtcSessionStatsUrl } from "../utils/sim-endpoint";
 import {
   closeWebRtcSession,
@@ -169,6 +181,56 @@ export function useWebRtcStream({
       firstFrameTimeoutRef.current = undefined;
     }
 
+    let videoStream: MediaStream | null = null;
+    let audioTransceiver: RTCRtpTransceiver | null = null;
+    let answerAcceptsAudio = false;
+    let remoteDescriptionApplied = false;
+    let receivedAudioTrack: MediaStreamTrack | null = null;
+    let audioTrackUnmuted = false;
+    let activePublishedAudioTrack: MediaStreamTrack | null = null;
+    let prevAudioEnergy: InboundAudioEnergySample | null = null;
+
+    const detachAudioTrackListeners = () => {
+      if (!receivedAudioTrack) return;
+      receivedAudioTrack.removeEventListener?.("unmute", onAudioTrackUnmute);
+      receivedAudioTrack.removeEventListener?.("ended", onAudioTrackEnded);
+    };
+
+    const syncAudioAvailability = () => {
+      const accepted =
+        !stopped &&
+        answerAcceptsAudio &&
+        remoteDescriptionApplied &&
+        transceiverAcceptsAudio(audioTransceiver?.currentDirection) &&
+        receivedAudioTrack !== null &&
+        receivedAudioTrack.readyState !== "ended" &&
+        audioTrackUnmuted;
+      const nextTrack = accepted ? receivedAudioTrack : null;
+      if (nextTrack !== activePublishedAudioTrack) {
+        activePublishedAudioTrack = nextTrack;
+        if (!nextTrack) {
+          prevAudioEnergy = null;
+        }
+      }
+      if (videoStream) {
+        setStreamAudioTrack(videoStream, nextTrack);
+      }
+    };
+
+    const onAudioTrackUnmute = () => {
+      if (stopped) return;
+      audioTrackUnmuted = true;
+      syncAudioAvailability();
+    };
+
+    const onAudioTrackEnded = () => {
+      if (stopped) return;
+      detachAudioTrackListeners();
+      receivedAudioTrack = null;
+      audioTrackUnmuted = false;
+      syncAudioAvailability();
+    };
+
     const closeRemoteSession = (keepalive = false): Promise<void> => {
       if (closePromise) return closePromise;
       closePromise = closeWebRtcSession({
@@ -187,6 +249,11 @@ export function useWebRtcStream({
     let firstFrameGeneration = 0;
     const publishStats = (report: RTCStatsReport, at: number) => {
       for (const listener of statsListenersRef.current) listener(report, at);
+      if (activePublishedAudioTrack && videoStream) {
+        const result = extractInboundAudioActive(report, prevAudioEnergy);
+        prevAudioEnergy = result.energy;
+        setStreamAudioStatsActive(videoStream, result.active || hasActiveAudioSyncSource(pc));
+      }
     };
     const readable = () => !stopped && pc !== null && document.visibilityState === "visible";
     const stall = startPlaybackStallWatchdog({
@@ -219,6 +286,15 @@ export function useWebRtcStream({
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     const closePeer = () => {
+      detachAudioTrackListeners();
+      receivedAudioTrack = null;
+      audioTrackUnmuted = false;
+      activePublishedAudioTrack = null;
+      prevAudioEnergy = null;
+      if (videoStream) {
+        clearStreamAudioState(videoStream);
+        videoStream = null;
+      }
       setStream(null);
       pc?.close();
       // Readers of `peerConnection` would otherwise keep polling a closed connection for the whole
@@ -310,11 +386,31 @@ export function useWebRtcStream({
           ]);
         }
 
+        // @ref LLP 0032#negotiation — video m-line stays first; gate audio on answer a=ssrc:, track, and first unmute
+        audioTransceiver = pc.addTransceiver("audio", { direction: "recvonly" });
+
         pc.ontrack = (event) => {
           if (stopped) return;
+          if (event.track?.kind === "audio") {
+            detachAudioTrackListeners();
+            const track = event.track;
+            receivedAudioTrack = track;
+            // Require an actual unmute event (RTP arrival) before exposing audio.
+            audioTrackUnmuted = false;
+            track.addEventListener?.("unmute", onAudioTrackUnmute);
+            track.addEventListener?.("ended", onAudioTrackEnded);
+            syncAudioAvailability();
+            return;
+          }
           firstFrameDecodedRef.current = false;
           event.track.onended = () => retryTransport("WebRTC video track ended.");
-          setStream(event.streams[0] ?? new MediaStream([event.track]));
+          const nextVideoStream = event.streams[0] ?? new MediaStream([event.track]);
+          if (videoStream && videoStream !== nextVideoStream) {
+            clearStreamAudioState(videoStream);
+          }
+          videoStream = nextVideoStream;
+          syncAudioAvailability();
+          setStream(nextVideoStream);
           if (firstFrameTimeoutRef.current !== undefined) {
             window.clearTimeout(firstFrameTimeoutRef.current);
           }
@@ -412,11 +508,16 @@ export function useWebRtcStream({
           await closeRemoteSession(true);
           return;
         }
+        answerAcceptsAudio = sdpAnswerAcceptsAudio(answer?.sdp);
         try {
           await pc.setRemoteDescription(answer);
         } catch {
           failPermanently("WebRTC returned an invalid session description.");
+          return;
         }
+        if (stopped) return;
+        remoteDescriptionApplied = true;
+        syncAudioAvailability();
       } catch (caught) {
         if (stopped || lifecycleController.signal.aborted) return;
         if (caught instanceof WebRtcSignalingBusyError) {
@@ -452,6 +553,8 @@ export function useWebRtcStream({
         firstFrameTimeoutRef.current = undefined;
       }
       void closeRemoteSession(true);
+      detachAudioTrackListeners();
+      if (videoStream) clearStreamAudioState(videoStream);
       setStream(null);
       setPeerConnection(null);
       setSessionId(null);
