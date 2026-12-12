@@ -213,9 +213,45 @@ describe("DeviceAudioOutput", () => {
     fail(0);
     advance(30_000);
     timers[0]!.callback();
+    processes[1]!.options.onEvent?.({ event: "ready" });
     advance(120_000);
     fail(1);
     expect(timers.map((timer) => timer.ms)).toEqual([30_000, 30_000]);
+  });
+
+  test("a long run that never became ready does not reset the wait", () => {
+    const { audio, processes, timers, advance } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    const fail = (index: number) =>
+      processes[index]!.options.onExit({
+        failure: { code: "exited", message: "" },
+        exitCode: 1,
+        signal: null,
+      });
+    fail(0);
+    advance(30_000);
+    timers[0]!.callback();
+    // The second helper hangs before it sends audio, then fails.
+    advance(120_000);
+    fail(1);
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000, 60_000]);
+  });
+
+  test("a capture whose push throws does not stop audio for the others", () => {
+    const { audio, processes } = setup();
+    const broken = new FakeTarget();
+    const main = new FakeTarget();
+    broken.pushAudio = () => {
+      throw new Error("capture released");
+    };
+    audio.attach(broken);
+    audio.attach(main);
+    broken.peers(1);
+    main.peers(1);
+    expect(() => processes[0]!.options.onChunks([chunk, chunk])).not.toThrow();
+    expect(main.pushed).toBe(2);
   });
 
   test("a stop that serve-sim asked for is not a failure", async () => {
@@ -482,6 +518,7 @@ describe("DeviceAudioOutput", () => {
     fail(0);
     advance(30_000);
     timers[0]!.callback();
+    processes[1]!.options.onChunks([chunk]);
     // The second run streams for 10 minutes, then the last viewer leaves.
     advance(600_000);
     main.peers(0);

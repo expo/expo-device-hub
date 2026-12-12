@@ -48,7 +48,7 @@ export type DeviceAudioOutputOptions = {
   /** First wait after a failure. Each failure in a row doubles it, up to `maxRetryDelayMs`. */
   retryDelayMs?: number;
   maxRetryDelayMs?: number;
-  /** A run at least this long resets the failure count. */
+  /** A run that sends audio at least this long resets the failure count. */
   healthyRunMs?: number;
 };
 
@@ -66,7 +66,8 @@ export class DeviceAudioOutput {
   /** Unsubscribes in progress, so close() also waits for a capture detached just before. */
   private readonly detaching = new Set<Promise<void>>();
   private process?: TapProcess;
-  private processStartedAt = 0;
+  /** When the current helper first sent audio or `ready`. Only that time counts as a healthy run. */
+  private runningSince?: number;
   private stopping?: Promise<void>;
   private state: DeviceAudioState;
   private failure?: { code: AudioTapFailureCode; message: string };
@@ -211,7 +212,7 @@ export class DeviceAudioOutput {
     const { command, args } = audioTapCommand(this.config, this.udid);
     this.state = "starting";
     this.processes = undefined;
-    this.processStartedAt = this.now();
+    this.runningSince = undefined;
     const create = this.options.createProcess ?? ((options) => new AudioTapProcess(options));
     let process: TapProcess | undefined;
     process = create({
@@ -219,15 +220,19 @@ export class DeviceAudioOutput {
       args,
       onChunks: (chunks) => {
         if (this.process !== process) return;
-        if (this.state === "starting") this.state = "running";
+        this.markRunning();
         for (const [target, count] of this.peers) {
           if (count === 0) continue;
-          for (const chunk of chunks) target.pushAudio(chunk);
+          try {
+            for (const chunk of chunks) target.pushAudio(chunk);
+          } catch {
+            // A capture that is already gone; the others still get audio.
+          }
         }
       },
       onEvent: (event) => {
         if (this.process !== process) return;
-        if (event.event === "ready" && this.state === "starting") this.state = "running";
+        if (event.event === "ready") this.markRunning();
         else if (event.event === "processes") this.processes = event.names;
         else if (event.event === "error" && IMMEDIATE_FAILURES.has(event.code)) {
           // The helper exits after this event. Do not offer audio until then.
@@ -303,10 +308,19 @@ export class DeviceAudioOutput {
     }
   }
 
-  /** A run at least healthyRunMs long, however it ended, resets the failure count. */
+  private markRunning(): void {
+    if (this.state === "starting") this.state = "running";
+    this.runningSince ??= this.now();
+  }
+
+  /** A run that sent audio for at least healthyRunMs, however it ended, resets the failure count. */
   private noteRunEnded(): void {
-    const ranFor = this.now() - this.processStartedAt;
-    if (ranFor >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) this.failuresInRow = 0;
+    const since = this.runningSince;
+    this.runningSince = undefined;
+    if (since === undefined) return;
+    if (this.now() - since >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) {
+      this.failuresInRow = 0;
+    }
   }
 
   private stopProcess(): Promise<void> {
