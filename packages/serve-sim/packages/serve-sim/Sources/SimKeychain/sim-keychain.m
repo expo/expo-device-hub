@@ -116,7 +116,7 @@ static NSDictionary *deleteItem(NSDictionary *operation) {
   return result(status, error);
 }
 
-// @ref LLP 0020#the-mailbox — scope every alias before deleting any part of one key.
+// @ref LLP 0033#the-mailbox — scope every alias before deleting any part of one key.
 static NSDictionary *deleteAliases(NSDictionary *operation) {
   id items = operation[@"items"];
   if (![items isKindOfClass:NSArray.class] || [items count] == 0)

@@ -12,7 +12,7 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { writeLaunchState } from "../launch-state";
+import { type RecordedCapability, writeLaunchState } from "../capabilities/runtime/state";
 import { freePortAsync, useTempStateDir, withShimsAsync } from "./helpers";
 
 function expectStartupDiagnostics(stderr: string) {
@@ -29,13 +29,13 @@ function expectStartupDiagnostics(stderr: string) {
 const bundleDir = mkdtempSync(join(tmpdir(), "serve-sim-caller-cli-node-"));
 const diagnostic = "SERVE_SIM_ADDITIONAL_DYLIBS needs absolute paths to existing dylibs";
 const UDID = "11111111-2222-3333-4444-555555555555";
-const keychainCapability = {
+const keychainCapability: RecordedCapability = {
   name: "keychain",
   dylib: "/fixture.dylib",
   scope: "userApps",
   bundleId: null,
-  ownerPid: null,
-} as const;
+  ownerPids: [],
+};
 let entrypoint: string;
 beforeAll(async () => {
   const build = await Bun.build({

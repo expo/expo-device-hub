@@ -102,7 +102,7 @@ const expoSecureStore: KeychainFormat = {
 const genericPassword: KeychainFormat = {
   service: "required",
   places: (key, options) => [withGroup({ service: options.service!, account: b64(key) }, options)],
-  // @ref LLP 0020#formats-and-the-cli — listing must match the string-account query.
+  // @ref LLP 0033#formats-and-the-cli — listing must match the string-account query.
   keyOf(item, options) {
     if (item.service !== options.service || item.accountAsData) return null;
     if (item.accountAsData === undefined) {
@@ -238,7 +238,7 @@ export async function deleteKeychainValues(
   { relaunch = false }: { relaunch?: boolean } = {},
 ): Promise<KeychainWriteSummary> {
   const operations = keychainDeleteOperations(target.format, keys, target.options);
-  // @ref LLP 0020#running-and-closed-apps — a queued alias delete could reach an older helper.
+  // @ref LLP 0033#running-and-closed-apps — a queued alias delete could reach an older helper.
   const keepQueued = operations.every(({ op }) => op !== "delete-aliases");
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
     keepQueued,

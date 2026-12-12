@@ -5,8 +5,9 @@ import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { execFile, execFileSync } from "child_process";
 import { promisify } from "util";
-import * as launchManager from "../launch-manager";
-import { writeLaunchState } from "../launch-state";
+import * as launchManager from "../capabilities/runtime/manager";
+import { launchApp } from "../launch-app";
+import { writeLaunchState } from "../capabilities/runtime/state";
 import * as native from "../native";
 import * as simctlModule from "../simctl";
 import {
@@ -427,7 +428,7 @@ test("holds the device lock through publication and restart, then releases it be
       }),
     ]);
     const lockedAtPublication = existsSync(join(state.dir, `launch-${udid}.lock`));
-    const competingLaunch = launchManager.launchApp(udid, { bundleId, launchArgs: ["--next"] });
+    const competingLaunch = launchApp(udid, { bundleId, launchArgs: ["--next"] });
     allowPublication.resolve();
     // The competing launch can finish even though the keychain request has no answer yet.
     await competingLaunch;

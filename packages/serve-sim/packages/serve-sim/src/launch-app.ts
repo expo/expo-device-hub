@@ -8,6 +8,7 @@ import { assertResidentMetadataPresent } from "./capabilities/runtime/config";
 import { withLaunchStateLock } from "./capabilities/runtime/lock";
 import {
   preapproveUrlSchemeAsync,
+  startTarget,
   terminateForRelaunch,
   writeUrlSchemeApprovalAsync,
 } from "./app-launch-host";
@@ -15,6 +16,48 @@ import { simctl } from "./simctl";
 import { timeStartup } from "./startup-timing";
 import { checkResidentEgressBoot } from "./egress";
 import { readLaunchState, type SimulatorBootIdentity } from "./capabilities/runtime/state";
+
+/** Prepare a new app process while holding the device lock through stop and restart. */
+export async function relaunchAppWithPreparation<T>(
+  udid: string,
+  bundleId: string,
+  prepare: () => Promise<T>,
+  discardPreparation: (prepared: T) => Promise<void>,
+): Promise<T> {
+  return await withLaunchStateLock(udid, async () => {
+    const state = readLaunchState(udid) ?? { launchArgs: [], capabilities: {} };
+    await terminateForRelaunch(udid, bundleId);
+    let prepared: T;
+    try {
+      prepared = await prepare();
+    } catch (error) {
+      try {
+        await startTarget(udid, bundleId, state);
+      } catch (restartError) {
+        throw new AggregateError(
+          [error, restartError],
+          `Could not prepare the relaunch or restart ${bundleId}.`,
+        );
+      }
+      throw error;
+    }
+    try {
+      await startTarget(udid, bundleId, state);
+    } catch (error) {
+      // Remove preparation before another launch can pick it up.
+      try {
+        await discardPreparation(prepared);
+      } catch (discardError) {
+        throw new AggregateError(
+          [error, discardError],
+          `Could not restart ${bundleId} or discard its launch preparation.`,
+        );
+      }
+      throw error;
+    }
+    return prepared;
+  });
+}
 
 export async function launchAppAsync(
   udid: string,
