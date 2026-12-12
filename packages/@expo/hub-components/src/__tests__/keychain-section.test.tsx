@@ -150,6 +150,35 @@ test("lists the app's keys with a Delete button each", async () => {
   expect(s.text()).toContain("Deleted accessToken in com.example.app.");
 });
 
+test("uses the exact KeychainSwift prefix for list, set, and delete", async () => {
+  const { client, calls } = keychainClient({}, ["accessToken"]);
+  const s = await setup(client);
+  await s.choose("keychain-swift");
+  expect(calls.at(-1)?.options).toEqual({ format: "keychain-swift" });
+  await s.type("Keychain key prefix", " qa_ ");
+  expect(s.button("Delete")!.props.disabled).toBe(true);
+  await s.click("List keys");
+  const options = { format: "keychain-swift", keyPrefix: " qa_ " };
+  expect(calls.at(-1)).toEqual({ fn: "list", appId: APP, options });
+  expect(s.button("Delete")!.props.disabled).toBe(false);
+  await s.click("Delete");
+  expect(calls.find((call) => call.fn === "delete")).toEqual({
+    fn: "delete",
+    appId: APP,
+    arg: ["accessToken"],
+    options,
+  });
+  await s.type("Keychain key", "accessToken");
+  await s.type("Keychain value", "fixture");
+  await s.click("Set");
+  expect(calls.find((call) => call.fn === "set")).toEqual({
+    fn: "set",
+    appId: APP,
+    arg: { accessToken: "fixture" },
+    options: { ...options, relaunch: false },
+  });
+});
+
 test("sets one key, clears the form, and reads the keys again", async () => {
   const { client, calls } = keychainClient();
   const s = await setup(client);
