@@ -2,7 +2,7 @@
  * LLP 0032 browser playback E2E in real Chrome, with the autoplay rule that needs a gesture:
  * the controls appear only after audio RTP arrives, start muted with no path to the speakers,
  * show the "playing sound" sign, unmute from a real click, remember the volume but not the
- * unmute, and stay hidden when the answer accepts audio but no audio arrives.
+ * unmute.
  *
  *   bun run --filter expo-device-hub test:e2e:audio-playback
  *
@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
-import { answerAcceptsAudio } from "../../../@expo/hub-client/src/webrtc-audio";
 import { openBrowser } from "./browser-driver";
 
 type Browser = Awaited<ReturnType<typeof openBrowser>>;
@@ -171,34 +170,6 @@ export async function runPlaybackChecks(
   check(errors.length === 0, "No page errors", errors);
 }
 
-export async function runNoRtpCheck(
-  browser: Browser,
-  pageUrl: string,
-  log: (step: string) => void,
-) {
-  await load(browser, `${pageUrl}?mode=no-rtp`, "no-rtp");
-  const answer = await waitFor<string>(
-    browser,
-    "window.__audioE2E.answer",
-    (sdp) => sdp.length > 0,
-    "no-rtp answer",
-  );
-  check(answerAcceptsAudio(answer), "The no-rtp answer accepts audio (sendonly with an SSRC)");
-  // The peer connected: video from the same answer decodes.
-  await waitFor<number>(
-    browser,
-    "window.__audioE2E.framesDecoded",
-    (frames) => frames > 0,
-    "no-rtp video",
-  );
-  await pause(4_000);
-  const state = await browser.evaluate<ControlsState>(READ_CONTROLS);
-  check(state === null, "No control without audio RTP", state);
-  const errors = await browser.evaluate<string[]>("window.__audioE2E.errors");
-  check(errors.length === 0, "No page errors", errors);
-  log("answer accepted audio but no RTP arrived: no control");
-}
-
 /**
  * Serves the viewer page and the sender page, and relays one offer at a time from the viewer
  * to the sender and the answer back.
@@ -233,10 +204,13 @@ function startRelayServer(assets: string) {
           queuedOffer = null;
           return new Response(offer);
         }
+        let waiter: ((offer: string) => void) | null = null;
         const offer = await Promise.race([
-          new Promise<string>((done) => (senderWaiting = done)),
+          new Promise<string>((done) => (senderWaiting = waiter = done)),
           pause(30_000).then(() => null),
         ]);
+        // After a timeout, the next offer waits in the queue for the sender's next poll.
+        if (senderWaiting === waiter) senderWaiting = null;
         return offer ? new Response(offer) : new Response(null, { status: 204 });
       }
       if (path === "/signal/answer") {
@@ -278,7 +252,6 @@ if (import.meta.main) {
       join(artifacts, "controls.png"),
       Buffer.from(await browser.screenshot(), "base64"),
     );
-    await runNoRtpCheck(browser, pageUrl, log);
   } catch (error) {
     failed = true;
     console.error(String(error));

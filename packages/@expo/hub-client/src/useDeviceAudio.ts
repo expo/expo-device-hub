@@ -73,8 +73,8 @@ interface TrackState {
 /** Runs a browser media call; `onFailure` runs if it throws or its promise rejects. */
 function attempt(run: () => unknown, onFailure: () => void): void {
   try {
-    const result = run();
-    if (result instanceof Promise) result.catch(onFailure);
+    const result = run() as PromiseLike<unknown> | undefined;
+    if (typeof result?.then === "function") result.then(undefined, onFailure);
   } catch {
     onFailure();
   }
@@ -206,24 +206,12 @@ function teardownPipeline(pipeline: Pipeline | null): void {
 }
 
 /** Root-mean-square level of the analyser's current samples, 0 when it cannot be read. */
-function readLevel(
-  analyser: AnalyserNode,
-  floats: Float32Array<ArrayBuffer>,
-  bytes: Uint8Array<ArrayBuffer>,
-) {
+function readLevel(analyser: AnalyserNode, samples: Float32Array<ArrayBuffer>) {
   try {
+    analyser.getFloatTimeDomainData(samples);
     let sum = 0;
-    if (typeof analyser.getFloatTimeDomainData === "function") {
-      analyser.getFloatTimeDomainData(floats);
-      for (const sample of floats) sum += sample * sample;
-      return Math.sqrt(sum / floats.length);
-    }
-    analyser.getByteTimeDomainData(bytes);
-    for (const byte of bytes) {
-      const sample = (byte - 128) / 128;
-      sum += sample * sample;
-    }
-    return Math.sqrt(sum / bytes.length);
+    for (const sample of samples) sum += sample * sample;
+    return Math.sqrt(sum / samples.length);
   } catch {
     return 0;
   }
@@ -256,6 +244,8 @@ export function useDeviceAudio(
   const liveTrack = track && track.readyState !== "ended" && track !== endedTrack ? track : null;
   const [volume, setVolumeState] = useState(() => readStoredAudioVolume(options.storage));
   const [state, setState] = useState<TrackState>(INITIAL_TRACK_STATE);
+  // A new pipeline (for example, Web Audio made in an unmute click) needs the effects again.
+  const [pipelineVersion, setPipelineVersion] = useState(0);
 
   // State belongs to one track. A new track reads as muted in the same render it appears.
   const current = liveTrack !== null && state.track === liveTrack;
@@ -268,6 +258,7 @@ export function useDeviceAudio(
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
   const pipelineRef = useRef<Pipeline | null>(null);
+  const toggleCountRef = useRef(0);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -295,6 +286,7 @@ export function useDeviceAudio(
     teardownPipeline(existing);
     const created = createPipeline(forTrack, optionsRef.current, needWebAudio);
     pipelineRef.current = created;
+    setPipelineVersion((version) => version + 1);
     return created;
   }, []);
 
@@ -330,8 +322,7 @@ export function useDeviceAudio(
     if (!liveTrack || !webAudio) return;
     const { ctx, analyser } = webAudio;
     const { sink } = pipeline!;
-    const floats = new Float32Array(new ArrayBuffer(ANALYSER_FFT_SIZE * 4));
-    const bytes = new Uint8Array(new ArrayBuffer(ANALYSER_FFT_SIZE));
+    const samples = new Float32Array(new ArrayBuffer(ANALYSER_FFT_SIZE * 4));
     let lastSoundAt = -Infinity;
     let reported = false;
     let disposed = false;
@@ -371,7 +362,7 @@ export function useDeviceAudio(
         return;
       }
       const now = Date.now();
-      if (readLevel(analyser, floats, bytes) >= SOUND_RMS_THRESHOLD) {
+      if (readLevel(analyser, samples) >= SOUND_RMS_THRESHOLD) {
         lastSoundAt = now;
         report(true);
       } else if (now - lastSoundAt >= SOUND_HOLD_MS) {
@@ -388,21 +379,31 @@ export function useDeviceAudio(
       clearInterval(interval);
       ctx.removeEventListener?.("statechange", sample);
     };
-  }, [liveTrack, muted, patch]);
+  }, [liveTrack, muted, patch, pipelineVersion]);
 
   const toggleMute = useCallback(() => {
     if (!liveTrack) return;
+    const toggle = ++toggleCountRef.current;
     const nextMuted = !mutedRef.current;
     // Unmuting is a gesture: a context made now, or resumed now, may play.
     const pipeline = ensurePipeline(liveTrack, !nextMuted);
     const { webAudio, sink } = pipeline;
-    // If the browser refuses playback, show muted again instead of a silent "unmuted".
-    const refused = () => {
-      if (pipelineRef.current !== pipeline || mutedRef.current) return;
-      silence(pipeline);
-      mutedRef.current = true;
-      patch(liveTrack, { muted: true, playingSound: false });
+    const setMuted = (value: boolean) => {
+      mutedRef.current = value;
+      patch(liveTrack, {
+        muted: value,
+        playingSound: false,
+        volumeSupported: pipeline.volumeSupported,
+      });
     };
+    // If the browser refuses playback, show muted again instead of a silent "unmuted". Only
+    // for this click: a later click owns the state.
+    const refused = () => {
+      if (toggleCountRef.current !== toggle || pipelineRef.current !== pipeline) return;
+      silence(pipeline);
+      setMuted(true);
+    };
+    setMuted(nextMuted);
     if (nextMuted) {
       silence(pipeline);
     } else if (webAudio) {
@@ -410,24 +411,36 @@ export function useDeviceAudio(
       if (sink) ignoreErrors(() => sink.play?.());
       gain.gain.value = volumeRef.current;
       if (!webAudio.audible) {
-        ignoreErrors(() => {
+        attempt(() => {
           gain.connect(ctx.destination);
           webAudio.audible = true;
-        });
+        }, refused);
       }
       attempt(() => ctx.resume?.(), refused);
     } else if (sink) {
       ignoreErrors(() => (sink.volume = volumeRef.current));
       sink.muted = false;
       attempt(() => sink.play?.(), refused);
+    } else {
+      refused();
     }
-    mutedRef.current = nextMuted;
-    patch(liveTrack, {
-      muted: nextMuted,
-      playingSound: false,
-      volumeSupported: pipeline.volumeSupported,
-    });
   }, [liveTrack, ensurePipeline, patch]);
+
+  // iOS stops a running context for a call or in the background. Show muted then, so the
+  // control is true and one click plays again.
+  useEffect(() => {
+    const pipeline = pipelineRef.current;
+    const webAudio =
+      liveTrack && !muted && pipeline?.track === liveTrack ? pipeline.webAudio : null;
+    if (!webAudio) return;
+    const { ctx } = webAudio;
+    const onStateChange = () => {
+      const state: string = ctx.state;
+      if ((state === "suspended" || state === "interrupted") && !mutedRef.current) toggleMute();
+    };
+    ctx.addEventListener?.("statechange", onStateChange);
+    return () => ctx.removeEventListener?.("statechange", onStateChange);
+  }, [liveTrack, muted, pipelineVersion, toggleMute]);
 
   const setVolume = useCallback((next: number) => {
     const clamped = clampAudioVolume(next);

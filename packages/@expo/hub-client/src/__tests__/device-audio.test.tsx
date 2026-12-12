@@ -62,9 +62,11 @@ function createFakeAudio(initialState: AudioContextState = "running") {
     disconnected: { source: false, analyser: false },
     gain: { value: 0, connectedToSpeakers: false },
     level: 0,
-    byteAnalyserOnly: false,
     webAudio: true,
-    resumeRejects: false,
+    /** How the next unmute fails, if it does. */
+    failure: null as "rejects" | "throws" | "cannot connect" | null,
+    /** The promise the next resume() returns, to settle it from the test. */
+    nextResume: null as Promise<void> | null,
     elementsCreated: 0,
     element: element as AudioElementLike & typeof element,
     /** Changes the newest context's state, as a browser does on an interruption. */
@@ -91,26 +93,31 @@ function createFakeAudio(initialState: AudioContextState = "running") {
       createAnalyser: () => ({
         fftSize: 256,
         disconnect: () => void (audio.disconnected.analyser = true),
-        getFloatTimeDomainData: audio.byteAnalyserOnly
-          ? undefined
-          : (samples: Float32Array) => samples.fill(audio.level),
-        getByteTimeDomainData: (samples: Uint8Array) =>
-          samples.fill(Math.round(128 + audio.level * 127)),
+        getFloatTimeDomainData: (samples: Float32Array) => samples.fill(audio.level),
       }),
       createGain: () => ({
         gain: audio.gain,
         connect: (target: unknown) => {
+          if (target === destination && audio.failure === "cannot connect") throw new Error("No");
           if (target === destination) audio.gain.connectedToSpeakers = true;
         },
         disconnect: (target?: unknown) => {
           if (!target || target === destination) audio.gain.connectedToSpeakers = false;
         },
       }),
-      resume: async () => {
+      resume: () => {
         audio.resumeCalls++;
-        if (audio.resumeRejects) throw new Error("NotAllowedError");
-        context.state = audio.state = "running";
-        for (const listener of stateListeners) listener();
+        if (audio.failure === "throws") throw new Error("InvalidStateError");
+        const pending = audio.nextResume;
+        audio.nextResume = null;
+        return (
+          pending ??
+          (async () => {
+            if (audio.failure === "rejects") throw new Error("NotAllowedError");
+            context.state = audio.state = "running";
+            for (const listener of stateListeners) listener();
+          })()
+        );
       },
       close: async () => {
         audio.closeCalls++;
@@ -332,15 +339,55 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.gain.connectedToSpeakers).toBe(true);
   });
 
-  test("if the browser refuses to resume audio in the click, it shows muted again", async () => {
+  test.each(["rejects", "throws", "cannot connect"] as const)(
+    "if the unmute click %s, it shows muted again",
+    async (failure) => {
+      stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.failure = failure;
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      expect(h.state.muted).toBe(true);
+      expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    },
+  );
+
+  test("a refusal from an earlier click does not mute a later unmute", async () => {
     stubPage();
     const fake = createFakeAudio("suspended");
-    fake.audio.resumeRejects = true;
+    let rejectFirst!: (error: Error) => void;
+    fake.audio.nextResume = new Promise<void>((_, reject) => (rejectFirst = reject));
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    for (let click = 0; click < 3; click++) await act(async () => h.state.toggleMute());
+    await act(async () => rejectFirst(new Error("AbortError")));
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+  });
+
+  test("an interruption while unmuted shows muted, with no path to the speakers", async () => {
+    stubPage();
+    const fake = createFakeAudio();
     const h = await mountAudio(fake, memoryStorage(), newTrack());
     await act(async () => h.state.toggleMute());
-    expect(fake.audio.resumeCalls).toBe(1);
+    await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
     expect(h.state.muted).toBe(true);
-    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+  });
+
+  test("Web Audio made in a refused unmute still drives the playing sign", async () => {
+    const page = stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio("suspended");
+    fake.audio.webAudio = false;
+    fake.audio.level = 0.5;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    Object.assign(fake.audio, { webAudio: true, failure: "rejects" });
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(true);
+    fake.audio.failure = null;
+    await act(async () => page.fire("click"));
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
   });
 
   test("an ended track hides the controls and closes the graph", async () => {
@@ -371,7 +418,6 @@ describe("useDeviceAudio", () => {
     stubGlobal("clearInterval", () => {});
     const fake = createFakeAudio("suspended");
     fake.audio.level = 0.5;
-    fake.audio.byteAnalyserOnly = true;
     const h = await mountAudio(fake, memoryStorage(), newTrack());
     expect(h.state.playingSound).toBe(false);
     expect(page.count("pointerdown")).toBe(1);
