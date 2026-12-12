@@ -222,6 +222,38 @@ describe("useWebRtcStream audio negotiation", () => {
     expect(audio.listenerCount("ended")).toBe(0);
   });
 
+  test("a stream shared by video and audio gives the video element the video track only", async () => {
+    const h = await mountStream(SENDS_AUDIO_SDP);
+    class TestMediaStream {
+      constructor(readonly tracks: FakeTrack[]) {}
+      getAudioTracks = () => this.tracks.filter((track) => track.kind === "audio");
+    }
+    stubGlobal("MediaStream", TestMediaStream);
+    const video = new FakeTrack("video", false);
+    const audio = new FakeTrack("audio", false);
+    const shared = new TestMediaStream([video, audio]);
+    await act(async () => h.peer.emitTrack(video, shared));
+    await act(async () => h.peer.emitTrack(audio, shared));
+    const stream = h.state.stream as unknown as TestMediaStream;
+    expect(stream).not.toBe(shared);
+    expect(stream.tracks).toEqual([video]);
+    expect(h.state.audioTrack).toBe(asTrack(audio));
+  });
+
+  test("an audio track from a peer closed for a retry is ignored", async () => {
+    const h = await mountStream(SENDS_AUDIO_SDP);
+    const peer = h.peer;
+    const video = new FakeTrack("video", false) as FakeTrack & { onended?: () => void };
+    await act(async () => peer.emitTrack(video));
+    // The video track ends: the peer closes and a retry waits, while the effect still runs.
+    await act(async () => video.onended?.());
+    expect(peer.closeCount).toBe(1);
+    const audio = new FakeTrack("audio", false);
+    await act(async () => peer.emitTrack(audio));
+    expect(audio.listenerCount("ended")).toBe(0);
+    expect(h.state.audioTrack).toBeNull();
+  });
+
   test("a track that arrives already unmuted shows at once", async () => {
     const h = await mountStream(SENDS_AUDIO_SDP);
     const audio = new FakeTrack("audio", false);

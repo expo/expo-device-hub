@@ -87,3 +87,14 @@ export function watchAudioTrack(
   else reveal();
   return stop;
 }
+
+/**
+ * The stream for the video element. A server may put its audio track in the same stream as
+ * the video (one `a=msid`); the browser adds both tracks before `ontrack` fires. Then a
+ * stream with the video track only keeps device audio out of the video element.
+ */
+export function videoOnlyStream(event: Pick<RTCTrackEvent, "streams" | "track">): MediaStream {
+  const stream = event.streams[0];
+  if (stream && !stream.getAudioTracks?.().length) return stream;
+  return new MediaStream([event.track]);
+}
