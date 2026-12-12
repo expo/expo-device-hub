@@ -98,6 +98,7 @@ import { debugCli, debugHelper, debugState } from "./debug";
 import type { EventLogEntry } from "./event-log";
 import { formatEventLogLine } from "./event-log-format";
 import { parseIceUrlList, streamHelperArgs, streamSettingsEqual } from "./stream-runtime-args";
+import { AUDIO_OUTPUT_ENV } from "./audio-output/config";
 import {
   MAX_MJPEG_STREAM_FPS,
   MAX_VIDEO_STREAM_FPS,
@@ -1885,6 +1886,10 @@ program
   )
   .option("--transport <http|webrtc>", "Stream transport", "http")
   .option(
+    "--no-audio-output",
+    `Do not send device audio to WebRTC viewers. Same as ${AUDIO_OUTPUT_ENV}=0.`,
+  )
+  .option(
     "--install-app-path <path>",
     "Install this .app after boot, before any requested app launch.",
   )
@@ -2033,6 +2038,8 @@ Examples:
       console.log("resident-egress-v1");
       return;
     }
+    // Device sessions read it, and a detached server inherits it.
+    if (opts.audioOutput === false) process.env[AUDIO_OUTPUT_ENV] = "0";
     if (opts.singleDevice !== undefined) {
       try {
         const policy = new SingleDevicePolicy(opts.singleDevice);
@@ -2092,6 +2099,7 @@ Examples:
             : []),
           "debugStream",
           "allowAnyHostWhenInsecure",
+          "audioOutput",
         ].filter((name) => program.getOptionValueSource(name) === "cli");
         if (unsupported.length)
           throw new Error(

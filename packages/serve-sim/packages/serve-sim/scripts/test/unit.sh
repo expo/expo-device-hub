@@ -22,6 +22,9 @@ export TMPDIR="$STATE_DIR/tmp"
 # The capture CA normally lives in the user's Application Support folder; tests keep their own.
 export SERVE_SIM_CAPTURE_CA_DIR="$STATE_DIR/capture-ca"
 export PATH="$HERE/shims:$PATH"
+# No unit test may start the audio tap helper: the real one asks for macOS capture permission.
+# Suites that test audio output pass their own config.
+export SERVE_SIM_AUDIO_OUTPUT=0
 # Values left exported from an e2e run must not turn skips into failures here.
 unset SERVE_SIM_E2E_REQUIRED SERVE_SIM_TEST_UDID SERVE_SIM_DUO_E2E_DEVICE SERVE_SIM_DUO_REBOOT_E2E SERVE_SIM_HID_OWNERSHIP_E2E
 

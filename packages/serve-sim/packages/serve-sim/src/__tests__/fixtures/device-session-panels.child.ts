@@ -243,7 +243,11 @@ test("keeps WebRTC captures alive after SDP, shares sessions, and closes each pa
   const cover = captures.find((capture) => capture.screenId === 1)!;
   expect(inner.stopped).toBe(false);
   expect(inner.sessions).toEqual(new Set([firstId, secondId]));
-  expect(await (await request("panel/3/webrtc/stats"))!.json()).toEqual({ sessions: 2 });
+  // Audio output is per simulator, so a panel reports it too. The unit runner turns it off.
+  expect(await (await request("panel/3/webrtc/stats"))!.json()).toEqual({
+    sessions: 2,
+    audio: { state: "off", reason: "disabled", peers: 0, droppedChunks: 0, sender: null },
+  });
   expect((await request("panel/3/webrtc/close", json({ sessionId: firstId })))!.status).toBe(204);
   expect(inner.stopped).toBe(false);
   expect((await request("panel/3/webrtc/close", json({ sessionId: secondId })))!.status).toBe(204);
