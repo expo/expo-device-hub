@@ -1,3 +1,5 @@
+import { answerAcceptsAudio } from "@expo/hub-client";
+
 import type { InputMode, WireEvent } from "./proxy";
 
 declare global {
@@ -260,6 +262,12 @@ export async function runScenarios(mountDashboard: () => void, bootstrapKey = ""
       const audioAt = offer.indexOf("m=audio");
       assert(videoAt >= 0 && audioAt > videoAt, "WebRTC offer places m=video before m=audio");
       assert(video()?.muted === true, "Video element stays muted");
+      if (!answerAcceptsAudio(peer.remoteDescription?.sdp)) {
+        assert(
+          document.querySelector('[data-testid="device-audio-controls"]') === null,
+          "No audio control while serve-sim sends no audio",
+        );
+      }
     });
     await check("Visibility handler resumes paused video on the same peer", async () => {
       const element = video();

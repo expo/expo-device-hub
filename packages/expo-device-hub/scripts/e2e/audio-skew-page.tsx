@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 
+import { AudioControls } from "../../../@expo/hub-client/src/AudioControls";
+import { useDeviceAudio } from "../../../@expo/hub-client/src/useDeviceAudio";
 import { useWebRtcStream } from "../../../@expo/hub-client/src/useWebRtcStream";
 import { answerAcceptsAudio } from "../../../@expo/hub-client/src/webrtc-audio";
 
@@ -12,6 +14,7 @@ const android = params.get("platform") === "android";
 const peers: RTCPeerConnection[] = [];
 const errors: string[] = [];
 let audioTrackShown = false;
+let controlShown = false;
 
 const NativePeer = window.RTCPeerConnection;
 window.RTCPeerConnection = class extends NativePeer {
@@ -35,6 +38,8 @@ function Harness() {
     raiseH264Level: !android,
   });
   if (audioTrack) audioTrackShown = true;
+  const audio = useDeviceAudio(audioTrack);
+  if (audio.available) controlShown = true;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   useEffect(() => {
     const element = videoRef.current;
@@ -44,7 +49,12 @@ function Harness() {
     const handle = element.requestVideoFrameCallback(() => markFrameDecoded());
     return () => element.cancelVideoFrameCallback(handle);
   }, [stream, markFrameDecoded]);
-  return <video ref={videoRef} autoPlay muted playsInline />;
+  return (
+    <div style={{ position: "relative" }}>
+      <video ref={videoRef} autoPlay muted playsInline />
+      <AudioControls audio={audio} />
+    </div>
+  );
 }
 
 async function inboundStats(peer: RTCPeerConnection) {
@@ -84,6 +94,8 @@ async function measure() {
     audioPackets: stats.audioPackets,
     audioReceiverMuted: audioReceiver?.track.muted ?? null,
     audioTrackShown,
+    controlShown:
+      controlShown || document.querySelector('[data-testid="device-audio-controls"]') !== null,
     videoMuted: video?.muted ?? null,
     videoWidth: video?.videoWidth ?? 0,
     errors,

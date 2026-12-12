@@ -1,0 +1,122 @@
+import { afterEach, expect, test } from "bun:test";
+import { DeviceScreen, type DeviceClient } from "@expo/hub-client";
+import { type DeviceModelScreenProps } from "@expo/hub-client/models";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+
+import { PhoneFrame } from "../dashboard/PhoneFrame";
+import { type Device } from "../dashboard/data";
+import { createGlobalStubs } from "./test-globals";
+
+const { stubGlobal, restoreGlobals } = createGlobalStubs();
+let renderer: ReactTestRenderer | undefined;
+afterEach(async () => {
+  await act(async () => renderer?.unmount());
+  renderer = undefined;
+  restoreGlobals();
+});
+
+const FakeModelScreen = ({ showAudioControls }: DeviceModelScreenProps) => (
+  <div data-testid="fake-model-screen" data-show-audio={String(showAudioControls)} />
+);
+
+function stubPage(innerWidth: number) {
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    innerWidth,
+    innerHeight: 900,
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  });
+  stubGlobal("document", {
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+    // No Web Audio here: the hook plays through this element.
+    createElement: () => ({ muted: true, volume: 1, srcObject: null, play: async () => {} }),
+  });
+}
+
+const device = {
+  id: "phone-1",
+  name: "iPhone 18 Pro",
+  platform: "ios",
+  deviceModel: "ios:iphone-18-pro",
+} as Device;
+const client = {
+  platform: "ios",
+  status: "streaming",
+  framePresented: true,
+  screen: { width: 1206, height: 2622 },
+  videoKind: "video",
+  audioTrack: {
+    kind: "audio",
+    readyState: "live",
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as MediaStreamTrack,
+  capabilities: { clipboard: false, fold: false },
+  attachVideo() {},
+  sendTouch() {},
+  sendScroll() {},
+  cancelInput() {},
+  sendKey() {},
+} as unknown as DeviceClient;
+
+const byId = (id: string) => renderer!.root.findAllByProps({ "data-testid": id });
+const controlsInsideScreen = () =>
+  byId("device-screen-clip")[0]!.findAllByProps({ "data-testid": "device-audio-controls" });
+
+function render(nextClient: DeviceClient, mode: "2d" | "3d") {
+  const element = (
+    <PhoneFrame
+      device={device}
+      client={nextClient}
+      DeviceScreen={DeviceScreen}
+      DeviceModelScreen={FakeModelScreen}
+      deviceModelAssets={{ "ios:iphone-18-pro": "https://hub.test/phone.glb" }}
+      foldPreview={{ mode }}
+      displayScreen={(screen) => screen ?? null}
+    />
+  );
+  return act(async () => {
+    if (renderer) renderer.update(element);
+    else renderer = create(element);
+  });
+}
+
+test("PhoneFrame shows one control below the frame and keeps unmute across 2D and 3D", async () => {
+  stubPage(1280);
+  await render(client, "2d");
+  expect(byId("device-audio-controls")).toHaveLength(1);
+  expect(byId("device-audio-controls")[0]!.props["data-audio-placement"]).toBe("below-frame");
+  expect(controlsInsideScreen()).toHaveLength(0);
+
+  await act(async () => byId("device-audio-mute-button")[0]!.props.onClick());
+  expect(byId("device-audio-controls")[0]!.props["data-audio-muted"]).toBe("false");
+
+  // The 3D view does not add its own control, and the frame keeps playing.
+  await render({ ...client, framePresented: false }, "3d");
+  expect(byId("fake-model-screen")[0]!.props["data-show-audio"]).toBe("false");
+  expect(byId("device-audio-controls")).toHaveLength(1);
+  expect(byId("device-audio-controls")[0]!.props["data-audio-muted"]).toBe("false");
+  expect(controlsInsideScreen()).toHaveLength(0);
+});
+
+test("PhoneFrame puts the control in the screen corner on a phone-sized page", async () => {
+  stubPage(400);
+  await render(client, "2d");
+  expect(byId("device-audio-controls")[0]!.props["data-audio-placement"]).toBe("overlay");
+});
+
+test("PhoneFrame shows no control for MJPEG, H.264, or an idle client", async () => {
+  stubPage(1280);
+  for (const next of [
+    { ...client, videoKind: "img" },
+    { ...client, videoKind: "canvas" },
+    { ...client, status: "idle" },
+  ] as DeviceClient[]) {
+    await render(next, "2d");
+    expect(byId("device-audio-controls")).toHaveLength(0);
+  }
+});

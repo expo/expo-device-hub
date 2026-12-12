@@ -1,14 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { useDeviceAudio } from "../../../@expo/hub-client/src/useDeviceAudio";
+import { DeviceScreen } from "../../../@expo/hub-client/src/DeviceScreen";
+import { type DeviceScreenClient } from "../../../@expo/hub-client/src/types";
+import { NOOP_DEVICE_CLIENT } from "../../../@expo/hub-client/src/useNoopDeviceClient";
 import { useWebRtcStream } from "../../../@expo/hub-client/src/useWebRtcStream";
 
 /**
- * The real useWebRtcStream and useDeviceAudio in a browser, with a bare mute button and slider
- * that carry the test ids of the Hub's audio controls.
+ * The real useWebRtcStream, DeviceScreen, useDeviceAudio and AudioControls in a browser.
  * A sender tab on another origin stands in for a server that sends a tone and canvas video;
  * it captures media, which would let its own origin autoplay, so it must not be the viewer.
+ * `?mode=no-rtp` answers audio `sendonly` with an SSRC but sends no audio, as a server that
+ * accepted audio but cannot capture.
  */
 const mode = new URLSearchParams(location.search).get("mode") ?? "tone";
 
@@ -19,6 +22,8 @@ declare global {
       loadId: string;
       mode: string;
       framesDecoded: number;
+      /** Touches sent to the device: a click on the audio controls must send none. */
+      touches: number;
       speakerConnections: number;
       speakerDisconnections: number;
       gains: GainNode[];
@@ -33,6 +38,7 @@ const probe: Window["__audioE2E"] = {
   loadId: crypto.randomUUID(),
   mode,
   framesDecoded: 0,
+  touches: 0,
   speakerConnections: 0,
   speakerDisconnections: 0,
   gains: [],
@@ -101,14 +107,14 @@ async function runSender() {
   for (;;) {
     const next = await fetch("/signal/next");
     if (next.status !== 200) continue;
-    const { sdp } = (await next.json()) as { sdp: string };
+    const { sdp, mode: offerMode } = (await next.json()) as { sdp: string; mode: string };
     const sender = new RTCPeerConnection();
     await sender.setRemoteDescription({ type: "offer", sdp });
     const tracks = await senderTracks();
     for (const transceiver of sender.getTransceivers()) {
       const kind = transceiver.receiver.track.kind;
       transceiver.direction = "sendonly";
-      const track = kind === "video" ? tracks.video : tracks.audio;
+      const track = kind === "video" ? tracks.video : offerMode === "no-rtp" ? null : tracks.audio;
       await transceiver.sender.replaceTrack(track);
     }
     await sender.setLocalDescription(await sender.createAnswer());
@@ -150,41 +156,33 @@ function Harness() {
     sendIceServersInOffer: false,
     fetchImpl: relayFetch,
   });
-  const audio = useDeviceAudio(audioTrack);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const attachVideo = useCallback(
+    (element: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement | null) =>
+      setVideo(element instanceof HTMLVideoElement ? element : null),
+    [],
+  );
   useEffect(() => {
-    const element = videoRef.current;
-    if (!element || !stream) return;
-    element.srcObject = stream;
-    const handle = element.requestVideoFrameCallback(() => {
+    if (!video || !stream) return;
+    video.srcObject = stream;
+    const handle = video.requestVideoFrameCallback(() => {
       probe.framesDecoded++;
       markFrameDecoded();
     });
-    return () => element.cancelVideoFrameCallback(handle);
-  }, [stream, markFrameDecoded]);
+    return () => video.cancelVideoFrameCallback(handle);
+  }, [video, stream, markFrameDecoded]);
+  const client: DeviceScreenClient = {
+    ...NOOP_DEVICE_CLIENT,
+    status: "streaming",
+    framePresented: true,
+    videoKind: "video",
+    attachVideo,
+    audioTrack,
+    sendTouch: () => void probe.touches++,
+  };
   return (
     <div style={{ position: "relative", width: 360, height: 720 }}>
-      <video ref={videoRef} autoPlay muted playsInline width={360} height={720} />
-      {audio.available && (
-        <div
-          data-testid="device-audio-controls"
-          data-audio-muted={String(audio.muted)}
-          data-audio-playing={String(audio.muted && audio.playingSound)}
-        >
-          <button type="button" data-testid="device-audio-mute-button" onClick={audio.toggleMute}>
-            {audio.muted ? "Unmute" : "Mute"}
-          </button>
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={audio.volume}
-            data-testid="device-audio-volume-slider"
-            onChange={(event) => audio.setVolume(Number(event.target.value))}
-          />
-        </div>
-      )}
+      <DeviceScreen client={client} />
     </div>
   );
 }
