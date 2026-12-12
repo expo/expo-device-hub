@@ -335,9 +335,9 @@ describe("EmulatorAudioCapture", () => {
     const { clock, encoders, capture } = setup();
     capture.subscribe(() => {});
     encoders.last.accept = false;
-    // A 600 ms stall: the one late tick tries 30 frames at the same moment.
+    // A 600 ms stall: the one late tick (after its one-turn wait) tries 30 frames at once.
     clock.jump(600);
-    await clock.advance(0);
+    await clock.advance(1);
     encoders.last.accept = true;
     await clock.advance(20);
     expect(encoders.instances).toHaveLength(1);
@@ -367,7 +367,7 @@ describe("EmulatorAudioCapture", () => {
       const { clock, streams, encoders, capture } = setup();
       capture.subscribe(() => {});
       clock.jump(5_000);
-      if (tickFirst) await clock.advance(0);
+      if (tickFirst) await clock.advance(1);
       const before = encoders.last.frames.length;
       // 4.2 s of PCM that queued during the stall arrives at once.
       streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 210) });
@@ -398,24 +398,92 @@ describe("EmulatorAudioCapture", () => {
 
   test("a listener that stops and starts capture during a packet leaves one clock", async () => {
     const { clock, encoders, capture } = setup();
-    let restarted = false;
-    let unsubscribe = () => {};
-    const listener = () => {
-      if (restarted) return;
-      restarted = true;
+    const second: number[] = [];
+    let first = true;
+    let unsubscribe = capture.subscribe(() => {
+      if (!first) return;
+      first = false;
       unsubscribe();
-      unsubscribe = capture.subscribe(listener);
-    };
-    unsubscribe = capture.subscribe(listener);
+      unsubscribe = capture.subscribe((packet) => second.push(packet[0]!));
+    });
     await clock.advance(20);
-    expect(restarted).toBe(true);
     expect(encoders.instances).toHaveLength(2);
+    // The stopped encoder's packet does not reach the new subscription.
+    expect(second).toEqual([]);
     // One tick timer only, and none after the last listener goes.
     expect(clock.pending).toBe(1);
     await clock.advance(200);
     expect(encoders.last.frames).toHaveLength(10);
+    expect(second).toHaveLength(10);
     unsubscribe();
     expect(clock.pending).toBe(0);
+  });
+
+  test("a listener added during a packet gets the next packet, not that one", async () => {
+    const { clock, capture } = setup();
+    const late: number[] = [];
+    let added = false;
+    capture.subscribe(() => {
+      if (added) return;
+      added = true;
+      capture.subscribe((packet) => late.push(packet[0]!));
+    });
+    await clock.advance(20);
+    expect(late).toEqual([]);
+    await clock.advance(20);
+    expect(late).toHaveLength(1);
+    capture.close();
+  });
+
+  test("a blocked event loop is not taken for an idle emulator", async () => {
+    const { clock, streams, encoders, capture } = setup();
+    capture.subscribe(() => {});
+    // 10 ms packets, as the emulator sends them: half a frame stays queued after each odd one.
+    let byte = 1;
+    const send = () => streams.last.send({ audio: pcm(byte++, OPUS_FRAME_BYTES / 2) });
+    send();
+    await clock.advance(10);
+    send();
+    await clock.advance(10);
+    send();
+    const before = encoders.last.frames.length;
+    const silent = capture.snapshot().silentFrames;
+    // The event loop blocks for 80 ms. The late tick runs before the PCM that waited.
+    clock.jump(80);
+    await clock.advance(0);
+    for (let step = 0; step < 8; step++) send();
+    await clock.advance(1);
+    const frames = encoders.last.frames.slice(before).map((frame) => [frame[0], frame.at(-1)]);
+    // No silence, and the queued half frame joins the next packet.
+    expect(capture.snapshot().silentFrames).toBe(silent);
+    expect(frames).toEqual([
+      [3, 4],
+      [5, 6],
+      [7, 8],
+      [9, 10],
+    ]);
+  });
+
+  test("a blocked event loop is not taken for a stuck encoder", async () => {
+    for (const pcmFirst of [false, true]) {
+      const { clock, streams, encoders, capture } = setup();
+      capture.subscribe(() => {});
+      await clock.advance(20);
+      // ffmpeg's input pipe is full: one frame is refused at 40 ms.
+      encoders.last.accept = false;
+      await clock.advance(20);
+      expect(capture.snapshot().encoderDroppedFrames).toBe(1);
+      // The event loop blocks for 520 ms while ffmpeg drains. Its `drain` waits behind the
+      // late tick (or behind PCM that came in first).
+      clock.jump(520);
+      if (pcmFirst) streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+      await clock.advance(0);
+      encoders.last.accept = true;
+      await clock.advance(1);
+      expect(encoders.instances).toHaveLength(1);
+      expect(capture.snapshot().lastError).toBeNull();
+      capture.close();
+    }
   });
 
   test("an empty packet does not keep capture out of its idle state", async () => {
@@ -537,12 +605,12 @@ describe("EmulatorAudioCapture", () => {
     const { clock, encoders, capture } = setup();
     capture.subscribe(() => {});
     clock.jump(200);
-    await clock.advance(0);
+    await clock.advance(1);
     // The one late tick writes every frame of silence that came due during the stall.
     expect(encoders.last.frames).toHaveLength(10);
 
     clock.jump(5_000);
-    await clock.advance(0);
+    await clock.advance(1);
     // A stall above a second writes one frame and starts the clock again from now.
     expect(encoders.last.frames).toHaveLength(11);
     await clock.advance(20);
