@@ -128,6 +128,51 @@ describe("generic-password format", () => {
   });
 });
 
+describe("keychain-access format", () => {
+  test("stores the key as a string account in the service, the bundle ID by default", () => {
+    const set = (options: object) =>
+      keychainSetOperations("keychain-access", [["token", "v"]], {
+        bundleId: "com.example.app",
+        ...options,
+      });
+    expect(set({})).toEqual([
+      {
+        op: "set",
+        service: "com.example.app",
+        account: b64("token"),
+        data: b64("v"),
+        accessible: "afterFirstUnlock",
+      },
+    ]);
+    expect(set({ service: "auth" })[0]).toMatchObject({ service: "auth" });
+  });
+
+  test("lists only the string accounts in its service", () => {
+    const items = [
+      { service: "com.example.app", account: b64("a"), accountAsData: false },
+      { service: "com.example.app", account: b64("data"), accountAsData: true },
+      { service: "other", account: b64("b"), accountAsData: false },
+    ];
+    expect(keychainKeys("keychain-access", items, { bundleId: "com.example.app" })).toEqual(["a"]);
+    // A service given in its place hides the items in the bundle ID's service.
+    expect(
+      keychainKeys("keychain-access", items, { bundleId: "com.example.app", service: "other" }),
+    ).toEqual(["b"]);
+  });
+
+  test("delete removes the key's account in its service", () => {
+    expect(
+      keychainDeleteOperations("keychain-access", ["token"], { bundleId: "com.example.app" }),
+    ).toEqual([{ op: "delete", service: "com.example.app", account: b64("token") }]);
+  });
+
+  test("needs a service or the bundle ID", () => {
+    expect(() => keychainSetOperations("keychain-access", [["token", "v"]], {})).toThrow(
+      "The keychain-access format needs a service or the app's bundle ID.",
+    );
+  });
+});
+
 describe("react-native-keychain format", () => {
   test("set empties the key's service, then stores the username and password in it", () => {
     expect(
@@ -228,45 +273,54 @@ test("rejects an explicitly empty access group for set, delete, and list", async
 });
 
 test.each([
-  { format: "generic-password", services: ["auth"] },
-  { format: "expo-secure-store", services: ["auth:no-auth", "auth:auth", "auth"] },
-] as const)("scopes native listing to $format services", async ({ format, services }) => {
-  const accessGroup = "TEAM.group";
-  const run = spyOn(simKeychain, "runKeychainOperations").mockImplementation(
-    async (_udid, _bundleId, operations) => ({
-      applied: true,
-      results: operations.map((operation) => {
-        if (operation.op !== "list" || !operation.service) {
-          return { status: -50, error: "keychain list exceeds the answer size limit" };
-        }
-        return {
-          status: 0,
-          items: [
-            {
-              service: operation.service,
-              account: b64("token"),
-              accountAsData: format === "expo-secure-store",
-            },
-          ],
-        };
+  { format: "generic-password", service: "auth", services: ["auth"] },
+  {
+    format: "expo-secure-store",
+    service: "auth",
+    services: ["auth:no-auth", "auth:auth", "auth"],
+  },
+  { format: "keychain-access", service: "auth", services: ["auth"] },
+  { format: "keychain-access", service: undefined, services: ["com.example.app"] },
+] as const)(
+  "scopes native listing for $format with service $service",
+  async ({ format, service, services }) => {
+    const accessGroup = "TEAM.group";
+    const run = spyOn(simKeychain, "runKeychainOperations").mockImplementation(
+      async (_udid, _bundleId, operations) => ({
+        applied: true,
+        results: operations.map((operation) => {
+          if (operation.op !== "list" || !operation.service) {
+            return { status: -50, error: "keychain list exceeds the answer size limit" };
+          }
+          return {
+            status: 0,
+            items: [
+              {
+                service: operation.service,
+                account: b64("token"),
+                accountAsData: format === "expo-secure-store",
+              },
+            ],
+          };
+        }),
       }),
-    }),
-  );
-  try {
-    expect(
-      await listKeychainKeys({
-        udid: "device",
-        bundleId: "com.example.app",
-        format,
-        options: { service: "auth", accessGroup },
-      }),
-    ).toEqual(["token"]);
-    expect(run).toHaveBeenCalledWith(
-      "device",
-      "com.example.app",
-      services.map((service) => ({ op: "list", service, accessGroup })),
     );
-  } finally {
-    run.mockRestore();
-  }
-});
+    try {
+      expect(
+        await listKeychainKeys({
+          udid: "device",
+          bundleId: "com.example.app",
+          format,
+          options: { service, accessGroup },
+        }),
+      ).toEqual(["token"]);
+      expect(run).toHaveBeenCalledWith(
+        "device",
+        "com.example.app",
+        services.map((service) => ({ op: "list", service, accessGroup })),
+      );
+    } finally {
+      run.mockRestore();
+    }
+  },
+);
