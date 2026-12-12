@@ -2,4 +2,4 @@
 "@expo/serve-sim": patch
 ---
 
-Ship a native helper for writing Keychain items in iOS Simulator apps. Sessions started with `--require-token` need an explicit `--enable keychain`.
+Add an iOS Simulator Keychain helper that starts by default in local and token-gated sessions. Pass `--disable keychain` to turn it off.

@@ -42,7 +42,7 @@ afterAll(() => rmSync(bundleDir, { recursive: true, force: true }));
 test.each([
   "none",
   "token-default",
-  "token-opt-in",
+  "token-opt-out",
   "publish",
   "stop",
   "missing-loader",
@@ -131,7 +131,7 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
               "--port",
               String(port),
               ...(failureMode.startsWith("token-") ? ["--require-token"] : []),
-              ...(failureMode === "token-opt-in" ? ["--enable", "keychain"] : []),
+              ...(failureMode === "token-opt-out" ? ["--disable", "keychain"] : []),
             ],
             {
               env: {
@@ -200,9 +200,9 @@ else if (args[1] === 'spawn' && args[3] === 'launchctl') {
             const launch = JSON.parse(readFileSync(join(state.dir, `launch-${UDID}.json`), "utf8"));
             expect(launch.sessionPids).toEqual([child.pid]);
             expect(launch.capabilities.clipboard.ownerPids).toEqual([child.pid]);
-            if (failureMode === "token-default")
+            if (failureMode === "token-opt-out")
               expect(launch.capabilities.keychain).toBeUndefined();
-            else expect(launch.capabilities.keychain.ownerPid).toBe(child.pid);
+            else expect(launch.capabilities.keychain.ownerPids).toEqual([child.pid]);
             const trace: string[][] = readFileSync(calls, "utf8")
               .trim()
               .split("\n")
