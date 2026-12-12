@@ -1,6 +1,7 @@
 // Host tests for the parts of serve-sim-audio-tap that need no simulator and no
 // macOS permission. run.sh compiles them with every source file except main.swift.
 import Darwin
+import CoreAudio
 import Foundation
 
 // A closed pipe must return EPIPE to the writer, not stop the test run.
@@ -365,6 +366,83 @@ do {
   for rate in [Double.nan, .infinity, 0, -48_000, 1e9] {
     check(FrameWriter(ring: ring, inputRate: rate, onFirstAudio: {}, onClosed: {}) == nil, "writer refuses rate \(rate)")
   }
+}
+
+// MARK: TapFormat
+
+func pcm(_ flags: AudioFormatFlags, bits: UInt32, channels: UInt32 = 2, interleaved: Bool = true) -> AudioStreamBasicDescription {
+  let perFrame = (interleaved ? channels : 1) * bits / 8
+  return AudioStreamBasicDescription(
+    mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+    mFormatFlags: flags | kAudioFormatFlagIsPacked | (interleaved ? 0 : kAudioFormatFlagIsNonInterleaved),
+    mBytesPerPacket: perFrame, mFramesPerPacket: 1, mBytesPerFrame: perFrame, mChannelsPerFrame: channels,
+    mBitsPerChannel: bits, mReserved: 0)
+}
+
+func converted(_ format: TapFormat?, _ bytes: [UInt8]) -> [Float] {
+  guard let format else { return [] }
+  let count = bytes.count / format.sample.bytes
+  var out = [Float](repeating: .nan, count: count)
+  bytes.withUnsafeBytes { raw in out.withUnsafeMutableBufferPointer { format.convert(raw.baseAddress!, count: count, into: $0.baseAddress!) } }
+  return out
+}
+
+do {
+  let float32 = TapFormat(pcm(kAudioFormatFlagIsFloat, bits: 32))
+  check(float32?.sample == .float32 && float32?.interleaved == true && float32?.channels == 2, "tap format: 32-bit float")
+  check(TapFormat(pcm(kAudioFormatFlagIsFloat, bits: 32, interleaved: false))?.interleaved == false, "tap format: one buffer per channel")
+  check(converted(float32, withUnsafeBytes(of: Float(0.5)) { Array($0) }) == [0.5], "32-bit float copies through")
+  check(converted(TapFormat(pcm(kAudioFormatFlagIsFloat, bits: 64)), withUnsafeBytes(of: -0.25) { Array($0) }) == [-0.25], "64-bit float converts")
+  let int16 = TapFormat(pcm(kAudioFormatFlagIsSignedInteger, bits: 16))
+  check(converted(int16, [0x00, 0x40, 0x00, 0x80]) == [0.5, -1], "16-bit integers convert")
+  let int24 = TapFormat(pcm(kAudioFormatFlagIsSignedInteger, bits: 24))
+  check(converted(int24, [0x00, 0x00, 0x40, 0x00, 0x00, 0xC0]) == [0.5, -0.5], "24-bit packed integers convert")
+  let int32 = TapFormat(pcm(kAudioFormatFlagIsSignedInteger, bits: 32))
+  check(converted(int32, [0x00, 0x00, 0x00, 0x40]) == [0.5], "32-bit integers convert")
+  check(TapFormat(pcm(kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian, bits: 32)) == nil, "tap format: big-endian is refused")
+  check(TapFormat(pcm(0, bits: 16)) == nil, "tap format: unsigned integers are refused")
+  check(TapFormat(pcm(kAudioFormatFlagIsSignedInteger, bits: 8)) == nil, "tap format: 8-bit is refused")
+  var padded = pcm(kAudioFormatFlagIsSignedInteger, bits: 24)
+  padded.mBytesPerFrame = 8
+  check(TapFormat(padded) == nil, "tap format: 24 bits in 32 is refused")
+  var noRate = pcm(kAudioFormatFlagIsFloat, bits: 32)
+  noRate.mSampleRate = .infinity
+  check(TapFormat(noRate) == nil, "tap format: an infinite rate is refused")
+}
+
+// MARK: Device and Permission
+
+func procArgs(argc: Int32, _ strings: [String]) -> [UInt8] {
+  var bytes = withUnsafeBytes(of: argc) { Array($0) }
+  for (index, string) in strings.enumerated() {
+    bytes += Array(string.utf8) + [0]
+    // The executable path is followed by NUL padding.
+    if index == 0 { bytes += [0, 0, 0] }
+  }
+  return bytes
+}
+
+do {
+  let udid = "/2A7F27FD-2859-4016-9819-7AA5BA773844/"
+  let buffer = procArgs(argc: 2, ["/sim/launchd_sim", "launchd_sim", "/Devices\(udid)data/plist", "HOME=/Devices\(udid)data"])
+  check(
+    HostProcesses.parseArguments(buffer) == ["launchd_sim", "/Devices\(udid)data/plist"],
+    "argv parsing stops before the environment")
+  let envOnly = procArgs(argc: 1, ["/sim/launchd_sim", "launchd_sim", "HOME=/Devices\(udid)data"])
+  check(HostProcesses.parseArguments(envOnly)?.contains { $0.contains(udid) } == false, "a UDID only in the environment does not match")
+  check(HostProcesses.parseArguments([1, 0]) == nil, "a short buffer has no arguments")
+
+  // 100 is launchd_sim (parent 1); 200 is its forked child before exec (parent 100).
+  let parents: [pid_t: pid_t] = [100: 1, 200: 100]
+  check(rootMatch([100, 200], parent: { parents[$0] }) == 100, "the forked child is not taken for launchd_sim")
+  check(rootMatch([200], parent: { _ in nil }) == nil, "a match without a known parent is not taken")
+
+  setenv(disclaimedMarker, String(getpid()), 1)
+  check(alreadyDisclaimed(), "the marker with this PID means already restarted")
+  setenv(disclaimedMarker, String(getpid() + 1), 1)
+  check(!alreadyDisclaimed(), "a marker inherited from another PID does not count")
+  unsetenv(disclaimedMarker)
+  check(!alreadyDisclaimed(), "no marker means not restarted")
 }
 
 print(failures == 0 ? "all passed" : "\(failures) failed")
