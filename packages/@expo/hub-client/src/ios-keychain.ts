@@ -73,8 +73,8 @@ async function request(
 }
 
 function target(udid: string, appId: string, options?: KeychainOptions): HostActionParams {
-  const { format, service } = options ?? {};
-  return { udid, bundleId: appId, format, service };
+  const { format, service, keyPrefix } = options ?? {};
+  return { udid, bundleId: appId, format, service, keyPrefix };
 }
 
 export async function listIosKeychainKeys(

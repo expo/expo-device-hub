@@ -26,9 +26,12 @@ export function describeKeychainStatus(status: number, error?: string): string {
     return "multiple access groups match this item. Specify --access-group in the CLI or accessGroup in Controls";
   }
   if (status === INVALID_ATTRIBUTES && error === "keychain list exceeds the answer size limit") {
-    return "too many matching items to list. Choose a narrower service or access group";
+    return "too many matching items to list. Choose a narrower service, key prefix, or access group";
   }
-  if (status === INVALID_ATTRIBUTES && error === "unknown op") {
+  if (
+    status === INVALID_ATTRIBUTES &&
+    (error === "unknown op" || error === "needs a service string")
+  ) {
     return "the app's Keychain helper is out of date. Update and restart serve-sim, then reopen the app";
   }
   return status === SUCCESS ? "ok" : (STATUS_MESSAGES[status] ?? `keychain error ${status}`);
@@ -39,6 +42,7 @@ export const KEYCHAIN_FORMATS = [
   "generic-password",
   "react-native-keychain",
   "keychain-access",
+  "keychain-swift",
 ] as const;
 export type KeychainFormatName = (typeof KEYCHAIN_FORMATS)[number];
 
@@ -50,6 +54,8 @@ export interface KeychainFormatOptions {
   service?: string;
   /** react-native-keychain: the username stored with each password; empty when omitted. */
   username?: string;
+  /** keychain-swift: `KeychainSwift(keyPrefix:)`, which the library puts before each key. */
+  keyPrefix?: string;
   /** The app, from the target: keychain-access uses it when no service is given. */
   bundleId?: string;
   accessGroup?: string;
@@ -61,7 +67,7 @@ interface KeychainFormat {
   /** Whether the format takes a service, and whether it needs one. */
   service: "required" | "optional" | "none";
   /** The one option only some formats take, if this format takes it. */
-  option?: "username";
+  option?: "username" | "keyPrefix";
   /**
    * Every place the library may store `key`. `set` writes the first and, once that succeeds,
    * removes the others, as the library's own write does; `delete` removes all of them.
@@ -72,6 +78,8 @@ interface KeychainFormat {
    * `set` deletes it before the write, and `delete` deletes it in place of `places`.
    */
   clearService?(key: string, options: KeychainFormatOptions): KeychainService;
+  /** Clear all local items for the target account across services before adding it. */
+  clearAccountBeforeSet?: boolean;
   /** The key a listed item holds, or null when the item is not this format's. */
   keyOf(item: KeychainListedItem, options: KeychainFormatOptions): string | null;
   defaultAccessible: KeychainAccessible;
@@ -81,8 +89,13 @@ interface KeychainFormat {
 const b64 = (text: string) => Buffer.from(text, "utf-8").toString("base64");
 const fromB64 = (value: string) => Buffer.from(value, "base64").toString("utf-8");
 const nonEmpty = (key: string) => (key.length > 0 ? null : "Keys cannot be empty.");
+// A Unicode-aware character class matches only unpaired surrogates here.
+const malformedUnicode = /[\uD800-\uDFFF]/u;
 
-function withGroup<T extends KeychainService>(attributes: T, options: KeychainFormatOptions): T {
+function withGroup<T extends object>(
+  attributes: T,
+  options: KeychainFormatOptions,
+): T & { accessGroup?: string } {
   return options.accessGroup ? { ...attributes, accessGroup: options.accessGroup } : attributes;
 }
 
@@ -116,6 +129,16 @@ const expoSecureStore: KeychainFormat = {
   },
 };
 
+// @ref LLP 0033#formats-the-cli-and-host-actions — list the string accounts mutations target.
+function isStringAccount(item: KeychainListedItem, formatLabel: string): boolean {
+  if (item.accountAsData === undefined) {
+    throw new Error(
+      `Reopen the app in an up-to-date serve-sim session to list ${formatLabel} keys.`,
+    );
+  }
+  return !item.accountAsData;
+}
+
 /** The key as a string account in one service, as most Swift and Objective-C wrappers store it. */
 function accountInService(
   serviceOf: (options: KeychainFormatOptions) => string,
@@ -125,14 +148,8 @@ function accountInService(
     places: (key, options) => [
       withGroup({ service: serviceOf(options), account: b64(key) }, options),
     ],
-    // @ref LLP 0033#formats-the-cli-and-host-actions — list the string accounts mutations target.
     keyOf(item, options) {
-      if (item.service !== serviceOf(options) || item.accountAsData) return null;
-      if (item.accountAsData === undefined) {
-        throw new Error(
-          `Reopen the app in an up-to-date serve-sim session to list ${formatLabel} keys.`,
-        );
-      }
+      if (item.service !== serviceOf(options) || !isStringAccount(item, formatLabel)) return null;
       return fromB64(item.account);
     },
   };
@@ -178,11 +195,33 @@ const reactNativeKeychain: KeychainFormat = {
   checkKey: nonEmpty,
 };
 
+// Mirrors KeychainSwift's KeychainSwift.swift (24.0.0): the key, after `keyPrefix`, as a string
+// account with no service, and `whenUnlocked`. Reads match the account alone, and a set first
+// deletes every item with that account, in any service. `allKeys` lists accounts.
+const keychainSwift: KeychainFormat = {
+  service: "none",
+  option: "keyPrefix",
+  places: (key, options) => [
+    withGroup({ account: b64(`${options.keyPrefix ?? ""}${key}`) }, options),
+  ],
+  clearAccountBeforeSet: true,
+  // Its own items have no service; other libraries' items with a matching account are left out.
+  keyOf: (item, { keyPrefix = "" }) => {
+    if (item.service !== "") return null;
+    const account = fromB64(item.account);
+    if (account.length <= keyPrefix.length || !account.startsWith(keyPrefix)) return null;
+    return isStringAccount(item, "KeychainSwift") ? account.slice(keyPrefix.length) : null;
+  },
+  defaultAccessible: "whenUnlocked",
+  checkKey: (key) => (malformedUnicode.test(key) ? "Key must be valid Unicode." : nonEmpty(key)),
+};
+
 const FORMATS: Record<KeychainFormatName, KeychainFormat> = {
   "expo-secure-store": expoSecureStore,
   "generic-password": genericPassword,
   "react-native-keychain": reactNativeKeychain,
   "keychain-access": keychainAccess,
+  "keychain-swift": keychainSwift,
 };
 
 /** Refuses keys and options the format cannot store, before any request leaves. */
@@ -198,10 +237,18 @@ function assertKeychainRequest(
     throw new Error(`The ${format} format needs a service.`);
   }
   if (definition.service === "none" && options.service !== undefined) {
-    throw new Error(`The ${format} format takes no service; its keys are services.`);
+    throw new Error(`The ${format} format takes no service.`);
   }
-  if (options.username !== undefined && definition.option !== "username") {
-    throw new Error(`The ${format} format takes no username.`);
+  for (const [option, label] of [
+    ["username", "username"],
+    ["keyPrefix", "key prefix"],
+  ] as const) {
+    if (options[option] !== undefined && definition.option !== option) {
+      throw new Error(`The ${format} format takes no ${label}.`);
+    }
+  }
+  if (options.keyPrefix !== undefined && malformedUnicode.test(options.keyPrefix)) {
+    throw new Error("Key prefix must be valid Unicode.");
   }
   for (const key of keys) {
     const problem = definition.checkKey(key);
@@ -228,8 +275,10 @@ export function keychainSetOperations(
       accessible: options.accessible ?? definition.defaultAccessible,
     };
     // @ref LLP 0033#the-mailbox — older helpers must refuse a clear they cannot perform.
-    if (definition.clearService)
-      return { op: "clear-set", ...item, clears: [definition.clearService(key, options)] };
+    const clear = definition.clearAccountBeforeSet
+      ? target
+      : definition.clearService?.(key, options);
+    if (clear) return { op: "clear-set", ...item, clears: [clear] };
     return { op: "set", ...item, ...(others.length > 0 ? { replaces: others } : {}) };
   });
 }
@@ -338,8 +387,10 @@ export async function deleteKeychainValues(
   { relaunch = false, keepQueued = true }: KeychainWriteOptions = {},
 ): Promise<KeychainWriteSummary> {
   const operations = keychainDeleteOperations(target.format, keys, formatOptions(target));
-  // @ref LLP 0033#running-and-closed-apps — alias and service deletes require a helper reply.
-  const queue = keepQueued && operations.every(({ op }) => op === "delete");
+  // @ref LLP 0033#running-and-closed-apps — only a single-item delete can queue.
+  const queue =
+    keepQueued &&
+    operations.every((operation) => operation.op === "delete" && operation.service !== undefined);
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations, {
     keepQueued: queue,
     relaunch,
@@ -368,7 +419,11 @@ export async function listKeychainKeys(target: KeychainTarget): Promise<string[]
     target.format === "expo-secure-store"
       ? expoServices(options)
       : [target.format === "keychain-access" ? keychainAccessService(options) : service];
-  const operations = services.map((service) => ({ op: "list" as const, service, accessGroup }));
+  // @ref LLP 0033#formats-the-cli-and-host-actions — old helpers must refuse the Swift list.
+  const operations: KeychainOperation[] =
+    target.format === "keychain-swift"
+      ? [{ op: "list-service-less", keyPrefix: options.keyPrefix ?? "", accessGroup }]
+      : services.map((service) => ({ op: "list", service, accessGroup }));
   const outcome = await runKeychainOperations(target.udid, target.bundleId, operations);
   if (!outcome.applied) {
     throw new Error(
