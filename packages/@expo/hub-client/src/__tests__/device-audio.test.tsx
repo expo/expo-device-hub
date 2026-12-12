@@ -1,0 +1,357 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+
+import {
+  clampAudioVolume,
+  DEFAULT_DEVICE_AUDIO_VOLUME,
+  DEVICE_AUDIO_VOLUME_STORAGE_KEY,
+  readStoredAudioVolume,
+  writeStoredAudioVolume,
+} from "../device-audio-volume";
+import {
+  type AudioContextLike,
+  type AudioElementLike,
+  type DeviceAudioState,
+  useDeviceAudio,
+} from "../useDeviceAudio";
+import { createGlobalStubs } from "./test-globals";
+
+class FakeTrack {
+  readonly kind = "audio";
+  readyState: MediaStreamTrackState = "live";
+  muted = false;
+  readonly listeners = new Map<string, Set<() => void>>();
+  addEventListener(type: string, listener: () => void) {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+  removeEventListener(type: string, listener: () => void) {
+    this.listeners.get(type)?.delete(listener);
+  }
+  end() {
+    this.readyState = "ended";
+    for (const listener of [...(this.listeners.get("ended") ?? [])]) listener();
+  }
+}
+const newTrack = () => new FakeTrack() as unknown as MediaStreamTrack;
+
+/** A fake Web Audio graph and `<audio>` element that record what would reach the speakers. */
+function createFakeAudio(initialState: AudioContextState = "running") {
+  const stateListeners = new Set<() => void>();
+  let elementVolume = 1;
+  const element = {
+    muted: true,
+    volumeReadOnly: false,
+    playCalls: 0,
+    srcObject: null as MediaProvider | null,
+    get volume() {
+      return elementVolume;
+    },
+    set volume(value: number) {
+      if (!element.volumeReadOnly) elementVolume = value;
+    },
+    play: async () => void element.playCalls++,
+    pause() {},
+  };
+  const audio = {
+    state: initialState,
+    contexts: 0,
+    resumeCalls: 0,
+    closeCalls: 0,
+    disconnected: { source: false, analyser: false },
+    gain: { value: 0, connectedToSpeakers: false },
+    level: 0,
+    byteAnalyserOnly: false,
+    webAudio: true,
+    element: element as AudioElementLike & typeof element,
+  };
+  const destination = { id: "speakers" };
+  const createContext = (): AudioContextLike | null => {
+    if (!audio.webAudio) return null;
+    audio.contexts++;
+    const context = { state: audio.state };
+    return {
+      get state() {
+        return context.state;
+      },
+      destination,
+      createMediaStreamSource: () => ({
+        connect() {},
+        disconnect: () => void (audio.disconnected.source = true),
+      }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        disconnect: () => void (audio.disconnected.analyser = true),
+        getFloatTimeDomainData: audio.byteAnalyserOnly
+          ? undefined
+          : (samples: Float32Array) => samples.fill(audio.level),
+        getByteTimeDomainData: (samples: Uint8Array) =>
+          samples.fill(Math.round(128 + audio.level * 127)),
+      }),
+      createGain: () => ({
+        gain: audio.gain,
+        connect: (target: unknown) => {
+          if (target === destination) audio.gain.connectedToSpeakers = true;
+        },
+        disconnect: (target?: unknown) => {
+          if (!target || target === destination) audio.gain.connectedToSpeakers = false;
+        },
+      }),
+      resume: async () => {
+        audio.resumeCalls++;
+        context.state = audio.state = "running";
+        for (const listener of stateListeners) listener();
+      },
+      close: async () => {
+        audio.closeCalls++;
+        context.state = "closed";
+      },
+      addEventListener: (_type: string, listener: () => void) => void stateListeners.add(listener),
+      removeEventListener: (_type: string, listener: () => void) =>
+        void stateListeners.delete(listener),
+    } as unknown as AudioContextLike;
+  };
+  return {
+    audio,
+    options: {
+      createAudioContext: createContext,
+      createAudioElement: () => audio.element,
+      createMediaStream: (track: MediaStreamTrack) => ({ track }) as unknown as MediaStream,
+    },
+  };
+}
+
+function memoryStorage(volume?: string) {
+  const data = new Map<string, string>(
+    volume === undefined ? [] : [[DEVICE_AUDIO_VOLUME_STORAGE_KEY, volume]],
+  );
+  return {
+    data,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+  };
+}
+
+const { stubGlobal, restoreGlobals } = createGlobalStubs();
+let renderer: ReactTestRenderer | undefined;
+afterEach(async () => {
+  if (renderer) await act(async () => renderer?.unmount());
+  renderer = undefined;
+  restoreGlobals();
+});
+
+function stubPage() {
+  const listeners = new Map<string, Set<() => void>>();
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    addEventListener: (type: string, listener: () => void) =>
+      void listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)),
+    removeEventListener: (type: string, listener: () => void) =>
+      void listeners.get(type)?.delete(listener),
+    setTimeout,
+    clearTimeout,
+  });
+  stubGlobal("document", {
+    hidden: false,
+    visibilityState: "visible",
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  return {
+    fire: (type: string) => {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener();
+    },
+    count: (type: string) => listeners.get(type)?.size ?? 0,
+  };
+}
+
+async function mountAudio(
+  fake: ReturnType<typeof createFakeAudio>,
+  storage: ReturnType<typeof memoryStorage>,
+  track: MediaStreamTrack | null,
+) {
+  let state!: DeviceAudioState;
+  function Harness({ track }: { track: MediaStreamTrack | null }) {
+    state = useDeviceAudio(track, { storage, ...fake.options });
+    return null;
+  }
+  await act(async () => void (renderer = create(<Harness track={track} />)));
+  return {
+    get state() {
+      return state;
+    },
+    setTrack: (next: MediaStreamTrack | null) =>
+      act(async () => renderer!.update(<Harness track={next} />)),
+  };
+}
+
+describe("device audio volume storage", () => {
+  test("remembers a clamped volume and ignores bad values", () => {
+    const storage = memoryStorage();
+    expect(readStoredAudioVolume(storage)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+    writeStoredAudioVolume(0.42, storage);
+    expect(readStoredAudioVolume(storage)).toBe(0.42);
+    writeStoredAudioVolume(7, storage);
+    expect(storage.data.get(DEVICE_AUDIO_VOLUME_STORAGE_KEY)).toBe("1");
+    for (const [raw, expected] of [
+      ["2.5", 1],
+      ["-0.5", 0],
+      ["", 1],
+      ["   ", 1],
+      ["loud", 1],
+    ] as const) {
+      storage.data.set(DEVICE_AUDIO_VOLUME_STORAGE_KEY, raw);
+      expect(readStoredAudioVolume(storage)).toBe(expected);
+    }
+    expect(clampAudioVolume(Number.NaN)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+  });
+
+  test("blocked storage reads the default and never throws", () => {
+    const blocked = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    expect(readStoredAudioVolume(blocked)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+    expect(() => writeStoredAudioVolume(0.5, blocked)).not.toThrow();
+    stubGlobal("localStorage", undefined);
+    expect(readStoredAudioVolume()).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+  });
+});
+
+describe("useDeviceAudio", () => {
+  test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage("0.4"), newTrack());
+    expect(h.state).toMatchObject({ available: true, muted: true, volume: 0.4 });
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    expect(fake.audio.element.muted).toBe(true);
+    // The muted element plays so Web Audio receives samples for the "playing" sign.
+    expect(fake.audio.element.playCalls).toBe(1);
+  });
+
+  test("no track means no audio and no audio context", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), null);
+    expect(h.state.available).toBe(false);
+    expect(fake.audio.contexts).toBe(0);
+  });
+
+  test("unmute connects the gain node at the remembered volume and resumes in the click", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    const storage = memoryStorage();
+    const h = await mountAudio(fake, storage, newTrack());
+    await act(async () => h.state.setVolume(0.65));
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    expect(storage.data.get(DEVICE_AUDIO_VOLUME_STORAGE_KEY)).toBe("0.65");
+
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.resumeCalls).toBe(1);
+    expect(fake.audio.gain).toEqual({ value: 0.65, connectedToSpeakers: true });
+    // The element never plays sound itself: Web Audio does.
+    expect(fake.audio.element.muted).toBe(true);
+
+    await act(async () => h.state.setVolume(0.25));
+    expect(fake.audio.gain.value).toBe(0.25);
+
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    // Mute is never remembered, only the volume.
+    expect([...storage.data.keys()]).toEqual([DEVICE_AUDIO_VOLUME_STORAGE_KEY]);
+  });
+
+  test("works when the browser keeps HTMLMediaElement.volume read-only (iOS Safari)", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    fake.audio.element.volumeReadOnly = true;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    expect(h.state.volumeSupported).toBe(true);
+    await act(async () => h.state.toggleMute());
+    await act(async () => h.state.setVolume(0.3));
+    expect(fake.audio.gain.value).toBe(0.3);
+  });
+
+  test("a new track starts muted again and the old graph is closed", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+
+    await h.setTrack(newTrack());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.closeCalls).toBe(1);
+    expect(fake.audio.disconnected).toEqual({ source: true, analyser: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    expect(fake.audio.closeCalls).toBe(2);
+    expect(fake.audio.element.srcObject).toBeNull();
+  });
+
+  test("an ended track hides the controls and closes the graph", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const track = new FakeTrack();
+    const h = await mountAudio(fake, memoryStorage(), track as unknown as MediaStreamTrack);
+    await act(async () => track.end());
+    expect(h.state.available).toBe(false);
+    expect(fake.audio.closeCalls).toBe(1);
+  });
+
+  test("shows that the device plays sound while muted, and only while muted", async () => {
+    stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio();
+    fake.audio.level = 0.5;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
+    await act(async () => h.state.toggleMute());
+    expect(h.state.playingSound).toBe(false);
+  });
+
+  test("a page gesture resumes a suspended context for the sign, still without sound", async () => {
+    const page = stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio("suspended");
+    fake.audio.level = 0.5;
+    fake.audio.byteAnalyserOnly = true;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    expect(h.state.playingSound).toBe(false);
+    expect(page.count("pointerdown")).toBe(1);
+
+    await act(async () => page.fire("pointerdown"));
+    expect(fake.audio.resumeCalls).toBe(1);
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    expect(page.count("pointerdown")).toBe(0);
+    expect(page.count("keydown")).toBe(0);
+  });
+
+  test("without Web Audio, falls back to the element and reports a read-only volume", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    fake.audio.webAudio = false;
+    fake.audio.element.volumeReadOnly = true;
+    const h = await mountAudio(fake, memoryStorage("0.5"), newTrack());
+    expect(h.state).toMatchObject({ muted: true, volumeSupported: false });
+    expect(fake.audio.element.playCalls).toBe(0);
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.element).toMatchObject({ muted: false, playCalls: 1 });
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.element.muted).toBe(true);
+  });
+});

@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
 /** Matches the existing serve-sim browser E2E convention, without a new runner dependency. */
-export async function openBrowser(url: string, directory: string) {
+export async function openBrowser(
+  url: string,
+  directory: string,
+  {
+    requireUserGesture = false,
+    extraArgs = [],
+  }: { requireUserGesture?: boolean; extraArgs?: string[] } = {},
+) {
   const executable =
     process.env.HUB_E2E_BROWSER ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   await access(executable).catch(() => {
@@ -20,8 +27,10 @@ export async function openBrowser(url: string, directory: string) {
       "--remote-allow-origins=*",
       "--no-first-run",
       "--no-default-browser-check",
-      "--autoplay-policy=no-user-gesture-required",
+      // Media tests that need the real gesture rule (no sound before a click) ask for it.
+      `--autoplay-policy=${requireUserGesture ? "document-user-activation-required" : "no-user-gesture-required"}`,
       `--user-data-dir=${join(directory, "browser")}`,
+      ...extraArgs,
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
@@ -109,6 +118,34 @@ export async function openBrowser(url: string, directory: string) {
     );
     await send("Page.navigate", { url }, sessionId);
     return {
+      /** Evaluates an expression in the page and returns its JSON value; awaits a promise. */
+      async evaluate<T>(expression: string): Promise<T> {
+        const { result, exceptionDetails } = await send(
+          "Runtime.evaluate",
+          { expression, awaitPromise: true, returnByValue: true },
+          sessionId,
+        );
+        if (exceptionDetails) throw new Error(JSON.stringify(exceptionDetails));
+        return result.value as T;
+      },
+      /** A real mouse click, which the page sees as a user gesture. */
+      async click(x: number, y: number) {
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await send(
+            "Input.dispatchMouseEvent",
+            { type, x, y, button: "left", clickCount: 1 },
+            sessionId,
+          );
+        }
+      },
+      /** Opens another tab. It is not driven; it runs its own page script. */
+      async openTab(tabUrl: string) {
+        await send("Target.createTarget", { url: tabUrl, background: true });
+        await send("Target.activateTarget", { targetId });
+      },
+      async navigate(next: string) {
+        await send("Page.navigate", { url: next }, sessionId);
+      },
       async screenshot() {
         return (await send("Page.captureScreenshot", { format: "png" }, sessionId)).data as string;
       },

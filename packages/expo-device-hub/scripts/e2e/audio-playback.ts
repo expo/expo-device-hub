@@ -1,0 +1,268 @@
+/**
+ * LLP 0032 browser playback E2E in real Chrome, with the autoplay rule that needs a gesture:
+ * the controls appear only after audio RTP arrives, start muted with no path to the speakers,
+ * show the "playing sound" sign, unmute from a real click, remember the volume but not the
+ * unmute, and stay hidden when the answer accepts audio but no audio arrives.
+ *
+ *   bun run --filter expo-device-hub test:e2e:audio-playback
+ *
+ * It needs Chrome (set HUB_E2E_BROWSER when it is not at the default macOS path) and no device.
+ */
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+
+import { answerAcceptsAudio } from "../../../@expo/hub-client/src/webrtc-audio";
+import { openBrowser } from "./browser-driver";
+
+type Browser = Awaited<ReturnType<typeof openBrowser>>;
+type ControlsState = {
+  muted: string;
+  playing: string;
+  volume: string;
+  stored: string | null;
+  context: string | null;
+  speakers: number;
+  gain: number | null;
+} | null;
+
+const READ_CONTROLS = `(() => {
+  const controls = document.querySelector('[data-testid="device-audio-controls"]');
+  if (!controls) return null;
+  const probe = window.__audioE2E;
+  const gain = probe.gains.at(-1);
+  return {
+    muted: controls.dataset.audioMuted,
+    playing: controls.dataset.audioPlaying,
+    volume: controls.querySelector('input[type="range"]').value,
+    stored: localStorage.getItem("expo-device-hub:audio-volume"),
+    context: probe.contexts.at(-1)?.state ?? null,
+    speakers: probe.speakerConnections - probe.speakerDisconnections,
+    gain: gain ? gain.gain.value : null,
+  };
+})()`;
+
+const SET_VOLUME = (value: number) => `(() => {
+  const slider = document.querySelector('[data-testid="device-audio-volume-slider"]');
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  setValue.call(slider, "${value}");
+  slider.dispatchEvent(new Event("input", { bubbles: true }));
+})()`;
+
+const MUTE_BUTTON_CENTER = `(() => {
+  const rect = document.querySelector('[data-testid="device-audio-mute-button"]').getBoundingClientRect();
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+})()`;
+
+function check(condition: unknown, message: string, detail?: unknown): asserts condition {
+  if (!condition)
+    throw new Error(`${message}${detail === undefined ? "" : `: ${JSON.stringify(detail)}`}`);
+}
+
+async function waitFor<T>(
+  browser: Browser,
+  expression: string,
+  done: (value: T) => boolean,
+  label: string,
+  timeoutMs = 20_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let value = await browser.evaluate<T>(expression);
+  while (!done(value)) {
+    if (Date.now() > deadline) throw new Error(`Timed out: ${label}: ${JSON.stringify(value)}`);
+    await pause(100);
+    value = await browser.evaluate<T>(expression);
+  }
+  return value;
+}
+
+async function clickMute(browser: Browser) {
+  const { x, y } = await browser.evaluate<{ x: number; y: number }>(MUTE_BUTTON_CENTER);
+  await browser.click(x, y);
+}
+
+export async function runPlaybackChecks(
+  browser: Browser,
+  pageUrl: string,
+  log: (step: string) => void,
+) {
+  const visible = (state: ControlsState) => state !== null;
+
+  let state = await waitFor<ControlsState>(browser, READ_CONTROLS, visible, "controls appear");
+  check(state!.muted === "true", "A new preview starts muted", state);
+  check(state!.speakers === 0, "Muted audio has no path to the speakers", state);
+  check(
+    state!.context !== "running",
+    "Before any gesture the browser keeps audio suspended",
+    state,
+  );
+  log(`controls appeared muted; context ${state!.context}`);
+
+  // Any click on the page wakes the level meter; the speakers stay disconnected.
+  await browser.click(700, 600);
+  state = await waitFor<ControlsState>(
+    browser,
+    READ_CONTROLS,
+    (next) => next?.playing === "true",
+    "playing-sound sign while muted",
+  );
+  check(state!.muted === "true" && state!.speakers === 0, "The sign plays no sound", state);
+  log("playing-sound sign shown while muted, no speaker connection");
+
+  await clickMute(browser);
+  state = await waitFor<ControlsState>(
+    browser,
+    READ_CONTROLS,
+    (next) => next?.muted === "false",
+    "unmute",
+  );
+  check(state!.speakers === 1, "Unmute connects the gain node to the speakers once", state);
+  check(state!.context === "running", "Unmute runs the audio context", state);
+  check(state!.gain === 1, "Unmute plays at the default volume", state);
+  check(state!.playing === "false", "No playing sign while unmuted", state);
+  log("unmuted by a real click: speakers connected, context running");
+
+  await browser.evaluate(SET_VOLUME(0.3));
+  state = await waitFor<ControlsState>(
+    browser,
+    READ_CONTROLS,
+    (next) => next?.volume === "0.3",
+    "volume",
+  );
+  check(Math.abs((state!.gain ?? 0) - 0.3) < 1e-6, "The slider sets the gain", state);
+  check(state!.stored === "0.3", "The volume is remembered", state);
+
+  await clickMute(browser);
+  state = await waitFor<ControlsState>(
+    browser,
+    READ_CONTROLS,
+    (next) => next?.muted === "true",
+    "mute",
+  );
+  check(state!.speakers === 0 && state!.gain === 0, "Mute disconnects the speakers", state);
+  log("volume 30% stored; mute disconnected the speakers");
+
+  // Unmute, then reload: the new page starts muted with the remembered volume.
+  await clickMute(browser);
+  await waitFor<ControlsState>(browser, READ_CONTROLS, (next) => next?.muted === "false", "unmute");
+  await browser.navigate(pageUrl);
+  await pause(500);
+  state = await waitFor<ControlsState>(browser, READ_CONTROLS, visible, "controls after reload");
+  check(state!.muted === "true" && state!.speakers === 0, "A reload starts muted", state);
+  check(state!.volume === "0.3", "A reload restores the volume", state);
+  log("reload: muted, volume 30%");
+
+  const errors = await browser.evaluate<string[]>("window.__audioE2E.errors");
+  check(errors.length === 0, "No page errors", errors);
+}
+
+export async function runNoRtpCheck(
+  browser: Browser,
+  pageUrl: string,
+  log: (step: string) => void,
+) {
+  await browser.navigate(`${pageUrl}?mode=no-rtp`);
+  const answer = await waitFor<string>(
+    browser,
+    "window.__audioE2E?.answer ?? ''",
+    (sdp) => sdp.length > 0,
+    "no-rtp answer",
+  );
+  check(answerAcceptsAudio(answer), "The no-rtp answer accepts audio (sendonly with an SSRC)");
+  await pause(4_000);
+  const state = await browser.evaluate<ControlsState>(READ_CONTROLS);
+  check(state === null, "No control without audio RTP", state);
+  log("answer accepted audio but no RTP arrived: no control");
+}
+
+/**
+ * Serves the viewer page and the sender page, and relays one offer at a time from the viewer
+ * to the sender and the answer back.
+ */
+function startRelayServer(assets: string) {
+  let queuedOffer: string | null = null;
+  let senderWaiting: ((offer: string) => void) | null = null;
+  let viewerWaiting: ((answer: string) => void) | null = null;
+  const html =
+    '<!doctype html><body style="margin:0"><div id="root"></div><script type="module" src="/audio-playback-page.js"></script></body>';
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 60,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/audio-playback-page.js")
+        return new Response(Bun.file(join(assets, "audio-playback-page.js")), {
+          headers: { "content-type": "text/javascript" },
+        });
+      if (path === "/signal/offer") {
+        const offer = await request.text();
+        const answer = new Promise<string>((done) => (viewerWaiting = done));
+        if (senderWaiting) senderWaiting(offer);
+        else queuedOffer = offer;
+        senderWaiting = null;
+        return new Response(await answer, { headers: { "content-type": "application/json" } });
+      }
+      if (path === "/signal/next") {
+        if (queuedOffer) {
+          const offer = queuedOffer;
+          queuedOffer = null;
+          return new Response(offer);
+        }
+        const offer = await Promise.race([
+          new Promise<string>((done) => (senderWaiting = done)),
+          pause(30_000).then(() => null),
+        ]);
+        return offer ? new Response(offer) : new Response(null, { status: 204 });
+      }
+      if (path === "/signal/answer") {
+        viewerWaiting?.(await request.text());
+        viewerWaiting = null;
+        return new Response(null, { status: 204 });
+      }
+      return new Response(html, { headers: { "content-type": "text/html" } });
+    },
+  });
+}
+
+if (import.meta.main) {
+  const artifacts = await mkdtemp(join(tmpdir(), "hub-audio-playback-e2e-"));
+  const build = await Bun.build({
+    entrypoints: [resolve(import.meta.dir, "audio-playback-page.tsx")],
+    outdir: artifacts,
+    target: "browser",
+    format: "esm",
+    naming: "[name].[ext]",
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  });
+  if (!build.success) throw new Error(build.logs.map(String).join("\n"));
+
+  const server = startRelayServer(artifacts);
+  const pageUrl = `http://127.0.0.1:${server.port}/`;
+  let browser: Browser | undefined;
+  let failed = false;
+  try {
+    browser = await openBrowser(pageUrl, artifacts, {
+      requireUserGesture: true,
+      extraArgs: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
+    });
+    // Another origin, so the sender's media capture does not lift the viewer's autoplay rule.
+    await browser.openTab(`http://localhost:${server.port}/sender`);
+    const log = (step: string) => console.log(`ok: ${step}`);
+    await runPlaybackChecks(browser, pageUrl, log);
+    await writeFile(
+      join(artifacts, "controls.png"),
+      Buffer.from(await browser.screenshot(), "base64"),
+    );
+    await runNoRtpCheck(browser, pageUrl, log);
+  } catch (error) {
+    failed = true;
+    console.error(String(error));
+  } finally {
+    await browser?.close();
+    await server.stop(true);
+  }
+  console.log(`E2E evidence: ${artifacts}`);
+  process.exit(failed ? 1 : 0);
+}
