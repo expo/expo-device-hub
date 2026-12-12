@@ -47,33 +47,33 @@ function fakeBackend(states: Map<string, FakeState>) {
 
 test("a supplied definition shares foreign setup and releases only setup acquired here", async () => {
   const states = new Map<string, FakeState>([
-    ["foreign", { capabilities: { "test-reader": { ownerPids: [456] } } }],
+    ["FOREIGN", { capabilities: { "test-reader": { ownerPids: [456] } } }],
   ]);
   const { backend, acquired, released, configured } = fakeBackend(states);
   const session = createCapabilitySession(definition, true, backend);
   await Promise.all([
-    session.initialize("local"),
-    session.initialize("local"),
-    session.initialize("foreign"),
+    session.initialize("LOCAL"),
+    session.initialize("LOCAL"),
+    session.initialize("FOREIGN"),
   ]);
-  expect(configured).toEqual([{ udid: "local", definition, enabled: true }]);
-  expect(acquired).toEqual(["local"]);
+  expect(configured).toEqual([{ udid: "LOCAL", definition, enabled: true }]);
+  expect(acquired).toEqual(["LOCAL"]);
   await session.dispose();
   expect(configured).toEqual([
-    { udid: "local", definition, enabled: true },
-    { udid: "local", definition, enabled: false },
+    { udid: "LOCAL", definition, enabled: true },
+    { udid: "LOCAL", definition, enabled: false },
   ]);
-  expect(released).toEqual(["local"]);
-  expect(states.get("foreign")?.capabilities[definition.name]?.ownerPids).toEqual([456]);
+  expect(released).toEqual(["LOCAL"]);
+  expect(states.get("FOREIGN")?.capabilities[definition.name]?.ownerPids).toEqual([456]);
 });
 
 test("dispose leaves a capability enabled while another session still owns it", async () => {
   const states = new Map<string, FakeState>();
   const { backend, released, configured } = fakeBackend(states);
   const session = createCapabilitySession(definition, true, backend);
-  await session.initialize("shared");
-  states.get("shared")!.capabilities[definition.name]!.ownerPids.push(456);
+  await session.initialize("SHARED");
+  states.get("SHARED")!.capabilities[definition.name]!.ownerPids.push(456);
   await session.dispose();
-  expect(configured).toEqual([{ udid: "shared", definition, enabled: true }]);
-  expect(released).toEqual(["shared"]);
+  expect(configured).toEqual([{ udid: "SHARED", definition, enabled: true }]);
+  expect(released).toEqual(["SHARED"]);
 });

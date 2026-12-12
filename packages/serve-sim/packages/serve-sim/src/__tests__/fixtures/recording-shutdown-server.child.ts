@@ -70,6 +70,7 @@ mock.module("../../simctl", () => ({
 mock.module("../../capabilities/clipboard/session", () => ({
   createClipboardSession: () => ({
     initialize: async () => {},
+    allows: () => true,
     dispose: async () => {
       event("clipboard-dispose");
     },
