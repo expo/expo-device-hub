@@ -154,6 +154,7 @@ interface ExecChannelOptions {
   allowKeychainControls?: (host: string | null) => boolean;
   /** Owning middleware policy/setup, awaited before Keychain actions. */
   prepareKeychain?: (udid: string) => Promise<void>;
+  appClipboardReader?: boolean;
 }
 
 /** Runs a host action; `isCancelled` reports that the sending socket has closed. */
@@ -454,6 +455,7 @@ function wireExecSocket(
           opts.streamSettings,
           opts.deviceName,
           opts.prepareKeychain,
+          opts.appClipboardReader,
           () => closed,
         );
       })
@@ -529,6 +531,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
     streamSettings,
     deviceName,
     prepareKeychain,
+    appClipboardReader,
     isCancelled,
   ) => {
     const { action, params } = msg;
@@ -539,7 +542,14 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
         action !== "camera.stopWebcam") ||
       typeof udid !== "string"
     ) {
-      return runHostActionAsync(msg, binPath, streamSettings, deviceName, prepareKeychain);
+      return runHostActionAsync(
+        msg,
+        binPath,
+        streamSettings,
+        deviceName,
+        prepareKeychain,
+        appClipboardReader,
+      );
     }
     const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
       // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
@@ -549,7 +559,14 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
       if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
         throw new InvalidHostActionError("connection closed before the camera action ran");
       }
-      return runHostActionAsync(msg, binPath, streamSettings, deviceName, prepareKeychain);
+      return runHostActionAsync(
+        msg,
+        binPath,
+        streamSettings,
+        deviceName,
+        prepareKeychain,
+        appClipboardReader,
+      );
     });
     const settled = result.then(
       () => {},
