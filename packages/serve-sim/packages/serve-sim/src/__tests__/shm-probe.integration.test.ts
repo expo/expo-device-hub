@@ -609,19 +609,21 @@ describeIf("SimCameraHelper shm probe", () => {
     try {
       writeFileSync(wav, silentWav());
       const startsBefore = starts();
-      const { result: failed, seqs } = await frameSeqsDuring(
-        handle.buffer,
-        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: wav }),
-      );
+      const before = readHeader(handle.buffer).frameSeq;
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "video",
+        arg: wav,
+      });
       expect(failed.ok).toBe(false);
       expect(String(failed.error)).toContain("no video track");
+      // A bad track can be rejected between frames. Check progress across the switch and
+      // again after the reply, without requiring a frame in the first 100 ms.
+      expect(await waitFor(() => readHeader(handle.buffer).frameSeq > before, 2000)).toBe(true);
+      const after = readHeader(handle.buffer).frameSeq;
+      expect(await waitFor(() => readHeader(handle.buffer).frameSeq > after, 2000)).toBe(true);
       // A restarted placeholder logs again; the kept one does not.
-      await new Promise((r) => setTimeout(r, 200));
       expect(starts()).toBe(startsBefore);
-      const seqAfter = readHeader(handle.buffer).frameSeq;
-      await new Promise((r) => setTimeout(r, 300));
-      expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
-      expect(seqs.at(-1)!).toBeGreaterThan(seqs[0]!);
     } finally {
       rmSync(wav, { force: true });
       await closeShm(handle);
