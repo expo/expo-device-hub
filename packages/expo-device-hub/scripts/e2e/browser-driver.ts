@@ -118,6 +118,9 @@ export async function openBrowser(
     );
     await send("Page.navigate", { url }, sessionId);
     return {
+      async screenshot() {
+        return (await send("Page.captureScreenshot", { format: "png" }, sessionId)).data as string;
+      },
       /** Evaluates an expression in the page and returns its JSON value; awaits a promise. */
       async evaluate<T>(expression: string): Promise<T> {
         const { result, exceptionDetails } = await send(
@@ -145,9 +148,6 @@ export async function openBrowser(
       },
       async navigate(next: string) {
         await send("Page.navigate", { url: next }, sessionId);
-      },
-      async screenshot() {
-        return (await send("Page.captureScreenshot", { format: "png" }, sessionId)).data as string;
       },
       async close() {
         for (const item of pending.values()) {
