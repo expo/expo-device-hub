@@ -58,3 +58,32 @@ export function answerAcceptsAudio(sdp: string | undefined): boolean {
   }
   return sendsAudio(audio);
 }
+
+/**
+ * Reports an audio track once it receives RTP (its first `unmute`), and null when it ends.
+ * Returns a function that removes the listeners.
+ */
+export function watchAudioTrack(
+  track: MediaStreamTrack,
+  report: (track: MediaStreamTrack | null) => void,
+): () => void {
+  if (track.readyState === "ended") return () => {};
+  let active = true;
+  const reveal = () => {
+    if (active && track.readyState !== "ended") report(track);
+  };
+  const stop = () => {
+    active = false;
+    track.removeEventListener("unmute", reveal);
+    track.removeEventListener("ended", onEnded);
+  };
+  const onEnded = () => {
+    if (!active) return;
+    stop();
+    report(null);
+  };
+  track.addEventListener("ended", onEnded);
+  if (track.muted) track.addEventListener("unmute", reveal, { once: true });
+  else reveal();
+  return stop;
+}

@@ -1,5 +1,5 @@
 import { raiseH264OfferLevel } from "./webrtc-sdp-level";
-import { answerAcceptsAudio } from "./webrtc-audio";
+import { answerAcceptsAudio, watchAudioTrack } from "./webrtc-audio";
 import { startPlaybackStallWatchdog, type PlaybackStallWatchdog } from "./playback-stall-watchdog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readStatsBeforeDeadline } from "./bounded-webrtc-stats";
@@ -145,35 +145,6 @@ function createSessionId(): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-/**
- * Reports an audio track once it receives RTP (its first `unmute`), and null when it ends.
- * Returns a function that removes the listeners.
- */
-function watchAudioTrack(
-  track: MediaStreamTrack,
-  report: (track: MediaStreamTrack | null) => void,
-): () => void {
-  if (track.readyState === "ended") return () => {};
-  let active = true;
-  const reveal = () => {
-    if (active && track.readyState !== "ended") report(track);
-  };
-  const stop = () => {
-    active = false;
-    track.removeEventListener("unmute", reveal);
-    track.removeEventListener("ended", onEnded);
-  };
-  const onEnded = () => {
-    if (!active) return;
-    stop();
-    report(null);
-  };
-  track.addEventListener("ended", onEnded);
-  if (track.muted) track.addEventListener("unmute", reveal, { once: true });
-  else reveal();
-  return stop;
 }
 
 /** Negotiate and maintain a recv-only serve-sim / serve-emu WebRTC stream. */
