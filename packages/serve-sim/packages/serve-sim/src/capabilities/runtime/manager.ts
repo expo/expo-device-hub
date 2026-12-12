@@ -499,7 +499,7 @@ export function removeCapabilityLoaderSync(udid: string): void {
   if (retainResidentEnrollment(udid)) return;
   try {
     simctlSync(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);
-    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], ARMING_TIMEOUT_MS);
     const rest = withoutOurs(current, managedStartupDylibs(udid)).join(":");
     const clear =
       rest === ""

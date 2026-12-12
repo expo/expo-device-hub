@@ -1,3 +1,5 @@
+import { createHostCapabilitySession } from "../capabilities/runtime/host-session";
+import { keychainCapability } from "../sim-keychain";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
@@ -83,6 +85,53 @@ afterEach(() => {
 });
 
 describe("clipboard session", () => {
+  test("a disabled Keychain session leaves a live foreign owner alone and cleans stale state", async () => {
+    const owner = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const disabled = createHostCapabilitySession(keychainCapability, false, {
+      preserveOtherOwners: true,
+    });
+    try {
+      const definition = {
+        name: "keychain",
+        dylib: "/test/libSimKeychain.dylib",
+        scope: "userApps" as const,
+        bundleId: null,
+        ownerPids: [owner.pid],
+      };
+      await enableCapabilities(UDID, null, [definition], { relaunch: false });
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        capabilities: { keychain: definition },
+        sessionPids: [owner.pid],
+      });
+      const launchFile = join(state.dir, `launch-${UDID}.json`);
+      const recordedOwner = readFileSync(launchFile, "utf8");
+      const callLog = process.env.TEST_CLIPBOARD_CALLS!;
+      const calls = readFileSync(callLog, "utf8");
+      const initialization = disabled.initialize(UDID);
+      await initialization;
+      expect(readFileSync(callLog, "utf8")).toBe(calls);
+      expect(readLaunchState(UDID)?.sessionPids).toEqual([owner.pid]);
+      expect(disabled.initialize(UDID)).toBe(initialization);
+
+      owner.stdin.end();
+      expect(await owner.exited).toBe(0);
+      expect(readFileSync(launchFile, "utf8")).toBe(recordedOwner);
+      const refreshed = disabled.initialize(UDID);
+      expect(refreshed).not.toBe(initialization);
+      await refreshed;
+      expect(readFileSync(capabilityConfigPath(UDID), "utf8")).toBe("");
+    } finally {
+      if (owner.exitCode === null && owner.signalCode === null) owner.kill("SIGTERM");
+      await owner.exited;
+      await disabled.dispose();
+    }
+  });
+
   test("initializes each device once, including simultaneous requests, without restarting apps", async () => {
     const clipboard = createClipboardSession();
     await Promise.all([
@@ -467,7 +516,7 @@ describe("clipboard release at process exit", () => {
     `).finally(() => rmSync(lock, { force: true }));
     expect(code).toBe(0);
     expect(stderr).toContain(
-      `Could not release the clipboard reader on ${UDID} at exit: an update in this process still holds ` +
+      `Could not release capabilities on ${UDID} at exit: an update in this process still holds ` +
         "the device lock. The loader can stay until the simulator reboots or serve-sim sets it up again.",
     );
     expect(stderr).not.toContain("Run cleanup again");
@@ -481,7 +530,7 @@ describe("clipboard release at process exit", () => {
     `).finally(() => rmSync(lock, { force: true }));
     expect(code).toBe(0);
     expect(stderr).toContain(
-      `Could not release the clipboard reader on ${UDID} at exit: another process held the device lock ` +
+      `Could not release capabilities on ${UDID} at exit: another process held the device lock ` +
         "for 5 s. The loader can stay until the simulator reboots or serve-sim sets it up again.",
     );
     expect(stderr).not.toContain("Retry cleanup");

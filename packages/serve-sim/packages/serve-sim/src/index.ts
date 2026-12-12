@@ -118,10 +118,8 @@ import {
 import { recordingShutdownGraceMs, stopForStreamReplacement, stopProcess } from "./stop-process";
 import { captureHarPaths, followCaptureHar } from "./capabilities/network-capture";
 
-// Budget for capture teardown and capability disarming together.
-const SHUTDOWN_TIMEOUT_MS = 20_000;
 const RECORDING_SHUTDOWN_TIMEOUT_MS = 65_000;
-const CAPTURE_SHUTDOWN_SHARE_MS = 12_000;
+const CAPTURE_SHUTDOWN_TIMEOUT_MS = 12_000;
 
 // `import.meta.dir` is Bun-only; resolve once via fileURLToPath so the bundled
 // CLI works under plain `node` too.
@@ -1280,6 +1278,7 @@ async function serve(
     networkCapture?: boolean;
     networkCaptureProxy?: string;
     clipboard?: boolean | "unmanaged";
+    keychain?: boolean | "unmanaged";
   } = {},
 ) {
   const quiet = !!options.quiet;
@@ -1450,6 +1449,7 @@ async function serve(
         networkCapture: !!options.networkCapture,
         networkCaptureProxy: options.networkCaptureProxy,
         clipboard: options.clipboard,
+        keychain: options.keychain,
         loopbackOnly: isLoopbackHost(host),
         execToken: previewToken,
         requirePreviewToken,
@@ -1497,12 +1497,13 @@ async function serve(
       disarm: async () => {
         try {
           await middleware.dispose();
+        } catch (error) {
+          console.error(`Could not dispose preview capabilities: ${errorWithCauses(error)}`);
         } finally {
           await disarmDevicesArmedHereAsync();
         }
       },
-      totalMs: SHUTDOWN_TIMEOUT_MS,
-      captureShareMs: CAPTURE_SHUTDOWN_SHARE_MS,
+      captureTimeoutMs: CAPTURE_SHUTDOWN_TIMEOUT_MS,
     });
 
   let owner: Awaited<ReturnType<typeof startSessionOwner>> | undefined;
@@ -1695,8 +1696,6 @@ async function serve(
   })();
 
   let shuttingDown = false;
-  // Capture and capability teardown share one shutdown budget, but capture gets only part of it:
-  // a stalled capture step must not use up the time disarming the devices needs.
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -2605,6 +2604,7 @@ Examples:
         networkCaptureProxy: opts.networkCaptureProxy,
         residentBoots,
         clipboard: isStreamHelper ? "unmanaged" : !capabilities.disable.includes("clipboard"),
+        keychain: isStreamHelper ? "unmanaged" : !capabilities.disable.includes("keychain"),
         networkCaptureFields: opts.networkCaptureField,
       });
     }
