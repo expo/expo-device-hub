@@ -465,7 +465,14 @@ describe("EmulatorAudioCapture", () => {
   });
 
   test("a blocked event loop is not taken for a stuck encoder", async () => {
-    for (const pcmFirst of [false, true]) {
+    // Block 520 ms with the tick first, with one frame first, or with the PCM of the block
+    // first (then the tick writes nothing); and block 1.2 s with `drain` before half a frame.
+    for (const [blockMs, pcmBytes, drainFirst] of [
+      [520, 0, false],
+      [520, OPUS_FRAME_BYTES, false],
+      [520, OPUS_FRAME_BYTES * 26, false],
+      [1_200, OPUS_FRAME_BYTES / 2, true],
+    ] as const) {
       const { clock, streams, encoders, capture } = setup();
       capture.subscribe(() => {});
       await clock.advance(20);
@@ -473,10 +480,11 @@ describe("EmulatorAudioCapture", () => {
       encoders.last.accept = false;
       await clock.advance(20);
       expect(capture.snapshot().encoderDroppedFrames).toBe(1);
-      // The event loop blocks for 520 ms while ffmpeg drains. Its `drain` waits behind the
-      // late tick (or behind PCM that came in first).
-      clock.jump(520);
-      if (pcmFirst) streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+      // The event loop blocks while ffmpeg drains. Its `drain` waits behind the late tick
+      // (or behind PCM that came in first).
+      clock.jump(blockMs);
+      if (drainFirst) encoders.last.accept = true;
+      if (pcmBytes) streams.last.send({ audio: pcm(5, pcmBytes) });
       await clock.advance(0);
       encoders.last.accept = true;
       await clock.advance(1);
@@ -484,6 +492,29 @@ describe("EmulatorAudioCapture", () => {
       expect(capture.snapshot().lastError).toBeNull();
       capture.close();
     }
+  });
+
+  test("restarts a stuck encoder after a blocked event loop while PCM flows", async () => {
+    const { clock, streams, encoders, capture } = setup();
+    capture.subscribe(() => {});
+    await clock.advance(20);
+    encoders.last.accept = false;
+    await clock.advance(20);
+    clock.jump(520);
+    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES * 26) });
+    // ffmpeg stays stuck while the emulator keeps sending 10 ms packets.
+    let elapsed = 0;
+    while (capture.snapshot().lastError === null && elapsed < 1_000) {
+      streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES / 2) });
+      await clock.advance(10);
+      elapsed += 10;
+    }
+    expect(capture.snapshot().lastError).toBe(
+      "Opus encoder: ffmpeg did not read its input for 500 ms",
+    );
+    // About 500 ms of running time after the block, not at once and not much later.
+    expect(elapsed).toBeGreaterThanOrEqual(480);
+    expect(elapsed).toBeLessThanOrEqual(560);
   });
 
   test("an empty packet does not keep capture out of its idle state", async () => {

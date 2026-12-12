@@ -415,8 +415,12 @@ export class EmulatorAudioCapture {
     const abort = this.#abort;
     if (!abort) return;
     const now = this.#clock.now();
-    if (!this.#tickYielded && now - this.#nextTickAtMs > TICK_LATE_MS) {
+    const lateMs = now - this.#nextTickAtMs;
+    if (!this.#tickYielded && lateMs > TICK_LATE_MS) {
       this.#tickYielded = true;
+      // ffmpeg could not get its `drain` to us during the block: count only the time the
+      // event loop ran. The next write that works clears the block.
+      if (this.#encoderBlockedSinceMs !== null) this.#encoderBlockedSinceMs += lateMs;
       this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), 1);
       return;
     }
@@ -451,8 +455,8 @@ export class EmulatorAudioCapture {
     // A listener stopped capture during a packet, or stopped and started it again: that run
     // has its own timer.
     if (this.#abort !== abort) return;
-    // Only the tick decides that ffmpeg is stuck: it runs after a turn of the event loop, so a
-    // `drain` that waited during a block has come in.
+    // Only the tick decides that ffmpeg is stuck. The block time is not counted (see above),
+    // and the tick runs after a turn of the event loop, so a waiting `drain` has come in.
     if (
       this.#encoder &&
       this.#encoderBlockedSinceMs !== null &&
