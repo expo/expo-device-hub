@@ -64,13 +64,21 @@ function createFakeAudio(initialState: AudioContextState = "running") {
     level: 0,
     byteAnalyserOnly: false,
     webAudio: true,
+    resumeRejects: false,
+    elementsCreated: 0,
     element: element as AudioElementLike & typeof element,
+    /** Changes the newest context's state, as a browser does on an interruption. */
+    setContextState: (_state: AudioContextState) => {},
   };
   const destination = { id: "speakers" };
   const createContext = (): AudioContextLike | null => {
     if (!audio.webAudio) return null;
     audio.contexts++;
     const context = { state: audio.state };
+    audio.setContextState = (state) => {
+      context.state = audio.state = state;
+      for (const listener of stateListeners) listener();
+    };
     return {
       get state() {
         return context.state;
@@ -100,6 +108,7 @@ function createFakeAudio(initialState: AudioContextState = "running") {
       }),
       resume: async () => {
         audio.resumeCalls++;
+        if (audio.resumeRejects) throw new Error("NotAllowedError");
         context.state = audio.state = "running";
         for (const listener of stateListeners) listener();
       },
@@ -116,7 +125,10 @@ function createFakeAudio(initialState: AudioContextState = "running") {
     audio,
     options: {
       createAudioContext: createContext,
-      createAudioElement: () => audio.element,
+      createAudioElement: () => {
+        audio.elementsCreated++;
+        return audio.element;
+      },
       createMediaStream: (track: MediaStreamTrack) => ({ track }) as unknown as MediaStream,
     },
   };
@@ -300,6 +312,37 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.element.srcObject).toBeNull();
   });
 
+  test("a track that goes away and comes back starts muted, with no path to the speakers", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const track = newTrack();
+    const h = await mountAudio(fake, memoryStorage(), track);
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+
+    await h.setTrack(null);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    await h.setTrack(track);
+    expect(h.state).toMatchObject({ available: true, muted: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    expect(fake.audio.contexts).toBe(2);
+
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+  });
+
+  test("if the browser refuses to resume audio in the click, it shows muted again", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    fake.audio.resumeRejects = true;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.resumeCalls).toBe(1);
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+  });
+
   test("an ended track hides the controls and closes the graph", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -341,6 +384,31 @@ describe("useDeviceAudio", () => {
     expect(page.count("keydown")).toBe(0);
   });
 
+  test("a tap, or a gesture after an interruption, resumes the context and the muted sink", async () => {
+    const page = stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio("suspended");
+    fake.audio.level = 0.5;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    const playsBefore = fake.audio.element.playCalls;
+    // On a touch screen, pointerdown is not a user activation: touchend is.
+    await act(async () => page.fire("touchend"));
+    expect(fake.audio.resumeCalls).toBe(1);
+    expect(fake.audio.element.playCalls).toBe(playsBefore + 1);
+    expect(h.state.playingSound).toBe(true);
+    expect(page.count("touchend")).toBe(0);
+
+    // iOS interrupts the context in the background; the next gesture resumes it again.
+    await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
+    expect(h.state.playingSound).toBe(false);
+    expect(page.count("click")).toBe(1);
+    await act(async () => page.fire("click"));
+    expect(fake.audio.resumeCalls).toBe(2);
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+  });
+
   test("without Web Audio, falls back to the element and reports a read-only volume", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -353,5 +421,12 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.element).toMatchObject({ muted: false, playCalls: 1 });
     await act(async () => h.state.toggleMute());
     expect(fake.audio.element.muted).toBe(true);
+    // Web Audio is tried again in the first unmute only; later unmutes keep the element.
+    const created = fake.audio.elementsCreated;
+    await act(async () => h.state.toggleMute());
+    await act(async () => h.state.toggleMute());
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.elementsCreated).toBe(created);
+    expect(fake.audio.element.muted).toBe(false);
   });
 });

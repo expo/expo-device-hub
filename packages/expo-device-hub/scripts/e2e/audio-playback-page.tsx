@@ -17,6 +17,10 @@ const mode = new URLSearchParams(location.search).get("mode") ?? "tone";
 declare global {
   interface Window {
     __audioE2E: {
+      /** Differs on every page load, so the runner knows a navigation finished. */
+      loadId: string;
+      mode: string;
+      framesDecoded: number;
       speakerConnections: number;
       speakerDisconnections: number;
       gains: GainNode[];
@@ -28,6 +32,9 @@ declare global {
 }
 
 const probe: Window["__audioE2E"] = {
+  loadId: crypto.randomUUID(),
+  mode,
+  framesDecoded: 0,
   speakerConnections: 0,
   speakerDisconnections: 0,
   gains: [],
@@ -151,7 +158,10 @@ function Harness() {
     const element = videoRef.current;
     if (!element || !stream) return;
     element.srcObject = stream;
-    const handle = element.requestVideoFrameCallback(() => markFrameDecoded());
+    const handle = element.requestVideoFrameCallback(() => {
+      probe.framesDecoded++;
+      markFrameDecoded();
+    });
     return () => element.cancelVideoFrameCallback(handle);
   }, [stream, markFrameDecoded]);
   return (

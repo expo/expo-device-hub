@@ -25,6 +25,7 @@ type ControlsState = {
   context: string | null;
   speakers: number;
   gain: number | null;
+  videoMuted: boolean | null;
 } | null;
 
 const READ_CONTROLS = `(() => {
@@ -40,6 +41,7 @@ const READ_CONTROLS = `(() => {
     context: probe.contexts.at(-1)?.state ?? null,
     speakers: probe.speakerConnections - probe.speakerDisconnections,
     gain: gain ? gain.gain.value : null,
+    videoMuted: document.querySelector("video")?.muted ?? null,
   };
 })()`;
 
@@ -75,6 +77,18 @@ async function waitFor<T>(
     value = await browser.evaluate<T>(expression);
   }
   return value;
+}
+
+/** Loads `url` and waits until the new page runs: Page.navigate does not wait for it. */
+async function load(browser: Browser, url: string, mode: string) {
+  const previous = await browser.evaluate<string | null>("window.__audioE2E?.loadId ?? null");
+  await browser.navigate(url);
+  await waitFor<{ loadId: string; mode: string } | null>(
+    browser,
+    "window.__audioE2E ? { loadId: window.__audioE2E.loadId, mode: window.__audioE2E.mode } : null",
+    (page) => page !== null && page.loadId !== previous && page.mode === mode,
+    `load ${url}`,
+  );
 }
 
 async function clickMute(browser: Browser) {
@@ -121,6 +135,7 @@ export async function runPlaybackChecks(
   check(state!.context === "running", "Unmute runs the audio context", state);
   check(state!.gain === 1, "Unmute plays at the default volume", state);
   check(state!.playing === "false", "No playing sign while unmuted", state);
+  check(state!.videoMuted === true, "The video element stays muted", state);
   log("unmuted by a real click: speakers connected, context running");
 
   await browser.evaluate(SET_VOLUME(0.3));
@@ -146,8 +161,7 @@ export async function runPlaybackChecks(
   // Unmute, then reload: the new page starts muted with the remembered volume.
   await clickMute(browser);
   await waitFor<ControlsState>(browser, READ_CONTROLS, (next) => next?.muted === "false", "unmute");
-  await browser.navigate(pageUrl);
-  await pause(500);
+  await load(browser, pageUrl, "tone");
   state = await waitFor<ControlsState>(browser, READ_CONTROLS, visible, "controls after reload");
   check(state!.muted === "true" && state!.speakers === 0, "A reload starts muted", state);
   check(state!.volume === "0.3", "A reload restores the volume", state);
@@ -162,17 +176,26 @@ export async function runNoRtpCheck(
   pageUrl: string,
   log: (step: string) => void,
 ) {
-  await browser.navigate(`${pageUrl}?mode=no-rtp`);
+  await load(browser, `${pageUrl}?mode=no-rtp`, "no-rtp");
   const answer = await waitFor<string>(
     browser,
-    "window.__audioE2E?.answer ?? ''",
+    "window.__audioE2E.answer",
     (sdp) => sdp.length > 0,
     "no-rtp answer",
   );
   check(answerAcceptsAudio(answer), "The no-rtp answer accepts audio (sendonly with an SSRC)");
+  // The peer connected: video from the same answer decodes.
+  await waitFor<number>(
+    browser,
+    "window.__audioE2E.framesDecoded",
+    (frames) => frames > 0,
+    "no-rtp video",
+  );
   await pause(4_000);
   const state = await browser.evaluate<ControlsState>(READ_CONTROLS);
   check(state === null, "No control without audio RTP", state);
+  const errors = await browser.evaluate<string[]>("window.__audioE2E.errors");
+  check(errors.length === 0, "No page errors", errors);
   log("answer accepted audio but no RTP arrived: no control");
 }
 
