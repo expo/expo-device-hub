@@ -25,14 +25,23 @@ export async function relaunchAppWithPreparation<T>(
   discardPreparation: (prepared: T) => Promise<void>,
 ): Promise<T> {
   return await withLaunchStateLock(udid, async () => {
+    // @ref LLP 0007.000#startup-and-adoption — the launch lock cannot prevent an external reboot.
+    assertResidentMetadataPresent(udid);
     const state = readLaunchState(udid) ?? { launchArgs: [], capabilities: {} };
+    const verifyBoot = residentBootVerifier(udid, state);
+    const restart = async () => {
+      if (verifyBoot) await verifyBoot();
+      await startTarget(udid, bundleId, state);
+    };
+    if (verifyBoot) await verifyBoot();
     await terminateForRelaunch(udid, bundleId);
+    if (verifyBoot) await verifyBoot();
     let prepared: T;
     try {
       prepared = await prepare();
     } catch (error) {
       try {
-        await startTarget(udid, bundleId, state);
+        await restart();
       } catch (restartError) {
         throw new AggregateError(
           [error, restartError],
@@ -42,7 +51,7 @@ export async function relaunchAppWithPreparation<T>(
       throw error;
     }
     try {
-      await startTarget(udid, bundleId, state);
+      await restart();
     } catch (error) {
       // Remove preparation before another launch can pick it up.
       try {

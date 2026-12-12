@@ -67,10 +67,15 @@ async function answerOnce(
   const path = join(mailbox(root).requests, name!);
   const request = JSON.parse(await fs.readFile(path, "utf-8"));
   await fs.rm(path);
-  const done = join(mailbox(root).responses, `${request.nonce}.json`);
-  await fs.writeFile(`${done}.pending`, JSON.stringify(answer(request)));
-  await fs.rename(`${done}.pending`, done);
+  await publishAnswer(root, request.nonce, answer(request));
   return request;
+}
+
+// Match the helper's atomic publication so polling cannot see a partial answer.
+async function publishAnswer(root: string, nonce: string, answer: unknown) {
+  const done = join(mailbox(root).responses, `${nonce}.json`);
+  await fs.writeFile(`${done}.pending`, JSON.stringify(answer));
+  await fs.rename(`${done}.pending`, done);
 }
 
 describe("requestKeychain", () => {
@@ -104,10 +109,7 @@ describe("requestKeychain", () => {
         second.then(() => true),
         Bun.sleep(200).then(() => false),
       ]);
-      await fs.writeFile(
-        join(mailbox(root).responses, `${nonce}.json`),
-        JSON.stringify({ nonce, results: [{ status: 0 }] }),
-      );
+      await publishAnswer(root, nonce, { nonce, results: [{ status: 0 }] });
       expect(await first).toEqual([{ status: 0 }]);
       await second;
       expect(completedEarly).toBe(false);
@@ -187,10 +189,7 @@ describe("requestKeychain", () => {
       // Claimed before the 100 ms deadline, answered after it.
       await fs.rename(path, `${path}.claimed`);
       await Bun.sleep(400);
-      await fs.writeFile(
-        join(mailbox(root).responses, `${nonce}.json`),
-        JSON.stringify({ nonce, results: [{ status: 0 }] }),
-      );
+      await publishAnswer(root, nonce, { nonce, results: [{ status: 0 }] });
     })();
     expect(await requestKeychain(root, [SET], { timeoutMs: 100 })).toEqual([{ status: 0 }]);
   });

@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Gabe Debes
 **Date:** 2026-10-27
-**Revised:** 2026-12-03
+**Revised:** 2026-12-11
 **Related:** LLP 0007, LLP 0010
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -67,7 +67,7 @@ Without a built dylib the capability declines, so the session still starts. A `c
 
 The CLI selects a single booted iOS Simulator. When several booted iOS Simulators match, pass `-d` with the intended device's UUID [observed: `targetOf` in `src/keychain-cli.ts`].
 
-`--relaunch` holds the device launch lock while stopping the app, publishing the request, and restarting the app with its recorded arguments. It releases the lock before waiting for the helper's answer. If publishing fails after the app stops, serve-sim attempts to restart it and reports the publication failure. It reports both errors if restarting also fails. An app that cached a read in an early native launch callback needs another restart after acknowledgement. If the app does not claim the request, serve-sim withdraws it and the command fails. A lost answer after the app claimed the request leaves the result uncertain [observed: `runKeychainOperations` and `requestKeychainUnlocked` in `src/sim-keychain.ts`]. Deleting a key that does not exist succeeds.
+`--relaunch` holds the device launch lock while stopping the app, publishing the request, and restarting the app with its recorded arguments. For a Simulator enrolled in resident egress, it verifies the boot identity before stopping the app, before publishing, and before either restart attempt. It releases the lock before waiting for the helper's answer. If publishing fails after the app stops, serve-sim attempts to restart it and reports the publication failure. It reports both errors if restarting also fails. An app that cached a read in an early native launch callback needs another restart after acknowledgement. If the app does not claim the request, serve-sim withdraws it and the command fails. A lost answer after the app claimed the request leaves the result uncertain [observed: `runKeychainOperations` and `requestKeychainUnlocked` in `src/sim-keychain.ts`]. Deleting a key that does not exist succeeds.
 
 ## Not there yet
 

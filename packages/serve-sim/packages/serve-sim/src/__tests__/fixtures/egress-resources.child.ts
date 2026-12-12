@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import * as config from "../../capabilities/runtime/config";
 import { readLaunchState, writeLaunchState } from "../../capabilities/runtime/state";
 import { releaseLaunchState } from "../../capabilities/runtime/manager";
-import { launchApp } from "../../launch-app";
+import { launchApp, relaunchAppWithPreparation } from "../../launch-app";
 import { useTempStateDir, withShimsAsync } from "../helpers";
 
 const work = mkdtempSync(join(tmpdir(), "serve-sim-egress-resources-"));
@@ -766,6 +766,51 @@ for (const replacement of ["before-callback", "during-callback", "none"] as cons
     }
   });
 }
+
+test.each(["before stop", "during stop", "during preparation", "on preparation failure"])(
+  "Keychain relaunch refuses a replacement boot %s",
+  async (phase) => {
+    await prepareResidentEgress(udid, "block");
+    writeFileSync(bootFile, JSON.stringify({ pid: 1234, startedAt: "1720000000:42" }));
+    await bootFixture();
+    const replacement = JSON.stringify({ pid: 1234, startedAt: "1720000001:42" });
+    const log = join(state.dir, "keychain-launches");
+    writeFileSync(log, "");
+    if (phase === "before stop") writeFileSync(bootFile, replacement);
+    const prepare = mock(async () => {
+      writeFileSync(bootFile, replacement);
+      if (phase === "on preparation failure") throw new Error("publication failed");
+      return "request";
+    });
+    const discard = mock(async (_request: string) => {});
+    const error = await withShimsAsync(
+      {
+        xcrun: `#!/usr/bin/env node
+const fs = require("fs");
+fs.appendFileSync(${JSON.stringify(log)}, process.argv[3] + "\\n");
+if (${phase === "during stop"}) fs.writeFileSync(${JSON.stringify(bootFile)}, ${JSON.stringify(replacement)});
+`,
+      },
+      async () => {
+        await relaunchAppWithPreparation(udid, "com.example.fixture", prepare, discard);
+      },
+    ).catch((error: unknown) => error);
+    if (phase === "on preparation failure") {
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors.map(String)).toEqual([
+        expect.stringContaining("publication failed"),
+        expect.stringContaining("boot changed"),
+      ]);
+    } else {
+      expect(String(error)).toContain("boot changed");
+    }
+    expect(readFileSync(log, "utf8")).toBe(phase === "before stop" ? "" : "terminate\n");
+    expect(prepare).toHaveBeenCalledTimes(
+      phase === "before stop" || phase === "during stop" ? 0 : 1,
+    );
+    expect(discard).toHaveBeenCalledTimes(phase === "during preparation" ? 1 : 0);
+  },
+);
 
 test("app startup skips launch and native rollback when a replacement follows termination", async () => {
   await prepareResidentEgress(udid, "passthrough");
