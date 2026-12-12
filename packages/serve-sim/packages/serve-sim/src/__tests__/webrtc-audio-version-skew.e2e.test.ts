@@ -24,6 +24,7 @@ function buildSkewAnswerInterceptor(
   return `(() => {
     const log = [];
     window.__AUDIO_NEGOTIATION__ = log;
+    window.__AUDIO_MODE__ = ${JSON.stringify(mode)};
     const mode = ${JSON.stringify(mode)};
     const rewriteAudioSection = (sdp) => {
       if (mode === "passthrough") return sdp;
@@ -146,7 +147,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       const videoReady = await pollUntil(
         () =>
           cdp.evaluate<boolean>(`(() => {
-            const video = document.querySelector("video");
+            // The mode marker proves this is the new document, not the last mode's playing page.
+            const video = window.__AUDIO_MODE__ === ${JSON.stringify(mode)} && document.querySelector("video");
             return Boolean(video && video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2);
           })()`),
         30_000,

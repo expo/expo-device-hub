@@ -57,6 +57,9 @@ describe("sdpAnswerAcceptsAudio", () => {
       "",
       undefined,
       null,
+      // A broken or hostile server's JSON: must not throw before setRemoteDescription rejects it.
+      123 as unknown as string,
+      {} as unknown as string,
     ];
     for (const sdp of rejected) expect(sdpAnswerAcceptsAudio(sdp)).toBe(false);
   });
