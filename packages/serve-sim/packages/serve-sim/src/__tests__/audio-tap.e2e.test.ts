@@ -27,27 +27,41 @@ if (!OPTED_IN) {
   );
 }
 
-function booted(udid: string | undefined): string | null {
-  if (!udid) return null;
+/** The simulator's state ("Booted", "Shutdown", ...), or null when it is not found. */
+function deviceState(udid: string): string | null {
   try {
-    const out = execFileSync("xcrun", ["simctl", "list", "devices", "booted", "-j"], {
+    const out = execFileSync("xcrun", ["simctl", "list", "devices", "-j"], {
       encoding: "utf-8",
       timeout: 30_000,
     });
-    return out.includes(udid) ? udid : null;
+    const { devices } = JSON.parse(out) as {
+      devices: Record<string, { udid: string; state: string }[]>;
+    };
+    const found = Object.values(devices)
+      .flat()
+      .find((device) => device.udid === udid);
+    return found?.state ?? null;
   } catch {
     return null;
   }
 }
 
+function booted(udid: string | undefined): string | null {
+  return udid && deviceState(udid) === "Booted" ? udid : null;
+}
+
 const first = OPTED_IN ? e2eDevice() : null;
-// A second simulator proves that one tap never hears another simulator.
-const secondUdid = OPTED_IN ? booted(process.env.SERVE_SIM_AUDIO_TAP_SECOND_UDID?.trim()) : null;
+// A second simulator proves that one tap never hears another simulator. Only the
+// two tests that need it skip without it; once it is named, it must be usable.
+const secondRequested = process.env.SERVE_SIM_AUDIO_TAP_SECOND_UDID?.trim();
+const secondUdid = OPTED_IN ? booted(secondRequested) : null;
 const second = secondUdid === first ? null : secondUdid;
 const artifacts = audioTapBuilt() && existsSync(AUDIO_FIXTURE_APP);
 if (OPTED_IN) {
   requireE2E("audio tap capture", first !== null && artifacts);
-  requireE2E("audio tap isolation (SERVE_SIM_AUDIO_TAP_SECOND_UDID)", second !== null);
+  if (secondRequested) {
+    requireE2E("audio tap isolation (SERVE_SIM_AUDIO_TAP_SECOND_UDID)", second !== null);
+  }
 }
 
 function launchFixture(udid: string, args: string[]): void {
@@ -173,7 +187,7 @@ describe.skipIf(!OPTED_IN || first === null || !artifacts)(
           );
         } finally {
           await run.stop("SIGKILL");
-          execFileSync("xcrun", ["simctl", "boot", second!], { timeout: 120_000 });
+          // Boots it only if it is not booted, so a failure above stays the reported one.
           execFileSync("xcrun", ["simctl", "bootstatus", second!, "-b"], {
             stdio: "ignore",
             timeout: 300_000,

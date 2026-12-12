@@ -43,11 +43,14 @@ final class SimulatorTap {
   private var tapped: [AudioObjectID] = []
   private var timer: DispatchSourceTimer?
   private var listener: AudioObjectPropertyListenerBlock?
-  private(set) var sampleRate = OutputFormat.sampleRate
-  /// Called on `queue` when the tap can no longer be read as it was set up.
-  private let onFailure: (String) -> Void
+  private var format: TapFormat?
+  /// The IOProc's conversion buffers: all channels (or the left one), and the right one.
+  private var scratch: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>)?
+  var sampleRate: Double { format?.sampleRate ?? OutputFormat.sampleRate }
+  /// Called on `queue` when the tap can no longer be read: the exit code, the error, and why.
+  private let onFailure: (ExitCode, ErrorCode, String) -> Void
 
-  init(launchdSim: pid_t, queue: DispatchQueue, onFailure: @escaping (String) -> Void) {
+  init(launchdSim: pid_t, queue: DispatchQueue, onFailure: @escaping (ExitCode, ErrorCode, String) -> Void) {
     self.launchdSim = launchdSim
     self.queue = queue
     self.onFailure = onFailure
@@ -80,14 +83,14 @@ final class SimulatorTap {
     var status = AudioHardwareCreateProcessTap(description, &tapID)
     guard status == noErr else { throw TapError(message: "AudioHardwareCreateProcessTap failed: \(status)") }
 
-    // Every tap seen so far was 32-bit float; anything else fails clearly instead of as noise.
-    guard let format = readValue(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()),
-      format.mFormatID == kAudioFormatLinearPCM,
-      format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-      format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
-      format.mBitsPerChannel == 32, format.mSampleRate > 0
-    else { throw TapError(message: "the tap's format is not 32-bit little-endian float PCM") }
-    sampleRate = format.mSampleRate
+    guard let read = readValue(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()) else {
+      throw TapError(message: "cannot read the tap's format")
+    }
+    guard let format = TapFormat(read) else {
+      throw TapError(
+        message: "unsupported tap format: \(read.mBitsPerChannel)-bit, flags \(read.mFormatFlags), \(read.mSampleRate) Hz")
+    }
+    self.format = format
 
     // Only the tap: an output sub-device would add its own input streams to the
     // IOProc's buffers and would need a default output device, which a CI Mac may lack.
@@ -111,18 +114,39 @@ final class SimulatorTap {
 
   /// Starts the IOProc. `onAudio` runs on the HAL's real-time thread: it must not block.
   func start(ring: AudioRing, onAudio: @escaping () -> Void) throws {
-    // A nil queue runs the block on the HAL's own I/O thread.
+    guard let format else { throw TapError(message: "start before create") }
+    let maxFrames = AudioRing.maxWriteFrames
+    let maxChannels = format.interleaved ? format.channels : 1
+    let all = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames * maxChannels)
+    let right = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+    scratch = (all, right)
+    let bytes = format.sample.bytes
+    // Worked out here, not in the IOProc: a key path lookup calls into the Swift runtime.
+    let buffersOffset = MemoryLayout<AudioBufferList>.offset(of: \AudioBufferList.mBuffers)!
+    // A nil queue runs the block on the HAL's own I/O thread. It reads the buffer list
+    // through raw pointers and converts into the buffers above: no allocation, no locks.
     var status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, _, _ in
-      let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-      if buffers.count == 1, let data = buffers[0].mData {
+      let count = Int(input.pointee.mNumberBuffers)
+      let buffers = (UnsafeRawPointer(input) + buffersOffset).assumingMemoryBound(to: AudioBuffer.self)
+      if format.interleaved {
         let channels = Int(max(buffers[0].mNumberChannels, 1))
-        let frames = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size / channels
-        ring.write(interleaved: data.assumingMemoryBound(to: Float.self), frames: frames, channels: channels)
-      } else if buffers.count >= 2, let left = buffers[0].mData, let right = buffers[1].mData {
-        let frames = Int(min(buffers[0].mDataByteSize, buffers[1].mDataByteSize)) / MemoryLayout<Float>.size
-        ring.write(
-          left: left.assumingMemoryBound(to: Float.self), right: right.assumingMemoryBound(to: Float.self),
-          frames: frames)
+        if count >= 1, channels <= maxChannels, let data = buffers[0].mData {
+          let frames = Int(buffers[0].mDataByteSize) / (bytes * channels)
+          // Only the newest frames fit; the ring keeps no more than this anyway.
+          let skip = max(0, frames - maxFrames)
+          format.convert(UnsafeRawPointer(data) + skip * channels * bytes, count: (frames - skip) * channels, into: all)
+          ring.write(interleaved: all, frames: frames - skip, channels: channels)
+        }
+      } else if count >= 1, let leftData = buffers[0].mData {
+        // One buffer per channel; a single buffer is mono.
+        let rightBuffer = count >= 2 ? buffers[1] : buffers[0]
+        if let rightData = rightBuffer.mData {
+          let frames = Int(min(buffers[0].mDataByteSize, rightBuffer.mDataByteSize)) / bytes
+          let skip = max(0, frames - maxFrames)
+          format.convert(UnsafeRawPointer(leftData) + skip * bytes, count: frames - skip, into: all)
+          format.convert(UnsafeRawPointer(rightData) + skip * bytes, count: frames - skip, into: right)
+          ring.write(left: all, right: right, frames: frames - skip)
+        }
       }
       onAudio()
     }
@@ -149,12 +173,19 @@ final class SimulatorTap {
 
   private func refresh() {
     guard tapID != kAudioObjectUnknown else { return }
-    // The resampler was made for one rate. If the host output changes rate, stop
-    // rather than send audio at the wrong pitch; serve-sim can start the helper again.
-    if let rate = readValue(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription())?.mSampleRate,
-      rate > 0, rate != sampleRate
+    // A "Don't Allow" answered while the tap runs, or a later revoke.
+    if preflightAudioCapture() == .denied {
+      onFailure(.permissionRequired, .permissionRequired, "macOS denied System Audio Recording")
+      return
+    }
+    // The IOProc and the resampler were set up for one format. If the host output
+    // changes it, stop rather than send noise or the wrong pitch; serve-sim can start the helper again.
+    if let read = readValue(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()),
+      TapFormat(read) != format
     {
-      onFailure("the tap's sample rate changed from \(sampleRate) Hz to \(rate) Hz")
+      onFailure(
+        .failure, .tapFailed,
+        "the tap's format changed from \(sampleRate) Hz to \(read.mSampleRate) Hz, \(read.mBitsPerChannel)-bit")
       return
     }
     let processes = simulatorProcesses()
@@ -186,6 +217,11 @@ final class SimulatorTap {
         AudioDeviceStop(aggregateID, ioProc)
         AudioDeviceDestroyIOProcID(aggregateID, ioProc)
         self.ioProc = nil
+        if let scratch {
+          scratch.0.deallocate()
+          scratch.1.deallocate()
+          self.scratch = nil
+        }
       }
       AudioHardwareDestroyAggregateDevice(aggregateID)
       aggregateID = AudioObjectID(kAudioObjectUnknown)

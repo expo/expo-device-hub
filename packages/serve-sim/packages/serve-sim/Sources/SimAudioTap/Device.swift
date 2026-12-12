@@ -33,7 +33,14 @@ enum HostProcesses {
     guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
     var buffer = [UInt8](repeating: 0, count: size)
     guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return nil }
-    // Layout: argc (Int32), the executable path, NUL padding, then argc NUL-ended strings.
+    return parseArguments(Array(buffer.prefix(size)))
+  }
+
+  /// argv from a KERN_PROCARGS2 buffer: argc (Int32), the executable path, NUL
+  /// padding, then argc NUL-ended strings. The environment after them is left out.
+  static func parseArguments(_ buffer: [UInt8]) -> [String]? {
+    let size = buffer.count
+    guard size > 4 else { return nil }
     let argc = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
     var index = 4
     while index < size && buffer[index] != 0 { index += 1 }
@@ -71,5 +78,10 @@ func findLaunchdSim(udid: String) -> pid_t? {
       HostProcesses.name(pid) == "launchd_sim"
         && (HostProcesses.arguments(pid)?.contains { $0.uppercased().contains(marker) } ?? false)
     })
-  return matches.first { pid in HostProcesses.parent(pid).map { !matches.contains($0) } ?? false }
+  return rootMatch(matches, parent: HostProcesses.parent)
+}
+
+/// The match whose parent is known and is not itself a match.
+func rootMatch(_ matches: Set<pid_t>, parent: (pid_t) -> pid_t?) -> pid_t? {
+  matches.first { pid in parent(pid).map { !matches.contains($0) } ?? false }
 }

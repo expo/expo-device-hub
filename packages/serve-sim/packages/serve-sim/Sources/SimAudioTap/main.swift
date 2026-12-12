@@ -112,8 +112,8 @@ case .tap:
   }
 
   control.async {
-    let made = SimulatorTap(launchdSim: launchdSim, queue: control) { message in
-      shutdown(.failure, error: (.tapFailed, message))
+    let made = SimulatorTap(launchdSim: launchdSim, queue: control) { exitCode, code, message in
+      shutdown(exitCode, error: (code, message))
     }
     tap = made
     do {
@@ -123,7 +123,12 @@ case .tap:
       madeWriter.start()
       try made.start(ring: ring, onAudio: { madeWriter.notify() })
     } catch let error as TapError {
-      shutdown(.failure, error: (.tapFailed, error.message))
+      // A "Don't Allow" answered during AudioDeviceStart can end it with an error.
+      if preflightAudioCapture() == .denied {
+        shutdown(.permissionRequired, error: (.permissionRequired, "macOS denied System Audio Recording for \(helperPath)"))
+      } else {
+        shutdown(.failure, error: (.tapFailed, error.message))
+      }
     } catch {
       shutdown(.failure, error: (.tapFailed, "\(error)"))
     }

@@ -66,14 +66,21 @@ enum CapturePermission {
 }
 
 /// Reads the "System Audio Recording" decision without prompting, so a known denial
-/// fails at once. What a denied tap does is not tested; this check does not depend on it.
-func preflightAudioCapture() -> CapturePermission {
+/// fails at once. It runs before the tap, after a failed start, and on every refresh.
+/// A denial answered at the prompt was not tested.
+private typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
+
+/// Looked up once: the tap checks it again on every refresh.
+private let tccPreflight: Preflight? = {
   guard
     let tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW),
     let symbol = dlsym(tcc, "TCCAccessPreflight")
-  else { return .unknown }
-  typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
-  let preflight = unsafeBitCast(symbol, to: Preflight.self)
+  else { return nil }
+  return unsafeBitCast(symbol, to: Preflight.self)
+}()
+
+func preflightAudioCapture() -> CapturePermission {
+  guard let preflight = tccPreflight else { return .unknown }
   switch preflight("kTCCServiceAudioCapture" as CFString, nil) {
   case 0: return .granted
   case 1: return .denied
