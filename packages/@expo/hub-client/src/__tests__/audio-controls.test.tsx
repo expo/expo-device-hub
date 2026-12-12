@@ -40,6 +40,8 @@ function stubPage() {
     visibilityState: "visible",
     addEventListener() {},
     removeEventListener() {},
+    // No Web Audio here: the hook plays through this element.
+    createElement: () => ({ muted: true, volume: 1, srcObject: null, play: async () => {} }),
   });
 }
 
@@ -74,6 +76,9 @@ describe("AudioControls", () => {
     expect(byId("device-audio-playing-indicator")).toHaveLength(0);
     await render({ ...state, playingSound: true });
     expect(byId("device-audio-playing-indicator")).toHaveLength(1);
+    const style = byId("device-audio-controls")[0]!.props.style;
+    expect(style.border).toBeUndefined();
+    expect(style.borderColor).toContain("border-info");
     expect(byId("device-audio-mute-button")[0]!.props["aria-label"]).toContain("playing sound");
     await render({ ...state, muted: false, playingSound: true });
     expect(byId("device-audio-playing-indicator")).toHaveLength(0);

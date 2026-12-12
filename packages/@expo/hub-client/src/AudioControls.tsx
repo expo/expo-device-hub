@@ -24,7 +24,10 @@ const CONTAINER_STYLE: CSSProperties = {
   padding: "0 10px 0 2px",
   borderRadius: "var(--expo-radius-full, 9999px)",
   backgroundColor: "var(--expo-theme-background-element, Canvas)",
-  border: "1px solid var(--expo-theme-border-default, GrayText)",
+  // Longhands: React would clear a borderColor set next to a `border` shorthand badly.
+  borderWidth: 1,
+  borderStyle: "solid",
+  borderColor: "var(--expo-theme-border-default, GrayText)",
   boxShadow: "var(--expo-theme-shadows-sm, none)",
   userSelect: "none",
   WebkitUserSelect: "none",

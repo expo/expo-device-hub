@@ -28,7 +28,13 @@ function stubPage(innerWidth: number) {
     removeEventListener() {},
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   });
-  stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+  stubGlobal("document", {
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+    // No Web Audio here: the hook plays through this element.
+    createElement: () => ({ muted: true, volume: 1, srcObject: null, play: async () => {} }),
+  });
 }
 
 const device = {
