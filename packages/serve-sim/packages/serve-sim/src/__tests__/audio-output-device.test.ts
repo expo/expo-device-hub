@@ -457,4 +457,59 @@ describe("DeviceAudioOutput", () => {
     expect(main.enabled).toEqual([true, false]);
     expect(audio.status().peers).toBe(0);
   });
+
+  test("close waits for a capture that was detached just before", async () => {
+    const { audio } = setup();
+    const panel = new FakeTarget(50);
+    audio.attach(panel);
+    await flush();
+    void audio.detach(panel);
+    await audio.close();
+    expect(panel.unsubscribed).toBe(true);
+  });
+
+  test("a long healthy run that serve-sim stopped resets the wait", async () => {
+    const { audio, processes, timers, advance } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    const fail = (index: number) =>
+      processes[index]!.options.onExit({
+        failure: { code: "exited", message: "" },
+        exitCode: 1,
+        signal: null,
+      });
+    fail(0);
+    advance(30_000);
+    timers[0]!.callback();
+    // The second run streams for 10 minutes, then the last viewer leaves.
+    advance(600_000);
+    main.peers(0);
+    await flush();
+    main.peers(1);
+    expect(processes).toHaveLength(3);
+    fail(2);
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000, 30_000]);
+  });
+
+  test("a capture that throws does not stop the failure handling for the others", async () => {
+    const { audio, processes, timers } = setup();
+    const broken = new FakeTarget();
+    const main = new FakeTarget();
+    audio.attach(broken);
+    audio.attach(main);
+    broken.setAudioOutputEnabled = (enabled: boolean) => {
+      broken.enabled.push(enabled);
+      throw new Error("capture released");
+    };
+    main.peers(1);
+    processes[0]!.options.onEvent?.({ event: "error", code: "tap-failed", message: "" });
+    expect(main.enabled).toEqual([true, false]);
+    expect(processes[0]!.stopped).toBe(true);
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000]);
+    await flush();
+    timers[0]!.callback();
+    expect(main.enabled).toEqual([true, false, true]);
+    expect(processes).toHaveLength(2);
+  });
 });

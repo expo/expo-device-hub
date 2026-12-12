@@ -63,6 +63,8 @@ const DEFAULT_HEALTHY_RUN_MS = 60_000;
 export class DeviceAudioOutput {
   private readonly peers = new Map<AudioCaptureTarget, number>();
   private readonly unsubscribes = new Map<AudioCaptureTarget, Promise<() => Promise<void>>>();
+  /** Unsubscribes in progress, so close() also waits for a capture detached just before. */
+  private readonly detaching = new Set<Promise<void>>();
   private process?: TapProcess;
   private processStartedAt = 0;
   private stopping?: Promise<void>;
@@ -135,7 +137,11 @@ export class DeviceAudioOutput {
     this.unsubscribes.delete(target);
     this.peers.delete(target);
     this.reconcile();
-    return unsubscribe ? unsubscribe.then((stop) => stop()).catch(() => {}) : Promise.resolve();
+    if (!unsubscribe) return Promise.resolve();
+    const detached = unsubscribe.then((stop) => stop()).catch(() => {});
+    this.detaching.add(detached);
+    void detached.finally(() => this.detaching.delete(detached));
+    return detached;
   }
 
   status(): DeviceAudioStatus {
@@ -176,8 +182,8 @@ export class DeviceAudioOutput {
     this.closed = true;
     this.retryTimer?.cancel();
     this.retryTimer = undefined;
-    const detached = [...this.unsubscribes.keys()].map((target) => this.detach(target));
-    await Promise.all([...detached, this.stopProcess()]);
+    for (const target of this.unsubscribes.keys()) void this.detach(target);
+    await Promise.all([...this.detaching, this.stopProcess()]);
     if (this.state !== "off") this.state = "idle";
   }
 
@@ -243,7 +249,7 @@ export class DeviceAudioOutput {
   }
 
   private handleExit(exit: AudioTapExit): void {
-    const ranFor = this.now() - this.processStartedAt;
+    this.noteRunEnded();
     this.droppedChunks += this.process?.droppedChunks ?? 0;
     this.process = undefined;
     this.processes = undefined;
@@ -265,7 +271,6 @@ export class DeviceAudioOutput {
       return;
     }
     // @ref LLP 0032#ios-capture-permission — a failed tap leaves video running and retries later.
-    if (ranFor >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) this.failuresInRow = 0;
     this.failuresInRow += 1;
     const delay = Math.min(
       (this.options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS) * 2 ** (this.failuresInRow - 1),
@@ -289,12 +294,25 @@ export class DeviceAudioOutput {
   }
 
   private setTargetsEnabled(enabled: boolean): void {
-    for (const target of this.peers.keys()) target.setAudioOutputEnabled(enabled);
+    for (const target of this.peers.keys()) {
+      try {
+        target.setAudioOutputEnabled(enabled);
+      } catch {
+        // A capture that is already gone sends no audio either way.
+      }
+    }
+  }
+
+  /** A run at least healthyRunMs long, however it ended, resets the failure count. */
+  private noteRunEnded(): void {
+    const ranFor = this.now() - this.processStartedAt;
+    if (ranFor >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) this.failuresInRow = 0;
   }
 
   private stopProcess(): Promise<void> {
     const process = this.process;
     if (!process) return this.stopping ?? Promise.resolve();
+    this.noteRunEnded();
     this.droppedChunks += process.droppedChunks;
     this.process = undefined;
     this.processes = undefined;
