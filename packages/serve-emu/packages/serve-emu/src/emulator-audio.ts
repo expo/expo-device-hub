@@ -40,6 +40,12 @@ const MAX_DRIFT_FRAMES = 400 / OPUS_FRAME_MS;
 const MAX_IDLE_FILL_FRAMES = Math.ceil(IDLE_AFTER_MS / OPUS_FRAME_MS) + 1;
 /** After a longer stall of the event loop, restart the clock instead of catching up. */
 const MAX_CATCH_UP_FRAMES = 50;
+/**
+ * A tick this late means the event loop was blocked. A late timer can run before the I/O that
+ * waited during the block, so the tick first waits one turn of the loop: PCM and ffmpeg's
+ * `drain` come in, and the block is not taken for an idle emulator or a stuck encoder.
+ */
+const TICK_LATE_MS = OPUS_FRAME_MS / 2;
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 5_000;
 const ENCODER_RESTART_MS = 1_000;
@@ -174,6 +180,9 @@ export class EmulatorAudioCapture {
   #encoder: OpusEncoderLike | null = null;
   #tickTimer: unknown = null;
   #encoderRestartTimer: unknown = null;
+  #nextTickAtMs = 0;
+  /** True while a late tick waits one turn of the event loop. */
+  #tickYielded = false;
   #clockStartMs = 0;
   /** Frames encoded since the clock started: the encoded time, in frames. */
   #frames = 0;
@@ -242,6 +251,7 @@ export class EmulatorAudioCapture {
     this.#frames = 0;
     this.#lastPcmAtMs = Number.NEGATIVE_INFINITY;
     this.#idle = true;
+    this.#tickYielded = false;
     this.#startEncoder();
     this.#scheduleTick();
     void this.#readLoop(abort.signal);
@@ -271,9 +281,13 @@ export class EmulatorAudioCapture {
         onPacket: (packet) => {
           if (!encoder || this.#encoder !== encoder) return;
           this.#packetsEncoded++;
-          for (const { listener } of this.#listeners) {
+          // A copy: a listener added during this packet gets the next one. A listener can stop
+          // capture (and start it again): then this encoder's packet goes to nobody else.
+          for (const entry of [...this.#listeners]) {
+            if (this.#encoder !== encoder) break;
+            if (!this.#listeners.has(entry)) continue;
             try {
-              listener(packet);
+              entry.listener(packet);
             } catch {}
           }
         },
@@ -389,6 +403,7 @@ export class EmulatorAudioCapture {
   #scheduleTick(): void {
     const nextAt = this.#clockStartMs + (this.#clockFrames(this.#clock.now()) + 1) * OPUS_FRAME_MS;
     const delay = Math.max(1, nextAt - this.#clock.now());
+    this.#nextTickAtMs = nextAt;
     this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), delay);
   }
 
@@ -397,6 +412,12 @@ export class EmulatorAudioCapture {
     const abort = this.#abort;
     if (!abort) return;
     const now = this.#clock.now();
+    if (!this.#tickYielded && now - this.#nextTickAtMs > TICK_LATE_MS) {
+      this.#tickYielded = true;
+      this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), 1);
+      return;
+    }
+    this.#tickYielded = false;
     this.#skipStall(now);
     let behind = this.#clockFrames(now) - this.#frames;
     if (now - this.#lastPcmAtMs >= IDLE_AFTER_MS) {
@@ -426,7 +447,17 @@ export class EmulatorAudioCapture {
     }
     // A listener stopped capture during a packet, or stopped and started it again: that run
     // has its own timer.
-    if (this.#abort === abort) this.#scheduleTick();
+    if (this.#abort !== abort) return;
+    // Only the tick decides that ffmpeg is stuck: it runs after a turn of the event loop, so a
+    // `drain` that waited during a block has come in.
+    if (
+      this.#encoder &&
+      this.#encoderBlockedSinceMs !== null &&
+      now - this.#encoderBlockedSinceMs >= ENCODER_STUCK_MS
+    ) {
+      this.#encoderFailed(`ffmpeg did not read its input for ${ENCODER_STUCK_MS} ms`);
+    }
+    this.#scheduleTick();
   }
 
   #encode(frame: Buffer): void {
@@ -437,12 +468,9 @@ export class EmulatorAudioCapture {
       return;
     }
     this.#encoderDroppedFrames++;
-    if (!encoder) return;
-    // Time, not a count of frames: one tick can try many frames while ffmpeg drains.
-    const now = this.#clock.now();
-    this.#encoderBlockedSinceMs ??= now;
-    if (now - this.#encoderBlockedSinceMs >= ENCODER_STUCK_MS) {
-      this.#encoderFailed(`ffmpeg did not read its input for ${ENCODER_STUCK_MS} ms`);
-    }
+    // The write can fail the encoder (and a listener can start a new one): then it is not
+    // blocked. Time, not a count of frames: one tick can try many frames while ffmpeg drains.
+    if (!encoder || this.#encoder !== encoder) return;
+    this.#encoderBlockedSinceMs ??= this.#clock.now();
   }
 }
