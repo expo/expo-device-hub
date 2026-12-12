@@ -1,5 +1,5 @@
 import { raiseH264OfferLevel } from "./webrtc-sdp-level";
-import { answerAcceptsAudio, watchAudioTrack } from "./webrtc-audio";
+import { answerAcceptsAudio, videoOnlyStream, watchAudioTrack } from "./webrtc-audio";
 import { startPlaybackStallWatchdog, type PlaybackStallWatchdog } from "./playback-stall-watchdog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readStatsBeforeDeadline } from "./bounded-webrtc-stats";
@@ -589,6 +589,7 @@ export function useWebRtcStream({
         peer.ontrack = (event) => {
           if (stopped) return;
           if (event.track.kind === "audio") {
+            if (peerClosed) return;
             clearAudioTrack();
             // Old serve-emu answers sendonly and fires a track that never receives RTP.
             if (answerAudioAccepted)
@@ -598,7 +599,7 @@ export function useWebRtcStream({
           trackReceived = true;
           firstFrameDecodedRef.current = false;
           event.track.onended = () => retryTransport("WebRTC video track ended.");
-          setStream(event.streams[0] ?? new MediaStream([event.track]));
+          setStream(videoOnlyStream(event));
           clearFirstFrameTimeout();
           armFirstFrameTimeout();
         };

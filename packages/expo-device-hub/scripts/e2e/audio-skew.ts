@@ -10,7 +10,7 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { access, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -42,7 +42,8 @@ export function skewFailures(result: SkewResult): string[] {
   const videoAt = result.offer.indexOf("m=video");
   const audioAt = result.offer.indexOf("m=audio");
   if (videoAt < 0 || audioAt <= videoAt) failures.push("offer must have m=video before m=audio");
-  if (!/m=audio[^]*?a=recvonly/.test(result.offer)) failures.push("audio m-line must be recvonly");
+  const audioSection = audioAt < 0 ? "" : result.offer.slice(audioAt).split(/\r?\nm=/)[0]!;
+  if (!/^a=recvonly\r?$/m.test(audioSection)) failures.push("audio m-line must be recvonly");
   if (result.connectionState !== "connected") failures.push("peer must connect");
   if (result.framesDecoded <= 0) failures.push("video must decode frames");
   if (result.videoMuted !== true) failures.push("video element must stay muted");
@@ -90,11 +91,16 @@ function checkBooted(target: Target) {
   }
 }
 
-async function startBackend(target: Target, port: number, log: string) {
+async function startBackend(target: Target, port: number, artifacts: string) {
+  const log = join(artifacts, `${target.platform}-backend.log`);
   const output = createWriteStream(log);
+  // Its own serve-sim state, so other serve-sim sessions on this Mac are not touched.
+  const stateDir = join(artifacts, "serve-sim-state");
+  if (target.platform === "ios") await mkdir(stateDir);
   const child =
     target.platform === "ios"
       ? spawn("node", [serveSimCli, target.id, "--port", String(port), "--transport", "webrtc"], {
+          env: { ...process.env, SERVE_SIM_STATE_DIR: stateDir },
           stdio: ["ignore", "pipe", "pipe"],
         })
       : spawn(
@@ -111,9 +117,11 @@ async function startBackend(target: Target, port: number, log: string) {
     if (child.exitCode !== null) throw new Error(`Backend exited; see ${log}`);
     try {
       const response = await fetch(ready, { signal: AbortSignal.timeout(1_000) });
-      if (target.platform === "android") return { child, backend };
-      const config = (await response.json()) as { device?: string };
-      if (config.device === target.id) return { child, backend };
+      if (target.platform === "android" && response.ok) return { child, backend };
+      if (target.platform === "ios") {
+        const config = (await response.json()) as { device?: string };
+        if (config.device === target.id) return { child, backend };
+      }
     } catch {}
     await pause(250);
   }
@@ -159,11 +167,7 @@ function startPageServer(assets: string, backend: string) {
 
 async function runTarget(target: Target, artifacts: string): Promise<SkewResult> {
   checkBooted(target);
-  const { child, backend } = await startBackend(
-    target,
-    await freePort(),
-    join(artifacts, `${target.platform}-backend.log`),
-  );
+  const { child, backend } = await startBackend(target, await freePort(), artifacts);
   const { server, result } = startPageServer(artifacts, backend);
   let browser: Awaited<ReturnType<typeof openBrowser>> | undefined;
   try {

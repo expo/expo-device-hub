@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { DeviceScreen } from "../../../@expo/hub-client/src/DeviceScreen";
@@ -18,6 +18,10 @@ const mode = new URLSearchParams(location.search).get("mode") ?? "tone";
 declare global {
   interface Window {
     __audioE2E: {
+      /** Differs on every page load, so the runner knows a navigation finished. */
+      loadId: string;
+      mode: string;
+      framesDecoded: number;
       speakerConnections: number;
       speakerDisconnections: number;
       gains: GainNode[];
@@ -29,6 +33,9 @@ declare global {
 }
 
 const probe: Window["__audioE2E"] = {
+  loadId: crypto.randomUUID(),
+  mode,
+  framesDecoded: 0,
   speakerConnections: 0,
   speakerDisconnections: 0,
   gains: [],
@@ -146,14 +153,21 @@ function Harness() {
     sendIceServersInOffer: false,
     fetchImpl: relayFetch,
   });
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const attachVideo = useCallback(
-    (element: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement | null) => {
-      if (!(element instanceof HTMLVideoElement)) return;
-      if (element.srcObject !== stream) element.srcObject = stream;
-      element.requestVideoFrameCallback(() => markFrameDecoded());
-    },
-    [stream, markFrameDecoded],
+    (element: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement | null) =>
+      setVideo(element instanceof HTMLVideoElement ? element : null),
+    [],
   );
+  useEffect(() => {
+    if (!video || !stream) return;
+    video.srcObject = stream;
+    const handle = video.requestVideoFrameCallback(() => {
+      probe.framesDecoded++;
+      markFrameDecoded();
+    });
+    return () => video.cancelVideoFrameCallback(handle);
+  }, [video, stream, markFrameDecoded]);
   const client: DeviceScreenClient = {
     ...NOOP_DEVICE_CLIENT,
     status: "streaming",
