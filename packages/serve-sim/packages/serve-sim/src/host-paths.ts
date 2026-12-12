@@ -45,7 +45,7 @@ const TCC_PROTECTED_DIRS = [
 // such as the /System/Volumes/Data firmlink.
 function leadsIntoProtectedLocation(path: string): boolean {
   const folded = path.normalize("NFC").toLowerCase();
-  // @ref LLP 0020#the-mailbox — generic file actions must not read credential storage.
+  // @ref LLP 0033#the-mailbox — generic file actions must not read credential storage.
   if (
     /\/data\/(?:containers\/data\/application\/[^/]+\/tmp\/serve-sim-keychain|library\/keychains)(?:\/|$)/iu.test(
       folded,

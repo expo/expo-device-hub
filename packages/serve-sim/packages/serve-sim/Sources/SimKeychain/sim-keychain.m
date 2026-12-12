@@ -73,7 +73,7 @@ static NSDictionary *result(OSStatus status, NSString *error) {
   return error == nil ? @{@"status" : @(status)} : @{@"status" : @(status), @"error" : error};
 }
 
-// @ref LLP 0020#the-mailbox — only a matching alias can determine the write's group.
+// @ref LLP 0033#the-mailbox — only a matching alias can determine the write's group.
 static OSStatus scopeMatchingItem(NSMutableDictionary *query, NSString **error) {
   id groupKey = (__bridge id)kSecAttrAccessGroup;
   NSMutableDictionary *lookup = [query mutableCopy];
@@ -101,7 +101,7 @@ static OSStatus scopeMatchingItem(NSMutableDictionary *query, NSString **error) 
   return errSecSuccess;
 }
 
-// @ref LLP 0020#the-mailbox — resolve an omitted access group before mutating.
+// @ref LLP 0033#the-mailbox — resolve an omitted access group before mutating.
 static OSStatus scopeMutation(NSMutableDictionary *query, NSString **error) {
   if (query[(__bridge id)kSecAttrAccessGroup] != nil) return errSecSuccess;
   return scopeMatchingItem(query, error);

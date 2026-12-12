@@ -4,9 +4,9 @@ import { homedir } from "os";
 import { join, resolve } from "path";
 import { setTimeout as sleep } from "timers/promises";
 import { z } from "zod";
-import type { CapabilityDefinition } from "./capabilities";
+import type { CapabilityDefinition } from "./capabilities/runtime/capability";
 import { debugKeychain } from "./debug";
-import { isCapabilityEnabled } from "./launch-manager";
+import { isCapabilityEnabled } from "./capabilities/runtime/manager";
 import { createKeychainMailbox } from "./native";
 import { dirnameOf } from "./runtime";
 import { APP_NOT_INSTALLED, isContainerPath, simctl } from "./simctl";
@@ -35,7 +35,7 @@ export function locateKeychainDylib(): string | null {
   return candidate ? resolve(candidate) : null;
 }
 
-// @ref LLP 0020#why-the-write-runs-inside-the-app — the dylib carries the app's entitlements
+// @ref LLP 0033#why-the-write-runs-inside-the-app — the dylib carries the app's entitlements
 export const keychainCapability: CapabilityDefinition = {
   name: KEYCHAIN_CAPABILITY,
   defaultEnabled: true,
@@ -161,7 +161,7 @@ async function requestKeychainUnlocked(
   const nonce = randomUUID();
   const now = Date.now();
   // A host crash must not turn an immediate request into a write on a much later launch.
-  // @ref LLP 0020#running-and-closed-apps — only an explicit queue request lasts an hour.
+  // @ref LLP 0033#running-and-closed-apps — only an explicit queue request lasts an hour.
   const expiresAt =
     now + (keepQueued ? QUEUED_REQUEST_TTL_MS : timeoutMs + CLAIMED_ANSWER_GRACE_MS);
   const body = JSON.stringify({ nonce, expiresAt, operations });
@@ -170,7 +170,7 @@ async function requestKeychainUnlocked(
       `Keychain request is over ${MAX_KEYCHAIN_REQUEST_BYTES} bytes. Send fewer or smaller items.`,
     );
   }
-  // @ref LLP 0020#the-mailbox — native I/O stays within opened mailbox directories.
+  // @ref LLP 0033#the-mailbox — native I/O stays within opened mailbox directories.
   const name = await mailbox.publish(nonce, body, now);
   let results: KeychainResult[] | null;
   try {

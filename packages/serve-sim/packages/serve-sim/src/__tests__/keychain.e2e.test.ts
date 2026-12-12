@@ -7,7 +7,7 @@ import { randomUUID } from "crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 
-import { releaseSessionSync } from "../launch-manager";
+import { releaseSessionSync } from "../capabilities/runtime/manager";
 import { runKeychainOperations, type KeychainOperation } from "../sim-keychain";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, useTempStateDir } from "./helpers";
