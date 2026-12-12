@@ -1,5 +1,3 @@
-import { answerAcceptsAudio } from "@expo/hub-client";
-
 import type { InputMode, WireEvent } from "./proxy";
 
 declare global {
@@ -256,18 +254,12 @@ export async function runScenarios(mountDashboard: () => void, bootstrapKey = ""
       );
       const codec = inbound?.codecId ? report.get(inbound.codecId) : undefined;
       assert(codec?.mimeType?.toLowerCase() === "video/h264", "Actual inbound codec is H264");
-      // @ref LLP 0032#negotiation — offer recvonly audio after video; hide controls without server audio
-      const offerSdp = peer.localDescription?.sdp ?? "";
-      const videoAt = offerSdp.indexOf("m=video");
-      const audioAt = offerSdp.indexOf("m=audio");
+      // LLP 0032: the offer always has a recvonly audio m-line, after the video m-line.
+      const offer = peer.localDescription?.sdp ?? "";
+      const videoAt = offer.indexOf("m=video");
+      const audioAt = offer.indexOf("m=audio");
       assert(videoAt >= 0 && audioAt > videoAt, "WebRTC offer places m=video before m=audio");
-      assert(video()?.muted === true, "Video element stays muted for autoplay");
-      if (!answerAcceptsAudio(peer.remoteDescription?.sdp)) {
-        assert(
-          document.querySelector('[data-testid="device-audio-controls"]') === null,
-          "Audio controls stay hidden when serve-sim sends no audio",
-        );
-      }
+      assert(video()?.muted === true, "Video element stays muted");
     });
     await check("Visibility handler resumes paused video on the same peer", async () => {
       const element = video();

@@ -147,6 +147,35 @@ function createSessionId(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/**
+ * Reports an audio track once it receives RTP (its first `unmute`), and null when it ends.
+ * Returns a function that removes the listeners.
+ */
+function watchAudioTrack(
+  track: MediaStreamTrack,
+  report: (track: MediaStreamTrack | null) => void,
+): () => void {
+  if (track.readyState === "ended") return () => {};
+  let active = true;
+  const reveal = () => {
+    if (active && track.readyState !== "ended") report(track);
+  };
+  const stop = () => {
+    active = false;
+    track.removeEventListener("unmute", reveal);
+    track.removeEventListener("ended", onEnded);
+  };
+  const onEnded = () => {
+    if (!active) return;
+    stop();
+    report(null);
+  };
+  track.addEventListener("ended", onEnded);
+  if (track.muted) track.addEventListener("unmute", reveal, { once: true });
+  else reveal();
+  return stop;
+}
+
 /** Negotiate and maintain a recv-only serve-sim / serve-emu WebRTC stream. */
 export function useWebRtcStream({
   offerUrl,
@@ -587,42 +616,12 @@ export function useWebRtcStream({
         peer.addTransceiver("audio", { direction: "recvonly" });
 
         peer.ontrack = (event) => {
-          if (stopped || peerClosed) return;
-          if (event.track?.kind === "audio") {
-            if (!answerAudioAccepted) return;
-            cleanupAudioTrack?.();
-            cleanupAudioTrack = null;
-            const track = event.track;
-            if (track.readyState === "ended") {
-              setAudioTrack(null);
-              return;
-            }
-            let audioActive = true;
-            const revealAudio = () => {
-              if (!audioActive || stopped || peerClosed || track.readyState === "ended") return;
-              setAudioTrack(track);
-            };
-            const onAudioEnded = () => {
-              if (!audioActive) return;
-              audioActive = false;
-              cleanupListeners();
-              setAudioTrack((current) => (current === track ? null : current));
-            };
-            const cleanupListeners = () => {
-              track.removeEventListener?.("unmute", revealAudio);
-              track.removeEventListener?.("ended", onAudioEnded);
-            };
-            cleanupAudioTrack = () => {
-              audioActive = false;
-              cleanupListeners();
-            };
-            track.addEventListener?.("ended", onAudioEnded);
-            if (track.muted === false) {
-              revealAudio();
-            } else {
-              // @ref LLP 0032#negotiation — wait for first unmute (RTP arrival) before exposing audio
-              track.addEventListener?.("unmute", revealAudio, { once: true });
-            }
+          if (stopped) return;
+          if (event.track.kind === "audio") {
+            clearAudioTrack();
+            // Old serve-emu answers sendonly and fires a track that never receives RTP.
+            if (answerAudioAccepted)
+              cleanupAudioTrack = watchAudioTrack(event.track, setAudioTrack);
             return;
           }
           trackReceived = true;

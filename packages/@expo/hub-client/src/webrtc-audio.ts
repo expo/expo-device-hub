@@ -1,81 +1,60 @@
-/** WebRTC audio negotiation and browser volume preference helpers. */
-
-export const DEVICE_AUDIO_VOLUME_STORAGE_KEY = "expo-device-hub:audio-volume";
-export const DEFAULT_DEVICE_AUDIO_VOLUME = 1;
+/** WebRTC device audio negotiation helpers. */
 
 type MediaDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive";
 
-// @ref LLP 0032#negotiation — require non-zero port, sendonly/sendrecv, and a=ssrc: in m=audio
+interface AudioSection {
+  activePort: boolean;
+  direction: MediaDirection;
+  hasSsrc: boolean;
+}
+
+const DIRECTION_LINE = /^a=(sendrecv|sendonly|recvonly|inactive)$/;
+const SSRC_LINE = /^a=ssrc:\d+(?:\s|$)/;
+
+function sendsAudio(section: AudioSection | null): boolean {
+  return (
+    section !== null &&
+    section.activePort &&
+    (section.direction === "sendonly" || section.direction === "sendrecv") &&
+    section.hasSsrc
+  );
+}
+
+// @ref LLP 0032#negotiation — old serve-emu answers sendonly with no a=ssrc: and sends no audio
 /**
- * Whether an SDP answer actively sends audio on at least one `m=audio` section.
- * Requires non-zero port, effective direction `sendonly`/`sendrecv`, and `a=ssrc:`,
- * keeping audio hidden against older `serve-emu` builds that emit `sendonly` without SSRC.
+ * Whether an SDP answer sends audio: an `m=audio` section with a non-zero port, the
+ * direction `sendonly` or `sendrecv` (a media-level attribute overrides the session-level
+ * one), and an `a=ssrc:` line.
  */
 export function answerAcceptsAudio(sdp: string | undefined): boolean {
   if (!sdp) return false;
-  let sessionDir: MediaDirection = "sendrecv";
-  let sawMedia = false;
-  let sec: { activePort: boolean; dir: MediaDirection; hasSsrc: boolean } | null = null;
-  const ok = () =>
-    sec !== null &&
-    sec.activePort &&
-    (sec.dir === "sendonly" || sec.dir === "sendrecv") &&
-    sec.hasSsrc;
+  let sessionDirection: MediaDirection = "sendrecv";
+  let inMedia = false;
+  let audio: AudioSection | null = null;
   for (const line of sdp.split(/\r?\n/)) {
     if (line.startsWith("m=")) {
-      if (ok()) return true;
-      sawMedia = true;
-      const parts = line.slice(2).trim().split(/\s+/);
-      const rawPort = parts[1]?.split("/", 1)[0] ?? "";
-      sec =
-        parts[0] === "audio"
+      if (sendsAudio(audio)) return true;
+      inMedia = true;
+      const [kind, port = ""] = line.slice(2).trim().split(/\s+/);
+      const portNumber = port.split("/", 1)[0] ?? "";
+      audio =
+        kind === "audio"
           ? {
-              activePort: /^\d+$/.test(rawPort) && Number(rawPort) > 0,
-              dir: sessionDir,
+              activePort: /^\d+$/.test(portNumber) && Number(portNumber) > 0,
+              direction: sessionDirection,
               hasSsrc: false,
             }
           : null;
       continue;
     }
-    const dir = /^a=(sendrecv|sendonly|recvonly|inactive)$/.exec(line)?.[1] as
-      | MediaDirection
-      | undefined;
-    if (!sawMedia && dir) sessionDir = dir;
-    if (!sec) continue;
-    if (dir) sec.dir = dir;
-    else if (/^a=ssrc:\d+(?:\s|$)/.test(line)) sec.hasSsrc = true;
+    const direction = DIRECTION_LINE.exec(line)?.[1] as MediaDirection | undefined;
+    if (!inMedia) {
+      if (direction) sessionDirection = direction;
+      continue;
+    }
+    if (!audio) continue;
+    if (direction) audio.direction = direction;
+    else if (SSRC_LINE.test(line)) audio.hasSsrc = true;
   }
-  return ok();
-}
-
-export function clampAudioVolume(value: number): number {
-  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : DEFAULT_DEVICE_AUDIO_VOLUME;
-}
-
-// @ref LLP 0032#browser-playback — remember volume per browser; never remember unmuted
-export function readStoredAudioVolume(storage?: Pick<Storage, "getItem"> | null): number {
-  try {
-    const target =
-      storage === undefined ? (typeof localStorage !== "undefined" ? localStorage : null) : storage;
-    const raw = target?.getItem(DEVICE_AUDIO_VOLUME_STORAGE_KEY) ?? null;
-    if (raw === null || raw.trim() === "") return DEFAULT_DEVICE_AUDIO_VOLUME;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? clampAudioVolume(parsed) : DEFAULT_DEVICE_AUDIO_VOLUME;
-  } catch {
-    return DEFAULT_DEVICE_AUDIO_VOLUME;
-  }
-}
-
-export function writeStoredAudioVolume(
-  volume: number,
-  storage?: Pick<Storage, "setItem"> | null,
-): void {
-  const clamped = clampAudioVolume(volume);
-  try {
-    const target =
-      storage === undefined ? (typeof localStorage !== "undefined" ? localStorage : null) : storage;
-    target?.setItem(DEVICE_AUDIO_VOLUME_STORAGE_KEY, String(clamped));
-  } catch {
-    // Private browsing or blocked storage must never break audio playback.
-  }
+  return sendsAudio(audio);
 }

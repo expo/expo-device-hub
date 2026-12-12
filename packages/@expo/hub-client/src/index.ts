@@ -67,10 +67,5 @@ export { textToKeyEventsLenient } from "./text-to-keys";
 export { useMobileViewport } from "./useMobileViewport";
 
 export { usePlaybackRecovery } from "./usePlaybackRecovery";
-export { AudioControls, type AudioControlsProps } from "./AudioControls";
-export {
-  useDeviceAudio,
-  type DeviceAudioState,
-  type UseDeviceAudioOptions,
-} from "./useDeviceAudio";
+
 export { answerAcceptsAudio } from "./webrtc-audio";

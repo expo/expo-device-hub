@@ -1,8 +1,6 @@
 import { type ComponentType, type CSSProperties, useLayoutEffect, useState } from "react";
 
 import {
-  AudioControls,
-  useDeviceAudio,
   usePlaybackRecovery,
   type AgentInteraction,
   type DeviceClient,
@@ -156,17 +154,6 @@ export function PhoneFrame({
   onLoadingChange?: (loading: boolean) => void;
 }) {
   const playback = usePlaybackRecovery(client ?? {});
-  const live = client && client.status !== "idle";
-  // Own audio once at PhoneFrame so controls sit outside the clipped screen, stay reachable
-  // while 3D loads, and preserve state across 2D <-> 3D switches.
-  const audio = useDeviceAudio(live && client?.videoKind === "video" ? client.audioTrack : null);
-  const compactViewport =
-    typeof window !== "undefined" &&
-    typeof window.innerWidth === "number" &&
-    window.innerWidth < 640;
-  const audioControls = (
-    <AudioControls audio={audio} placement={compactViewport ? "overlay" : "below-frame"} />
-  );
   const needsRecovery =
     !!client &&
     client.status !== "idle" &&
@@ -227,6 +214,7 @@ export function PhoneFrame({
         .map((corner) => `${corner.toFixed(3)}cqw`)
         .join(" ")
     : undefined;
+  const live = client && client.status !== "idle";
   // The model needs the device's model file and, for the iPhone Duo, its fold state and both displays.
   const modelPreview =
     live && foldPreview?.mode === "3d" && DeviceModelScreen
@@ -284,7 +272,6 @@ export function PhoneFrame({
             modelUrl={modelPreview.url}
             onCopy={onCopy}
             preserveKeyboardFocus={preserveKeyboardFocus}
-            showAudioControls={false}
             onModelSettledChange={(settled) => setModelSettledDevice(settled ? device.id : null)}
             {...modelOptions}
           />
@@ -301,7 +288,6 @@ export function PhoneFrame({
           />
           {takeoverOverlay}
         </div>
-        {audioControls}
       </div>
     );
   }
@@ -346,7 +332,6 @@ export function PhoneFrame({
             agentInteraction={agentInteraction}
             onCopy={onCopy}
             preserveKeyboardFocus={preserveKeyboardFocus}
-            showAudioControls={false}
           />
         )}
       </div>
@@ -403,7 +388,6 @@ export function PhoneFrame({
           {screenContent}
         </div>
       )}
-      {audioControls}
     </div>
   );
 }

@@ -12,10 +12,8 @@ import { listenForInputCancellation } from "./input-cancellation";
 import { streamGeometry } from "./orientation";
 import { createFrameScrollSender, wheelDeltaToPixels } from "./scroll-wheel";
 import { AgentInteractionIndicator } from "./AgentInteractionIndicator";
-import { AudioControls } from "./AudioControls";
 import { TouchIndicator } from "./TouchIndicator";
 import { type DeviceScreenInputProps, type MultiTouchSample } from "./types";
-import { useDeviceAudio } from "./useDeviceAudio";
 import { useDeviceKeyboard } from "./useDeviceKeyboard";
 
 const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
@@ -103,12 +101,10 @@ export function DeviceScreen({
   agentInteraction,
   onCopy,
   preserveKeyboardFocus = false,
-  showAudioControls = true,
 }: DeviceScreenInputProps) {
   const {
     videoKind,
     attachVideo,
-    audioTrack,
     sendTouch,
     sendMultiTouch,
     sendScroll,
@@ -117,8 +113,6 @@ export function DeviceScreen({
     framePresented,
   } = client;
   const canMulti = !!sendMultiTouch;
-  // @ref LLP 0032#browser-playback — keep <video> muted for autoplay; play WebRTC audio via useDeviceAudio
-  const audio = useDeviceAudio(showAudioControls && videoKind === "video" ? audioTrack : null);
 
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const scrollSenderRef = useRef<ReturnType<typeof createFrameScrollSender> | null>(null);
@@ -473,7 +467,6 @@ export function DeviceScreen({
       )}
 
       <AgentInteractionIndicator interaction={agentInteraction} />
-      {showAudioControls && <AudioControls audio={audio} />}
     </div>
   );
 }
