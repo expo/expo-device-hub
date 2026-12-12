@@ -1,0 +1,502 @@
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import type { Root } from "react-dom/client";
+
+// Bootstrap DOM globals before loading react-dom so ChangeEventPlugin detects input/change support.
+const initialDom = new Window();
+Object.assign(globalThis, {
+  window: initialDom,
+  document: initialDom.document,
+  localStorage: initialDom.localStorage,
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+const { act } = await import("react");
+const { createRoot } = await import("react-dom/client");
+
+class FakeTrack extends EventTarget {
+  readyState: "live" | "ended" = "live";
+  constructor(readonly kind: "audio" | "video") {
+    super();
+  }
+}
+class FakeMediaStream extends EventTarget {
+  constructor(private readonly tracks: FakeTrack[] = []) {
+    super();
+  }
+  getAudioTracks = () => this.tracks.filter((t) => t.kind === "audio");
+}
+class FakeAudioNode {
+  connections = new Set<unknown>();
+  disconnectCalls = 0;
+  connect(dest: unknown) {
+    this.connections.add(dest);
+    return dest;
+  }
+  disconnect(dest?: unknown) {
+    this.disconnectCalls += 1;
+    if (dest !== undefined) this.connections.delete(dest);
+    else this.connections.clear();
+  }
+}
+class FakeGainNode extends FakeAudioNode {
+  gain = { value: 1 };
+}
+class FakeAnalyserNode extends FakeAudioNode {
+  fftSize = 256;
+  sampleAmplitude = 0;
+  getFloatTimeDomainData(target: Float32Array) {
+    target.fill(this.sampleAmplitude);
+  }
+}
+
+let audioContexts: FakeAudioContext[] = [];
+let initialCtxState: AudioContextState = "suspended";
+let resumeMode: "ok" | "reject" | "stay-suspended" | "hang" = "ok";
+
+class FakeAudioContext extends EventTarget {
+  state: AudioContextState = initialCtxState;
+  destination = { kind: "destination" };
+  resumeCalls = 0;
+  closeCalls = 0;
+  sources: FakeAudioNode[] = [];
+  gains: FakeGainNode[] = [];
+  analysers: FakeAnalyserNode[] = [];
+  constructor() {
+    super();
+    audioContexts.push(this);
+  }
+  createMediaStreamSource = () => (this.sources.push(new FakeAudioNode()), this.sources.at(-1)!);
+  createGain = () => (this.gains.push(new FakeGainNode()), this.gains.at(-1)!);
+  createAnalyser = () => (this.analysers.push(new FakeAnalyserNode()), this.analysers.at(-1)!);
+  resume() {
+    this.resumeCalls += 1;
+    if (resumeMode === "reject")
+      return Promise.reject(Object.assign(new Error(), { name: "NotAllowedError" }));
+    if (resumeMode === "stay-suspended") return Promise.resolve();
+    if (resumeMode === "hang") return new Promise<void>(() => {});
+    this.state = "running";
+    this.dispatchEvent(new Event("statechange"));
+    return Promise.resolve();
+  }
+  close() {
+    this.closeCalls += 1;
+    this.state = "closed";
+    return Promise.resolve();
+  }
+}
+
+const input = mock(() => {});
+const noop = () => {};
+const noopSubscribe = () => noop;
+mock.module("../../client/simulator/duo-scene", () => ({
+  createDuoScene: (_h: unknown, _s: unknown, _st: unknown, cb: { ready(): void }) => (
+    cb.ready(),
+    { dispose: noop }
+  ),
+}));
+const duoStreams: Record<1 | 3, FakeMediaStream> = {
+  1: new FakeMediaStream([new FakeTrack("video")]),
+  3: new FakeMediaStream([new FakeTrack("video")]),
+};
+mock.module("../../client/hooks/use-webrtc-stream", () => ({
+  useWebRtcStream: ({ offerUrl }: { offerUrl: string }) => ({
+    stream: duoStreams[offerUrl.includes("/panel/1/") ? 1 : 3],
+    failure: null,
+    error: null,
+    markFrameDecoded: noop,
+    peerConnection: null,
+    sessionId: "panel",
+    retry: noop,
+    subscribeStats: noopSubscribe,
+  }),
+}));
+mock.module("../../client/hooks/use-mjpeg-stream", () => ({ useMjpegStream: () => ({}) }));
+
+const { SimulatorView } = await import("../../client/simulator/simulator-view");
+const { DuoModelView } = await import("../../client/components/duo-model-view");
+const { DuoPanelStreams } = await import("../../client/components/duo-panel-streams");
+const { setStreamAudioStatsActive, setStreamAudioTrack } =
+  await import("../../client/webrtc-audio-stream");
+const {
+  AUDIO_VOLUME_STORAGE_KEY,
+  DEFAULT_AUDIO_VOLUME,
+  RESUME_TIMEOUT_MS,
+  clampAudioVolume,
+  loadSavedAudioVolume,
+  measureTimeDomainRms,
+  saveAudioVolume,
+} = await import("../../client/simulator/audio-playback");
+
+let dom: Window;
+let root: Root;
+let container: HTMLDivElement;
+let audioElements: HTMLAudioElement[] = [];
+
+const qBtn = (el: ParentNode = container) =>
+  el.querySelector<HTMLButtonElement>('[data-testid="audio-mute-button"]');
+const qSlider = (el: ParentNode = container) =>
+  el.querySelector<HTMLInputElement>('[data-testid="audio-volume-slider"]');
+const qControls = (el: ParentNode = container) =>
+  el.querySelector('[data-testid="audio-controls"]');
+const qIndicator = (el: ParentNode = container) =>
+  el.querySelector('[data-testid="audio-playing-indicator"]');
+const pressed = () => qBtn()!.getAttribute("aria-pressed");
+const icon = () => qBtn()!.getAttribute("data-audio-icon");
+const connected = (ctx = audioContexts[0]!) => ctx.gains.at(-1)!.connections.has(ctx.destination);
+const placement = (el: ParentNode = container) =>
+  qControls(el)!.getAttribute("data-audio-placement");
+const remount = async () => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+};
+const mkEl = (tag: string, attrs: Record<string, string> = {}) => {
+  const el = dom.document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+};
+const makeAudioStream = () => {
+  const s = new FakeMediaStream([new FakeTrack("video")]) as unknown as MediaStream;
+  setStreamAudioTrack(s, new FakeTrack("audio") as unknown as MediaStreamTrack);
+  return s;
+};
+const renderSim = (
+  stream: MediaStream | null,
+  mode: "webrtc" | "mjpeg" | "avcc" = "webrtc",
+  url = "http://localhost:3100",
+  target: Root = root,
+) =>
+  act(async () =>
+    target.render(
+      <SimulatorView
+        url={url}
+        streamMode={mode}
+        webRtcStream={stream}
+        onStreamTouch={input}
+        hideControls
+      />,
+    ),
+  );
+const setSlider = (slider: HTMLInputElement, value: string) => {
+  Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")?.set?.call(
+    slider,
+    value,
+  );
+  // Dispatch both input (Preact compat path) and change (React path).
+  slider.dispatchEvent(new dom.Event("input", { bubbles: true }) as never);
+  slider.dispatchEvent(new dom.Event("change", { bubbles: true }) as never);
+};
+
+beforeEach(() => {
+  audioContexts = [];
+  initialCtxState = "suspended";
+  resumeMode = "ok";
+  audioElements = [];
+  input.mockClear();
+  dom = new Window();
+  const origCreate = dom.document.createElement.bind(dom.document);
+  dom.document.createElement = ((tag: string, opts?: ElementCreationOptions) => {
+    const el = origCreate(tag, opts);
+    if (tag.toLowerCase() === "audio") {
+      audioElements.push(el as unknown as HTMLAudioElement);
+      // Read-only volume mimics iOS Safari so tests prove GainNode controls volume.
+      Object.defineProperties(el, {
+        volume: { configurable: true, get: () => 1, set: noop },
+        srcObject: { configurable: true, writable: true, value: null },
+        play: { configurable: true, value: () => Promise.resolve() },
+        pause: { configurable: true, value: noop },
+      });
+    }
+    return el;
+  }) as typeof dom.document.createElement;
+  Object.defineProperties(dom.HTMLVideoElement.prototype, {
+    srcObject: { configurable: true, writable: true, value: null },
+    play: { configurable: true, value: () => Promise.resolve() },
+  });
+  Object.assign(globalThis, {
+    window: dom,
+    document: dom.document,
+    localStorage: dom.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    MediaStream: FakeMediaStream,
+    AudioContext: FakeAudioContext,
+  });
+  container = dom.document.createElement("div") as unknown as HTMLDivElement;
+  dom.document.body.append(container as never);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  await dom.happyDOM.close();
+});
+
+test("volume persistence clamps, rejects empty/corrupt strings, ignores throwing storage, and measures RMS", () => {
+  expect([clampAudioVolume(-0.5), clampAudioVolume(1.5), clampAudioVolume(Number.NaN)]).toEqual([
+    0,
+    1,
+    DEFAULT_AUDIO_VOLUME,
+  ]);
+  expect(measureTimeDomainRms(new Float32Array(0))).toBe(0);
+  expect(measureTimeDomainRms(new Float32Array([0.5, -0.5, 0.5, -0.5]))).toBeCloseTo(0.5, 5);
+
+  const map = new Map<string, string>();
+  const store = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => map.set(k, v),
+  };
+  expect(loadSavedAudioVolume(store)).toBe(DEFAULT_AUDIO_VOLUME);
+  saveAudioVolume(0.42, store);
+  expect(loadSavedAudioVolume(store)).toBe(0.42);
+  expect([...map.keys()]).toEqual([AUDIO_VOLUME_STORAGE_KEY]);
+  for (const bad of ["", "   ", "bad"]) {
+    map.set(AUDIO_VOLUME_STORAGE_KEY, bad);
+    expect(loadSavedAudioVolume(store)).toBe(DEFAULT_AUDIO_VOLUME);
+  }
+  const boom = () => {
+    throw new Error("storage blocked");
+  };
+  expect(loadSavedAudioVolume({ getItem: boom })).toBe(DEFAULT_AUDIO_VOLUME);
+  expect(() => saveAudioVolume(0.5, { setItem: boom })).not.toThrow();
+});
+
+test("starts muted, unmutes synchronously on click, keeps video muted, and isolates surface events", async () => {
+  await renderSim(makeAudioStream());
+  const video = container.querySelector("video")!;
+  const btn = qBtn()!;
+  const ctx = audioContexts[0]!;
+  expect(video.muted).toBe(true);
+  expect(btn.getAttribute("aria-label")).toBe("Device audio");
+  expect(pressed()).toBe("false");
+  expect(ctx.resumeCalls).toBe(0);
+  expect(connected(ctx)).toBe(false);
+
+  let syncResumeCalls = -1;
+  await act(async () => {
+    for (const type of ["pointerdown", "mousedown", "touchstart", "wheel"]) {
+      btn.dispatchEvent(new dom.Event(type, { bubbles: true }) as never);
+    }
+    btn.click();
+    syncResumeCalls = ctx.resumeCalls;
+  });
+  expect(syncResumeCalls).toBe(1);
+  expect(pressed()).toBe("true");
+  expect(connected(ctx)).toBe(true);
+  expect(video.muted).toBe(true);
+  expect(input).not.toHaveBeenCalled();
+  expect(placement()).toBe("inline");
+  expect(video.parentElement!.contains(qControls()!)).toBe(false);
+
+  await act(async () => btn.click());
+  expect(pressed()).toBe("false");
+  expect(connected(ctx)).toBe(false);
+});
+
+test("reverts to muted when resume rejects or resolves non-running, and resets mute on device switch", async () => {
+  for (const [i, mode] of (["reject", "stay-suspended", "hang"] as const).entries()) {
+    resumeMode = mode;
+    await renderSim(makeAudioStream(), "webrtc", `http://localhost:310${i}`);
+    await act(async () => {
+      qBtn()!.click();
+      await (mode === "hang" ? Bun.sleep(RESUME_TIMEOUT_MS + 50) : Promise.resolve());
+      await Promise.resolve();
+    });
+    expect(pressed(), mode).toBe("false");
+  }
+  resumeMode = "ok";
+  await act(async () => qBtn()!.click());
+  expect(pressed()).toBe("true");
+  // iOS Safari interrupting an active AudioContext reverts UI to muted so one click resumes.
+  await act(async () => {
+    const ctx = audioContexts[0]!;
+    ctx.state = "interrupted" as AudioContextState;
+    ctx.dispatchEvent(new Event("statechange"));
+  });
+  expect(pressed()).toBe("false");
+  expect(connected()).toBe(false);
+  await act(async () => qBtn()!.click());
+  expect(pressed()).toBe("true");
+  await renderSim(makeAudioStream(), "webrtc", "http://localhost:3109");
+  expect(pressed()).toBe("false");
+  expect(connected()).toBe(false);
+});
+
+test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {
+  const stream = makeAudioStream();
+  await renderSim(stream);
+  await act(async () => setSlider(qSlider()!, "35"));
+  expect(pressed()).toBe("false");
+  expect(dom.localStorage.getItem(AUDIO_VOLUME_STORAGE_KEY)).toBe("0.35");
+
+  await act(async () => qBtn()!.click());
+  expect(audioContexts[0]!.gains[0]!.gain.value).toBeCloseTo(0.35, 3);
+  expect(icon()).toBe("low");
+
+  await act(async () => setSlider(qSlider()!, "0"));
+  expect(icon()).toBe("zero");
+  expect(audioContexts[0]!.gains[0]!.gain.value).toBe(0);
+
+  await act(async () => setSlider(qSlider()!, "60"));
+  expect(icon()).toBe("high");
+
+  await remount();
+  await renderSim(stream);
+  expect(pressed()).toBe("false");
+  expect(qSlider()!.value).toBe("60");
+});
+
+test("scoped placement portals to Simulator actions row, corner without one (full screen, ?embed=1), late-mounted toolbar, and avoids multi-view collisions", async () => {
+  const previewRoot = mkEl("div", { "data-input-socket-open": "true" });
+  const column = mkEl("div");
+  const simSlot = mkEl("div");
+  column.append(simSlot);
+  previewRoot.append(column);
+  dom.document.body.append(previewRoot);
+  const scopedRoot = createRoot(simSlot as unknown as HTMLElement);
+  try {
+    await renderSim(makeAudioStream(), "webrtc", "http://localhost:3100", scopedRoot);
+    // ?embed=1 renders neither the actions row nor the full screen controls.
+    expect(placement(dom.document.body as unknown as ParentNode)).toBe("presentation");
+    expect(qControls(simSlot as unknown as ParentNode)).toBeNull();
+
+    const actionsRow = mkEl("div");
+    actionsRow.append(
+      mkEl("div", { "data-simulator-toolbar": "", "aria-label": "Simulator actions" }),
+    );
+    await act(async () => {
+      column.append(actionsRow);
+      await Promise.resolve();
+    });
+    expect(placement(actionsRow as unknown as ParentNode)).toBe("actions-row");
+
+    await renderSim(makeAudioStream());
+    expect(placement()).toBe("inline");
+
+    await act(async () => {
+      actionsRow.remove();
+      await Promise.resolve();
+    });
+    expect(dom.document.body.querySelector('[data-audio-placement="presentation"]')).not.toBeNull();
+  } finally {
+    await act(async () => scopedRoot.unmount());
+    previewRoot.remove();
+  }
+});
+
+test("hidden for MJPEG/AVCC, unregistered streams, and when WebRTC has no accepted audio track", async () => {
+  const withAudio = makeAudioStream();
+  for (const mode of ["mjpeg", "avcc"] as const) {
+    await renderSim(withAudio, mode);
+    expect(qBtn()).toBeNull();
+    expect(audioContexts).toHaveLength(0);
+  }
+  await renderSim(
+    new FakeMediaStream([new FakeTrack("video"), new FakeTrack("audio")]) as unknown as MediaStream,
+  );
+  expect(qBtn()).toBeNull();
+
+  const videoOnly = new FakeMediaStream([new FakeTrack("video")]) as unknown as MediaStream;
+  setStreamAudioTrack(videoOnly, null);
+  await renderSim(videoOnly);
+  expect(qBtn()).toBeNull();
+});
+
+test("shows playing-sound indicator while muted via AnalyserNode or stats fallback without playing sound", async () => {
+  initialCtxState = "running";
+  const stream = makeAudioStream();
+  await renderSim(stream);
+  const ctx = audioContexts[0]!;
+  expect(ctx.analysers[0]!.connections.has(ctx.destination)).toBe(false);
+  expect(ctx.gains[0]!.connections.has(ctx.destination)).toBe(false);
+  expect(qIndicator()).toBeNull();
+
+  ctx.analysers[0]!.sampleAmplitude = 0.25;
+  await act(async () => new Promise((r) => setTimeout(r, 180)));
+  expect(qIndicator()).not.toBeNull();
+  await act(async () => qBtn()!.click());
+  expect(qIndicator()).toBeNull();
+
+  await remount();
+  audioContexts = [];
+  initialCtxState = "suspended";
+  await renderSim(stream);
+  expect(audioContexts[0]!.resumeCalls).toBe(0);
+  await act(async () => setStreamAudioStatsActive(stream, true));
+  expect(qIndicator()).not.toBeNull();
+});
+
+test("cleans up nodes/sink/AudioContext on stream restart and unmount, and falls back to <audio>", async () => {
+  await renderSim(makeAudioStream());
+  const ctxA = audioContexts[0]!;
+  const sinkA = audioElements[0]!;
+  await renderSim(null);
+  expect(
+    [ctxA.sources[0]!, ctxA.analysers[0]!, ctxA.gains[0]!].every((n) => n.disconnectCalls > 0),
+  ).toBe(true);
+  expect([ctxA.closeCalls, sinkA.srcObject]).toEqual([1, null]);
+
+  await renderSim(makeAudioStream());
+  const ctxB = audioContexts[1]!;
+  // A context the browser closed is replaced; reusing it would drop to <audio> with no volume.
+  ctxB.state = "closed";
+  await renderSim(makeAudioStream());
+  expect([audioContexts.length, audioContexts[2]!.sources.length]).toEqual([3, 1]);
+  Object.assign(globalThis, { AudioContext: undefined, webkitAudioContext: undefined });
+  await remount();
+  expect([ctxB.sources[0]!.disconnectCalls > 0, ctxB.closeCalls]).toEqual([true, 1]);
+
+  await renderSim(makeAudioStream());
+  expect(audioElements.at(-1)!.muted).toBe(true);
+  await act(async () => qBtn()!.click());
+  expect(audioElements.at(-1)!.muted).toBe(false);
+  await act(async () => qBtn()!.click());
+  expect(audioElements.at(-1)!.muted).toBe(true);
+  // A refused play() goes back to muted; AbortError (a newer play() replaced it) does not.
+  for (const [name, after] of [
+    ["NotAllowedError", "false"],
+    ["AbortError", "true"],
+  ] as const) {
+    const fail = () => Promise.reject(Object.assign(new Error(), { name }));
+    Object.defineProperty(audioElements.at(-1)!, "play", { value: fail });
+    await act(async () => qBtn()!.click());
+    expect(pressed(), name).toBe(after);
+  }
+});
+
+test("DuoPanelStreams renders one visible audio control outside hidden sources and switches panels cleanly", async () => {
+  for (const id of [1, 3] as const) {
+    duoStreams[id] = makeAudioStream() as unknown as FakeMediaStream;
+  }
+  const renderDuo = (activeScreenId: 1 | 3) =>
+    act(async () =>
+      root.render(
+        <DuoModelView onTouch={input} onScroll={input}>
+          {(target) => (
+            <DuoPanelStreams
+              streamUrl="http://localhost:3100/stream.avcc"
+              mode="webrtc"
+              activeScreenId={activeScreenId}
+              playbackOverlayTarget={target}
+              codec="h264"
+              onStreamingChange={input}
+              onAvccError={input}
+              onWebRtcFailure={input}
+              onWebRtcPeerChange={input}
+            />
+          )}
+        </DuoModelView>,
+      ),
+    );
+  await renderDuo(1);
+  const buttons = container.querySelectorAll('[data-testid="audio-mute-button"]');
+  expect(buttons).toHaveLength(1);
+  expect(buttons[0]!.closest('[aria-hidden="true"], [data-duo-panel]')).toBeNull();
+  expect(audioContexts).toHaveLength(1);
+
+  await act(async () => (buttons[0] as HTMLButtonElement).click());
+  await renderDuo(3);
+  expect(container.querySelectorAll('[data-testid="audio-mute-button"]')).toHaveLength(1);
+  expect(audioContexts).toHaveLength(1);
+  expect(audioContexts[0]!.sources).toHaveLength(2);
+  expect(audioContexts[0]!.sources[0]!.disconnectCalls).toBeGreaterThan(0);
+  expect(audioContexts[0]!.gains[1]!.connections.has(audioContexts[0]!.destination)).toBe(true);
+});

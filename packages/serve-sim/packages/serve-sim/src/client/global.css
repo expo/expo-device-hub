@@ -170,3 +170,45 @@ details.lem-section > summary:hover .lem-chevron {
 .grid-tile:hover {
   border-color: #555 !important;
 }
+
+@keyframes serve-sim-audio-bar-pulse {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.serve-sim-audio-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.serve-sim-audio-bar {
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--color-accent, #a5b4fc);
+  transform-origin: center bottom;
+  animation: serve-sim-audio-bar-pulse 0.9s ease-in-out infinite;
+}
+
+.serve-sim-audio-bar:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.serve-sim-audio-bar:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .serve-sim-audio-bar {
+    animation: none;
+    transform: scaleY(0.75);
+  }
+}
