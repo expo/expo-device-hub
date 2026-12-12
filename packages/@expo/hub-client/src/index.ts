@@ -67,3 +67,5 @@ export { textToKeyEventsLenient } from "./text-to-keys";
 export { useMobileViewport } from "./useMobileViewport";
 
 export { usePlaybackRecovery } from "./usePlaybackRecovery";
+
+export { answerAcceptsAudio } from "./webrtc-audio";

@@ -1159,6 +1159,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const webRtcCaptureSource = pendingStreamSourceRef.current ?? streamSource;
   const {
     stream: webRtcStream,
+    audioTrack: webRtcAudioTrack,
     error: webRtcError,
     retrying: webRtcRetrying,
     markFrameDecoded: markWebRtcFrameDecoded,
@@ -2403,6 +2404,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     videoKind: useWebRtc ? "video" : "canvas",
     attachVideo,
     playback,
+    audioTrack: useWebRtc ? webRtcAudioTrack : null,
     sendTouch,
     sendMultiTouch,
     sendKey,

@@ -898,6 +898,8 @@ export interface DevicePlayback {
 export interface DeviceClient {
   /** Browser playback for the presented WebRTC surface; consumers render recovery. */
   playback?: DevicePlayback;
+  /** The WebRTC device audio track, once the server sends audio and RTP arrived (LLP 0032). */
+  audioTrack?: MediaStreamTrack | null;
   platform: DevicePlatform;
   status: ConnectionStatus;
   error: string | null;
@@ -1282,6 +1284,7 @@ export type DeviceClientHook = (options: DeviceConnectionOptions) => DeviceClien
 export type DeviceScreenClient = Pick<
   DeviceClient,
   | "playback"
+  | "audioTrack"
   | "videoKind"
   | "attachVideo"
   | "sendTouch"

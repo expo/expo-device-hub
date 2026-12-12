@@ -1,4 +1,5 @@
 import { raiseH264OfferLevel } from "./webrtc-sdp-level";
+import { answerAcceptsAudio, videoOnlyStream, watchAudioTrack } from "./webrtc-audio";
 import { startPlaybackStallWatchdog, type PlaybackStallWatchdog } from "./playback-stall-watchdog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readStatsBeforeDeadline } from "./bounded-webrtc-stats";
@@ -197,6 +198,7 @@ export function useWebRtcStream({
   raiseH264Level?: boolean;
 }) {
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [audioTrack, setAudioTrack] = useState<MediaStreamTrack | null>(null);
   const [failure, setFailure] = useState<WebRtcStreamFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   // A transport retry is under way: the hook reconnects by itself, and `error` says why.
@@ -262,6 +264,7 @@ export function useWebRtcStream({
   const restart = useCallback(() => {
     transportRetryAttemptRef.current = 0;
     setStream(null);
+    setAudioTrack(null);
     setRetryGeneration((generation) => generation + 1);
   }, []);
 
@@ -300,6 +303,7 @@ export function useWebRtcStream({
     setRetrying(false);
     if (typeof RTCPeerConnection === "undefined" || typeof RTCRtpReceiver === "undefined") {
       setStream(null);
+      setAudioTrack(null);
       setStatsConnection(null);
       setError("WebRTC is not supported by this browser.");
       setFailure({ sessionId: createSessionId(), kind: "permanent" });
@@ -309,6 +313,8 @@ export function useWebRtcStream({
     let stopped = false;
     let peer: RTCPeerConnection | null = null;
     let peerClosed = false;
+    let answerAudioAccepted = false;
+    let cleanupAudioTrack: (() => void) | null = null;
     let retryTimer: number | undefined;
     let disconnectedTimer: number | undefined;
     let closePromise: Promise<void> | null = null;
@@ -324,6 +330,7 @@ export function useWebRtcStream({
     const sessionId = createSessionId();
     const servers = iceServers?.length ? iceServers : DEFAULT_ICE_SERVERS;
     setStream(null);
+    setAudioTrack(null);
     setFailure(null);
     setError(null);
     firstFrameDecodedRef.current = false;
@@ -360,9 +367,16 @@ export function useWebRtcStream({
       disconnectedTimer = undefined;
     };
 
+    const clearAudioTrack = () => {
+      cleanupAudioTrack?.();
+      cleanupAudioTrack = null;
+      setAudioTrack(null);
+    };
+
     const closePeer = () => {
       clearFirstFrameTimeout();
       clearDisconnectedTimer();
+      clearAudioTrack();
       if (peerClosed) return;
       peerClosed = true;
       if (peer) {
@@ -569,13 +583,23 @@ export function useWebRtcStream({
         if (capabilities?.codecs.length && "setCodecPreferences" in transceiver) {
           transceiver.setCodecPreferences(preferredVideoCodecs(capabilities.codecs, codec));
         }
+        // @ref LLP 0032#negotiation — offer recvonly audio after video so the video m-line stays first
+        peer.addTransceiver("audio", { direction: "recvonly" });
 
         peer.ontrack = (event) => {
           if (stopped) return;
+          if (event.track.kind === "audio") {
+            if (peerClosed) return;
+            clearAudioTrack();
+            // Old serve-emu answers sendonly and fires a track that never receives RTP.
+            if (answerAudioAccepted)
+              cleanupAudioTrack = watchAudioTrack(event.track, setAudioTrack);
+            return;
+          }
           trackReceived = true;
           firstFrameDecodedRef.current = false;
           event.track.onended = () => retryTransport("WebRTC video track ended.");
-          setStream(event.streams[0] ?? new MediaStream([event.track]));
+          setStream(videoOnlyStream(event));
           clearFirstFrameTimeout();
           armFirstFrameTimeout();
         };
@@ -636,6 +660,7 @@ export function useWebRtcStream({
           await closeRemoteSession(true);
           return;
         }
+        answerAudioAccepted = answerAcceptsAudio(answer.sdp);
         try {
           await peer.setRemoteDescription(answer);
         } catch {
@@ -689,6 +714,8 @@ export function useWebRtcStream({
 
   return {
     stream,
+    audioTrack,
+    audioAvailable: audioTrack !== null,
     failure,
     error,
     retrying,
