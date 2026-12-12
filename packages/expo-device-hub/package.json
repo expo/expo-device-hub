@@ -53,6 +53,7 @@
     "test": "bun test",
     "test:e2e:client": "bun scripts/e2e/run.ts",
     "test:e2e:audio-skew": "bun scripts/e2e/audio-skew.ts",
+    "test:e2e:audio-playback": "bun scripts/e2e/audio-playback.ts",
     "typecheck:e2e:client": "tsc -p scripts/e2e/tsconfig.json",
     "build": "bun run build:web && bun run build:vendor && bun run build:server",
     "build:web": "expo export --platform web --output-dir dist/client",
