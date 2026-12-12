@@ -23,6 +23,13 @@ describe("audio skew E2E checks", () => {
     const cases: Array<[Partial<SkewResult>, string]> = [
       [{ offer: "v=0\r\nm=audio 9 X 111\r\na=recvonly\r\nm=video 9 X 1\r\n" }, "m=video before"],
       [{ offer: "v=0\r\nm=video 9 X 102\r\nm=audio 9 X 111\r\na=sendrecv\r\n" }, "recvonly"],
+      [
+        {
+          offer:
+            "v=0\r\nm=video 9 X 102\r\nm=audio 9 X 111\r\na=sendrecv\r\nm=application 9 X\r\na=recvonly\r\n",
+        },
+        "recvonly",
+      ],
       [{ connectionState: "failed" }, "connect"],
       [{ framesDecoded: 0 }, "decode"],
       [{ videoMuted: false }, "muted"],
