@@ -980,6 +980,17 @@ describe("device reservation with shared capabilities", () => {
     expect(readLaunchState(UDID)?.exclusivePid).toBeUndefined();
   });
 
+  test.each([
+    { owners: [], kind: "persistent" },
+    { owners: [process.ppid], kind: "live" },
+  ])("orphan restart refuses a $kind camera owner", async ({ owners }) => {
+    writeRawState(JSON.stringify({ launchArgs: [], capabilities: { camera: capability(owners) } }));
+    await expect(reserveDeviceSession(UDID, { orphanStartup: true })).rejects.toThrow(
+      "another session still owns it",
+    );
+    expect(readLaunchState(UDID)?.exclusivePid).toBeUndefined();
+  });
+
   test("keeps persistent capabilities protected from adoption", () => {
     writeRawState(JSON.stringify({ launchArgs: [], capabilities: { camera: capability([]) } }));
     expect(() => assertDeviceOwnership(UDID, process.pid)).toThrow("another session still owns it");

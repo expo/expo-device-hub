@@ -2,7 +2,12 @@ import type { CapabilityDefinition } from "./capability";
 
 export interface CapabilitySessionBackend {
   readonly ownerPid: number;
-  configure(udid: string, definition: CapabilityDefinition, enabled: boolean): Promise<void>;
+  configure(
+    udid: string,
+    definition: CapabilityDefinition,
+    enabled: boolean,
+    preserveOtherOwners?: boolean,
+  ): Promise<void>;
   /** Drop this owner's share; the capability stays while another session still owns it. */
   releaseOwnership(udid: string, name: string): Promise<void>;
   isEnabled(udid: string, name: string): boolean;
@@ -24,7 +29,10 @@ export function createCapabilitySession(
   definition: CapabilityDefinition,
   enabled: boolean,
   backend: CapabilitySessionBackend,
-  { now = Date.now }: { now?: () => number } = {},
+  {
+    now = Date.now,
+    preserveOtherOwners = false,
+  }: { now?: () => number; preserveOtherOwners?: boolean } = {},
 ) {
   // Pages, /api polls, and config requests all call initialize(). After a setup succeeds, the launchd
   // check (two simctl spawns) runs at most once per RECHECK_MS per device. That check is what repairs
@@ -32,9 +40,12 @@ export function createCapabilitySession(
   const devices = new Map<string, { work: Promise<void>; done: boolean; checkedAt: number }>();
   // A failed setup waits before the next attempt, so a device that keeps failing is not retried and
   // logged on every request. Each failure doubles the wait; a reboot retries at once.
-  const failures = new Map<string, { retryAt: number; delayMs: number }>();
+  const failures = new Map<string, { retryAt: number; delayMs: number; error: unknown }>();
   const initializedHere = new Set<string>();
   let disposed = false;
+  const preserved = new Map<string, string>();
+  const owners = (udid: string) =>
+    backend.readState(udid)?.capabilities[definition.name]?.ownerPids.join(",");
 
   return {
     initialize(udid: string, rebooted = false): Promise<void> {
@@ -45,7 +56,10 @@ export function createCapabilitySession(
         previous &&
         !rebooted &&
         (!previous.done ||
-          (!enabled && !backend.isEnabled(udid, definition.name)) ||
+          (!enabled &&
+            (preserveOtherOwners
+              ? owners(udid) === preserved.get(udid)
+              : !backend.isEnabled(udid, definition.name))) ||
           (enabled &&
             now() - previous.checkedAt < RECHECK_MS &&
             backend.isEnabled(udid, definition.name)))
@@ -58,8 +72,27 @@ export function createCapabilitySession(
       const entry = { work: Promise.resolve(), done: false, checkedAt: 0 };
       entry.work = (async () => {
         await earlier;
-        if (enabled && !rebooted && (await backend.isArmed(udid, definition.name))) return;
-        await backend.configure(udid, definition, enabled);
+        if (enabled && !rebooted) {
+          // A new preview must join the owner list even when the loader is already armed.
+          const needsShare =
+            preserveOtherOwners &&
+            !backend
+              .readState(udid)
+              ?.capabilities[definition.name]?.ownerPids.includes(backend.ownerPid);
+          if (!needsShare && (await backend.isArmed(udid, definition.name))) return;
+        }
+        if (!enabled && preserveOtherOwners) {
+          // Leave another preview's setup alone. Recheck when its last owner exits.
+          await backend.releaseOwnership(udid, definition.name);
+          const remaining = owners(udid);
+          if (remaining) {
+            preserved.set(udid, remaining);
+            return;
+          }
+          preserved.delete(udid);
+        } else {
+          await backend.configure(udid, definition, enabled, preserveOtherOwners);
+        }
         if (enabled) {
           initializedHere.add(udid);
           backend.acquired(udid);
@@ -81,12 +114,18 @@ export function createCapabilitySession(
           const delayMs = previousDelayMs
             ? Math.min(RETRY_MAX_MS, 2 * previousDelayMs)
             : RETRY_MIN_MS;
-          failures.set(udid, { retryAt: now() + delayMs, delayMs });
+          failures.set(udid, { retryAt: now() + delayMs, delayMs, error });
           throw error;
         },
       );
       devices.set(udid, entry);
       return entry.work;
+    },
+    async prepare(udid: string): Promise<void> {
+      await this.initialize(udid);
+      if (disposed) throw new Error(`The ${definition.name} session has ended.`);
+      const failure = failures.get(udid);
+      if (failure) throw failure.error;
     },
     async dispose(): Promise<void> {
       disposed = true;
