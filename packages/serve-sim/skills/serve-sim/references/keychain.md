@@ -12,9 +12,9 @@ npx @expo/serve-sim keychain delete <bundle-id> <key...> [--relaunch]
 npx @expo/serve-sim keychain list   <bundle-id>
 ```
 
-Shared options: `--format <expo-secure-store|generic-password>` (default `expo-secure-store`),
+Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](#formats)),
 `--service <name>`, `--access-group <group>`, `-d <udid|name>`, `-j/--json`.
-`set` also takes `--accessible <when>`.
+`set` also takes `--accessible <when>` and, for `react-native-keychain`, `--username <name>`.
 
 - `--from-file` reads a JSON object of string keys and values; `-` reads stdin. Prefer it to
   `key=value` arguments, which other processes can see.
@@ -29,26 +29,37 @@ Shared options: `--format <expo-secure-store|generic-password>` (default `expo-s
 
 - **Running app:** the change applies at once. The next `SecureStore.getItemAsync` returns it. An
   app that cached its sign-in state does not notice; pass `--relaunch`.
-- **Closed app:** a set or single-item delete can queue for up to an hour. A SecureStore delete
-  needs the helper to answer. Open the app in an up-to-date serve-sim session or pass `--relaunch`.
+- **Closed app:** Expo SecureStore sets and Generic password sets and deletes can queue for up to
+  an hour. SecureStore deletes and React Native Keychain sets and deletes require a reply. If the
+  helper has not claimed the request by the deadline, the CLI withdraws it and exits with an error.
+  Open the app in an up-to-date serve-sim session or pass `--relaunch`.
 - **`--relaunch`:** restarts the app and waits for the helper to acknowledge the change. Early
   native launch callbacks can read before the write; restart again after acknowledgement if the
   app caches that read. If publishing fails after the app stops, serve-sim attempts to restart it
-  and reports the failure. An unclaimed request is withdrawn on timeout; a lost answer after the app
-  claimed it leaves the result uncertain.
+  and reports the failure. A relaunch withdraws an unclaimed request on timeout.
+- **Missing reply after a claim:** the CLI exits with an error, and the change may have already
+  applied. Verify the result in the app before retrying. `serve-sim keychain list` shows only keys
+  or services.
 - An app that was already open when the serve-sim session started does not answer until it restarts.
 
 ## Formats
 
-| Format              | Maps a key to                                                                                  | Options                                                     |
-| ------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `expo-secure-store` | Generic password, service `<keychainService>:no-auth`, account and generic = key bytes as data | `--service` = SecureStore `keychainService` (default `app`) |
-| `generic-password`  | Generic password, given service, account = key as a string                                     | `--service` required                                        |
+| Format                  | Maps a key to                                                                                  | Options                                                     |
+| ----------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `expo-secure-store`     | Generic password, service `<keychainService>:no-auth`, account and generic = key bytes as data | `--service` = SecureStore `keychainService` (default `app`) |
+| `generic-password`      | Generic password, given service, account = key as a string                                     | `--service` required                                        |
+| `react-native-keychain` | Generic password, service = key, account = username as a string, data = password               | `--username` (default empty); no `--service`                |
 
 `delete` with `expo-secure-store` checks all three places SecureStore reads (`:no-auth`, `:auth`,
 and the legacy service) before deleting any alias. If the aliases match across multiple access
 groups, specify which group to use. `set` writes `:no-auth` and then removes the other two, as
 SecureStore's own `setItemAsync` does.
+
+`react-native-keychain` keeps one credential per service, as `setGenericPassword({ service })` does:
+`set` clears the non-synchronizable items in the service before writing, and `delete` clears those same items. Its default
+service is the app's bundle ID, so pass that as the key for an app that calls
+`getGenericPassword()` without a service. `list` prints the generic-password services of matching non-synchronizable items. Internet credentials (`setInternetCredentials`) are
+not supported.
 
 ## Errors
 
