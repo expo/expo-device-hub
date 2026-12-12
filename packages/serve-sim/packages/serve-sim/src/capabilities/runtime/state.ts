@@ -109,7 +109,7 @@ export class EgressOwnershipError extends Error {}
 export function assertDeviceOwnership(
   udid: string,
   ownerPid: number,
-  operation: "exclusive" | "egressPolicy" = "exclusive",
+  operation: "exclusive" | "egressPolicy" | "orphanStartup" = "exclusive",
 ): void {
   const launchFile = stateFile(udid);
   const saved = readOwnershipFile(launchFile, udid);
@@ -125,7 +125,12 @@ export function assertDeviceOwnership(
   const preview = readOwnershipFile(stateFileForDevice(udid), udid);
   const capabilities = Object.entries(raw.capabilities ?? {}).flatMap(([key, record]) => {
     if (!isOwnershipRecord(record)) return [undefined];
-    if (egress && (record.resident !== undefined || record.scope === "allProcesses")) {
+    // @ref LLP 0011#resident-egress-startup — the boot owns this record. Startup still
+    // verifies the pinned assets and boot identity before reusing or reclaiming it.
+    if (
+      (egress || operation === "orphanStartup") &&
+      (record.resident !== undefined || record.scope === "allProcesses")
+    ) {
       parseResidentEgressRecord(key, record, launchFile);
       return [];
     }

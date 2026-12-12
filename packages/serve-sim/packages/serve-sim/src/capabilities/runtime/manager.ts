@@ -113,10 +113,13 @@ export function releaseLaunchState(udid: string, ownerPid: number): boolean {
 }
 
 /** Reserve before native preparation; publication and retirement honor the same device lock. */
-export async function reserveDeviceSession(udid: string, signal?: AbortSignal): Promise<void> {
+export async function reserveDeviceSession(
+  udid: string,
+  { signal, orphanStartup = false }: { signal?: AbortSignal; orphanStartup?: boolean } = {},
+): Promise<void> {
   await withLaunchStateLock(udid, async () => {
     signal?.throwIfAborted();
-    assertDeviceOwnership(udid, process.pid);
+    assertDeviceOwnership(udid, process.pid, orphanStartup ? "orphanStartup" : "exclusive");
     recordDeviceSessionUnlocked(udid, { exclusive: true });
   });
 }
