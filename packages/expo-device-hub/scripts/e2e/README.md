@@ -114,13 +114,9 @@ source with `bun`.
 
 ## Audio playback (LLP 0032)
 
-`audio-playback.ts` runs the real `useWebRtcStream`, `DeviceScreen`, `useDeviceAudio` and
-`AudioControls` in headless Chrome with the autoplay rule that needs a user gesture. A sender tab on
-another origin stands in for a server that sends a tone and video; the runner relays
-its offer and answer. Real mouse clicks check that the controls start muted with no
-path to the speakers, show the "playing sound" sign, unmute in the click, remember the
-volume but not the unmute, and stay hidden when the answer accepts audio but no audio
-arrives. It needs Chrome and no device.
+`audio-playback.ts` checks LLP 0032 browser playback in headless Chrome with the autoplay
+rule that needs a gesture. A sender tab on another origin sends a tone and video. It needs
+Chrome and no device.
 
 ```sh
 bun run --filter expo-device-hub test:e2e:audio-playback

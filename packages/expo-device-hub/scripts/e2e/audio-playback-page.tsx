@@ -10,8 +10,6 @@ import { useWebRtcStream } from "../../../@expo/hub-client/src/useWebRtcStream";
  * The real useWebRtcStream, DeviceScreen, useDeviceAudio and AudioControls in a browser.
  * A sender tab on another origin stands in for a server that sends a tone and canvas video;
  * it captures media, which would let its own origin autoplay, so it must not be the viewer.
- * `?mode=no-rtp` answers audio `sendonly` with an SSRC but sends no audio, as a server that
- * accepted audio but cannot capture.
  */
 const mode = new URLSearchParams(location.search).get("mode") ?? "tone";
 
@@ -107,14 +105,14 @@ async function runSender() {
   for (;;) {
     const next = await fetch("/signal/next");
     if (next.status !== 200) continue;
-    const { sdp, mode: offerMode } = (await next.json()) as { sdp: string; mode: string };
+    const { sdp } = (await next.json()) as { sdp: string };
     const sender = new RTCPeerConnection();
     await sender.setRemoteDescription({ type: "offer", sdp });
     const tracks = await senderTracks();
     for (const transceiver of sender.getTransceivers()) {
       const kind = transceiver.receiver.track.kind;
       transceiver.direction = "sendonly";
-      const track = kind === "video" ? tracks.video : offerMode === "no-rtp" ? null : tracks.audio;
+      const track = kind === "video" ? tracks.video : tracks.audio;
       await transceiver.sender.replaceTrack(track);
     }
     await sender.setLocalDescription(await sender.createAnswer());
