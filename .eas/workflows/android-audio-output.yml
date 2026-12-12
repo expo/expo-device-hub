@@ -1,6 +1,6 @@
 name: Android audio output
 
-# Device e2e for serve-emu audio output (gRPC streamAudio, then Opus). It boots a Linux emulator
+# Device e2e for serve-emu audio output (gRPC streamAudio, Opus, WebRTC). It boots a Linux emulator
 # with -no-audio, as Device Hub does, plays a tone and a system click, and checks the capture.
 # @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — proof on the EAS Linux image with -no-audio
 on:
@@ -9,9 +9,11 @@ on:
       - packages/serve-emu/packages/serve-emu/src/emulator-grpc.ts
       - packages/serve-emu/packages/serve-emu/src/emulator-audio.ts
       - packages/serve-emu/packages/serve-emu/src/opus-encoder.ts
+      - packages/serve-emu/packages/serve-emu/src/webrtc-publisher.ts
       - packages/serve-emu/packages/serve-emu/tests/emulator-audio*.ts
       - packages/serve-emu/packages/serve-emu/tests/emulator-grpc-stream-audio*.ts
       - packages/serve-emu/packages/serve-emu/tests/opus-encoder.test.ts
+      - packages/serve-emu/packages/serve-emu/tests/webrtc-audio.e2e.test.ts
       - packages/serve-emu/packages/serve-emu/tests/fixtures/android-device.ts
       - packages/serve-emu/packages/serve-emu/tests/fixtures/android-tone/**
       - packages/serve-emu/packages/serve-emu/tests/fixtures/audio.ts
@@ -84,7 +86,7 @@ jobs:
           SERVE_EMU_AUDIO_E2E_SERIAL: emulator-5554
         run: >-
           bun test tests/emulator-grpc-stream-audio.e2e.test.ts tests/emulator-audio.e2e.test.ts
-          tests/opus-encoder.test.ts
+          tests/opus-encoder.test.ts tests/webrtc-audio.e2e.test.ts
 
       - name: Upload the emulator log
         uses: eas/upload_artifact

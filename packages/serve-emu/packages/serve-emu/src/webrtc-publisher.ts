@@ -6,6 +6,7 @@ import type {
   RtcpNackResponder,
   RtcpSrReporter,
   RtpPacketizationConfig,
+  RtpPacketizer,
   Track,
 } from "node-datachannel";
 import type { VideoFrame } from "./scrcpy.ts";
@@ -15,9 +16,21 @@ import { WebRtcSignalingError, type WebRtcAnswer, type WebRtcOffer } from "./web
 type NodeDataChannel = typeof nodeDataChannel;
 type MediaDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive";
 
+/** 20 ms Opus packets for one device, shared by every peer that accepted audio. */
+export type WebRtcAudioSource = {
+  /** Whether this source can send audio for its device now. Never rejects. */
+  available(signal?: AbortSignal): Promise<boolean>;
+  /** Starts the source with its first listener; the last unsubscribe stops it. */
+  subscribe(listener: (packet: Buffer) => void): () => void;
+  close(): void;
+  snapshot(): unknown;
+};
+
 export type WebRtcPublisherOptions = {
   settings: Extract<StreamSettings, { transport: "webrtc" }>;
   onKeyframeRequest: (reason: string) => void;
+  /** Device audio. Without it, or while it is unavailable, the answer turns audio off. */
+  audio?: WebRtcAudioSource;
 };
 
 export type WebRtcFrameDelivery = {
@@ -46,9 +59,14 @@ export type WebRtcPublisherSessionStats = {
 };
 
 type H264Media = { payloadType: number; mid: string };
+type OpusMedia = { payloadType: number; mid: string };
 
 const requireModule = createRequire(import.meta.url);
 const RTP_CLOCK_RATE = 90_000;
+/** Opus always uses a 48 kHz RTP clock (RFC 7587). */
+const OPUS_RTP_CLOCK_RATE = 48_000;
+/** Samples in one 20 ms Opus packet from the audio source. */
+const OPUS_PACKET_SAMPLES = 960;
 const ICE_GATHERING_TIMEOUT_MS = 3_000;
 const CONNECTION_TIMEOUT_MS = 10_000;
 const DISCONNECTED_GRACE_MS = 10_000;
@@ -168,6 +186,105 @@ export function selectH264Media(offerSdp: string): H264Media {
   return selected;
 }
 
+/**
+ * The first audio m-line of the offer that the browser can receive Opus on, or null. The
+ * browser owns payload-type numbering, so the RTP we send uses its Opus payload type.
+ */
+export function selectOpusMedia(offerSdp: string): OpusMedia | null {
+  let sessionDirection: MediaDirection = "sendrecv";
+  let sawMediaSection = false;
+  let section: {
+    mid: string | null;
+    direction: MediaDirection;
+    offeredPayloadTypes: Set<string>;
+    opusPayloadType: number | null;
+  } | null = null;
+  let selected: OpusMedia | null = null;
+
+  const finishSection = () => {
+    if (selected || !section?.mid || section.opusPayloadType === null) return;
+    if (section.direction === "sendonly" || section.direction === "inactive") return;
+    selected = { payloadType: section.opusPayloadType, mid: section.mid };
+  };
+
+  for (const line of offerSdp.split(/\r?\n/)) {
+    if (line.startsWith("m=")) {
+      finishSection();
+      sawMediaSection = true;
+      const parts = line.slice(2).trim().split(/\s+/);
+      const port = parts[1]?.split("/", 1)[0];
+      section =
+        parts[0] === "audio" && port !== "0"
+          ? {
+              mid: null,
+              direction: sessionDirection,
+              offeredPayloadTypes: new Set(parts.slice(3)),
+              opusPayloadType: null,
+            }
+          : null;
+      continue;
+    }
+    const directionLine = /^a=(sendrecv|sendonly|recvonly|inactive)$/.exec(line);
+    if (!sawMediaSection && directionLine) sessionDirection = directionLine[1] as MediaDirection;
+    if (!section) continue;
+    const midLine = /^a=mid:(\S+)/.exec(line);
+    if (midLine) section.mid = midLine[1]!;
+    if (directionLine) section.direction = directionLine[1] as MediaDirection;
+    const rtpmap = /^a=rtpmap:(\d+) opus\/48000\/2$/i.exec(line);
+    if (rtpmap && section.opusPayloadType === null && section.offeredPayloadTypes.has(rtpmap[1]!)) {
+      section.opusPayloadType = Number(rtpmap[1]);
+    }
+  }
+  finishSection();
+  return selected;
+}
+
+/**
+ * Sets the direction of every audio section of an answer: `sendonly` for `keepMid`, the one that
+ * carries audio, and `inactive` for the others. node-datachannel answers each offered audio
+ * m-line `sendonly` even when no track sends on it (a browser would wait for audio that never
+ * comes), and answers a `sendrecv` offer `sendrecv` (serve-emu receives no audio). It also echoes
+ * the offer's `a=msid` for a `sendrecv` offer; that line goes, so every answer has no audio msid,
+ * as for video.
+ */
+export function setAudioDirections(sdp: string, keepMid: string | null = null): string {
+  const eol = sdpEol(sdp);
+  const lines = sdp.split(/\r?\n/);
+  const output: string[] = [];
+  let inAudio = false;
+  let sectionLines: string[] = [];
+  const flush = () => {
+    if (inAudio) {
+      sectionLines = sectionLines.filter((line) => !line.startsWith("a=msid:"));
+      const mid = sectionLines.map((line) => /^a=mid:(\S+)/.exec(line)?.[1]).find(Boolean);
+      const direction = mid !== undefined && mid === keepMid ? "a=sendonly" : "a=inactive";
+      const directionIndex = sectionLines.findIndex((line) =>
+        /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line),
+      );
+      if (directionIndex >= 0) sectionLines[directionIndex] = direction;
+      else {
+        // After a=mid:, or else after the m= line and its i=, c=, b= and k= lines (RFC 8866
+        // order), never after a trailing empty line.
+        const midIndex = sectionLines.findIndex((line) => line.startsWith("a=mid:"));
+        let index = 1;
+        while (index < sectionLines.length && /^[icbk]=/.test(sectionLines[index]!)) index++;
+        sectionLines.splice(midIndex >= 0 ? midIndex + 1 : index, 0, direction);
+      }
+    }
+    output.push(...sectionLines);
+    sectionLines = [];
+  };
+  for (const line of lines) {
+    if (line.startsWith("m=")) {
+      flush();
+      inAudio = line.startsWith("m=audio ");
+    }
+    sectionLines.push(line);
+  }
+  flush();
+  return output.join(eol);
+}
+
 function sectionForMid(
   lines: string[],
   mid: string,
@@ -191,11 +308,15 @@ function sectionForMid(
 }
 
 export function injectVideoSsrc(sdp: string, mid: string, ssrc: number): string {
+  return injectSsrc(sdp, mid, ssrc, "video");
+}
+
+export function injectSsrc(sdp: string, mid: string, ssrc: number, kind: string): string {
   const eol = sdpEol(sdp);
   const lines = sdp.split(/\r?\n/);
   const section = sectionForMid(lines, mid);
   if (!section) {
-    throw new Error(`WebRTC answer does not include the selected video mid "${mid}"`);
+    throw new Error(`WebRTC answer does not include the selected ${kind} mid "${mid}"`);
   }
   const ssrcPrefix = `a=ssrc:${ssrc} `;
   if (lines.slice(section.start, section.end).some((line) => line.startsWith(ssrcPrefix)))
@@ -231,6 +352,35 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Asks the source, and answers `false` as soon as `signal` aborts: a source that ignores the
+ * signal must not hold the signaling lock after its session or the publisher closed.
+ */
+async function audioAvailable(source: WebRtcAudioSource, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  let onAbort!: () => void;
+  const aborted = new Promise<boolean>((resolve) => {
+    onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([source.available(signal).catch(() => false), aborted]);
+  } catch {
+    return false;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** A closed publisher belongs to a stream that ended; hub-client retries this code. */
+function publisherClosedError(): WebRtcSignalingError {
+  return new WebRtcSignalingError(
+    "The stream changed while WebRTC was starting.",
+    409,
+    "webrtc_stream_changed",
+  );
+}
+
 export async function createWebRtcPublisher(
   options: WebRtcPublisherOptions,
 ): Promise<WebRtcPublisher> {
@@ -249,6 +399,9 @@ export class WebRtcPublisher {
   private readonly cancelledSessionIds = new Set<string>();
   private readonly cancelledSessionIdOrder: string[] = [];
   private pendingSessionId: string | null = null;
+  /** Aborts the pending offer's audio check when its session or the publisher closes. */
+  private pendingAudioCheck: AbortController | null = null;
+  private closed = false;
 
   constructor(
     private readonly ndc: NodeDataChannel,
@@ -264,6 +417,7 @@ export class WebRtcPublisher {
   }
 
   async handleOffer(offer: WebRtcOffer): Promise<WebRtcAnswer> {
+    if (this.closed) throw publisherClosedError();
     if (this.cancelledSessionIds.has(offer.sessionId)) {
       throw new WebRtcSignalingError(
         "WebRTC session was cancelled",
@@ -290,12 +444,37 @@ export class WebRtcPublisher {
         );
       }
 
+      // @ref-pending LLP 0032#negotiation — send audio only when the offer asks and the device can
+      const audioMedia = selectOpusMedia(offer.sdp);
+      const audioSource = this.options.audio;
+      let sendAudio = false;
+      if (audioMedia !== null && audioSource !== undefined) {
+        // Reject an offer without usable H.264 before the audio check can start ffmpeg.
+        selectH264Media(offer.sdp);
+        const check = new AbortController();
+        this.pendingAudioCheck = check;
+        try {
+          sendAudio = await audioAvailable(audioSource, check.signal);
+        } finally {
+          if (this.pendingAudioCheck === check) this.pendingAudioCheck = null;
+        }
+      }
+      // close() during the check: do not create a peer that nothing would close.
+      if (this.closed) throw publisherClosedError();
+      if (this.cancelledSessionIds.has(offer.sessionId)) {
+        throw new WebRtcSignalingError(
+          "WebRTC session was cancelled",
+          409,
+          "webrtc_session_cancelled",
+        );
+      }
       peer = new WebRtcPeer({
         id: this.nextPeerId++,
         sessionId: offer.sessionId,
         ndc: this.ndc,
         settings: this.options.settings,
         onKeyframeRequest: this.options.onKeyframeRequest,
+        audio: sendAudio ? { media: audioMedia!, source: audioSource! } : null,
         onClose: (closedPeer) => {
           if (this.peers.get(closedPeer.sessionId) === closedPeer)
             this.peers.delete(closedPeer.sessionId);
@@ -303,12 +482,14 @@ export class WebRtcPublisher {
       });
       this.peers.set(offer.sessionId, peer);
       const answer = await peer.answer(offer);
+      if (this.closed) throw publisherClosedError();
       if (peer.closed) throw new Error("WebRTC peer closed before answer was created");
       this.options.onKeyframeRequest("WebRTC peer opened");
       return answer;
     } catch (err) {
       peer?.close();
-      throw err;
+      // A peer closed by close() can also fail its answer (a timeout): report the closed stream.
+      throw this.closed ? publisherClosedError() : err;
     } finally {
       if (this.pendingSessionId === offer.sessionId) this.pendingSessionId = null;
     }
@@ -316,6 +497,7 @@ export class WebRtcPublisher {
 
   closeSession(sessionId: string): void {
     this.rememberCancelledSession(sessionId);
+    if (sessionId === this.pendingSessionId) this.pendingAudioCheck?.abort();
     this.peers.get(sessionId)?.close();
   }
 
@@ -348,12 +530,16 @@ export class WebRtcPublisher {
       activePeers: this.activePeerCount,
       signalingPending: this.pendingSessionId !== null,
       detail: Array.from(this.peers.values(), (peer) => peer.snapshot()),
+      ...(this.options.audio ? { audio: this.options.audio.snapshot() } : {}),
     };
   }
 
   close(): void {
+    this.closed = true;
+    this.pendingAudioCheck?.abort();
     for (const peer of this.peers.values()) peer.close();
     this.peers.clear();
+    this.options.audio?.close();
     this.cancelledSessionIds.clear();
     this.cancelledSessionIdOrder.length = 0;
     this.pendingSessionId = null;
@@ -393,6 +579,15 @@ class WebRtcPeer {
   private readonly createdMs = performance.now();
   private lastRtpTicks = 0;
   private selectedMid: string | null = null;
+  private audioTrack: Track | null = null;
+  private audioRtpConfig: RtpPacketizationConfig | null = null;
+  private audioPacketizer: RtpPacketizer | null = null;
+  private audioSrReporter: RtcpSrReporter | null = null;
+  private audioSsrc = 0;
+  private audioRtpTicks: number | null = null;
+  private unsubscribeAudio: (() => void) | null = null;
+  private audioSentPackets = 0;
+  private audioDroppedPackets = 0;
   private connectionTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -412,6 +607,8 @@ class WebRtcPeer {
       settings: Extract<StreamSettings, { transport: "webrtc" }>;
       onKeyframeRequest: (reason: string) => void;
       onClose: (peer: WebRtcPeer) => void;
+      /** The audio m-line to send on and its source; null answers every audio m-line inactive. */
+      audio?: { media: OpusMedia; source: WebRtcAudioSource } | null;
     },
   ) {
     this.id = params.id;
@@ -462,6 +659,21 @@ class WebRtcPeer {
     this.packetizer = packetizer;
     this.srReporter = srReporter;
     this.nackResponder = nackResponder;
+    const audio = this.params.audio;
+    if (audio) {
+      this.audioSsrc = randomSsrc();
+      while (this.audioSsrc === ssrc) this.audioSsrc = randomSsrc();
+      this.audioRtpConfig = new this.params.ndc.RtpPacketizationConfig(
+        this.audioSsrc,
+        "serve-emu",
+        audio.media.payloadType,
+        OPUS_RTP_CLOCK_RATE,
+      );
+      // One Opus packet fits one RTP packet, so the generic packetizer only adds the header.
+      this.audioPacketizer = new this.params.ndc.RtpPacketizer(this.audioRtpConfig);
+      this.audioSrReporter = new this.params.ndc.RtcpSrReporter(this.audioRtpConfig);
+      this.audioPacketizer.addToChain(this.audioSrReporter);
+    }
     // setRemoteDescription reciprocates the offer's recvonly video m-line and
     // emits the SendOnly track we publish on via onTrack.
     try {
@@ -476,10 +688,13 @@ class WebRtcPeer {
     this.armConnectionDeadline();
     // libdatachannel omits a=ssrc for the reciprocated track; browsers then
     // silently discard RTP packets because they cannot route the SSRC.
-    return {
-      type: finalDescription.type,
-      sdp: injectVideoSsrc(finalDescription.sdp, mid, ssrc),
-    };
+    let sdp = injectVideoSsrc(finalDescription.sdp, mid, ssrc);
+    if (/^m=audio /m.test(sdp)) {
+      const audioMid = audio ? audio.media.mid : null;
+      sdp = setAudioDirections(sdp, audioMid);
+      if (audioMid !== null) sdp = injectSsrc(sdp, audioMid, this.audioSsrc, "audio");
+    }
+    return { type: finalDescription.type, sdp };
   }
 
   private attachTrack(track: Track): void {
@@ -497,6 +712,10 @@ class WebRtcPeer {
       try {
         track.close();
       } catch {}
+      return;
+    }
+    if (this.params.audio && trackMid === this.params.audio.media.mid && !this.audioTrack) {
+      this.attachAudioTrack(track);
       return;
     }
     if (this.selectedMid && trackMid !== this.selectedMid) {
@@ -523,6 +742,51 @@ class WebRtcPeer {
       this.lastError = err;
       this.close();
     });
+  }
+
+  private attachAudioTrack(track: Track): void {
+    this.audioTrack = track;
+    if (this.audioPacketizer) track.setMediaHandler(this.audioPacketizer);
+    // @ref-pending LLP 0032#capture-lifetime — each peer that accepted audio holds the capture open
+    track.onOpen(() => {
+      if (this.closed || this.unsubscribeAudio || !this.params.audio) return;
+      this.unsubscribeAudio = this.params.audio.source.subscribe((packet) =>
+        this.sendAudioPacket(packet),
+      );
+    });
+    // Audio is optional: a failed audio track stops audio, and video continues.
+    track.onClosed(() => this.stopAudio());
+    track.onError((err) => {
+      this.lastError = `audio track: ${err}`;
+      this.stopAudio();
+    });
+  }
+
+  private sendAudioPacket(packet: Buffer): void {
+    const track = this.audioTrack;
+    const config = this.audioRtpConfig;
+    if (this.closed || !track || !config || !track.isOpen()) return;
+    // Start at the peer's elapsed time on the same clock origin as video, then count samples,
+    // so RTP time follows the audio and RTCP sender reports stay close for both tracks.
+    if (this.audioRtpTicks === null) {
+      this.audioRtpTicks = Math.round((performance.now() - this.createdMs) * 48);
+    } else {
+      this.audioRtpTicks += OPUS_PACKET_SAMPLES;
+    }
+    config.timestamp = this.audioRtpTicks >>> 0;
+    try {
+      if (track.sendMessageBinary(packet)) this.audioSentPackets++;
+      else this.audioDroppedPackets++;
+    } catch (err) {
+      this.lastError = `audio track: ${errorMessage(err)}`;
+      this.stopAudio();
+    }
+  }
+
+  private stopAudio(): void {
+    const unsubscribe = this.unsubscribeAudio;
+    this.unsubscribeAudio = null;
+    unsubscribe?.();
   }
 
   sendFrame(payload: Buffer, isKeyFrame: boolean): boolean {
@@ -573,8 +837,12 @@ class WebRtcPeer {
     this.isConnected = false;
     this.connectionTimer = null;
     this.disconnectedTimer = null;
+    this.stopAudio();
     try {
       this.track?.close();
+    } catch {}
+    try {
+      this.audioTrack?.close();
     } catch {}
     try {
       this.pc.close();
@@ -595,6 +863,14 @@ class WebRtcPeer {
       awaitingKeyFrame: this.awaitingKeyFrame,
       lastFrameAt: this.lastFrameMs > 0 ? new Date(this.lastFrameMs).toISOString() : null,
       lastError: this.lastError,
+      audio: this.params.audio
+        ? {
+            mid: this.params.audio.media.mid,
+            subscribed: this.unsubscribeAudio !== null,
+            sentPackets: this.audioSentPackets,
+            droppedPackets: this.audioDroppedPackets,
+          }
+        : null,
     };
   }
 
