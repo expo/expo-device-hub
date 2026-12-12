@@ -24,8 +24,8 @@ function parseSdpDirection(line: string): SdpDirection | null {
  * playback: non-zero port, effective direction sendonly/sendrecv, and an a=ssrc: line.
  * @ref LLP 0032#negotiation — require non-zero port, sendonly/sendrecv, and a=ssrc:
  */
-export function sdpAnswerAcceptsAudio(sdp: string | undefined | null): boolean {
-  if (!sdp) return false;
+export function sdpAnswerAcceptsAudio(sdp: unknown): boolean {
+  if (typeof sdp !== "string" || !sdp) return false;
   const lines = sdp.split(/\r?\n/);
   let sessionDirection: SdpDirection | null = null;
   let inMedia = false;

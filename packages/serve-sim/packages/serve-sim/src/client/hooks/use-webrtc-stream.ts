@@ -508,7 +508,7 @@ export function useWebRtcStream({
           await closeRemoteSession(true);
           return;
         }
-        answerAcceptsAudio = sdpAnswerAcceptsAudio(answer.sdp);
+        answerAcceptsAudio = sdpAnswerAcceptsAudio(answer?.sdp);
         try {
           await pc.setRemoteDescription(answer);
         } catch {
