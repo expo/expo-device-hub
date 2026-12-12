@@ -671,8 +671,8 @@ export async function withAppLaunchState(
 }
 
 type ConfigureOptions = {
-  /** Share a live preview’s existing setup instead of taking ownership. */
-  onShared?: () => void;
+  /** Join a live preview's setup without replacing its helper. */
+  preserveOtherOwners?: boolean;
   bundleId?: string | null;
   options?: Record<string, string>;
   enabled: boolean;
@@ -717,7 +717,7 @@ export async function configureCapability(
     bundleId = null,
     options = {},
     enabled,
-    onShared,
+    preserveOtherOwners,
     relaunch = true,
     ownerPid = process.pid,
   }: ConfigureOptions,
@@ -725,23 +725,26 @@ export async function configureCapability(
   const context: CapabilityContext = { udid, bundleId, options, enabled };
   return withLaunchStateLock(udid, async () => {
     // @ref LLP 0033#where-the-capability-starts — another installation may own the working helper.
-    if (enabled && onShared) {
+    if (enabled && preserveOtherOwners && ownerPid !== null) {
       const state = readLaunchState(udid);
       const current = state?.capabilities[definition.name];
-      if (
-        state &&
-        current?.ownerPids.some((pid) => pid !== ownerPid) &&
-        existsSync(current.dylib)
-      ) {
+      if (state && current?.ownerPids.length && existsSync(current.dylib)) {
+        const joined = {
+          ...state,
+          capabilities: {
+            ...state.capabilities,
+            [definition.name]: { ...current, ownerPids: ownersFor(current, ownerPid) },
+          },
+        };
         if (
-          !(await isCapabilityArmed(udid, definition.name, {}, simctl, {
-            acceptSharedLoader: true,
-          }))
+          await isCapabilityArmed(udid, definition.name, {}, simctl, { acceptSharedLoader: true })
         ) {
-          // A reboot can clear launchd while the original helper and owner are still valid.
-          await publishLaunchState(udid, state);
+          // Ownership alone changes neither launchd nor the running apps' config.
+          if (!current.ownerPids.includes(ownerPid)) writeLaunchState(udid, joined);
+        } else {
+          assertCapabilityLoaderBuilt(udid);
+          await publishLaunchState(udid, joined);
         }
-        onShared();
         return;
       }
     }
@@ -1084,8 +1087,9 @@ export async function isCapabilityArmed(
   const inserts = insertEnv.split(":");
   const needsStartupInsert =
     capability.loadPhase === "startup" || capability.loadPhase === "startupAndDeferred";
+  const loader = capabilityLoaderPath(udid);
   return (
-    (inserts.includes(capabilityLoaderPath(udid)) ||
+    ((inserts.includes(loader) && existsSync(loader)) ||
       (acceptSharedLoader &&
         !state?.capabilities.egressGuard?.resident &&
         inserts.some(

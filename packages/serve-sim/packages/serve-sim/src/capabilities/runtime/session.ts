@@ -6,7 +6,7 @@ export interface CapabilitySessionBackend {
     udid: string,
     definition: CapabilityDefinition,
     enabled: boolean,
-    onShared?: () => void,
+    preserveOtherOwners?: boolean,
   ): Promise<void>;
   /** Drop this owner's share; the capability stays while another session still owns it. */
   releaseOwnership(udid: string, name: string): Promise<void>;
@@ -72,7 +72,15 @@ export function createCapabilitySession(
       const entry = { work: Promise.resolve(), done: false, checkedAt: 0 };
       entry.work = (async () => {
         await earlier;
-        if (enabled && !rebooted && (await backend.isArmed(udid, definition.name))) return;
+        if (enabled && !rebooted) {
+          // A new preview must join the owner list even when the loader is already armed.
+          const needsShare =
+            preserveOtherOwners &&
+            !backend
+              .readState(udid)
+              ?.capabilities[definition.name]?.ownerPids.includes(backend.ownerPid);
+          if (!needsShare && (await backend.isArmed(udid, definition.name))) return;
+        }
         if (!enabled && preserveOtherOwners) {
           // Leave another preview's setup alone. Recheck when its last owner exits.
           await backend.releaseOwnership(udid, definition.name);
@@ -83,18 +91,7 @@ export function createCapabilitySession(
           }
           preserved.delete(udid);
         } else {
-          let shared = false;
-          await backend.configure(
-            udid,
-            definition,
-            enabled,
-            preserveOtherOwners
-              ? () => {
-                  shared = true;
-                }
-              : undefined,
-          );
-          if (shared) return;
+          await backend.configure(udid, definition, enabled, preserveOtherOwners);
         }
         if (enabled) {
           initializedHere.add(udid);
