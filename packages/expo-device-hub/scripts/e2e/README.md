@@ -114,8 +114,8 @@ source with `bun`.
 
 ## Audio playback (LLP 0032)
 
-`audio-playback.ts` runs the real `useWebRtcStream` and `useDeviceAudio`, with a bare
-mute button and slider, in headless Chrome with the autoplay rule that needs a user gesture. A sender tab on
+`audio-playback.ts` runs the real `useWebRtcStream`, `DeviceScreen`, `useDeviceAudio` and
+`AudioControls` in headless Chrome with the autoplay rule that needs a user gesture. A sender tab on
 another origin stands in for a server that sends a tone and video; the runner relays
 its offer and answer. Real mouse clicks check that the controls start muted with no
 path to the speakers, show the "playing sound" sign, unmute in the click, remember the

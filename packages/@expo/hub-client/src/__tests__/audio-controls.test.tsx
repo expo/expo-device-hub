@@ -83,14 +83,22 @@ describe("AudioControls", () => {
   test("disables the slider when the browser cannot change the volume", async () => {
     stubPage();
     await render({ ...state, volumeSupported: false });
-    expect(byId("device-audio-volume-slider")[0]!.props.disabled).toBe(true);
+    const slider = byId("device-audio-volume-slider")[0]!;
+    expect(slider.props.disabled).toBe(true);
+    expect(slider.props.style).toMatchObject({ cursor: "not-allowed", opacity: 0.5 });
   });
 
   test("keeps its events from the device view", async () => {
     stubPage();
     await render(state);
     const controls = byId("device-audio-controls")[0]!;
-    for (const handler of ["onPointerDown", "onClick", "onKeyDown", "onWheel"] as const) {
+    for (const handler of [
+      "onPointerDown",
+      "onClick",
+      "onKeyDown",
+      "onWheel",
+      "onPaste",
+    ] as const) {
       let stopped = false;
       controls.props[handler]({ stopPropagation: () => (stopped = true) });
       expect(stopped).toBe(true);

@@ -22,6 +22,8 @@ declare global {
       loadId: string;
       mode: string;
       framesDecoded: number;
+      /** Touches sent to the device: a click on the audio controls must send none. */
+      touches: number;
       speakerConnections: number;
       speakerDisconnections: number;
       gains: GainNode[];
@@ -36,6 +38,7 @@ const probe: Window["__audioE2E"] = {
   loadId: crypto.randomUUID(),
   mode,
   framesDecoded: 0,
+  touches: 0,
   speakerConnections: 0,
   speakerDisconnections: 0,
   gains: [],
@@ -175,6 +178,7 @@ function Harness() {
     videoKind: "video",
     attachVideo,
     audioTrack,
+    sendTouch: () => void probe.touches++,
   };
   return (
     <div style={{ position: "relative", width: 360, height: 720 }}>

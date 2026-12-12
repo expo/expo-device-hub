@@ -26,6 +26,7 @@ type ControlsState = {
   speakers: number;
   gain: number | null;
   videoMuted: boolean | null;
+  touches: number;
 } | null;
 
 const READ_CONTROLS = `(() => {
@@ -42,6 +43,7 @@ const READ_CONTROLS = `(() => {
     speakers: probe.speakerConnections - probe.speakerDisconnections,
     gain: gain ? gain.gain.value : null,
     videoMuted: document.querySelector("video")?.muted ?? null,
+    touches: probe.touches,
   };
 })()`;
 
@@ -136,6 +138,7 @@ export async function runPlaybackChecks(
   check(state!.gain === 1, "Unmute plays at the default volume", state);
   check(state!.playing === "false", "No playing sign while unmuted", state);
   check(state!.videoMuted === true, "The video element stays muted", state);
+  check(state!.touches === 0, "A click on the controls sends no touch to the device", state);
   log("unmuted by a real click: speakers connected, context running");
 
   await browser.evaluate(SET_VOLUME(0.3));

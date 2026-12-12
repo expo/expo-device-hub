@@ -77,8 +77,15 @@ const SLIDER_STYLE: CSSProperties = {
   accentColor: "var(--expo-theme-icon-info, Highlight)",
 };
 
-// The controls sit inside device views that turn pointer, key and wheel events into device
-// input or focus changes. None of those may see the controls' own events.
+// `opacity.disabled` of @expo/hub-components, which this package cannot import.
+const DISABLED_SLIDER_STYLE: CSSProperties = {
+  ...SLIDER_STYLE,
+  cursor: "not-allowed",
+  opacity: 0.5,
+};
+
+// The controls sit inside device views that turn pointer, key, wheel and paste events into
+// device input or focus changes. None of those may see the controls' own events.
 const stop = (event: SyntheticEvent) => event.stopPropagation();
 const ISOLATE_EVENTS = {
   onPointerDown: stop,
@@ -91,6 +98,7 @@ const ISOLATE_EVENTS = {
   onKeyDown: stop,
   onKeyUp: stop,
   onWheel: stop,
+  onPaste: stop,
 };
 
 function SpeakerIcon({ silent, volume }: { silent: boolean; volume: number }) {
@@ -181,7 +189,7 @@ export function AudioControls({ audio, placement = "overlay" }: AudioControlsPro
         aria-valuetext={`${percent}%`}
         title={volumeSupported ? `Volume ${percent}%` : "This browser cannot change the volume"}
         data-testid="device-audio-volume-slider"
-        style={SLIDER_STYLE}
+        style={volumeSupported ? SLIDER_STYLE : DISABLED_SLIDER_STYLE}
         onChange={(event) => setVolume(Number(event.target.value))}
       />
     </div>
