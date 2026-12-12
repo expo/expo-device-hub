@@ -231,6 +231,12 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
 
     const waitExpr = (expr: string, ms = 20_000) =>
       pollUntil(() => cdp.evaluate<boolean>(expr), ms, 200);
+    // On failure, print the control's state: CI keeps only the log.
+    const expectUi = async (expr: string, ms?: number) => {
+      const ok = await waitExpr(expr, ms);
+      const state = `JSON.stringify({ html: document.querySelector('[data-testid="audio-controls"]')?.outerHTML ?? null, stored: localStorage.getItem("serve-sim:audio-volume"), video: document.querySelector("video")?.videoWidth })`;
+      expect(ok, ok ? "" : await cdp.evaluate<string>(state)).toBe(true);
+    };
     const offerHook = `(() => {
       const Peer = window.RTCPeerConnection;
       window.__PCS__ = [];
@@ -260,7 +266,7 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         "Runtime.evaluate",
         {
           expression: `(async () => {
-            window.__TX__?.close(); clearInterval(window.__TX_DRAW__);
+            window.__TX__?.close(); window.__TX_CTX__?.close(); clearInterval(window.__TX_DRAW__);
             const tx = (window.__TX__ = new RTCPeerConnection());
             await tx.setRemoteDescription({ type: "offer", sdp: ${JSON.stringify(offerSdp)} });
             const c = Object.assign(document.createElement("canvas"), { width: 64, height: 64 });
@@ -270,7 +276,7 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
             const draw = () => { ctx2d.fillStyle = t++ % 2 ? "#22c55e" : "#16a34a"; ctx2d.fillRect(0, 0, 64, 64); };
             draw(); window.__TX_DRAW__ = setInterval(draw, 100);
             tx.addTrack(vStream.getVideoTracks()[0]);
-            const ctx = new AudioContext(); await ctx.resume();
+            const ctx = (window.__TX_CTX__ = new AudioContext()); await ctx.resume();
             const osc = ctx.createOscillator(); osc.frequency.value = 440;
             const dest = ctx.createMediaStreamDestination(); osc.connect(dest); osc.start();
             tx.addTrack(dest.stream.getAudioTracks()[0]);
@@ -313,12 +319,9 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
     try {
       // Positive path: real Opus RTP + a=ssrc: + native unmute with zero user gesture on viewer tab.
       await connectLoopback();
-      expect(
-        await waitExpr(
-          `Boolean(document.querySelector('[data-testid="audio-controls"]') && document.querySelector('[data-testid="audio-playing-indicator"]'))`,
-        ),
-        "AudioControls + playing indicator did not appear on real RTP",
-      ).toBe(true);
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-controls"]') && document.querySelector('[data-testid="audio-playing-indicator"]'))`,
+      );
 
       const beforeClick = await cdp.evaluate<{
         userActivation: boolean;
@@ -326,19 +329,17 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         overlapsVideo: boolean;
         pressed: string | null;
         videoMuted: boolean;
-        btnCenter: { x: number; y: number };
       }>(`(() => {
         const controls = document.querySelector('[data-testid="audio-controls"]');
         const btn = document.querySelector('[data-testid="audio-mute-button"]');
         const video = document.querySelector("video");
-        const c = controls.getBoundingClientRect(), b = btn.getBoundingClientRect(), v = video.getBoundingClientRect();
+        const c = controls.getBoundingClientRect(), v = video.getBoundingClientRect();
         return {
           userActivation: Boolean(navigator.userActivation?.hasBeenActive),
           placement: controls.getAttribute("data-audio-placement"),
           overlapsVideo: !(c.right <= v.left || c.left >= v.right || c.bottom <= v.top || c.top >= v.bottom),
           pressed: btn.getAttribute("aria-pressed"),
           videoMuted: Boolean(video.muted),
-          btnCenter: { x: b.left + b.width / 2, y: b.top + b.height / 2 },
         };
       })()`);
       expect(beforeClick).toMatchObject({
@@ -350,8 +351,12 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       });
 
       // Real browser mouse click to unmute (exercises Chrome autoplay gesture policy) + Preact input slider.
+      // Measured per click: the "playing sound" bars come and go, and the row can rewrap.
       const clickMute = async () => {
-        const { x, y } = beforeClick.btnCenter;
+        const { x, y } = await cdp.evaluate<{ x: number; y: number }>(`(() => {
+          const b = document.querySelector('[data-testid="audio-mute-button"]').getBoundingClientRect();
+          return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+        })()`);
         for (const type of ["mousePressed", "mouseReleased"] as const) {
           await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
         }
@@ -361,12 +366,10 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         const s = document.querySelector('[data-testid="audio-volume-slider"]');
         s.value = "60"; s.dispatchEvent(new Event("input", { bubbles: true }));
       })()`);
-      expect(
-        await waitExpr(
-          `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && !document.querySelector('[data-testid="audio-playing-indicator"]') && localStorage.getItem("serve-sim:audio-volume") === "0.6")`,
-          5_000,
-        ),
-      ).toBe(true);
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && !document.querySelector('[data-testid="audio-playing-indicator"]') && localStorage.getItem("serve-sim:audio-volume") === "0.6")`,
+        5_000,
+      );
       // Confirm unmuted state persists after AudioContext.resume() settles and <video> stays muted.
       await Bun.sleep(250);
       expect(
@@ -380,20 +383,16 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         `(() => { RTCRtpReceiver.prototype.getSynchronizationSources = () => []; })()`,
       );
       await clickMute();
-      expect(
-        await waitExpr(
-          `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-playing-indicator"]'))`,
-          5_000,
-        ),
-      ).toBe(true);
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-playing-indicator"]'))`,
+        5_000,
+      );
 
       // Reload remembers volume (60%) but restarts muted.
       await connectLoopback();
-      expect(
-        await waitExpr(
-          `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-volume-slider"]')?.value === "60")`,
-        ),
-      ).toBe(true);
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-volume-slider"]')?.value === "60")`,
+      );
 
       // Each negative case reads the viewer's own receiver, so it fails if the wrong gate hid it.
       const viewerAudio = `(async () => {

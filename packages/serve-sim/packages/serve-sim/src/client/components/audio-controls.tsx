@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -63,11 +64,8 @@ function resolvePlacement(
       '[data-simulator-toolbar][aria-label="Simulator actions"]',
     )?.parentElement;
     if (actionsRow) return { kind: "actions-row", target: actionsRow };
-    if (
-      previewRoot.querySelector('[aria-label="Exit full screen"]') &&
-      typeof document !== "undefined" &&
-      document.body
-    ) {
+    // Full screen and ?embed=1 have no actions row; inline would sit inside the device screen.
+    if (typeof document !== "undefined" && document.body) {
       return { kind: "presentation", target: document.body };
     }
   }
@@ -125,7 +123,8 @@ export function AudioControls({
     controllerRef.current?.setTrack(activeTrack);
   }, [activeTrack, resetKey]);
 
-  useEffect(() => {
+  // Layout effect: place the control before paint, so it never flashes inline first.
+  useLayoutEffect(() => {
     if (!activeTrack) return;
     const sync = () => {
       const next = resolvePlacement(anchorRef.current, portalTarget);

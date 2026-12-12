@@ -6,6 +6,8 @@ export const DEFAULT_AUDIO_VOLUME = 1;
 const ANALYSER_FFT_SIZE = 256;
 const ANALYSER_POLL_MS = 120;
 const AUDIO_ACTIVITY_HOLD_MS = 600;
+/** resume() settles in milliseconds; past this the control must not show "unmuted" in silence. */
+export const RESUME_TIMEOUT_MS = 1_500;
 
 export function clampAudioVolume(value: number): number {
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : DEFAULT_AUDIO_VOLUME;
@@ -50,13 +52,9 @@ export function saveAudioVolume(
 }
 
 export function measureTimeDomainRms(samples: Float32Array): number {
-  if (samples.length === 0) return 0;
   let sumSquares = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i]!;
-    sumSquares += s * s;
-  }
-  return Math.sqrt(sumSquares / samples.length);
+  for (const s of samples) sumSquares += s * s;
+  return samples.length ? Math.sqrt(sumSquares / samples.length) : 0;
 }
 
 export interface DeviceAudioControllerOptions {
@@ -129,6 +127,9 @@ export class DeviceAudioController {
     if (liveTrack === this.currentTrack) return;
 
     this.teardownTrackResources();
+    // A pending resume() or play() belongs to the old pipeline; its result must not touch this one.
+    ++this.gestureAttempt;
+    this.resuming = false;
     this.currentTrack = liveTrack;
     if (!liveTrack) {
       this.closeAudioContext();
@@ -148,6 +149,7 @@ export class DeviceAudioController {
     const AudioCtx = g.AudioContext ?? g.webkitAudioContext ?? null;
     if (AudioCtx) {
       try {
+        if (this.audioContext?.state === "closed") this.closeAudioContext();
         const ctx = this.audioContext ?? new AudioCtx();
         if (!this.audioContext) {
           this.audioContext = ctx;
@@ -206,23 +208,20 @@ export class DeviceAudioController {
       this.setActivity(false);
       void this.sink?.play?.()?.catch?.(() => {});
       this.resuming = true;
-      try {
-        const resumeResult = this.audioContext.resume();
-        if (resumeResult && typeof resumeResult.then === "function") {
-          const revertIfStale = () => {
-            if (attempt === this.gestureAttempt) this.resuming = false;
-            if (!this.disposed && attempt === this.gestureAttempt) this.mute();
-          };
-          void resumeResult.then(() => {
-            if (attempt === this.gestureAttempt) this.resuming = false;
-            if (this.audioContext?.state !== "running") revertIfStale();
-          }, revertIfStale);
-        } else {
-          this.resuming = false;
-        }
-      } catch {
+      const settle = (failed: boolean) => {
+        if (this.disposed || attempt !== this.gestureAttempt) return;
         this.resuming = false;
-        this.mute();
+        if (failed || this.audioContext?.state !== "running") this.mute();
+      };
+      try {
+        const resumed = Promise.resolve(this.audioContext.resume());
+        void resumed.then(
+          () => settle(false),
+          () => settle(true),
+        );
+        setTimeout(() => settle(false), RESUME_TIMEOUT_MS);
+      } catch {
+        settle(true);
         return false;
       }
       return true;
@@ -233,18 +232,11 @@ export class DeviceAudioController {
     this.applySinkVolume();
     this.setMutedState(false);
     this.setActivity(false);
-    const playResult = this.sink.play?.();
-    if (playResult && typeof playResult.then === "function") {
-      void playResult.then(undefined, (err: unknown) => {
-        if (
-          !this.disposed &&
-          attempt === this.gestureAttempt &&
-          (err as { name?: string } | null)?.name !== "AbortError"
-        ) {
-          this.mute();
-        }
-      });
-    }
+    // AbortError means a newer play() replaced this one, not that the browser refused it.
+    void Promise.resolve(this.sink.play?.()).catch((err: { name?: string } | null) => {
+      const stale = this.disposed || attempt !== this.gestureAttempt;
+      if (!stale && err?.name !== "AbortError") this.mute();
+    });
     return true;
   }
 
@@ -253,16 +245,9 @@ export class DeviceAudioController {
     this.resuming = false;
     if (this.gainNode) {
       this.gainNode.gain.value = 0;
-      if (this.gainConnected && this.audioContext) {
-        try {
-          this.gainNode.disconnect(this.audioContext.destination);
-        } catch {
-          try {
-            this.gainNode.disconnect();
-          } catch {}
-        }
-        this.gainConnected = false;
-      }
+      // The gain node's only output is the destination.
+      if (this.gainConnected) ignoreError(() => this.gainNode!.disconnect());
+      this.gainConnected = false;
     }
     if (this.sink) this.sink.muted = true;
     this.setMutedState(true);
