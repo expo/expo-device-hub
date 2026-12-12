@@ -349,6 +349,8 @@ describe("useDeviceAudio", () => {
       await act(async () => h.state.toggleMute());
       expect(h.state.muted).toBe(true);
       expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+      // A failed connection stops the attempt: the context is not woken for it.
+      if (failure === "cannot connect") expect(fake.audio.resumeCalls).toBe(0);
     },
   );
 
@@ -364,14 +366,18 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.gain.connectedToSpeakers).toBe(true);
   });
 
-  test("an interruption while unmuted shows muted, with no path to the speakers", async () => {
+  test.each(["interrupted", "closed"])("an unmuted %s context shows muted", async (state) => {
     stubPage();
     const fake = createFakeAudio();
     const h = await mountAudio(fake, memoryStorage(), newTrack());
     await act(async () => h.state.toggleMute());
-    await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
+    await act(async () => fake.audio.setContextState(state as AudioContextState));
     expect(h.state.muted).toBe(true);
     expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    // The next unmute plays again; a closed context is made anew.
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.contexts).toBe(state === "closed" ? 2 : 1);
   });
 
   test("Web Audio made in a refused unmute still drives the playing sign", async () => {
