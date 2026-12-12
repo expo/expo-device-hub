@@ -19,7 +19,7 @@ function connection(
   { host = "127.0.0.1:3200", origin }: { host?: string; origin?: string } = {},
 ) {
   let receive!: (data: string) => void;
-  type Reply = { exitCode: number; stderr: string; error?: string };
+  type Reply = { exitCode: number; stdout: string; stderr: string; error?: string };
   const waiting = new Map<number, (reply: Reply) => void>();
   const socket: UpgradeHandlerWebSocket = {
     OPEN: 1,
@@ -81,11 +81,12 @@ test.each([
   const set = spyOn(keychain, "setKeychainValues").mockResolvedValue({ applied: true, keys: [] });
   const list = spyOn(keychain, "listKeychainKeys").mockResolvedValue([]);
   const prepare = mock(async () => {});
-  const create = spyOn(capabilitySessions, "createHostCapabilitySession").mockReturnValue({
-    initialize: async () => {},
-    dispose: async () => {},
-    prepare,
-  });
+  const toggle = mock(async () => {});
+  const originalCreate = capabilitySessions.createHostCapabilitySession;
+  const create = spyOn(capabilitySessions, "createHostCapabilitySession").mockImplementation(
+    (...args) => ({ ...originalCreate(...args), prepare, setEnabled: toggle }),
+  );
+  const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
   const middleware = simMiddleware({ ...OPTIONS, ...options, keychain: true });
   try {
     const request = connection(middleware, { host, origin });
@@ -93,12 +94,19 @@ test.each([
       "Keychain Controls require a same-origin request to a local or token-gated preview.";
     expect((await request("keychain.set", { values: { token: "fixture" } })).error).toBe(message);
     expect((await request("keychain.list")).error).toBe(message);
+    const refused = await request("capabilities.set", { name: "keychain", enabled: false });
+    expect(refused).toMatchObject({ exitCode: 1, stderr: message });
+    const capabilities = await request("capabilities.list");
+    expect(capabilities.exitCode).toBe(0);
+    expect(JSON.parse(capabilities.stdout)).toEqual({ capabilities: [] });
+    expect(toggle).not.toHaveBeenCalled();
     expect(prepare).not.toHaveBeenCalled();
     expect(set).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
   } finally {
     await middleware.dispose();
     create.mockRestore();
+    dylib.mockRestore();
     set.mockRestore();
     list.mockRestore();
     state.restore();
@@ -148,6 +156,43 @@ for (const [action, params] of [
     }
   });
 }
+
+test.each([false, true])(
+  "the first Controls action can disable Keychain on an opened device (hosted=%s)",
+  async (hosted) => {
+    const state = useTempStateDir();
+    const dylib = spyOn(simKeychain, "locateKeychainDylib").mockReturnValue("/test/keychain.dylib");
+    const configure = spyOn(launchManager, "configureCapability").mockResolvedValue(undefined);
+    const middleware = simMiddleware({
+      ...OPTIONS,
+      singleDevice: UDID,
+      openedDevices: [UDID.toLowerCase()],
+      ...(hosted ? { loopbackOnly: false, requirePreviewToken: true } : {}),
+    });
+    try {
+      const reply = await connection(
+        middleware,
+        hosted ? { host: "preview.test", origin: "https://preview.test" } : {},
+      )("capabilities.set", {
+        udid: undefined,
+        name: "keychain",
+        enabled: false,
+      });
+      expect(reply).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(configure).toHaveBeenCalledTimes(1);
+      expect(configure).toHaveBeenCalledWith(
+        UDID,
+        simKeychain.keychainCapability,
+        expect.objectContaining({ enabled: false }),
+      );
+    } finally {
+      await middleware.dispose();
+      configure.mockRestore();
+      dylib.mockRestore();
+      state.restore();
+    }
+  },
+);
 
 test.each([
   { name: "a token-gated preview accepts a same-origin action", failSetup: false, hosted: true },

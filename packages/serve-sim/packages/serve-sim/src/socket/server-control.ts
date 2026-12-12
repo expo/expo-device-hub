@@ -7,6 +7,7 @@ import {
 import { isWebOrigin, originMatches } from "../middleware-utils";
 import type { UpgradeHandlerWebSocket } from "./types";
 import type { StreamSettings } from "../stream-settings";
+import type { CapabilityController } from "../capability-session";
 import { InvalidHostActionError, runHostActionAsync } from "../host-actions";
 import { screenshotMetadataFromHeaders } from "../screenshot-metadata";
 import {
@@ -154,7 +155,8 @@ interface ExecChannelOptions {
   allowKeychainControls?: (host: string | null) => boolean;
   /** Owning middleware policy/setup, awaited before Keychain actions. */
   prepareKeychain?: (udid: string) => Promise<void>;
-  appClipboardReader?: boolean;
+  /** The owning middleware's capability sessions, for `capabilities.*`. */
+  capabilities?: CapabilityController;
 }
 
 /** Runs a host action; `isCancelled` reports that the sending socket has closed. */
@@ -172,6 +174,24 @@ function wireExecSocket(
   let closed = false;
   const cameraOwner = Symbol("camera socket");
   const stoppedCameras = new Set<string>();
+  // @ref LLP 0003#capability-actions — a Keychain toggle needs the same preview policy as a Keychain action.
+  const canUseKeychain = () =>
+    opts.allowKeychainControls?.(request.headers.get("host")) === true &&
+    isSameOriginRequest(upgradeAuthHeaders(request));
+  const keychainRefusal =
+    "Keychain Controls require a same-origin request to a local or token-gated preview.";
+  const sessions = opts.capabilities;
+  const capabilities: CapabilityController | undefined = sessions && {
+    ...sessions,
+    list(udid) {
+      const states = sessions.list(udid);
+      return canUseKeychain() ? states : states.filter(({ name }) => name !== "keychain");
+    },
+    async set(udid, name, enabled) {
+      if (name === "keychain" && !canUseKeychain()) throw new Error(keychainRefusal);
+      await sessions.set(udid, name, enabled);
+    },
+  };
   const subscriptions = new Map<number, { destroy: () => void }>();
   let actionsInFlight = 0;
   // A ui request spawns simctl or ax just as an action does, so both draw on the same ceiling.
@@ -426,15 +446,8 @@ function wireExecSocket(
       send({ id, error: "Network capture is same-origin only." });
       return;
     }
-    if (
-      action.startsWith("keychain.") &&
-      (!opts.allowKeychainControls?.(request.headers.get("host")) ||
-        !isSameOriginRequest(upgradeAuthHeaders(request)))
-    ) {
-      send({
-        id,
-        error: "Keychain Controls require a same-origin request to a local or token-gated preview.",
-      });
+    if (action.startsWith("keychain.") && !canUseKeychain()) {
+      send({ id, error: keychainRefusal });
       return;
     }
     if (!reserveAction(id)) return;
@@ -455,7 +468,7 @@ function wireExecSocket(
           opts.streamSettings,
           opts.deviceName,
           opts.prepareKeychain,
-          opts.appClipboardReader,
+          capabilities,
           () => closed,
         );
       })
@@ -531,7 +544,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
     streamSettings,
     deviceName,
     prepareKeychain,
-    appClipboardReader,
+    capabilities,
     isCancelled,
   ) => {
     const { action, params } = msg;
@@ -548,7 +561,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
         streamSettings,
         deviceName,
         prepareKeychain,
-        appClipboardReader,
+        capabilities,
       );
     }
     const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
@@ -565,7 +578,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
         streamSettings,
         deviceName,
         prepareKeychain,
-        appClipboardReader,
+        capabilities,
       );
     });
     const settled = result.then(
