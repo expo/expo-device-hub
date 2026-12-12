@@ -37,7 +37,8 @@ describe("SimAudioTap Swift units", () => {
       proc.exited,
     ]);
     expect(`${stdout}${stderr}`).not.toContain("FAIL ");
-    expect(stdout).toContain("all passed");
+    // Both streams, so a build failure shows its reason.
+    expect(`${stdout}\n${stderr}`).toContain("all passed");
     expect(code).toBe(0);
   }, 180_000);
 });
@@ -155,12 +156,15 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       child.on("exit", (code) => resolve(code)),
     );
     const buffer = Buffer.alloc(1 << 20);
+    // Every byte read, so the samples can be checked as well as the counts.
+    const stream: Buffer[] = [];
     const drain = (): number => {
       let total = 0;
       for (;;) {
         try {
           const count = readSync(reader, buffer, 0, buffer.length, null);
           if (count <= 0) return total;
+          stream.push(Buffer.from(buffer.subarray(0, count)));
           total += count;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "EAGAIN") return total;
@@ -191,6 +195,15 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       const elapsed = (Date.now() - resumedAt) / 1_000;
       expect(resumedSeconds).toBeGreaterThan(elapsed * 0.8);
       expect(resumedSeconds).toBeLessThan(elapsed * 1.2 + 0.05);
+      // The tone never stopped, so no silence may appear: a blocked write is not a stall.
+      const left = leftChannel(Buffer.concat(stream));
+      let zeroRun = 0;
+      let longestZeroRun = 0;
+      for (const sample of left) {
+        zeroRun = sample === 0 ? zeroRun + 1 : 0;
+        longestZeroRun = Math.max(longestZeroRun, zeroRun);
+      }
+      expect(longestZeroRun).toBeLessThan(10);
 
       // Fill the pipe again so the writer is stuck in write() when the signal arrives.
       await Bun.sleep(1_000);
