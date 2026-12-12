@@ -59,6 +59,14 @@ function stateFile(udid: string): string {
   return join(stateDir(), `launch-${udid}.json`);
 }
 
+export function reservedByAnotherSession(udid: string, pid = process.pid): boolean {
+  const owner = readLaunchState(udid)?.exclusivePid;
+  if (owner === undefined) return false;
+  if (!Number.isInteger(owner) || owner <= 1)
+    throw new Error(`Cannot read ownership for Simulator ${udid}.`);
+  return owner !== pid && !ownerIsGone(owner);
+}
+
 export function ownerIsGone(ownerPid: number | null): boolean {
   if (ownerPid === null) return false;
   try {

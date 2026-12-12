@@ -134,6 +134,7 @@ import {
   readSimPasteboardResult,
   writeSimPasteboard,
 } from "./capabilities/clipboard";
+import { reservedByAnotherSession } from "./capabilities/runtime/state";
 import { isCapabilityEnabled } from "./capabilities/runtime/manager";
 import { createHostCapabilitySession } from "./capabilities/runtime/host-session";
 import { keychainCapability, locateKeychainDylib } from "./sim-keychain";
@@ -2038,6 +2039,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     keychainOption !== undefined &&
     keychainOption !== false &&
     keychainAvailable &&
+    !reservedByAnotherSession(udid) &&
     (keychainOption !== "unmanaged" || isCapabilityEnabled(udid, keychainCapability.name));
   const keychain =
     keychainOption === undefined ||
@@ -2048,6 +2050,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           preserveOtherOwners: true,
         });
   const initializeCapabilities = async (udid: string, rebooted = false): Promise<void> => {
+    if (reservedByAnotherSession(udid)) return;
     const sessions = { clipboard, keychain };
     await Promise.all(
       Object.entries(sessions).map(async ([name, session]) => {

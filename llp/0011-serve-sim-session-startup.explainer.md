@@ -212,6 +212,8 @@ without the flag leaves a normal server unadoptable. This makes ownership handof
 an explicit startup choice instead of inferring it from unrelated preview settings
 [confirmed: Gabe Debes, 2026-10-26, explicit orphan flag direction].
 The flag requires at least one device and a loopback, token-protected WebRTC preview.
+The orphan server reserves the first target before boot because adoption can retire it too. Other previews skip capability setup on reserved devices. The device lock protects the reservation check when a preview tries to join Keychain ownership.
+
 The first target boots before server startup; additional targets warm in that same
 process after its initial state is published, without delaying the first target.
 A private claim cancels future warmup. Adoption of the first target does not join

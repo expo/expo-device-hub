@@ -28,6 +28,7 @@ import {
   clearLaunchState,
   writeLaunchState,
   ownerIsGone,
+  reservedByAnotherSession,
   assertDeviceOwnership,
 } from "./state";
 import {
@@ -724,6 +725,12 @@ export async function configureCapability(
 ): Promise<void> {
   const context: CapabilityContext = { udid, bundleId, options, enabled };
   return withLaunchStateLock(udid, async () => {
+    // @ref LLP 0011#prepared-process-adoption — an added owner would block warm retirement.
+    if (ownerPid !== null && reservedByAnotherSession(udid, ownerPid)) {
+      throw new Error(
+        `Cannot configure ${definition.name} on ${udid}: another session reserved it.`,
+      );
+    }
     // @ref LLP 0033#where-the-capability-starts — another installation may own the working helper.
     if (enabled && preserveOtherOwners && ownerPid !== null) {
       const state = readLaunchState(udid);

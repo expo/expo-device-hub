@@ -2456,6 +2456,8 @@ Examples:
         }
         // @ref LLP 0011#resident-egress-startup — explicit egress cannot use best-effort capability preparation
         for (const udid of targets) {
+          // @ref LLP 0011#prepared-process-adoption — the first target can also be retired.
+          if (opts.orphan && !isStreamHelper) await reserveDeviceSession(udid);
           const observed = isStreamHelper ? await checkResidentEgressBoot(udid) : null;
           const handled = isStreamHelper
             ? observed

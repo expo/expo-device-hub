@@ -169,6 +169,29 @@ describe("clipboard session", () => {
     expect(readFileSync(config, "utf8")).toBe(contents);
   });
 
+  test.each([false, true])(
+    "Keychain refuses a foreign warm reservation (armed=%s)",
+    async (armed) => {
+      const keychain = { ...reader, name: "keychain", ownerPids: [process.ppid] };
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        exclusivePid: process.ppid,
+        capabilities: armed ? { keychain } : {},
+      });
+      const before = readLaunchState(UDID);
+      const session = createHostCapabilitySession(keychainCapability, true, {
+        preserveOtherOwners: true,
+      });
+      try {
+        await expect(session.prepare(UDID)).rejects.toThrow("another session");
+      } finally {
+        await session.dispose();
+      }
+      expect(readLaunchState(UDID)).toEqual(before);
+      expect(existsSync(process.env.TEST_CLIPBOARD_CALLS!)).toBe(false);
+    },
+  );
+
   test("a disabled Keychain session leaves a live foreign owner alone and cleans stale state", async () => {
     const owner = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
       stdin: "pipe",
