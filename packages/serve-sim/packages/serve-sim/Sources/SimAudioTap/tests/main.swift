@@ -205,6 +205,14 @@ do {
   let second = chunks.takeChunks()
   check(second.count == 1 && second[0].prefix(80) == ArraySlice(repeating: 1, count: 80), "the remainder leads the next chunk")
   check(chunks.samples.isEmpty, "no frames left over")
+  check(chunks.takePadded() == nil, "nothing to pad when no frames wait")
+  chunks.append([Float](repeating: 3, count: 100 * 2))
+  let padded = chunks.takePadded()
+  check(
+    padded?.count == 960 && padded?.prefix(200) == ArraySlice(repeating: 3, count: 200)
+      && padded?.suffix(760) == ArraySlice(repeating: 0, count: 760),
+    "a partial chunk is padded with silence")
+  check(chunks.samples.isEmpty, "padding takes the partial chunk")
 }
 
 // MARK: SineOscillator and Resampler
@@ -350,6 +358,13 @@ do {
   writer.notify()
   check(closed.wait(timeout: .now() + 2) == .success, "a closed stdout ends the writer")
   close(fds[1])
+}
+
+do {
+  let ring = AudioRing(capacityFrames: 65_536)
+  for rate in [Double.nan, .infinity, 0, -48_000, 1e9] {
+    check(FrameWriter(ring: ring, inputRate: rate, onFirstAudio: {}, onClosed: {}) == nil, "writer refuses rate \(rate)")
+  }
 }
 
 print(failures == 0 ? "all passed" : "\(failures) failed")
