@@ -44,7 +44,14 @@ const TCC_PROTECTED_DIRS = [
 // Only names the refusal. The allowlist below is what refuses spellings this list does not know,
 // such as the /System/Volumes/Data firmlink.
 function leadsIntoProtectedLocation(path: string): boolean {
-  const folded = path.toLowerCase();
+  const folded = path.normalize("NFC").toLowerCase();
+  // @ref LLP 0033#the-mailbox — generic file actions must not read credential storage.
+  if (
+    /\/data\/(?:containers\/data\/application\/[^/]+\/tmp\/serve-sim-keychain|library\/keychains)(?:\/|$)/iu.test(
+      folded,
+    )
+  )
+    return true;
   // Adoption authority stays private even when a staging root resolves to /tmp. Match only the
   // mkdtemp spelling of its directory, so ordinary files that share the prefix stay usable.
   return (
