@@ -2,7 +2,12 @@ import type { CapabilityDefinition } from "./capability";
 
 export interface CapabilitySessionBackend {
   readonly ownerPid: number;
-  configure(udid: string, definition: CapabilityDefinition, enabled: boolean): Promise<void>;
+  configure(
+    udid: string,
+    definition: CapabilityDefinition,
+    enabled: boolean,
+    onShared?: () => void,
+  ): Promise<void>;
   /** Drop this owner's share; the capability stays while another session still owns it. */
   releaseOwnership(udid: string, name: string): Promise<void>;
   isEnabled(udid: string, name: string): boolean;
@@ -78,7 +83,18 @@ export function createCapabilitySession(
           }
           preserved.delete(udid);
         } else {
-          await backend.configure(udid, definition, enabled);
+          let shared = false;
+          await backend.configure(
+            udid,
+            definition,
+            enabled,
+            preserveOtherOwners
+              ? () => {
+                  shared = true;
+                }
+              : undefined,
+          );
+          if (shared) return;
         }
         if (enabled) {
           initializedHere.add(udid);

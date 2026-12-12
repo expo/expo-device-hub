@@ -10,6 +10,7 @@ import {
   enableCapabilities,
   isCapabilityEnabled,
   readLaunchState,
+  renderCapabilityConfig,
   releaseSessionSync,
 } from "../capabilities/runtime/manager";
 import { writeLaunchState } from "../capabilities/runtime/state";
@@ -85,6 +86,55 @@ afterEach(() => {
 });
 
 describe("clipboard session", () => {
+  test.each([false, true])(
+    "Keychain preserves a live preview from another installation (reboot=%s)",
+    async (reboot) => {
+      const loader = join(state.dir, "libServeSimCapabilityLoader.dylib");
+      const dylib = join(state.dir, "libSimKeychain.dylib");
+      writeFileSync(loader, "");
+      writeFileSync(dylib, "");
+      const keychain = {
+        ...reader,
+        name: "keychain",
+        scope: "userApps" as const,
+        dylib,
+        ownerPids: [process.ppid],
+      };
+      const original = { launchArgs: [], capabilities: { keychain }, sessionPids: [process.ppid] };
+      writeLaunchState(UDID, original);
+      const config = capabilityConfigPath(UDID);
+      const contents = renderCapabilityConfig(original);
+      writeFileSync(config, contents);
+      const env = join(state.dir, UDID + ".env");
+      const vars = JSON.stringify({
+        SERVE_SIM_CAPABILITIES_CONFIG: config,
+        DYLD_INSERT_LIBRARIES: loader,
+      });
+      writeFileSync(env, vars);
+      const session = createHostCapabilitySession(keychainCapability, true, {
+        preserveOtherOwners: true,
+      });
+      try {
+        await session.prepare(UDID);
+        expect(readFileSync(env, "utf8")).toBe(vars);
+        expect(readFileSync(config, "utf8")).toBe(contents);
+        if (reboot) {
+          // Reboot clears the environment, but ownership and the original helper stay intact.
+          writeFileSync(env, "{}");
+          await session.initialize(UDID, true);
+          expect(JSON.parse(readFileSync(env, "utf8")).SERVE_SIM_CAPABILITIES_CONFIG).toBe(config);
+          expect(readLaunchState(UDID)?.capabilities.keychain?.dylib).toBe(dylib);
+        }
+      } finally {
+        await session.dispose();
+      }
+      if (!reboot) expect(readFileSync(env, "utf8")).toBe(vars);
+      expect(readLaunchState(UDID)?.capabilities.keychain?.ownerPids).toEqual([process.ppid]);
+      expect(JSON.parse(readFileSync(env, "utf8")).SERVE_SIM_CAPABILITIES_CONFIG).toBe(config);
+      expect(readFileSync(config, "utf8")).toBe(contents);
+    },
+  );
+
   test("a disabled Keychain session leaves a live foreign owner alone and cleans stale state", async () => {
     const owner = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
       stdin: "pipe",

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
-import { basename } from "path";
+import { basename, isAbsolute } from "path";
 import { capabilitiesToApply, capabilityDefinition } from "./registry";
 import type { CapabilityContext, CapabilityDefinition, CapabilityOverrides } from "./capability";
 import {
@@ -671,6 +671,8 @@ export async function withAppLaunchState(
 }
 
 type ConfigureOptions = {
+  /** Share a live preview’s existing setup instead of taking ownership. */
+  onShared?: () => void;
   bundleId?: string | null;
   options?: Record<string, string>;
   enabled: boolean;
@@ -715,12 +717,34 @@ export async function configureCapability(
     bundleId = null,
     options = {},
     enabled,
+    onShared,
     relaunch = true,
     ownerPid = process.pid,
   }: ConfigureOptions,
 ): Promise<void> {
   const context: CapabilityContext = { udid, bundleId, options, enabled };
-  await withLaunchStateLock(udid, async () => {
+  return withLaunchStateLock(udid, async () => {
+    // @ref LLP 0033#where-the-capability-starts — another installation may own the working helper.
+    if (enabled && onShared) {
+      const state = readLaunchState(udid);
+      const current = state?.capabilities[definition.name];
+      if (
+        state &&
+        current?.ownerPids.some((pid) => pid !== ownerPid) &&
+        existsSync(current.dylib)
+      ) {
+        if (
+          !(await isCapabilityArmed(udid, definition.name, {}, simctl, {
+            acceptSharedLoader: true,
+          }))
+        ) {
+          // A reboot can clear launchd while the original helper and owner are still valid.
+          await publishLaunchState(udid, state);
+        }
+        onShared();
+        return;
+      }
+    }
     if (!enabled) {
       if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
         await disableCapabilityUnlocked(udid, bundleId, definition.name, { relaunch: false });
@@ -1026,8 +1050,10 @@ export async function isCapabilityArmed(
   name: string,
   expectedEnv: Record<string, string> = {},
   read: (args: string[]) => Promise<string> = simctl,
+  { acceptSharedLoader = false } = {},
 ): Promise<boolean> {
-  const capability = readLaunchState(udid)?.capabilities[name];
+  const state = readLaunchState(udid);
+  const capability = state?.capabilities[name];
   if (
     !capability ||
     Object.entries(expectedEnv).some(([key, value]) => capability.env?.[key] !== value)
@@ -1059,7 +1085,12 @@ export async function isCapabilityArmed(
   const needsStartupInsert =
     capability.loadPhase === "startup" || capability.loadPhase === "startupAndDeferred";
   return (
-    inserts.includes(capabilityLoaderPath(udid)) &&
+    (inserts.includes(capabilityLoaderPath(udid)) ||
+      (acceptSharedLoader &&
+        !state?.capabilities.egressGuard?.resident &&
+        inserts.some(
+          (path) => isAbsolute(path) && isCapabilityLoaderPath(path) && existsSync(path),
+        ))) &&
     (!needsStartupInsert || inserts.includes(capability.dylib))
   );
 }
