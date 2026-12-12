@@ -240,8 +240,9 @@ export function useDeviceAudio(
   track: MediaStreamTrack | null | undefined,
   options: UseDeviceAudioOptions = {},
 ): DeviceAudioState {
-  const [endedTrack, setEndedTrack] = useState<MediaStreamTrack | null>(null);
-  const liveTrack = track && track.readyState !== "ended" && track !== endedTrack ? track : null;
+  // Renders again when the track ends, so `liveTrack` reads its new readyState.
+  const [, setEndCount] = useState(0);
+  const liveTrack = track && track.readyState !== "ended" ? track : null;
   const [volume, setVolumeState] = useState(() => readStoredAudioVolume(options.storage));
   const [state, setState] = useState<TrackState>(INITIAL_TRACK_STATE);
   // A new pipeline (for example, Web Audio made in an unmute click) needs the effects again.
@@ -273,16 +274,15 @@ export function useDeviceAudio(
   );
 
   /**
-   * The pipeline of `forTrack`. With `needWebAudio` (an unmute gesture), rebuilds one that has
-   * no Web Audio, once: a browser may refuse a context made without a gesture.
+   * The pipeline of `forTrack`. With `needWebAudio` (an unmute gesture), rebuilds one whose
+   * context the browser closed, or one with no Web Audio, once: a browser may refuse a context
+   * made without a gesture.
    */
   const ensurePipeline = useCallback((forTrack: MediaStreamTrack, needWebAudio = false) => {
     const existing = pipelineRef.current;
-    if (
-      existing?.track === forTrack &&
-      (!needWebAudio || existing.webAudio || existing.webAudioRetried)
-    )
-      return existing;
+    const graph = existing?.webAudio;
+    const usable = graph ? graph.ctx.state !== "closed" : existing?.webAudioRetried;
+    if (existing?.track === forTrack && (!needWebAudio || usable)) return existing;
     teardownPipeline(existing);
     const created = createPipeline(forTrack, optionsRef.current, needWebAudio);
     pipelineRef.current = created;
@@ -296,9 +296,7 @@ export function useDeviceAudio(
       pipelineRef.current = null;
       return;
     }
-    // Only the ended track that is still passed in must be remembered.
-    setEndedTrack((previous) => (previous === null ? previous : null));
-    const onEnded = () => setEndedTrack(liveTrack);
+    const onEnded = () => setEndCount((count) => count + 1);
     liveTrack.addEventListener("ended", onEnded, { once: true });
     const pipeline = ensurePipeline(liveTrack);
     patch(liveTrack, { volumeSupported: pipeline.volumeSupported });
@@ -416,7 +414,7 @@ export function useDeviceAudio(
           webAudio.audible = true;
         }, refused);
       }
-      attempt(() => ctx.resume?.(), refused);
+      if (!mutedRef.current) attempt(() => ctx.resume?.(), refused);
     } else if (sink) {
       ignoreErrors(() => (sink.volume = volumeRef.current));
       sink.muted = false;
@@ -426,8 +424,8 @@ export function useDeviceAudio(
     }
   }, [liveTrack, ensurePipeline, patch]);
 
-  // iOS stops a running context for a call or in the background. Show muted then, so the
-  // control is true and one click plays again.
+  // iOS stops a running context for a call or in the background, and a browser may close one.
+  // Show muted then, so the control is true and one click plays again.
   useEffect(() => {
     const pipeline = pipelineRef.current;
     const webAudio =
@@ -435,8 +433,7 @@ export function useDeviceAudio(
     if (!webAudio) return;
     const { ctx } = webAudio;
     const onStateChange = () => {
-      const state: string = ctx.state;
-      if ((state === "suspended" || state === "interrupted") && !mutedRef.current) toggleMute();
+      if (ctx.state !== "running" && !mutedRef.current) toggleMute();
     };
     ctx.addEventListener?.("statechange", onStateChange);
     return () => ctx.removeEventListener?.("statechange", onStateChange);
