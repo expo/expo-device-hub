@@ -4,10 +4,15 @@ import type { LaunchState } from "./capabilities/runtime/state";
 const TERMINATE_TIMEOUT_MS = 15_000;
 
 /** null when the check itself failed, which is not the same as "not running". */
-async function isRunning(udid: string, bundleId: string): Promise<boolean | null> {
+export async function isRunning(udid: string, bundleId: string): Promise<boolean | null> {
   const out = await simctl(["spawn", udid, "launchctl", "list"], 15_000).catch(() => null);
   if (out === null) return null;
-  return out.includes(`UIKitApplication:${bundleId}`);
+  const appLabel = `UIKitApplication:${bundleId}`;
+  // The last column is the label, which may have an instance suffix.
+  return out.split("\n").some((line) => {
+    const label = line.trim().split(/\s+/).at(-1);
+    return label === appLabel || label?.startsWith(`${appLabel}[`) === true;
+  });
 }
 
 export async function terminateForRelaunch(udid: string, bundleId: string): Promise<void> {
@@ -39,9 +44,18 @@ export async function relaunchTarget(
 ): Promise<void> {
   const target = bundleId ?? state.bundleId;
   if (!target) return;
-  const args = target === state.bundleId ? state.launchArgs : [];
   await terminateForRelaunch(udid, target);
-  await simctl(["launch", udid, target, ...args]);
+  await startTarget(udid, target, state);
+}
+
+/** Starts one app, with its recorded launch arguments when it is the session's target. */
+export async function startTarget(
+  udid: string,
+  bundleId: string,
+  state: LaunchState,
+): Promise<void> {
+  const args = bundleId === state.bundleId ? state.launchArgs : [];
+  await simctl(["launch", udid, bundleId, ...args]);
 }
 
 const URL_SCHEME_APPROVAL_DOMAIN = "com.apple.launchservices.schemeapproval";
