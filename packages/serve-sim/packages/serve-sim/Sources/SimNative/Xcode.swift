@@ -3,8 +3,13 @@ import Foundation
 enum Xcode {
     /// Absolute path to the active Xcode's Developer dir (`xcode-select -p`),
     /// e.g. `/Applications/Xcode.app/Contents/Developer`. Falls back to the
-    /// default install path if `xcode-select` can't be run.
-    static func developerDir() -> String {
+    /// default install path if `xcode-select` can't be run. Read once per
+    /// process: callers ask every few seconds, and each read starts a process.
+    static func developerDir() -> String { selected }
+
+    private static let selected = readDeveloperDir()
+
+    private static func readDeveloperDir() -> String {
         let fallback = "/Applications/Xcode.app/Contents/Developer"
         let pipe = Pipe()
         let process = Process()

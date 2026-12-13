@@ -41,6 +41,8 @@ mock.module("../../native", () => ({
     keyboardUpdates++;
     return true;
   },
+  // Without the CoreSimulator getters the reads go through simctl.
+  readSimulatorUiSetting: () => Promise.reject(new Error("not available")),
 }));
 
 const { getUiOption, setUiOption } = await import("../../ui-settings");

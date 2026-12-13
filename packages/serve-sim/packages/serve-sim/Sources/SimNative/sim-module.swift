@@ -447,4 +447,14 @@ private let screenshotConverter = ScreenshotEncoder()
             }
         }
     },
+    // readSimulatorUiSetting(udid, setting): Promise<number> — CoreSimulator's raw
+    // value of one `simctl ui` setting.
+    "readSimulatorUiSetting": try NodeFunction { (udid: String, setting: String) async throws -> Int in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { cont.resume(returning: try SimulatorUiSettings.read(udid: udid, setting: setting)) }
+                catch { cont.resume(throwing: error) }
+            }
+        }
+    },
 ])
