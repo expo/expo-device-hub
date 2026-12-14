@@ -1,9 +1,9 @@
 // Test probe for the audio output e2e. Two modes:
 //
-//   audio-probe process <pid>...
+//   audio-probe process <pid|self>...
 //     Prints one JSON line per pid: whether the process has a Core Audio HAL client and
 //     whether it runs audio input or output IO. Reading these properties opens no device
-//     and asks for no permission.
+//     and asks for no permission. `self` is the probe, which these reads make a HAL client.
 //
 //   audio-probe decode-opus
 //     Reads Opus packets from stdin, each as a 4-byte little-endian length and the packet,
@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int probeProcess(pid_t pid) {
   AudioObjectPropertyAddress translate = {kAudioHardwarePropertyTranslatePIDToProcessObject,
@@ -127,10 +128,12 @@ static int decodeOpus(void) {
 int main(int argc, char **argv) {
   if (argc >= 3 && strcmp(argv[1], "process") == 0) {
     int result = 0;
-    for (int i = 2; i < argc; i++) result |= probeProcess((pid_t)atoi(argv[i]));
+    for (int i = 2; i < argc; i++) {
+      result |= probeProcess(strcmp(argv[i], "self") == 0 ? getpid() : (pid_t)atoi(argv[i]));
+    }
     return result;
   }
   if (argc == 2 && strcmp(argv[1], "decode-opus") == 0) return decodeOpus();
-  fprintf(stderr, "usage: audio-probe process <pid>... | audio-probe decode-opus\n");
+  fprintf(stderr, "usage: audio-probe process <pid|self>... | audio-probe decode-opus\n");
   return 2;
 }

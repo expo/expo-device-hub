@@ -158,7 +158,7 @@ type HostAudioIo = { pid: number; halClient: boolean; input: boolean; output: bo
 export type AudioProbe = {
   decodeOpus(packets: Buffer[]): Float32Array;
   /** Whether each process is a Core Audio client, and whether it runs input or output IO. */
-  hostAudioIo(pids: number[]): HostAudioIo[];
+  hostAudioIo(pids: (number | "self")[]): HostAudioIo[];
 };
 
 export function buildAudioProbe(dir: string): AudioProbe {

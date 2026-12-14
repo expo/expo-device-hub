@@ -571,10 +571,14 @@ final class WebRTCPublisher: @unchecked Sendable {
         type: String,
         kind: String
     ) -> LKRTCStatistics? {
-        let ofType = byId.values.filter { $0.type == type }
-        // Audio has entries of the same types. Only an entry without a kind may stand in.
-        return ofType.first { statsString($0, "kind") == kind }
-            ?? ofType.first { statsString($0, "kind") == nil }
+        firstOfKind(byId.values.filter { $0.type == type }, kind: kind) { statsString($0, "kind") }
+    }
+
+    /// Audio has entries of the same types. Only an entry without a kind may stand in.
+    static func firstOfKind<Entry>(
+        _ entries: [Entry], kind: String, kindOf: (Entry) -> String?
+    ) -> Entry? {
+        entries.first { kindOf($0) == kind } ?? entries.first { kindOf($0) == nil }
     }
 
     private static func selectedCandidatePair(
