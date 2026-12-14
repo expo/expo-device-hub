@@ -13,7 +13,8 @@ private func readArray<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: 
   var size: UInt32 = 0
   guard AudioObjectGetPropertyDataSize(object, &where_, 0, nil, &size) == noErr, size > 0 else { return [] }
   var values = [T](repeating: zero, count: Int(size) / MemoryLayout<T>.stride)
-  guard AudioObjectGetPropertyData(object, &where_, 0, nil, &size, &values) == noErr else { return [] }
+  size = UInt32(values.count * MemoryLayout<T>.stride)  // Never more bytes than `values` holds.
+  guard size > 0, AudioObjectGetPropertyData(object, &where_, 0, nil, &size, &values) == noErr else { return [] }
   return Array(values.prefix(Int(size) / MemoryLayout<T>.stride))
 }
 
