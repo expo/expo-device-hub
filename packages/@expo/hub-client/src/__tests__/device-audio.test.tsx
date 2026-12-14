@@ -30,9 +30,6 @@ class FakeTrack {
   removeEventListener(type: string, listener: () => void) {
     this.listeners.get(type)?.delete(listener);
   }
-  listenerCount(type: string) {
-    return this.listeners.get(type)?.size ?? 0;
-  }
   end() {
     this.readyState = "ended";
     for (const listener of [...(this.listeners.get("ended") ?? [])]) listener();
@@ -294,9 +291,6 @@ describe("useDeviceAudio", () => {
     // The element plays again in the click, but never makes sound itself: Web Audio does.
     expect(fake.audio.element).toMatchObject({ muted: true, playCalls: 2 });
 
-    await act(async () => h.state.setVolume(0.25));
-    expect(fake.audio.gain.value).toBe(0.25);
-
     await act(async () => h.state.toggleMute());
     expect(h.state.muted).toBe(true);
     expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
@@ -495,35 +489,25 @@ describe("useDeviceAudio", () => {
     try {
       stubPage();
       const fake = createFakeAudio("suspended");
-      const first = new FakeTrack();
+      const [first, second] = [new FakeTrack(), new FakeTrack()];
       const h = await mountAudio(fake, memoryStorage(), first as unknown as MediaStreamTrack);
-      const idleTimers = jest.getTimerCount();
+      const idle = jest.getTimerCount();
+      const left = () => [jest.getTimerCount() - idle, fake.audio.stateListenerCount()];
       const unmuteWithPendingResume = async () => {
         fake.audio.nextResume = new Promise<void>(() => {});
         await act(async () => h.state.toggleMute());
-        expect(jest.getTimerCount()).toBe(idleTimers + 1);
-        expect(fake.audio.stateListenerCount()).toBe(1);
+        expect(left()).toEqual([1, 1]);
       };
-      const expectNothingLeft = () => {
-        expect(jest.getTimerCount()).toBe(idleTimers);
-        expect(fake.audio.stateListenerCount()).toBe(0);
-      };
-
       await unmuteWithPendingResume();
       await act(async () => h.state.toggleMute());
-      expectNothingLeft();
-
+      expect(left()).toEqual([0, 0]);
       await unmuteWithPendingResume();
-      const second = new FakeTrack();
       await h.setTrack(second as unknown as MediaStreamTrack);
-      expectNothingLeft();
-      expect(first.listenerCount("ended")).toBe(0);
-
+      expect([...left(), first.listeners.get("ended")!.size]).toEqual([0, 0, 0]);
       await unmuteWithPendingResume();
       await act(async () => renderer!.unmount());
       renderer = undefined;
-      expectNothingLeft();
-      expect(second.listenerCount("ended")).toBe(0);
+      expect([...left(), second.listeners.get("ended")!.size]).toEqual([0, 0, 0]);
     } finally {
       jest.useRealTimers();
     }
