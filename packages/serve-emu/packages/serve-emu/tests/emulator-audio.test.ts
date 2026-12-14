@@ -19,9 +19,12 @@ class FakeClock implements EmulatorAudioClock {
     return this.#now;
   }
 
+  /** Extra lateness of every timer, as on a loaded host. */
+  delay = 0;
+
   setTimeout(callback: () => void, ms: number): unknown {
     const id = this.#nextId++;
-    this.#timers.set(id, { at: this.#now + ms, callback });
+    this.#timers.set(id, { at: this.#now + ms + this.delay, callback });
     return id;
   }
 
@@ -363,31 +366,38 @@ describe("EmulatorAudioCapture", () => {
     expect(encoders.last.frames.length).toBeLessThan(15);
   });
 
-  test("drops the PCM that queued during a long stall, in either order, and goes on live", async () => {
-    for (const tickFirst of [true, false]) {
-      const { clock, streams, encoders, capture } = setup();
-      capture.subscribe(() => {});
-      clock.jump(5_000);
-      if (tickFirst) await clock.advance(1);
-      const before = encoders.last.frames.length;
-      const silent = capture.snapshot().silentFrames;
-      // 4.2 s of PCM that queued during the stall arrives at once (byte 7), then live PCM
-      // (byte 9) arrives every 20 ms for 1 s.
-      streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 210) });
-      for (let step = 0; step < 50; step++) {
-        streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES) });
-        await clock.advance(20);
+  test("drops the PCM that queued during a stall, in either order, and goes on live", async () => {
+    for (const stallMs of [600, 5_000]) {
+      for (const tickFirst of [true, false]) {
+        const { clock, streams, encoders, capture } = setup();
+        capture.subscribe(() => {});
+        // Sound plays, with half a frame queued (byte 4) when the event loop stalls.
+        for (let step = 0; step < 5; step++) {
+          streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+          await clock.advance(20);
+        }
+        streams.last.send({ audio: pcm(4, OPUS_FRAME_BYTES / 2) });
+        clock.jump(stallMs);
+        if (tickFirst) await clock.advance(1);
+        const before = encoders.last.frames.length;
+        const silent = capture.snapshot().silentFrames;
+        // The PCM that queued during the stall arrives at once (byte 7), then live PCM (byte 9)
+        // arrives every 20 ms for 1 s.
+        streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * (stallMs / 20)) });
+        for (let step = 0; step < 50; step++) {
+          streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES) });
+          await clock.advance(20);
+        }
+        const sent = encoders.last.frames.slice(before).map((frame) => frame[0]);
+        // No old sound goes out, and the stream stays near the host clock: the first two live
+        // frames come in the discard window, then every live frame goes out, with no silence.
+        expect(sent.filter((byte) => byte === 7 || byte === 4)).toHaveLength(0);
+        expect(sent.filter((byte) => byte === 9)).toHaveLength(48);
+        expect(sent.length).toBeLessThanOrEqual(49);
+        expect(capture.snapshot().droppedFrames).toBe(stallMs / 20 + 2);
+        expect(capture.snapshot().silentFrames).toBe(silent);
+        capture.close();
       }
-      const sent = encoders.last.frames.slice(before).map((frame) => frame[0]);
-      // No old sound goes out, and the stream stays near the host clock: the first two live
-      // frames come in the discard window, then every live frame goes out, and no silence
-      // goes between them.
-      expect(sent.filter((byte) => byte === 7)).toHaveLength(0);
-      expect(sent.filter((byte) => byte === 9)).toHaveLength(48);
-      expect(sent.length).toBeLessThanOrEqual(49);
-      expect(capture.snapshot().droppedFrames).toBe(212);
-      expect(capture.snapshot().silentFrames).toBe(silent);
-      capture.close();
     }
   });
 
@@ -456,16 +466,103 @@ describe("EmulatorAudioCapture", () => {
     capture.close();
   });
 
-  test("does not stream audio from an endpoint without a token", async () => {
-    let discovered = 0;
-    const open = streamOpenerForSerial("emulator-5554", async () => {
-      discovered++;
-      return { port: 8554, token: null, avdName: "Example_AVD" };
+  test("streams only from a discovered endpoint with a token, and never activates gRPC", async () => {
+    let adbCalls = 0;
+    const discovery = (file: string | null) => ({
+      discoveryDirs: () => ["/avd/running"],
+      readDirectory: () => (file === null ? [] : ["pid_1.ini"]),
+      processIsAlive: () => true,
+      readText: () => file ?? "",
+      modifiedMs: () => 0,
+      runAdb: (async () => {
+        adbCalls++;
+        throw new Error("adb is not used");
+      }) as never,
     });
-    await expect(open(() => {}, new AbortController().signal)).rejects.toThrow(
-      "emulator emulator-5554 has no gRPC endpoint with a token",
-    );
-    expect(discovered).toBe(1);
+    // No discovery file, then one without a token.
+    for (const file of [null, "port.serial=5554\ngrpc.port=8554\n"]) {
+      const open = streamOpenerForSerial("emulator-5554", discovery(file));
+      await expect(open(() => {}, new AbortController().signal)).rejects.toThrow(
+        "emulator emulator-5554 has no gRPC endpoint with a token",
+      );
+    }
+    expect(adbCalls).toBe(0);
+  });
+
+  test("counts a stuck encoder from the end of a short stall when it stuck after it", async () => {
+    const { clock, streams, encoders, capture } = setup();
+    capture.subscribe(() => {});
+    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+    await clock.advance(20);
+    // A 300 ms block (not a stall); ffmpeg sticks, and the block's PCM comes first.
+    clock.jump(300);
+    encoders.last.accept = false;
+    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES * 15) });
+    let elapsed = 0;
+    while (capture.snapshot().lastError === null && elapsed < 2_000) {
+      streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES / 2) });
+      await clock.advance(10);
+      elapsed += 10;
+    }
+    expect(elapsed).toBeGreaterThanOrEqual(490);
+    expect(elapsed).toBeLessThanOrEqual(530);
+  });
+
+  test("restarts a stuck encoder in time when every timer runs late", async () => {
+    const { clock, encoders, capture } = setup();
+    capture.subscribe(() => {});
+    clock.delay = 15;
+    encoders.last.accept = false;
+    let elapsed = 0;
+    while (capture.snapshot().lastError === null && elapsed < 5_000) {
+      await clock.advance(10);
+      elapsed += 10;
+    }
+    expect(elapsed).toBeLessThanOrEqual(560);
+  });
+
+  test("stopping during the encoder restart wait leaves one open encoder after a new start", async () => {
+    const { clock, encoders, capture } = setup();
+    const unsubscribe = capture.subscribe(() => {});
+    encoders.last.options.onExit("crashed");
+    await clock.advance(500);
+    unsubscribe();
+    await clock.advance(100);
+    capture.subscribe(() => {});
+    await clock.advance(1_000);
+    expect(encoders.instances).toHaveLength(2);
+    expect(encoders.instances.filter((encoder) => !encoder.closed)).toHaveLength(1);
+    capture.close();
+  });
+
+  test("a listener that stops and starts capture during a long silent tick sends no old silence", async () => {
+    const { clock, encoders, capture } = setup();
+    let restarted = false;
+    let unsubscribe = () => {};
+    const listener = () => {
+      if (restarted) return;
+      restarted = true;
+      unsubscribe();
+      unsubscribe = capture.subscribe(listener);
+    };
+    unsubscribe = capture.subscribe(listener);
+    // An 80 ms block: the late tick fills 5 frames, and the first packet restarts capture.
+    clock.jump(100);
+    await clock.advance(1);
+    expect(encoders.instances).toHaveLength(2);
+    expect(encoders.last.frames).toHaveLength(0);
+    unsubscribe();
+  });
+
+  test("a listener removed by another during a packet does not get it", async () => {
+    const { clock, capture } = setup();
+    const got: Buffer[] = [];
+    let removeSecond = () => {};
+    capture.subscribe(() => removeSecond());
+    removeSecond = capture.subscribe((packet) => got.push(packet));
+    await clock.advance(40);
+    expect(got).toEqual([]);
+    capture.close();
   });
 
   test("a listener that stops capture during a silent tick leaves no timer", async () => {
