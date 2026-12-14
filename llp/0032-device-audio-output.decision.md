@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, HubClient, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-12-11
-**Revised:** 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
+**Revised:** 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
 **Related:** LLP 0002, LLP 0007, LLP 0026
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
@@ -83,7 +83,7 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
 2. **The helper owns the permission.** At start, the helper starts itself again with `responsibility_spawnattrs_setdisclaim`, the same as `turtle-tcc-fda` (`infra/vm-images/tcc-fda` in turtle-v2). macOS then asks about the helper, not about the terminal or Node [observed: 2026-12-10, the prompt named the spike helper].
 3. **A launcher for EAS.** serve-sim takes an optional launcher path (option name chosen by the serve-sim layer). When it is set, serve-sim starts the helper through that launcher. The plan for EAS is a launcher approved by hand in the base image. The image work is outside this repository.
 4. **Never hang.** If the IOProc does not start in 5 s, the helper stops and reports `permission-required`. serve-sim reports audio as unavailable for that device, and video continues.
-5. **Grant scope is not fully known.** After approval, a second run and a rebuilt binary at the same path needed no new prompt [observed: 2026-12-10]. A different path, a restart, and which TCC database stores the grant were not tested.
+5. **A rebuild can lose the grant.** In the spike, a second run and a rebuilt spike binary at the same path needed no new prompt [observed: 2026-12-10]. In the I1 layer, two rebuilds of `serve-sim-audio-tap` at the same path each lost the grant: the helper reported `permission-required` until Eric turned the entry off and on in System Settings [observed: 2026-12-11 and 2026-12-12, PR #761]. So an approved launcher in a base image must not change after approval. A restart, and which TCC database stores the grant, were not tested.
 
 ### iOS audio track
 
@@ -120,6 +120,7 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
 1. **Always start muted.** A new preview never plays device sound before the viewer acts. This holds even when the device is playing sound.
 2. **Obvious controls.** While audio is available, a mute button and a volume slider are visible on the device view. While muted and the device plays sound, the view shows that the device is playing sound.
 3. **Unmute only from a viewer action.** The click on the mute button starts playback in that gesture, so browser autoplay rules allow it.
+   - **After an interruption, resume.** When playback stops while the viewer has it unmuted (for example, iOS Safari interrupts the audio, or the browser suspends or closes the `AudioContext`), the browser tries to resume playback without a click. If the browser refuses, the control shows muted, and the viewer must click to hear sound again [confirmed: Eric Dauenhauer, 2026-12-14].
 4. **Remember volume, not mute.** The browser remembers the volume level for each browser. Mute always starts on.
 5. **No audio control without WebRTC.** MJPEG and H.264 previews carry no audio, so the control is hidden.
 6. **Where the UI lives.** Device Hub shows the control in `@expo/hub-client` for iOS and Android. The serve-sim standalone preview has its own control. The serve-emu standalone preview gets no audio UI.
