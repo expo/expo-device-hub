@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createRequire } from "node:module";
 
-import { answerAcceptsAudio } from "@expo/hub-client";
+import { answerAcceptsAudio } from "../../../../@expo/hub-client/src/webrtc-audio";
 
 const EMU_SRC = "../../../../serve-emu/packages/serve-emu/src";
 const requireFromHub = createRequire(new URL("../../../package.json", import.meta.url));

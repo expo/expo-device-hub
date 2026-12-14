@@ -7,6 +7,9 @@
  *     bun run --filter expo-device-hub test:e2e:audio-skew
  *
  * Set one or both. The suite never selects, boots or shuts down a device.
+ *
+ * It runs the serve-sim and serve-emu of this checkout, so it fails on purpose once they send
+ * audio: from then on, run it against a build from before the audio layers.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream } from "node:fs";
@@ -46,7 +49,8 @@ export function skewFailures(result: SkewResult): string[] {
   if (result.connectionState !== "connected") failures.push("peer must connect");
   if (result.framesDecoded <= 0) failures.push("video must decode frames");
   if (result.videoMuted !== true) failures.push("video element must stay muted");
-  if (result.answerAcceptsAudio) failures.push("this server must not send audio yet");
+  if (result.answerAcceptsAudio)
+    failures.push("this server sends audio; run the suite against a server without audio");
   if (result.audioTrackShown) failures.push("no device audio track may be reported");
   if (result.errors.length) failures.push(`page errors: ${result.errors.join("; ")}`);
   return failures;
@@ -61,15 +65,33 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-async function stop(child: ChildProcess) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+const serveSimStateDir = (artifacts: string) => join(artifacts, "serve-sim-state");
+
+/**
+ * serve-sim stops with its own `--kill`, then SIGINT, and never with SIGKILL: a SIGKILL can
+ * leave its capability loader in the simulator. serve-emu gets SIGINT, then SIGKILL.
+ */
+async function stop(child: ChildProcess, target: Target, artifacts: string) {
+  const running = () => !!child.pid && child.exitCode === null && child.signalCode === null;
+  if (!running()) return;
   const exited = new Promise<void>((done) => child.once("exit", () => done()));
-  child.kill("SIGINT");
-  await Promise.race([exited, pause(6_000)]);
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await exited;
+  if (target.platform === "ios") {
+    try {
+      execFileSync("node", [serveSimCli, "--kill", target.id], {
+        env: { ...process.env, SERVE_SIM_STATE_DIR: serveSimStateDir(artifacts) },
+        stdio: "ignore",
+        timeout: 30_000,
+      });
+    } catch {}
+    await Promise.race([exited, pause(6_000)]);
   }
+  if (running()) child.kill("SIGINT");
+  await Promise.race([exited, pause(6_000)]);
+  if (!running()) return;
+  if (target.platform === "ios")
+    throw new Error(`serve-sim (pid ${child.pid}) did not stop; run serve-sim --kill ${target.id}`);
+  child.kill("SIGKILL");
+  await exited;
 }
 
 function checkBooted(target: Target) {
@@ -93,7 +115,7 @@ async function startBackend(target: Target, port: number, artifacts: string) {
   const log = join(artifacts, `${target.platform}-backend.log`);
   const output = createWriteStream(log);
   // Its own serve-sim state, so other serve-sim sessions on this Mac are not touched.
-  const stateDir = join(artifacts, "serve-sim-state");
+  const stateDir = serveSimStateDir(artifacts);
   if (target.platform === "ios") await mkdir(stateDir);
   const child =
     target.platform === "ios"
@@ -123,7 +145,7 @@ async function startBackend(target: Target, port: number, artifacts: string) {
     } catch {}
     await pause(250);
   }
-  await stop(child);
+  await stop(child, target, artifacts);
   throw new Error(`Backend did not start; see ${log}`);
 }
 
@@ -181,7 +203,7 @@ async function runTarget(target: Target, artifacts: string): Promise<SkewResult>
   } finally {
     await browser?.close();
     await server.stop(true);
-    await stop(child);
+    await stop(child, target, artifacts);
   }
 }
 
