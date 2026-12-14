@@ -2,7 +2,13 @@ import { afterEach, describe, expect, jest, test } from "bun:test";
 import { StrictMode, type ReactElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
-import { DEVICE_AUDIO_VOLUME_STORAGE_KEY } from "../device-audio-volume";
+import {
+  clampAudioVolume,
+  DEFAULT_DEVICE_AUDIO_VOLUME,
+  DEVICE_AUDIO_VOLUME_STORAGE_KEY,
+  readStoredAudioVolume,
+  writeStoredAudioVolume,
+} from "../device-audio-volume";
 import {
   type AudioContextLike,
   type AudioElementLike,
@@ -211,6 +217,43 @@ async function mountAudio(
   };
 }
 
+describe("device audio volume storage", () => {
+  test("remembers a clamped volume and ignores bad values", () => {
+    const storage = memoryStorage();
+    expect(readStoredAudioVolume(storage)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+    writeStoredAudioVolume(0.42, storage);
+    expect(readStoredAudioVolume(storage)).toBe(0.42);
+    writeStoredAudioVolume(7, storage);
+    expect(storage.data.get(DEVICE_AUDIO_VOLUME_STORAGE_KEY)).toBe("1");
+    for (const [raw, expected] of [
+      ["2.5", 1],
+      ["-0.5", 0],
+      ["", 1],
+      ["   ", 1],
+      ["loud", 1],
+    ] as const) {
+      storage.data.set(DEVICE_AUDIO_VOLUME_STORAGE_KEY, raw);
+      expect(readStoredAudioVolume(storage)).toBe(expected);
+    }
+    expect(clampAudioVolume(Number.NaN)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+  });
+
+  test("blocked storage reads the default and never throws", () => {
+    const blocked = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    expect(readStoredAudioVolume(blocked)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+    expect(() => writeStoredAudioVolume(0.5, blocked)).not.toThrow();
+    stubGlobal("localStorage", undefined);
+    expect(readStoredAudioVolume()).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
+  });
+});
+
 describe("useDeviceAudio", () => {
   test("a new track reads as muted from its first render, before any effect", async () => {
     stubPage();
@@ -267,6 +310,9 @@ describe("useDeviceAudio", () => {
     // A type that other page code sets during the hold (for example, for a microphone) stays.
     await act(async () => views[0].toggleMute());
     audioSession.type = "play-and-record";
+    await act(async () => views[0].toggleMute());
+    expect(audioSession.type).toBe("play-and-record");
+    // An unmute keeps it too: "play-and-record" already plays as media.
     await act(async () => views[0].toggleMute());
     expect(audioSession.type).toBe("play-and-record");
   });
@@ -461,6 +507,17 @@ describe("useDeviceAudio", () => {
     }
   });
 
+  test("a context replaced without Web Audio reports the element's read-only volume", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    Object.assign(fake.audio, { webAudio: false });
+    fake.audio.element.volumeReadOnly = true;
+    await act(async () => fake.audio.setContextState("closed"));
+    expect(h.state).toMatchObject({ muted: false, volumeSupported: false });
+  });
+
   test("if the browser refuses to resume after an interruption, it shows muted", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -643,6 +700,38 @@ describe("useDeviceAudio", () => {
     await act(async () => page.fire("click"));
     expect(h.state).toMatchObject({ muted: true, playingSound: true });
     expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    // A replacement that ran is replaced again; one closed before it ran is not, so a browser
+    // that closes every new context does not make the hook loop.
+    await act(async () => fake.audio.setContextState("closed"));
+    await act(async () => fake.audio.setContextState("closed"));
+    expect(fake.audio.contexts).toBe(3);
+  });
+
+  test("while muted, a replacement without Web Audio does not play the element", async () => {
+    stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio();
+    await mountAudio(fake, memoryStorage(), newTrack());
+    const playsBefore = fake.audio.element.playCalls;
+    fake.audio.webAudio = false;
+    await act(async () => fake.audio.setContextState("closed"));
+    expect([fake.audio.elementsCreated, fake.audio.element.playCalls]).toEqual([2, playsBefore]);
+  });
+
+  test("a refusal from an unmute that the viewer already muted does not hide the sign", async () => {
+    stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio();
+    fake.audio.level = 0.5;
+    let rejectResume!: (error: Error) => void;
+    fake.audio.nextResume = new Promise<void>((_, reject) => (rejectResume = reject));
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    for (let click = 0; click < 2; click++) await act(async () => h.state.toggleMute());
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
+    await act(async () => rejectResume(new Error("AbortError")));
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
   });
 
   test("a page gesture resumes a suspended context for the sign, still without sound", async () => {

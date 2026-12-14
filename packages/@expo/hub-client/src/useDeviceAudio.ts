@@ -112,7 +112,8 @@ function holdPlaybackSession(hold: boolean): void {
     const session = (globalThis.navigator as { audioSession?: { type: string } } | undefined)
       ?.audioSession;
     if (!session) return;
-    if (hold && playbackSessionHolders === 1) {
+    // "play-and-record" (for example, a microphone) already plays as media: keep it.
+    if (hold && playbackSessionHolders === 1 && session.type !== "play-and-record") {
       typeBeforePlayback = session.type;
       session.type = "playback";
     } else if (!hold && playbackSessionHolders === 0 && typeBeforePlayback !== null) {
@@ -302,6 +303,8 @@ export function useDeviceAudio(
   const playAttemptRef = useRef(0);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const holdsSessionRef = useRef(false);
+  /** The pipeline the level meter built for a closed context, until it runs. */
+  const meterReplacementRef = useRef<Pipeline | null>(null);
   const setSessionHeld = useCallback((held: boolean) => {
     if (holdsSessionRef.current === held) return;
     holdsSessionRef.current = held;
@@ -326,17 +329,21 @@ export function useDeviceAudio(
    * context the browser closed, or one with no Web Audio, once: a browser may refuse a context
    * made without a gesture.
    */
-  const ensurePipeline = useCallback((forTrack: MediaStreamTrack, needWebAudio = false) => {
-    const existing = pipelineRef.current;
-    const graph = existing?.webAudio;
-    const usable = graph ? graph.ctx.state !== "closed" : existing?.webAudioRetried;
-    if (existing?.track === forTrack && (!needWebAudio || usable)) return existing;
-    teardownPipeline(existing);
-    const created = createPipeline(forTrack, optionsRef.current, needWebAudio);
-    pipelineRef.current = created;
-    setPipelineVersion((version) => version + 1);
-    return created;
-  }, []);
+  const ensurePipeline = useCallback(
+    (forTrack: MediaStreamTrack, needWebAudio = false) => {
+      const existing = pipelineRef.current;
+      const graph = existing?.webAudio;
+      const usable = graph ? graph.ctx.state !== "closed" : existing?.webAudioRetried;
+      if (existing?.track === forTrack && (!needWebAudio || usable)) return existing;
+      teardownPipeline(existing);
+      const created = createPipeline(forTrack, optionsRef.current, needWebAudio);
+      pipelineRef.current = created;
+      patch(forTrack, { volumeSupported: created.volumeSupported });
+      setPipelineVersion((version) => version + 1);
+      return created;
+    },
+    [patch],
+  );
 
   useEffect(() => {
     if (!liveTrack) {
@@ -406,13 +413,17 @@ export function useDeviceAudio(
       if (ctx.state === "closed") {
         // A new context lets the sign work again. It cannot play: the gain stays disconnected.
         report(false);
-        if (pipelineRef.current !== pipeline) return;
+        // A replacement must run before it is replaced again: no loop if every context closes.
+        if (pipelineRef.current !== pipeline || meterReplacementRef.current === pipeline) return;
         const rebuilt = ensurePipeline(liveTrack, true);
-        if (rebuilt.sink) ignoreErrors(() => rebuilt.sink?.play?.());
+        meterReplacementRef.current = rebuilt;
+        if (rebuilt.webAudio && rebuilt.sink) ignoreErrors(() => rebuilt.sink?.play?.());
         return;
       }
-      if (ctx.state === "running") stopResuming();
-      else startResuming();
+      if (ctx.state === "running") {
+        stopResuming();
+        if (meterReplacementRef.current === pipeline) meterReplacementRef.current = null;
+      } else startResuming();
       if (ctx.state !== "running" || (typeof document !== "undefined" && document.hidden)) {
         report(false);
         return;
@@ -501,6 +512,8 @@ export function useDeviceAudio(
     });
     setSessionHeld(!nextMuted);
     if (nextMuted) {
+      // A refusal from the cancelled unmute must not change the muted state or its sign.
+      playAttemptRef.current++;
       clearTimeout(resumeTimerRef.current);
       silence(pipeline);
     } else {
