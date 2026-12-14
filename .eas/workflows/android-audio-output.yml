@@ -2,7 +2,7 @@ name: Android audio output
 
 # Device e2e for serve-emu audio output (gRPC streamAudio, then Opus). It boots a Linux emulator
 # with -no-audio, as Device Hub does, plays a tone and a system click, and checks the capture.
-# @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — proof on the EAS Linux image with -no-audio
+# @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — proof on the EAS Linux image with -no-audio and a gRPC token
 on:
   pull_request:
     paths:
@@ -55,8 +55,9 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install "system-images;android-35;google_apis;x86_64" "platform-tools" "emulator" "build-tools;35.0.0" "platforms;android-35" > /dev/null
           echo no | "$AVDMANAGER" create avd -n AudioOut-CI -k "system-images;android-35;google_apis;x86_64" --force
-          # The same audio and window flags as Device Hub (packages/@expo/hub-android-utils/src/emulator.ts).
-          nohup "$SDK/emulator/emulator" -avd AudioOut-CI -no-audio -no-window -no-metrics -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5554 > /tmp/android-audio-emulator.log 2>&1 &
+          # The audio, window, and gRPC flags of Device Hub (packages/@expo/hub-android-utils/src/emulator.ts).
+          # This image starts no gRPC at boot: -grpc with -grpc-use-token starts it with a token (LLP 0032).
+          nohup "$SDK/emulator/emulator" -avd AudioOut-CI -no-audio -no-window -no-metrics -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5554 -grpc 8554 -grpc-use-token > /tmp/android-audio-emulator.log 2>&1 &
           EMULATOR_PID=$!
           # No `adb wait-for-device`: it would wait forever for an emulator that exited at launch.
           for attempt in $(seq 1 180); do
