@@ -6,7 +6,10 @@
  * device. serve-emu therefore points a launch at a stable per-serial path and
  * changes the picture by rewriting the file: no emulator restart, only a camera
  * reopen in the app under test. The path has to be fixed at launch because the
- * emulator exposes no console or gRPC command that re-points a running camera.
+ * emulator exposes no console or gRPC command that re-points a camera started
+ * in `imagefile:` mode. A camera started in `environment` mode is different:
+ * gRPC `reloadEnvironment` changes its source at runtime, with no camera reopen.
+ * @ref LLP 0030#mechanism — the planned live feed; this path stays the fallback
  */
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
