@@ -139,6 +139,9 @@ async function startBrowserAttempt(
         "--no-first-run",
         // No test needs sound, and a CI Mac VM may have no audio output device. Audio renders to none.
         "--disable-audio-output",
+        // Two tabs connect over WebRTC in one test. Real host candidates, not mDNS names that
+        // need multicast, which a CI VM may block.
+        "--disable-features=WebRtcHideLocalIpsWithMdns",
         "about:blank",
       ],
       { stdio: ["ignore", "ignore", "pipe"] },

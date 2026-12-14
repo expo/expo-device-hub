@@ -7,6 +7,7 @@ import { CHROME, startTestBrowser } from "./browser-e2e";
 import { SERVE_SIM_CLI } from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, pollUntil } from "./helpers";
+import { RESUME_TIMEOUT_MS } from "../client/simulator/audio-playback";
 import { sdpAnswerAcceptsAudio } from "../client/webrtc-audio";
 
 const udid = e2eDevice();
@@ -372,18 +373,24 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && !document.querySelector('[data-testid="audio-playing-indicator"]') && localStorage.getItem("serve-sim:audio-volume") === "0.6")`,
         5_000,
       );
-      // Confirm unmuted state persists after AudioContext.resume() settles and <video> stays muted.
-      await Bun.sleep(250);
+      // Mask both stats signals (sync sources and audio inbound-rtp levels), so after the re-mute
+      // the indicator can only come from decoded Opus PCM: muted <audio> sink -> AnalyserNode.
+      await cdp.evaluate<void>(`(() => {
+        RTCRtpReceiver.prototype.getSynchronizationSources = () => [];
+        const getStats = RTCPeerConnection.prototype.getStats;
+        RTCPeerConnection.prototype.getStats = async function (...args) {
+          const out = new Map();
+          (await getStats.apply(this, args)).forEach((v, k) => out.set(k, v.type === "inbound-rtp" && v.kind === "audio" ? { ...v, audioLevel: 0, totalAudioEnergy: 0, totalSamplesDuration: 0 } : v));
+          return out;
+        };
+      })()`);
+      // Past the resume timeout and a stats tick: still unmuted, <video> still muted.
+      await Bun.sleep(RESUME_TIMEOUT_MS + 250);
       expect(
         await cdp.evaluate<boolean>(
           `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && document.querySelector("video")?.muted === true)`,
         ),
       ).toBe(true);
-      // Re-mute with sync-source stats masked: indicator re-appearing proves real decoded Opus PCM
-      // flows through the muted <audio> sink into WebAudio MediaStreamAudioSourceNode -> AnalyserNode.
-      await cdp.evaluate<void>(
-        `(() => { RTCRtpReceiver.prototype.getSynchronizationSources = () => []; })()`,
-      );
       await clickMute();
       await expectUi(
         `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-playing-indicator"]'))`,

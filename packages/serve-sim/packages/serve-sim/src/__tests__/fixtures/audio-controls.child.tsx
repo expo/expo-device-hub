@@ -321,6 +321,13 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
     "true",
     true,
   ]);
+  // Closed while muted: replaced without resume(), so the next click can still play.
+  await act(async () => qBtn()!.click());
+  await interrupt(next, "closed", "ok");
+  const third = audioContexts.at(-1)!;
+  expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([3, 0, "false"]);
+  await act(async () => qBtn()!.click());
+  expect([third.resumeCalls, pressed(), connected(third)]).toEqual([1, "true", true]);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {

@@ -62,12 +62,14 @@ export class DeviceAudioController {
     }
     this.stopAnalyserPoll();
     this.setActivity(false);
-    if (this.muted || this.resuming) return;
+    if (this.audioContext.state === "closed") {
+      // Replaces the closed context; setTrack() resumes the new one only if unmuted.
+      const track = this.currentTrack;
+      this.currentTrack = null;
+      return this.setTrack(track);
+    }
     // @ref LLP 0032#browser-playback — after an interruption, resume without a click; mute only if refused
-    if (this.audioContext.state !== "closed") return void this.playWebAudio();
-    const track = this.currentTrack;
-    this.currentTrack = null;
-    this.setTrack(track); // Replaces the closed context and resumes the new one.
+    if (!this.muted && !this.resuming) this.playWebAudio();
   };
 
   constructor(options: DeviceAudioControllerOptions) {
