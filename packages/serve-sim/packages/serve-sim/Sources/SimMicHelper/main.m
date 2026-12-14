@@ -59,6 +59,10 @@
 #define SIMMIC_EOF_HOLD_NS             (400ULL * NSEC_PER_MSEC)
 _Static_assert(SIMMIC_EOF_HOLD_NS < SIMMIC_STALE_NS,
                "the EOF hold must end before readers treat the writer as stale");
+// How long after a clip starts (or resumes) a reader with no position may still start it at
+// startFrame: the reader's start age (FILE_START_AGE_FRAMES, 200 ms) plus one of the largest
+// callbacks (4096 frames at 44.1 kHz, about 93 ms). See the EOF hold in RunFileLoop.
+#define SIMMIC_START_FRAME_TTL_NS      (300ULL * NSEC_PER_MSEC)
 #define SIMMIC_STREAM_IDLE_NS          (2ULL * NSEC_PER_SEC)
 // One deadline for a whole `switch` or `play` request: file preparation, the commit, and the
 // new file worker's first publish. A request that passes it fails and changes nothing more; it
@@ -568,6 +572,28 @@ static SimMicReadResult ReadFileChunk(AVAudioFile *file, AVAudioPCMBuffer *inBuf
     return SimMicReadError;
 }
 
+// A file whose decoder reports its end well before its stated length is cut (for example a
+// truncated FLAC reports eofErr there). Only a looping file treats this as an error: rewinding
+// would repeat the good part forever with no error. The tolerance (1% or 100 ms, whichever is
+// larger) keeps formats whose stated length is an estimate from failing at their real end.
+static BOOL EndedEarly(AVAudioFile *file) {
+    AVAudioFramePosition length = file.length;
+    double rate = file.processingFormat.sampleRate;
+    AVAudioFramePosition slack = length / 100;
+    AVAudioFramePosition tenth = rate > 0 ? (AVAudioFramePosition)(rate / 10.0) : 0;
+    if (tenth > slack) slack = tenth;
+    return file.framePosition + slack < length;
+}
+
+static NSError *TruncatedFileError(void) {
+    return [NSError errorWithDomain:NSOSStatusErrorDomain
+                               code:SIMMIC_OSSTATUS_EOF
+                           userInfo:@{
+                               NSLocalizedDescriptionKey :
+                                   @"the file ends before its stated length (is it cut?)"
+                           }];
+}
+
 static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL loop) {
     TestHookDelay(path, @"prep-delay");
     NSString *label = FileLabel(path);
@@ -662,6 +688,10 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
                     break;
                 }
                 if (loop && attempt == 0 && file.length > 0) {
+                    if (EndedEarly(file)) {
+                        prepReadErr = TruncatedFileError();
+                        break;
+                    }
                     file.framePosition = 0;
                 } else {
                     prepEof = YES;
@@ -802,6 +832,11 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                     break;
                 }
                 if (loop && attempt == 0 && file.length > 0) {
+                    if (EndedEarly(file)) {
+                        // A cut file must not repeat its good part with no error.
+                        readFailure = TruncatedFileError();
+                        break;
+                    }
                     file.framePosition = 0;
                 } else {
                     eof = YES;
@@ -856,6 +891,7 @@ static void RunFileLoop(SimMicFileContext *ctx) {
         if (!BeginPublish(&ctx->cancelled)) break;
         uint64_t startW = atomic_load_explicit(&header->writeFrame, memory_order_relaxed);
         atomic_store_explicit(&header->startFrame, startW, memory_order_release);
+        uint64_t startPublishedNs = NowNs();
         atomic_fetch_add_explicit(&header->streamGen, 1u, memory_order_release);
         atomic_store_explicit(&gPlaybackState, SimMicPlaybackPlaying, memory_order_release);
         EndPublish();
@@ -974,7 +1010,26 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                             padLeft -= chunk;
                         }
                         EndPublish();
-                        SleepUntilNs(NowNs() + SIMMIC_EOF_HOLD_NS, &ctx->cancelled);
+                        uint64_t holdEndNs = NowNs() + SIMMIC_EOF_HOLD_NS;
+                        // A reader with no position snaps to startFrame while the clip and
+                        // its pad fit the catch-up window, which is true for a short clip
+                        // for the whole hold. A reader that arrives after the clip ended
+                        // would then play a cut replay of it. So once the clip start is older
+                        // than a joining reader's start age (200 ms) plus one callback,
+                        // remove startFrame: a reader that joins after that gets silence. A
+                        // reader that already snapped keeps its position.
+                        uint64_t clearStartNs = startPublishedNs + SIMMIC_START_FRAME_TTL_NS;
+                        if (clearStartNs < holdEndNs) {
+                            SleepUntilNs(clearStartNs, &ctx->cancelled);
+                            if (BeginPublish(&ctx->cancelled)) {
+                                uint64_t expected = startW;
+                                atomic_compare_exchange_strong_explicit(
+                                    &header->startFrame, &expected, SIMMIC_NO_START_FRAME,
+                                    memory_order_release, memory_order_relaxed);
+                                EndPublish();
+                            }
+                        }
+                        SleepUntilNs(holdEndNs, &ctx->cancelled);
                     }
                     hitEof = YES;
                     break;
@@ -1646,6 +1701,9 @@ static NSDictionary *BuildStateLocked(void) {
     m[@"writeFrame"] = @(writeFrame);
     m[@"hookHealth"] = BuildHookHealthLocked();
     m[@"helperInstance"] = @(gInstanceId);
+    // Lets a client tell its own spawned helper from another live owner that answered on the
+    // same socket path (a second helper for the device exits with status 3).
+    m[@"pid"] = @(getpid());
     if (gInitialError) m[@"initialError"] = gInitialError;
     if (gActiveSource == SimMicSourceFile && gPlaybackError) {
         m[@"playbackError"] = gPlaybackError;
