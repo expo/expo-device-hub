@@ -1487,10 +1487,6 @@ final class WebRTCPublisher: @unchecked Sendable {
         return direction == .sendOnly || direction == .sendRecv
     }
 
-    func audioStatus() -> WebRTCAudioStatus {
-        audioFeed.status()
-    }
-
     private func createFallbackVideoTransceiver(on peerConnection: LKRTCPeerConnection) -> LKRTCRtpTransceiver? {
         let initOptions = LKRTCRtpTransceiverInit()
         initOptions.direction = .sendOnly
