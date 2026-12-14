@@ -425,6 +425,19 @@ describe("useDeviceAudio", () => {
     },
   );
 
+  test.each(["interrupted", "suspended", "closed"])(
+    "after a mute, a context that becomes %s is not resumed or connected",
+    async (state) => {
+      stubPage();
+      const fake = createFakeAudio();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      for (let click = 0; click < 2; click++) await act(async () => h.state.toggleMute());
+      await act(async () => fake.audio.setContextState(state as AudioContextState));
+      expect(fake.audio).toMatchObject({ resumeCalls: 1, contexts: 1 });
+      expect([h.state.muted, fake.audio.gain.connectedToSpeakers]).toEqual([true, false]);
+    },
+  );
+
   test("if the browser refuses to resume after an interruption, it shows muted", async () => {
     stubPage();
     const fake = createFakeAudio();
