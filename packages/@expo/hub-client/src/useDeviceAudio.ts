@@ -414,8 +414,15 @@ export function useDeviceAudio(
       if (ctx.state === "closed") {
         // A new context lets the sign work again. It cannot play: the gain stays disconnected.
         report(false);
+        stopResuming();
+        // In a hidden page, the interval replaces it once the page shows.
+        if (pageHidden() || pipelineRef.current !== pipeline) return;
         // A replacement must run before it is replaced again: no loop if every context closes.
-        if (pipelineRef.current !== pipeline || meterReplacementRef.current === pipeline) return;
+        if (meterReplacementRef.current === pipeline) {
+          clearInterval(interval);
+          ctx.removeEventListener?.("statechange", sample);
+          return;
+        }
         // Not in a gesture: the next unmute click may still try Web Audio.
         const rebuilt = ensurePipeline(liveTrack, true, false);
         meterReplacementRef.current = rebuilt;
@@ -538,7 +545,9 @@ export function useDeviceAudio(
     const onStateChange = () => {
       if (ctx.state === "running" || mutedRef.current || pipelineRef.current !== pipeline) return;
       if (pageHidden()) return;
-      startPlayback(liveTrack, ctx.state === "closed" ? ensurePipeline(liveTrack, true) : pipeline);
+      // Not in a gesture: a later unmute click may still try Web Audio.
+      const closed = ctx.state === "closed";
+      startPlayback(liveTrack, closed ? ensurePipeline(liveTrack, true, false) : pipeline);
     };
     ctx.addEventListener?.("statechange", onStateChange);
     const page = typeof document === "undefined" ? null : document;

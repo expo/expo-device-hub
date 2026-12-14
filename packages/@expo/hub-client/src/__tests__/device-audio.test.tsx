@@ -524,6 +524,53 @@ describe("useDeviceAudio", () => {
     expect(h.state).toMatchObject({ muted: false, volumeSupported: false });
   });
 
+  test("a resume refused while the page is hidden is tried again when it shows", async () => {
+    const page = stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    let rejectResume!: (error: Error) => void;
+    fake.audio.nextResume = new Promise<void>((_, reject) => (rejectResume = reject));
+    await act(async () => fake.audio.setContextState("suspended"));
+    page.document.hidden = true;
+    await act(async () => rejectResume(new Error("NotAllowedError")));
+    expect(h.state.muted).toBe(false);
+    page.document.hidden = false;
+    await act(async () => page.fire("visibilitychange"));
+    expect([fake.audio.state, h.state.muted, fake.audio.gain.connectedToSpeakers]).toEqual([
+      "running",
+      false,
+      true,
+    ]);
+  });
+
+  test("a resume that throws at once leaves no resume timer", async () => {
+    jest.useFakeTimers();
+    try {
+      stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.failure = "throws";
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      const idle = jest.getTimerCount();
+      await act(async () => h.state.toggleMute());
+      expect([h.state.muted, jest.getTimerCount() - idle]).toEqual([true, 0]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("an unmuted close replaced without Web Audio still lets a click try Web Audio", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    fake.audio.webAudio = false;
+    await act(async () => fake.audio.setContextState("closed"));
+    fake.audio.webAudio = true;
+    for (let click = 0; click < 2; click++) await act(async () => h.state.toggleMute());
+    expect([fake.audio.contexts, fake.audio.gain.connectedToSpeakers]).toEqual([2, true]);
+  });
+
   test("if the browser refuses to resume after an interruption, it shows muted", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -722,6 +769,25 @@ describe("useDeviceAudio", () => {
     await act(async () => fake.audio.setContextState("closed"));
     await act(async () => fake.audio.setContextState("closed"));
     expect(fake.audio.contexts).toBe(3);
+    // The meter then stops: no gesture listeners and no context listener stay.
+    expect([page.count("click"), fake.audio.stateListenerCount()]).toEqual([0, 0]);
+  });
+
+  test("while muted, a context closed in a hidden page is replaced when the page shows", async () => {
+    jest.useFakeTimers();
+    try {
+      const page = stubPage();
+      const fake = createFakeAudio();
+      await mountAudio(fake, memoryStorage(), newTrack());
+      page.document.hidden = true;
+      await act(async () => fake.audio.setContextState("closed"));
+      expect(fake.audio.contexts).toBe(1);
+      page.document.hidden = false;
+      await act(async () => void jest.advanceTimersByTime(120));
+      expect(fake.audio.contexts).toBe(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("while muted, a replacement without Web Audio does not play the element", async () => {
