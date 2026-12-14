@@ -715,7 +715,6 @@ export function useWebRtcStream({
   return {
     stream,
     audioTrack,
-    audioAvailable: audioTrack !== null,
     failure,
     error,
     retrying,
