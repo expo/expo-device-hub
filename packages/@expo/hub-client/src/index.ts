@@ -67,5 +67,3 @@ export { textToKeyEventsLenient } from "./text-to-keys";
 export { useMobileViewport } from "./useMobileViewport";
 
 export { usePlaybackRecovery } from "./usePlaybackRecovery";
-
-export { type DeviceAudioState, useDeviceAudio } from "./useDeviceAudio";
