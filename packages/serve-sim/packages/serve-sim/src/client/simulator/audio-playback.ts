@@ -56,6 +56,7 @@ export class DeviceAudioController {
   private readonly onContextStateChange = () => {
     if (this.disposed || !this.audioContext) return;
     if (this.audioContext.state === "running") {
+      this.resuming = false;
       if (this.muted) this.startAnalyserPoll();
       return;
     }
@@ -173,6 +174,8 @@ export class DeviceAudioController {
     const settle = (failed: boolean) => {
       if (this.disposed || attempt !== this.gestureAttempt) return;
       this.resuming = false;
+      // iOS Safari keeps an interrupted context waiting; that is no refusal. A statechange resumes.
+      if (!failed && (this.audioContext?.state as string) === "interrupted") return;
       if (failed || this.audioContext?.state !== "running") this.mute();
     };
     try {

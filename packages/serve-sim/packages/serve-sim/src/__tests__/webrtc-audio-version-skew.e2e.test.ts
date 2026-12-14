@@ -234,7 +234,7 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
     // On failure, print the control's state: CI keeps only the log.
     const expectUi = async (expr: string, ms?: number) => {
       const ok = await waitExpr(expr, ms);
-      const state = `JSON.stringify({ html: document.querySelector('[data-testid="audio-controls"]')?.outerHTML ?? null, stored: localStorage.getItem("serve-sim:audio-volume"), video: document.querySelector("video")?.videoWidth })`;
+      const state = `JSON.stringify({ html: document.querySelector('[data-testid="audio-controls"]')?.outerHTML ?? null, stored: localStorage.getItem("serve-sim:audio-volume"), video: document.querySelector("video")?.videoWidth, pcs: (window.__PCS__ ?? []).map((p) => [p.connectionState, p.iceConnectionState, p.getReceivers().map((r) => r.track.kind + ":" + r.track.muted)]) })`;
       expect(ok, ok ? "" : await cdp.evaluate<string>(state)).toBe(true);
     };
     const offerHook = `(() => {
@@ -364,6 +364,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       await clickMute();
       await cdp.evaluate<void>(`(() => {
         const s = document.querySelector('[data-testid="audio-volume-slider"]');
+        // A retry starts with 0.6 stored; remove it so only this input can store it.
+        localStorage.removeItem("serve-sim:audio-volume");
         s.value = "60"; s.dispatchEvent(new Event("input", { bubbles: true }));
       })()`);
       await expectUi(

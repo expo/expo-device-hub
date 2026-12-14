@@ -294,6 +294,18 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
     "running",
     true,
   ]);
+  // While iOS keeps the context interrupted, a pending or resolved resume() is not a refusal.
+  for (const mode of ["hang", "stay-suspended"] as const) {
+    await interrupt(ctx, "interrupted", mode);
+    await act(() => Bun.sleep(mode === "hang" ? RESUME_TIMEOUT_MS + 50 : 0));
+    expect([pressed(), connected(ctx)], mode).toEqual(["true", true]);
+  }
+  await interrupt(ctx, "running", "ok");
+  expect(pressed()).toBe("true");
+  await interrupt(ctx, "interrupted", "stay-suspended");
+  const calls = ctx.resumeCalls;
+  await interrupt(ctx, "suspended", "ok");
+  expect([pressed(), ctx.resumeCalls - calls, ctx.state]).toEqual(["true", 1, "running"]);
   for (const mode of ["reject", "stay-suspended"] as const) {
     await interrupt(ctx, "suspended", mode);
     expect([pressed(), connected(ctx)], mode).toEqual(["false", false]);

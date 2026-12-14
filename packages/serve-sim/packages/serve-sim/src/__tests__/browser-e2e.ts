@@ -137,7 +137,7 @@ async function startBrowserAttempt(
         `--user-data-dir=${profile}`,
         "--window-size=1200,900",
         "--no-first-run",
-        // CI Mac VMs have no audio output device; this renders WebAudio and WebRTC audio to none.
+        // No test needs sound, and a CI Mac VM may have no audio output device. Audio renders to none.
         "--disable-audio-output",
         "about:blank",
       ],
