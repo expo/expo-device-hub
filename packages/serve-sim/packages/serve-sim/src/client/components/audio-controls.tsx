@@ -4,11 +4,15 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type CSSProperties,
   type SyntheticEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { Volume, Volume1, Volume2, VolumeX } from "lucide-react";
+import {
+  AUDIO_PLACEMENT_STYLES,
+  resolveAudioControlPlacement,
+  type AudioControlPlacement,
+} from "../audio-placement";
 import { loadSavedAudioVolume, saveAudioVolume } from "../audio-volume";
 import { DeviceAudioController } from "../simulator/audio-playback";
 
@@ -22,26 +26,6 @@ export interface AudioControlsProps {
   resetKey?: string;
 }
 
-type Placement =
-  | { kind: "actions-row"; target: HTMLElement }
-  | { kind: "presentation"; target: HTMLElement }
-  | { kind: "duo-overlay"; target: HTMLElement }
-  | { kind: "inline" };
-
-const BLUR: CSSProperties = { backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" };
-const PLACEMENT_STYLES: Partial<Record<Placement["kind"], CSSProperties>> = {
-  presentation: { position: "fixed", bottom: 12, right: 12, zIndex: 50, ...BLUR },
-  "duo-overlay": {
-    position: "absolute",
-    bottom: 8,
-    left: "50%",
-    transform: "translateX(-50%)",
-    zIndex: 2,
-    maxWidth: "calc(100% - 16px)",
-    ...BLUR,
-  },
-  inline: { alignSelf: "center", margin: "6px 0", maxWidth: "calc(100% - 16px)" },
-};
 const STOP_EVENTS = {
   onPointerDown: stopSurfacePropagation,
   onMouseDown: stopSurfacePropagation,
@@ -49,25 +33,6 @@ const STOP_EVENTS = {
   onWheel: stopSurfacePropagation,
   onClick: stopSurfacePropagation,
 };
-
-function resolvePlacement(
-  anchor: HTMLElement | null,
-  portalTarget: HTMLElement | null | undefined,
-): Placement {
-  const previewRoot = anchor?.closest<HTMLElement>("[data-input-socket-open]") ?? null;
-  if (previewRoot) {
-    // Scoped to this preview's own toolbar row so multiple SimulatorViews never collide.
-    const actionsRow = previewRoot.querySelector<HTMLElement>(
-      '[data-simulator-toolbar][aria-label="Simulator actions"]',
-    )?.parentElement;
-    if (actionsRow) return { kind: "actions-row", target: actionsRow };
-    // Full screen and ?embed=1 have no actions row; inline would sit inside the device screen.
-    if (typeof document !== "undefined" && document.body) {
-      return { kind: "presentation", target: document.body };
-    }
-  }
-  return portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" };
-}
 
 function stopSurfacePropagation(event: SyntheticEvent) {
   event.stopPropagation();
@@ -94,7 +59,7 @@ export function AudioControls({
   const lastSavedVolumeRef = useRef<number | null>(null);
 
   const activeTrack = portalTarget === null ? null : audioTrack;
-  const [placement, setPlacement] = useState<Placement>(() =>
+  const [placement, setPlacement] = useState<AudioControlPlacement>(() =>
     portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" },
   );
 
@@ -124,7 +89,7 @@ export function AudioControls({
   useLayoutEffect(() => {
     if (!activeTrack) return;
     const sync = () => {
-      const next = resolvePlacement(anchorRef.current, portalTarget);
+      const next = resolveAudioControlPlacement(anchorRef.current, portalTarget);
       setPlacement((prev) =>
         prev.kind === next.kind &&
         (prev.kind === "inline" || next.kind === "inline" || prev.target === next.target)
@@ -188,7 +153,7 @@ export function AudioControls({
         border: playingWhileMuted
           ? "1px solid rgba(165, 180, 252, 0.55)"
           : "1px solid rgba(255, 255, 255, 0.1)",
-        ...PLACEMENT_STYLES[placement.kind],
+        ...AUDIO_PLACEMENT_STYLES[placement.kind],
       }}
     >
       <button
