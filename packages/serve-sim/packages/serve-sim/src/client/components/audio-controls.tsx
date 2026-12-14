@@ -9,11 +9,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Volume, Volume1, Volume2, VolumeX } from "lucide-react";
-import {
-  DeviceAudioController,
-  loadSavedAudioVolume,
-  saveAudioVolume,
-} from "../simulator/audio-playback";
+import { loadSavedAudioVolume, saveAudioVolume } from "../audio-volume";
+import { DeviceAudioController } from "../simulator/audio-playback";
 
 export interface AudioControlsProps {
   audioTrack: MediaStreamTrack | null;

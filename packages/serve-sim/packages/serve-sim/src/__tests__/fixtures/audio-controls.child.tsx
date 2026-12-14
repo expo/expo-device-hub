@@ -117,15 +117,8 @@ const { DuoModelView } = await import("../../client/components/duo-model-view");
 const { DuoPanelStreams } = await import("../../client/components/duo-panel-streams");
 const { setStreamAudioStatsActive, setStreamAudioTrack } =
   await import("../../client/webrtc-audio-stream");
-const {
-  AUDIO_VOLUME_STORAGE_KEY,
-  DEFAULT_AUDIO_VOLUME,
-  RESUME_TIMEOUT_MS,
-  clampAudioVolume,
-  loadSavedAudioVolume,
-  measureTimeDomainRms,
-  saveAudioVolume,
-} = await import("../../client/simulator/audio-playback");
+const { AUDIO_VOLUME_STORAGE_KEY } = await import("../../client/audio-volume");
+const { RESUME_TIMEOUT_MS } = await import("../../client/simulator/audio-playback");
 
 let dom: Window;
 let root: Root;
@@ -230,35 +223,6 @@ afterEach(async () => {
   await dom.happyDOM.close();
 });
 
-test("volume persistence clamps, rejects empty/corrupt strings, ignores throwing storage, and measures RMS", () => {
-  expect([clampAudioVolume(-0.5), clampAudioVolume(1.5), clampAudioVolume(Number.NaN)]).toEqual([
-    0,
-    1,
-    DEFAULT_AUDIO_VOLUME,
-  ]);
-  expect(measureTimeDomainRms(new Float32Array(0))).toBe(0);
-  expect(measureTimeDomainRms(new Float32Array([0.5, -0.5, 0.5, -0.5]))).toBeCloseTo(0.5, 5);
-
-  const map = new Map<string, string>();
-  const store = {
-    getItem: (k: string) => map.get(k) ?? null,
-    setItem: (k: string, v: string) => map.set(k, v),
-  };
-  expect(loadSavedAudioVolume(store)).toBe(DEFAULT_AUDIO_VOLUME);
-  saveAudioVolume(0.42, store);
-  expect(loadSavedAudioVolume(store)).toBe(0.42);
-  expect([...map.keys()]).toEqual([AUDIO_VOLUME_STORAGE_KEY]);
-  for (const bad of ["", "   ", "bad"]) {
-    map.set(AUDIO_VOLUME_STORAGE_KEY, bad);
-    expect(loadSavedAudioVolume(store)).toBe(DEFAULT_AUDIO_VOLUME);
-  }
-  const boom = () => {
-    throw new Error("storage blocked");
-  };
-  expect(loadSavedAudioVolume({ getItem: boom })).toBe(DEFAULT_AUDIO_VOLUME);
-  expect(() => saveAudioVolume(0.5, { setItem: boom })).not.toThrow();
-});
-
 test("starts muted, unmutes synchronously on click, keeps video muted, and isolates surface events", async () => {
   await renderSim(makeAudioStream());
   const video = container.querySelector("video")!;
@@ -305,19 +269,46 @@ test("reverts to muted when resume rejects or resolves non-running, and resets m
   resumeMode = "ok";
   await act(async () => qBtn()!.click());
   expect(pressed()).toBe("true");
-  // iOS Safari interrupting an active AudioContext reverts UI to muted so one click resumes.
-  await act(async () => {
-    const ctx = audioContexts[0]!;
-    ctx.state = "interrupted" as AudioContextState;
-    ctx.dispatchEvent(new Event("statechange"));
-  });
-  expect(pressed()).toBe("false");
-  expect(connected()).toBe(false);
-  await act(async () => qBtn()!.click());
-  expect(pressed()).toBe("true");
   await renderSim(makeAudioStream(), "webrtc", "http://localhost:3109");
   expect(pressed()).toBe("false");
   expect(connected()).toBe(false);
+});
+
+test("after an interruption while unmuted, resumes without a click; shows muted only if refused; replaces a closed AudioContext", async () => {
+  await renderSim(makeAudioStream());
+  await act(async () => qBtn()!.click());
+  const ctx = audioContexts[0]!;
+  const interrupt = async (c: FakeAudioContext, state: string, mode: typeof resumeMode) => {
+    resumeMode = mode;
+    await act(async () => {
+      c.state = state as AudioContextState;
+      c.dispatchEvent(new Event("statechange"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  await interrupt(ctx, "interrupted", "ok");
+  expect([pressed(), ctx.resumeCalls, ctx.state, connected(ctx)]).toEqual([
+    "true",
+    2,
+    "running",
+    true,
+  ]);
+  for (const mode of ["reject", "stay-suspended"] as const) {
+    await interrupt(ctx, "suspended", mode);
+    expect([pressed(), connected(ctx)], mode).toEqual(["false", false]);
+    resumeMode = "ok";
+    await act(async () => qBtn()!.click());
+    expect(pressed()).toBe("true");
+  }
+  await interrupt(ctx, "closed", "ok");
+  const next = audioContexts.at(-1)!;
+  expect([audioContexts.length, next.resumeCalls, pressed(), connected(next)]).toEqual([
+    2,
+    1,
+    "true",
+    true,
+  ]);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {

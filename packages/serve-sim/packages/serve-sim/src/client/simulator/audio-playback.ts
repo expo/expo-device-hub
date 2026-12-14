@@ -1,61 +1,11 @@
+import { clampAudioVolume, measureTimeDomainRms } from "../audio-volume";
 import { AUDIO_ACTIVITY_RMS_THRESHOLD } from "../webrtc-audio";
-
-export const AUDIO_VOLUME_STORAGE_KEY = "serve-sim:audio-volume";
-export const DEFAULT_AUDIO_VOLUME = 1;
 
 const ANALYSER_FFT_SIZE = 256;
 const ANALYSER_POLL_MS = 120;
 const AUDIO_ACTIVITY_HOLD_MS = 600;
 /** resume() settles in milliseconds; past this the control must not show "unmuted" in silence. */
 export const RESUME_TIMEOUT_MS = 1_500;
-
-export function clampAudioVolume(value: number): number {
-  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : DEFAULT_AUDIO_VOLUME;
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage !== "undefined" ? localStorage : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Loads the remembered volume per browser. Never reads or stores mute state.
- * @ref LLP 0032#browser-playback — remember volume per browser, never remember unmuted
- */
-export function loadSavedAudioVolume(
-  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
-): number {
-  if (!storage) return DEFAULT_AUDIO_VOLUME;
-  try {
-    const raw = storage.getItem(AUDIO_VOLUME_STORAGE_KEY);
-    if (raw === null || raw.trim() === "") return DEFAULT_AUDIO_VOLUME;
-    return clampAudioVolume(Number(raw));
-  } catch {
-    return DEFAULT_AUDIO_VOLUME;
-  }
-}
-
-/** Persists volume per browser, ignoring storage errors in restricted environments. */
-export function saveAudioVolume(
-  volume: number,
-  storage: Pick<Storage, "setItem"> | null = defaultStorage(),
-): void {
-  if (!storage) return;
-  try {
-    storage.setItem(AUDIO_VOLUME_STORAGE_KEY, String(clampAudioVolume(volume)));
-  } catch {
-    /* Viewer storage is optional. */
-  }
-}
-
-export function measureTimeDomainRms(samples: Float32Array): number {
-  let sumSquares = 0;
-  for (const s of samples) sumSquares += s * s;
-  return samples.length ? Math.sqrt(sumSquares / samples.length) : 0;
-}
 
 export interface DeviceAudioControllerOptions {
   initialVolume: number;
@@ -111,8 +61,12 @@ export class DeviceAudioController {
     }
     this.stopAnalyserPoll();
     this.setActivity(false);
-    // If iOS Safari interrupts/suspends an active context, revert to muted so one click resumes.
-    if (!this.muted && !this.resuming) this.mute();
+    if (this.muted || this.resuming) return;
+    // @ref LLP 0032#browser-playback — after an interruption, resume without a click; mute only if refused
+    if (this.audioContext.state !== "closed") return void this.playWebAudio();
+    const track = this.currentTrack;
+    this.currentTrack = null;
+    this.setTrack(track); // Replaces the closed context and resumes the new one.
   };
 
   constructor(options: DeviceAudioControllerOptions) {
@@ -169,17 +123,10 @@ export class DeviceAudioController {
         this.analyserBuffer = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
         this.usingWebAudio = true;
 
-        if (!this.muted && ctx.state === "running") {
-          gain.gain.value = this.volume;
-          gain.connect(ctx.destination);
-          this.gainConnected = true;
-        } else {
-          gain.gain.value = 0;
-          this.gainConnected = false;
-          if (!this.muted) this.setMutedState(true);
-        }
+        gain.gain.value = 0;
         // Never call ctx.resume() while muted; only analyse if already running and muted.
-        if (ctx.state === "running" && this.muted) this.startAnalyserPoll();
+        if (!this.muted) this.playWebAudio();
+        else if (ctx.state === "running") this.startAnalyserPoll();
         return;
       } catch {
         this.teardownWebAudioNodes();
@@ -195,38 +142,8 @@ export class DeviceAudioController {
   /** Starts audio playback synchronously inside a user click gesture. */
   unmute(): boolean {
     if (this.disposed || !this.currentTrack) return false;
+    if (this.usingWebAudio) return this.playWebAudio();
     const attempt = ++this.gestureAttempt;
-
-    if (this.usingWebAudio && this.audioContext && this.gainNode) {
-      this.gainNode.gain.value = this.volume;
-      if (!this.gainConnected) {
-        this.gainNode.connect(this.audioContext.destination);
-        this.gainConnected = true;
-      }
-      this.stopAnalyserPoll();
-      this.setMutedState(false);
-      this.setActivity(false);
-      void this.sink?.play?.()?.catch?.(() => {});
-      this.resuming = true;
-      const settle = (failed: boolean) => {
-        if (this.disposed || attempt !== this.gestureAttempt) return;
-        this.resuming = false;
-        if (failed || this.audioContext?.state !== "running") this.mute();
-      };
-      try {
-        const resumed = Promise.resolve(this.audioContext.resume());
-        void resumed.then(
-          () => settle(false),
-          () => settle(true),
-        );
-        setTimeout(() => settle(false), RESUME_TIMEOUT_MS);
-      } catch {
-        settle(true);
-        return false;
-      }
-      return true;
-    }
-
     if (!this.sink) return false;
     this.sink.muted = false;
     this.applySinkVolume();
@@ -237,6 +154,38 @@ export class DeviceAudioController {
       const stale = this.disposed || attempt !== this.gestureAttempt;
       if (!stale && err?.name !== "AbortError") this.mute();
     });
+    return true;
+  }
+
+  /** Connects the gain and resumes the context; mutes again if the browser refuses. */
+  private playWebAudio(): boolean {
+    const { audioContext: ctx, gainNode: gain } = this;
+    if (!ctx || !gain) return false;
+    const attempt = ++this.gestureAttempt;
+    gain.gain.value = this.volume;
+    if (!this.gainConnected) gain.connect(ctx.destination);
+    this.gainConnected = true;
+    this.stopAnalyserPoll();
+    this.setMutedState(false);
+    this.setActivity(false);
+    void this.sink?.play?.()?.catch?.(() => {});
+    this.resuming = true;
+    const settle = (failed: boolean) => {
+      if (this.disposed || attempt !== this.gestureAttempt) return;
+      this.resuming = false;
+      if (failed || this.audioContext?.state !== "running") this.mute();
+    };
+    try {
+      const resumed = Promise.resolve(ctx.resume());
+      void resumed.then(
+        () => settle(false),
+        () => settle(true),
+      );
+      setTimeout(() => settle(false), RESUME_TIMEOUT_MS);
+    } catch {
+      settle(true);
+      return false;
+    }
     return true;
   }
 
