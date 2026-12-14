@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync, spawn } from "child_process";
+import { execFileSync } from "child_process";
 import {
   closeSync,
   constants,
@@ -170,13 +170,10 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     execFileSync("mkfifo", [fifo]);
     const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
     const writerFd = openSync(fifo, constants.O_WRONLY);
-    const child = spawn(AUDIO_TAP, ["--udid", MISSING_UDID, "--source", "tone"], {
+    const child = Bun.spawn([AUDIO_TAP, "--udid", MISSING_UDID, "--source", "tone"], {
       stdio: ["ignore", writerFd, "ignore"],
     });
     closeSync(writerFd);
-    const exited = new Promise<number | null>((resolve) =>
-      child.on("exit", (code) => resolve(code)),
-    );
     const buffer = Buffer.alloc(1 << 20);
     // Every byte read, so the samples can be checked as well as the counts.
     const stream: Buffer[] = [];
@@ -199,14 +196,8 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       drain();
       // Two seconds without reading: 768 KB of audio would be waiting if none were dropped.
       await Bun.sleep(2_000);
-      let burst = drain();
-      await Bun.sleep(30);
-      burst += drain();
-      // At most the pipe buffer (16 to 64 KB) plus the helper's 100 ms backlog, not the whole 2 s.
-      expect(burst).toBeGreaterThan(0);
-      expect(burst / BYTES_PER_SECOND).toBeLessThan(0.6);
-
-      // After the stall, new audio keeps flowing at real-time pace.
+      // The helper kept only its newest 100 ms, so reading gets real-time pace at once, not
+      // a burst of the 2 s backlog (the upper bound below).
       const resumedAt = Date.now();
       let resumed = 0;
       while (Date.now() - resumedAt < 1_000) {
@@ -231,7 +222,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       await Bun.sleep(1_000);
       const started = Date.now();
       child.kill("SIGTERM");
-      expect(await exited).toBe(0);
+      expect(await child.exited).toBe(0);
       expect(Date.now() - started).toBeLessThan(3_000);
       // The writer was stuck in write(), so the last chunk can be cut short: a reader
       // that stops reading gets no whole-chunk promise at exit.

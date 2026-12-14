@@ -50,8 +50,8 @@ final class AudioRing {
   /// The most frames the producer has written at once.
   var largestWrite: Int { Int(simaudio_load_relaxed(largest)) }
 
-  /// Publishes the claim for `frames` frames and returns where the write starts.
-  private func claim(_ frames: Int) -> UInt64 {
+  /// Publishes the claim for `frames` frames and returns where the write starts. Not private for a test.
+  func claim(_ frames: Int) -> UInt64 {
     if UInt64(frames) > simaudio_load_relaxed(largest) { simaudio_store_relaxed(largest, UInt64(frames)) }
     let start = simaudio_load_relaxed(written)
     simaudio_store_relaxed(claimed, start + UInt64(frames))
@@ -131,7 +131,8 @@ final class AudioRing {
     let after = simaudio_load_relaxed(claimed)
     // The producer may have reached the copied slots. They may be mixed old and new: drop them all.
     if after - readPosition > UInt64(safeSpan) {
-      let resume = after - UInt64(keep)
+      // `after` includes a write in progress, which can be larger than `keep`.
+      let resume = min(after - UInt64(keep), simaudio_load_acquire(written))
       dropped += resume - readPosition
       readPosition = resume
       return ReadResult(frames: 0, dropped: dropped)

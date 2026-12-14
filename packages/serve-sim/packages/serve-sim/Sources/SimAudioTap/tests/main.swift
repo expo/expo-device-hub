@@ -26,7 +26,8 @@ func timed(_ scenario: () -> Void) {
     scenario()
     let results = pending!
     pending = nil
-    if attempt < 3 && results.contains(where: { !$0.0 }) { continue }
+    let failed = results.filter { !$0.0 }.map { "\($0.1) (line \($0.2))" }
+    if attempt < 3 && !failed.isEmpty { print("retry after attempt \(attempt): \(failed)"); continue }
     return results.forEach { check($0.0, "\($0.1) (attempt \(attempt))", line: $0.2) }
   }
 }
@@ -35,9 +36,7 @@ let udid = "2A7F27FD-2859-4016-9819-7AA5BA773844"
 
 // MARK: Options
 
-check(
-  parseOptions(["--udid", udid]) == .success(Options(udid: udid)),
-  "defaults: tap, 440 Hz, disclaim")
+check(parseOptions(["--udid", udid]) == .success(Options(udid: udid)), "defaults: tap, 440 Hz, disclaim")
 check(
   parseOptions(["--udid", udid.lowercased(), "--source", "tone", "--frequency", "1000.5", "--no-disclaim"])
     == .success(Options(udid: udid, source: .tone, frequency: 1000.5, disclaim: false)),
@@ -53,9 +52,7 @@ for (arguments, name) in [
   (["--udid", udid, "--frequency", "abc"], "frequency that is not a number"),
   (["--udid", udid, "--verbose"], "an unknown flag"),
 ] {
-  if case .failure = parseOptions(arguments) { check(true, "usage error: \(name)") } else {
-    check(false, "usage error: \(name)")
-  }
+  check((try? parseOptions(arguments).get()) == nil, "usage error: \(name)")
 }
 
 // MARK: Events
@@ -162,9 +159,22 @@ do {
 }
 
 do {
-  // Smoke test: a producer thread and a reader thread at full speed. Equal speeds do not
-  // force a lap (the test above does); this checks ordering and that nothing crashes. Each frame holds its own position, so a torn
-  // read (a slot written over during the copy) shows up as a value out of sequence.
+  // A lap during an unfinished write larger than `keep` resumes at the finished writes,
+  // not inside the unfinished one, so the next read cannot underflow and trap.
+  let ring = AudioRing(capacityFrames: 65_536)
+  let piece = [Float](repeating: 1, count: 8_000 * 2)
+  let fill = { for _ in 0..<8 { ring.write(interleaved: piece, frames: 8_000, channels: 2) } }
+  fill()
+  let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 65_536 * 2)
+  let lapped = ring.read(
+    into: buffer, maxFrames: 65_536, maxBacklog: 1_000, keep: 500, afterCopy: { fill(); _ = ring.claim(8_192) })
+  check(lapped.frames == 0 && ring.read(into: buffer, maxFrames: 1, maxBacklog: 1, keep: 1).frames == 0, "a lap during an unfinished write resumes at the finished writes")
+  buffer.deallocate()
+}
+
+do {
+  // Smoke test: a producer and a reader thread at full speed check ordering and that nothing
+  // crashes. Each frame holds its position, so a torn read shows up as a value out of sequence.
   let ring = AudioRing(capacityFrames: 65_536)
   let stop = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
   stop.initialize(to: 0)
