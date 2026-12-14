@@ -181,18 +181,14 @@ export async function releaseSession(
 }
 
 /**
- * Cleans up selected capability records and their host-side helpers after an
- * ownerless shutdown (such as stopping a Simulator from the preview grid),
- * while preserving other recorded capabilities (such as standalone camera
- * feeds that should be restored on the next grid start). Re-checks under the
- * device lock that the Simulator is still shut down and not claimed by another
- * exclusive session before releasing anything.
+ * Clears the launch environment files of a Simulator after an ownerless shutdown, such as a stop
+ * from the preview grid. launchd's environment died with the device. Every capability record
+ * stays: a standalone feed and the capabilities of a live session must apply again when the
+ * device starts, and their host helpers keep running for that. Re-checks under the device lock
+ * that the Simulator is still shut down and that no other exclusive session claimed it.
  */
-export async function releaseCapabilitiesAfterShutdown(
-  udid: string,
-  shouldRelease: (capability: RecordedCapability) => boolean,
-  onRelease: (capability: RecordedCapability) => void,
-): Promise<void> {
+// @ref LLP 0026#ios-host-side-helper-lifecycle — rule 7: a grid stop keeps the mic record and its helper
+export async function retainCapabilitiesAfterShutdown(udid: string): Promise<void> {
   await waitForLaunchUpdates();
   await withLaunchStateLock(udid, async () => {
     if ((await getDeviceState(udid)) !== "Shutdown") return;
@@ -206,31 +202,24 @@ export async function releaseCapabilitiesAfterShutdown(
     }
     let ownedByCurrentProcess = false;
     if (previous) {
-      const kept: Record<string, RecordedCapability> = {};
-      const released: RecordedCapability[] = [];
-      for (const [name, record] of Object.entries(previous.capabilities)) {
-        if (shouldRelease(record)) released.push(record);
-        else kept[name] = record;
-      }
-      for (const record of released) onRelease(record);
+      const records = Object.values(previous.capabilities);
       if (
-        Object.keys(kept).length === 0 &&
+        records.length === 0 &&
         !previous.sessionPids?.length &&
         previous.exclusivePid === undefined
       ) {
         clearLaunchState(udid);
       } else {
-        writeLaunchState(udid, { ...previous, capabilities: kept });
         ownedByCurrentProcess =
           previous.exclusivePid === process.pid ||
           (previous.sessionPids?.includes(process.pid) ?? false) ||
-          Object.values(kept).some((record) => record.ownerPids.includes(process.pid));
+          records.some((record) => record.ownerPids.includes(process.pid));
       }
     }
     writeManagedStartupDylibs(udid, []);
     rmSync(capabilityConfigPath(udid), { force: true });
-    // Keep the device in armedHere while this process still owns retained capabilities (such as
-    // a session-owned camera) so preview teardown still stops its detached helper at exit.
+    // Keep the device in armedHere while this process owns a session or a record on it, so
+    // session teardown still releases them and stops their detached helpers.
     if (!ownedByCurrentProcess) armedHere.delete(udid);
   });
 }
@@ -890,11 +879,16 @@ export async function applyDefaultCapabilities(
   udid: string,
   bundleId: string | null,
   overrides: CapabilityOverrides = {},
-  { armSession = false }: { armSession?: boolean } = {},
+  // `only` limits the defaults to the named capabilities. A device that this session starts
+  // again uses it to arm what a restart needs, without the capabilities that arm once per session.
+  { armSession = false, only }: { armSession?: boolean; only?: readonly string[] } = {},
 ): Promise<string[]> {
   return withLaunchStateLock(udid, async () => {
     const preparations: CapabilityPreparation[] = [];
-    for (const definition of capabilitiesToApply(overrides)) {
+    const definitions = capabilitiesToApply(overrides).filter(
+      (definition) => !only || only.includes(definition.name),
+    );
+    for (const definition of definitions) {
       try {
         assertCapabilityOwner(udid, definition, process.pid);
         const prepared = await prepareCapability(definition, {
@@ -913,6 +907,7 @@ export async function applyDefaultCapabilities(
     await publishPreparations(udid, bundleId, preparations, process.pid, armSession);
     const applied = preparations.map(({ capability }) => capability.name);
     for (const name of overrides.enable ?? []) {
+      if (only && !only.includes(name)) continue;
       if (!applied.includes(name))
         console.error(`Capability ${name} was requested but did not apply on ${udid}.`);
     }

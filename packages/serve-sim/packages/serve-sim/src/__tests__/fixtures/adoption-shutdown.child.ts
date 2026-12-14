@@ -13,7 +13,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { useTempStateDir } from "../helpers";
 import { cameraHelperPidFile } from "../../capabilities/camera/helper";
-import { micHelperPidFile, micHelperSocketFile } from "../../mic-helper";
+import {
+  micHelperPidFile,
+  micHelperSocketFile,
+  micShmNameForUdid,
+} from "../../capabilities/mic/helper";
 import { hasProcessExited } from "../../process-utils";
 import * as commands from "../../simctl";
 
@@ -47,6 +51,16 @@ mock.module("../../simctl", () => ({
 const { devicesArmedHere, releaseSession, reserveDeviceSession } =
   await import("../../capabilities/runtime/manager");
 const { stopCameraHelperDuringShutdown } = await import("../../capabilities/camera");
+const { stopMicHelperDuringShutdown } = await import("../../capabilities/mic");
+// A stand-in for the mic helper of "owned": `sh` under the helper's name, with the ring argument
+// that identifies the device.
+const micHelperArgs = (script: string) => [
+  "-c",
+  script,
+  "serve-sim-mic-helper",
+  "--shm",
+  micShmNameForUdid("owned"),
+];
 
 async function fixture(run: (dir: string) => Promise<void>) {
   const state = useTempStateDir();
@@ -309,7 +323,8 @@ test("warm retirement sends no signal when the mic pid file names another proces
       await stopDeviceInProcess("owned", process.pid);
       expect(hasProcessExited(other.pid!)).toBe(false);
       expect(existsSync(micHelperPidFile("owned"))).toBe(false);
-      expect(existsSync(micHelperSocketFile("owned"))).toBe(false);
+      // The socket path can belong to a live helper of another serve-sim, so it stays.
+      expect(existsSync(micHelperSocketFile("owned"))).toBe(true);
     } finally {
       other.kill("SIGKILL");
       rmSync(dirname(bin), { recursive: true, force: true });
@@ -318,12 +333,12 @@ test("warm retirement sends no signal when the mic pid file names another proces
   });
 });
 
-test("grid shutdown stops the mic helper while preserving standalone camera feeds", async () => {
+test("grid shutdown keeps standalone mic and camera feeds and their helpers", async () => {
   await fixture(async (dir) => {
     const micDir = mkdtempSync(join(tmpdir(), "grid-shutdown-mic-"));
     const micBin = join(micDir, "serve-sim-mic-helper");
     symlinkSync("/bin/sh", micBin);
-    const micHelper = spawn(micBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+    const micHelper = spawn(micBin, micHelperArgs("echo ready; while :; do sleep 0.1; done"), {
       stdio: ["ignore", "pipe", "ignore"],
     });
     const camDir = mkdtempSync(join(tmpdir(), "grid-shutdown-cam-"));
@@ -360,39 +375,41 @@ test("grid shutdown stops the mic helper while preserving standalone camera feed
       );
       mkdirSync(dirname(micHelperPidFile("owned")), { recursive: true });
       writeFileSync(micHelperPidFile("owned"), String(micHelper.pid));
-      writeFileSync(micHelperSocketFile("owned"), "");
       mkdirSync(dirname(cameraHelperPidFile("owned")), { recursive: true });
       writeFileSync(cameraHelperPidFile("owned"), String(camHelper.pid));
 
       await stopDeviceInProcess("owned");
 
       expect(stopped).toBe(true);
-      expect(hasProcessExited(micHelper.pid!)).toBe(true);
-      expect(existsSync(micHelperPidFile("owned"))).toBe(false);
-      expect(existsSync(micHelperSocketFile("owned"))).toBe(false);
-      // Standalone camera record and helper survive grid shutdown so the next grid start restores it.
+      // Standalone records and their helpers survive a grid stop, so the next grid start has the
+      // feeds that the user configured.
+      expect(hasProcessExited(micHelper.pid!)).toBe(false);
+      expect(existsSync(micHelperPidFile("owned"))).toBe(true);
       expect(hasProcessExited(camHelper.pid!)).toBe(false);
       expect(existsSync(cameraHelperPidFile("owned"))).toBe(true);
       const remaining = JSON.parse(readFileSync(launch, "utf8")) as {
         capabilities: Record<string, unknown>;
       };
-      expect(Object.keys(remaining.capabilities)).toEqual(["camera"]);
+      expect(Object.keys(remaining.capabilities)).toEqual(["camera", "mic"]);
+      // launchd's environment ended with the device.
+      expect(existsSync(join(dir, "capabilities-owned.conf"))).toBe(false);
+      expect(readFileSync(join(dir, "capability-inserts-owned.json"), "utf8")).toBe("[]");
+      expect(devicesArmedHere()).not.toContain("owned");
     } finally {
       micHelper.kill("SIGKILL");
       camHelper.kill("SIGKILL");
       rmSync(micDir, { recursive: true, force: true });
       rmSync(camDir, { recursive: true, force: true });
-      rmSync(micHelperSocketFile("owned"), { force: true });
     }
   });
 });
 
-test("grid shutdown keeps session-owned camera in armedHere so preview teardown stops its helper", async () => {
+test("grid shutdown keeps session-owned mic and camera in armedHere so preview teardown stops their helpers", async () => {
   await fixture(async (dir) => {
     const micDir = mkdtempSync(join(tmpdir(), "grid-session-mic-"));
     const micBin = join(micDir, "serve-sim-mic-helper");
     symlinkSync("/bin/sh", micBin);
-    const micHelper = spawn(micBin, ["-c", "echo ready; while :; do sleep 0.1; done"], {
+    const micHelper = spawn(micBin, micHelperArgs("echo ready; while :; do sleep 0.1; done"), {
       stdio: ["ignore", "pipe", "ignore"],
     });
     const camDir = mkdtempSync(join(tmpdir(), "grid-session-cam-"));
@@ -431,24 +448,34 @@ test("grid shutdown keeps session-owned camera in armedHere so preview teardown 
       );
       mkdirSync(dirname(micHelperPidFile("owned")), { recursive: true });
       writeFileSync(micHelperPidFile("owned"), String(micHelper.pid));
-      writeFileSync(micHelperSocketFile("owned"), "");
       mkdirSync(dirname(cameraHelperPidFile("owned")), { recursive: true });
       writeFileSync(cameraHelperPidFile("owned"), String(camHelper.pid));
 
       await stopDeviceInProcess("owned");
 
-      expect(hasProcessExited(micHelper.pid!)).toBe(true);
+      // The session still owns both records, so a grid start can use them again.
+      expect(hasProcessExited(micHelper.pid!)).toBe(false);
       expect(hasProcessExited(camHelper.pid!)).toBe(false);
-      // The preview session still owns the retained camera, so teardown must still visit this device.
+      const kept = JSON.parse(readFileSync(launch, "utf8")) as {
+        sessionPids: number[];
+        capabilities: Record<string, { ownerPids: number[] }>;
+      };
+      expect(kept.sessionPids).toEqual([process.pid]);
+      expect(kept.capabilities.mic?.ownerPids).toEqual([process.pid]);
+      expect(kept.capabilities.camera?.ownerPids).toEqual([process.pid]);
+      // Teardown must still visit this device to release them.
       expect(devicesArmedHere()).toContain("owned");
 
       for (const udid of devicesArmedHere()) {
         await releaseSession(udid, process.pid, (capability) => {
           if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
+          if (capability.name === "mic") stopMicHelperDuringShutdown(udid);
         });
       }
       expect(hasProcessExited(camHelper.pid!)).toBe(true);
       expect(existsSync(cameraHelperPidFile("owned"))).toBe(false);
+      expect(hasProcessExited(micHelper.pid!)).toBe(true);
+      expect(existsSync(micHelperPidFile("owned"))).toBe(false);
       expect(existsSync(launch)).toBe(false);
       expect(devicesArmedHere()).not.toContain("owned");
     } finally {
@@ -456,7 +483,6 @@ test("grid shutdown keeps session-owned camera in armedHere so preview teardown 
       camHelper.kill("SIGKILL");
       rmSync(micDir, { recursive: true, force: true });
       rmSync(camDir, { recursive: true, force: true });
-      rmSync(micHelperSocketFile("owned"), { force: true });
     }
   });
 });

@@ -20,10 +20,13 @@ import { simMiddleware } from "../middleware";
 import { startDeviceInProcess } from "../device-lifecycle";
 import { simctl, simctlSync } from "../simctl";
 import { locateProxyDylib } from "../capabilities/network-capture/device";
+import { locateMicDylib } from "../capabilities/mic/assets";
 import { freePortAsync, useTempStateDir, withShimsAsync } from "./helpers";
 
 const UDID = "11111111-2222-3333-4444-555555555555";
-const bootInsert = [capabilityLoaderPath(), locateProxyDylib()].filter(Boolean).join(":");
+const bootInsert = [capabilityLoaderPath(), locateProxyDylib(), locateMicDylib()]
+  .filter(Boolean)
+  .join(":");
 const previous = process.env.SERVE_SIM_ADDITIONAL_DYLIBS;
 afterEach(() => {
   if (previous === undefined) delete process.env.SERVE_SIM_ADDITIONAL_DYLIBS;
@@ -52,6 +55,24 @@ describe("additional simulator dylibs", () => {
       }
     },
   );
+
+  // Apps of a cold boot with caller dylibs can keep the boot insert, so the mic image must be in it.
+  test.skipIf(!locateMicDylib())("a boot with caller dylibs inserts the mic injector", () => {
+    const state = useTempStateDir();
+    try {
+      const guard = join(state.dir, "guard.dylib");
+      writeFileSync(guard, "");
+      process.env.SERVE_SIM_ADDITIONAL_DYLIBS = guard;
+      const insert = simulatorBootEnv(UDID).SIMCTL_CHILD_DYLD_INSERT_LIBRARIES!.split(":");
+      expect(insert).toContain(locateMicDylib()!);
+      expect(insert.indexOf(capabilityLoaderPath())).toBeLessThan(
+        insert.indexOf(locateMicDylib()!),
+      );
+      expect(insert.at(-1)).toBe(guard);
+    } finally {
+      state.restore();
+    }
+  });
 
   test.each([false, true])(
     "CLI rejects missing caller dylibs without any simctl call (quiet=%s)",

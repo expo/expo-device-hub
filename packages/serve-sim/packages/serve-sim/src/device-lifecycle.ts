@@ -3,9 +3,9 @@ import { checkResidentEgressBoot } from "./egress";
 import { bootDevice, confirmDeviceBooted, shutdownDevice } from "./device";
 import { retireDeviceSession } from "./device-session";
 import { captureRuntime } from "./capabilities/network-capture";
-import { releaseCapabilitiesAfterShutdown, releaseSession } from "./capabilities/runtime/manager";
+import { retainCapabilitiesAfterShutdown, releaseSession } from "./capabilities/runtime/manager";
 import { stopCameraHelperDuringShutdown } from "./capabilities/camera";
-import { stopMicHelperDuringShutdown } from "./mic-runtime";
+import { stopMicHelperDuringShutdown } from "./capabilities/mic";
 import {
   clearServeSimState,
   gridDeviceState,
@@ -51,13 +51,9 @@ export async function stopDeviceInProcess(udid: string, ownerPid?: number): Prom
   // The grid keeps its existing capture-cleanup retry; private adoption must drain before shutdown.
   if (ownerPid === undefined) {
     await shutdownDevice(udid);
-    // Stop mic helpers on grid shutdown while preserving standalone camera records so the
-    // next grid start restores configured camera feeds.
-    await releaseCapabilitiesAfterShutdown(
-      udid,
-      (capability) => capability.name === "mic",
-      (capability) => stopCapabilityHelperDuringShutdown(udid, capability),
-    );
+    // A grid stop releases no capability record and stops no helper: the session and standalone
+    // feeds of the camera and the mic apply again at the next grid start.
+    await retainCapabilitiesAfterShutdown(udid);
   } else {
     await captureRuntime.disableForDevice(udid);
     await releaseSession(
