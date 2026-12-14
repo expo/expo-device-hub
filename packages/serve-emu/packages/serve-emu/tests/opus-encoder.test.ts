@@ -181,7 +181,7 @@ describe("OpusEncoder process", () => {
     expect(proc.kills).toEqual([]);
   });
 
-  test("refuses frames while ffmpeg holds 30 without a packet out, after its first packet", async () => {
+  test("refuses frames while ffmpeg holds 150 before its first packet, and 30 after it", async () => {
     const { spawnProcess, proc } = fakeSpawn();
     const encoder = new OpusEncoder({ onPacket: () => {}, onExit: () => {}, spawnProcess });
     proc.stdin.write = () => true; // A pipe that does not push back, as Bun's for 2.8 s.
@@ -190,11 +190,11 @@ describe("OpusEncoder process", () => {
     const packets = (count: number) => {
       for (let n = 0; n < count; n++) proc.stdout.emit("data", oggPage([Buffer.from([1])]));
     };
-    expect(write(40)).toBe(40); // While ffmpeg starts, only the pipe bounds it.
-    packets(1);
-    expect(write(5)).toBe(0);
+    expect(write(160)).toBe(150); // While ffmpeg starts, it may hold more.
+    packets(121);
+    expect(write(5)).toBe(1); // 29 held: 1 more fits.
     packets(20);
-    expect(write(20)).toBe(11); // 40 in and 21 out: 19 held, so 11 more fit.
+    expect(write(25)).toBe(20); // 10 held: 20 more fit.
     await encoder.close();
   });
 
@@ -313,8 +313,7 @@ async function encodeWithFfmpeg(
 }
 
 describe("OpusEncoder with ffmpeg", () => {
-  // Needs ffmpeg with libopus, which the Linux checks job may not have. The Android audio output
-  // EAS workflow installs it and runs this file.
+  // Needs ffmpeg with libopus; the Android audio output EAS workflow installs it and runs this.
   test.skipIf(!ffmpegHasLibopus)(
     "encodes 20 ms frames to packets that decode to the same tone",
     async () => {
