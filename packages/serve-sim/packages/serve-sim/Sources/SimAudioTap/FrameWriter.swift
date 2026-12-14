@@ -50,6 +50,7 @@ final class FrameWriter {
 
   private let ring: AudioRing
   private let inputRate: Double
+  private let resampler: Resampler?
   /// Backlog limits in ring frames, which are at the producer's rate.
   private let maxBacklog: Int
   private let keep: Int
@@ -71,13 +72,12 @@ final class FrameWriter {
   }()
   private var thread: Thread?
 
-  /// `inputRate` is the producer's rate. The tone source writes 48 kHz, the only rate
-  /// this layer accepts; the tap layer adds a resampler for other rates.
+  /// `inputRate` is the producer's rate; anything but 48 kHz goes through a resampler.
   init?(
     ring: AudioRing, inputRate: Double, fd: Int32 = 1,
     onFirstAudio: @escaping () -> Void, onClosed: @escaping () -> Void
   ) {
-    guard inputRate == OutputFormat.sampleRate else { return nil }
+    guard inputRate.isFinite, inputRate >= 8_000, inputRate <= 384_000 else { return nil }
     self.ring = ring
     self.inputRate = inputRate
     self.fd = fd
@@ -85,6 +85,12 @@ final class FrameWriter {
     self.onClosed = onClosed
     maxBacklog = min(Int(inputRate * FrameWriter.maxBacklogSeconds), ring.safeSpan)
     keep = min(Int(inputRate * FrameWriter.keepSeconds), maxBacklog)
+    if inputRate == OutputFormat.sampleRate {
+      resampler = nil
+    } else {
+      guard let made = Resampler(inputRate: inputRate) else { return nil }
+      resampler = made
+    }
   }
 
   deinit {
@@ -122,6 +128,7 @@ final class FrameWriter {
     let scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
     defer { scratch.deallocate() }
     var chunks = ChunkBuffer()
+    var resampled: [Float] = []
     var ready = false
     var lastAudio: UInt64 = 0
     // Host time that the output so far covers at real-time pace. It can be ahead of now.
@@ -149,7 +156,13 @@ final class FrameWriter {
         if result.frames == 0 && result.dropped == 0 { break }
         gotAudio = true
         guard result.frames > 0 else { continue }
-        chunks.append(scratch, frames: result.frames)
+        if let resampler {
+          resampled.removeAll(keepingCapacity: true)
+          resampler.process(scratch, frames: result.frames, appendingTo: &resampled)
+          chunks.append(resampled)
+        } else {
+          chunks.append(scratch, frames: result.frames)
+        }
         for chunk in chunks.takeChunks() {
           guard running else { return }
           if !send(chunk) { return }

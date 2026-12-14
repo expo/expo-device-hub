@@ -31,7 +31,7 @@ const MISSING_UDID = "00000000-0000-4000-8000-00000000A0D1";
 const TONE_1000 = ["--udid", MISSING_UDID, "--source", "tone", "--frequency", "1000"];
 
 describe("SimAudioTap Swift units", () => {
-  test("ring, options, events, and writer", async () => {
+  test("ring, options, events, resampler, and writer", async () => {
     const proc = Bun.spawn(["bash", RUNNER], { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -75,6 +75,16 @@ function writeUnlessFull(fd: number): boolean {
   }
 }
 
+/** Reads what a non-blocking fd has now. 0 when it is empty or closed. */
+function readNonBlocking(fd: number, buffer: Buffer): number {
+  try {
+    return readSync(fd, buffer, 0, buffer.length, null);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EAGAIN") return 0;
+    throw error;
+  }
+}
+
 describeBuilt("serve-sim-audio-tap process contract", () => {
   test.each([[[]], [["--udid", "booted"]], [["--udid", MISSING_UDID, "--source", "mic"]]])(
     "usage error %j exits 2 with a JSON error line",
@@ -108,6 +118,54 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     expect(result).toBe(2);
   }, 10_000);
 
+  test("a non-blocking stderr that is full delays an event and does not lose it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "serve-sim-audio-tap-"));
+    const fifo = join(dir, "events");
+    execFileSync("mkfifo", [fifo]);
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const filler = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+    while (writeUnlessFull(filler)) {}
+    // The helper gets the non-blocking end, so its first write returns EAGAIN.
+    const proc = Bun.spawn([AUDIO_TAP], { stdio: ["ignore", "ignore", filler] });
+    let text = "";
+    const readAll = () => {
+      const buffer = Buffer.alloc(1 << 16);
+      let count = 0;
+      while ((count = readNonBlocking(reader, buffer)) > 0)
+        text += buffer.toString("latin1", 0, count);
+    };
+    // A usage error exits in milliseconds, so a helper still alive after 1 s waits in poll().
+    await Bun.sleep(1_000);
+    const exitedEarly = proc.exitCode; // Checked after cleanup, so a failure leaks nothing.
+    readAll();
+    const result = await Promise.race([proc.exited, Bun.sleep(4_000).then(() => "hung")]);
+    readAll();
+    proc.kill("SIGKILL");
+    for (const fd of [filler, reader]) closeSync(fd);
+    unlinkSync(fifo);
+    rmdirSync(dir);
+    expect(exitedEarly).toBeNull();
+    expect(result).toBe(2);
+    expect(text).toContain('"code":"usage"');
+  }, 10_000);
+
+  // Without --no-disclaim the helper may restart itself; the arguments must survive it.
+  test.each([[[]], [["--no-disclaim"]]])(
+    "tap mode with no matching simulator exits 4 %j",
+    async (extra) => {
+      const run = startAudioTap(["--udid", MISSING_UDID, ...extra]);
+      expect(await run.finished()).toBe(4);
+      expect(run.events()).toEqual([
+        {
+          event: "error",
+          code: "device-not-found",
+          message: expect.stringContaining(MISSING_UDID),
+        },
+      ] as never);
+      expect(run.audio().length).toBe(0);
+    },
+  );
+
   test.each([["SIGTERM"], ["SIGINT"]] as const)(
     "tone mode streams 48 kHz stereo float at real-time pace and exits 0 on %s",
     async (signal) => {
@@ -136,15 +194,6 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       expect(run.events()).toEqual([{ event: "ready" }]);
     },
   );
-
-  test("tap mode is not in this build: exits 5 with tap-failed", async () => {
-    const run = startAudioTap(["--udid", MISSING_UDID]);
-    expect(await run.finished()).toBe(5);
-    expect(run.events()).toEqual([
-      expect.objectContaining({ event: "error", code: "tap-failed" }) as never,
-    ]);
-    expect(run.audio().length).toBe(0);
-  });
 
   test("tone mode defaults to 440 Hz", async () => {
     const run = startAudioTap(["--udid", MISSING_UDID, "--source", "tone"]);

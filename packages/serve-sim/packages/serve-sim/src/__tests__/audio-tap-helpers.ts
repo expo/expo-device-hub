@@ -2,6 +2,11 @@ import { existsSync } from "fs";
 import { join } from "path";
 
 export const AUDIO_TAP = join(import.meta.dir, "../../dist/simaudio/serve-sim-audio-tap");
+export const AUDIO_FIXTURE_APP = join(
+  import.meta.dir,
+  "../../dist/simaudio/ServeSimAudioFixture.app",
+);
+export const AUDIO_FIXTURE_BUNDLE_ID = "dev.expo.serve-sim.audio-fixture";
 export const SAMPLE_RATE = 48_000;
 export const CHUNK_BYTES = 3_840;
 export const BYTES_PER_SECOND = SAMPLE_RATE * 2 * 4;
@@ -10,6 +15,7 @@ export const audioTapBuilt = (): boolean => existsSync(AUDIO_TAP);
 
 export type AudioTapEvent =
   | { event: "ready" }
+  | { event: "processes"; names: string[] }
   | { event: "error"; code: string; message: string }
   /** A stderr line that was not a JSON object. It makes `toEqual` checks fail. */
   | { event: "invalid"; line: string };
