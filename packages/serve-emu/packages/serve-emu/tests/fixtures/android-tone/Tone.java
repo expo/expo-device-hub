@@ -2,10 +2,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 
-/**
- * Plays a 48 kHz stereo sine as app media audio. The e2e tests run it with app_process, so no
- * APK is installed: adb shell CLASSPATH=/data/local/tmp/serve-emu-tone.dex app_process / Tone 1000 1500
- */
+/** Plays a 48 kHz stereo sine as app media audio. Run with app_process (android-device.ts). */
 public final class Tone {
   public static void main(String[] args) throws Exception {
     int frequency = Integer.parseInt(args[0]);

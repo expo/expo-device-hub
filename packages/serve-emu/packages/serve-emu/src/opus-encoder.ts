@@ -118,8 +118,7 @@ export class OggOpusPacketReader {
       // Copy the rest, so a kept tail does not pin the whole chunk.
       this.#buffer = Buffer.from(this.#buffer.subarray(headerBytes + bodyBytes));
     }
-    // No separate bound on #buffer: the loop consumes every complete page, and one Ogg page is at
-    // most 27 + 255 + 255 * 255 bytes.
+    // #buffer needs no bound: each complete page goes, and a page is at most 27 + 255 * 256 bytes.
     return packets;
   }
 }
@@ -288,8 +287,7 @@ export function createLibopusProbe(
       signal,
       lane: "background",
     });
-    // `ffmpeg -encoders` exits 0 when it runs. Any other exit (a loader error, or a wrapper
-    // script before ffmpeg is installed) is a probe that failed to run.
+    // Any exit but 0 (a loader error, or a wrapper before ffmpeg is installed) is a failed probe.
     if (result.error || result.timedOut || result.status !== 0) return false;
     // A line such as " A....D libopus    libopus Opus (codec opus)".
     const available = /^\s*A\S*\s+libopus\s/m.test(result.stdout);
