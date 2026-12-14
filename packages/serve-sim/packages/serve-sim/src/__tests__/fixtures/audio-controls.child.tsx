@@ -427,7 +427,8 @@ test("shows playing-sound indicator while muted via AnalyserNode or stats fallba
 
   ctx.analysers[0]!.sampleAmplitude = 0.25;
   await act(async () => new Promise((r) => setTimeout(r, 180)));
-  expect(qIndicator()).not.toBeNull();
+  // A labelled image, not a live region: screen readers must not announce every sound.
+  expect(qIndicator()!.getAttribute("role")).toBe("img");
   await act(async () => qBtn()!.click());
   expect(qIndicator()).toBeNull();
 

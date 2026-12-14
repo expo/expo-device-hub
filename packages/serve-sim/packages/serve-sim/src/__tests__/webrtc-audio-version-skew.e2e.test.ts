@@ -222,16 +222,21 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
     await verifyPreview("old-serve-emu");
   }, 120_000);
 
+  let loopbackRun = 0;
   test("shipped Preact bundle handles real Chrome loopback WebRTC audio RTP end-to-end", async () => {
     const cdp = browser!.cdp;
+    const run = ++loopbackRun;
     const targetId = (await cdp.send("Target.createTarget", { url: "about:blank" }))
       .targetId as string;
     const senderSession = (await cdp.send("Target.attachToTarget", { targetId, flatten: true }))
       .sessionId as string;
     await cdp.send("Page.bringToFront");
 
-    const waitExpr = (expr: string, ms = 20_000) =>
-      pollUntil(() => cdp.evaluate<boolean>(expr), ms, 200);
+    const waitExpr = (expr: string, ms = 20_000) => {
+      // A timed-out attempt may still run during the retry: stop it at its next wait.
+      if (run !== loopbackRun) throw new Error("superseded by a retry");
+      return pollUntil(() => cdp.evaluate<boolean>(expr), ms, 200);
+    };
     // On failure, print the control's state: CI keeps only the log.
     const expectUi = async (expr: string, ms?: number) => {
       const ok = await waitExpr(expr, ms);

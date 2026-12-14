@@ -216,7 +216,7 @@ export function AudioControls({
       {playingWhileMuted && (
         <span
           data-testid="audio-playing-indicator"
-          role="status"
+          role="img"
           aria-label="Device is playing sound"
           title="Device is playing sound"
           className="serve-sim-audio-bars"
