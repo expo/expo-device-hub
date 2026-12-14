@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, HubClient, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-12-11
-**Revised:** 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
+**Revised:** 2026-12-14 (Android capture: gRPC token at boot); 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
 **Related:** LLP 0002, LLP 0007, LLP 0026
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
@@ -92,9 +92,11 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
 
 ### Android capture with gRPC streamAudio
 
-1. **One stream for each emulator.** serve-emu reads `streamAudio` on its existing authenticated gRPC connection. It does not use the `-grpc` insecure port.
-2. **Keep `-no-audio`.** Do not change the emulator start flags for audio output.
-3. **Check the EAS Linux image.** The spike ran on macOS only. The serve-emu layer must show `streamAudio` working on the EAS Linux image with `-no-audio`.
+1. **One stream for each emulator, with a token.** serve-emu reads `streamAudio` only through a gRPC endpoint that has a token. It never opens a tokenless endpoint (`adb emu grpc <port>` or the `-grpc` port) for audio.
+2. **Start emulators with a gRPC token.** Device Hub starts emulators with `-grpc-use-token`, so gRPC has a token at boot and the discovery file names it. This also removes the need for the tokenless `adb emu grpc` fallback that recording, fold, and the microphone use today [confirmed: Eric Dauenhauer, 2026-12-14].
+   - **Why:** On the EAS Linux image, emulator 37.3.10 started with Device Hub's flags had no gRPC endpoint at boot, so there was no token [observed: 2026-12-14, CI log of the "Android audio output" job]. On macOS, emulator 37 starts gRPC with a token at boot [observed: 2026-12-09, spike]. With the fallback, audio would open a tokenless control port in almost every Linux session.
+3. **Keep `-no-audio`.** Do not change the emulator audio flags for audio output.
+4. **Check the EAS Linux image.** The spike ran on macOS only. The serve-emu layer must show `streamAudio` working on the EAS Linux image with `-no-audio` and `-grpc-use-token`.
 
 ### Android audio track
 
