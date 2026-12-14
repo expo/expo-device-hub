@@ -697,10 +697,7 @@ export type AudioOutputFormat = Omit<AudioFormatRequest, "mode">;
 /** The emulator's default when `AudioFormat.samplingRate` is 0. */
 const DEFAULT_AUDIO_SAMPLING_RATE = 48_000;
 
-/**
- * The largest `streamAudio` message that serve-emu accepts. The emulator sizes a packet for
- * 30 ms; this bound leaves room for late bursts and stops a bad length from growing a buffer.
- */
+/** The largest `streamAudio` message accepted: the emulator sizes one for 30 ms of audio. */
 const MAX_AUDIO_STREAM_MESSAGE_BYTES = 256 * 1024;
 
 /** One decoded `AudioPacket` from `streamAudio`. */
@@ -711,11 +708,12 @@ export type EmulatorAudioPacket = {
   audio: Buffer;
 };
 
-function decodeAudioOutputFormat(buffer: Buffer): AudioOutputFormat {
+/** Parts of one message merge: each is parsed to its own end, and later fields win. */
+function decodeAudioOutputFormat(parts: Buffer[]): AudioOutputFormat {
   let samplingRate = 0;
   let channels = 0;
   let sampleFormat = 0;
-  for (const field of protoFields(buffer)) {
+  for (const field of parts.flatMap((part) => [...protoFields(part)])) {
     if (field.wire !== 0) continue;
     if (field.fieldNo === 1) samplingRate = Number(field.varint);
     else if (field.fieldNo === 2) channels = Number(field.varint);
@@ -748,8 +746,8 @@ export function decodeAudioPacket(buffer: Buffer): EmulatorAudioPacket {
     else if (field.fieldNo === 2 && field.wire === 0) timestampUs = field.varint;
     else if (field.fieldNo === 3 && field.wire === 2) audio = field.bytes;
   }
-  // Parts of one message merge (concatenated). An omitted format is 48 kHz, mono, unsigned 8-bit.
-  return { format: decodeAudioOutputFormat(Buffer.concat(formatParts)), timestampUs, audio };
+  // An omitted format is 48 kHz, mono, unsigned 8-bit.
+  return { format: decodeAudioOutputFormat(formatParts), timestampUs, audio };
 }
 
 /** A client-streaming `injectAudio` call. Create it with {@link EmulatorGrpcClient.injectAudio}. */
@@ -1469,18 +1467,17 @@ export class EmulatorGrpcClient {
   }
 
   /**
-   * Reads the emulator's audio output with the server-streaming `streamAudio` call, and calls
-   * `onPacket` for each packet. Resolves when the emulator ends the call with grpc-status 0 or
-   * `signal` aborts; rejects on another status or a transport error.
-   *
-   * The call has no inactivity timeout: the emulator sends nothing while the device plays
-   * nothing, for as long as that lasts.
+   * Reads the emulator's audio output and calls `onPacket` for each packet. Resolves on
+   * grpc-status 0 or an abort; rejects on another status or a transport error. The call has no
+   * inactivity timeout: the emulator sends nothing while the device plays nothing.
    */
   async streamAudio(
     format: AudioOutputFormat,
     onPacket: (packet: EmulatorAudioPacket) => void,
     signal: AbortSignal,
   ): Promise<void> {
+    // @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — audio only with a token
+    if (!this.#endpoint.token) throw new Error("streamAudio needs a gRPC endpoint with a token");
     // The delivery mode is input-only, so leave it at its default (omitted on the wire).
     const request = encodeAudioFormat({ ...format, mode: "blocking" });
     try {
