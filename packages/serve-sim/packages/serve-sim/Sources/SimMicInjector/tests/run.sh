@@ -68,6 +68,7 @@ for frames in 1024 2048; do
   check source-test late-reader-joins-live "$frames"
 done
 check source-test idle-ring-replaced
+check source-test idle-ring-replaced-same-pid
 check source-test idle-ring-kept
 check source-test zeroed-magic-is-lost
 check source-test active-stale-ring-replaced

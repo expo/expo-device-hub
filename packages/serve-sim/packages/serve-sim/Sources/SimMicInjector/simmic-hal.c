@@ -1039,16 +1039,19 @@ typedef struct {
 } StreamUsage;
 #define USAGE_HEADER ((UInt32)offsetof(StreamUsage, mStreamIsOn))
 
-// Returns 1 for a complete payload: the header and all mNumberStreams
-// entries. A list that is shorter than its count is refused, not cut: its
-// missing entries could be the ones that are on.
+// Returns 1 when the payload has its header (IOProc and stream count). A list
+// shorter than its count is read up to its last whole entry, because the HAL
+// accepts and applies such a payload the same way [observed: host HAL,
+// macOS 27.2, 2026-12-14]; refusing it would let input_on disagree with the
+// HAL until the next usage set.
 static int parse_stream_usage(const void *data, UInt32 size, Usage *out) {
   if (data == NULL || size < USAGE_HEADER) return 0;
   const char *p = data;
   UInt32 n;
   memcpy(&out->id, p + offsetof(StreamUsage, mIOProc), sizeof(out->id));
   memcpy(&n, p + offsetof(StreamUsage, mNumberStreams), sizeof(n));
-  if (n > (size - USAGE_HEADER) / 4) return 0;
+  UInt32 present = (size - USAGE_HEADER) / 4;
+  if (n > present) n = present;
   out->any = 0;
   for (UInt32 i = 0; i < n; i++) {
     UInt32 on;

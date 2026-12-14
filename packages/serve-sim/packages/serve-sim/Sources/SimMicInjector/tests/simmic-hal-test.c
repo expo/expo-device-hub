@@ -272,8 +272,12 @@ static void usage_refused(void) {
 static void usage_malformed(void) {
   IOProc fake = create_ioproc(DEV_FAKE);
   CHECK(fake.wrap->fake_streams == 1, "the output-only device has a fake input");
-  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 0) == ERR_BAD_SIZE, "a short list is a size error");
-  CHECK(input_on(fake) == 1, "a short list changes nothing");
+  // A list shorter than its count is applied up to its last whole entry, as
+  // the HAL does with it.
+  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 0) == 0, "a short list is accepted");
+  CHECK(input_on(fake) == 0, "a short list is applied from its entries");
+  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 1) == 0 && input_on(fake) == 1, "short list on again");
+  clear_resync(fake);
   AudioObjectPropertyAddress a = {SEL_STREAM_USAGE, SCOPE_INPUT, 0};
   void *id = (void *)fake.id;
   CHECK(hook_SetData(DEV_FAKE, &a, 0, NULL, sizeof(id), &id) == ERR_BAD_SIZE,
@@ -286,12 +290,12 @@ static void usage_malformed(void) {
   CHECK(input_on(fake) == 1 && resync(fake), "input on again, without old data");
   CHECK(g_set_calls == 0, "a fake input never reaches the real setter (%d)", g_set_calls);
 
-  // On a real input the HAL decides. A payload that this hook cannot read is
-  // never committed, whatever the HAL returns.
+  // On a real input the HAL decides. A short list that the HAL applies is
+  // applied here too, so input_on follows the HAL.
   IOProc real = create_ioproc(DEV_REAL);
   CHECK(set_usage(DEV_REAL, real.id, 2, 1, 0) == 0, "the real setter's result is returned");
-  CHECK(g_set_calls == 1, "a short list still goes to the real setter");
-  CHECK(input_on(real) == 1, "a short list is not committed");
+  CHECK(g_set_calls == 1, "a short list goes to the real setter");
+  CHECK(input_on(real) == 0, "a short list that the HAL applied is committed");
 }
 
 // More live IOProcs than the old 64-entry table had. Every wrapper must stay

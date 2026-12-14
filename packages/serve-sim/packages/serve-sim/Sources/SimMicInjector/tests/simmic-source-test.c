@@ -277,6 +277,22 @@ static void idle_ring_replaced(void) {
   CHECK(!g_draining && g_retired == NULL, "the old mapping is unmapped");
 }
 
+// A replacement helper can have the same PID as the old one (PID reuse, or
+// the same process opening a new ring). Only lastWriteNs then tells the two
+// rings apart; a check that compares ownerPid alone keeps the old ring.
+static void idle_ring_replaced_same_pid(void) {
+  SimMicRingHeader *old;
+  uint64_t t0 = attach_old_ring(&old);
+  atomic_store(&old->lastWriteNs, t0 - 3000ull * NSEC_PER_MSEC);
+  SimMicRingHeader *mapped = atomic_load(&g_ring);
+  CHECK(shm_unlink(g_name) == 0, "unlink the old ring");
+  SimMicRingHeader *fresh = create_shm(OLD_HELPER);
+  atomic_store(&fresh->lastWriteNs, t0 - 1000ull * NSEC_PER_MSEC);
+  tick_at(t0 + IDLE_CHECK_NS + TICK_NS);
+  CHECK(atomic_load(&g_ring) != mapped, "an idle app moves to a new ring with the same owner PID");
+  CHECK(atomic_load(&fresh->hookAppCount) == 1, "the app reports to the new ring");
+}
+
 // The identity check on a ring that was not replaced keeps the mapping.
 static void idle_ring_kept(void) {
   SimMicRingHeader *old;
@@ -353,6 +369,8 @@ int main(int argc, char **argv) {
     late_reader_joins_live(a);
   } else if (strcmp(name, "idle-ring-replaced") == 0) {
     idle_ring_replaced();
+  } else if (strcmp(name, "idle-ring-replaced-same-pid") == 0) {
+    idle_ring_replaced_same_pid();
   } else if (strcmp(name, "idle-ring-kept") == 0) {
     idle_ring_kept();
   } else if (strcmp(name, "zeroed-magic-is-lost") == 0) {
