@@ -83,6 +83,17 @@ case .tone:
   ToneSource(frequency: options.frequency, ring: ring, writer: made).start()
 
 case .tap:
+  // @ref LLP 0032#ios-capture-permission — never hang on the prompt; report and exit
+  // Armed first, before the process scan, the TCC check, and any Core Audio call,
+  // so none of them can hang the helper.
+  DispatchQueue.global().async {
+    if firstAudio.wait(timeout: .now() + permissionTimeout) == .timedOut {
+      fail(
+        .permissionRequired, .permissionRequired,
+        "no audio within 5 s: allow System Audio Recording for \(helperPath)")
+    }
+  }
+
   guard let launchdSim = findLaunchdSim(udid: options.udid) else {
     fail(.deviceNotFound, .deviceNotFound, "no booted simulator has UDID \(options.udid)")
   }
@@ -99,16 +110,6 @@ case .tap:
 
   if preflightAudioCapture() == .denied {
     fail(.permissionRequired, .permissionRequired, "macOS denied System Audio Recording for \(helperPath)")
-  }
-
-  // @ref LLP 0032#ios-capture-permission — never hang on the prompt; report and exit
-  // Armed before any Core Audio call, so a call that blocks cannot stop it.
-  DispatchQueue.global().async {
-    if firstAudio.wait(timeout: .now() + permissionTimeout) == .timedOut {
-      fail(
-        .permissionRequired, .permissionRequired,
-        "no audio within 5 s: allow System Audio Recording for \(helperPath)")
-    }
   }
 
   control.async {

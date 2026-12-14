@@ -362,6 +362,97 @@ do {
 }
 
 do {
+  // A producer with large buffers: 4,096 frames (85 ms) per write, longer than the
+  // 50 ms base stall limit. Its gaps are its period, not a stall: no silence, real-time pace.
+  var fds: [Int32] = [0, 0]
+  _ = pipe(&fds)
+  let ring = AudioRing(capacityFrames: 65_536)
+  let writer = FrameWriter(ring: ring, inputRate: 48_000, fd: fds[1], onFirstAudio: {}, onClosed: {})!
+  writer.start()
+  var received: [UInt8] = []
+  let reading = DispatchSemaphore(value: 0)
+  let reader = Thread {
+    var buffer = [UInt8](repeating: 0, count: 65_536)
+    while true {
+      let count = read(fds[0], &buffer, buffer.count)
+      if count <= 0 { break }
+      received += buffer.prefix(count)
+    }
+    reading.signal()
+  }
+  reader.start()
+  let audio = [Float](repeating: 0.5, count: 4_096 * 2)
+  let start = Date()
+  for index in 0..<15 {
+    Thread.sleep(until: start + Double(index) * 4_096 / 48_000)
+    ring.write(interleaved: audio, frames: 4_096, channels: 2)
+    writer.notify()
+  }
+  Thread.sleep(forTimeInterval: 0.02)
+  check(writer.stop(), "large-buffer writer stops")
+  let elapsed = Date().timeIntervalSince(start)
+  close(fds[1])
+  reading.wait()
+  close(fds[0])
+  let samples = received.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+  check(!samples.contains(0), "a producer with 85 ms buffers gets no silence (\(samples.filter { $0 == 0 }.count) zero samples)")
+  // Each buffer arrives whole at the start of its 85 ms, so exactly what was written comes out.
+  check(samples.count == 15 * 4_096 * 2, "a producer with 85 ms buffers gets its frames, no more (\(samples.count / 2) frames in \(elapsed) s)")
+}
+
+do {
+  // A 44.1 kHz producer through the whole writer: whole 48 kHz chunks, one "ready",
+  // the same pitch, and about 48,000 frames per second of input.
+  var fds: [Int32] = [0, 0]
+  _ = pipe(&fds)
+  let ring = AudioRing(capacityFrames: 65_536)
+  var readyCount = 0
+  let writer = FrameWriter(
+    ring: ring, inputRate: 44_100, fd: fds[1], onFirstAudio: { readyCount += 1 }, onClosed: {})
+  check(writer != nil, "writer accepts 44.1 kHz")
+  writer?.start()
+  var received: [UInt8] = []
+  let reading = DispatchSemaphore(value: 0)
+  let reader = Thread {
+    var buffer = [UInt8](repeating: 0, count: 65_536)
+    while true {
+      let count = read(fds[0], &buffer, buffer.count)
+      if count <= 0 { break }
+      received += buffer.prefix(count)
+    }
+    reading.signal()
+  }
+  reader.start()
+  var chunk = [Float](repeating: 0, count: 441 * 2)
+  var phase = 0.0
+  let start = Date()
+  for index in 0..<100 {
+    Thread.sleep(until: start + Double(index) * 0.01)
+    for frame in 0..<441 {
+      chunk[frame * 2] = Float(0.25 * sin(phase))
+      chunk[frame * 2 + 1] = chunk[frame * 2]
+      phase += 2 * .pi * 1_000 / 44_100
+    }
+    ring.write(interleaved: chunk, frames: 441, channels: 2)
+    writer?.notify()
+  }
+  // stop() does not drain the ring, so give the writer time; after the input ends it writes silence.
+  Thread.sleep(forTimeInterval: 0.3)
+  check(writer?.stop() == true, "44.1 kHz writer stops")
+  close(fds[1])
+  reading.wait()
+  close(fds[0])
+  check(received.count % OutputFormat.bytesPerChunk == 0, "44.1 kHz input comes out in whole chunks (\(received.count) bytes)")
+  check(readyCount == 1, "44.1 kHz input reports ready once")
+  let samples = received.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+  let lastSound = samples.lastIndex { $0 != 0 } ?? 0
+  let frames = lastSound / 2 + 1
+  check(abs(frames - 48_000) < 600, "1 s at 44.1 kHz comes out as about 48,000 frames before the silence (\(frames))")
+  let left = stride(from: 4_000, to: lastSound, by: 2).map { samples[$0] }
+  check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 10, "44.1 kHz input keeps the 1,000 Hz pitch")
+}
+
+do {
   let ring = AudioRing(capacityFrames: 65_536)
   for rate in [Double.nan, .infinity, 0, -48_000, 1e9] {
     check(FrameWriter(ring: ring, inputRate: rate, onFirstAudio: {}, onClosed: {}) == nil, "writer refuses rate \(rate)")

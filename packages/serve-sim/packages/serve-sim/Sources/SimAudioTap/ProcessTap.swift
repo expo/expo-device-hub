@@ -128,16 +128,20 @@ final class SimulatorTap {
     var status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, _, _ in
       let count = Int(input.pointee.mNumberBuffers)
       let buffers = (UnsafeRawPointer(input) + buffersOffset).assumingMemoryBound(to: AudioBuffer.self)
+      guard count >= 1 else {
+        onAudio()
+        return
+      }
       if format.interleaved {
         let channels = Int(max(buffers[0].mNumberChannels, 1))
-        if count >= 1, channels <= maxChannels, let data = buffers[0].mData {
+        if channels <= maxChannels, let data = buffers[0].mData {
           let frames = Int(buffers[0].mDataByteSize) / (bytes * channels)
           // Only the newest frames fit; the ring keeps no more than this anyway.
           let skip = max(0, frames - maxFrames)
           format.convert(UnsafeRawPointer(data) + skip * channels * bytes, count: (frames - skip) * channels, into: all)
           ring.write(interleaved: all, frames: frames - skip, channels: channels)
         }
-      } else if count >= 1, let leftData = buffers[0].mData {
+      } else if let leftData = buffers[0].mData {
         // One buffer per channel; a single buffer is mono.
         let rightBuffer = count >= 2 ? buffers[1] : buffers[0]
         if let rightData = rightBuffer.mData {
