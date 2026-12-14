@@ -74,6 +74,16 @@ function writeUnlessFull(fd: number): boolean {
   }
 }
 
+/** Reads what a non-blocking fd has now. 0 when it is empty or closed. */
+function readNonBlocking(fd: number, buffer: Buffer): number {
+  try {
+    return readSync(fd, buffer, 0, buffer.length, null);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EAGAIN") return 0;
+    throw error;
+  }
+}
+
 describeBuilt("serve-sim-audio-tap process contract", () => {
   test.each([[[]], [["--udid", "booted"]], [["--udid", MISSING_UDID, "--source", "mic"]]])(
     "usage error %j exits 2 with a JSON error line",
@@ -105,6 +115,34 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     unlinkSync(fifo);
     rmdirSync(dir);
     expect(result).toBe(2);
+  }, 10_000);
+
+  test("a non-blocking stderr that is full delays an event and does not lose it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "serve-sim-audio-tap-"));
+    const fifo = join(dir, "events");
+    execFileSync("mkfifo", [fifo]);
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const filler = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+    while (writeUnlessFull(filler)) {}
+    // The helper gets the non-blocking end, so its first write returns EAGAIN.
+    const proc = Bun.spawn([AUDIO_TAP], { stdio: ["ignore", "ignore", filler] });
+    let text = "";
+    const readAll = () => {
+      const buffer = Buffer.alloc(1 << 16);
+      let count = 0;
+      while ((count = readNonBlocking(reader, buffer)) > 0)
+        text += buffer.toString("latin1", 0, count);
+    };
+    await Bun.sleep(300);
+    readAll();
+    const result = await Promise.race([proc.exited, Bun.sleep(4_000).then(() => "hung")]);
+    readAll();
+    proc.kill("SIGKILL");
+    for (const fd of [filler, reader]) closeSync(fd);
+    unlinkSync(fifo);
+    rmdirSync(dir);
+    expect(result).toBe(2);
+    expect(text).toContain('"code":"usage"');
   }, 10_000);
 
   // Without --no-disclaim this also runs the self-restart, which must keep the arguments.
