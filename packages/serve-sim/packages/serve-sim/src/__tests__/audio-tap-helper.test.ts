@@ -39,6 +39,7 @@ describe("SimAudioTap Swift units", () => {
       proc.exited,
     ]);
     expect(`${stdout}${stderr}`).not.toContain("FAIL ");
+    for (const retry of stdout.match(/^retry after.*$/gm) ?? []) console.warn(retry); // For CI.
     // Both streams, so a build failure shows its reason.
     expect(`${stdout}\n${stderr}`).toContain("all passed");
     expect(code).toBe(0);
@@ -167,7 +168,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     });
     closeSync(writerFd);
     const buffer = Buffer.alloc(1 << 20);
-    // Every byte read, so the samples can be checked as well as the counts.
+    // Every byte read, so the zero runs can be checked as well as the counts.
     const stream: Buffer[] = [];
     const drain = (): number => {
       let total = 0;
