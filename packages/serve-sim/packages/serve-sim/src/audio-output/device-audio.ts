@@ -56,6 +56,11 @@ const DEFAULT_RETRY_DELAY_MS = 30_000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 10 * 60_000;
 const DEFAULT_HEALTHY_RUN_MS = 60_000;
 
+/** The helper's tap-failed exit after a host output format change (helper contract, I1). */
+function isFormatChange(failure: { code: string; message: string }): boolean {
+  return failure.code === "tap-failed" && failure.message.startsWith("the tap's format changed");
+}
+
 /** Config problems already logged. Each screenshot makes a short session, so log each once. */
 const loggedConfigProblems = new Set<string>();
 
@@ -77,6 +82,8 @@ export class DeviceAudioOutput {
   private failuresInRow = 0;
   private retryAt?: number;
   private retryTimer?: Timer;
+  /** A format-change restart happened, and no healthy run has followed it yet. */
+  private formatRestarted = false;
   /** A failure that a retry cannot fix, such as a usage error. */
   private permanentFailure = false;
   /** True while the simulator reboots: the helper's device is gone. */
@@ -257,12 +264,13 @@ export class DeviceAudioOutput {
         else if (event.event === "error" && IMMEDIATE_FAILURES.has(event.code)) {
           // The helper exits after this event. Do not offer audio until then.
           const failed = process!;
+          // Track the stop first, so a restart waits until the old helper is gone.
+          void this.trackStop(failed);
           this.handleExit({
             failure: { code: event.code as AudioTapFailureCode, message: event.message },
             exitCode: null,
             signal: null,
           });
-          void this.trackStop(failed);
         }
       },
       onExit: (exit) => {
@@ -281,6 +289,14 @@ export class DeviceAudioOutput {
     // Only a helper that nobody stopped gets here, so a clean exit still counts as a failure:
     // restarting at once could loop.
     const failure = exit.failure ?? { code: "exited", message: "helper exited by itself" };
+    if (isFormatChange(failure) && !this.formatRestarted) {
+      // The helper contract says this exit is safe to restart. Viewers keep their audio.
+      this.formatRestarted = true;
+      this.log(`[serve-sim] Audio output for ${this.udid}: ${failure.message}; restarting.`);
+      this.state = "idle";
+      this.reconcile();
+      return;
+    }
     this.failure = failure;
     this.state = "unavailable";
     this.setTargetsEnabled(false);
@@ -338,6 +354,7 @@ export class DeviceAudioOutput {
     if (since === undefined) return;
     if (this.now() - since >= (this.options.healthyRunMs ?? DEFAULT_HEALTHY_RUN_MS)) {
       this.failuresInRow = 0;
+      this.formatRestarted = false;
     }
   }
 

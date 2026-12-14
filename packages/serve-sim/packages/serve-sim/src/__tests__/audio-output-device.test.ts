@@ -277,6 +277,48 @@ describe("DeviceAudioOutput", () => {
     expect(timers.map((timer) => timer.ms)).toEqual([30_000]);
   });
 
+  test("a host format change restarts the helper at once, but only once before a healthy run", async () => {
+    const { audio, processes, timers } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    // The helper contract: exit 5 with this message is safe to restart.
+    const formatChanged = {
+      code: "tap-failed" as const,
+      message: "the tap's format changed from 48000.0 Hz to 44100.0 Hz, 32-bit",
+    };
+    processes[0]!.options.onExit({ failure: formatChanged, exitCode: 5, signal: null });
+    expect(processes).toHaveLength(2);
+    expect(main.enabled).toEqual([true]);
+    expect(timers).toEqual([]);
+    expect(audio.status().state).toBe("starting");
+    // A second change before a healthy run uses the normal backoff.
+    processes[1]!.options.onExit({ failure: formatChanged, exitCode: 5, signal: null });
+    expect(processes).toHaveLength(2);
+    expect(audio.status()).toMatchObject({ state: "unavailable", reason: "tap-failed" });
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000]);
+  });
+
+  test("a format change event restarts only after the old helper stopped", async () => {
+    const { audio, processes } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    let release = () => {};
+    processes[0]!.stopGate = new Promise<void>((resolve) => (release = resolve));
+    processes[0]!.options.onEvent?.({
+      event: "error",
+      code: "tap-failed",
+      message: "the tap's format changed from 48000.0 Hz to 44100.0 Hz, 32-bit",
+    });
+    expect(processes[0]!.stopped).toBe(true);
+    expect(processes).toHaveLength(1);
+    release();
+    await flush();
+    expect(processes).toHaveLength(2);
+    expect(audio.status().state).toBe("starting");
+  });
+
   test("leaves the capture alone when audio output is off", () => {
     const { audio, processes } = setup({ enabled: false, reason: "disabled" });
     const main = new FakeTarget();
