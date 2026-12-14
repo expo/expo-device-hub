@@ -259,7 +259,7 @@ export function useDeviceAudio(
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
   const pipelineRef = useRef<Pipeline | null>(null);
-  const toggleCountRef = useRef(0);
+  const playAttemptRef = useRef(0);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -379,65 +379,73 @@ export function useDeviceAudio(
     };
   }, [liveTrack, muted, patch, pipelineVersion]);
 
+  /**
+   * Connects `pipeline` to the speakers and starts it. If the browser refuses, shows muted
+   * again instead of a silent "unmuted"; only for this attempt, as a later one owns the state.
+   */
+  const startPlayback = useCallback(
+    (forTrack: MediaStreamTrack, pipeline: Pipeline) => {
+      const attemptId = ++playAttemptRef.current;
+      const refused = () => {
+        if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
+        silence(pipeline);
+        mutedRef.current = true;
+        patch(forTrack, { muted: true, playingSound: false });
+      };
+      const { webAudio, sink } = pipeline;
+      if (webAudio) {
+        const { ctx, gain } = webAudio;
+        if (sink) ignoreErrors(() => sink.play?.());
+        gain.gain.value = volumeRef.current;
+        if (!webAudio.audible) {
+          attempt(() => {
+            gain.connect(ctx.destination);
+            webAudio.audible = true;
+          }, refused);
+        }
+        if (!mutedRef.current) attempt(() => ctx.resume?.(), refused);
+      } else if (sink) {
+        ignoreErrors(() => (sink.volume = volumeRef.current));
+        sink.muted = false;
+        attempt(() => sink.play?.(), refused);
+      } else {
+        refused();
+      }
+    },
+    [patch],
+  );
+
   const toggleMute = useCallback(() => {
     if (!liveTrack) return;
-    const toggle = ++toggleCountRef.current;
     const nextMuted = !mutedRef.current;
     // Unmuting is a gesture: a context made now, or resumed now, may play.
     const pipeline = ensurePipeline(liveTrack, !nextMuted);
-    const { webAudio, sink } = pipeline;
-    const setMuted = (value: boolean) => {
-      mutedRef.current = value;
-      patch(liveTrack, {
-        muted: value,
-        playingSound: false,
-        volumeSupported: pipeline.volumeSupported,
-      });
-    };
-    // If the browser refuses playback, show muted again instead of a silent "unmuted". Only
-    // for this click: a later click owns the state.
-    const refused = () => {
-      if (toggleCountRef.current !== toggle || pipelineRef.current !== pipeline) return;
-      silence(pipeline);
-      setMuted(true);
-    };
-    setMuted(nextMuted);
-    if (nextMuted) {
-      silence(pipeline);
-    } else if (webAudio) {
-      const { ctx, gain } = webAudio;
-      if (sink) ignoreErrors(() => sink.play?.());
-      gain.gain.value = volumeRef.current;
-      if (!webAudio.audible) {
-        attempt(() => {
-          gain.connect(ctx.destination);
-          webAudio.audible = true;
-        }, refused);
-      }
-      if (!mutedRef.current) attempt(() => ctx.resume?.(), refused);
-    } else if (sink) {
-      ignoreErrors(() => (sink.volume = volumeRef.current));
-      sink.muted = false;
-      attempt(() => sink.play?.(), refused);
-    } else {
-      refused();
-    }
-  }, [liveTrack, ensurePipeline, patch]);
+    mutedRef.current = nextMuted;
+    patch(liveTrack, {
+      muted: nextMuted,
+      playingSound: false,
+      volumeSupported: pipeline.volumeSupported,
+    });
+    if (nextMuted) silence(pipeline);
+    else startPlayback(liveTrack, pipeline);
+  }, [liveTrack, ensurePipeline, patch, startPlayback]);
 
-  // iOS stops a running context for a call or in the background, and a browser may close one.
-  // Show muted then, so the control is true and one click plays again.
+  // @ref LLP 0032#browser-playback — after an interruption, resume without a click
+  // While unmuted, a context that stops (iOS interrupts it, or the browser suspends or closes
+  // it) plays again without a click. A closed one is replaced. Only a refusal shows muted.
   useEffect(() => {
     const pipeline = pipelineRef.current;
     const webAudio =
       liveTrack && !muted && pipeline?.track === liveTrack ? pipeline.webAudio : null;
-    if (!webAudio) return;
+    if (!liveTrack || !pipeline || !webAudio) return;
     const { ctx } = webAudio;
     const onStateChange = () => {
-      if (ctx.state !== "running" && !mutedRef.current) toggleMute();
+      if (ctx.state === "running" || mutedRef.current || pipelineRef.current !== pipeline) return;
+      startPlayback(liveTrack, ctx.state === "closed" ? ensurePipeline(liveTrack, true) : pipeline);
     };
     ctx.addEventListener?.("statechange", onStateChange);
     return () => ctx.removeEventListener?.("statechange", onStateChange);
-  }, [liveTrack, muted, pipelineVersion, toggleMute]);
+  }, [liveTrack, muted, pipelineVersion, ensurePipeline, startPlayback]);
 
   const setVolume = useCallback((next: number) => {
     const clamped = clampAudioVolume(next);

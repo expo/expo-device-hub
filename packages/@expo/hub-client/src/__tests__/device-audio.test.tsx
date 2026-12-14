@@ -366,18 +366,43 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.gain.connectedToSpeakers).toBe(true);
   });
 
-  test.each(["interrupted", "closed"])("an unmuted %s context shows muted", async (state) => {
+  // @ref LLP 0032#browser-playback — after an interruption, resume without a click
+  test.each(["interrupted", "suspended"])(
+    "an unmuted %s context resumes, still unmuted",
+    async (state) => {
+      stubPage();
+      const fake = createFakeAudio();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      await act(async () => fake.audio.setContextState(state as AudioContextState));
+      expect(fake.audio.resumeCalls).toBe(2);
+      expect(fake.audio.state).toBe("running");
+      expect(h.state.muted).toBe(false);
+      expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+    },
+  );
+
+  test("if the browser refuses to resume after an interruption, it shows muted", async () => {
     stubPage();
     const fake = createFakeAudio();
     const h = await mountAudio(fake, memoryStorage(), newTrack());
     await act(async () => h.state.toggleMute());
-    await act(async () => fake.audio.setContextState(state as AudioContextState));
+    fake.audio.failure = "rejects";
+    await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
     expect(h.state.muted).toBe(true);
-    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
-    // The next unmute plays again; a closed context is made anew.
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+  });
+
+  test("a context the browser closes while unmuted is replaced and resumed", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    const h = await mountAudio(fake, memoryStorage("0.4"), newTrack());
     await act(async () => h.state.toggleMute());
+    await act(async () => fake.audio.setContextState("closed"));
+    expect(fake.audio.contexts).toBe(2);
+    expect(fake.audio.state).toBe("running");
     expect(h.state.muted).toBe(false);
-    expect(fake.audio.contexts).toBe(state === "closed" ? 2 : 1);
+    expect(fake.audio.gain).toEqual({ value: 0.4, connectedToSpeakers: true });
   });
 
   test("Web Audio made in a refused unmute still drives the playing sign", async () => {
