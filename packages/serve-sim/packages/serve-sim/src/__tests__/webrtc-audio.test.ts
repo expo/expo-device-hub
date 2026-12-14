@@ -151,6 +151,12 @@ describe("audio stats helpers", () => {
     ).toBe(false);
     expect(
       hasActiveAudioSyncSource(
+        makePeer([{ kind: "audio", sources: [{ audioLevel: Number.NaN, timestamp: now }] }]),
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      hasActiveAudioSyncSource(
         makePeer([{ kind: "audio", sources: [{ audioLevel: 0.5, timestamp: now - 5_000 }] }]),
         now,
       ),
