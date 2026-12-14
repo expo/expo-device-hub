@@ -125,6 +125,14 @@ export class AudioTapProcess {
 
   start(): void {
     if (this.child) throw new Error("Audio tap helper already started");
+    if (this.reported) return;
+    if (this.stopRequested) {
+      // Stopped before it started: never spawn a helper that nobody would stop.
+      this.reported = true;
+      this.exited = Promise.resolve();
+      this.options.onExit({ failure: null, exitCode: null, signal: null });
+      return;
+    }
     const spawn = this.options.spawn ?? nodeSpawn;
     let child: ChildProcess;
     try {
@@ -134,6 +142,7 @@ export class AudioTapProcess {
         detached: true,
       });
     } catch (error) {
+      this.reported = true;
       this.exited = Promise.resolve();
       this.options.onExit({
         failure: { code: "spawn-failed", message: String(error) },
@@ -153,6 +162,9 @@ export class AudioTapProcess {
       resolveExited();
       this.options.onExit(exit);
     };
+    // A pipe error must not throw out of the stream. The exit still arrives.
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
     child.stdout?.on("data", (data: Buffer) => {
       this.reader.write(data);
       const chunks = this.reader.drain();

@@ -202,6 +202,44 @@ describe("AudioTapProcess", () => {
     expect((await exited).failure).toBeNull();
   });
 
+  test("a stop before start never spawns the helper", async () => {
+    const exits: AudioTapExit[] = [];
+    let spawned = 0;
+    const tap = new AudioTapProcess({
+      command: process.execPath,
+      args: [FAKE_HELPER],
+      onChunks: () => {},
+      onExit: (exit) => exits.push(exit),
+      spawn: (command, args, options) => {
+        spawned += 1;
+        return spawn(command, args, options);
+      },
+    });
+    await tap.stop();
+    tap.start();
+    await tap.stop();
+    expect(spawned).toBe(0);
+    expect(exits).toEqual([{ failure: null, exitCode: null, signal: null }]);
+  });
+
+  test("a pipe error does not throw out of the helper's stream handlers", async () => {
+    let child: ReturnType<typeof spawn> | undefined;
+    let resolveExit!: (exit: AudioTapExit) => void;
+    const exited = new Promise<AudioTapExit>((resolve) => (resolveExit = resolve));
+    const tap = new AudioTapProcess({
+      command: process.execPath,
+      args: [FAKE_HELPER, "--udid", "UDID"],
+      onChunks: () => {},
+      onExit: resolveExit,
+      spawn: (command, args, options) => (child = spawn(command, args, options)),
+    });
+    tap.start();
+    expect(() => child!.stdout!.emit("error", new Error("EPIPE"))).not.toThrow();
+    expect(() => child!.stderr!.emit("error", new Error("EPIPE"))).not.toThrow();
+    await tap.stop();
+    expect((await exited).failure).toBeNull();
+  }, 10_000);
+
   test("stops a live helper when serve-sim exits", async () => {
     const log = join(mkdtempSync(join(tmpdir(), "audio-tap-")), "log.ndjson");
     const helper = join(import.meta.dir, "../audio-output/helper.ts");

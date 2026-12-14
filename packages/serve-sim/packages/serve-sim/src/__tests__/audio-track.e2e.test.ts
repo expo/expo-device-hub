@@ -106,9 +106,10 @@ describe.skipIf(!udid)("WebRTC audio track", () => {
       const stats = await capture.webRTCSenderStats();
       expect(stats.audio).toMatchObject({ enabled: true, peers: 1, recording: true });
       // This process holds libwebrtc. Its audio device module must not run host IO.
-      expect(probe.hostAudioIo([process.pid])).toEqual([
-        { pid: process.pid, halClient: false, input: false, output: false },
-      ]);
+      // The probe itself is a HAL client: the control shows that the probe detects one.
+      const [control, serveSim] = probe.hostAudioIo(["self", process.pid]);
+      expect(control).toMatchObject({ halClient: true });
+      expect(serveSim).toEqual({ pid: process.pid, halClient: false, input: false, output: false });
     } finally {
       await viewer.close();
     }
