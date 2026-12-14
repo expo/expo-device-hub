@@ -166,11 +166,7 @@ function Harness() {
     <div style={{ position: "relative", width: 360, height: 720 }}>
       <video ref={videoRef} autoPlay muted playsInline width={360} height={720} />
       {audio.available && (
-        <div
-          data-testid="device-audio-controls"
-          data-audio-muted={String(audio.muted)}
-          data-audio-playing={String(audio.muted && audio.playingSound)}
-        >
+        <div data-testid="device-audio-controls" data-audio-muted={String(audio.muted)}>
           <button type="button" data-testid="device-audio-mute-button" onClick={audio.toggleMute}>
             {audio.muted ? "Unmute" : "Mute"}
           </button>

@@ -6,12 +6,6 @@ import {
   writeStoredAudioVolume,
 } from "./device-audio-volume";
 
-const ANALYSER_FFT_SIZE = 256;
-const SOUND_POLL_MS = 120;
-const SOUND_RMS_THRESHOLD = 0.01;
-/** Keep the "playing sound" sign this long after the last loud sample, so it does not flicker. */
-const SOUND_HOLD_MS = 350;
-
 export interface UseDeviceAudioOptions {
   /** Where the volume is remembered. Default `localStorage`; null remembers nothing. */
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
@@ -27,8 +21,6 @@ export interface DeviceAudioState {
   muted: boolean;
   /** 0 to 1. Remembered for this browser. */
   volume: number;
-  /** While muted: the device is playing sound. Always false while unmuted. */
-  playingSound: boolean;
   /** Call only from a viewer's click or key press: unmuting starts playback in that gesture. */
   toggleMute: () => void;
   setVolume: (volume: number) => void;
@@ -48,7 +40,6 @@ export type AudioElementLike = Pick<HTMLAudioElement, "muted" | "volume" | "srcO
 interface WebAudioGraph {
   ctx: AudioContextLike;
   source: AudioNode;
-  analyser: AnalyserNode;
   gain: GainNode;
   /** Whether the gain node reaches the speakers. Only while unmuted. */
   audible: boolean;
@@ -66,7 +57,6 @@ interface Pipeline {
 interface TrackState {
   track: MediaStreamTrack | null;
   muted: boolean;
-  playingSound: boolean;
   volumeSupported: boolean;
 }
 
@@ -133,15 +123,12 @@ function createWebAudio(stream: MediaStream, options: UseDeviceAudioOptions): We
   if (!ctx) return null;
   try {
     const source = ctx.createMediaStreamSource(stream);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = ANALYSER_FFT_SIZE;
     const gain = ctx.createGain();
     gain.gain.value = 0;
-    source.connect(analyser);
     source.connect(gain);
     // The gain node is connected to the speakers only while unmuted, so muted is silent
     // even if a level is set by mistake.
-    return { ctx, source, analyser, gain, audible: false };
+    return { ctx, source, gain, audible: false };
   } catch {
     ignoreErrors(() => ctx.close?.());
     return null;
@@ -191,7 +178,6 @@ function teardownPipeline(pipeline: Pipeline | null): void {
     ignoreErrors(() => {
       webAudio.gain.gain.value = 0;
       webAudio.source.disconnect();
-      webAudio.analyser.disconnect();
       webAudio.gain.disconnect();
     });
     if (webAudio.ctx.state !== "closed") ignoreErrors(() => webAudio.ctx.close?.());
@@ -205,30 +191,11 @@ function teardownPipeline(pipeline: Pipeline | null): void {
   }
 }
 
-/** Root-mean-square level of the analyser's current samples, 0 when it cannot be read. */
-function readLevel(analyser: AnalyserNode, samples: Float32Array<ArrayBuffer>) {
-  try {
-    analyser.getFloatTimeDomainData(samples);
-    let sum = 0;
-    for (const sample of samples) sum += sample * sample;
-    return Math.sqrt(sum / samples.length);
-  } catch {
-    return 0;
-  }
-}
-
 const INITIAL_TRACK_STATE: TrackState = {
   track: null,
   muted: true,
-  playingSound: false,
   volumeSupported: true,
 };
-
-/**
- * Events that let a page start audio (user activation). On a touch screen `pointerdown` does
- * not count: `pointerup`, `touchend` and `click` do.
- */
-const ACTIVATION_EVENTS = ["pointerdown", "pointerup", "touchend", "click", "keydown"] as const;
 
 // @ref LLP 0032#browser-playback — start muted, unmute in the click, remember volume only
 /**
@@ -251,7 +218,6 @@ export function useDeviceAudio(
   // State belongs to one track. A new track reads as muted in the same render it appears.
   const current = liveTrack !== null && state.track === liveTrack;
   const muted = current ? state.muted : true;
-  const playingSound = current && muted ? state.playingSound : false;
   const volumeSupported = current ? state.volumeSupported : true;
 
   const volumeRef = useRef(volume);
@@ -268,7 +234,7 @@ export function useDeviceAudio(
       setState((previous) =>
         previous.track === forTrack
           ? { ...previous, ...next }
-          : { track: forTrack, muted: true, playingSound: false, volumeSupported: true, ...next },
+          : { track: forTrack, muted: true, volumeSupported: true, ...next },
       ),
     [],
   );
@@ -300,7 +266,7 @@ export function useDeviceAudio(
     liveTrack.addEventListener("ended", onEnded, { once: true });
     const pipeline = ensurePipeline(liveTrack);
     patch(liveTrack, { volumeSupported: pipeline.volumeSupported });
-    // Start the muted element at once, so Web Audio receives samples for the "playing" sign.
+    // Start the muted element at once: Chrome gives Web Audio samples only while it plays.
     if (pipeline.webAudio && pipeline.sink) ignoreErrors(() => pipeline.sink?.play?.());
     return () => {
       liveTrack.removeEventListener("ended", onEnded);
@@ -313,72 +279,6 @@ export function useDeviceAudio(
     };
   }, [liveTrack, ensurePipeline, patch]);
 
-  // While muted, sample the level for the "device is playing sound" sign.
-  useEffect(() => {
-    const pipeline = pipelineRef.current;
-    const webAudio = liveTrack && muted && pipeline?.track === liveTrack ? pipeline.webAudio : null;
-    if (!liveTrack || !webAudio) return;
-    const { ctx, analyser } = webAudio;
-    const { sink } = pipeline!;
-    const samples = new Float32Array(new ArrayBuffer(ANALYSER_FFT_SIZE * 4));
-    let lastSoundAt = -Infinity;
-    let reported = false;
-    let disposed = false;
-
-    const report = (playing: boolean) => {
-      if (disposed || playing === reported) return;
-      reported = playing;
-      patch(liveTrack, { playingSound: playing });
-    };
-    // A browser keeps a context made without a gesture suspended, and iOS interrupts one when
-    // the page goes to the background. Any click or key press on the page may resume it: the
-    // gain node is not connected, so this makes no sound. The muted sink plays again too, in
-    // case the browser refused to start it without a gesture.
-    let resuming = false;
-    const resumeForLevel = () => {
-      if (ctx.state === "running") return stopResuming();
-      if (sink) ignoreErrors(() => sink.play?.());
-      ignoreErrors(() => ctx.resume?.());
-    };
-    const stopResuming = () => {
-      if (!resuming) return;
-      resuming = false;
-      for (const type of ACTIVATION_EVENTS) window.removeEventListener(type, resumeForLevel, true);
-    };
-    const startResuming = () => {
-      if (resuming || typeof window === "undefined") return;
-      resuming = true;
-      for (const type of ACTIVATION_EVENTS)
-        window.addEventListener(type, resumeForLevel, { capture: true, passive: true });
-    };
-    const sample = () => {
-      if (disposed) return;
-      if (ctx.state === "running") stopResuming();
-      else if (ctx.state !== "closed") startResuming();
-      if (ctx.state !== "running" || (typeof document !== "undefined" && document.hidden)) {
-        report(false);
-        return;
-      }
-      const now = Date.now();
-      if (readLevel(analyser, samples) >= SOUND_RMS_THRESHOLD) {
-        lastSoundAt = now;
-        report(true);
-      } else if (now - lastSoundAt >= SOUND_HOLD_MS) {
-        report(false);
-      }
-    };
-
-    ctx.addEventListener?.("statechange", sample);
-    const interval = setInterval(sample, SOUND_POLL_MS);
-    sample();
-    return () => {
-      disposed = true;
-      stopResuming();
-      clearInterval(interval);
-      ctx.removeEventListener?.("statechange", sample);
-    };
-  }, [liveTrack, muted, patch, pipelineVersion]);
-
   /**
    * Connects `pipeline` to the speakers and starts it. If the browser refuses, shows muted
    * again instead of a silent "unmuted"; only for this attempt, as a later one owns the state.
@@ -390,7 +290,7 @@ export function useDeviceAudio(
         if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
         silence(pipeline);
         mutedRef.current = true;
-        patch(forTrack, { muted: true, playingSound: false });
+        patch(forTrack, { muted: true });
       };
       const { webAudio, sink } = pipeline;
       if (webAudio) {
@@ -423,7 +323,6 @@ export function useDeviceAudio(
     mutedRef.current = nextMuted;
     patch(liveTrack, {
       muted: nextMuted,
-      playingSound: false,
       volumeSupported: pipeline.volumeSupported,
     });
     if (nextMuted) silence(pipeline);
@@ -462,7 +361,6 @@ export function useDeviceAudio(
     available: liveTrack !== null,
     muted,
     volume,
-    playingSound,
     toggleMute,
     setVolume,
     volumeSupported,
