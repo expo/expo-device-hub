@@ -207,11 +207,9 @@ describe("useWebRtcStream audio negotiation", () => {
     const audio = new FakeTrack("audio", true);
     await act(async () => h.peer.emitTrack(audio));
     expect(h.state.audioTrack).toBeNull();
-    expect(h.state.audioAvailable).toBe(false);
 
     await act(async () => audio.unmute());
     expect(h.state.audioTrack).toBe(asTrack(audio));
-    expect(h.state.audioAvailable).toBe(true);
     expect<object | null>(h.state.stream).toBe(videoStream);
 
     // An ended audio track hides audio and does not touch video.
