@@ -373,7 +373,15 @@ describe("EmulatorAudioCapture", () => {
   });
 
   test("drops the PCM that queued during a stall, in either order, and goes on live", async () => {
-    for (const stallMs of [600, 5_000]) {
+    // The stall's PCM can come at once, over several turns of the event loop, or not at all
+    // (the emulator stalled too).
+    for (const [stallMs, chunks] of [
+      [600, 1],
+      [5_000, 1],
+      [600, 60],
+      [2_000, 10],
+      [600, 0],
+    ]) {
       for (const tickFirst of [true, false]) {
         const { clock, streams, encoders, capture } = setup();
         capture.subscribe(() => {});
@@ -387,20 +395,23 @@ describe("EmulatorAudioCapture", () => {
         if (tickFirst) await clock.advance(1);
         const before = encoders.last.frames.length;
         const silent = capture.snapshot().silentFrames;
-        // The PCM that queued during the stall arrives at once (byte 7), then live PCM (byte 9)
-        // arrives every 20 ms for 1 s.
-        streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * (stallMs / 20)) });
+        // The PCM that queued during the stall (byte 7) comes 6 ms apart, then live PCM (byte 9)
+        // arrives every 20 ms for 1 s. At 600 ms the emulator, a little ahead of the host clock,
+        // sends one frame more: that is not old sound.
+        for (let chunk = 0; chunk < chunks; chunk++) {
+          if (chunk) await clock.advance(6);
+          streams.last.send({ audio: pcm(7, (OPUS_FRAME_BYTES * stallMs) / 20 / chunks) });
+        }
         for (let step = 0; step < 50; step++) {
-          streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES) });
+          streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES * (step === 30 ? 2 : 1)) });
           await clock.advance(20);
         }
         const sent = encoders.last.frames.slice(before).map((frame) => frame[0]);
-        // No old sound goes out, and the stream stays near the host clock: the first two live
-        // frames come in the discard window, then every live frame goes out, with no silence.
+        // No old sound goes out, and the live sound goes out with no silence. Without old PCM,
+        // capture cannot tell the first two live frames from it.
         expect(sent.filter((byte) => byte === 7 || byte === 4)).toHaveLength(0);
-        expect(sent.filter((byte) => byte === 9)).toHaveLength(48);
-        expect(sent.length).toBeLessThanOrEqual(49);
-        expect(capture.snapshot().droppedFrames).toBe(stallMs / 20 + 2);
+        expect(sent).toHaveLength(chunks ? 51 : 49);
+        expect(capture.snapshot().droppedFrames).toBe(chunks ? stallMs / 20 : 2);
         expect(capture.snapshot().silentFrames).toBe(silent);
         capture.close();
       }
@@ -422,24 +433,21 @@ describe("EmulatorAudioCapture", () => {
   test("waits longer after each failed call, up to 5 s", async () => {
     const { clock, streams, capture } = setup();
     capture.subscribe(() => {});
-    const waits: number[] = [];
-    for (let attempt = 0; attempt < 8; attempt++) {
+    const failAfter = async (openMs: number) => {
+      await clock.advance(openMs);
       const calls = streams.calls.length;
       const endedAt = clock.now();
       streams.last.end(new Error("unavailable"));
       // Let capture see the failed call at this time, then wait for the next call.
       await clock.advance(0);
       while (streams.calls.length === calls) await clock.advance(10);
-      waits.push(clock.now() - endedAt);
-    }
+      return clock.now() - endedAt;
+    };
+    const waits: number[] = [];
+    for (let attempt = 0; attempt < 8; attempt++) waits.push(await failAfter(0));
     expect(waits).toEqual([250, 500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000]);
-    // A call that stayed open (silent) longer than the longest wait was healthy.
-    await clock.advance(10_000);
-    const calls = streams.calls.length;
-    streams.last.end(new Error("unavailable"));
-    await clock.advance(0);
-    await clock.advance(250);
-    expect(streams.calls).toHaveLength(calls + 1);
+    // A silent call open shorter than the longest wait failed; one open that long was healthy.
+    expect([await failAfter(4_990), await failAfter(5_000)]).toEqual([5_000, 250]);
     capture.close();
   });
 
@@ -519,6 +527,24 @@ describe("EmulatorAudioCapture", () => {
     }
     expect(elapsed).toBeGreaterThanOrEqual(490);
     expect(elapsed).toBeLessThanOrEqual(530);
+  });
+
+  test("a write refused just before a long block does not restart a healthy encoder", async () => {
+    const { clock, streams, encoders, capture } = setup();
+    capture.subscribe(() => {});
+    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+    await clock.advance(20);
+    // The loop is busy (the tick is 45 ms late), a write is refused, then the loop blocks.
+    clock.jump(65);
+    encoders.last.accept = false;
+    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+    clock.jump(480);
+    encoders.last.accept = true;
+    streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 25) });
+    await clock.advance(100);
+    expect(encoders.instances).toHaveLength(1);
+    expect(capture.snapshot().lastError).toBeNull();
+    capture.close();
   });
 
   test("restarts a stuck encoder in time when every timer runs late", async () => {
@@ -689,8 +715,9 @@ describe("EmulatorAudioCapture", () => {
     const { clock, streams, encoders, capture } = setup();
     capture.subscribe(() => {});
     await clock.advance(20);
+    // ffmpeg sticks 200 ms before the event loop blocks.
     encoders.last.accept = false;
-    await clock.advance(20);
+    await clock.advance(220);
     clock.jump(520);
     streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES * 26) });
     // ffmpeg stays stuck while the emulator keeps sending 10 ms packets.
@@ -703,9 +730,9 @@ describe("EmulatorAudioCapture", () => {
     expect(capture.snapshot().lastError).toBe(
       "Opus encoder: ffmpeg did not read its input for 500 ms",
     );
-    // About 500 ms of running time after the block, not at once and not much later.
-    expect(elapsed).toBeGreaterThanOrEqual(480);
-    expect(elapsed).toBeLessThanOrEqual(560);
+    // About 500 ms of running time in all (300 ms after the block), not at once or much later.
+    expect(elapsed).toBeGreaterThanOrEqual(280);
+    expect(elapsed).toBeLessThanOrEqual(360);
   });
 
   test("an empty packet does not keep capture out of its idle state", async () => {

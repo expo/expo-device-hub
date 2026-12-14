@@ -39,8 +39,6 @@ const MAX_DRIFT_FRAMES = 400 / OPUS_FRAME_MS;
  * one because the tick that sees it can come up to one frame later.
  */
 const MAX_IDLE_FILL_FRAMES = Math.ceil(IDLE_AFTER_MS / OPUS_FRAME_MS) + 1;
-/** After a longer stall of the event loop, restart the clock instead of catching up. */
-const MAX_CATCH_UP_FRAMES = 50;
 /**
  * A tick this late means the event loop was blocked. A late timer can run before the I/O that
  * waited during the block, so the tick first waits one turn of the loop: PCM and ffmpeg's
@@ -49,12 +47,6 @@ const MAX_CATCH_UP_FRAMES = 50;
 const TICK_LATE_MS = OPUS_FRAME_MS / 2;
 /** A tick this late is an event-loop block, not timer jitter on a loaded host. */
 const BLOCK_MS = 100;
-/**
- * After a stall (a block longer than MAX_DRIFT_FRAMES), PCM that comes in this soon is the
- * emulator's sound from during the stall. It is old, so capture drops it and continues with live
- * sound. Encoding it would keep the stream up to MAX_DRIFT_FRAMES ahead of the host clock.
- */
-const STALL_DISCARD_MS = 2 * OPUS_FRAME_MS;
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 5_000;
 const ENCODER_RESTART_MS = 1_000;
@@ -195,7 +187,8 @@ export class EmulatorAudioCapture {
   #tickTimer: unknown = null;
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
-  #discardPcmUntilMs = Number.NEGATIVE_INFINITY;
+  /** After a stall: when it was seen, the PCM since then, and its PCM left to drop, in ms. */
+  #stall: { atMs: number; pcmMs: number; dropMs: number } | null = null;
   /** The end of the last event-loop block that was counted. */
   #blockCountedUntilMs = Number.NEGATIVE_INFINITY;
   /** True while a late tick waits one turn of the event loop. */
@@ -252,7 +245,7 @@ export class EmulatorAudioCapture {
       listeners: this.#listeners.size,
       packetsEncoded: this.#packetsEncoded,
       silentFrames: this.#silentFrames,
-      droppedFrames: this.#droppedFrames,
+      droppedFrames: Math.floor(this.#droppedFrames),
       encoderDroppedFrames: this.#encoderDroppedFrames,
       streamRestarts: this.#streamRestarts,
       encoderRestarts: this.#encoderRestarts,
@@ -269,7 +262,7 @@ export class EmulatorAudioCapture {
     this.#lastPcmAtMs = Number.NEGATIVE_INFINITY;
     this.#idle = true;
     this.#tickYielded = false;
-    this.#discardPcmUntilMs = Number.NEGATIVE_INFINITY;
+    this.#stall = null;
     this.#blockCountedUntilMs = Number.NEGATIVE_INFINITY;
     this.#startEncoder();
     this.#scheduleTick();
@@ -391,33 +384,47 @@ export class EmulatorAudioCapture {
   }
 
   /**
-   * After a stall (for example, the host slept), skips the lost time instead of catching up.
-   * Both the tick and arriving PCM check, so the result does not depend on which runs first.
-   */
-  #skipStall(now: number): void {
-    if (this.#clockFrames(now) - this.#frames > MAX_CATCH_UP_FRAMES) this.#skipLostTime(now);
-  }
-
-  #skipLostTime(now: number): void {
-    this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
-    this.#queue.clear();
-    this.#discardPcmUntilMs = now + STALL_DISCARD_MS;
-  }
-
-  /**
    * Counts an event-loop block that just ended once: the late tick or the PCM that waited sees it
-   * first. ffmpeg could not get its `drain` to us during the block, so an encoder block that
-   * began before it does not count that time. A block longer than the drift bound is a stall.
+   * first, so the result does not depend on which runs first. ffmpeg could not get its `drain`
+   * to us during the block, so an encoder block does not count the time that both overlap.
+   * After a stall (a block longer than the drift bound; for example, the host slept), capture
+   * skips the lost time instead of catching up, and drops the emulator's sound from during it.
    */
   #noteBlock(now: number): void {
     const blockStart = Math.max(this.#nextTickAtMs, this.#blockCountedUntilMs);
     const blockMs = now - blockStart;
     if (blockMs < BLOCK_MS) return;
     this.#blockCountedUntilMs = now;
-    if (this.#encoderBlockedSinceMs !== null && this.#encoderBlockedSinceMs <= blockStart) {
-      this.#encoderBlockedSinceMs += blockMs;
+    const blockedSince = this.#encoderBlockedSinceMs;
+    if (blockedSince !== null) {
+      this.#encoderBlockedSinceMs = blockedSince + now - Math.max(blockStart, blockedSince);
     }
-    if (blockMs > MAX_DRIFT_FRAMES * OPUS_FRAME_MS) this.#skipLostTime(now);
+    if (blockMs <= MAX_DRIFT_FRAMES * OPUS_FRAME_MS) return;
+    this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
+    this.#queue.clear();
+    // The last PCM before the block can be up to one frame older than the block's start.
+    this.#stall = { atMs: now, pcmMs: 0, dropMs: blockMs + OPUS_FRAME_MS };
+  }
+
+  /**
+   * True for PCM from during a stall, until the stall's length of it is dropped: it comes in
+   * faster than the host clock. Encoding it would send old sound and keep the stream up to
+   * MAX_DRIFT_FRAMES ahead of the host clock. In the first two frames the rate cannot tell it from
+   * live PCM, so capture drops both. If the emulator stalled too, PCM then comes in at the host
+   * clock's rate (at most one 10 ms packet early), and capture drops no more.
+   */
+  #fromStall(now: number, audioMs: number): boolean {
+    const stall = this.#stall;
+    if (!stall) return false;
+    stall.pcmMs += audioMs;
+    const elapsed = now - stall.atMs;
+    const live = elapsed >= 2 * OPUS_FRAME_MS && stall.pcmMs <= elapsed + OPUS_FRAME_MS;
+    if (stall.dropMs > 0 && !live) {
+      stall.dropMs -= audioMs;
+      return true;
+    }
+    this.#stall = null;
+    return false;
   }
 
   #receivePcm(audio: Buffer): void {
@@ -426,11 +433,11 @@ export class EmulatorAudioCapture {
     const abort = this.#abort;
     const now = this.#clock.now();
     this.#noteBlock(now);
-    this.#skipStall(now);
     this.#lastPcmAtMs = now;
     this.#idle = false;
-    if (now < this.#discardPcmUntilMs) {
-      this.#droppedFrames += Math.ceil(audio.length / OPUS_FRAME_BYTES);
+    const frames = audio.length / OPUS_FRAME_BYTES;
+    if (this.#fromStall(now, frames * OPUS_FRAME_MS)) {
+      this.#droppedFrames += frames; // Can be a part of a frame: the snapshot counts whole ones.
       return;
     }
     this.#queue.push(audio);
@@ -465,7 +472,6 @@ export class EmulatorAudioCapture {
       return;
     }
     this.#tickYielded = false;
-    this.#skipStall(now);
     let behind = this.#clockFrames(now) - this.#frames;
     if (now - this.#lastPcmAtMs >= IDLE_AFTER_MS) {
       if (!this.#idle) {
