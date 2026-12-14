@@ -9,10 +9,12 @@ const requireFromHub = createRequire(new URL("../../../package.json", import.met
 /**
  * Real-server integration test against the serve-emu `WebRtcPublisher` of this checkout, with
  * `node-datachannel`. Offering `video` then `audio` (both `recvonly`) negotiates video and
- * delivers video RTP, and `answerAcceptsAudio` stays false: this serve-emu answers audio
- * `sendonly` without `a=ssrc:`. The `inactive` answer is covered only by the
- * `webrtc-audio-negotiation` unit tests, with a written SDP. The test lives in the Hub package
- * because Hub depends on `node-datachannel` and runs serve-emu's middleware.
+ * delivers video RTP, and `answerAcceptsAudio` stays false, because this publisher has no audio
+ * source. Before the serve-emu audio layers, it answers audio `sendonly` without `a=ssrc:`; a
+ * reviewer ran it against the audio layer's source, where it answers `inactive` and still
+ * passes. The frozen old answers in the `webrtc-audio-negotiation` unit tests keep both cases
+ * covered after the server layers merge. The test lives in the Hub package because Hub depends
+ * on `node-datachannel` and runs serve-emu's middleware.
  *
  * @ref LLP 0032#negotiation — extra recvonly audio m-line preserves video and hides audio UI when server sends no audio
  */
