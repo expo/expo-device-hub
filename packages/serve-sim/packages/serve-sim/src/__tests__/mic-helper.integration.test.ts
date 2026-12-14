@@ -381,6 +381,7 @@ interface HelperReply {
   protocol?: number;
   helperRevision?: number;
   helperInstance?: string;
+  pid?: number;
   streamSelection?: string;
   initialError?: string;
   playbackError?: string;
@@ -634,6 +635,18 @@ async function stopHelper(helper: SpawnedHelper | null, signal: NodeJS.Signals =
   }
 }
 
+let userTempDir: string | undefined;
+
+// The helper's owner lock: "<user temp dir>serve-sim-mic<name, other than [A-Za-z0-9.-] as _>.lock".
+function ownerLockPath(shmName: string): string {
+  if (userTempDir === undefined) {
+    userTempDir = spawnSync("getconf", ["DARWIN_USER_TEMP_DIR"], {
+      encoding: "utf8",
+    }).stdout.trim();
+  }
+  return `${userTempDir}serve-sim-mic${shmName.replace(/[^A-Za-z0-9.-]/g, "_")}.lock`;
+}
+
 async function removeHelperFiles(shmName: string, socketPath: string): Promise<void> {
   try {
     const sys = await loadFfi();
@@ -641,6 +654,10 @@ async function removeHelperFiles(shmName: string, socketPath: string): Promise<v
   } catch {}
   try {
     rmSync(socketPath, { force: true });
+  } catch {}
+  // Each test ring has its own name, so its lock file would stay in the user temp dir.
+  try {
+    rmSync(ownerLockPath(shmName), { force: true });
   } catch {}
 }
 
@@ -677,6 +694,7 @@ describeIf("SimMicHelper integration", () => {
   let emptyWavPath = "";
   let longTone440Path = "";
   let corruptAacPath = "";
+  let truncatedFlacPath = "";
   let helper: ChildProcess | null = null;
   let helperStderr = "";
 
@@ -745,6 +763,22 @@ describeIf("SimMicHelper integration", () => {
     const damageEnd = damageStart + Math.floor(aac.length / 6);
     for (let i = damageStart; i < damageEnd; i++) aac[i] = (i * 131 + 7) & 0xff;
     writeFileSync(corruptAacPath, aac);
+    // A FLAC file cut to half its bytes: the decoder reports the end of the file (not an
+    // error) well before the length in its header.
+    truncatedFlacPath = join(tempDir, "cut-half.flac");
+    const flac = spawnSync(
+      "afconvert",
+      ["-f", "flac", "-d", "flac", longTone440Path, truncatedFlacPath],
+      {
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    if (flac.status !== 0) {
+      throw new Error(`afconvert failed: ${flac.stderr}`);
+    }
+    const flacBytes = readFileSync(truncatedFlacPath);
+    writeFileSync(truncatedFlacPath, flacBytes.subarray(0, Math.floor(flacBytes.length / 2)));
     writeSineWav(emptyWavPath, {
       sampleRate: 48000,
       channels: 1,
@@ -846,6 +880,8 @@ describeIf("SimMicHelper integration", () => {
     expect(initial.connected).toBe(false);
     expect(initial.loop).toBe(false);
     expect(initial.writeFrame).toBe(0);
+    // The PID lets a client tell its own spawned helper from another owner on the socket.
+    expect(initial.pid).toBe(helper?.pid);
     expect(initial.hookHealth).toEqual({
       flags: 0,
       initialized: false,
@@ -1168,21 +1204,20 @@ describeIf("SimMicHelper integration", () => {
       expect(tinyPlay.ok).toBe(true);
       expect(await waitFor(() => readHeader(handle.buffer).active === 0, 2000)).toBe(true);
 
+      // startFrame is removed about 300 ms after the clip start (inside the EOF hold), so the
+      // clip is found from the write position before the switch.
       const hTiny = readHeader(handle.buffer);
-      expect(hTiny.startFrame).toBe(wBeforeTiny);
-      const tinyTotal = Number(hTiny.writeFrame - hTiny.startFrame);
+      expect(hTiny.startFrame).toBe(SIMMIC_NO_START_FRAME);
+      const tinyStart = wBeforeTiny;
+      const tinyTotal = Number(hTiny.writeFrame - tinyStart);
       expect(tinyTotal).toBe(1440 + SIMMIC_EOF_PAD_FRAMES);
       // Verify the 40 ms priming cushion + 512-frame callback lookahead (2434 frames) is satisfied.
       expect(tinyTotal).toBeGreaterThanOrEqual(1920 + 514);
-      const tinyPcm = readRingFrames(handle.buffer, hTiny.startFrame, 1440);
+      const tinyPcm = readRingFrames(handle.buffer, tinyStart, 1440);
       const tinyHz = estimateFreqHz(tinyPcm, 1440);
       expect(tinyHz).toBeGreaterThan(940);
       expect(tinyHz).toBeLessThan(1060);
-      const tinyPad = readRingFrames(
-        handle.buffer,
-        hTiny.startFrame + 1440n,
-        SIMMIC_EOF_PAD_FRAMES,
-      );
+      const tinyPad = readRingFrames(handle.buffer, tinyStart + 1440n, SIMMIC_EOF_PAD_FRAMES);
       for (let i = 0; i < tinyPad.length; i++) {
         expect(tinyPad[i]).toBe(0);
       }
@@ -1952,6 +1987,34 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
+  test("a looping file that is cut stops with an error instead of repeating its first part", async () => {
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const switched = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: truncatedFlacPath,
+        loop: true,
+      });
+      expect(switched.ok).toBe(true);
+      const played = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(played.ok).toBe(true);
+      // About 0.75 s of the 1.5 s file is left. A helper that rewinds at the early end never
+      // stops.
+      expect(await waitFor(() => readHeader(handle.buffer).active === 0, 3000)).toBe(true);
+      const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(status.playbackState).toBe("ended");
+      expect(status.playbackError).toContain("cut-half.flac");
+      expect(status.playbackError).toContain("ends before its stated length");
+      expect(status.playbackError).not.toContain(tempDir);
+    } finally {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  });
+
   test("a non-looping clip keeps active for the EOF hold, and its unpaced frames stay inside the reader's window", async () => {
     const handle = await openExistingShm(SHM_NAME, true);
     expect(handle).not.toBeNull();
@@ -1979,11 +2042,18 @@ describeIf("SimMicHelper integration", () => {
 
         let endedAtMs = 0;
         let padDoneAtMs = 0;
+        let clipStart: bigint | null = null;
+        let clearedAtMs = 0;
         const total = clipFrames + SIMMIC_EOF_PAD_FRAMES;
         while (performance.now() - sentAt < 2000) {
           const h = readHeader(handle.buffer);
           const elapsedMs = performance.now() - sentAt;
-          const sinceStart = Number(h.writeFrame - h.startFrame);
+          if (h.startFrame !== SIMMIC_NO_START_FRAME) {
+            clipStart ??= h.startFrame;
+          } else if (clipStart !== null && clearedAtMs === 0) {
+            clearedAtMs = elapsedMs;
+          }
+          const sinceStart = clipStart === null ? 0 : Number(h.writeFrame - clipStart);
           // `elapsedMs` is from before the request, so it is not less than the time since
           // startFrame was published.
           expect(sinceStart).toBeLessThanOrEqual(
@@ -2002,9 +2072,15 @@ describeIf("SimMicHelper integration", () => {
         // callbacks. It must end before the reader's 500 ms stale limit.
         expect(endedAtMs - padDoneAtMs).toBeGreaterThan(330);
         expect(endedAtMs - padDoneAtMs).toBeLessThan(500);
+        // startFrame goes away 300 ms after the clip start, before the hold ends, so a reader
+        // that arrives after the clip ended gets silence and not a cut replay of the clip.
+        expect(clipStart).not.toBeNull();
+        expect(clearedAtMs).toBeGreaterThanOrEqual(295);
+        expect(clearedAtMs).toBeLessThan(endedAtMs);
         const h = readHeader(handle.buffer);
-        expect(Number(h.writeFrame - h.startFrame)).toBe(total);
-        const pcm = readRingFrames(handle.buffer, h.startFrame, clipFrames);
+        expect(h.startFrame).toBe(SIMMIC_NO_START_FRAME);
+        expect(Number(h.writeFrame - (clipStart as bigint))).toBe(total);
+        const pcm = readRingFrames(handle.buffer, clipStart as bigint, clipFrames);
         for (let i = 0; i < clipFrames; i++) expect(pcm[i * 2]).toBe(RAMP_FIRST_SAMPLE + i);
       }
     } finally {
@@ -2613,17 +2689,18 @@ describeIf("SimMicHelper request order and switch deadline (test build)", () => 
       expect(played.ok).toBe(true);
       expect(played.playbackState).toBe("playing");
       expect(played.connected).toBe(true);
+      // The play reply comes after the first publish, so startFrame is set. It is removed
+      // later in the EOF hold, so keep it here.
+      const clipStart = readHeader(handle.buffer).startFrame;
+      expect(clipStart).not.toBe(SIMMIC_NO_START_FRAME);
       // Neither request waited for the stalled worker.
       expect(performance.now() - requestStart).toBeLessThan(700);
 
       const clipFrames = 0.3 * SIMMIC_SAMPLE_RATE;
       expect(await waitFor(() => readHeader(handle.buffer).active === 0, 2000)).toBe(true);
       const ended = readHeader(handle.buffer);
-      expect(Number(ended.writeFrame - ended.startFrame)).toBe(clipFrames + SIMMIC_EOF_PAD_FRAMES);
-      const hz = estimateFreqHz(
-        readRingFrames(handle.buffer, ended.startFrame, clipFrames),
-        clipFrames,
-      );
+      expect(Number(ended.writeFrame - clipStart)).toBe(clipFrames + SIMMIC_EOF_PAD_FRAMES);
+      const hz = estimateFreqHz(readRingFrames(handle.buffer, clipStart, clipFrames), clipFrames);
       expect(hz).toBeGreaterThan(950);
       expect(hz).toBeLessThan(1050);
 
