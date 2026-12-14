@@ -8,13 +8,15 @@ private func address(_ selector: AudioObjectPropertySelector) -> AudioObjectProp
     mElement: kAudioObjectPropertyElementMain)
 }
 
-private func readArray<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ zero: T) -> [T] {
+/// Nil when a read fails, so a caller can tell a failure from an empty list.
+private func readArray<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ zero: T) -> [T]? {
   var where_ = address(selector)
   var size: UInt32 = 0
-  guard AudioObjectGetPropertyDataSize(object, &where_, 0, nil, &size) == noErr, size > 0 else { return [] }
+  guard AudioObjectGetPropertyDataSize(object, &where_, 0, nil, &size) == noErr else { return nil }
   var values = [T](repeating: zero, count: Int(size) / MemoryLayout<T>.stride)
   size = UInt32(values.count * MemoryLayout<T>.stride)  // Never more bytes than `values` holds.
-  guard size > 0, AudioObjectGetPropertyData(object, &where_, 0, nil, &size, &values) == noErr else { return [] }
+  if size == 0 { return [] }
+  guard AudioObjectGetPropertyData(object, &where_, 0, nil, &size, &values) == noErr else { return nil }
   return Array(values.prefix(Int(size) / MemoryLayout<T>.stride))
 }
 
@@ -73,9 +75,9 @@ final class SimulatorTap {
   }
 
   /// The HAL process objects whose PID descends from this simulator's launchd_sim,
-  /// with their process names.
-  private func simulatorProcesses() -> [(id: AudioObjectID, name: String)] {
-    readArray(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList, AudioObjectID(0))
+  /// with their process names. Nil when the HAL list cannot be read.
+  private func simulatorProcesses() -> [(id: AudioObjectID, name: String)]? {
+    readArray(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList, AudioObjectID(0))?
       .compactMap { object in
         guard let pid = readValue(object, kAudioProcessPropertyPID, pid_t(0)), pid > 0,
           HostProcesses.descends(pid, from: launchdSim)
@@ -88,7 +90,7 @@ final class SimulatorTap {
 
   /// Creates the tap and the aggregate device. Call on `queue`.
   func create() throws {
-    let processes = simulatorProcesses()
+    let processes = simulatorProcesses() ?? []  // The 250 ms refresh fills it in.
     tapped = processes.map(\.id)
     description.processes = tapped
     var status = AudioHardwareCreateProcessTap(description, &tapID)
@@ -235,7 +237,8 @@ final class SimulatorTap {
       onFailure(.failure, .tapFailed, "the aggregate device's rate changed from \(sampleRate) Hz to \(rate) Hz")
       return
     }
-    let processes = simulatorProcesses()
+    // A failed read is not an empty list: keep the current one, and try again next time.
+    guard let processes = simulatorProcesses() else { return }
     let ids = processes.map(\.id)
     guard Set(ids) != Set(tapped) else { return }
     description.processes = ids
