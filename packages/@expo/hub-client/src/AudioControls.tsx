@@ -11,18 +11,32 @@ export interface AudioControlsProps {
   placement?: "overlay" | "below-frame";
 }
 
-// These are the CSS variables of `@expo/hub-components/theme.css`, which this package cannot
-// import. The fallbacks are system colors, for a page without that theme.
+// A deliberate exception to the style guide (packages/expo-device-hub/AGENTS.md): the website
+// renders this component through `DeviceScreen` without `@expo/hub-components`, so it cannot use
+// `IconButton`, `tone`, `layer` or `opacity`. It reads the same CSS variables, with system-color
+// fallbacks for a page without that theme, and keeps the token values it needs here.
+const TOKENS = {
+  radiusFull: "var(--expo-radius-full, 9999px)",
+  /** `tone.info` */
+  info: {
+    icon: "var(--expo-theme-icon-info, Highlight)",
+    border: "var(--expo-theme-border-info, Highlight)",
+  },
+  /** Above the screen's own layers: `layer.screenOverlay` is 2. */
+  layerAboveScreen: 3,
+  /** `opacity.disabled` */
+  disabledOpacity: 0.5,
+};
+
 const CONTAINER_STYLE: CSSProperties = {
   position: "absolute",
-  // Above the screen's own layers (`layer.screenOverlay` of hub-components is 2).
-  zIndex: 3,
+  zIndex: TOKENS.layerAboveScreen,
   display: "flex",
   alignItems: "center",
   gap: 6,
   boxSizing: "border-box",
   padding: "0 10px 0 2px",
-  borderRadius: "var(--expo-radius-full, 9999px)",
+  borderRadius: TOKENS.radiusFull,
   backgroundColor: "var(--expo-theme-background-element, Canvas)",
   // Longhands: React would clear a borderColor set next to a `border` shorthand badly.
   borderWidth: 1,
@@ -53,7 +67,7 @@ const MUTE_BUTTON_STYLE = {
   height: 24,
   padding: 0,
   border: "none",
-  borderRadius: "var(--expo-radius-full, 9999px)",
+  borderRadius: TOKENS.radiusFull,
   color: "var(--expo-theme-icon-default, CanvasText)",
   cursor: "pointer",
   flexShrink: 0,
@@ -67,8 +81,8 @@ const PLAYING_DOT_STYLE: CSSProperties = {
   right: 1,
   width: 6,
   height: 6,
-  borderRadius: "var(--expo-radius-full, 9999px)",
-  backgroundColor: "var(--expo-theme-icon-info, Highlight)",
+  borderRadius: TOKENS.radiusFull,
+  backgroundColor: TOKENS.info.icon,
   pointerEvents: "none",
 };
 
@@ -77,14 +91,13 @@ const SLIDER_STYLE: CSSProperties = {
   height: 16,
   margin: 0,
   cursor: "pointer",
-  accentColor: "var(--expo-theme-icon-info, Highlight)",
+  accentColor: TOKENS.info.icon,
 };
 
-// `opacity.disabled` of @expo/hub-components, which this package cannot import.
 const DISABLED_SLIDER_STYLE: CSSProperties = {
   ...SLIDER_STYLE,
   cursor: "not-allowed",
-  opacity: 0.5,
+  opacity: TOKENS.disabledOpacity,
 };
 
 // The controls sit inside device views that turn pointer, key, wheel and paste events into
@@ -155,7 +168,7 @@ export function AudioControls({ audio, placement = "overlay" }: AudioControlsPro
       style={{
         ...CONTAINER_STYLE,
         ...PLACEMENT_STYLE[placement],
-        ...(signalSound ? { borderColor: "var(--expo-theme-border-info, Highlight)" } : {}),
+        ...(signalSound ? { borderColor: TOKENS.info.border } : {}),
       }}
       {...ISOLATE_EVENTS}
     >
@@ -165,11 +178,7 @@ export function AudioControls({ audio, placement = "overlay" }: AudioControlsPro
         aria-label={label}
         title={label}
         data-testid="device-audio-mute-button"
-        style={
-          signalSound
-            ? { ...MUTE_BUTTON_STYLE, color: "var(--expo-theme-icon-info, Highlight)" }
-            : MUTE_BUTTON_STYLE
-        }
+        style={signalSound ? { ...MUTE_BUTTON_STYLE, color: TOKENS.info.icon } : MUTE_BUTTON_STYLE}
         onClick={toggleMute}
       >
         <SpeakerIcon silent={muted || volume === 0} volume={volume} />

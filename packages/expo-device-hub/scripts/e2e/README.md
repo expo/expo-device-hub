@@ -103,6 +103,9 @@ serve-sim (`HUB_E2E_UDID`) and/or a real serve-emu (`HUB_E2E_EMULATOR_SERIAL`) f
 this checkout. The browser always offers a recvonly audio m-line. A server that sends
 no audio must still deliver video, and the browser must never report a device audio
 track. Set one or both variables to devices you booted; the suite never boots one.
+It fails on purpose once the servers of this checkout send audio: then run it against a
+build from before the audio layers. It stops serve-sim with `serve-sim --kill`, never
+with SIGKILL.
 
 ```sh
 HUB_E2E_UDID=<owned-booted-udid> HUB_E2E_EMULATOR_SERIAL=<owned-emulator-serial> \
@@ -118,8 +121,9 @@ source with `bun`.
 `AudioControls` in headless Chrome with the autoplay rule that needs a user gesture. A sender
 tab on another origin stands in for a server that sends a tone and video. Real mouse clicks
 check that the controls start muted with no path to the speakers, show the "playing sound"
-sign, unmute in the click, remember the volume but not the unmute, send no touch to the
-device, and stay hidden when the answer accepts audio but no audio arrives. It needs Chrome
+sign, unmute in the click, play again without a click when the browser suspends or closes
+the audio context, remember the volume but not the unmute, send no touch to the device, and
+stay hidden when the answer accepts audio but no audio arrives. It needs Chrome
 and no device.
 
 ```sh

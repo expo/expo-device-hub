@@ -4,6 +4,7 @@ import { type DeviceModelScreenProps } from "@expo/hub-client/models";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { PhoneFrame } from "../dashboard/PhoneFrame";
+import { layer } from "../theme/tokens";
 import { type Device } from "../dashboard/data";
 import { createGlobalStubs } from "./test-globals";
 
@@ -106,7 +107,10 @@ test("PhoneFrame shows one control below the frame and keeps unmute across 2D an
 test("PhoneFrame puts the control in the screen corner on a phone-sized page", async () => {
   stubPage(400);
   await render(client, "2d");
-  expect(byId("device-audio-controls")[0]!.props["data-audio-placement"]).toBe("overlay");
+  const controls = byId("device-audio-controls")[0]!;
+  expect(controls.props["data-audio-placement"]).toBe("overlay");
+  // AudioControls cannot import `layer`, so it copies the value: keep it above the screen.
+  expect(controls.props.style.zIndex).toBeGreaterThan(layer.screenOverlay);
 });
 
 test("PhoneFrame shows no control for MJPEG, H.264, or an idle client", async () => {

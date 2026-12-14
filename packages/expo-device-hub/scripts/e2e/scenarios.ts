@@ -1,4 +1,4 @@
-import { answerAcceptsAudio } from "@expo/hub-client";
+import { answerAcceptsAudio } from "../../../@expo/hub-client/src/webrtc-audio";
 
 import type { InputMode, WireEvent } from "./proxy";
 
@@ -262,11 +262,18 @@ export async function runScenarios(mountDashboard: () => void, bootstrapKey = ""
       const audioAt = offer.indexOf("m=audio");
       assert(videoAt >= 0 && audioAt > videoAt, "WebRTC offer places m=video before m=audio");
       assert(video()?.muted === true, "Video element stays muted");
-      if (!answerAcceptsAudio(peer.remoteDescription?.sdp)) {
-        assert(
-          document.querySelector('[data-testid="device-audio-controls"]') === null,
-          "No audio control while serve-sim sends no audio",
+      const audioControls = () =>
+        document.querySelector<HTMLElement>('[data-testid="device-audio-controls"]');
+      if (answerAcceptsAudio(peer.remoteDescription?.sdp)) {
+        // The control waits for audio RTP, then starts muted.
+        const controls = await until(
+          audioControls,
+          (element) => element !== null,
+          "Audio control appears while serve-sim sends audio",
         );
+        assert(controls?.dataset.audioMuted === "true", "The audio control starts muted");
+      } else {
+        assert(audioControls() === null, "No audio control while serve-sim sends no audio");
       }
     });
     await check("Visibility handler resumes paused video on the same peer", async () => {
