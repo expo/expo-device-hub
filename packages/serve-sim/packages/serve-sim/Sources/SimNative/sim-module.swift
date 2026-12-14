@@ -426,6 +426,11 @@ private func runBlocking<T: Sendable>(
         try await runBlocking(container) { try KeychainMailboxIO.read($0, nonce: nonce) }
     }
 
+    // Process exit handlers cannot await the asynchronous mailbox worker.
+    @NodeMethod func withdrawSync(_ name: String) throws -> Bool {
+        try KeychainMailboxIO.finish(container, name: name, keepQueued: false)
+    }
+
     @NodeMethod func finish(_ name: String, _ keepQueued: Bool) async throws -> Bool {
         try await runBlocking(container) { try KeychainMailboxIO.finish($0, name: name, keepQueued: keepQueued) }
     }

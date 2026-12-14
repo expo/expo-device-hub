@@ -36,7 +36,9 @@ mock.module("fs", () => ({
   existsSync: (path: string) =>
     path.endsWith("/simax/serve-sim-ax-settings") || fileSystem.existsSync(path),
 }));
+const native = { ...(await import("../../native")) };
 mock.module("../../native", () => ({
+  ...native,
   setHardwareKeyboard: async () => {
     keyboardUpdates++;
     return true;

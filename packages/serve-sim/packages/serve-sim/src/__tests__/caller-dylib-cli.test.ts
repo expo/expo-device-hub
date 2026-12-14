@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -12,7 +13,11 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { type RecordedCapability, writeLaunchState } from "../capabilities/runtime/state";
+import {
+  type RecordedCapability,
+  readLaunchState,
+  writeLaunchState,
+} from "../capabilities/runtime/state";
 import { freePortAsync, useTempStateDir, withShimsAsync } from "./helpers";
 
 function expectStartupDiagnostics(stderr: string) {
@@ -34,7 +39,7 @@ const keychainCapability: RecordedCapability = {
   dylib: "/fixture.dylib",
   scope: "userApps",
   bundleId: null,
-  ownerPids: [],
+  ownerPids: [process.pid],
 };
 let entrypoint: string;
 beforeAll(async () => {
@@ -114,6 +119,26 @@ exit 1
   },
   20_000,
 );
+
+test("Keychain CLI refuses to queue without a session owner", () => {
+  const state = useTempStateDir();
+  try {
+    writeLaunchState(UDID, {
+      launchArgs: [],
+      capabilities: { keychain: { ...keychainCapability, ownerPids: [] } },
+    });
+    const result = Bun.spawnSync(
+      ["node", entrypoint, "keychain", "set", "dev.example.fixture", "sample=mint", "-d", UDID],
+      { env: { ...process.env }, timeout: 10_000 },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain(
+      "Start a serve-sim session to queue Keychain changes.",
+    );
+  } finally {
+    state.restore();
+  }
+});
 
 test.each([
   {
@@ -201,7 +226,11 @@ esac
               bundleId,
               applied: false,
             });
-            expect(readdirSync(requests)).toHaveLength(1);
+            const pending = readdirSync(requests);
+            expect(pending).toHaveLength(1);
+            expect(readLaunchState(UDID)?.capabilities.keychain?.queuedRequests).toEqual([
+              { ownerPid: process.pid, container: realpathSync(container), name: pending[0]! },
+            ]);
           } else {
             expect(result.exitCode).toBe(1);
             expect(result.stdout.toString()).toBe("");
@@ -427,6 +456,7 @@ esac
           const result = JSON.parse(output);
           expect(result.keys.map(({ key }: { key: string }) => key)).toEqual(keys);
           expect(result.keys[0].ok).toBe(false);
+          expect(readLaunchState(UDID)?.capabilities.keychain?.queuedRequests).toEqual([]);
         } finally {
           if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
           await child.exited;

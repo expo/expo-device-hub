@@ -6,6 +6,8 @@ import { setTimeout as sleep } from "timers/promises";
 import { z } from "zod";
 import type { CapabilityDefinition } from "./capabilities/runtime/capability";
 import { debugKeychain } from "./debug";
+import { readLaunchState, writeLaunchState } from "./capabilities/runtime/state";
+import { withLaunchStateLock } from "./capabilities/runtime/lock";
 import { isCapabilityEnabled } from "./capabilities/runtime/manager";
 import { isRunning } from "./app-launch-host";
 import { relaunchAppWithPreparation } from "./launch-app";
@@ -148,10 +150,12 @@ export async function requestKeychain(
   operations: KeychainOperation[],
   {
     timeoutMs = ANSWER_TIMEOUT_MS,
+    queueOwner,
     keepQueued = false,
     relaunch,
   }: {
     timeoutMs?: number;
+    queueOwner?: { udid: string; pid: number };
     keepQueued?: boolean;
     relaunch?: RelaunchTarget;
   } = {},
@@ -169,10 +173,52 @@ export async function requestKeychain(
     await sleep(STATE_LOCK_POLL_MS);
   }
   try {
-    return await requestKeychainUnlocked(mailbox, operations, timeoutMs, keepQueued, relaunch);
+    return await requestKeychainUnlocked(
+      mailbox,
+      operations,
+      timeoutMs,
+      keepQueued,
+      relaunch,
+      queueOwner && { ...queueOwner, container: canonicalContainer },
+    );
   } finally {
     mailbox.unlock();
   }
+}
+
+type QueueOwner = { udid: string; pid: number; container: string };
+
+// @ref LLP 0033#running-and-closed-apps — serialize publication with disable and exit,
+// but release the device lock before waiting for the app.
+function publishForOwner(
+  owner: QueueOwner,
+  mailbox: ReturnType<typeof createKeychainMailbox>,
+  publish: () => Promise<string>,
+) {
+  return withLaunchStateLock(owner.udid, async () => {
+    const state = readLaunchState(owner.udid);
+    const record = state?.capabilities[KEYCHAIN_CAPABILITY];
+    if (!state || record?.ownerPids.length !== 1 || record.ownerPids[0] !== owner.pid) {
+      throw new Error("The Keychain session ended. Retry in the current session.");
+    }
+    const name = await publish();
+    try {
+      (record.queuedRequests ??= []).push({
+        container: owner.container,
+        name,
+        ownerPid: owner.pid,
+      });
+      writeLaunchState(owner.udid, state);
+    } catch (error) {
+      if (!(await mailbox.finish(name, false))) {
+        throw new Error("The app may have applied the change. Check the result before retrying.", {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    return name;
+  });
 }
 
 async function requestKeychainUnlocked(
@@ -181,6 +227,7 @@ async function requestKeychainUnlocked(
   timeoutMs: number,
   keepQueued: boolean,
   relaunch?: RelaunchTarget,
+  owner?: QueueOwner,
 ): Promise<KeychainResult[] | null> {
   if (operations.length > MAX_KEYCHAIN_OPERATIONS) {
     throw new Error(
@@ -215,7 +262,9 @@ async function requestKeychainUnlocked(
           );
         }
       })
-    : await publish();
+    : owner
+      ? await publishForOwner(owner, mailbox, publish)
+      : await publish();
   let results: KeychainResult[] | null;
   try {
     results = await waitForAnswer(mailbox, nonce, operations.length, timeoutMs);
@@ -223,7 +272,19 @@ async function requestKeychainUnlocked(
     await mailbox.finish(name, false).catch(() => {});
     throw error;
   }
-  if (results) return results;
+  if (results) {
+    if (owner) {
+      // Do not accumulate a history of synchronous CLI writes in a long-running session.
+      await withLaunchStateLock(owner.udid, async () => {
+        const state = readLaunchState(owner.udid);
+        const record = state?.capabilities[KEYCHAIN_CAPABILITY];
+        if (!state || !record?.ownerPids.includes(owner.pid) || !record.queuedRequests) return;
+        record.queuedRequests = record.queuedRequests.filter((item) => item.name !== name);
+        writeLaunchState(owner.udid, state);
+      }).catch(() => debugKeychain("could not forget completed request %s", name));
+    }
+    return results;
+  }
   // The app claims a request by renaming it, so a missing file can mean it is running now.
   const stillWaiting = await mailbox.finish(name, keepQueued);
   if (stillWaiting) {
@@ -303,6 +364,13 @@ export async function runKeychainOperations(
       "Keychain access is unavailable. Start a serve-sim session with the keychain capability for this simulator, or turn it on with capabilities.set, and retry.",
     );
   }
+  const owners =
+    keepQueued && !relaunch
+      ? readLaunchState(udid)?.capabilities[KEYCHAIN_CAPABILITY]?.ownerPids
+      : undefined;
+  const ownerPid = owners?.length === 1 ? owners[0] : undefined;
+  if (keepQueued && !relaunch && !owners?.length)
+    throw new Error("Start a serve-sim session to queue Keychain changes.");
   const container = await simctl(["get_app_container", udid, bundleId, "data"]).catch(
     (error: unknown) => {
       if (error instanceof Error && error.message.includes(APP_NOT_INSTALLED)) return "";
@@ -314,14 +382,23 @@ export async function runKeychainOperations(
   }
   // A closed app cannot answer. Only publish if the caller explicitly allows a queue.
   const closed = !relaunch && (await isRunning(udid, bundleId)) === false;
+  if (closed && owners && owners.length > 1)
+    throw new Error(
+      "Several previews share Keychain. Stop the other previews to queue a change, or pass --relaunch.",
+    );
   if (closed && !keepQueued) return { applied: false };
   const results = await requestKeychain(container, operations, {
     timeoutMs: closed
       ? 0
       : (timeoutMs ?? (relaunch ? RELAUNCH_ANSWER_TIMEOUT_MS : ANSWER_TIMEOUT_MS)),
-    keepQueued: keepQueued && !relaunch,
+    queueOwner: ownerPid ? { udid, pid: ownerPid } : undefined,
+    keepQueued: ownerPid !== undefined,
     relaunch: relaunch ? { udid, bundleId } : undefined,
   });
+  if (!results && owners && owners.length > 1)
+    throw new Error(
+      "The app did not answer. Several previews share Keychain, so the request was withdrawn. Retry with --relaunch.",
+    );
   if (!results && relaunch) {
     throw new Error(
       `${bundleId} restarted but did not apply the change, so nothing changed. Check that it ` +
