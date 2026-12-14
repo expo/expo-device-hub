@@ -33,6 +33,8 @@ struct TapError: Error {
 // @ref LLP 0032#ios-capture-with-a-host-process-tap — one tap per simulator, launchd_sim descendants only
 final class SimulatorTap {
   static let pollInterval = DispatchTimeInterval.milliseconds(250)
+  /// After its first call the IOProc runs without a break, even on a silent simulator.
+  static let stoppedNanoseconds: UInt64 = 2_000_000_000
 
   private let launchdSim: pid_t
   private let queue: DispatchQueue
@@ -46,6 +48,13 @@ final class SimulatorTap {
   private var format: TapFormat?
   /// The IOProc's conversion buffers: all channels (or the left one), and the right one.
   private var scratch: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>)?
+  /// Written by the IOProc: the uptime of its last call in ns, and 1 when a buffer did not
+  /// match the tap's format. Never freed, so a late IOProc call cannot touch freed memory.
+  private let ioState: UnsafeMutablePointer<UInt64> = {
+    let state = UnsafeMutablePointer<UInt64>.allocate(capacity: 2)
+    state.initialize(repeating: 0, count: 2)
+    return state
+  }()
   var sampleRate: Double { format?.sampleRate ?? OutputFormat.sampleRate }
   /// Called on `queue` when the tap can no longer be read: the exit code, the error, and why.
   private let onFailure: (ExitCode, ErrorCode, String) -> Void
@@ -123,9 +132,12 @@ final class SimulatorTap {
     let bytes = format.sample.bytes
     // Worked out here, not in the IOProc: a key path lookup calls into the Swift runtime.
     let buffersOffset = MemoryLayout<AudioBufferList>.offset(of: \AudioBufferList.mBuffers)!
+    let state = ioState
     // A nil queue runs the block on the HAL's own I/O thread. It reads the buffer list
     // through raw pointers and converts into the buffers above: no allocation, no locks.
     var status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, _, _ in
+      // clock_gettime_nsec_np reads the commpage: no system call, no lock.
+      simaudio_store_relaxed(state, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
       let count = Int(input.pointee.mNumberBuffers)
       let buffers = (UnsafeRawPointer(input) + buffersOffset).assumingMemoryBound(to: AudioBuffer.self)
       guard count >= 1 else {
@@ -134,13 +146,18 @@ final class SimulatorTap {
       }
       if format.interleaved {
         let channels = Int(max(buffers[0].mNumberChannels, 1))
-        if channels <= maxChannels, let data = buffers[0].mData {
+        if channels > maxChannels {
+          simaudio_store_relaxed(state + 1, 1)
+        } else if let data = buffers[0].mData {
           let frames = Int(buffers[0].mDataByteSize) / (bytes * channels)
           // Only the newest frames fit; the ring keeps no more than this anyway.
           let skip = max(0, frames - maxFrames)
           format.convert(UnsafeRawPointer(data) + skip * channels * bytes, count: (frames - skip) * channels, into: all)
           ring.write(interleaved: all, frames: frames - skip, channels: channels)
         }
+      } else if buffers[0].mNumberChannels > 1 {
+        // Interleaved data where the format says one buffer per channel.
+        simaudio_store_relaxed(state + 1, 1)
       } else if let leftData = buffers[0].mData {
         // One buffer per channel; a single buffer is mono.
         let rightBuffer = count >= 2 ? buffers[1] : buffers[0]
@@ -180,6 +197,17 @@ final class SimulatorTap {
     // A "Don't Allow" answered while the tap runs, or a later revoke.
     if preflightAudioCapture() == .denied {
       onFailure(.permissionRequired, .permissionRequired, "macOS denied System Audio Recording")
+      return
+    }
+    // Without these two checks, no audio would end as a false permission-required after 5 s,
+    // or as silence forever after `ready`.
+    if simaudio_load_relaxed(ioState + 1) == 1 {
+      onFailure(.failure, .tapFailed, "the tap's buffers do not match its format (\(format?.channels ?? 0) channels, interleaved \(format?.interleaved ?? false))")
+      return
+    }
+    let lastCall = simaudio_load_relaxed(ioState)
+    if lastCall > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > lastCall + SimulatorTap.stoppedNanoseconds {
+      onFailure(.failure, .tapFailed, "the tap stopped: no audio callback for 2 s")
       return
     }
     // The IOProc and the resampler were set up for one format. If the host output
