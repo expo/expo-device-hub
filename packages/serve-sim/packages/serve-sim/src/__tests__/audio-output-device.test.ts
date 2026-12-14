@@ -380,6 +380,17 @@ describe("DeviceAudioOutput", () => {
     ]);
   });
 
+  test("explains an invalid config once per process, not for each session", () => {
+    const config: AudioOutputConfig = {
+      enabled: false,
+      reason: "invalid-config",
+      detail: "SERVE_SIM_AUDIO_TAP_FREQUENCY must be 1 to 20000",
+    };
+    // A screenshot makes a short session each time; the log must not repeat.
+    expect(setup(config).logs).toHaveLength(1);
+    expect(setup(config).logs).toEqual([]);
+  });
+
   test("close waits for every capture to unsubscribe", async () => {
     const { audio } = setup();
     const main = new FakeTarget(50);

@@ -56,6 +56,9 @@ const DEFAULT_RETRY_DELAY_MS = 30_000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 10 * 60_000;
 const DEFAULT_HEALTHY_RUN_MS = 60_000;
 
+/** Config problems already logged. Each screenshot makes a short session, so log each once. */
+const loggedConfigProblems = new Set<string>();
+
 /**
  * Device audio for one simulator. Every capture of the simulator shares one helper.
  * @ref LLP 0032#capture-lifetime — the helper runs only while a peer that accepted audio is connected.
@@ -101,7 +104,11 @@ export class DeviceAudioOutput {
     this.log = options.log ?? ((message) => console.error(message));
     this.state = config.enabled ? "idle" : "off";
     if (!config.enabled && config.reason === "invalid-config" && config.detail) {
-      this.log(`[serve-sim] Audio output is off for ${udid}: ${config.detail}`);
+      const message = `[serve-sim] Audio output is off for ${udid}: ${config.detail}`;
+      if (!loggedConfigProblems.has(message)) {
+        loggedConfigProblems.add(message);
+        this.log(message);
+      }
     }
   }
 

@@ -98,7 +98,7 @@ import { debugCli, debugHelper, debugState } from "./debug";
 import type { EventLogEntry } from "./event-log";
 import { formatEventLogLine } from "./event-log-format";
 import { parseIceUrlList, streamHelperArgs, streamSettingsEqual } from "./stream-runtime-args";
-import { AUDIO_OUTPUT_ENV } from "./audio-output/config";
+import { AUDIO_OUTPUT_ENV, resolveAudioOutputConfig } from "./audio-output/config";
 import {
   MAX_MJPEG_STREAM_FPS,
   MAX_VIDEO_STREAM_FPS,
@@ -608,6 +608,11 @@ async function follow(
           console.log(`  Already running on port ${existing.port}`);
           console.log(`  Stream:    ${existing.streamUrl}`);
           console.log(`  WebSocket: ${existing.wsUrl}`);
+          const audio = resolveAudioOutputConfig();
+          if (!audio.enabled && audio.reason === "disabled") {
+            // The running server read its audio setting when it started.
+            console.log(`  Audio:     ${AUDIO_OUTPUT_ENV}=0 does not apply to a running server.`);
+          }
         }
         states.push(existing);
         continue;
