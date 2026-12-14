@@ -18,9 +18,8 @@ import { dominantFrequency, windowPeaks } from "./fixtures/audio.ts";
 
 const WINDOW_SAMPLES = 4_800; // 100 ms at 48 kHz
 
-// Needs a booted emulator (start it with -no-audio, as Device Hub does), adb, a JDK, and the
-// Android SDK build-tools. Set SERVE_EMU_AUDIO_E2E_SERIAL to its serial; the Android audio
-// EAS workflow does. Without it this test is skipped.
+// Needs a booted emulator with Device Hub's flags, adb, a JDK, and the SDK build-tools. Set
+// SERVE_EMU_AUDIO_E2E_SERIAL to its serial (the Android audio EAS workflow does), or it is skipped.
 describe.skipIf(!E2E_SERIAL)("streamAudio on a real emulator", () => {
   test("reads app audio and a system click as 48 kHz stereo 16-bit PCM", async () => {
     const serial = E2E_SERIAL!;

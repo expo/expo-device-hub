@@ -45,6 +45,9 @@ describe("decodeAudioPacket", () => {
     // A format in two parts (stereo, then s16) merges, and its sampling rate is the default.
     const parts = Buffer.from([0x0a, 0x02, 0x10, 0x01, 0x0a, 0x02, 0x18, 0x01]);
     expect(decodeAudioPacket(parts).format).toEqual(STEREO_48K);
+    // Each part ends at its own length: a varint cut short there is an error.
+    const cut = Buffer.from([0x0a, 0x02, 0x08, 0x80, 0x0a, 0x03, 0x01, 0x10, 0x01]);
+    expect(() => decodeAudioPacket(cut)).toThrow("truncated protobuf varint");
   });
 
   test("rejects enum values that this client does not know", () => {
@@ -118,6 +121,13 @@ function sendPackets(stream: ServerHttp2Stream, packets: Buffer[], status: strin
 }
 
 describe("EmulatorGrpcClient.streamAudio", () => {
+  test("refuses an endpoint without a token, before it connects", async () => {
+    const client = new EmulatorGrpcClient({ port: 1, token: null, avdName: null });
+    const call = client.streamAudio(STEREO_48K, () => {}, new AbortController().signal);
+    await expect(call).rejects.toThrow("streamAudio needs a gRPC endpoint with a token");
+    client.close();
+  });
+
   test("asks for 48 kHz stereo s16 with the token, and delivers each packet", async () => {
     const server = await streamServer((stream) =>
       sendPackets(stream, [audioPacketBytes([1, 0, 2, 0]), audioPacketBytes([3, 0, 4, 0])], "0"),
