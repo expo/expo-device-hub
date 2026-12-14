@@ -25,6 +25,7 @@ final class AudioRing {
   private let largest: UnsafeMutablePointer<UInt64>
   /// Consumer only.
   private var readPosition: UInt64 = 0
+  var isEmpty: Bool { simaudio_load_acquire(written) == readPosition }  // Reader side only.
 
   init(capacityFrames: Int) {
     precondition(capacityFrames & (capacityFrames - 1) == 0 && capacityFrames >= 8 * AudioRing.maxWriteFrames)

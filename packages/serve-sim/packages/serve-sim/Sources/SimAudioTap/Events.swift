@@ -58,13 +58,24 @@ func emit(_ event: Event) {
   let bytes = Array((event.jsonLine + "\n").utf8)
   stderrLock.lock()
   defer { stderrLock.unlock() }
+  _ = bytes.withUnsafeBytes { writeAll(2, $0) }
+}
+
+/// Writes all of `bytes`. A non-blocking fd that is full waits in poll(). False when the reader is gone.
+func writeAll(_ fd: Int32, _ bytes: UnsafeRawBufferPointer) -> Bool {
   var offset = 0
   while offset < bytes.count {
-    let written = bytes[offset...].withUnsafeBytes { write(2, $0.baseAddress, $0.count) }
-    if written < 0 && errno == EINTR { continue }
-    if written <= 0 { return }
-    offset += written
+    let count = write(fd, bytes.baseAddress! + offset, bytes.count - offset)
+    if count < 0 && errno == EINTR { continue }
+    if count < 0 && errno == EAGAIN {
+      var ready = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+      _ = poll(&ready, 1, -1)
+      continue
+    }
+    if count <= 0 { return false }
+    offset += count
   }
+  return true
 }
 
 private let exitLatch: UnsafeMutablePointer<UInt64> = {
