@@ -113,8 +113,8 @@ function holdPlaybackSession(hold: boolean): void {
       ?.audioSession;
     if (!session) return;
     // "play-and-record" (for example, a microphone) already plays as media: keep it.
-    if (hold && playbackSessionHolders === 1 && session.type !== "play-and-record") {
-      typeBeforePlayback = session.type;
+    if (hold && session.type !== "playback" && session.type !== "play-and-record") {
+      typeBeforePlayback ??= session.type;
       session.type = "playback";
     } else if (!hold && playbackSessionHolders === 0 && typeBeforePlayback !== null) {
       // Other page code (for example, a microphone) may have set its own type: keep that.
@@ -324,19 +324,18 @@ export function useDeviceAudio(
   );
 
   /**
-   * The pipeline of `forTrack`. With `needWebAudio` (an unmute gesture, or the level meter after
-   * the browser closed the context), rebuilds one whose
-   * context the browser closed, or one with no Web Audio, once: a browser may refuse a context
-   * made without a gesture.
+   * The pipeline of `forTrack`. With `needWebAudio`, rebuilds one whose context the browser
+   * closed, or one with no Web Audio, once: a browser may refuse a context made without a
+   * gesture. Only a rebuild `inGesture` uses up that one retry; the level meter's does not.
    */
   const ensurePipeline = useCallback(
-    (forTrack: MediaStreamTrack, needWebAudio = false) => {
+    (forTrack: MediaStreamTrack, needWebAudio = false, inGesture = needWebAudio) => {
       const existing = pipelineRef.current;
       const graph = existing?.webAudio;
       const usable = graph ? graph.ctx.state !== "closed" : existing?.webAudioRetried;
       if (existing?.track === forTrack && (!needWebAudio || usable)) return existing;
       teardownPipeline(existing);
-      const created = createPipeline(forTrack, optionsRef.current, needWebAudio);
+      const created = createPipeline(forTrack, optionsRef.current, inGesture);
       pipelineRef.current = created;
       patch(forTrack, { volumeSupported: created.volumeSupported });
       setPipelineVersion((version) => version + 1);
@@ -363,6 +362,7 @@ export function useDeviceAudio(
       if (pipelineRef.current?.track === liveTrack) {
         clearTimeout(resumeTimerRef.current);
         setSessionHeld(false);
+        if (meterReplacementRef.current === pipelineRef.current) meterReplacementRef.current = null;
         teardownPipeline(pipelineRef.current);
         pipelineRef.current = null;
       }
@@ -416,7 +416,8 @@ export function useDeviceAudio(
         report(false);
         // A replacement must run before it is replaced again: no loop if every context closes.
         if (pipelineRef.current !== pipeline || meterReplacementRef.current === pipeline) return;
-        const rebuilt = ensurePipeline(liveTrack, true);
+        // Not in a gesture: the next unmute click may still try Web Audio.
+        const rebuilt = ensurePipeline(liveTrack, true, false);
         meterReplacementRef.current = rebuilt;
         if (rebuilt.webAudio && rebuilt.sink) ignoreErrors(() => rebuilt.sink?.play?.());
         return;

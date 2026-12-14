@@ -315,6 +315,12 @@ describe("useDeviceAudio", () => {
     // An unmute keeps it too: "play-and-record" already plays as media.
     await act(async () => views[0].toggleMute());
     expect(audioSession.type).toBe("play-and-record");
+    // When that code goes back to "auto", the next unmute asks for "playback" again.
+    audioSession.type = "auto";
+    await act(async () => views[1].toggleMute());
+    expect(audioSession.type).toBe("playback");
+    for (const view of [0, 1]) await act(async () => views[view].toggleMute());
+    expect(audioSession.type).toBe("auto");
   });
 
   test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
@@ -635,6 +641,17 @@ describe("useDeviceAudio", () => {
     }
   });
 
+  test("a track that ends between the render and the effect is not played", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const track = new FakeTrack();
+    let reads = 0;
+    Object.defineProperty(track, "readyState", { get: () => (reads++ === 0 ? "live" : "ended") });
+    const h = await mountAudio(fake, memoryStorage(), track as unknown as MediaStreamTrack);
+    expect(h.state.available).toBe(false);
+    expect(fake.audio.closeCalls).toBe(fake.audio.contexts);
+  });
+
   test("an ended track hides the controls and closes the graph", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -712,11 +729,15 @@ describe("useDeviceAudio", () => {
     stubGlobal("setInterval", () => 1);
     stubGlobal("clearInterval", () => {});
     const fake = createFakeAudio();
-    await mountAudio(fake, memoryStorage(), newTrack());
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
     const playsBefore = fake.audio.element.playCalls;
     fake.audio.webAudio = false;
     await act(async () => fake.audio.setContextState("closed"));
     expect([fake.audio.elementsCreated, fake.audio.element.playCalls]).toEqual([2, playsBefore]);
+    // That rebuild was not in a gesture, so the unmute click still tries Web Audio.
+    fake.audio.webAudio = true;
+    await act(async () => h.state.toggleMute());
+    expect([fake.audio.contexts, fake.audio.gain.connectedToSpeakers]).toEqual([2, true]);
   });
 
   test("a refusal from an unmute that the viewer already muted does not hide the sign", async () => {
