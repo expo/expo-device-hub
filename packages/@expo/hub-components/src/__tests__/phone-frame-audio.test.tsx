@@ -143,16 +143,19 @@ test("hovering the audio pill below the frame shows no agent takeover overlay", 
   await render(client, "2d", { agentInteraction: interaction });
   const frame = byId("device-screen-frame")[0]!;
   const overlayVisible = () => renderer!.root.findByType(AgentDeviceOverlay).props.visible;
-  const over = (insidePill: boolean) =>
+  const over = (insidePill: boolean, pointerType = "mouse") =>
     act(async () =>
       frame.props.onPointerOver({
-        pointerType: "mouse",
+        pointerType,
         target: { closest: (selector: string) => (insidePill ? { selector } : null) },
       }),
     );
   await over(true);
   expect(overlayVisible()).toBe(false);
   await over(false);
+  expect(overlayVisible()).toBe(true);
+  // A touch on the frame leaves the mouse hover as it is.
+  await over(false, "touch");
   expect(overlayVisible()).toBe(true);
   await over(true);
   expect(overlayVisible()).toBe(false);

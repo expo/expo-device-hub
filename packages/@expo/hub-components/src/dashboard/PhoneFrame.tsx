@@ -259,12 +259,12 @@ export function PhoneFrame({
   const overlayVisible =
     !!agentInteraction && hovered && dismissedInteractionId !== agentInteraction.id;
   // The audio pill is a child of the frame but not part of the screen: it shows no takeover
-  // overlay. `pointerover` fires again when the pointer moves between them.
-  const trackHover = (event: { pointerType: string; target: EventTarget }) =>
-    setHovered(
-      event.pointerType === "mouse" &&
-        !(event.target as Element).closest?.("[data-audio-controls]"),
-    );
+  // overlay. `pointerover` fires again when the pointer moves between them. Touch and pen
+  // leave the hover state as it is.
+  const trackHover = (event: { pointerType: string; target: EventTarget }) => {
+    if (event.pointerType !== "mouse") return;
+    setHovered(!(event.target as Element).closest?.("[data-audio-controls]"));
+  };
 
   const takeoverOverlay = (
     <div

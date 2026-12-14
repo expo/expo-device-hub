@@ -113,7 +113,8 @@ function holdPlaybackSession(hold: boolean): void {
       typeBeforePlayback = session.type;
       session.type = "playback";
     } else if (!hold && playbackSessionHolders === 0 && typeBeforePlayback !== null) {
-      session.type = typeBeforePlayback;
+      // Other page code (for example, a microphone) may have set its own type: keep that.
+      if (session.type === "playback") session.type = typeBeforePlayback;
       typeBeforePlayback = null;
     }
   });
@@ -317,7 +318,8 @@ export function useDeviceAudio(
   );
 
   /**
-   * The pipeline of `forTrack`. With `needWebAudio` (an unmute gesture), rebuilds one whose
+   * The pipeline of `forTrack`. With `needWebAudio` (an unmute gesture, or the level meter after
+   * the browser closed the context), rebuilds one whose
    * context the browser closed, or one with no Web Audio, once: a browser may refuse a context
    * made without a gesture.
    */
@@ -398,8 +400,16 @@ export function useDeviceAudio(
     };
     const sample = () => {
       if (disposed) return;
+      if (ctx.state === "closed") {
+        // A new context lets the sign work again. It cannot play: the gain stays disconnected.
+        report(false);
+        if (pipelineRef.current !== pipeline) return;
+        const rebuilt = ensurePipeline(liveTrack, true);
+        if (rebuilt.sink) ignoreErrors(() => rebuilt.sink?.play?.());
+        return;
+      }
       if (ctx.state === "running") stopResuming();
-      else if (ctx.state !== "closed") startResuming();
+      else startResuming();
       if (ctx.state !== "running" || (typeof document !== "undefined" && document.hidden)) {
         report(false);
         return;
@@ -422,7 +432,7 @@ export function useDeviceAudio(
       clearInterval(interval);
       ctx.removeEventListener?.("statechange", sample);
     };
-  }, [liveTrack, muted, patch, pipelineVersion]);
+  }, [liveTrack, muted, ensurePipeline, patch, pipelineVersion]);
 
   /**
    * Connects `pipeline` to the speakers and starts it. If the browser refuses, shows muted

@@ -78,7 +78,9 @@ function createFakeAudio(initialState: AudioContextState = "running") {
   const createContext = (): AudioContextLike | null => {
     if (!audio.webAudio) return null;
     audio.contexts++;
-    const context = { state: audio.state };
+    const context: { state: AudioContextState } = {
+      state: audio.state === "closed" ? "suspended" : audio.state,
+    };
     audio.setContextState = (state) => {
       context.state = audio.state = state;
       for (const listener of stateListeners) listener();
@@ -302,6 +304,11 @@ describe("useDeviceAudio", () => {
     expect(audioSession.type).toBe("playback");
     await act(async () => views[1].toggleMute());
     expect(audioSession.type).toBe("auto");
+    // A type that other page code sets during the hold (for example, for a microphone) stays.
+    await act(async () => views[0].toggleMute());
+    audioSession.type = "play-and-record";
+    await act(async () => views[0].toggleMute());
+    expect(audioSession.type).toBe("play-and-record");
   });
 
   test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
@@ -464,7 +471,8 @@ describe("useDeviceAudio", () => {
       const h = await mountAudio(fake, memoryStorage(), newTrack());
       for (let click = 0; click < 2; click++) await act(async () => h.state.toggleMute());
       await act(async () => fake.audio.setContextState(state as AudioContextState));
-      expect(fake.audio).toMatchObject({ resumeCalls: 1, contexts: 1 });
+      // A closed context is replaced for the playing sign, but is not resumed or connected.
+      expect(fake.audio).toMatchObject({ resumeCalls: 1, contexts: state === "closed" ? 2 : 1 });
       expect([h.state.muted, fake.audio.gain.connectedToSpeakers]).toEqual([true, false]);
     },
   );
@@ -630,6 +638,23 @@ describe("useDeviceAudio", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  test("while muted, a context the browser closes is replaced, so the sign works again", async () => {
+    const page = stubPage();
+    stubGlobal("setInterval", () => 1);
+    stubGlobal("clearInterval", () => {});
+    const fake = createFakeAudio();
+    fake.audio.level = 0.5;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    expect(h.state.playingSound).toBe(true);
+    await act(async () => fake.audio.setContextState("closed"));
+    expect(fake.audio.contexts).toBe(2);
+    expect(h.state).toMatchObject({ muted: true, playingSound: false });
+    // The new context starts suspended; the next page gesture resumes it, still without sound.
+    await act(async () => page.fire("click"));
+    expect(h.state).toMatchObject({ muted: true, playingSound: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
   });
 
   test("a page gesture resumes a suspended context for the sign, still without sound", async () => {

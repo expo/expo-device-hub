@@ -69,7 +69,8 @@ export interface DeviceModelScreenProps {
    * a consumer's keyboard capture input keeps a mobile browser's keyboard open.
    */
   preserveKeyboardFocus?: boolean;
-  /** Show the device audio controls. Set false when an enclosing frame plays the audio. */
+  /** Show the device audio controls. Set false when an enclosing frame plays the audio, and on
+   * all but one view of a client: two unmuted views of one client play the track twice. */
   showAudioControls?: boolean;
 }
 
