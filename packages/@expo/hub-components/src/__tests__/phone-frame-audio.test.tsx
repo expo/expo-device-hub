@@ -71,10 +71,14 @@ const byId = (id: string) => renderer!.root.findAllByProps({ "data-testid": id }
 const controlsInsideScreen = () =>
   byId("device-screen-clip")[0]!.findAllByProps({ "data-testid": "device-audio-controls" });
 
-function render(nextClient: DeviceClient, mode: "2d" | "3d", agentInteraction?: AgentInteraction) {
+function render(
+  nextClient: DeviceClient,
+  mode: "2d" | "3d",
+  extra: { agentInteraction?: AgentInteraction; preserveKeyboardFocus?: boolean } = {},
+) {
   const element = (
     <PhoneFrame
-      agentInteraction={agentInteraction}
+      {...extra}
       device={device}
       client={nextClient}
       DeviceScreen={DeviceScreen}
@@ -113,6 +117,14 @@ test("PhoneFrame puts the control in the screen corner on a phone-sized page", a
   await render(client, "2d");
   const controls = byId("device-audio-controls")[0]!;
   expect(controls.props["data-audio-placement"]).toBe("overlay");
+  expect(byId("device-audio-mute-button")[0]!.props.onMouseDown).toBeUndefined();
+  // With the mobile keyboard open, a press on the mute button keeps the keyboard's focus.
+  await render(client, "2d", { preserveKeyboardFocus: true });
+  let prevented = false;
+  byId("device-audio-mute-button")[0]!.props.onMouseDown({
+    preventDefault: () => (prevented = true),
+  });
+  expect(prevented).toBe(true);
   // AudioControls cannot import `layer`, so it copies the value: keep it above the screen.
   expect(controls.props.style.zIndex).toBeGreaterThan(layer.screenOverlay);
 });
@@ -128,7 +140,7 @@ test("hovering the audio pill below the frame shows no agent takeover overlay", 
     timestamp: new Date().toISOString(),
     segments: [{ startMs: 0, frames: [{ atMs: 0, points: [{ x: 0.5, y: 0.5 }] }] }],
   };
-  await render(client, "2d", interaction);
+  await render(client, "2d", { agentInteraction: interaction });
   const frame = byId("device-screen-frame")[0]!;
   const overlayVisible = () => renderer!.root.findByType(AgentDeviceOverlay).props.visible;
   const over = (insidePill: boolean) =>

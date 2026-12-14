@@ -268,8 +268,7 @@ export function DeviceModelScreen({
       style={hidden ? { ...HOST_STYLE, opacity: 0, pointerEvents: "none" } : HOST_STYLE}
       onPointerDownCapture={(event) => {
         // The audio controls keep the focus they take, so Space toggles mute.
-        const target = event?.target as Partial<Element> | null | undefined;
-        if (target?.closest?.("[data-audio-controls]")) return;
+        if ((event.target as Element).closest?.("[data-audio-controls]")) return;
         if (!preserveKeyboardFocus) hostRef.current?.focus({ preventScroll: true });
       }}
       onBlur={releasePressedKeys}
@@ -313,7 +312,9 @@ export function DeviceModelScreen({
           <ScreenSource client={client} />
         )}
       </DuoModelView>
-      {showAudioControls && <AudioControls audio={audio} />}
+      {showAudioControls && (
+        <AudioControls audio={audio} preserveKeyboardFocus={preserveKeyboardFocus} />
+      )}
     </div>
   );
 }

@@ -473,7 +473,9 @@ export function DeviceScreen({
       )}
 
       <AgentInteractionIndicator interaction={agentInteraction} />
-      {showAudioControls && <AudioControls audio={audio} />}
+      {showAudioControls && (
+        <AudioControls audio={audio} preserveKeyboardFocus={preserveKeyboardFocus} />
+      )}
     </div>
   );
 }

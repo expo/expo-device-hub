@@ -72,7 +72,7 @@ async function press(preserveKeyboardFocus: boolean) {
     );
   });
   const host = renderer!.root.findByProps({ role: "application" });
-  await act(async () => host.props.onPointerDownCapture());
+  await act(async () => host.props.onPointerDownCapture({ target: { closest: () => null } }));
   return focused;
 }
 

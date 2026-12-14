@@ -153,6 +153,30 @@ describe("device screens", () => {
     expect(renderer!.root.findByType("video").props.muted).toBe(true);
   });
 
+  test("with an open mobile keyboard, a press on the mute button takes no focus", async () => {
+    stubPage();
+    for (const preserveKeyboardFocus of [false, true]) {
+      await act(
+        async () =>
+          void (renderer = create(
+            <DeviceScreen
+              client={{ ...client, videoKind: "video", audioTrack: track }}
+              preserveKeyboardFocus={preserveKeyboardFocus}
+            />,
+          )),
+      );
+      let prevented = false;
+      byId("device-audio-mute-button")[0]!.props.onMouseDown?.({
+        preventDefault: () => (prevented = true),
+      });
+      expect(prevented).toBe(preserveKeyboardFocus);
+      // The slider still takes focus, so that it can be dragged.
+      expect(byId("device-audio-volume-slider")[0]!.props.onMouseDown).toBeUndefined();
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
+
   test("DeviceScreen hides the controls when its frame plays the audio", async () => {
     stubPage();
     await act(

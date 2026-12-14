@@ -9,6 +9,11 @@ export interface AudioControlsProps {
    * `"below-frame"` centers them just below the frame, outside the screen.
    */
   placement?: "overlay" | "below-frame";
+  /**
+   * A press on the mute button takes no focus, so a consumer's keyboard capture input keeps a
+   * mobile browser's keyboard open. The slider still takes focus, so that it can be dragged.
+   */
+  preserveKeyboardFocus?: boolean;
 }
 
 // A deliberate exception to the style guide (packages/expo-device-hub/AGENTS.md): the website
@@ -145,7 +150,11 @@ function SpeakerIcon({ silent, volume }: { silent: boolean; volume: number }) {
 
 // @ref LLP 0032#browser-playback — a mute button and a volume slider, shown only while audio is available
 /** The device audio mute button, volume slider, and "device is playing sound" sign. */
-export function AudioControls({ audio, placement = "overlay" }: AudioControlsProps) {
+export function AudioControls({
+  audio,
+  placement = "overlay",
+  preserveKeyboardFocus = false,
+}: AudioControlsProps) {
   if (!audio.available) return null;
   const { muted, volume, playingSound, toggleMute, setVolume, volumeSupported } = audio;
   const percent = Math.round(volume * 100);
@@ -179,6 +188,7 @@ export function AudioControls({ audio, placement = "overlay" }: AudioControlsPro
         title={label}
         data-testid="device-audio-mute-button"
         style={signalSound ? { ...MUTE_BUTTON_STYLE, color: TOKENS.info.icon } : MUTE_BUTTON_STYLE}
+        onMouseDown={preserveKeyboardFocus ? (event) => event.preventDefault() : undefined}
         onClick={toggleMute}
       >
         <SpeakerIcon silent={muted || volume === 0} volume={volume} />

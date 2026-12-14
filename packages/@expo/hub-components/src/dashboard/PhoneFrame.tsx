@@ -94,9 +94,21 @@ const PLACEHOLDER_RATIO: Record<Device["platform"], number> = {
 };
 
 /** Below the frame on a wide page; in the screen's corner on a phone, where the toolbar is far. */
-function FrameAudioControls({ audio }: { audio: DeviceAudioState }) {
+function FrameAudioControls({
+  audio,
+  preserveKeyboardFocus,
+}: {
+  audio: DeviceAudioState;
+  preserveKeyboardFocus: boolean;
+}) {
   const viewport = useMobileViewport();
-  return <AudioControls audio={audio} placement={viewport.mobile ? "overlay" : "below-frame"} />;
+  return (
+    <AudioControls
+      audio={audio}
+      placement={viewport.mobile ? "overlay" : "below-frame"}
+      preserveKeyboardFocus={preserveKeyboardFocus}
+    />
+  );
 }
 
 /**
@@ -174,7 +186,9 @@ export function PhoneFrame({
   // The frame owns the device audio, not the screen inside it: the controls then sit outside
   // the clipped screen, work while the 3D model loads, and keep playing across 2D and 3D.
   const audio = useDeviceAudio(live && client?.videoKind === "video" ? client.audioTrack : null);
-  const audioControls = audio.available && <FrameAudioControls audio={audio} />;
+  const audioControls = audio.available && (
+    <FrameAudioControls audio={audio} preserveKeyboardFocus={preserveKeyboardFocus} />
+  );
   const needsRecovery =
     !!client &&
     client.status !== "idle" &&
