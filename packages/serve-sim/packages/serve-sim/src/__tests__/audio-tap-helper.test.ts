@@ -9,6 +9,7 @@ import {
   readSync,
   rmdirSync,
   unlinkSync,
+  writeSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -62,6 +63,19 @@ const describeBuilt = audioTapBuilt() ? describe : describe.skip;
 if (!audioTapBuilt())
   console.warn(`skipping serve-sim-audio-tap process tests: build ${AUDIO_TAP} first`);
 
+/** Writes to a non-blocking fd until the pipe has no room left. */
+function fillUntilFull(fd: number, block: Buffer): void {
+  let full = false;
+  while (!full) {
+    try {
+      writeSync(fd, block);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+      full = true;
+    }
+  }
+}
+
 describeBuilt("serve-sim-audio-tap process contract", () => {
   test.each([
     [[]],
@@ -77,6 +91,36 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     ]);
     expect(run.audio().length).toBe(0);
   });
+
+  test("a full stderr pipe cannot stop an exit", async () => {
+    // A reader that stopped reading stderr: the pipe is full before the helper starts.
+    const dir = mkdtempSync(join(tmpdir(), "serve-sim-audio-tap-"));
+    const fifo = join(dir, "events");
+    execFileSync("mkfifo", [fifo]);
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const filler = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+    const block = Buffer.alloc(4_096, 0x20);
+    fillUntilFull(filler, block);
+    // The helper's own end blocks, as an inherited pipe does.
+    const stderrFd = openSync(fifo, constants.O_WRONLY);
+    const started = Date.now();
+    const child = spawn(AUDIO_TAP, [], { stdio: ["ignore", "ignore", stderrFd] });
+    closeSync(stderrFd);
+    try {
+      const exited = new Promise<number | null>((resolve) =>
+        child.on("exit", (code) => resolve(code)),
+      );
+      const result = await Promise.race([exited, Bun.sleep(4_000).then(() => "hung" as const)]);
+      expect(result).toBe(2);
+      expect(Date.now() - started).toBeLessThan(4_000);
+    } finally {
+      child.kill("SIGKILL");
+      closeSync(filler);
+      closeSync(reader);
+      unlinkSync(fifo);
+      rmdirSync(dir);
+    }
+  }, 10_000);
 
   test.each([["SIGTERM"], ["SIGINT"]] as const)(
     "tone mode streams 48 kHz stereo float at real-time pace and exits 0 on %s",

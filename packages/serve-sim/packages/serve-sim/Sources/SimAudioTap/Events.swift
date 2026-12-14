@@ -81,6 +81,16 @@ private let exitLatch: UnsafeMutablePointer<UInt64> = {
 /// teardown or a timeout that fires late cannot change the exit code or add an event.
 func claimExit() -> Bool { simaudio_exchange(exitLatch, 1) == 0 }
 
+/// The longest an exit may take. A reader that stops reading stderr can block `emit`,
+/// and a Core Audio call can block a stop; the timer exits anyway.
+let exitTimeout = DispatchTimeInterval.seconds(2)
+
+/// Exits with `code` after `exitTimeout`, whatever the calling thread is blocked on.
+/// Arm it before the first `emit` of an exit path.
+func armExitTimer(_ code: ExitCode) {
+  DispatchQueue.global().asyncAfter(deadline: .now() + exitTimeout) { _exit(code.rawValue) }
+}
+
 /// Reports a failure and exits without teardown. Use only where teardown could block,
 /// or where nothing needs it: the tap and aggregate device are private to this process.
 /// If another exit is already under way, this thread waits for it instead.
@@ -88,6 +98,7 @@ func fail(_ exitCode: ExitCode, _ code: ErrorCode, _ message: String) -> Never {
   guard claimExit() else {
     while true { pause() }
   }
+  armExitTimer(exitCode)
   emit(.error(code, message))
   _exit(exitCode.rawValue)
 }

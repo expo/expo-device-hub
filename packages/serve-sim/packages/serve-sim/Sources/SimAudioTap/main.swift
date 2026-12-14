@@ -6,13 +6,12 @@
 //         480 frames (3,840 bytes), at real-time pace. Nothing else.
 // stderr: JSON lines: {"event":"ready"}, {"event":"processes","names":[...]},
 //         {"event":"error","code":...,"message":...}.
+//         The caller must keep reading stderr. A full stderr pipe stops the helper's
+//         events; an exit still happens within 2 s.
 // Exit:   0 after SIGTERM or SIGINT, 2 usage, 3 permission required,
 //         4 simulator not found or shut down, 5 other failure.
 import Darwin
 import Foundation
-
-/// The longest a clean stop may take before the helper exits anyway.
-let teardownTimeout = DispatchTimeInterval.seconds(2)
 
 signal(SIGPIPE, SIG_IGN)
 
@@ -32,8 +31,8 @@ var writer: FrameWriter?
 /// exit request counts.
 func shutdown(_ code: ExitCode, error: (ErrorCode, String)? = nil) {
   guard claimExit() else { return }
+  armExitTimer(code)
   if let error { emit(.error(error.0, error.1)) }
-  DispatchQueue.global().asyncAfter(deadline: .now() + teardownTimeout) { _exit(code.rawValue) }
   control.async {
     writer?.stop()
     _exit(code.rawValue)
