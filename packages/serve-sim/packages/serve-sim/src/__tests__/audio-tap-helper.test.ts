@@ -192,8 +192,9 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       // a burst of the 2 s backlog (the upper bound below).
       const resumedAt = Date.now();
       let resumed = 0;
+      // Read often: the FIFO holds as little as 8 KB (21 ms of audio).
       while (Date.now() - resumedAt < 1_000) {
-        await Bun.sleep(20);
+        await Bun.sleep(2);
         resumed += drain();
       }
       const resumedSeconds = resumed / BYTES_PER_SECOND;

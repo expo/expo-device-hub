@@ -123,7 +123,7 @@ final class FrameWriter {
     var chunks = ChunkBuffer()
     var ready = false
     var lastAudio: UInt64 = 0
-    // Host time up to which silence has been written during a stall.
+    // Host time that the output so far covers at real-time pace. It can be ahead of now.
     var paced: UInt64 = 0
     let silence = [Float](repeating: 0, count: OutputFormat.framesPerChunk * 2)
 
@@ -152,6 +152,7 @@ final class FrameWriter {
       for chunk in chunks.takeChunks() {
         guard running else { return }
         if !send(chunk) { return }
+        paced = max(paced, DispatchTime.now().uptimeNanoseconds - FrameWriter.chunkNanoseconds) + FrameWriter.chunkNanoseconds
       }
       // Stamped after the writes: time blocked on a full stdout is not a producer stall.
       if gotAudio { lastAudio = DispatchTime.now().uptimeNanoseconds }
@@ -160,16 +161,12 @@ final class FrameWriter {
       // gets one silent chunk per 10 ms of host time.
       guard ready, lastAudio > 0 else { continue }
       let now = DispatchTime.now().uptimeNanoseconds
-      let period = UInt64(Double(ring.largestWrite) / inputRate * 1e9)
-      if now - lastAudio <= max(FrameWriter.stallNanoseconds, 2 * period) {
-        // Silence starts where the audio stopped; the first stalled pass catches up 50 ms once.
-        paced = lastAudio
-        continue
-      }
-      if now - paced > FrameWriter.maxSilenceDebtNanoseconds {
-        paced = now - FrameWriter.chunkNanoseconds
-      }
-      while running && now - paced >= FrameWriter.chunkNanoseconds {
+      let stall = max(FrameWriter.stallNanoseconds, 2 * UInt64(Double(ring.largestWrite) / inputRate * 1e9))
+      if now - lastAudio <= stall { continue }
+      // Silence starts where the audio ends in real time. The first stalled pass owes up to
+      // `stall`; more debt means stdout was blocked, so skip it.
+      if now > paced + max(FrameWriter.maxSilenceDebtNanoseconds, stall) { paced = now - FrameWriter.chunkNanoseconds }
+      while running && now >= paced + FrameWriter.chunkNanoseconds {
         if !send(chunks.takePadded() ?? silence) { return }
         paced += FrameWriter.chunkNanoseconds
       }
