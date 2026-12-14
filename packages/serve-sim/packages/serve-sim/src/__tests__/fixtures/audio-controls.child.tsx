@@ -312,9 +312,11 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
   }
   await interrupt(ctx, "running", "ok");
   expect(pressed()).toBe("true");
-  await interrupt(ctx, "interrupted", "stay-suspended");
+  // The interruption ends while its resume() still waits: the new state gets its own resume().
+  await interrupt(ctx, "interrupted", "hang");
   const calls = ctx.resumeCalls;
   await interrupt(ctx, "suspended", "ok");
+  await act(() => Bun.sleep(RESUME_TIMEOUT_MS + 50));
   expect([pressed(), ctx.resumeCalls - calls, ctx.state]).toEqual(["true", 1, "running"]);
   for (const mode of ["reject", "stay-suspended"] as const) {
     await interrupt(ctx, "suspended", mode);
@@ -323,28 +325,39 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
     await click();
     expect(pressed()).toBe("true");
   }
-  await interrupt(ctx, "closed", "ok");
+  // The replacement starts running, so no statechange comes; it still counts as run.
+  initialCtxState = "running";
+  await interrupt(ctx, "closed", "stay-suspended");
   const next = audioContexts.at(-1)!;
   expect([audioContexts.length, next.resumeCalls, pressed()]).toEqual([2, 1, "true"]);
   expect(connected(next)).toBe(true);
-  // Closed while muted: released with no new context; the next click builds one and plays.
-  await click();
   await interrupt(next, "closed", "ok");
-  expect([audioContexts.length, pressed()]).toEqual([2, "false"]);
+  expect([audioContexts.length, pressed()]).toEqual([3, "true"]);
+  // Closed while muted: released with its <audio> sink; the next click builds one and plays.
+  await click();
+  await interrupt(audioContexts.at(-1)!, "closed", "ok");
+  expect([audioContexts.length, pressed()]).toEqual([3, "false"]);
+  expect(audioElements.at(-1)!.srcObject).toBe(null);
   await click();
   const third = audioContexts.at(-1)!;
-  expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([3, 1, "true"]);
+  expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([4, 1, "true"]);
   expect(connected(third)).toBe(true);
+  // Closed with no statechange yet: the click still builds a new context.
+  await click();
+  third.state = "closed";
+  await click();
+  expect([audioContexts.length, pressed()]).toEqual([5, "true"]);
   // A replacement closed before it ran is not replaced again: no endless rebuilds.
-  await interrupt(third, "closed", "hang");
+  initialCtxState = "suspended";
+  await interrupt(audioContexts.at(-1)!, "closed", "hang");
   await interrupt(audioContexts.at(-1)!, "closed", "ok");
-  expect([audioContexts.length, pressed()]).toEqual([4, "false"]);
+  expect([audioContexts.length, pressed()]).toEqual([6, "false"]);
   // Closed with an ended track: released and muted, so a later track never plays unasked.
   await click();
   const sink = audioElements.at(-1)!;
   (sink.srcObject as unknown as FakeMediaStream).getAudioTracks()[0]!.readyState = "ended";
   await interrupt(audioContexts.at(-1)!, "closed", "ok");
-  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([5, "false", null]);
+  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([7, "false", null]);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {

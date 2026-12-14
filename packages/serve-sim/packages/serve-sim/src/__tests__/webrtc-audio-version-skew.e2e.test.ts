@@ -240,10 +240,9 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       .sessionId as string;
     await cdp.send("Page.bringToFront");
 
-    const waitExpr = (expr: string, ms = 20_000) => {
-      live();
-      return pollUntil(() => cdp.evaluate<boolean>(expr), ms, 200);
-    };
+    // An evaluate that meets a document being replaced fails: poll again. cdp throws on a retry first.
+    const waitExpr = (expr: string, ms = 20_000) =>
+      pollUntil(() => cdp.evaluate<boolean>(expr).catch(() => false), ms, 200);
     // On failure, print the control's state: CI keeps only the log.
     const expectUi = async (expr: string, ms?: number) => {
       const ok = await waitExpr(expr, ms);
