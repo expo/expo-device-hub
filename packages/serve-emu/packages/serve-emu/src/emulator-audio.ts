@@ -22,28 +22,17 @@ export const EMULATOR_AUDIO_FORMAT: AudioOutputFormat = {
 };
 const PCM_FRAME_BYTES = 4;
 
-/**
- * The emulator sends about 10 ms of PCM every 10 ms, up to 10 ms late, while the device plays
- * sound. It sends nothing while the device's audio output is idle. After this long with no PCM,
- * capture treats the emulator as idle and encodes silence.
- */
+/** The emulator sends about 10 ms of PCM every 10 ms (up to 10 ms late) while the device plays
+ * sound, and nothing while it is silent. After this long with no PCM, capture encodes silence. */
 const IDLE_AFTER_MS = 60;
-/**
- * The emulator's audio clock and the host clock differ by a few ms each second. Encoding follows
- * the emulator, and the browser's jitter buffer absorbs the difference. Capture corrects only
- * when the encoded time moves this far from the host clock: it drops or adds one frame.
- */
+/** Encoding follows the emulator's clock (a few ms a second off the host's; the jitter buffer
+ * absorbs it) until it is this far off: then capture drops or adds one frame. */
 const MAX_DRIFT_FRAMES = 400 / OPUS_FRAME_MS;
-/**
- * Frames that capture encodes at most when the emulator goes idle: the idle-detection time, plus
- * one because the tick that sees it can come up to one frame later.
- */
+/** Frames encoded at most when the emulator goes idle: the idle time, plus one (the tick that
+ * sees it can come one frame later). */
 const MAX_IDLE_FILL_FRAMES = Math.ceil(IDLE_AFTER_MS / OPUS_FRAME_MS) + 1;
-/**
- * A tick this late means the event loop was blocked. A late timer can run before the I/O that
- * waited during the block, so the tick first waits one turn of the loop: PCM and ffmpeg's
- * `drain` come in, and the block is not taken for an idle emulator or a stuck encoder.
- */
+/** A tick this late waits one turn of the loop first: the PCM and ffmpeg `drain` that waited in
+ * a block then come in, so the block is not taken for an idle emulator or a stuck encoder. */
 const TICK_LATE_MS = OPUS_FRAME_MS / 2;
 /** A tick this late is an event-loop block, not timer jitter on a loaded host. */
 const BLOCK_MS = 100;
@@ -166,16 +155,10 @@ export class PcmQueue {
 }
 
 /**
- * Captures one emulator's audio output with gRPC `streamAudio` and encodes it to 20 ms Opus
- * packets. One capture serves every listener of the emulator. It runs while it has at least one
- * listener: the first {@link subscribe} starts it, and the last unsubscribe stops it.
- *
- * While the emulator sends PCM, capture encodes each complete 20 ms frame when it arrives. While
- * the emulator sends nothing (the device is silent, the call reconnects, or the emulator
- * restarts), a 20 ms clock encodes silence. So listeners get a packet every 20 ms while capture
- * runs. While the emulator sends PCM, the encoded time stays within {@link MAX_DRIFT_FRAMES} of
- * the host clock; when it goes idle or after a stall, the clock starts again from the encoded
- * time.
+ * Captures one emulator's audio output with gRPC `streamAudio` as 20 ms Opus packets, for every
+ * listener; the first {@link subscribe} starts it, and the last unsubscribe stops it. Each
+ * complete frame of PCM is encoded when it arrives, and a 20 ms clock encodes silence while the
+ * emulator sends nothing, so listeners get a packet every 20 ms.
  */
 export class EmulatorAudioCapture {
   readonly serial: string;
@@ -190,11 +173,8 @@ export class EmulatorAudioCapture {
   #tickTimer: unknown = null;
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
-  /**
-   * When capture last saw a stall. PCM that the emulator made before it is old. The emulator stamps
-   * each packet with the wall-clock time when it made it: on emulator 37, live packets came within
-   * 1 ms of their stamp, and after a 1 s block the queued ones were up to 994 ms old.
-   */
+  /** When capture last saw a stall: PCM stamped (wall clock) before it is old. On emulator 37, live
+   * packets came within 1 ms of their stamp; after a 1 s block, queued ones were 994 ms old. */
   #stallSeenAtMs = Number.NEGATIVE_INFINITY;
   /** The end of the last event-loop block that was counted. */
   #blockCountedUntilMs = Number.NEGATIVE_INFINITY;
@@ -388,15 +368,14 @@ export class EmulatorAudioCapture {
 
   /** Frames that the host clock says should have been encoded by now. */
   #clockFrames(now: number): number {
-    return Math.floor((now - this.#clockStartMs) / OPUS_FRAME_MS);
+    // The start plus k frames can round 1 ULP down (performance.now() has fractions): that is k.
+    return Math.floor((now - this.#clockStartMs) / OPUS_FRAME_MS + 1e-6);
   }
 
   /**
-   * Counts an event-loop block that just ended once: the late tick or the PCM that waited sees it
-   * first, so the result does not depend on which runs first. ffmpeg could not get its `drain`
-   * to us during the block, so an encoder block does not count the time that both overlap.
-   * After a stall (a block longer than the drift bound; for example, the host slept), capture
-   * skips the lost time instead of catching up, and drops the emulator's sound from during it.
+   * Counts an event-loop block once, whether the late tick or the waiting PCM sees it first; an
+   * encoder block does not count the time they overlap (no `drain` could come). After a stall (a
+   * block over the drift bound), capture skips the lost time and drops the sound made in it.
    */
   #noteBlock(now: number): void {
     // A block counts from when the waiting timer was due, so timer lateness in each of the tick's
@@ -410,6 +389,8 @@ export class EmulatorAudioCapture {
         this.#encoderBlockedSinceMs = blockedSince + now - Math.max(blockStart, blockedSince);
       }
     }
+    // In the tick's wait, a stall grows only if that wait blocked too (as #tick decides).
+    if (this.#tickYields && now - this.#yieldDueAtMs <= OPUS_FRAME_MS) return;
     const stallMs = now - Math.max(this.#nextTickAtMs, this.#stallSeenAtMs);
     if (stallMs <= MAX_DRIFT_FRAMES * OPUS_FRAME_MS) return;
     this.#stallSeenAtMs = now;
