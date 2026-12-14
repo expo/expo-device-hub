@@ -18,6 +18,12 @@ const PROBE_TIMEOUT_MS = 10_000;
 const PROBE_MAX_BYTES = 8 * 1024 * 1024;
 const PROCESS_GRACE_MS = 500;
 const PROCESS_TERM_MS = 1_000;
+/**
+ * Frames ffmpeg may hold, once it sends packets, before `write()` refuses: it holds about 5, and a
+ * caller can write 20 at once after an event-loop block. Bun's child stdin takes about 2.8 s of
+ * PCM before `write()` returns false, so the pipe alone shows a stuck ffmpeg late.
+ */
+const MAX_FRAMES_IN_FLIGHT = 30;
 
 // @ref-pending LLP 0032#android-audio-track — host Opus encode; ffmpeg has libopus on macOS and EAS Linux
 /**
@@ -135,6 +141,8 @@ export class OpusEncoder {
   #closed = false;
   #failed = false;
   #waitingForDrain = false;
+  #framesIn = 0;
+  #packetsOut = 0;
   #closeTask: Promise<void> | null = null;
 
   constructor(options: OpusEncoderOptions) {
@@ -173,7 +181,7 @@ export class OpusEncoder {
 
   /**
    * Writes one 20 ms frame. Returns false, and drops the frame, while ffmpeg has not read the
-   * previous input or after the encoder stopped.
+   * previous input or holds MAX_FRAMES_IN_FLIGHT frames, or after the encoder stopped.
    */
   write(frame: Buffer): boolean {
     if (frame.length !== OPUS_FRAME_BYTES) {
@@ -182,8 +190,11 @@ export class OpusEncoder {
     if (this.#closed || this.#failed || this.#waitingForDrain || !this.#proc.stdin.writable) {
       return false;
     }
+    // Before the first packet ffmpeg is starting up: only the pipe bounds it.
+    if (this.#packetsOut && this.#framesIn - this.#packetsOut >= MAX_FRAMES_IN_FLIGHT) return false;
     try {
       this.#waitingForDrain = !this.#proc.stdin.write(frame);
+      this.#framesIn++;
       return true;
     } catch (error) {
       this.#fail(`ffmpeg input write failed: ${error instanceof Error ? error.message : error}`);
@@ -210,6 +221,7 @@ export class OpusEncoder {
     for (const packet of packets) {
       // onPacket may close the encoder; deliver nothing after that.
       if (this.#closed || this.#failed) break;
+      this.#packetsOut++;
       this.#options.onPacket(packet);
     }
   }
