@@ -611,7 +611,7 @@ async function follow(
           const audio = resolveAudioOutputConfig();
           if (!audio.enabled && audio.reason === "disabled") {
             // The running server read its audio setting when it started.
-            console.log(`  Audio:     ${AUDIO_OUTPUT_ENV}=0 does not apply to a running server.`);
+            console.log("  Audio:     the audio setting applies only when a server starts.");
           }
         }
         states.push(existing);

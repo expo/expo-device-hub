@@ -266,6 +266,17 @@ describe("DeviceAudioOutput", () => {
     expect(audio.status()).toMatchObject({ state: "idle" });
   });
 
+  test("a helper that exits by itself without a failure still waits before a restart", () => {
+    const { audio, processes, timers } = setup();
+    const main = new FakeTarget();
+    audio.attach(main);
+    main.peers(1);
+    processes[0]!.options.onExit({ failure: null, exitCode: 0, signal: null });
+    expect(processes).toHaveLength(1);
+    expect(audio.status()).toMatchObject({ state: "unavailable", reason: "exited" });
+    expect(timers.map((timer) => timer.ms)).toEqual([30_000]);
+  });
+
   test("leaves the capture alone when audio output is off", () => {
     const { audio, processes } = setup({ enabled: false, reason: "disabled" });
     const main = new FakeTarget();

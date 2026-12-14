@@ -278,19 +278,17 @@ export class DeviceAudioOutput {
     this.droppedChunks += this.process?.droppedChunks ?? 0;
     this.process = undefined;
     this.processes = undefined;
-    if (!exit.failure) {
-      this.state = "idle";
-      this.reconcile();
-      return;
-    }
-    this.failure = exit.failure;
+    // Only a helper that nobody stopped gets here, so a clean exit still counts as a failure:
+    // restarting at once could loop.
+    const failure = exit.failure ?? { code: "exited", message: "helper exited by itself" };
+    this.failure = failure;
     this.state = "unavailable";
     this.setTargetsEnabled(false);
-    if (exit.failure.code === "usage") {
+    if (failure.code === "usage") {
       // The same arguments fail the same way.
       this.permanentFailure = true;
       this.log(
-        `[serve-sim] Audio output unavailable for ${this.udid}: usage (${exit.failure.message}); ` +
+        `[serve-sim] Audio output unavailable for ${this.udid}: usage (${failure.message}); ` +
           "video continues. Not retrying: check the SERVE_SIM_AUDIO_TAP_* settings and restart.",
       );
       return;
@@ -303,8 +301,8 @@ export class DeviceAudioOutput {
     );
     this.retryAt = this.now() + delay;
     this.log(
-      `[serve-sim] Audio output unavailable for ${this.udid}: ${exit.failure.code}` +
-        `${exit.failure.message ? ` (${exit.failure.message})` : ""}; video continues. ` +
+      `[serve-sim] Audio output unavailable for ${this.udid}: ${failure.code}` +
+        `${failure.message ? ` (${failure.message})` : ""}; video continues. ` +
         `Retrying in ${Math.round(delay / 1000)} s.`,
     );
     this.retryTimer?.cancel();
