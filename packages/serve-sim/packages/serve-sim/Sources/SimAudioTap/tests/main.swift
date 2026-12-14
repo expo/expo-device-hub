@@ -404,16 +404,17 @@ timed {
     ring.write(interleaved: audio, frames: 4_096, channels: 2)
     writer.notify()
   }
-  Thread.sleep(forTimeInterval: 0.02)
+  // Then the producer stops: silence follows at real-time pace, from where its audio ends.
+  Thread.sleep(forTimeInterval: 0.5)
   check(writer.stop(), "large-buffer writer stops")
   let elapsed = Date().timeIntervalSince(start)
   close(fds[1])
   reading.wait()
   close(fds[0])
   let samples = received.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-  check(!samples.contains(0), "a producer with 85 ms buffers gets no silence (\(samples.filter { $0 == 0 }.count) zero samples)")
-  // Each buffer arrives whole at the start of its 85 ms, so exactly what was written comes out.
-  check(samples.count == 15 * 4_096 * 2, "a producer with 85 ms buffers gets its frames, no more (\(samples.count / 2) frames in \(elapsed) s)")
+  let audioEnd = (samples.lastIndex { $0 != 0 } ?? 0) + 1
+  check(audioEnd == 15 * 4_096 * 2 && !samples[..<audioEnd].contains(0), "a producer with 85 ms buffers gets its frames, with no silence in them (\(audioEnd / 2) frames)")
+  check(abs(Double(samples.count / 2) / 48_000 - elapsed) < 0.05, "after it stops, the output keeps real-time pace (\(samples.count / 2) frames in \(elapsed) s)")
 }
 
 timed {
