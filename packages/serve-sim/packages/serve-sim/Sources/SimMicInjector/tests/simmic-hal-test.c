@@ -272,12 +272,16 @@ static void usage_refused(void) {
 static void usage_malformed(void) {
   IOProc fake = create_ioproc(DEV_FAKE);
   CHECK(fake.wrap->fake_streams == 1, "the output-only device has a fake input");
-  // A list shorter than its count is applied up to its last whole entry, as
-  // the HAL does with it.
-  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 0) == 0, "a short list is accepted");
-  CHECK(input_on(fake) == 0, "a short list is applied from its entries");
-  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 1) == 0 && input_on(fake) == 1, "short list on again");
+  // The HAL sizes the list by the device's stream count (1 here), not by
+  // mNumberStreams: a list that covers the device is applied even when its
+  // count says more, and a list too small for the device is a size error.
+  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 0) == 0, "a list that covers the device is accepted");
+  CHECK(input_on(fake) == 0, "it is applied from the device's entries");
+  CHECK(set_usage(DEV_FAKE, fake.id, 2, 1, 1) == 0 && input_on(fake) == 1, "on again");
   clear_resync(fake);
+  CHECK(set_usage(DEV_FAKE, fake.id, 1, 0, 0) == ERR_BAD_SIZE,
+        "a list with no entry for the device's stream is a size error");
+  CHECK(input_on(fake) == 1, "a list too small for the device changes nothing");
   AudioObjectPropertyAddress a = {SEL_STREAM_USAGE, SCOPE_INPUT, 0};
   void *id = (void *)fake.id;
   CHECK(hook_SetData(DEV_FAKE, &a, 0, NULL, sizeof(id), &id) == ERR_BAD_SIZE,
@@ -285,7 +289,8 @@ static void usage_malformed(void) {
   CHECK(input_on(fake) == 1, "a payload with no stream count changes nothing");
   CHECK(set_usage(DEV_FAKE, fake.id, 2, 2, 0) == 0, "a complete list is accepted");
   CHECK(input_on(fake) == 0, "a complete list is committed");
-  CHECK(set_usage(DEV_FAKE, fake.id, 0, 0, 0) == 0 && input_on(fake) == 0, "no streams is off");
+  CHECK(set_usage(DEV_FAKE, fake.id, 0, 0, 0) == ERR_BAD_SIZE && input_on(fake) == 0,
+        "a list with no entries is too small for the device");
   CHECK(set_usage(DEV_FAKE, fake.id, 1, 2, 1) == 0, "bytes after the list are allowed");
   CHECK(input_on(fake) == 1 && resync(fake), "input on again, without old data");
   CHECK(g_set_calls == 0, "a fake input never reaches the real setter (%d)", g_set_calls);

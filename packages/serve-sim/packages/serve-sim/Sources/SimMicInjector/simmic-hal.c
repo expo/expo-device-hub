@@ -154,7 +154,7 @@ typedef struct {
   void *id;  // mIOProc
   int any;   // 1 when a stream in the list is on
 } Usage;
-static int parse_stream_usage(const void *data, UInt32 size, Usage *out);
+static int parse_stream_usage(const void *data, UInt32 size, UInt32 device_streams, Usage *out);
 static void commit_stream_usage(AudioObjectID dev, const Usage *u);
 static void refresh_wrap_format(AudioObjectID dev);
 static void note_format(AudioObjectID dev, UInt32 sel, const void *data, UInt32 size);
@@ -821,7 +821,12 @@ static OSStatus hook_SetData(AudioObjectID obj, const AudioObjectPropertyAddress
   int usage_set =
       a->mSelector == SEL_STREAM_USAGE && a->mScope == SCOPE_INPUT && !is_fake_stream(obj);
   Usage usage;
-  int usage_ok = usage_set && parse_stream_usage(data, size, &usage);
+  int usage_ok = 0;
+  if (usage_set) {
+    Device d;
+    UInt32 streams = device_info(obj, &d) ? d.fake_streams : 0;
+    usage_ok = parse_stream_usage(data, size, streams, &usage);
+  }
   if (fake_set(obj, a)) {
     // No HAL property is behind a fake input, so this hook is the setter.
     if (usage_set && !usage_ok) {
@@ -1039,19 +1044,27 @@ typedef struct {
 } StreamUsage;
 #define USAGE_HEADER ((UInt32)offsetof(StreamUsage, mStreamIsOn))
 
-// Returns 1 when the payload has its header (IOProc and stream count). A list
-// shorter than its count is read up to its last whole entry, because the HAL
-// accepts and applies such a payload the same way [observed: host HAL,
-// macOS 27.2, 2026-12-14]; refusing it would let input_on disagree with the
-// HAL until the next usage set.
-static int parse_stream_usage(const void *data, UInt32 size, Usage *out) {
+// The host HAL checks the payload size against the device's own input stream
+// count and reads exactly that many entries; it ignores mNumberStreams
+// [observed: host HAL probes on 1-stream devices and a 2-stream aggregate,
+// macOS 27.2, 2026-12-14]. `device_streams` is that count when this hook
+// knows it (a fake input): then a payload too small for it is refused, as the
+// HAL refuses it, and exactly that many entries are read. With 0 (a real
+// input, where the HAL decides and this runs only after it returned 0), the
+// list is read up to mNumberStreams or its last whole entry.
+static int parse_stream_usage(const void *data, UInt32 size, UInt32 device_streams, Usage *out) {
   if (data == NULL || size < USAGE_HEADER) return 0;
   const char *p = data;
   UInt32 n;
   memcpy(&out->id, p + offsetof(StreamUsage, mIOProc), sizeof(out->id));
   memcpy(&n, p + offsetof(StreamUsage, mNumberStreams), sizeof(n));
   UInt32 present = (size - USAGE_HEADER) / 4;
-  if (n > present) n = present;
+  if (device_streams > 0) {
+    if (present < device_streams) return 0;
+    n = device_streams;
+  } else if (n > present) {
+    n = present;
+  }
   out->any = 0;
   for (UInt32 i = 0; i < n; i++) {
     UInt32 on;
