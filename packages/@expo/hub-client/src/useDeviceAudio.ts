@@ -301,6 +301,7 @@ export function useDeviceAudio(
       clearTimeout(resumeTimerRef.current);
       const refused = () => {
         if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
+        if (pipeline.webAudio && pageHidden()) return;
         silence(pipeline);
         mutedRef.current = true;
         patch(forTrack, { muted: true });
@@ -324,11 +325,12 @@ export function useDeviceAudio(
             void Promise.resolve(resumed).then(settle, settle);
             return resumed;
           }, refused);
-          // Chrome can leave a refused resume() pending. An interrupted context waits for
-          // its next state change instead.
-          resumeTimerRef.current = setTimeout(() => {
-            if (!settled && ctx.state === "suspended" && !pageHidden()) refused();
-          }, RESUME_TIMEOUT_MS);
+          // Chrome can leave a refused resume() pending (no timer if it threw at once). An
+          // interrupted context waits for its next state change instead.
+          if (!mutedRef.current)
+            resumeTimerRef.current = setTimeout(() => {
+              if (!settled && ctx.state === "suspended" && !pageHidden()) refused();
+            }, RESUME_TIMEOUT_MS);
         }
       } else if (sink) {
         ignoreErrors(() => (sink.volume = volumeRef.current));
