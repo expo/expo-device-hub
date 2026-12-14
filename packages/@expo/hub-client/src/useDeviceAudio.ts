@@ -63,6 +63,9 @@ interface Pipeline {
   webAudioRetried: boolean;
 }
 
+/** How long a resume() may stay pending on a suspended context before it counts as refused. */
+const RESUME_TIMEOUT_MS = 2_000;
+
 interface TrackState {
   track: MediaStreamTrack | null;
   muted: boolean;
@@ -235,6 +238,9 @@ const ACTIVATION_EVENTS = ["pointerdown", "pointerup", "touchend", "click", "key
  * Plays a WebRTC device audio track. Every new track starts muted. The volume uses a Web
  * Audio `GainNode`, because iOS Safari ignores `HTMLMediaElement.volume`. Without Web Audio,
  * it falls back to an `<audio>` element and reports whether its volume can change.
+ *
+ * Each hook keeps its own volume while mounted, so two device views can play at different
+ * levels. Every change is stored, and a new hook starts at the stored volume.
  */
 export function useDeviceAudio(
   track: MediaStreamTrack | null | undefined,
@@ -260,6 +266,7 @@ export function useDeviceAudio(
   mutedRef.current = muted;
   const pipelineRef = useRef<Pipeline | null>(null);
   const playAttemptRef = useRef(0);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -304,6 +311,7 @@ export function useDeviceAudio(
     if (pipeline.webAudio && pipeline.sink) ignoreErrors(() => pipeline.sink?.play?.());
     return () => {
       liveTrack.removeEventListener("ended", onEnded);
+      clearTimeout(resumeTimerRef.current);
       if (pipelineRef.current?.track === liveTrack) {
         teardownPipeline(pipelineRef.current);
         pipelineRef.current = null;
@@ -386,6 +394,7 @@ export function useDeviceAudio(
   const startPlayback = useCallback(
     (forTrack: MediaStreamTrack, pipeline: Pipeline) => {
       const attemptId = ++playAttemptRef.current;
+      clearTimeout(resumeTimerRef.current);
       const refused = () => {
         if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
         silence(pipeline);
@@ -403,7 +412,20 @@ export function useDeviceAudio(
             webAudio.audible = true;
           }, refused);
         }
-        if (!mutedRef.current) attempt(() => ctx.resume?.(), refused);
+        if (!mutedRef.current) {
+          let settled = false;
+          attempt(() => {
+            const resumed = ctx.resume?.();
+            const settle = () => void (settled = true);
+            void Promise.resolve(resumed).then(settle, settle);
+            return resumed;
+          }, refused);
+          // Chrome can leave a refused resume() pending. An interrupted context waits for
+          // its next state change instead.
+          resumeTimerRef.current = setTimeout(() => {
+            if (!settled && ctx.state === "suspended") refused();
+          }, RESUME_TIMEOUT_MS);
+        }
       } else if (sink) {
         ignoreErrors(() => (sink.volume = volumeRef.current));
         sink.muted = false;
@@ -426,8 +448,10 @@ export function useDeviceAudio(
       playingSound: false,
       volumeSupported: pipeline.volumeSupported,
     });
-    if (nextMuted) silence(pipeline);
-    else startPlayback(liveTrack, pipeline);
+    if (nextMuted) {
+      clearTimeout(resumeTimerRef.current);
+      silence(pipeline);
+    } else startPlayback(liveTrack, pipeline);
   }, [liveTrack, ensurePipeline, patch, startPlayback]);
 
   // @ref LLP 0032#browser-playback — after an interruption, resume without a click

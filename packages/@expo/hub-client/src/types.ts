@@ -898,8 +898,6 @@ export interface DevicePlayback {
 export interface DeviceClient {
   /** Browser playback for the presented WebRTC surface; consumers render recovery. */
   playback?: DevicePlayback;
-  /** The WebRTC device audio track, once the server sends audio and RTP arrived (LLP 0032). */
-  audioTrack?: MediaStreamTrack | null;
   platform: DevicePlatform;
   status: ConnectionStatus;
   error: string | null;
@@ -1157,6 +1155,8 @@ export interface DeviceClient {
 
   /** Element kind {@link DeviceScreen} should render for this client. */
   videoKind: VideoSurfaceKind;
+  /** The WebRTC device audio track, once the server sends audio and RTP arrived (LLP 0032). */
+  audioTrack?: MediaStreamTrack | null;
   /**
    * Ref callback for the paint target. The hook owns the element: `canvas`
    * receives decoded H.264 frames, `img` points at MJPEG, and `video` receives

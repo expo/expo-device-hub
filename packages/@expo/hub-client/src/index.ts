@@ -68,7 +68,6 @@ export { useMobileViewport } from "./useMobileViewport";
 
 export { usePlaybackRecovery } from "./usePlaybackRecovery";
 
-export { answerAcceptsAudio } from "./webrtc-audio";
 export { AudioControls, type AudioControlsProps } from "./AudioControls";
 export {
   type DeviceAudioState,
