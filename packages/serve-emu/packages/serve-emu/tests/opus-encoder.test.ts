@@ -181,6 +181,23 @@ describe("OpusEncoder process", () => {
     expect(proc.kills).toEqual([]);
   });
 
+  test("refuses frames while ffmpeg holds 30 without a packet out, after its first packet", async () => {
+    const { spawnProcess, proc } = fakeSpawn();
+    const encoder = new OpusEncoder({ onPacket: () => {}, onExit: () => {}, spawnProcess });
+    proc.stdin.write = () => true; // A pipe that does not push back, as Bun's for 2.8 s.
+    const frame = () => encoder.write(Buffer.alloc(OPUS_FRAME_BYTES));
+    const write = (count: number) => Array.from({ length: count }).filter(frame).length;
+    const packets = (count: number) => {
+      for (let n = 0; n < count; n++) proc.stdout.emit("data", oggPage([Buffer.from([1])]));
+    };
+    expect(write(40)).toBe(40); // While ffmpeg starts, only the pipe bounds it.
+    packets(1);
+    expect(write(5)).toBe(0);
+    packets(20);
+    expect(write(20)).toBe(11); // 40 in and 21 out: 19 held, so 11 more fit.
+    await encoder.close();
+  });
+
   test("delivers no packet after a listener closes the encoder", async () => {
     const { spawnProcess, proc } = fakeSpawn();
     const packets: Buffer[] = [];
