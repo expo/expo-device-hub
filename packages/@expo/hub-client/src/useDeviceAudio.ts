@@ -93,6 +93,32 @@ function ignoreErrors(run: () => unknown): void {
   attempt(run, () => {});
 }
 
+/** How many hooks play unmuted, and the session type the page had before the first one. */
+let playbackSessionHolders = 0;
+let typeBeforePlayback: string | null = null;
+
+/**
+ * While any hook plays unmuted, asks Safari (Audio Session API) to play the page's audio as
+ * media: with the default session, iOS can treat Web Audio as a UI sound that the silent switch
+ * mutes. When the last one stops, the earlier type comes back, so a muted preview does not keep
+ * the "playback" session that can pause other audio on the device.
+ */
+function holdPlaybackSession(hold: boolean): void {
+  playbackSessionHolders += hold ? 1 : -1;
+  ignoreErrors(() => {
+    const session = (globalThis.navigator as { audioSession?: { type: string } } | undefined)
+      ?.audioSession;
+    if (!session) return;
+    if (hold && playbackSessionHolders === 1) {
+      typeBeforePlayback = session.type;
+      session.type = "playback";
+    } else if (!hold && playbackSessionHolders === 0 && typeBeforePlayback !== null) {
+      session.type = typeBeforePlayback;
+      typeBeforePlayback = null;
+    }
+  });
+}
+
 /** Takes the pipeline off the speakers. */
 function silence({ webAudio, sink }: Pipeline): void {
   if (webAudio) {
@@ -271,6 +297,12 @@ export function useDeviceAudio(
   const pipelineRef = useRef<Pipeline | null>(null);
   const playAttemptRef = useRef(0);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const holdsSessionRef = useRef(false);
+  const setSessionHeld = useCallback((held: boolean) => {
+    if (holdsSessionRef.current === held) return;
+    holdsSessionRef.current = held;
+    holdPlaybackSession(held);
+  }, []);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -316,6 +348,7 @@ export function useDeviceAudio(
     return () => {
       liveTrack.removeEventListener("ended", onEnded);
       clearTimeout(resumeTimerRef.current);
+      setSessionHeld(false);
       if (pipelineRef.current?.track === liveTrack) {
         teardownPipeline(pipelineRef.current);
         pipelineRef.current = null;
@@ -323,7 +356,7 @@ export function useDeviceAudio(
       // The pipeline is gone, so this track must start muted if it comes back.
       setState((previous) => (previous.track === liveTrack ? INITIAL_TRACK_STATE : previous));
     };
-  }, [liveTrack, ensurePipeline, patch]);
+  }, [liveTrack, ensurePipeline, patch, setSessionHeld]);
 
   // While muted, sample the level for the "device is playing sound" sign.
   useEffect(() => {
@@ -403,6 +436,7 @@ export function useDeviceAudio(
         if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
         silence(pipeline);
         mutedRef.current = true;
+        setSessionHeld(false);
         patch(forTrack, { muted: true, playingSound: false });
       };
       const { webAudio, sink } = pipeline;
@@ -438,7 +472,7 @@ export function useDeviceAudio(
         refused();
       }
     },
-    [patch],
+    [patch, setSessionHeld],
   );
 
   const toggleMute = useCallback(() => {
@@ -452,13 +486,14 @@ export function useDeviceAudio(
       playingSound: false,
       volumeSupported: pipeline.volumeSupported,
     });
+    setSessionHeld(!nextMuted);
     if (nextMuted) {
       clearTimeout(resumeTimerRef.current);
       silence(pipeline);
     } else {
       startPlayback(liveTrack, pipeline);
     }
-  }, [liveTrack, ensurePipeline, patch, startPlayback]);
+  }, [liveTrack, ensurePipeline, patch, setSessionHeld, startPlayback]);
 
   // @ref LLP 0032#browser-playback — after an interruption, resume without a click
   // While unmuted, a context that stops (iOS interrupts it, or the browser suspends or closes

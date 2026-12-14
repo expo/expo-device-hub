@@ -261,6 +261,49 @@ describe("useDeviceAudio", () => {
     expect(h.renders.every((render) => render.muted)).toBe(true);
   });
 
+  test("an unmuted hook holds Safari's playback audio session; mute, refusal and unmount release it", async () => {
+    stubPage();
+    const audioSession = { type: "ambient" };
+    stubGlobal("navigator", { audioSession });
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    expect(audioSession.type).toBe("ambient");
+    await act(async () => h.state.toggleMute());
+    expect(audioSession.type).toBe("playback");
+    await act(async () => h.state.toggleMute());
+    expect(audioSession.type).toBe("ambient");
+    fake.audio.failure = "rejects";
+    await act(async () => h.state.toggleMute());
+    expect([h.state.muted, audioSession.type]).toEqual([true, "ambient"]);
+    fake.audio.failure = null;
+    await act(async () => h.state.toggleMute());
+    expect(audioSession.type).toBe("playback");
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    expect(audioSession.type).toBe("ambient");
+  });
+
+  test("the playback session stays while another device view plays unmuted", async () => {
+    stubPage();
+    const audioSession = { type: "auto" };
+    stubGlobal("navigator", { audioSession });
+    const views: DeviceAudioState[] = [];
+    const [fakeA, fakeB] = [createFakeAudio(), createFakeAudio()];
+    const [trackA, trackB] = [newTrack(), newTrack()];
+    function TwoViews() {
+      views[0] = useDeviceAudio(trackA, { storage: null, ...fakeA.options });
+      views[1] = useDeviceAudio(trackB, { storage: null, ...fakeB.options });
+      return null;
+    }
+    await act(async () => void (renderer = create(<TwoViews />)));
+    await act(async () => views[0].toggleMute());
+    await act(async () => views[1].toggleMute());
+    await act(async () => views[0].toggleMute());
+    expect(audioSession.type).toBe("playback");
+    await act(async () => views[1].toggleMute());
+    expect(audioSession.type).toBe("auto");
+  });
+
   test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -559,6 +602,34 @@ describe("useDeviceAudio", () => {
     expect(h.state).toMatchObject({ muted: true, playingSound: true });
     await act(async () => h.state.toggleMute());
     expect(h.state.playingSound).toBe(false);
+  });
+
+  test("the sign needs a level above the threshold, holds through short gaps, and stops in a hidden tab", async () => {
+    jest.useFakeTimers();
+    try {
+      stubPage();
+      const fake = createFakeAudio();
+      fake.audio.level = 0.005;
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      const tick = (ms: number) => act(async () => void jest.advanceTimersByTime(ms));
+      await tick(120);
+      expect(h.state.playingSound).toBe(false);
+      fake.audio.level = 0.5;
+      await tick(120);
+      expect(h.state.playingSound).toBe(true);
+      // Silence shorter than the hold time keeps the sign; longer silence clears it.
+      fake.audio.level = 0;
+      await tick(240);
+      expect(h.state.playingSound).toBe(true);
+      await tick(240);
+      expect(h.state.playingSound).toBe(false);
+      fake.audio.level = 0.5;
+      (globalThis.document as { hidden: boolean }).hidden = true;
+      await tick(240);
+      expect(h.state.playingSound).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("a page gesture resumes a suspended context for the sign, still without sound", async () => {
