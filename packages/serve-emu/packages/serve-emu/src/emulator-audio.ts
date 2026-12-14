@@ -78,9 +78,9 @@ export type EmulatorAudioCaptureSnapshot = {
   running: boolean;
   listeners: number;
   packetsEncoded: number;
-  /** Frames of silence that capture added while the emulator sent nothing. */
+  /** Frames of silence added: while the emulator sent nothing, or when it fell 400 ms behind. */
   silentFrames: number;
-  /** Frames dropped because the emulator ran ahead of the host clock. */
+  /** Frames of PCM dropped: the emulator ran 400 ms ahead of the host clock, or from a stall. */
   droppedFrames: number;
   encoderDroppedFrames: number;
   streamRestarts: number;
@@ -453,8 +453,8 @@ export class EmulatorAudioCapture {
     }
   }
 
-  #scheduleTick(): void {
-    const nextAt = this.#clockStartMs + (this.#clockFrames(this.#clock.now()) + 1) * OPUS_FRAME_MS;
+  #scheduleTick(now = this.#clock.now()): void {
+    const nextAt = this.#clockStartMs + (this.#clockFrames(now) + 1) * OPUS_FRAME_MS;
     const delay = Math.max(1, nextAt - this.#clock.now());
     this.#nextTickAtMs = nextAt;
     this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), delay);
@@ -464,7 +464,7 @@ export class EmulatorAudioCapture {
     this.#tickTimer = null;
     const abort = this.#abort;
     if (!abort) return;
-    const now = this.#clock.now();
+    const now = Math.max(this.#clock.now(), this.#nextTickAtMs); // Bun can fire it 1 ms early.
     this.#noteBlock(now);
     if (!this.#tickYielded && now - this.#nextTickAtMs > TICK_LATE_MS) {
       this.#tickYielded = true;
@@ -510,7 +510,7 @@ export class EmulatorAudioCapture {
     ) {
       this.#encoderFailed(`ffmpeg did not read its input for ${ENCODER_STUCK_MS} ms`);
     }
-    this.#scheduleTick();
+    this.#scheduleTick(now);
   }
 
   #encode(frame: Buffer): void {

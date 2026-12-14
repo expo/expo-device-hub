@@ -358,23 +358,6 @@ describe("EmulatorAudioCapture", () => {
     expect(capture.snapshot().lastError).toBeNull();
   });
 
-  test("restarts the clock after a long stall also while PCM flows", async () => {
-    const { clock, streams, encoders, capture } = setup();
-    capture.subscribe(() => {});
-    clock.jump(5_000);
-    // PCM that queued during the stall arrives before the late tick runs.
-    streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES) });
-    await clock.advance(0);
-    const silent = capture.snapshot().silentFrames;
-    for (let step = 0; step < 10; step++) {
-      streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES) });
-      await clock.advance(20);
-    }
-    // No silence between the frames of sound: the clock skipped the stall.
-    expect(capture.snapshot().silentFrames).toBe(silent);
-    expect(encoders.last.frames.length).toBeLessThan(15);
-  });
-
   test("drops the PCM that queued during a stall, in either order, and goes on live", async () => {
     // The emulator can keep the stall's whole PCM, a part of it, or none (it stalled too).
     const cases = [
@@ -516,7 +499,7 @@ describe("EmulatorAudioCapture", () => {
     expect(adbCalls).toBe(0);
   });
 
-  test("counts a stuck encoder from the end of a short stall when it stuck after it", async () => {
+  test("counts a stuck encoder from the end of a 300 ms block when it stuck after it", async () => {
     const { clock, streams, encoders, capture } = setup();
     capture.subscribe(() => {});
     streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
@@ -535,21 +518,38 @@ describe("EmulatorAudioCapture", () => {
     expect(elapsed).toBeLessThanOrEqual(530);
   });
 
-  test("a write refused just before a long block does not restart a healthy encoder", async () => {
-    const { clock, streams, encoders, capture } = setup();
+  test("a write refused just before a long block: a healthy encoder goes on, a stuck one restarts", async () => {
+    for (const stuck of [false, true]) {
+      const { clock, streams, encoders, capture } = setup();
+      capture.subscribe(() => {});
+      streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+      await clock.advance(20);
+      // The loop is busy (the tick is 45 ms late), a write is refused, then the loop blocks.
+      clock.jump(65);
+      encoders.last.accept = false;
+      streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+      clock.jump(480);
+      encoders.last.accept = !stuck;
+      streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 25) });
+      // A stuck ffmpeg restarts 500 ms after the block, not counting the block.
+      await clock.advance(520);
+      expect(capture.snapshot().lastError?.includes("did not read its input") ?? false).toBe(stuck);
+      capture.close();
+    }
+  });
+
+  test("a tick that fires up to 1 ms early sends its frame, with no extra timer", async () => {
+    const { clock, encoders, capture } = setup();
+    const setTimeout = clock.setTimeout.bind(clock);
+    let timers = 0;
+    clock.setTimeout = (callback, ms) => {
+      timers++;
+      return setTimeout(callback, ms);
+    };
+    clock.delay = -0.8;
     capture.subscribe(() => {});
-    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
-    await clock.advance(20);
-    // The loop is busy (the tick is 45 ms late), a write is refused, then the loop blocks.
-    clock.jump(65);
-    encoders.last.accept = false;
-    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
-    clock.jump(480);
-    encoders.last.accept = true;
-    streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 25) });
-    await clock.advance(100);
-    expect(encoders.instances).toHaveLength(1);
-    expect(capture.snapshot().lastError).toBeNull();
+    await clock.advance(200);
+    expect([encoders.last.frames.length, timers]).toEqual([10, 11]);
     capture.close();
   });
 
@@ -866,7 +866,7 @@ describe("EmulatorAudioCapture", () => {
 
     clock.jump(5_000);
     await clock.advance(1);
-    // A stall above a second writes one frame and starts the clock again from now.
+    // A stall above the drift bound writes one frame and starts the clock again from now.
     expect(encoders.last.frames).toHaveLength(11);
     await clock.advance(20);
     expect(encoders.last.frames).toHaveLength(12);
