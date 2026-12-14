@@ -120,6 +120,13 @@ describe("readSenderStats", () => {
     expect(readSenderStats({ sessions: "nope" }).sessions).toEqual([]);
     expect(readSenderStats({ sessions: [42, null] }).sessions).toEqual([]);
   });
+
+  test("passes the capture's audio status through, and drops one that is not an object", () => {
+    const audio = { enabled: true, peers: 1, recording: true, pushedFrames: 480 };
+    expect(readSenderStats({ sessions: [], audio }).audio).toEqual(audio);
+    expect(readSenderStats({ sessions: [], audio: "on" }).audio).toBeNull();
+    expect(readSenderStats({ sessions: [] }).audio).toBeNull();
+  });
 });
 
 describe("GET /webrtc/stats", () => {
