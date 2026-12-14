@@ -2,10 +2,10 @@
 
 **Type:** Decision
 **Status:** Draft
-**Systems:** ServeSim, ServeEmu, HubClient, CI
+**Systems:** ServeSim, ServeEmu, HubClient, HubComponents, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-12-11
-**Revised:** 2026-12-14 (Android capture: gRPC token at boot); 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
+**Revised:** 2026-12-14 (Browser playback: the playing-sound sign needs a running `AudioContext`; where the UI lives); 2026-12-14 (Android capture: gRPC token at boot); 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
 **Related:** LLP 0002, LLP 0007, LLP 0026
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
@@ -121,11 +121,12 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
 
 1. **Always start muted.** A new preview never plays device sound before the viewer acts. This holds even when the device is playing sound.
 2. **Obvious controls.** While audio is available, a mute button and a volume slider are visible on the device view. While muted and the device plays sound, the view shows that the device is playing sound.
+   - **The sign needs a running `AudioContext`.** The browser measures the sound level with Web Audio [observed: PR #765 `useDeviceAudio`]. A browser can keep the `AudioContext` suspended until the first click, and then the sign does not show before that click [inferred].
 3. **Unmute only from a viewer action.** The click on the mute button starts playback in that gesture, so browser autoplay rules allow it.
    - **After an interruption, resume.** When playback stops while the viewer has it unmuted (for example, iOS Safari interrupts the audio, or the browser suspends or closes the `AudioContext`), the browser tries to resume playback without a click. If the browser refuses, the control shows muted, and the viewer must click to hear sound again [confirmed: Eric Dauenhauer, 2026-12-14].
 4. **Remember volume, not mute.** The browser remembers the volume level for each browser. Mute always starts on.
 5. **No audio control without WebRTC.** MJPEG and H.264 previews carry no audio, so the control is hidden.
-6. **Where the UI lives.** Device Hub shows the control in `@expo/hub-client` for iOS and Android. The serve-sim standalone preview has its own control. The serve-emu standalone preview gets no audio UI.
+6. **Where the UI lives.** `@expo/hub-client` has the control (`AudioControls`) and the playback hook (`useDeviceAudio`), for iOS and Android. In the Device Hub dashboard, the device frame in `@expo/hub-components` owns the audio and shows the control below the frame, so audio continues across a 2D and 3D switch [observed: PR #765 `PhoneFrame.tsx`]. The serve-sim standalone preview has its own control. The serve-emu standalone preview gets no audio UI.
 
 ### Capture lifetime
 
