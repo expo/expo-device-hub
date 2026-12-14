@@ -109,13 +109,26 @@ export class DeviceAudioOutput {
   attach(target: AudioCaptureTarget): void {
     // Off for the whole session: a capture starts with audio off and answers it inactive.
     if (!this.config.enabled || this.closed || this.unsubscribes.has(target)) return;
+    try {
+      target.setAudioOutputEnabled(this.available());
+    } catch (error) {
+      // Audio must never stop video: this capture answers without audio.
+      this.log(
+        `[serve-sim] audio output unavailable for a capture of ${this.udid}: ${String(error)}`,
+      );
+      return;
+    }
     this.peers.set(target, 0);
-    target.setAudioOutputEnabled(this.available());
-    const unsubscribe = target.subscribeAudioPeers((count) => {
-      if (!this.peers.has(target)) return;
-      this.peers.set(target, count);
-      this.reconcile();
-    });
+    let unsubscribe: Promise<() => Promise<void>>;
+    try {
+      unsubscribe = target.subscribeAudioPeers((count) => {
+        if (!this.peers.has(target)) return;
+        this.peers.set(target, count);
+        this.reconcile();
+      });
+    } catch (error) {
+      unsubscribe = Promise.reject(error);
+    }
     this.unsubscribes.set(target, unsubscribe);
     unsubscribe.catch((error) => {
       this.log(`[serve-sim] audio peer watch failed for ${this.udid}: ${String(error)}`);

@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
+import type { AudioCaptureTarget } from "../../audio-output/device-audio";
 import type { MjpegFrame, NativeCaptureOptions, NativeDeviceStateSnapshot } from "../../native";
 
 const DEVICE = "404F2659-7202-4450-8465-912BD2AB744B";
@@ -91,6 +92,24 @@ mock.module("../../native", () => ({
     }
   },
 }));
+const deviceAudio = await import("../../audio-output/device-audio");
+const audioTargets: unknown[] = [];
+let audioDetachGate: Promise<void> | undefined;
+/** The real class, which the unit runner turns off, with attach recorded and detach gated. */
+class RecordingAudio extends deviceAudio.DeviceAudioOutput {
+  override attach(target: AudioCaptureTarget) {
+    audioTargets.push(target);
+    super.attach(target);
+  }
+  override async detach(target: AudioCaptureTarget) {
+    await audioDetachGate;
+    await super.detach(target);
+  }
+}
+mock.module("../../audio-output/device-audio", () => ({
+  ...deviceAudio,
+  DeviceAudioOutput: RecordingAudio,
+}));
 const { simMiddleware } = await import("../../middleware");
 const { closeDeviceSession } = await import("../../device-session");
 let middleware = simMiddleware({ basePath: "/sim", device: DEVICE });
@@ -115,6 +134,8 @@ afterEach(async () => {
   startBarrier = undefined;
   settingsBarrier = undefined;
   offerBarrier = undefined;
+  audioDetachGate = undefined;
+  audioTargets.length = 0;
   middleware = simMiddleware({ basePath: "/sim", device: DEVICE });
 });
 
@@ -256,6 +277,21 @@ test("keeps WebRTC captures alive after SDP, shares sessions, and closes each pa
   closeDeviceSession(DEVICE);
   await waitUntil(() => cover.stopped);
   expect(cover.sessions.size).toBe(0);
+});
+
+test("a panel capture joins device audio and stops only after its audio watch ended", async () => {
+  const id = crypto.randomUUID();
+  const offer = json({ type: "offer", sdp: "v=0", sessionId: id });
+  expect((await request("panel/3/webrtc/offer", offer))!.status).toBe(200);
+  const inner = captures.find((capture) => capture.screenId === 3)!;
+  expect(audioTargets).toContain(inner);
+  let release = () => {};
+  audioDetachGate = new Promise<void>((resolve) => (release = resolve));
+  expect((await request("panel/3/webrtc/close", json({ sessionId: id })))!.status).toBe(204);
+  await Bun.sleep(20);
+  expect(inner.stopped).toBe(false);
+  release();
+  await waitUntil(() => inner.stopped);
 });
 
 test("does not start capture for stats, close, preflight, or direct-helper invalid IDs", async () => {

@@ -549,4 +549,23 @@ describe("DeviceAudioOutput", () => {
     expect(main.enabled).toEqual([true, false, true]);
     expect(processes).toHaveLength(2);
   });
+
+  test("a capture that cannot take audio settings stays out of audio and does not throw", async () => {
+    const { audio, logs } = setup();
+    const released = new FakeTarget();
+    released.setAudioOutputEnabled = () => {
+      throw new Error("capture released");
+    };
+    const sync = new FakeTarget();
+    sync.subscribeAudioPeers = () => {
+      throw new Error("no native method");
+    };
+    expect(() => audio.attach(released)).not.toThrow();
+    expect(() => audio.attach(sync)).not.toThrow();
+    await flush();
+    expect(released.onPeers).toBeUndefined();
+    expect(audio.status().peers).toBe(0);
+    expect(logs.join("\n")).toContain("capture released");
+    expect(logs.join("\n")).toContain("no native method");
+  });
 });

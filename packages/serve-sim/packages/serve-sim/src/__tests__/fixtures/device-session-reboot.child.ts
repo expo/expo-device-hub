@@ -20,6 +20,8 @@ let nativePhysicalOrientation: string | undefined;
 let copyTurnGate: Promise<void> | undefined;
 let copyEntered = () => {};
 let copyTurns = 0;
+const audioOrder: string[] = [];
+let audioSuspendGate: Promise<void> | undefined;
 class Hid {
   screens: number[] = [];
   angles: number[] = [];
@@ -118,8 +120,11 @@ class Capture {
   async stop() {}
   async suspendForReboot() {
     suspended++;
+    audioOrder.push("capture.suspend");
   }
-  async resumeAfterReboot() {}
+  async resumeAfterReboot() {
+    audioOrder.push("capture.resume");
+  }
   async subscribeScreenChanges() {
     return async () => {};
   }
@@ -159,6 +164,28 @@ mock.module("../../capabilities/clipboard", () => ({
     }),
   }),
 }));
+const deviceAudio = await import("../../audio-output/device-audio");
+/** The real class, which the unit runner turns off, with each lifecycle call recorded. */
+class RecordingAudio extends deviceAudio.DeviceAudioOutput {
+  override async suspend() {
+    audioOrder.push("audio.suspend");
+    await audioSuspendGate;
+    await super.suspend();
+    audioOrder.push("audio.suspended");
+  }
+  override resume() {
+    audioOrder.push("audio.resume");
+    super.resume();
+  }
+  override async close() {
+    audioOrder.push("audio.close");
+    await super.close();
+  }
+}
+mock.module("../../audio-output/device-audio", () => ({
+  ...deviceAudio,
+  DeviceAudioOutput: RecordingAudio,
+}));
 const { DeviceSession } = await import("../../device-session");
 class Socket extends EventEmitter {
   closedCode?: number;
@@ -182,6 +209,7 @@ afterEach(() => {
   gate = undefined;
   keyboardProbe = undefined;
   keyboardGate = undefined;
+  audioSuspendGate = undefined;
 });
 async function start() {
   writeSavedHingeState("00000000-0000-0000-0000-000000000333", {});
@@ -199,6 +227,29 @@ async function start() {
 function send(socket: Socket, tag: number, body: object) {
   socket.emit("message", Buffer.concat([Buffer.from([tag]), Buffer.from(JSON.stringify(body))]));
 }
+
+test("device audio stops before the capture suspends and starts again after the device is back", async () => {
+  await start();
+  audioOrder.length = 0;
+  let release = () => {};
+  audioSuspendGate = new Promise<void>((resolve) => (release = resolve));
+  const pause = session.suspendForReboot();
+  await Bun.sleep(10);
+  // The helper's device is going away: the capture waits until the helper stopped.
+  expect(audioOrder).toEqual(["audio.suspend"]);
+  release();
+  await pause;
+  await session.resumeAfterReboot();
+  expect(audioOrder).toEqual([
+    "audio.suspend",
+    "audio.suspended",
+    "capture.suspend",
+    "capture.resume",
+    "audio.resume",
+  ]);
+  await session.close();
+  expect(audioOrder.at(-1)).toBe("audio.close");
+});
 
 test("rebinds an unchanged active panel to the replacement HID before admission", async () => {
   await start();
