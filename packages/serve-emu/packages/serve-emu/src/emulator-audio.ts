@@ -1,9 +1,9 @@
 import {
   EmulatorGrpcClient,
-  ensureEmulatorGrpcEndpoint,
+  findEmulatorGrpcEndpoint,
   type AudioOutputFormat,
   type EmulatorAudioPacket,
-  type GrpcEndpoint,
+  type EmulatorGrpcDiscoveryDependencies,
 } from "./emulator-grpc.ts";
 import {
   OPUS_CHANNELS,
@@ -47,8 +47,10 @@ const MAX_CATCH_UP_FRAMES = 50;
  * `drain` come in, and the block is not taken for an idle emulator or a stuck encoder.
  */
 const TICK_LATE_MS = OPUS_FRAME_MS / 2;
+/** A tick this late is an event-loop block, not timer jitter on a loaded host. */
+const BLOCK_MS = 100;
 /**
- * After a stall, PCM that comes in this soon is the emulator's sound from during the stall. It is
+ * After a stall (a block longer than MAX_DRIFT_FRAMES), PCM that comes in this soon is the emulator's sound from during the stall. It is
  * old, so capture drops it and continues with live sound. Encoding it would keep the stream up to
  * MAX_DRIFT_FRAMES ahead of the host clock for the rest of the capture.
  */
@@ -106,19 +108,14 @@ const realClock: EmulatorAudioClock = {
 
 export function streamOpenerForSerial(
   serial: string,
-  discover: (serial: string, signal?: AbortSignal) => Promise<GrpcEndpoint> = (
-    endpointSerial,
-    signal,
-  ) => ensureEmulatorGrpcEndpoint(endpointSerial, signal),
+  discovery: EmulatorGrpcDiscoveryDependencies = {},
 ): EmulatorAudioStreamOpener {
   return async (onPacket, signal) => {
     // @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — the token endpoint, never -grpc
-    // Discover again for every call: a restarted emulator can have a new port and token.
-    const endpoint = await discover(serial, signal);
-    if (!endpoint.token) {
-      // Discovery can fall back to a port without a token (`adb emu grpc`): not for audio.
-      throw new Error(`emulator ${serial} has no gRPC endpoint with a token`);
-    }
+    // Read the emulator's discovery file for every call: a restarted emulator can have a new port
+    // and token. Never activate gRPC: `adb emu grpc` opens a port without a token.
+    const endpoint = findEmulatorGrpcEndpoint(serial, discovery);
+    if (!endpoint?.token) throw new Error(`emulator ${serial} has no gRPC endpoint with a token`);
     const client = new EmulatorGrpcClient(endpoint);
     try {
       await client.streamAudio(EMULATOR_AUDIO_FORMAT, onPacket, signal);
@@ -199,6 +196,8 @@ export class EmulatorAudioCapture {
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
   #discardPcmUntilMs = Number.NEGATIVE_INFINITY;
+  /** The end of the last event-loop block that was counted. */
+  #blockCountedUntilMs = Number.NEGATIVE_INFINITY;
   /** True while a late tick waits one turn of the event loop. */
   #tickYielded = false;
   #clockStartMs = 0;
@@ -271,6 +270,7 @@ export class EmulatorAudioCapture {
     this.#idle = true;
     this.#tickYielded = false;
     this.#discardPcmUntilMs = Number.NEGATIVE_INFINITY;
+    this.#blockCountedUntilMs = Number.NEGATIVE_INFINITY;
     this.#startEncoder();
     this.#scheduleTick();
     void this.#readLoop(abort.signal);
@@ -393,11 +393,29 @@ export class EmulatorAudioCapture {
    * Both the tick and arriving PCM check, so the result does not depend on which runs first.
    */
   #skipStall(now: number): void {
-    if (this.#clockFrames(now) - this.#frames > MAX_CATCH_UP_FRAMES) {
-      this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
-      this.#queue.clear();
-      this.#discardPcmUntilMs = now + STALL_DISCARD_MS;
+    if (this.#clockFrames(now) - this.#frames > MAX_CATCH_UP_FRAMES) this.#skipLostTime(now);
+  }
+
+  #skipLostTime(now: number): void {
+    this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
+    this.#queue.clear();
+    this.#discardPcmUntilMs = now + STALL_DISCARD_MS;
+  }
+
+  /**
+   * Counts an event-loop block that just ended once: the late tick or the PCM that waited sees it
+   * first. ffmpeg could not get its `drain` to us during the block, so an encoder block that
+   * began before it does not count that time. A block longer than the drift bound is a stall.
+   */
+  #noteBlock(now: number): void {
+    const blockStart = Math.max(this.#nextTickAtMs, this.#blockCountedUntilMs);
+    const blockMs = now - blockStart;
+    if (blockMs < BLOCK_MS) return;
+    this.#blockCountedUntilMs = now;
+    if (this.#encoderBlockedSinceMs !== null && this.#encoderBlockedSinceMs <= blockStart) {
+      this.#encoderBlockedSinceMs += blockMs;
     }
+    if (blockMs > MAX_DRIFT_FRAMES * OPUS_FRAME_MS) this.#skipLostTime(now);
   }
 
   #receivePcm(audio: Buffer): void {
@@ -405,6 +423,7 @@ export class EmulatorAudioCapture {
     if (!audio.length) return;
     const abort = this.#abort;
     const now = this.#clock.now();
+    this.#noteBlock(now);
     this.#skipStall(now);
     this.#lastPcmAtMs = now;
     this.#idle = false;
@@ -437,12 +456,9 @@ export class EmulatorAudioCapture {
     const abort = this.#abort;
     if (!abort) return;
     const now = this.#clock.now();
-    const lateMs = now - this.#nextTickAtMs;
-    if (!this.#tickYielded && lateMs > TICK_LATE_MS) {
+    this.#noteBlock(now);
+    if (!this.#tickYielded && now - this.#nextTickAtMs > TICK_LATE_MS) {
       this.#tickYielded = true;
-      // ffmpeg could not get its `drain` to us during the block: count only the time the
-      // event loop ran. The next write that works clears the block.
-      if (this.#encoderBlockedSinceMs !== null) this.#encoderBlockedSinceMs += lateMs;
       this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), 1);
       return;
     }
@@ -459,11 +475,6 @@ export class EmulatorAudioCapture {
         this.#idle = true;
         behind = Math.min(Math.max(behind, 1), MAX_IDLE_FILL_FRAMES);
         this.#clockStartMs = now - (this.#frames + behind) * OPUS_FRAME_MS;
-      } else if (behind > MAX_DRIFT_FRAMES) {
-        // Idle through an event-loop block longer than the drift bound: skip the lost time
-        // instead of sending a burst of more than MAX_DRIFT_FRAMES of silence.
-        this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
-        behind = 1;
       }
       // Flush the end of the last sound, then fill with silence up to now.
       if (this.#queue.bytes > 0) {
@@ -482,8 +493,8 @@ export class EmulatorAudioCapture {
     // A listener stopped capture during a packet, or stopped and started it again: that run
     // has its own timer.
     if (this.#abort !== abort) return;
-    // Only the tick decides that ffmpeg is stuck. The block time is not counted (see above),
-    // and the tick runs after a turn of the event loop, so a waiting `drain` has come in.
+    // Only the tick decides that ffmpeg is stuck: it runs after a turn of the event loop, so a
+    // waiting `drain` has come in. Event-loop blocks are not counted (#noteBlock).
     if (
       this.#encoder &&
       this.#encoderBlockedSinceMs !== null &&
