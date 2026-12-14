@@ -10,6 +10,9 @@
 //         events; an exit still happens within 2 s.
 // Exit:   0 after SIGTERM or SIGINT, 2 usage, 3 permission required,
 //         4 simulator not found or shut down, 5 other failure.
+//         Exit 5 with a tap-failed message "the tap's format changed ..." means the host
+//         output format changed; it is safe to start the helper again. The change is
+//         found within 250 ms, so up to 250 ms of audio before the exit can be wrong.
 import Darwin
 import Foundation
 
