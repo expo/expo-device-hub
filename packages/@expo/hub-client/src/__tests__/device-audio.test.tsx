@@ -187,8 +187,10 @@ async function mountAudio(
   strict = false,
 ) {
   let state!: DeviceAudioState;
+  const renders: Array<{ available: boolean; muted: boolean }> = [];
   function Harness({ track }: { track: MediaStreamTrack | null }) {
     state = useDeviceAudio(track, { storage, ...fake.options });
+    renders.push({ available: state.available, muted: state.muted });
     return null;
   }
   const wrap = (element: ReactElement) => (strict ? <StrictMode>{element}</StrictMode> : element);
@@ -197,6 +199,7 @@ async function mountAudio(
     get state() {
       return state;
     },
+    renders,
     setTrack: (next: MediaStreamTrack | null) =>
       act(async () => renderer!.update(wrap(<Harness track={next} />))),
   };
@@ -240,6 +243,27 @@ describe("device audio volume storage", () => {
 });
 
 describe("useDeviceAudio", () => {
+  test("a new track reads as muted from its first render, before any effect", async () => {
+    stubPage();
+    const h = await mountAudio(createFakeAudio(), memoryStorage(), newTrack());
+    expect(h.renders[0]).toEqual({ available: true, muted: true });
+    await act(async () => h.state.toggleMute());
+    h.renders.length = 0;
+    await h.setTrack(newTrack());
+    expect(h.renders.length).toBeGreaterThan(0);
+    expect(h.renders.every((render) => render.muted)).toBe(true);
+  });
+
+  test("the unmute click asks Safari for a playback audio session", async () => {
+    stubPage();
+    const audioSession = { type: "auto" };
+    stubGlobal("navigator", { audioSession });
+    const h = await mountAudio(createFakeAudio(), memoryStorage(), newTrack());
+    expect(audioSession.type).toBe("auto");
+    await act(async () => h.state.toggleMute());
+    expect(audioSession.type).toBe("playback");
+  });
+
   test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
     stubPage();
     const fake = createFakeAudio();

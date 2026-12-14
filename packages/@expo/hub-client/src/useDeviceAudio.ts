@@ -79,6 +79,18 @@ function ignoreErrors(run: () => unknown): void {
   attempt(run, () => {});
 }
 
+/**
+ * Asks Safari (Audio Session API) to play the page's audio as media. With the default session,
+ * iOS can treat Web Audio as a UI sound that the silent switch mutes.
+ */
+function requestPlaybackSession(): void {
+  ignoreErrors(() => {
+    const session = (globalThis.navigator as { audioSession?: { type: string } } | undefined)
+      ?.audioSession;
+    if (session) session.type = "playback";
+  });
+}
+
 /** Takes the pipeline off the speakers. */
 function silence({ webAudio, sink }: Pipeline): void {
   if (webAudio) {
@@ -350,7 +362,10 @@ export function useDeviceAudio(
     if (nextMuted) {
       clearTimeout(resumeTimerRef.current);
       silence(pipeline);
-    } else startPlayback(liveTrack, pipeline);
+    } else {
+      requestPlaybackSession();
+      startPlayback(liveTrack, pipeline);
+    }
   }, [liveTrack, ensurePipeline, patch, startPlayback]);
 
   // @ref LLP 0032#browser-playback — after an interruption, resume without a click
