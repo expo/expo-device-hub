@@ -363,8 +363,8 @@ timed {
   check(
     abs(chunks - 2 - elapsedChunks) <= 6,
     "a stalled producer gets silence at 10 ms per chunk (\(chunks) chunks, \(elapsedChunks) expected)")
-  check(readyCount == 1, "first audio is reported once")
   check(writer.stop(), "writer stops")
+  check(readyCount == 1, "first audio is reported once")
 
   close(fds[0])
   close(fds[1])
@@ -400,7 +400,8 @@ timed {
   let audio = [Float](repeating: 0.5, count: 4_096 * 2)
   let start = Date()
   for index in 0..<15 {
-    Thread.sleep(until: start + Double(index) * 4_096 / 48_000)
+    // Write 1 is 70 ms late, inside the 170 ms stall limit: late audio is jitter, not lost time.
+    Thread.sleep(until: start + Double(index) * 4_096 / 48_000 + (index == 1 ? 0.07 : 0))
     ring.write(interleaved: audio, frames: 4_096, channels: 2)
     writer.notify()
   }

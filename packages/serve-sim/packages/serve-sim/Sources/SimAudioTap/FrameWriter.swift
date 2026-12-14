@@ -44,7 +44,8 @@ final class FrameWriter {
   /// largest writes if that is longer: a producer with 85 ms buffers has 85 ms gaps.
   static let stallNanoseconds: UInt64 = 50_000_000
   static let chunkNanoseconds: UInt64 = 10_000_000
-  /// When silence falls further behind the clock than this (stdout was blocked), skip the rest.
+  /// How far the output may fall behind the clock and still catch up. Late audio is jitter: the
+  /// next silence repays it. Silence owed beyond this and the stall limit (stdout was blocked) is skipped.
   static let maxSilenceDebtNanoseconds: UInt64 = 100_000_000
 
   private let ring: AudioRing
@@ -123,7 +124,7 @@ final class FrameWriter {
 
   private func run() {
     defer { finished.signal() }
-    let scratchFrames = 4_096
+    let scratchFrames = OutputFormat.framesPerChunk  // A blocked write then holds at most one stale chunk.
     let scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
     defer { scratch.deallocate() }
     var chunks = ChunkBuffer()
@@ -139,6 +140,7 @@ final class FrameWriter {
       if !ready {
         // "ready" means audio is on stdout, not only in the ring.
         ready = true
+        paced = DispatchTime.now().uptimeNanoseconds - FrameWriter.chunkNanoseconds  // The clock starts here.
         onFirstAudio()
       }
       return true
@@ -161,11 +163,11 @@ final class FrameWriter {
         } else {
           chunks.append(scratch, frames: result.frames)
         }
-      }
-      for chunk in chunks.takeChunks() {
-        guard running else { return }
-        if !send(chunk) { return }
-        paced = max(paced, DispatchTime.now().uptimeNanoseconds - FrameWriter.chunkNanoseconds) + FrameWriter.chunkNanoseconds
+        for chunk in chunks.takeChunks() {
+          guard running else { return }
+          if !send(chunk) { return }
+          paced = max(paced, DispatchTime.now().uptimeNanoseconds - FrameWriter.maxSilenceDebtNanoseconds) + FrameWriter.chunkNanoseconds
+        }
       }
       // Stamped after the writes: time blocked on a full stdout is not a producer stall.
       if gotAudio { lastAudio = DispatchTime.now().uptimeNanoseconds }
@@ -177,8 +179,8 @@ final class FrameWriter {
       let stall = max(FrameWriter.stallNanoseconds, 2 * UInt64(Double(ring.largestWrite) / inputRate * 1e9))
       if now - lastAudio <= stall { continue }
       // Silence starts where the audio ends in real time. The first stalled pass owes up to
-      // `stall`; more debt means stdout was blocked, so skip it.
-      if now > paced + max(FrameWriter.maxSilenceDebtNanoseconds, stall) { paced = now - FrameWriter.chunkNanoseconds }
+      // `stall` plus late audio; more debt means stdout was blocked, so skip it.
+      if now > paced + FrameWriter.maxSilenceDebtNanoseconds + stall { paced = now - FrameWriter.chunkNanoseconds }
       // Stop when audio is back: a silence write that blocked must not delay it further.
       while running && now >= paced + FrameWriter.chunkNanoseconds && ring.isEmpty {
         if !send(chunks.takePadded() ?? silence) { return }
