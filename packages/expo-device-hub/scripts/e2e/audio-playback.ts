@@ -144,7 +144,7 @@ export async function runPlaybackChecks(
   // The browser stops the context while unmuted: it plays again without a click.
   const contexts = await browser.evaluate<number>("window.__audioE2E.contexts.length");
   for (const stop of ["suspend", "close"]) {
-    await browser.evaluate(`void window.__audioE2E.contexts.at(-1).${stop}()`);
+    await browser.evaluate(`window.__audioE2E.contexts.at(-1).${stop}()`);
     state = await waitFor<ControlsState>(
       browser,
       READ_CONTROLS,
