@@ -224,8 +224,16 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
 
   let loopbackRun = 0;
   test("shipped Preact bundle handles real Chrome loopback WebRTC audio RTP end-to-end", async () => {
-    const cdp = browser!.cdp;
+    const raw = browser!.cdp;
     const run = ++loopbackRun;
+    // A timed-out attempt may still run during the retry: its next CDP call or wait stops it.
+    const live = () => {
+      if (run !== loopbackRun) throw new Error("superseded by a retry");
+    };
+    const cdp = {
+      send: (...args: Parameters<typeof raw.send>) => (live(), raw.send(...args)),
+      evaluate: <T>(expr: string, session?: string) => (live(), raw.evaluate<T>(expr, session)),
+    };
     const targetId = (await cdp.send("Target.createTarget", { url: "about:blank" }))
       .targetId as string;
     const senderSession = (await cdp.send("Target.attachToTarget", { targetId, flatten: true }))
@@ -233,8 +241,7 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
     await cdp.send("Page.bringToFront");
 
     const waitExpr = (expr: string, ms = 20_000) => {
-      // A timed-out attempt may still run during the retry: stop it at its next wait.
-      if (run !== loopbackRun) throw new Error("superseded by a retry");
+      live();
       return pollUntil(() => cdp.evaluate<boolean>(expr), ms, 200);
     };
     // On failure, print the control's state: CI keeps only the log.
@@ -435,11 +442,11 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       }
     } finally {
       if (typeof script.identifier === "string") {
-        await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
+        await raw.send("Page.removeScriptToEvaluateOnNewDocument", {
           identifier: script.identifier,
         });
       }
-      await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+      await raw.send("Target.closeTarget", { targetId }).catch(() => {});
     }
   }, 90_000);
 });

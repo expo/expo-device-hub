@@ -240,8 +240,12 @@ test("starts muted, unmutes synchronously on click, keeps video muted, and isola
   expect(connected(ctx)).toBe(false);
 
   let syncResumeCalls = -1;
+  const types = ["pointerdown", "mousedown", "touchstart", "wheel", "click"];
+  const bubbled: string[] = [];
+  const onBubble = (event: Event) => bubbled.push(event.type);
+  for (const type of types) dom.document.addEventListener(type, onBubble as never);
   await act(async () => {
-    for (const type of ["pointerdown", "mousedown", "touchstart", "wheel"]) {
+    for (const type of types.slice(0, 4)) {
       btn.dispatchEvent(new dom.Event(type, { bubbles: true }) as never);
     }
     btn.click();
@@ -251,7 +255,9 @@ test("starts muted, unmutes synchronously on click, keeps video muted, and isola
   expect(pressed()).toBe("true");
   expect(connected(ctx)).toBe(true);
   expect(video.muted).toBe(true);
-  expect(input).not.toHaveBeenCalled();
+  // Page-level handlers (focus, gestures) never see the control's events.
+  for (const type of types) dom.document.removeEventListener(type, onBubble as never);
+  expect([bubbled, input.mock.calls.length]).toEqual([[], 0]);
   expect(placement()).toBe("inline");
   expect(video.parentElement!.contains(qControls()!)).toBe(false);
 
