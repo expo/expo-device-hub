@@ -77,6 +77,7 @@ export function startAudioTap(args: string[]): AudioTapRun {
         if (proc.exitCode !== null) break;
         await Bun.sleep(20);
       }
+      if (proc.exitCode !== null) await readStderr; // An event written just before exit.
       const found = events.find(match);
       if (found) return found;
       throw new Error(`no matching event; exit ${proc.exitCode}; events ${JSON.stringify(events)}`);

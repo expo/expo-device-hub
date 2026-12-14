@@ -62,8 +62,7 @@ func makeWriter(rate: Double) -> FrameWriter {
 switch options.source {
 case .tone:
   let made = makeWriter(rate: OutputFormat.sampleRate)
-  control.sync { writer = made }  // `shutdown` reads it on `control`.
-  made.start()
+  control.sync { writer = made; made.start() }  // `shutdown` reads both on `control`.
   ToneSource(frequency: options.frequency, ring: ring, writer: made).start()
 
 case .tap:
