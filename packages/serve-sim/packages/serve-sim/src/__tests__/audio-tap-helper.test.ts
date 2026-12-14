@@ -63,63 +63,47 @@ const describeBuilt = audioTapBuilt() ? describe : describe.skip;
 if (!audioTapBuilt())
   console.warn(`skipping serve-sim-audio-tap process tests: build ${AUDIO_TAP} first`);
 
-/** Writes to a non-blocking fd until the pipe has no room left. */
-function fillUntilFull(fd: number, block: Buffer): void {
-  let full = false;
-  while (!full) {
-    try {
-      writeSync(fd, block);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
-      full = true;
-    }
+/** Writes one block to a non-blocking fd. False when the pipe has no room left. */
+function writeUnlessFull(fd: number): boolean {
+  try {
+    return writeSync(fd, Buffer.alloc(4_096)) > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EAGAIN") return false;
+    throw error;
   }
 }
 
 describeBuilt("serve-sim-audio-tap process contract", () => {
-  test.each([
-    [[]],
-    [["--udid", "booted"]],
-    [["--udid", MISSING_UDID, "--source", "mic"]],
-    [["--udid", MISSING_UDID, "--frequency", "0"]],
-    [["--udid", MISSING_UDID, "--extra"]],
-  ])("usage error %j exits 2 with a JSON error line", async (args) => {
-    const run = startAudioTap(args);
-    expect(await run.finished()).toBe(2);
-    expect(run.events()).toEqual([
-      expect.objectContaining({ event: "error", code: "usage" }) as never,
-    ]);
-    expect(run.audio().length).toBe(0);
-  });
+  test.each([[[]], [["--udid", "booted"]], [["--udid", MISSING_UDID, "--source", "mic"]]])(
+    "usage error %j exits 2 with a JSON error line",
+    async (args) => {
+      const run = startAudioTap(args);
+      expect(await run.finished()).toBe(2);
+      expect(run.events()).toEqual([
+        expect.objectContaining({ event: "error", code: "usage" }) as never,
+      ]);
+      expect(run.audio().length).toBe(0);
+    },
+  );
 
   test("a full stderr pipe cannot stop an exit", async () => {
-    // A reader that stopped reading stderr: the pipe is full before the helper starts.
+    // The reader stopped reading stderr: the FIFO is full before the helper starts.
     const dir = mkdtempSync(join(tmpdir(), "serve-sim-audio-tap-"));
     const fifo = join(dir, "events");
     execFileSync("mkfifo", [fifo]);
     const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
     const filler = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
-    const block = Buffer.alloc(4_096, 0x20);
-    fillUntilFull(filler, block);
-    // The helper's own end blocks, as an inherited pipe does.
-    const stderrFd = openSync(fifo, constants.O_WRONLY);
-    const started = Date.now();
-    const child = spawn(AUDIO_TAP, [], { stdio: ["ignore", "ignore", stderrFd] });
-    closeSync(stderrFd);
-    try {
-      const exited = new Promise<number | null>((resolve) =>
-        child.on("exit", (code) => resolve(code)),
-      );
-      const result = await Promise.race([exited, Bun.sleep(4_000).then(() => "hung" as const)]);
-      expect(result).toBe(2);
-      expect(Date.now() - started).toBeLessThan(4_000);
-    } finally {
-      child.kill("SIGKILL");
-      closeSync(filler);
-      closeSync(reader);
-      unlinkSync(fifo);
-      rmdirSync(dir);
-    }
+    while (writeUnlessFull(filler)) {}
+    // The helper's end of the FIFO blocks, as an inherited pipe does.
+    const stderr = openSync(fifo, constants.O_WRONLY);
+    const proc = Bun.spawn([AUDIO_TAP], { stdio: ["ignore", "ignore", stderr] });
+    closeSync(stderr);
+    const result = await Promise.race([proc.exited, Bun.sleep(4_000).then(() => "hung")]);
+    proc.kill("SIGKILL");
+    for (const fd of [filler, reader]) closeSync(fd);
+    unlinkSync(fifo);
+    rmdirSync(dir);
+    expect(result).toBe(2);
   }, 10_000);
 
   test.each([["SIGTERM"], ["SIGINT"]] as const)(

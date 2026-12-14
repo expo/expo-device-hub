@@ -10,7 +10,6 @@ export const audioTapBuilt = (): boolean => existsSync(AUDIO_TAP);
 
 export type AudioTapEvent =
   | { event: "ready" }
-  | { event: "processes"; names: string[] }
   | { event: "error"; code: string; message: string }
   /** A stderr line that was not a JSON object. It makes `toEqual` checks fail. */
   | { event: "invalid"; line: string };

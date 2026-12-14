@@ -20,16 +20,12 @@ enum ErrorCode: String {
 /// One stderr line. stdout carries only audio, so every message goes here as JSON.
 enum Event: Equatable {
   case ready
-  case processes([String])
   case error(ErrorCode, String)
 
   var jsonLine: String {
     switch self {
     case .ready:
       return #"{"event":"ready"}"#
-    case .processes(let names):
-      return #"{"event":"processes","names":["#
-        + names.map(jsonString).joined(separator: ",") + "]}"
     case .error(let code, let message):
       return #"{"event":"error","code":"# + jsonString(code.rawValue)
         + #","message":"# + jsonString(message) + "}"
