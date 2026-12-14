@@ -58,6 +58,7 @@ class FakeAudioContext extends EventTarget {
   destination = { kind: "destination" };
   resumeCalls = 0;
   closeCalls = 0;
+  refuse: (err: unknown) => void = () => {};
   sources: FakeAudioNode[] = [];
   gains: FakeGainNode[] = [];
   analysers: FakeAnalyserNode[] = [];
@@ -73,7 +74,7 @@ class FakeAudioContext extends EventTarget {
     if (resumeMode === "reject")
       return Promise.reject(Object.assign(new Error(), { name: "NotAllowedError" }));
     if (resumeMode === "stay-suspended") return Promise.resolve();
-    if (resumeMode === "hang") return new Promise<void>(() => {});
+    if (resumeMode === "hang") return new Promise<void>((_, reject) => (this.refuse = reject));
     // Like a browser: in a later task, set running, resolve, then fire statechange.
     return new Promise<void>((resolve) =>
       setTimeout(() => {
@@ -305,11 +306,16 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
   expect([pressed(), ctx.resumeCalls, ctx.state]).toEqual(["true", 2, "running"]);
   expect(connected(ctx)).toBe(true);
   // While iOS keeps the context interrupted, a pending or resolved resume() is not a refusal.
-  for (const mode of ["hang", "stay-suspended"] as const) {
+  for (const mode of ["stay-suspended", "hang"] as const) {
     await interrupt(ctx, "interrupted", mode);
     await act(() => Bun.sleep(mode === "hang" ? RESUME_TIMEOUT_MS + 50 : 0));
     expect([pressed(), connected(ctx)], mode).toEqual(["true", true]);
   }
+  // A refusal that comes after the timeout, while interrupted, still shows muted.
+  await act(async () => (ctx.refuse(new Error()), await Bun.sleep(1)));
+  expect(pressed()).toBe("false");
+  resumeMode = "ok";
+  await click();
   await interrupt(ctx, "running", "ok");
   expect(pressed()).toBe("true");
   // The interruption ends while its resume() still waits: the new state gets its own resume().
@@ -358,6 +364,26 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
   (sink.srcObject as unknown as FakeMediaStream).getAudioTracks()[0]!.readyState = "ended";
   await interrupt(audioContexts.at(-1)!, "closed", "ok");
   expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([7, "false", null]);
+});
+
+test("a refused replacement does not block the one replacement after the next click", async () => {
+  await renderSim(makeAudioStream());
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  const close = (mode: typeof resumeMode) => (
+    (resumeMode = mode),
+    act(async () => {
+      audioContexts.at(-1)!.state = "closed";
+      audioContexts.at(-1)!.dispatchEvent(new Event("statechange"));
+      await Bun.sleep(1);
+    })
+  );
+  await click();
+  await close("reject");
+  expect([audioContexts.length, pressed()]).toEqual([2, "false"]);
+  resumeMode = "hang";
+  await click();
+  await close("ok");
+  expect([audioContexts.length, pressed()]).toEqual([3, "true"]);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {
@@ -452,6 +478,12 @@ test("shows playing-sound indicator while muted via AnalyserNode or stats fallba
   await act(async () => new Promise((r) => setTimeout(r, 180)));
   // A labelled image, not a live region: screen readers must not announce every sound.
   expect(qIndicator()!.getAttribute("role")).toBe("img");
+  // A new track whose WebAudio setup fails falls back to <audio>: the bars must not stay on.
+  ctx.createMediaStreamSource = () => {
+    throw new Error("no source");
+  };
+  await renderSim(makeAudioStream());
+  expect(qIndicator()).toBeNull();
   await act(async () => qBtn()!.click());
   expect(qIndicator()).toBeNull();
 
