@@ -5,8 +5,8 @@
 **Systems:** ServeEmu, Hub, AndroidUtils, CI
 **Author:** Claude Opus 5.5 and Gemini 4 Neon (spike, cross-checks, and CI probe), directed by Eric Dauenhauer
 **Date:** 2026-12-07
-**Revised:** 2026-12-11 (`CameraWatcher` DEX helper benchmarks and rejected DEX alternatives, Gemini 4 Neon); 2026-12-08 (Linux CI probe and CPU benchmark results; clearer cost tables; moved into the corpus with LLP 0030, Claude Code)
-**Related:** LLP 0008, LLP 0030; LLP 0020 (iOS camera decision) and LLP 0026 (device audio input) are on unmerged branches
+**Revised:** 2026-12-14 (clarify benchmark labels, normalized Linux sender CPU ratio, and `main` status of LLP 0020/0026; Gemini 4 Neon, directed by Eric Dauenhauer); 2026-12-11 (`CameraWatcher` DEX helper benchmarks and rejected DEX alternatives, Gemini 4 Neon); 2026-12-08 (Linux CI probe and CPU benchmark results; clearer cost tables; moved into the corpus with LLP 0030, Claude Code)
+**Related:** LLP 0008, LLP 0030, [LLP 0020](0020-serve-sim-camera-matches-a-phone.decision.md) (iOS camera decision), [LLP 0026](0026-device-audio-input.decision.md) (device audio input; implementation PRs are unmerged)
 
 > File paths such as `src/…` are relative to `packages/serve-emu/packages/serve-emu`, unless the text gives a path from the repository root.
 
@@ -145,7 +145,7 @@ Tested on 2026-12-11 on macOS Apple Silicon, Android Emulator 37.3.10.0 (`-gpu h
   - `dumpsys media.camera` single-call latency (20 calls): 21.3 ms mean / 31.8 ms p95 (Play Store `user`); 19.8 ms mean / 21.8 ms p95 (`userdebug`).
   - Baseline 1 Hz `dumpsys` open lag over DEX: **+527.7 ms mean** (p50 +570.7, p95 +944.1) on Play Store `user`; **+485.6 ms mean** (p50 +602.7, p95 +912.3) on `userdebug`.
   - Baseline 1 Hz `dumpsys` close lag over DEX: **+348.8 ms mean** (p50 +449.6, p95 +662.8) on Play Store `user`; **+360.6 ms mean** on `userdebug`.
-- **End-to-end first live frame latency** (camera opens → `inUse: true` → `VirtualSceneService/reloadEnvironment` succeeds, 6 trials, Play Store `user`):
+- **First live frame dispatch latency** (camera opens → `inUse: true` → `VirtualSceneService/reloadEnvironment` returns, 6 trials, Play Store `user`; ends at RPC return and excludes the ~80–96 ms guest pipeline/display latency measured above):
   - Baseline (1 Hz `dumpsys`): **487.1 ms mean / 557.0 ms p50 / 900.1 ms p95** (RPC 4.3 ms mean).
   - Prototype (`CameraWatch` DEX): **3.1 ms mean / 3.1 ms p50 / 3.3 ms p95** (RPC 3.0 ms mean) — **~157× faster mean / ~273× faster p95**.
 - **`SensorManager` (`TYPE_ACCELEROMETER`) + `DisplayManager.DisplayListener`:** worked as shell UID 2000 on non-root Play Store `user`; fired **357–373 ms ahead of `DisplayManager` UI rotation** and detected all 4 quadrants (`0/1/2/3`) even when auto-rotate was locked (`accelerometer_rotation = 0`).
@@ -163,6 +163,8 @@ Tested on 2026-12-11 on macOS Apple Silicon, Android Emulator 37.3.10.0 (`-gpu h
 | Active camera + still image                        | 0                 | 32.5%      | —              | 0.14%       | —                                                          |
 | Active camera + 15 fps + 1 Hz `dumpsys`            | 14.90 (0)         | 38.2%      | —              | —           | RPC 3.8 / 4.8 ms; guest system 1.98%                       |
 | Active camera + 15 fps + `CameraWatch` DEX (4 Hz)  | 14.89 (0)         | 36.6%      | −1.6% vs poll  | —           | RPC 4.0 / 4.9 ms; guest system 1.26% (`CameraWatch 0.07%`) |
+
+> Note: the idle `dumpsys` row above polled both `media.camera` and `display` at 1 Hz; the production `dumpsys` fallback polls `media.camera` only.
 
 #### Rejected DEX alternatives
 
@@ -237,7 +239,7 @@ What the benchmark shows:
 2. `VirtualSceneService` is an incubating API. A future emulator can change it. serve-emu needs a version check and a fallback to the still-image path.
 3. Does an `environment` `videofile:` scene decode while no app has the camera open? Idle CPU suggests that it does not. This is not proven.
 4. Does the portrait crop also apply at physical rotation 2 (upside-down portrait)? Not tested.
-5. Why did the frame sender cost about 8 times more CPU per reload on the Linux VM than on the Mac? The serve-emu implementation must measure its own cost on CI.
+5. Why did the frame sender cost about 5.5–7 times more CPU per reload on the Linux VM than on the Mac (`10–11 % / 19.7` reloads/s vs `1.2–1.4 % / 15` reloads/s)? The serve-emu implementation must measure its own cost on CI.
 6. Why did the clocks in the Linux VM disagree (see [Linux CPU benchmark](#linux-cpu-benchmark))? A later CI measurement should take its time from the kernel (`/proc/uptime`), not from Bun's timers.
 
 ## Evidence
