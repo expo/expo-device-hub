@@ -146,11 +146,13 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       await cdp.send("Page.navigate", { url: `${baseUrl}/?device=${encodeURIComponent(udid!)}` });
       const videoReady = await pollUntil(
         () =>
-          cdp.evaluate<boolean>(`(() => {
+          cdp
+            .evaluate<boolean>(`(() => {
             // The mode marker proves this is the new document, not the last mode's playing page.
             const video = window.__AUDIO_MODE__ === ${JSON.stringify(mode)} && document.querySelector("video");
             return Boolean(video && video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2);
-          })()`),
+          })()`)
+            .catch(() => false), // an evaluate that meets a document being replaced fails
         30_000,
         200,
       );
