@@ -21,7 +21,7 @@ done
 xcrun --sdk macosx swiftc \
     -target arm64-apple-macos14.2 \
     -swift-version 5 \
-    -Onone \
+    -O \
     -import-objc-header "$SRC/atomics.h" \
     -o "$BIN" \
     "${SOURCES[@]}" "$HERE/main.swift"

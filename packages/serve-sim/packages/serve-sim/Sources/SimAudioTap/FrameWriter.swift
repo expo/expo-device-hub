@@ -179,7 +179,8 @@ final class FrameWriter {
       // Silence starts where the audio ends in real time. The first stalled pass owes up to
       // `stall`; more debt means stdout was blocked, so skip it.
       if now > paced + max(FrameWriter.maxSilenceDebtNanoseconds, stall) { paced = now - FrameWriter.chunkNanoseconds }
-      while running && now >= paced + FrameWriter.chunkNanoseconds {
+      // Stop when audio is back: a silence write that blocked must not delay it further.
+      while running && now >= paced + FrameWriter.chunkNanoseconds && ring.isEmpty {
         if !send(chunks.takePadded() ?? silence) { return }
         paced += FrameWriter.chunkNanoseconds
       }
@@ -188,22 +189,7 @@ final class FrameWriter {
 
   /// Blocking write of one whole chunk. A closed stdout ends the writer.
   private func writeChunk(_ chunk: [Float]) -> Bool {
-    let ok = chunk.withUnsafeBytes { raw -> Bool in
-      var offset = 0
-      while offset < raw.count {
-        let count = write(fd, raw.baseAddress! + offset, raw.count - offset)
-        if count < 0 && errno == EINTR { continue }
-        if count < 0 && errno == EAGAIN {
-          // A non-blocking stdout that is full: wait until it can take more.
-          var ready = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-          _ = poll(&ready, 1, -1)
-          continue
-        }
-        if count <= 0 { return false }
-        offset += count
-      }
-      return true
-    }
+    let ok = chunk.withUnsafeBytes { writeAll(fd, $0) }
     if !ok { onClosed() }
     return ok
   }
