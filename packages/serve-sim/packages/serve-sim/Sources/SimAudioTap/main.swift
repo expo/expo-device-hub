@@ -52,7 +52,7 @@ func makeWriter(rate: Double) -> FrameWriter {
   guard
     let made = FrameWriter(
       ring: ring, inputRate: rate,
-      onFirstAudio: { DispatchQueue.global().async { emit(.ready) } },  // A full stderr must not stop audio.
+      onFirstAudio: { post(.ready) },  // A full stderr must not stop audio.
       // The reader closed stdout: nobody listens, so stop quietly.
       onClosed: { shutdown(.clean) })
   else { fail(.failure, .tapFailed, "cannot convert \(rate) Hz audio to 48000 Hz") }
@@ -62,7 +62,7 @@ func makeWriter(rate: Double) -> FrameWriter {
 switch options.source {
 case .tone:
   let made = makeWriter(rate: OutputFormat.sampleRate)
-  writer = made
+  control.sync { writer = made }  // `shutdown` reads it on `control`.
   made.start()
   ToneSource(frequency: options.frequency, ring: ring, writer: made).start()
 
