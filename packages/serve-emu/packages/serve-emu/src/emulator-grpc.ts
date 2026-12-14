@@ -740,16 +740,16 @@ function decodeAudioOutputFormat(buffer: Buffer): AudioOutputFormat {
 }
 
 export function decodeAudioPacket(buffer: Buffer): EmulatorAudioPacket {
-  // proto3 omits a format whose fields all have default values: 48 kHz, mono, unsigned 8-bit.
-  let format = decodeAudioOutputFormat(Buffer.alloc(0));
+  const formatParts: Buffer[] = [];
   let timestampUs = 0n;
   let audio: Buffer = Buffer.alloc(0);
   for (const field of protoFields(buffer)) {
-    if (field.fieldNo === 1 && field.wire === 2) format = decodeAudioOutputFormat(field.bytes);
+    if (field.fieldNo === 1 && field.wire === 2) formatParts.push(field.bytes);
     else if (field.fieldNo === 2 && field.wire === 0) timestampUs = field.varint;
     else if (field.fieldNo === 3 && field.wire === 2) audio = field.bytes;
   }
-  return { format, timestampUs, audio };
+  // Parts of one message merge (concatenated). An omitted format is 48 kHz, mono, unsigned 8-bit.
+  return { format: decodeAudioOutputFormat(Buffer.concat(formatParts)), timestampUs, audio };
 }
 
 /** A client-streaming `injectAudio` call. Create it with {@link EmulatorGrpcClient.injectAudio}. */
