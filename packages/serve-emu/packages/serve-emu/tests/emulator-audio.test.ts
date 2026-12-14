@@ -319,11 +319,14 @@ describe("EmulatorAudioCapture", () => {
     expect(capture.snapshot().lastError).toBe("Opus encoder: ffmpeg exited with code 1");
     failed.options.onPacket(Buffer.from([9]));
     expect(packets).toEqual([]);
+    expect(capture.snapshot().packetsEncoded).toBe(0);
     await clock.advance(999);
     expect(encoders.instances).toHaveLength(1);
     await clock.advance(1);
     expect(encoders.instances).toHaveLength(2);
     expect(capture.snapshot().encoderRestarts).toBe(1);
+    failed.options.onExit("ffmpeg exited with code 1");
+    expect(encoders.last.closed).toBe(false);
   });
 
   test("restarts an encoder that stops reading its input for 500 ms", async () => {
@@ -373,60 +376,63 @@ describe("EmulatorAudioCapture", () => {
   });
 
   test("drops the PCM that queued during a stall, in either order, and goes on live", async () => {
-    // The stall's PCM can come at once, over several turns of the event loop, or not at all
-    // (the emulator stalled too).
-    for (const [stallMs, chunks] of [
-      [600, 1],
-      [5_000, 1],
-      [600, 60],
-      [2_000, 10],
+    // The emulator can keep the stall's whole PCM, a part of it, or none (it stalled too).
+    const cases = [
+      [600, 600],
+      [5_000, 5_000],
+      [5_000, 340],
+      [3_600_000, 200],
       [600, 0],
-    ]) {
+    ] as const;
+    for (const [stallMs, backlogMs] of cases) {
       for (const tickFirst of [true, false]) {
         const { clock, streams, encoders, capture } = setup();
         capture.subscribe(() => {});
         // Sound plays, with half a frame queued (byte 4) when the event loop stalls.
-        for (let step = 0; step < 5; step++) {
-          streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
-          await clock.advance(20);
-        }
+        streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
+        await clock.advance(20);
         streams.last.send({ audio: pcm(4, OPUS_FRAME_BYTES / 2) });
         clock.jump(stallMs);
         if (tickFirst) await clock.advance(1);
         const before = encoders.last.frames.length;
         const silent = capture.snapshot().silentFrames;
-        // The PCM that queued during the stall (byte 7) comes 6 ms apart, then live PCM (byte 9)
-        // arrives every 20 ms for 1 s. At 600 ms the emulator, a little ahead of the host clock,
-        // sends one frame more: that is not old sound.
-        for (let chunk = 0; chunk < chunks; chunk++) {
-          if (chunk) await clock.advance(6);
-          streams.last.send({ audio: pcm(7, (OPUS_FRAME_BYTES * stallMs) / 20 / chunks) });
+        // The stall's PCM (byte 7) comes in 10 ms packets, 32 in a turn of the event loop (the
+        // reader takes 64 KiB a turn). Then live PCM (byte 9) comes 25 or 15 ms apart for 1 s.
+        for (let ms = 0; ms < backlogMs; ms += 10) {
+          if (ms && ms % 320 === 0) await clock.advance(6);
+          streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES / 2) });
         }
         for (let step = 0; step < 50; step++) {
-          streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES * (step === 30 ? 2 : 1)) });
-          await clock.advance(20);
+          streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES) });
+          // At 600 ms the emulator, a little ahead of the host clock, sends one frame more.
+          if (step === 30) streams.last.send({ audio: pcm(9, OPUS_FRAME_BYTES) });
+          await clock.advance(step % 2 ? 15 : 25);
         }
         const sent = encoders.last.frames.slice(before).map((frame) => frame[0]);
-        // No old sound goes out, and the live sound goes out with no silence. Without old PCM,
-        // capture cannot tell the first two live frames from it.
+        // No old sound goes out, and the live sound goes out with no silence. Unless the stall's
+        // whole PCM came first, capture cannot tell the first two live frames from old PCM.
+        const lost = backlogMs < stallMs ? 2 : 0;
         expect(sent.filter((byte) => byte === 7 || byte === 4)).toHaveLength(0);
-        expect(sent).toHaveLength(chunks ? 51 : 49);
-        expect(capture.snapshot().droppedFrames).toBe(chunks ? stallMs / 20 : 2);
+        expect(sent).toHaveLength(51 - lost);
+        expect(capture.snapshot().droppedFrames).toBe(backlogMs / 20 + lost);
         expect(capture.snapshot().silentFrames).toBe(silent);
         capture.close();
       }
     }
   });
 
-  test("a new run does not take a half frame from the last one", async () => {
-    const { streams, encoders, capture } = setup();
+  test("a new run takes no half frame, stall or late packet from the last one", async () => {
+    const { clock, streams, encoders, capture } = setup();
     const unsubscribe = capture.subscribe(() => {});
-    streams.last.send({ audio: pcm(4, OPUS_FRAME_BYTES / 2) });
+    const old = streams.last;
+    old.send({ audio: pcm(4, OPUS_FRAME_BYTES / 2) });
+    clock.jump(600);
+    old.send({ audio: pcm(4, OPUS_FRAME_BYTES) });
     unsubscribe();
     capture.subscribe(() => {});
+    old.send({ audio: pcm(4, OPUS_FRAME_BYTES) });
     streams.last.send({ audio: pcm(6, OPUS_FRAME_BYTES) });
-    const frame = encoders.last.frames.at(-1)!;
-    expect([frame[0], frame.at(-1)]).toEqual([6, 6]);
+    expect(encoders.last.frames.map((frame) => [frame[0], frame.at(-1)])).toEqual([[6, 6]]);
     capture.close();
   });
 

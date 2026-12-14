@@ -190,8 +190,8 @@ export class EmulatorAudioCapture {
   #tickTimer: unknown = null;
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
-  /** After a stall: when it was seen, the PCM since then, and its PCM left to drop, in ms. */
-  #stall: { atMs: number; pcmMs: number; dropMs: number } | null = null;
+  /** After a stall: when it was seen, the PCM of the last 20 ms, and how much more can go (ms). */
+  #stall: { atMs: number; recent: { atMs: number; ms: number }[]; dropMs: number } | null = null;
   /** The end of the last event-loop block that was counted. */
   #blockCountedUntilMs = Number.NEGATIVE_INFINITY;
   /** True while a late tick waits one turn of the event loop. */
@@ -406,23 +406,23 @@ export class EmulatorAudioCapture {
     this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
     this.#queue.clear();
     // The last PCM before the block can be up to one frame older than the block's start.
-    this.#stall = { atMs: now, pcmMs: 0, dropMs: blockMs + OPUS_FRAME_MS };
+    this.#stall = { atMs: now, recent: [], dropMs: blockMs + OPUS_FRAME_MS };
   }
 
   /**
-   * True for PCM from during a stall, until the stall's length of it is dropped: it comes in
-   * faster than the host clock. Encoding it would send old sound and keep the stream up to
-   * MAX_DRIFT_FRAMES ahead of the host clock. In the first two frames the rate cannot tell it from
-   * live PCM, so capture drops both. If the emulator stalled too, PCM then comes in at the host
-   * clock's rate (at most one 10 ms packet early), and capture drops no more.
+   * True for the emulator's PCM from during a stall, up to the stall's length. The reader takes it
+   * in bursts of up to 64 KiB (about 333 ms) a turn; live PCM comes about 10 ms each 10 ms. The
+   * emulator may keep all, part or none of it. Capture drops all PCM in the first two frames' time
+   * (the rate cannot tell them apart yet), then ends the stall when at most two frames came in the
+   * last frame's time. Old PCM would keep the stream up to MAX_DRIFT_FRAMES ahead of the clock.
    */
   #fromStall(now: number, audioMs: number): boolean {
     const stall = this.#stall;
     if (!stall) return false;
-    stall.pcmMs += audioMs;
-    const elapsed = now - stall.atMs;
-    const live = elapsed >= 2 * OPUS_FRAME_MS && stall.pcmMs <= elapsed + OPUS_FRAME_MS;
-    if (stall.dropMs > 0 && !live) {
+    stall.recent = stall.recent.filter((arrival) => arrival.atMs > now - OPUS_FRAME_MS);
+    stall.recent.push({ atMs: now, ms: audioMs });
+    const burstMs = stall.recent.reduce((sum, arrival) => sum + arrival.ms, 0);
+    if (stall.dropMs > 0 && (now - stall.atMs < 2 * OPUS_FRAME_MS || burstMs > 2 * OPUS_FRAME_MS)) {
       stall.dropMs -= audioMs;
       return true;
     }
