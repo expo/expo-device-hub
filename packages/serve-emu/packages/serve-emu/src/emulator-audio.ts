@@ -4,6 +4,7 @@ import {
   ensureEmulatorGrpcEndpoint,
   type AudioOutputFormat,
   type EmulatorAudioPacket,
+  type GrpcEndpoint,
 } from "./emulator-grpc.ts";
 import type { WebRtcAudioSource } from "./webrtc-publisher.ts";
 import {
@@ -49,6 +50,12 @@ const MAX_CATCH_UP_FRAMES = 50;
  * `drain` come in, and the block is not taken for an idle emulator or a stuck encoder.
  */
 const TICK_LATE_MS = OPUS_FRAME_MS / 2;
+/**
+ * After a stall, PCM that comes in this soon is the emulator's sound from during the stall. It is
+ * old, so capture drops it and continues with live sound. Encoding it would keep the stream up to
+ * MAX_DRIFT_FRAMES ahead of the host clock for the rest of the capture.
+ */
+const STALL_DISCARD_MS = 2 * OPUS_FRAME_MS;
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 5_000;
 const ENCODER_RESTART_MS = 1_000;
@@ -100,11 +107,21 @@ const realClock: EmulatorAudioClock = {
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-function streamOpenerForSerial(serial: string): EmulatorAudioStreamOpener {
+export function streamOpenerForSerial(
+  serial: string,
+  discover: (serial: string, signal?: AbortSignal) => Promise<GrpcEndpoint> = (
+    endpointSerial,
+    signal,
+  ) => ensureEmulatorGrpcEndpoint(endpointSerial, signal),
+): EmulatorAudioStreamOpener {
   return async (onPacket, signal) => {
     // @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — the token endpoint, never -grpc
     // Discover again for every call: a restarted emulator can have a new port and token.
-    const endpoint = await ensureEmulatorGrpcEndpoint(serial, signal);
+    const endpoint = await discover(serial, signal);
+    if (!endpoint.token) {
+      // Discovery can fall back to a port without a token (`adb emu grpc`): not for audio.
+      throw new Error(`emulator ${serial} has no gRPC endpoint with a token`);
+    }
     const client = new EmulatorGrpcClient(endpoint);
     try {
       await client.streamAudio(EMULATOR_AUDIO_FORMAT, onPacket, signal);
@@ -184,6 +201,7 @@ export class EmulatorAudioCapture {
   #tickTimer: unknown = null;
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
+  #discardPcmUntilMs = Number.NEGATIVE_INFINITY;
   /** True while a late tick waits one turn of the event loop. */
   #tickYielded = false;
   #clockStartMs = 0;
@@ -255,6 +273,7 @@ export class EmulatorAudioCapture {
     this.#lastPcmAtMs = Number.NEGATIVE_INFINITY;
     this.#idle = true;
     this.#tickYielded = false;
+    this.#discardPcmUntilMs = Number.NEGATIVE_INFINITY;
     this.#startEncoder();
     this.#scheduleTick();
     void this.#readLoop(abort.signal);
@@ -379,6 +398,8 @@ export class EmulatorAudioCapture {
   #skipStall(now: number): void {
     if (this.#clockFrames(now) - this.#frames > MAX_CATCH_UP_FRAMES) {
       this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
+      this.#queue.clear();
+      this.#discardPcmUntilMs = now + STALL_DISCARD_MS;
     }
   }
 
@@ -390,6 +411,10 @@ export class EmulatorAudioCapture {
     this.#skipStall(now);
     this.#lastPcmAtMs = now;
     this.#idle = false;
+    if (now < this.#discardPcmUntilMs) {
+      this.#droppedFrames += Math.ceil(audio.length / OPUS_FRAME_BYTES);
+      return;
+    }
     this.#queue.push(audio);
     // A listener can stop capture while it gets a packet (an encoder may deliver at once).
     while (this.#queue.bytes >= OPUS_FRAME_BYTES && this.#abort === abort) {
@@ -437,6 +462,11 @@ export class EmulatorAudioCapture {
         this.#idle = true;
         behind = Math.min(Math.max(behind, 1), MAX_IDLE_FILL_FRAMES);
         this.#clockStartMs = now - (this.#frames + behind) * OPUS_FRAME_MS;
+      } else if (behind > MAX_DRIFT_FRAMES) {
+        // Idle through an event-loop block longer than the drift bound: skip the lost time
+        // instead of sending a burst of more than MAX_DRIFT_FRAMES of silence.
+        this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
+        behind = 1;
       }
       // Flush the end of the last sound, then fill with silence up to now.
       if (this.#queue.bytes > 0) {
