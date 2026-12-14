@@ -161,8 +161,8 @@ describe("/api/pasteboard", () => {
     expect(body.error).toBe("Invalid simulator device ID");
   });
 
-  test("returns actionable JSON when no app can answer", async () => {
-    const shims = installShims({ xcrun: "#!/bin/sh\nprintf 'diagnostic\\n' >&2\nexit 1\n" });
+  async function expectUnavailableClipboard(xcrun: string) {
+    const shims = installShims({ xcrun });
     // The fake device must also bypass the native lookup, which does not use xcrun.
     const frontmost = spyOn(native, "axFrontmostAsync").mockResolvedValue("{}");
     const log = spyOn(console, "error").mockImplementation(() => {});
@@ -183,7 +183,13 @@ describe("/api/pasteboard", () => {
       frontmost.mockRestore();
       shims.restore();
     }
-  }, 60_000);
+  }
+
+  test(
+    "returns actionable JSON when no app can answer",
+    () => expectUnavailableClipboard("#!/bin/sh\nprintf 'diagnostic\\n' >&2\nexit 1\n"),
+    60_000,
+  );
 
   test("refuses a copy when the device has no input session", async () => {
     const res = await middleware(
@@ -312,24 +318,11 @@ describe("/api/pasteboard", () => {
     }
   });
 
-  test("returns 503 when diagnostics exceed the buffer with a small clipboard", async () => {
-    const shims = installShims({ xcrun: "#!/bin/sh\nprintf x\nhead -c 4194305 /dev/zero >&2\n" });
-    const log = spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const device = "00000000-0000-0000-0000-000000000000";
-      const res = await middleware(pasteboardRequest(`?device=${device}`));
-      expect(res?.status).toBe(503);
-      expect(res?.headers.get("access-control-allow-origin")).toBe(PREVIEW_ORIGIN);
-      expect(await res!.json()).toEqual({
-        ok: false,
-        error: "Could not read the simulator clipboard. Open the app you copied from and retry.",
-      });
-      expect(log).not.toHaveBeenCalled();
-    } finally {
-      log.mockRestore();
-      shims.restore();
-    }
-  });
+  test(
+    "returns 503 when diagnostics exceed the buffer with a small clipboard",
+    () => expectUnavailableClipboard("#!/bin/sh\nprintf x\nhead -c 4194305 /dev/zero >&2\n"),
+    60_000,
+  );
 
   test("rejects invalid JSON before writing", async () => {
     const unavailableUdid = "00000000-0000-0000-0000-000000000000";
