@@ -19,7 +19,7 @@ const WINDOW_SAMPLES = 4_800; // 100 ms at 48 kHz
 // Android SDK build-tools, and ffmpeg with libopus. Set SERVE_EMU_AUDIO_E2E_SERIAL to its
 // serial; the Android audio EAS workflow does. Without it this test is skipped.
 describe.skipIf(!E2E_SERIAL)("emulator audio capture on a real emulator", () => {
-  test("captures app audio and a system click as continuous 20 ms Opus packets", async () => {
+  test("captures app audio and a system click as about one Opus packet per 20 ms", async () => {
     const serial = E2E_SERIAL!;
     const workDir = await mkdtemp(join(tmpdir(), "serve-emu-audio-e2e-"));
     const capture = new EmulatorAudioCapture({ serial });

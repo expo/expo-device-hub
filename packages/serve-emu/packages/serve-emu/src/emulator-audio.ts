@@ -50,9 +50,9 @@ const TICK_LATE_MS = OPUS_FRAME_MS / 2;
 /** A tick this late is an event-loop block, not timer jitter on a loaded host. */
 const BLOCK_MS = 100;
 /**
- * After a stall (a block longer than MAX_DRIFT_FRAMES), PCM that comes in this soon is the emulator's sound from during the stall. It is
- * old, so capture drops it and continues with live sound. Encoding it would keep the stream up to
- * MAX_DRIFT_FRAMES ahead of the host clock for the rest of the capture.
+ * After a stall (a block longer than MAX_DRIFT_FRAMES), PCM that comes in this soon is the
+ * emulator's sound from during the stall. It is old, so capture drops it and continues with live
+ * sound. Encoding it would keep the stream up to MAX_DRIFT_FRAMES ahead of the host clock.
  */
 const STALL_DISCARD_MS = 2 * OPUS_FRAME_MS;
 const RETRY_MIN_MS = 250;
@@ -346,6 +346,7 @@ export class EmulatorAudioCapture {
     let attempt = 0;
     while (!signal.aborted) {
       let received = false;
+      const openedAt = this.#clock.now();
       try {
         await this.#openStream((packet) => {
           if (signal.aborted) return;
@@ -366,7 +367,8 @@ export class EmulatorAudioCapture {
       }
       if (signal.aborted) break;
       this.#streamRestarts++;
-      attempt = received ? 0 : attempt + 1;
+      // A call with audio, or one open longer than the longest wait (silent), was healthy.
+      attempt = received || this.#clock.now() - openedAt >= RETRY_MAX_MS ? 0 : attempt + 1;
       const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.max(0, attempt - 1));
       await new Promise<void>((resolve) => {
         const timer = this.#clock.setTimeout(done, delay);
