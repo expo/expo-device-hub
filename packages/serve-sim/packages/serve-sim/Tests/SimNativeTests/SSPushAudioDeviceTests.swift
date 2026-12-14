@@ -34,6 +34,30 @@ final class SSPushAudioDeviceTests: XCTestCase {
         XCTAssertEqual(delegate.frames.map(\.count), [48_000])
     }
 
+    func testStopWaitsForADeliveryInFlight() {
+        let device = SSPushAudioDevice(sampleRate: 48_000)
+        let delegate = RecordingDelegate()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        delegate.onDeliver = {
+            entered.signal()
+            release.wait()
+        }
+        record(device, delegate)
+        DispatchQueue.global().async { _ = self.push(device, [0.5, 0.5]) }
+        entered.wait()
+        let stopped = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = device.perform(NSSelectorFromString("stopRecording"))
+            _ = device.perform(NSSelectorFromString("terminateDevice"))
+            stopped.signal()
+        }
+        // libwebrtc must not tear down while it still runs our delivery.
+        XCTAssertEqual(stopped.wait(timeout: .now() + 0.2), .timedOut)
+        release.signal()
+        XCTAssertEqual(stopped.wait(timeout: .now() + 5), .success)
+    }
+
     func testFeedRefusesPartialFramesAndCopiesMisalignedInput() {
         let feed = WebRTCAudioFeed()
         let samples: [Float] = [0.5, 0.5, -0.5, -0.5]
@@ -79,11 +103,13 @@ private final class RecordingDelegate: NSObject, @unchecked Sendable {
     ) -> OSStatus
 
     private(set) var frames: [[Int16]] = []
+    var onDeliver: () -> Void = {}
 
     @objc lazy var deliverRecordedData: Deliver = { [unowned self] _, _, _, count, list, _, _ in
         guard let buffer = list?.pointee.mBuffers, let data = buffer.mData else { return -1 }
         let samples = data.assumingMemoryBound(to: Int16.self)
         self.frames.append(Array(UnsafeBufferPointer(start: samples, count: Int(count))))
+        self.onDeliver()
         return noErr
     }
 }
