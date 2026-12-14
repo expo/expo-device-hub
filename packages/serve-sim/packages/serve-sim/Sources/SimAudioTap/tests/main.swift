@@ -406,7 +406,7 @@ timed {
   check(samples.count == 15 * 4_096 * 2, "a producer with 85 ms buffers gets its frames, no more (\(samples.count / 2) frames in \(elapsed) s)")
 }
 
-do {
+timed {
   // A 44.1 kHz producer through the whole writer: whole 48 kHz chunks, one "ready",
   // the same pitch, and about 48,000 frames per second of input.
   var fds: [Int32] = [0, 0]
@@ -419,16 +419,7 @@ do {
   writer?.start()
   var received: [UInt8] = []
   let reading = DispatchSemaphore(value: 0)
-  let reader = Thread {
-    var buffer = [UInt8](repeating: 0, count: 65_536)
-    while true {
-      let count = read(fds[0], &buffer, buffer.count)
-      if count <= 0 { break }
-      received += buffer.prefix(count)
-    }
-    reading.signal()
-  }
-  reader.start()
+  Thread { received = drain(fds[0]); reading.signal() }.start()
   var chunk = [Float](repeating: 0, count: 441 * 2)
   var phase = 0.0
   let start = Date()
