@@ -29,8 +29,11 @@
 //
 //   MICFIX start  <mode> pid=<pid> run=<n> rate=<Hz> seconds=<s> t=<t>
 //   MICFIX result <mode> status=ok fileRate=<Hz> frames=<N> seconds=<s>
-//                        wantSeconds=<s> rmsDb=<dB> peakHz=<Hz> file=<name>
+//                        wantSeconds=<s> rmsDb=<dB> peakHz=<Hz>
+//                        channels=<C> channelRmsDb=<dB,...> channelPeakHz=<Hz,...>
+//                        startNs=<ns> stopNs=<ns> file=<name>
 //   MICFIX result <mode> status=<failure> [step=<step>] [error=<error>]
+//                        [startNs=<ns> stopNs=<ns>]
 //                        (an unknown mode gives status=unknown-mode and no start line)
 //   MICFIX health present=<0|1> flags=0x<hex> pid=<pid> when=<after-setup|after-recording>
 //   MICFIX done   <mode> pid=<pid>
@@ -44,7 +47,10 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <stdatomic.h>
+#import <time.h>
 #import <unistd.h>
+
+static uint64_t NowNs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 #pragma mark - Output
 
@@ -321,51 +327,110 @@ static double PeakHz(const float *x, vDSP_Length log2n, double rate) {
   return peakHz;
 }
 
-// Reads the whole file as float, then reports the RMS level and the strongest
-// frequency in the middle of the first channel.
-static void Analyze(NSString *mode, NSString *path, double wantSeconds) {
+// Reads the whole file as float, then reports per-channel and worst-channel
+// RMS level and strongest frequency, plus the recording's monotonic window.
+static void Analyze(NSString *mode, NSString *path, double wantSeconds, uint64_t startNs,
+                    uint64_t stopNs) {
   NSError *err = nil;
   AVAudioFile *file = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:path]
                                              commonFormat:AVAudioPCMFormatFloat32
                                               interleaved:NO
                                                     error:&err];
   if (file == nil) {
-    Report(@"result\t%@\tstatus=no-file\terror=%@", mode, ErrStr(err));
+    Report(@"result\t%@\tstatus=no-file\terror=%@\tstartNs=%llu\tstopNs=%llu", mode, ErrStr(err),
+           (unsigned long long)startNs, (unsigned long long)stopNs);
     return;
   }
   double rate = file.processingFormat.sampleRate;
   if (file.length <= 0 || file.length > UINT32_MAX || !(rate > 0)) {
-    Report(@"result\t%@\tstatus=empty\tfileRate=%.0f", mode, rate);
+    Report(@"result\t%@\tstatus=empty\tfileRate=%.0f\tstartNs=%llu\tstopNs=%llu", mode, rate,
+           (unsigned long long)startNs, (unsigned long long)stopNs);
     return;
   }
   AVAudioFrameCount frames = (AVAudioFrameCount)file.length;
   AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat
                                                         frameCapacity:frames];
   if (buf == nil || ![file readIntoBuffer:buf error:&err]) {
-    Report(@"result\t%@\tstatus=read-failed\terror=%@", mode, ErrStr(err));
+    Report(@"result\t%@\tstatus=read-failed\terror=%@\tstartNs=%llu\tstopNs=%llu", mode,
+           ErrStr(err), (unsigned long long)startNs, (unsigned long long)stopNs);
     return;
   }
   // A file can give fewer frames than its length says, or none.
   frames = buf.frameLength;
-  if (frames == 0 || buf.floatChannelData == NULL) {
-    Report(@"result\t%@\tstatus=empty\tfileRate=%.0f", mode, rate);
+  AVAudioChannelCount channels = buf.format.channelCount;
+  if (frames == 0 || channels == 0 || buf.floatChannelData == NULL) {
+    Report(@"result\t%@\tstatus=empty\tfileRate=%.0f\tstartNs=%llu\tstopNs=%llu", mode, rate,
+           (unsigned long long)startNs, (unsigned long long)stopNs);
     return;
   }
-  const float *x = buf.floatChannelData[0];
-  float rms = 0;
-  vDSP_rmsqv(x, 1, &rms, frames);
-  double db = rms > 0 ? 20 * log10(rms) : -200;
 
   // The largest power-of-two window that fits, from 2^15 down to 2^8.
-  double peakHz = 0;
   vDSP_Length log2n = 15;
   while (log2n > 8 && ((vDSP_Length)1 << log2n) > frames) log2n--;
   vDSP_Length n = (vDSP_Length)1 << log2n;
-  if (frames >= n) peakHz = PeakHz(x + (frames - n) / 2, log2n, rate);
+
+  double minDb = 0, maxDb = 0, minHz = 0, maxHz = 0, minDbPeakHz = 0;
+  NSMutableArray<NSString *> *chDbStrs = [NSMutableArray arrayWithCapacity:channels];
+  NSMutableArray<NSString *> *chHzStrs = [NSMutableArray arrayWithCapacity:channels];
+  for (AVAudioChannelCount ch = 0; ch < channels; ch++) {
+    const float *x = buf.floatChannelData[ch];
+    if (x == NULL) {
+      Report(@"result\t%@\tstatus=empty\tfileRate=%.0f\tstartNs=%llu\tstopNs=%llu", mode, rate,
+             (unsigned long long)startNs, (unsigned long long)stopNs);
+      return;
+    }
+    float rms = 0;
+    vDSP_rmsqv(x, 1, &rms, frames);
+    double chDb = rms > 0 ? 20 * log10(rms) : -200;
+    double chPeakHz = frames >= n ? PeakHz(x + (frames - n) / 2, log2n, rate) : 0;
+    [chDbStrs addObject:[NSString stringWithFormat:@"%.1f", chDb]];
+    [chHzStrs addObject:[NSString stringWithFormat:@"%.1f", chPeakHz]];
+    if (ch == 0) {
+      minDb = maxDb = chDb;
+      minHz = maxHz = chPeakHz;
+      minDbPeakHz = chPeakHz;
+    } else {
+      if (chDb < minDb) {
+        minDb = chDb;
+        minDbPeakHz = chPeakHz;
+      }
+      if (chDb > maxDb) maxDb = chDb;
+      if (chPeakHz < minHz) minHz = chPeakHz;
+      if (chPeakHz > maxHz) maxHz = chPeakHz;
+    }
+  }
+
+  // Overall rmsDb and peakHz reflect the worst channel so a broken right
+  // channel fails both tone and silence assertions without breaking single-channel
+  // consumers:
+  // - All silent (<= -100 dB): report loudest dB and highest peakHz so any stray
+  //   tone fails a silence check.
+  // - Mixed silent and non-silent: report silent dB with the non-zero peakHz
+  //   (failing both tone and silence checks), or louder dB when peaks are 0.
+  // - All non-silent: report quietest dB, and 0 Hz if channels disagree by > 1%.
+  double db = minDb;
+  double peakHz = minDbPeakHz;
+  if (maxDb <= -100) {
+    db = maxDb;
+    peakHz = maxHz;
+  } else if (minDb <= -100) {
+    if (maxHz > 0) {
+      db = minDb;
+      peakHz = maxHz;
+    } else {
+      db = maxDb;
+      peakHz = 0;
+    }
+  } else if (minHz < maxHz * 0.99) {
+    peakHz = 0;
+  }
 
   Report(@"result\t%@\tstatus=ok\tfileRate=%.0f\tframes=%u\tseconds=%.3f\twantSeconds=%.1f"
-         @"\trmsDb=%.1f\tpeakHz=%.1f\tfile=%@",
-         mode, rate, frames, frames / rate, wantSeconds, db, peakHz, path.lastPathComponent);
+         @"\trmsDb=%.1f\tpeakHz=%.1f\tchannels=%u\tchannelRmsDb=%@\tchannelPeakHz=%@"
+         @"\tstartNs=%llu\tstopNs=%llu\tfile=%@",
+         mode, rate, frames, frames / rate, wantSeconds, db, peakHz, channels,
+         [chDbStrs componentsJoinedByString:@","], [chHzStrs componentsJoinedByString:@","],
+         (unsigned long long)startNs, (unsigned long long)stopNs, path.lastPathComponent);
 }
 
 #pragma mark - Shared sink for the C APIs
@@ -487,7 +552,9 @@ static OSStatus InputProc(void *ref, AudioUnitRenderActionFlags *flags,
     e = AudioUnitRender(s->unit, flags, ts, 1, frames, s->abl);
   }
   if (e != noErr) {
-    atomic_store_explicit(&s->renderErr, (int)e, memory_order_relaxed);
+    int expected = 0;
+    atomic_compare_exchange_strong_explicit(&s->renderErr, &expected, (int)e,
+                                            memory_order_release, memory_order_relaxed);
     return e;
   }
   // The unit says how much it gave, and can give less than was asked.
@@ -513,7 +580,8 @@ static OSStatus SilenceProc(__unused void *ref, AudioUnitRenderActionFlags *flag
 }
 
 // Makes s->unit, records for `seconds` and stops the unit.
-static BOOL RunIOUnit(NSString *mode, AudioComponent comp, Sink *s, double rate, double seconds) {
+static BOOL RunIOUnit(NSString *mode, AudioComponent comp, Sink *s, double rate, double seconds,
+                      uint64_t *startNs, uint64_t *stopNs) {
   CHECK("new", AudioComponentInstanceNew(comp, &s->unit));
   UInt32 maxFrames = kMaxRenderFrames;
   CHECK("max-frames", AudioUnitSetProperty(s->unit, kAudioUnitProperty_MaximumFramesPerSlice,
@@ -536,13 +604,15 @@ static BOOL RunIOUnit(NSString *mode, AudioComponent comp, Sink *s, double rate,
                                          kAudioUnitScope_Global, 1, &in, sizeof(in)));
   CHECK("init", AudioUnitInitialize(s->unit));
   CHECK("start", AudioOutputUnitStart(s->unit));
+  *startNs = NowNs();
   [NSThread sleepForTimeInterval:seconds];
+  *stopNs = NowNs();
   AudioOutputUnitStop(s->unit);
   return YES;
 }
 
 static BOOL RecordIOUnit(NSString *mode, OSType subtype, double rate, double seconds,
-                         NSString *path) {
+                         NSString *path, uint64_t *startNs, uint64_t *stopNs) {
   AudioComponentDescription desc = {kAudioUnitType_Output, subtype,
                                     kAudioUnitManufacturer_Apple, 0, 0};
   AudioComponent comp = AudioComponentFindNext(NULL, &desc);
@@ -555,7 +625,7 @@ static BOOL RecordIOUnit(NSString *mode, OSType subtype, double rate, double sec
     Report(@"result\t%@\tstatus=fail\tstep=alloc", mode);
     return NO;
   }
-  BOOL ok = RunIOUnit(mode, comp, s, rate, seconds);
+  BOOL ok = RunIOUnit(mode, comp, s, rate, seconds, startNs, stopNs);
   // The unit goes before the sink, so no callback can run on freed memory.
   if (s->unit != NULL) {
     AudioUnitUninitialize(s->unit);
@@ -563,12 +633,20 @@ static BOOL RecordIOUnit(NSString *mode, OSType subtype, double rate, double sec
   }
   if (ok) {
     size_t used = atomic_load_explicit(&s->used, memory_order_acquire);
+    int renderErr = atomic_load_explicit(&s->renderErr, memory_order_acquire);
     Report(@"io\t%@\tcallbacks=%d\trenderErr=%@\tframes=%zu", mode,
-           atomic_load_explicit(&s->callbacks, memory_order_relaxed),
-           OSStr(atomic_load_explicit(&s->renderErr, memory_order_relaxed)), used);
+           atomic_load_explicit(&s->callbacks, memory_order_relaxed), OSStr(renderErr), used);
     NSError *err = nil;
     ok = WriteFloats(path, s->data, used, rate, &err);
-    if (!ok) Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@", mode, ErrStr(err));
+    if (!ok) {
+      Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@\tstartNs=%llu\tstopNs=%llu", mode,
+             ErrStr(err), (unsigned long long)*startNs, (unsigned long long)*stopNs);
+    } else if (renderErr != noErr) {
+      // Keep the partial file written above for diagnostics.
+      Report(@"result\t%@\tstatus=fail\tstep=render\terror=%@\tstartNs=%llu\tstopNs=%llu", mode,
+             OSStr(renderErr), (unsigned long long)*startNs, (unsigned long long)*stopNs);
+      ok = NO;
+    }
   }
   SinkFree(s);
   return ok;
@@ -592,7 +670,8 @@ static void QueueProc(void *ref, AudioQueueRef q, AudioQueueBufferRef b,
 }
 
 // Makes *q, records for `seconds` and stops the queue.
-static BOOL RunQueue(NSString *mode, AudioQueueRef *q, Sink *s, double rate, double seconds) {
+static BOOL RunQueue(NSString *mode, AudioQueueRef *q, Sink *s, double rate, double seconds,
+                     uint64_t *startNs, uint64_t *stopNs) {
   AudioStreamBasicDescription fmt = MonoFloat(rate);
   CHECK("new-input", AudioQueueNewInput(&fmt, QueueProc, s, NULL, NULL, 0, q));
   for (int i = 0; i < 3; i++) {
@@ -603,20 +682,23 @@ static BOOL RunQueue(NSString *mode, AudioQueueRef *q, Sink *s, double rate, dou
     CHECK("enqueue", AudioQueueEnqueueBuffer(*q, b, 0, NULL));
   }
   CHECK("start", AudioQueueStart(*q, NULL));
+  *startNs = NowNs();
   [NSThread sleepForTimeInterval:seconds];
+  *stopNs = NowNs();
   atomic_store_explicit(&s->stopping, true, memory_order_release);
   AudioQueueStop(*q, true);
   return YES;
 }
 
-static BOOL RecordQueue(NSString *mode, double rate, double seconds, NSString *path) {
+static BOOL RecordQueue(NSString *mode, double rate, double seconds, NSString *path,
+                        uint64_t *startNs, uint64_t *stopNs) {
   Sink *s = SinkCreate(rate, seconds, NO);
   if (s == NULL) {
     Report(@"result\t%@\tstatus=fail\tstep=alloc", mode);
     return NO;
   }
   AudioQueueRef q = NULL;
-  BOOL ok = RunQueue(mode, &q, s, rate, seconds);
+  BOOL ok = RunQueue(mode, &q, s, rate, seconds, startNs, stopNs);
   // The queue goes before the sink, so no callback can run on freed memory.
   // Disposal also frees the queue's buffers.
   if (q != NULL) AudioQueueDispose(q, true);
@@ -626,7 +708,10 @@ static BOOL RecordQueue(NSString *mode, double rate, double seconds, NSString *p
            atomic_load_explicit(&s->callbacks, memory_order_relaxed), used);
     NSError *err = nil;
     ok = WriteFloats(path, s->data, used, rate, &err);
-    if (!ok) Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@", mode, ErrStr(err));
+    if (!ok) {
+      Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@\tstartNs=%llu\tstopNs=%llu", mode,
+             ErrStr(err), (unsigned long long)*startNs, (unsigned long long)*stopNs);
+    }
   }
   SinkFree(s);
   return ok;
@@ -637,7 +722,7 @@ static BOOL RecordQueue(NSString *mode, double rate, double seconds, NSString *p
 #pragma mark - AVAudioRecorder
 
 static BOOL RecordRecorder(NSString *mode, BOOL aac, double rate, double seconds,
-                           NSString *path) {
+                           NSString *path, uint64_t *startNs, uint64_t *stopNs) {
   NSDictionary<NSString *, id> *settings = @{
     AVFormatIDKey : @(kAudioFormatLinearPCM),
     AVSampleRateKey : @(rate),
@@ -670,17 +755,20 @@ static BOOL RecordRecorder(NSString *mode, BOOL aac, double rate, double seconds
     Report(@"result\t%@\tstatus=fail\tstep=record", mode);
     return NO;
   }
+  *startNs = NowNs();
   NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds + 3];
   while (r.isRecording && deadline.timeIntervalSinceNow > 0) {
     [NSThread sleepForTimeInterval:0.05];
   }
+  *stopNs = NowNs();
   [r stop];
   return YES;
 }
 
 #pragma mark - AVAudioEngine
 
-static BOOL RecordEngine(NSString *mode, double seconds, NSString *path) {
+static BOOL RecordEngine(NSString *mode, double seconds, NSString *path, uint64_t *startNs,
+                         uint64_t *stopNs) {
   AVAudioEngine *engine = [[AVAudioEngine alloc] init];
   AVAudioInputNode *input = engine.inputNode;
   AVAudioFormat *fmt = [input outputFormatForBus:0];
@@ -724,7 +812,11 @@ static BOOL RecordEngine(NSString *mode, double seconds, NSString *path) {
                    }];
   [engine prepare];
   BOOL started = [engine startAndReturnError:&err];
-  if (started) [NSThread sleepForTimeInterval:seconds];
+  if (started) {
+    *startNs = NowNs();
+    [NSThread sleepForTimeInterval:seconds];
+    *stopNs = NowNs();
+  }
   [engine stop];
   [input removeTapOnBus:0];
   [lock lock];
@@ -741,7 +833,8 @@ static BOOL RecordEngine(NSString *mode, double seconds, NSString *path) {
   }
   Report(@"io\t%@\ttaps=%d\twriteErrors=%d", mode, tapCount, failedWrites);
   if (failedWrites > 0) {
-    Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@", mode, ErrStr(firstWriteErr));
+    Report(@"result\t%@\tstatus=fail\tstep=write\terror=%@\tstartNs=%llu\tstopNs=%llu", mode,
+           ErrStr(firstWriteErr), (unsigned long long)*startNs, (unsigned long long)*stopNs);
     return NO;
   }
   return YES;
@@ -760,19 +853,21 @@ static void RunOnce(NSString *mode, BOOL aac, double rate, double seconds, int n
   Report(@"start\t%@\tpid=%d\trun=%d\trate=%.0f\tseconds=%.1f\tt=%.2f", mode, getpid(), n, rate,
          seconds, T());
   if (n == 1) ScheduleOverride();
+  uint64_t startNs = 0, stopNs = 0;
   BOOL ok = NO;
   if ([mode isEqualToString:@"recorder"]) {
-    ok = RecordRecorder(mode, aac, rate, seconds, path);
+    ok = RecordRecorder(mode, aac, rate, seconds, path, &startNs, &stopNs);
   } else if ([mode isEqualToString:@"engine"]) {
-    ok = RecordEngine(mode, seconds, path);
+    ok = RecordEngine(mode, seconds, path, &startNs, &stopNs);
   } else if ([mode isEqualToString:@"remoteio"]) {
-    ok = RecordIOUnit(mode, kAudioUnitSubType_RemoteIO, rate, seconds, path);
+    ok = RecordIOUnit(mode, kAudioUnitSubType_RemoteIO, rate, seconds, path, &startNs, &stopNs);
   } else if ([mode isEqualToString:@"vpio"]) {
-    ok = RecordIOUnit(mode, kAudioUnitSubType_VoiceProcessingIO, rate, seconds, path);
+    ok = RecordIOUnit(mode, kAudioUnitSubType_VoiceProcessingIO, rate, seconds, path, &startNs,
+                      &stopNs);
   } else if ([mode isEqualToString:@"queue"]) {
-    ok = RecordQueue(mode, rate, seconds, path);
+    ok = RecordQueue(mode, rate, seconds, path, &startNs, &stopNs);
   }
-  if (ok) Analyze(mode, path, seconds);
+  if (ok) Analyze(mode, path, seconds, startNs, stopNs);
 }
 
 static void Run(void) {
