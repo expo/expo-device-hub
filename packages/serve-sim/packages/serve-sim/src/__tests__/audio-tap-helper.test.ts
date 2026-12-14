@@ -28,6 +28,7 @@ import {
 const RUNNER = join(import.meta.dir, "../../Sources/SimAudioTap/tests/run.sh");
 // No simulator has this UDID.
 const MISSING_UDID = "00000000-0000-4000-8000-00000000A0D1";
+const TONE_1000 = ["--udid", MISSING_UDID, "--source", "tone", "--frequency", "1000"];
 
 describe("SimAudioTap Swift units", () => {
   test("ring, options, events, resampler, and writer", async () => {
@@ -126,14 +127,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
   test.each([["SIGTERM"], ["SIGINT"]] as const)(
     "tone mode streams 48 kHz stereo float at real-time pace and exits 0 on %s",
     async (signal) => {
-      const run = startAudioTap([
-        "--udid",
-        MISSING_UDID,
-        "--source",
-        "tone",
-        "--frequency",
-        "1000",
-      ]);
+      const run = startAudioTap(TONE_1000);
       await run.waitForEvent((event) => event.event === "ready", 2_000);
       const readyAt = Date.now();
       await Bun.sleep(1_500);

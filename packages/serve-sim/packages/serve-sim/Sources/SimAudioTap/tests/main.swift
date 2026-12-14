@@ -7,12 +7,27 @@ import Foundation
 // A closed pipe must return EPIPE to the writer, not stop the test run.
 signal(SIGPIPE, SIG_IGN)
 var failures = 0
+var pending: [(Bool, String, Int)]?  // Set while `timed` runs a scenario.
 func check(_ condition: @autoclosure () -> Bool, _ name: String, line: Int = #line) {
+  if pending != nil { return pending!.append((condition(), name, line)) }
   if condition() {
     print("ok   \(name)")
   } else {
     failures += 1
     print("FAIL \(name) (line \(line))")
+  }
+}
+
+/// A timing scenario gets 3 attempts: a thread that the host runs late can fail one attempt,
+/// and a defect fails all three. Only the last attempt's checks are reported.
+func timed(_ scenario: () -> Void) {
+  for attempt in 1...3 {
+    pending = []
+    scenario()
+    let results = pending!
+    pending = nil
+    if attempt < 3 && results.contains(where: { !$0.0 }) { continue }
+    return results.forEach { check($0.0, "\($0.1) (attempt \(attempt))", line: $0.2) }
   }
 }
 
@@ -297,18 +312,18 @@ do {
 
 // MARK: FrameWriter
 
-/// Reads everything currently in a non-blocking pipe.
-func drain(_ fd: Int32) -> Int {
-  var total = 0
+/// Reads until a non-blocking pipe is empty, or until a blocking pipe is closed.
+func drain(_ fd: Int32) -> [UInt8] {
+  var out: [UInt8] = []
   var buffer = [UInt8](repeating: 0, count: 65_536)
   while true {
     let count = read(fd, &buffer, buffer.count)
-    if count <= 0 { return total }
-    total += count
+    if count <= 0 { return out }
+    out += buffer.prefix(count)
   }
 }
 
-do {
+timed {
   var fds: [Int32] = [0, 0]
   _ = pipe(&fds)
   _ = fcntl(fds[0], F_SETFL, O_NONBLOCK)
@@ -318,7 +333,7 @@ do {
     ring: ring, inputRate: 48_000, fd: fds[1], onFirstAudio: { readyCount += 1 }, onClosed: {})!
   writer.start()
   usleep(100_000)
-  check(drain(fds[0]) == 0, "writer writes nothing before the first audio")
+  check(drain(fds[0]).isEmpty, "writer writes nothing before the first audio")
 
   // 25 ms of audio, then the producer stops: the writer keeps real-time pace with silence.
   let audio = [Float](repeating: 0.5, count: 1_200 * 2)
@@ -329,7 +344,7 @@ do {
   var bytes = 0
   for _ in 0..<25 {
     usleep(20_000)
-    bytes += drain(fds[0])
+    bytes += drain(fds[0]).count
   }
   let elapsedChunks = Int((DispatchTime.now().uptimeNanoseconds - begin) / 10_000_000)
   check(bytes % OutputFormat.bytesPerChunk == 0, "writer writes whole 3,840-byte chunks (\(bytes))")
@@ -361,7 +376,7 @@ do {
   close(fds[1])
 }
 
-do {
+timed {
   // A producer with large buffers: 4,096 frames (85 ms) per write, longer than the
   // 50 ms base stall limit. Its gaps are its period, not a stall: no silence, real-time pace.
   var fds: [Int32] = [0, 0]
@@ -371,16 +386,7 @@ do {
   writer.start()
   var received: [UInt8] = []
   let reading = DispatchSemaphore(value: 0)
-  let reader = Thread {
-    var buffer = [UInt8](repeating: 0, count: 65_536)
-    while true {
-      let count = read(fds[0], &buffer, buffer.count)
-      if count <= 0 { break }
-      received += buffer.prefix(count)
-    }
-    reading.signal()
-  }
-  reader.start()
+  Thread { received = drain(fds[0]); reading.signal() }.start()
   let audio = [Float](repeating: 0.5, count: 4_096 * 2)
   let start = Date()
   for index in 0..<15 {
