@@ -10,7 +10,8 @@
 // FAKE_AUDIO_TAP_STUBBORN_CHILD=1: exit on SIGTERM, but start a child that ignores SIGTERM and
 // holds stdout and stderr, like a launcher whose helper is slow to stop.
 // FAKE_AUDIO_TAP_NO_OUTPUT=1: write nothing to stdout, like a helper waiting on a permission prompt.
-import { spawn } from "node:child_process";
+// FAKE_AUDIO_TAP_CHECK_DEVICE=1: report device-not-found unless `--udid` is a booted simulator.
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
 const SAMPLE_RATE = 48_000;
@@ -31,6 +32,16 @@ const udid = option("--udid");
 if (!udid) {
   process.stderr.write(`${JSON.stringify({ event: "error", code: "usage", message: "--udid" })}\n`);
   process.exit(2);
+}
+if (process.env.FAKE_AUDIO_TAP_CHECK_DEVICE === "1") {
+  const booted = execFileSync("xcrun", ["simctl", "list", "devices", "booted", "-j"], {
+    encoding: "utf8",
+  });
+  if (!booted.includes(udid)) {
+    const event = { event: "error", code: "device-not-found", message: udid };
+    process.stderr.write(`${JSON.stringify(event)}\n`, () => process.exit(4));
+    await new Promise(() => {});
+  }
 }
 const frequency = Number(option("--frequency") ?? "440");
 const alternate = process.env.FAKE_AUDIO_TAP_PATTERN === "alternate";
