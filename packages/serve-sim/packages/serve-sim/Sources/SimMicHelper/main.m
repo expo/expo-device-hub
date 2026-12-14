@@ -1,7 +1,9 @@
 // Host microphone source manager for iOS Simulator audio injection.
 // The control socket accepts newline-delimited JSON.
-// {"action":"audio","sampleRate":48000,"channels":1} claims the stream source;
-// subsequent messages are [uint32 BE byteLength][SInt16 LE PCM payload].
+// {"action":"switch","source":"stream"} selects the stream source; its reply has the
+// `streamSelection` token of that selection.
+// {"action":"audio","selection":"<token>","sampleRate":48000,"channels":1} claims the stream
+// with that token; subsequent messages are [uint32 BE byteLength][SInt16 LE PCM payload].
 
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -19,9 +21,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -33,19 +37,39 @@
 
 // The control protocol and set of sources, separate from SIMMIC_RING_VERSION, the shm header
 // layout. Increase it with MIC_HELPER_REVISION in src/mic-runtime.ts when either changes.
-#define SIMMIC_HELPER_REVISION         1
+#define SIMMIC_HELPER_REVISION         2
 #define SIMMIC_MAX_SHM_NAME_LEN        31u
-#define SIMMIC_CHUNK_FRAMES            480u    // 10 ms at 48 kHz
-#define SIMMIC_PLAY_BURST_FRAMES       2880u   // 60 ms initial burst at 48 kHz for instant frame-0 sync
+// SIMMIC_CHUNK_FRAMES, SIMMIC_PLAY_BURST_FRAMES and SIMMIC_EOF_PAD_FRAMES are in
+// ServeSimMicRing.h: the reader's catch-up window is made from them, so this file must not
+// have its own values. After `startFrame`, the file worker publishes at most
+// burst + pad + 2 chunks with no wait (see RunFileLoop).
+// @ref LLP 0026#ios-injector-and-ring — the writer's unpaced frames are part of the wire format
 #define SIMMIC_SLEEP_SLICE_NS          10000000ULL  // 10 ms max sleep slice
 #define SIMMIC_ARMED_POLL_NS           15000000ULL  // 15 ms poll slice while armed waiting for recording
 #define SIMMIC_READER_ACTIVE_NS        200000000ULL // wake armed file if a reader pulled within 200 ms
 #define SIMMIC_READER_IDLE_NS          250000000ULL // pause file after 250 ms without reader pulls
 #define SIMMIC_MAX_PACE_LAG_NS         200000000ULL // re-anchor after >200 ms stall
-#define SIMMIC_EOF_PAD_FRAMES          6144u   // 128 ms zero tail so readers clear 40 ms priming + lookahead
-#define SIMMIC_EOF_DRAIN_EXTRA_FRAMES  2880u   // +60 ms extra drain window for final reader callback
+// How long `active` stays 1 after the EOF pad of a non-looping clip. A reader that started at
+// `startFrame` is behind the writer by the start burst, by the frames it waited for before its
+// first read (one callback plus its 40 ms cushion), and by one callback period. For the largest
+// supported callback (4096 frames at 44.1 kHz) that is about 240 ms after the pad. The first
+// value was 120 ms, which was too short from 2048-frame callbacks up: the last callback of a
+// clip was silence. The hold must stay under SIMMIC_STALE_NS, where the reader stops in any case.
+// @ref LLP 0026#ios-helper-and-control-protocol — playback states and the EOF hold
+#define SIMMIC_EOF_HOLD_NS             (400ULL * NSEC_PER_MSEC)
+_Static_assert(SIMMIC_EOF_HOLD_NS < SIMMIC_STALE_NS,
+               "the EOF hold must end before readers treat the writer as stale");
 #define SIMMIC_STREAM_IDLE_NS          (2ULL * NSEC_PER_SEC)
-#define SIMMIC_FILE_PREPARE_TIMEOUT_NS (2ULL * NSEC_PER_SEC)
+// One deadline for a whole `switch` or `play` request: file preparation, the commit, and the
+// new file worker's first publish. A request that passes it fails and changes nothing more; it
+// never reports success late. Clients must wait longer than this for a reply (serve-sim: 3 s).
+// @ref LLP 0026#ios-helper-and-control-protocol — one deadline per switch
+#define SIMMIC_SWITCH_DEADLINE_NS      (2ULL * NSEC_PER_SEC)
+// The part of the deadline that file preparation must leave for the commit.
+#define SIMMIC_SWITCH_COMMIT_RESERVE_NS (250ULL * NSEC_PER_MSEC)
+// The commit waits for the new file worker's first publish on the source queue, where status
+// requests and stream chunks also run. So that wait has its own limit inside the deadline.
+#define SIMMIC_FIRST_PUBLISH_WAIT_NS   (500ULL * NSEC_PER_MSEC)
 #define SIMMIC_JITTER_CAPACITY_FRAMES  12000u  // 250 ms at 48 kHz
 #define SIMMIC_JITTER_PREFILL_FRAMES   1440u   // 30 ms prefill at 48 kHz
 #define SIMMIC_MAX_PCM_CHUNK_BYTES     (256u * 1024u)
@@ -53,6 +77,18 @@
 #define SIMMIC_MAX_CLIENTS             32
 #define SIMMIC_MIN_STREAM_SAMPLE_RATE  8000u
 #define SIMMIC_MAX_STREAM_SAMPLE_RATE  96000u
+// Stream audio above 48 kHz goes through this low-pass before it is resampled.
+#define SIMMIC_DECIMATE_CUTOFF_HZ      20000.0
+// AVAudioFile reports the end of a file as a failed read with this OSStatus (eofErr).
+#define SIMMIC_OSSTATUS_EOF            (-39)
+// Exit status when another live helper owns the shm, the owner lock, or the control socket.
+#define SIMMIC_EXIT_OWNED              3
+
+// Test build only (SIMMIC_HELPER_TEST_HOOKS=1 for build.sh). The hooks make a step slow, so a
+// test can put a second request inside it. build.sh fails a release build that contains them.
+#ifndef SIMMIC_HELPER_TEST_HOOKS
+#define SIMMIC_HELPER_TEST_HOOKS 0
+#endif
 
 #pragma mark - Time & Conversion Helpers
 
@@ -111,13 +147,44 @@ static BOOL WriteAll(int fd, const void *buf, size_t len) {
     return YES;
 }
 
+#if SIMMIC_HELPER_TEST_HOOKS
+// A file whose name contains "<token>-<n>ms" makes the step that the token names wait n ms:
+//   prep-delay    file preparation, before the file is opened
+//   worker-stall  the file worker, before its first publish
+//   decode-stall  the file worker's first read from the file (a decoder call that blocks)
+static void TestHookDelay(NSString *path, NSString *token) {
+    NSString *name = path.lastPathComponent;
+    NSRange found = [name rangeOfString:[token stringByAppendingString:@"-"]];
+    if (found.location == NSNotFound) return;
+    int ms = [[name substringFromIndex:NSMaxRange(found)] intValue];
+    if (ms <= 0 || ![name containsString:[NSString stringWithFormat:@"%@-%dms", token, ms]]) return;
+    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+// SIMMIC_TEST_REPLY_DELAY_MS delays the reply to a successful switch, after its commit.
+static void TestHookReplyDelay(void) {
+    const char *value = getenv("SIMMIC_TEST_REPLY_DELAY_MS");
+    int ms = value ? atoi(value) : 0;
+    if (ms <= 0) return;
+    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+#else
+#define TestHookDelay(path, token) ((void)0)
+#define TestHookReplyDelay() ((void)0)
+#endif
+
 #pragma mark - Globals (SHM + Lifecycle)
 
 // Accessed only on gSourceQueue after OpenShm(); worker threads receive a direct
 // SimMicRingHeader * on their context object.
 static SimMicRingHeader *gHeader = NULL;
+// The mapping this process made. Set once in OpenShm and never cleared, for ReleaseOwnedShm.
+static SimMicRingHeader *gOwnHeader = NULL;
 static const char *gShmName = NULL;
 static BOOL gShmCreated = NO;
+// Held from startup to exit; the kernel releases it when the process ends in any way.
+static int gOwnerLockFd = -1;
 static atomic_bool gShouldExit = false;
 static dispatch_semaphore_t gExitSem = nil;
 
@@ -148,6 +215,33 @@ static void WriteRingFrames(SimMicRingHeader *header,
     }
     atomic_store_explicit(&header->lastWriteNs, NowNs(), memory_order_relaxed);
     atomic_store_explicit(&header->writeFrame, w + frameCount, memory_order_release);
+}
+
+// One worker publishes at a time. A worker (file loop or stream pacer) takes this lock for each
+// publish and checks that it is not cancelled. The control path cancels under the same lock. So
+// when CancelWorker returns, that worker never again changes the ring, the header, the jitter
+// buffer or the playback state, even while it is still inside a decoder call. Nothing waits for
+// a worker to exit, so a stalled decoder cannot hold a switch.
+// @ref LLP 0026#ios-helper-and-control-protocol — a superseded worker does not publish
+static pthread_mutex_t gPublishLock = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL BeginPublish(const atomic_bool *cancelled) {
+    pthread_mutex_lock(&gPublishLock);
+    if (atomic_load_explicit(cancelled, memory_order_acquire)) {
+        pthread_mutex_unlock(&gPublishLock);
+        return NO;
+    }
+    return YES;
+}
+
+static void EndPublish(void) {
+    pthread_mutex_unlock(&gPublishLock);
+}
+
+static void CancelWorker(atomic_bool *cancelled) {
+    pthread_mutex_lock(&gPublishLock);
+    atomic_store_explicit(cancelled, true, memory_order_release);
+    pthread_mutex_unlock(&gPublishLock);
 }
 
 #pragma mark - Bounded Jitter Ring Buffer (Stream Source)
@@ -323,6 +417,7 @@ static _Atomic int gPlaybackState = SimMicPlaybackIdle;
     atomic_bool cancelled;
 }
 @property (nonatomic, assign) SimMicRingHeader *header;
+@property (nonatomic, copy) NSString *path;
 @property (nonatomic, strong) AVAudioFile *file;
 @property (nonatomic, strong) AVAudioConverter *converter;
 @property (nonatomic, strong) AVAudioPCMBuffer *inBuf;
@@ -335,7 +430,6 @@ static _Atomic int gPlaybackState = SimMicPlaybackIdle;
 @property (nonatomic, assign) uint64_t armedAtNs;
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, strong) dispatch_semaphore_t firstWriteReady;
-@property (nonatomic, strong) dispatch_semaphore_t stopped;
 @end
 
 @implementation SimMicFileContext
@@ -344,7 +438,6 @@ static _Atomic int gPlaybackState = SimMicPlaybackIdle;
     if (self) {
         atomic_init(&self->cancelled, false);
         _firstWriteReady = dispatch_semaphore_create(0);
-        _stopped = dispatch_semaphore_create(0);
     }
     return self;
 }
@@ -372,7 +465,6 @@ static _Atomic int gPlaybackState = SimMicPlaybackIdle;
 }
 @property (nonatomic, assign) SimMicRingHeader *header;
 @property (nonatomic, assign) uint64_t owner;
-@property (nonatomic, strong) dispatch_semaphore_t stopped;
 @end
 
 @implementation SimMicStreamPacer
@@ -380,30 +472,42 @@ static _Atomic int gPlaybackState = SimMicPlaybackIdle;
     self = [super init];
     if (self) {
         atomic_init(&self->cancelled, false);
-        _stopped = dispatch_semaphore_create(0);
     }
     return self;
 }
 @end
 
 static dispatch_queue_t gSourceQueue = nil;       // serial — owns source lifecycle
-static dispatch_queue_t gFileQueue = nil;         // serial — runs file playback loop
-static dispatch_queue_t gStreamPacerQueue = nil;  // serial — runs stream drain pacer
+
+// Each worker runs on a queue of its own, so a worker that is cancelled but still inside a
+// decoder call does not delay the next one.
+static dispatch_queue_t NewWorkerQueue(const char *label) {
+    return dispatch_queue_create(
+        label,
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+}
 
 static SimMicSourceKind gActiveSource = SimMicSourceSilence;
 static NSString *gActiveArg = nil;
 static BOOL gActiveLoop = NO;
 // Why the source from the command line failed, until a later switch succeeds.
 static NSString *gInitialError = nil;
+// Why the active file stopped before its end (a decode error), until the next switch or play.
+static NSString *gPlaybackError = nil;
 
 static uint64_t gFileGeneration = 0;
 static SimMicFileContext *gFileCtx = nil;
 
 static uint64_t gStreamGeneration = 0;
 static uint64_t gStreamOwner = 0;
-// Changes on each selection of the stream source. An audio handshake that names an older one is
-// refused, so a client cannot take back a stream selected after its claim.
-static uint64_t gStreamSelection = 0;
+// The token of the current stream selection: "<instance>-<count>". The instance part is random
+// for each helper process, so a token from an earlier helper for the same device never matches.
+// It is a string because a client must compare it exactly. An audio handshake must name the
+// current token, so a client cannot take a stream that was selected after its claim.
+// @ref LLP 0026#ios-helper-and-control-protocol — the stream selection token
+static char gInstanceId[17] = "";
+static uint64_t gStreamSelectionCount = 0;
+static NSString *gStreamSelection = nil;
 static int gStreamOwnerFd = -1;
 static uint64_t gLastStreamChunkNs = 0;
 static dispatch_source_t gStreamIdleTimer = nil;
@@ -411,7 +515,62 @@ static SimMicStreamPacer *gStreamPacer = nil;
 
 #pragma mark - File Source
 
+// Error text goes into replies, and serve-sim can show a reply to a remote viewer. So an error
+// names the file, never its directory on the host.
+static NSString *FileLabel(NSString *path) {
+    NSString *name = path.lastPathComponent;
+    return name.length ? name : @"file";
+}
+
+static NSString *SafeErrorText(NSError *err, NSString *path) {
+    NSString *text = err.localizedDescription;
+    if (!text.length) return @"unknown error";
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    NSArray<NSString *> *prefixes = @[
+        dir ?: @"",
+        dir.stringByResolvingSymlinksInPath ?: @"",
+        dir.stringByStandardizingPath ?: @"",
+    ];
+    for (NSString *prefix in prefixes) {
+        if (prefix.length <= 1) continue;
+        text = [text stringByReplacingOccurrencesOfString:[prefix stringByAppendingString:@"/"]
+                                               withString:@""];
+        text = [text stringByReplacingOccurrencesOfString:prefix withString:@""];
+    }
+    return text;
+}
+
+typedef NS_ENUM(NSInteger, SimMicReadResult) {
+    SimMicReadData  = 0,
+    SimMicReadEof   = 1,
+    SimMicReadError = 2,
+};
+
+// Reads the next frames of `file`. AVAudioFile reports the end of the file as a failed read
+// with eofErr. Every other failed read is a decode error: the caller must stop, not rewind.
+static SimMicReadResult ReadFileChunk(AVAudioFile *file, AVAudioPCMBuffer *inBuf,
+                                      AVAudioPacketCount wanted, NSError **errOut) {
+    NSError *readErr = nil;
+    AVAudioFrameCount cap = inBuf.frameCapacity;
+    AVAudioFrameCount toRead = wanted < cap ? wanted : cap;
+    inBuf.frameLength = 0;
+    BOOL ok = [file readIntoBuffer:inBuf frameCount:toRead error:&readErr];
+    if (ok && inBuf.frameLength > 0) return SimMicReadData;
+    if (ok) return SimMicReadEof;
+    BOOL isEof = readErr
+        ? ([readErr.domain isEqualToString:NSOSStatusErrorDomain] &&
+           readErr.code == SIMMIC_OSSTATUS_EOF)
+        : file.framePosition >= file.length;
+    if (isEof) return SimMicReadEof;
+    if (errOut) {
+        *errOut = readErr ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:-1 userInfo:nil];
+    }
+    return SimMicReadError;
+}
+
 static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL loop) {
+    TestHookDelay(path, @"prep-delay");
+    NSString *label = FileLabel(path);
     char cpath[PATH_MAX];
     if (![path getFileSystemRepresentation:cpath maxLength:sizeof(cpath)]) {
         prep->error = @"invalid audio file path";
@@ -419,11 +578,11 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
     }
     struct stat st;
     if (stat(cpath, &st) != 0) {
-        prep->error = [NSString stringWithFormat:@"audio file not found: %@", path];
+        prep->error = [NSString stringWithFormat:@"audio file not found: %@", label];
         return;
     }
     if (!S_ISREG(st.st_mode)) {
-        prep->error = [NSString stringWithFormat:@"audio path is not a regular file: %@", path];
+        prep->error = [NSString stringWithFormat:@"audio path is not a regular file: %@", label];
         return;
     }
 
@@ -438,8 +597,8 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
     NSError *err = nil;
     AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:&err];
     if (!file) {
-        prep->error = [NSString stringWithFormat:@"could not open audio file: %@",
-                                                 err.localizedDescription ?: @"unknown error"];
+        prep->error = [NSString stringWithFormat:@"could not open audio file %@: %@",
+                                                 label, SafeErrorText(err, path)];
         return;
     }
     if (file.length <= 0) {
@@ -488,17 +647,19 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
     // Pre-convert the first chunk before committing the switch so corrupt/unreadable
     // or zero-frame files fail without stopping the previous source.
     __block BOOL prepEof = NO;
+    __block NSError *prepReadErr = nil;
     AVAudioConverterInputBlock prepInputBlock =
         ^AVAudioBuffer *(AVAudioPacketCount inNumberOfPackets, AVAudioConverterInputStatus *outStatus) {
             for (int attempt = 0; attempt < 2 && !prepEof; attempt++) {
                 NSError *readErr = nil;
-                AVAudioFrameCount cap = inBuf.frameCapacity;
-                AVAudioFrameCount toRead = inNumberOfPackets < cap ? inNumberOfPackets : cap;
-                inBuf.frameLength = 0;
-                BOOL ok = [file readIntoBuffer:inBuf frameCount:toRead error:&readErr];
-                if (ok && inBuf.frameLength > 0) {
+                SimMicReadResult result = ReadFileChunk(file, inBuf, inNumberOfPackets, &readErr);
+                if (result == SimMicReadData) {
                     *outStatus = AVAudioConverterInputStatus_HaveData;
                     return inBuf;
+                }
+                if (result == SimMicReadError) {
+                    prepReadErr = readErr;
+                    break;
                 }
                 if (loop && attempt == 0 && file.length > 0) {
                     file.framePosition = 0;
@@ -515,9 +676,9 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
     NSError *convErr = nil;
     AVAudioConverterOutputStatus status =
         [converter convertToBuffer:outBuf error:&convErr withInputFromBlock:prepInputBlock];
-    if (status == AVAudioConverterOutputStatus_Error) {
-        prep->error = [NSString stringWithFormat:@"could not decode audio file: %@",
-                                                 convErr.localizedDescription ?: @"unknown error"];
+    if (status == AVAudioConverterOutputStatus_Error || prepReadErr) {
+        prep->error = [NSString stringWithFormat:@"could not decode audio file %@: %@", label,
+                                                 SafeErrorText(prepReadErr ?: convErr, path)];
         return;
     }
     if (outBuf.frameLength == 0) {
@@ -526,6 +687,7 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
     }
 
     SimMicFileContext *ctx = [SimMicFileContext new];
+    ctx.path = path;
     ctx.file = file;
     ctx.converter = converter;
     ctx.inBuf = inBuf;
@@ -537,7 +699,10 @@ static void PrepareFileSourceBlocking(SimMicFilePrep *prep, NSString *path, BOOL
     prep->ctx = ctx;
 }
 
-static SimMicFileContext *PrepareFileSource(NSString *path, BOOL loop, NSString **errOut) {
+// Opens the file and decodes its first chunk on another thread, and waits for that until
+// `deadlineNs` (see SIMMIC_SWITCH_DEADLINE_NS). After the deadline the result is dropped.
+static SimMicFileContext *PrepareFileSource(NSString *path, BOOL loop, uint64_t deadlineNs,
+                                            NSString **errOut) {
     if (!path.length) {
         if (errOut) *errOut = @"file source needs a path";
         return nil;
@@ -572,13 +737,14 @@ static SimMicFileContext *PrepareFileSource(NSString *path, BOOL loop, NSString 
         dispatch_semaphore_signal(finished);
     });
 
-    long timedOut = dispatch_semaphore_wait(
-        finished,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)SIMMIC_FILE_PREPARE_TIMEOUT_NS));
+    uint64_t nowNs = NowNs();
+    int64_t waitNs = deadlineNs > nowNs ? (int64_t)(deadlineNs - nowNs) : 0;
+    long timedOut = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, waitNs));
     @synchronized (prep) {
         if (timedOut != 0 && !prep->done) {
             prep->abandoned = YES;
             if (errOut) *errOut = @"timed out preparing audio file";
+            // The log stays on the host, so it has the whole path.
             fprintf(stderr, "[serve-sim-mic] timed out preparing audio file: %s\n",
                     pathCopy.UTF8String);
             return nil;
@@ -597,11 +763,18 @@ static void RunFileLoop(SimMicFileContext *ctx) {
     AVAudioConverter *converter = ctx.converter;
     AVAudioPCMBuffer *inBuf = ctx.inBuf;
     AVAudioPCMBuffer *outBuf = ctx.outBuf;
+    NSString *path = ctx.path;
     const AVAudioChannelCount outCh = ctx.outChannels;
     const BOOL loop = ctx.loop;
     const uint64_t myGen = ctx.generation;
 
+    TestHookDelay(path, @"worker-stall");
+
     __block BOOL eof = NO;
+    __block NSError *readFailure = nil;
+#if SIMMIC_HELPER_TEST_HOOKS
+    __block BOOL stalledOnce = NO;
+#endif
     AVAudioConverterInputBlock inputBlock =
         ^AVAudioBuffer *(AVAudioPacketCount inNumberOfPackets, AVAudioConverterInputStatus *outStatus) {
             if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
@@ -609,15 +782,24 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                 *outStatus = AVAudioConverterInputStatus_EndOfStream;
                 return nil;
             }
+#if SIMMIC_HELPER_TEST_HOOKS
+            if (!stalledOnce) {
+                stalledOnce = YES;
+                TestHookDelay(path, @"decode-stall");
+            }
+#endif
             for (int attempt = 0; attempt < 2 && !eof; attempt++) {
                 NSError *readErr = nil;
-                AVAudioFrameCount cap = inBuf.frameCapacity;
-                AVAudioFrameCount toRead = inNumberOfPackets < cap ? inNumberOfPackets : cap;
-                inBuf.frameLength = 0;
-                BOOL ok = [file readIntoBuffer:inBuf frameCount:toRead error:&readErr];
-                if (ok && inBuf.frameLength > 0) {
+                SimMicReadResult result = ReadFileChunk(file, inBuf, inNumberOfPackets, &readErr);
+                if (result == SimMicReadData) {
                     *outStatus = AVAudioConverterInputStatus_HaveData;
                     return inBuf;
+                }
+                if (result == SimMicReadError) {
+                    // A decode error is not the end of the file: a looping file must not
+                    // start again from its first frame.
+                    readFailure = readErr;
+                    break;
                 }
                 if (loop && attempt == 0 && file.length > 0) {
                     file.framePosition = 0;
@@ -633,18 +815,24 @@ static void RunFileLoop(SimMicFileContext *ctx) {
     int16_t pcm[SIMMIC_CHUNK_FRAMES * SIMMIC_CHANNELS];
     BOOL signaledReady = NO;
     BOOL hitEof = NO;
+    NSString *failure = nil;
     BOOL manualPlay = ctx.manualPlay;
     BOOL usePreconverted = ctx.hasFirstChunk;
     BOOL preconvertedEof = ctx.firstChunkEof;
     uint64_t armedAtNs = ctx.armedAtNs ?: NowNs();
 
+    // Every change to the ring, the header or the playback state is between BeginPublish and
+    // EndPublish. BeginPublish fails only after this worker was cancelled, and then the loops
+    // below end.
     while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire) && !hitEof) {
         // Default file mode waits in "armed" until a Simulator app pulls audio (lastReadNs fresh
         // and newer than armedAtNs so a recording that just stopped never falsely wakes a new file).
         // Explicit `action: "play"` (manualPlay == YES) plays immediately without waiting.
         if (!manualPlay && !IsReaderActiveSince(header, SIMMIC_READER_ACTIVE_NS, armedAtNs)) {
+            if (!BeginPublish(&ctx->cancelled)) break;
             atomic_store_explicit(&header->active, 0u, memory_order_release);
             atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
+            EndPublish();
             if (!signaledReady) {
                 signaledReady = YES;
                 dispatch_semaphore_signal(ctx.firstWriteReady);
@@ -660,10 +848,17 @@ static void RunFileLoop(SimMicFileContext *ctx) {
         // Entering playing state: record startFrame before writing frame 0 / resumed frame,
         // burst SIMMIC_PLAY_BURST_FRAMES (60 ms) immediately so readers catch up to exact
         // startFrame with zero priming skip, then pace at 48 kHz wall clock.
+        //
+        // Frames published with no wait after startFrame: the burst can pass its size by less
+        // than one chunk, the first paced chunk is written before its wait, and the EOF pad
+        // follows the last frame. That is at most burst + pad + 2 chunks, the limit that the
+        // reader's catch-up window is made from (ServeSimMicRing.h). Do not add an unpaced write.
+        if (!BeginPublish(&ctx->cancelled)) break;
         uint64_t startW = atomic_load_explicit(&header->writeFrame, memory_order_relaxed);
         atomic_store_explicit(&header->startFrame, startW, memory_order_release);
         atomic_fetch_add_explicit(&header->streamGen, 1u, memory_order_release);
         atomic_store_explicit(&gPlaybackState, SimMicPlaybackPlaying, memory_order_release);
+        EndPublish();
 
         BOOL publishedActive = NO;
         uint64_t burstWritten = 0;
@@ -674,8 +869,10 @@ static void RunFileLoop(SimMicFileContext *ctx) {
         while (!atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
             // Pause and preserve file position if recording stopped (not in manual play mode).
             if (!manualPlay && publishedActive && !IsReaderActive(header, SIMMIC_READER_IDLE_NS)) {
+                if (!BeginPublish(&ctx->cancelled)) break;
                 atomic_store_explicit(&header->active, 0u, memory_order_release);
                 atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
+                EndPublish();
                 armedAtNs = NowNs();
                 break;
             }
@@ -700,10 +897,15 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                                                   error:&convErr
                                      withInputFromBlock:inputBlock];
                     if (status == AVAudioConverterOutputStatus_Error) {
-                        fprintf(stderr, "[serve-sim-mic] audio conversion failed: %s\n",
-                                convErr.localizedDescription.UTF8String ?: "?");
-                        hitEof = YES;
-                        break;
+                        outBuf.frameLength = 0;
+                        failure = [NSString stringWithFormat:@"could not decode audio file %@: %@",
+                                                             FileLabel(path),
+                                                             SafeErrorText(convErr, path)];
+                    } else if (readFailure && !failure) {
+                        // The converter still gives the frames it got before the failed read.
+                        failure = [NSString stringWithFormat:@"could not decode audio file %@: %@",
+                                                             FileLabel(path),
+                                                             SafeErrorText(readFailure, path)];
                     }
                 }
 
@@ -717,13 +919,13 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                         pcm[(size_t)i * 2] = FloatToS16(left[i]);
                         pcm[(size_t)i * 2 + 1] = FloatToS16(right[i]);
                     }
-                    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) break;
+                    if (!BeginPublish(&ctx->cancelled)) break;
                     WriteRingFrames(header, pcm, (uint32_t)n);
-                    if (!publishedActive &&
-                        !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                    if (!publishedActive) {
                         atomic_store_explicit(&header->active, 1u, memory_order_release);
                         publishedActive = YES;
                     }
+                    EndPublish();
                     if (!signaledReady) {
                         signaledReady = YES;
                         dispatch_semaphore_signal(ctx.firstWriteReady);
@@ -755,28 +957,24 @@ static void RunFileLoop(SimMicFileContext *ctx) {
                     [converter reset];
                 }
 
-                if (status == AVAudioConverterOutputStatus_EndOfStream ||
+                if (status == AVAudioConverterOutputStatus_Error ||
+                    status == AVAudioConverterOutputStatus_EndOfStream ||
                     ((eof || status == AVAudioConverterOutputStatus_InputRanDry) && n == 0)) {
-                    // Publish zero padding past file EOF so readers can always satisfy their
+                    // Publish zero padding past the last frame so readers can always satisfy their
                     // 40 ms priming cushion and interpolation lookahead (even on clips < 40 ms
-                    // and on the final callback of longer clips), then allow drain time before
-                    // clearing active.
-                    if (publishedActive && !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                    // and on the final callback of longer clips). Then keep `active` at 1 for
+                    // SIMMIC_EOF_HOLD_NS, so a reader that is behind gets its last callbacks.
+                    if (publishedActive && BeginPublish(&ctx->cancelled)) {
                         memset(pcm, 0, sizeof(pcm));
                         uint32_t padLeft = SIMMIC_EOF_PAD_FRAMES;
-                        while (padLeft > 0 &&
-                               !atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+                        while (padLeft > 0) {
                             uint32_t chunk =
                                 padLeft > SIMMIC_CHUNK_FRAMES ? SIMMIC_CHUNK_FRAMES : padLeft;
                             WriteRingFrames(header, pcm, chunk);
                             padLeft -= chunk;
                         }
-                        uint64_t burstDrain =
-                            burstWritten > SIMMIC_PLAY_BURST_FRAMES ? SIMMIC_PLAY_BURST_FRAMES : burstWritten;
-                        uint64_t drainFrames = burstDrain + SIMMIC_EOF_DRAIN_EXTRA_FRAMES;
-                        uint64_t drainNs =
-                            (uint64_t)(((__uint128_t)drainFrames * NSEC_PER_SEC) / SIMMIC_SAMPLE_RATE);
-                        SleepUntilNs(NowNs() + drainNs, &ctx->cancelled);
+                        EndPublish();
+                        SleepUntilNs(NowNs() + SIMMIC_EOF_HOLD_NS, &ctx->cancelled);
                     }
                     hitEof = YES;
                     break;
@@ -789,37 +987,50 @@ static void RunFileLoop(SimMicFileContext *ctx) {
         dispatch_semaphore_signal(ctx.firstWriteReady);
     }
 
+    if (failure) {
+        fprintf(stderr, "[serve-sim-mic] %s\n", failure.UTF8String);
+    }
     BOOL wasCancelled = atomic_load_explicit(&ctx->cancelled, memory_order_acquire);
     if (!wasCancelled) {
-        // Non-looping file reached EOF: mark ended asynchronously to avoid
-        // any deadlock with StopFileSourceLocked waiting on ctx.stopped.
+        // The file reached its end or failed. The source queue owns the header now: this worker
+        // publishes nothing more. A newer switch or play changes gFileGeneration first.
         dispatch_async(gSourceQueue, ^{
             if (gFileGeneration == myGen && gActiveSource == SimMicSourceFile && gHeader) {
                 atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
                 atomic_store_explicit(&gPlaybackState, SimMicPlaybackEnded, memory_order_release);
+                gPlaybackError = failure;
             }
         });
     }
-    dispatch_semaphore_signal(ctx.stopped);
 }
 
-static void StartFileSourceLocked(SimMicFileContext *ctx, NSString *path) {
-    if (!gFileQueue) {
-        gFileQueue = dispatch_queue_create("serve-sim.mic.file", DISPATCH_QUEUE_SERIAL);
-    }
+// gSourceQueue only. Starts the worker for `ctx` and waits for its first publish (the armed
+// state, or the first frames after `play`) until `deadlineNs`, and at most
+// SIMMIC_FIRST_PUBLISH_WAIT_NS. Returns NO when the worker did not get there; that worker is
+// cancelled and publishes nothing later.
+static BOOL StartFileSourceLocked(SimMicFileContext *ctx, uint64_t deadlineNs) {
     ctx.header = gHeader;
     ctx.generation = ++gFileGeneration;
     ctx.armedAtNs = NowNs();
     gFileCtx = ctx;
-    dispatch_async(gFileQueue, ^{
+    dispatch_async(NewWorkerQueue("serve-sim.mic.file"), ^{
         RunFileLoop(ctx);
     });
-    // Wait briefly for the first chunk to land in the ring and publish active = 1
-    // before replying to the switch command.
-    dispatch_semaphore_wait(ctx.firstWriteReady,
-                            dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+    uint64_t nowNs = NowNs();
+    uint64_t waitNs = deadlineNs > nowNs ? deadlineNs - nowNs : 0;
+    if (waitNs > SIMMIC_FIRST_PUBLISH_WAIT_NS) waitNs = SIMMIC_FIRST_PUBLISH_WAIT_NS;
+    if (dispatch_semaphore_wait(ctx.firstWriteReady,
+                                dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitNs)) != 0) {
+        gFileCtx = nil;
+        gFileGeneration++;
+        CancelWorker(&ctx->cancelled);
+        fprintf(stderr, "[serve-sim-mic] file worker did not start in time: %s\n",
+                ctx.path.UTF8String);
+        return NO;
+    }
     fprintf(stderr, "[serve-sim-mic] file -> %s (loop=%s)\n",
-            path.UTF8String, ctx.loop ? "true" : "false");
+            ctx.path.UTF8String, ctx.loop ? "true" : "false");
+    return YES;
 }
 
 static void StopFileSourceLocked(void) {
@@ -827,8 +1038,7 @@ static void StopFileSourceLocked(void) {
     SimMicFileContext *ctx = gFileCtx;
     gFileCtx = nil;
     gFileGeneration++;
-    atomic_store_explicit(&ctx->cancelled, true, memory_order_release);
-    dispatch_semaphore_wait(ctx.stopped, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    CancelWorker(&ctx->cancelled);
 }
 
 #pragma mark - Stream Source & Pacer
@@ -841,15 +1051,17 @@ static void RunStreamPacer(SimMicStreamPacer *pacer) {
     BOOL publishedActive = NO;
 
     while (!atomic_load_explicit(&pacer->cancelled, memory_order_acquire)) {
+        // The pop is inside the publish too: a cancelled pacer must not take frames that a
+        // later stream owner put in the jitter buffer.
+        if (!BeginPublish(&pacer->cancelled)) break;
         // On underrun, JitterPop fills missing frames with exact 0 silence.
         (void)JitterPop(pcm, SIMMIC_CHUNK_FRAMES);
-        if (atomic_load_explicit(&pacer->cancelled, memory_order_acquire)) break;
         WriteRingFrames(header, pcm, SIMMIC_CHUNK_FRAMES);
-        if (!publishedActive &&
-            !atomic_load_explicit(&pacer->cancelled, memory_order_acquire)) {
+        if (!publishedActive) {
             atomic_store_explicit(&header->active, 1u, memory_order_release);
             publishedActive = YES;
         }
+        EndPublish();
         framesWritten += SIMMIC_CHUNK_FRAMES;
 
         uint64_t targetNs =
@@ -862,20 +1074,15 @@ static void RunStreamPacer(SimMicStreamPacer *pacer) {
             SleepUntilNs(targetNs, &pacer->cancelled);
         }
     }
-
-    dispatch_semaphore_signal(pacer.stopped);
 }
 
 static void StartStreamPacerLocked(uint64_t owner) {
     if (gStreamPacer || !gHeader) return;
-    if (!gStreamPacerQueue) {
-        gStreamPacerQueue = dispatch_queue_create("serve-sim.mic.stream", DISPATCH_QUEUE_SERIAL);
-    }
     SimMicStreamPacer *pacer = [SimMicStreamPacer new];
     pacer.header = gHeader;
     pacer.owner = owner;
     gStreamPacer = pacer;
-    dispatch_async(gStreamPacerQueue, ^{
+    dispatch_async(NewWorkerQueue("serve-sim.mic.stream"), ^{
         RunStreamPacer(pacer);
     });
 }
@@ -884,8 +1091,7 @@ static void StopStreamPacerLocked(void) {
     if (!gStreamPacer) return;
     SimMicStreamPacer *pacer = gStreamPacer;
     gStreamPacer = nil;
-    atomic_store_explicit(&pacer->cancelled, true, memory_order_release);
-    dispatch_semaphore_wait(pacer.stopped, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    CancelWorker(&pacer->cancelled);
 }
 
 static void EvictStreamOwnerFdLocked(void) {
@@ -952,73 +1158,156 @@ static void StopActiveSourceLocked(void) {
     }
 }
 
-static BOOL SwitchSource(SimMicSourceKind kind, NSString *arg, BOOL loop, NSString **errOut) {
-    NSString *prepErr = nil;
-    // Prepare file source BEFORE entering gSourceQueue so slow or failing files
-    // never block status/control requests or interrupt the currently active source.
-    SimMicFileContext *preparedFile = nil;
-    if (kind == SimMicSourceFile) {
-        preparedFile = PrepareFileSource(arg, loop, &prepErr);
-        if (!preparedFile) {
-            if (errOut) *errOut = prepErr;
-            return NO;
-        }
+#pragma mark - Requests (switch, play)
+
+// Request order, all on gSourceQueue. Each switch or play request takes the next ticket when it
+// arrives. A file is prepared off the queue, so requests can reach their commit in another
+// order. A switch commits only if no request with a newer ticket has committed: the newest
+// request wins, and an older one that was slower fails with SIMMIC_ERR_SUPERSEDED. `play` is
+// for the file that was active when it arrived, so it commits only if nothing committed since.
+// @ref LLP 0026#ios-helper-and-control-protocol — request order
+static uint64_t gRequestTicket = 0;    // the last ticket given
+static uint64_t gCommittedTicket = 0;  // the ticket of the newest request that committed
+static uint64_t gSourceEpoch = 0;      // the number of commits
+
+#define SIMMIC_ERR_SHUTTING_DOWN @"helper is shutting down"
+#define SIMMIC_ERR_SUPERSEDED    @"superseded by a newer source selection"
+#define SIMMIC_ERR_SWITCH_LATE   @"timed out switching the audio source"
+#define SIMMIC_ERR_START_LATE    @"timed out starting the audio file; the microphone sends silence"
+#define SIMMIC_ERR_PLAY_CHANGED  @"Audio source changed while preparing playback."
+
+static NSDictionary *BuildStateLocked(void);
+
+// gSourceQueue only. For a file worker that did not start: the source before it is stopped
+// and cannot come back, so the feed is silence.
+static void FallBackToSilenceLocked(void) {
+    gActiveSource = SimMicSourceSilence;
+    gActiveArg = nil;
+    gActiveLoop = NO;
+    atomic_store_explicit(&gHeader->sourceKind, SIMMIC_SOURCE_SILENCE, memory_order_release);
+    atomic_fetch_add_explicit(&gHeader->streamGen, 1u, memory_order_release);
+    atomic_store_explicit(&gHeader->startFrame, SIMMIC_NO_START_FRAME, memory_order_release);
+    atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+    atomic_store_explicit(&gPlaybackState, SimMicPlaybackIdle, memory_order_release);
+}
+
+// gSourceQueue only. Makes `kind` the source if the request `ticket` is still the newest.
+// `*stateOut` is the state as this commit left it, in the same queue block: the reply must be
+// made from it, not from a later read, because another request can commit before the reply.
+static BOOL CommitSwitchLocked(SimMicSourceKind kind, NSString *arg, BOOL loop,
+                               SimMicFileContext *preparedFile, uint64_t ticket,
+                               uint64_t deadlineNs, NSDictionary **stateOut, NSString **errOut) {
+    if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
+        *errOut = SIMMIC_ERR_SHUTTING_DOWN;
+        return NO;
+    }
+    if (gCommittedTicket > ticket) {
+        *errOut = SIMMIC_ERR_SUPERSEDED;
+        return NO;
+    }
+    if (kind == SimMicSourceFile && NowNs() >= deadlineNs) {
+        *errOut = SIMMIC_ERR_SWITCH_LATE;
+        return NO;
     }
 
+    StopActiveSourceLocked();
+    gCommittedTicket = ticket;
+    gSourceEpoch++;
+    gPlaybackError = nil;
+
+    gActiveSource = kind;
+    gActiveArg = (kind == SimMicSourceFile) ? [arg copy] : nil;
+    gActiveLoop = (kind == SimMicSourceFile) ? loop : NO;
+
+    atomic_store_explicit(&gHeader->sourceKind, HeaderSourceKind(kind), memory_order_release);
+    atomic_fetch_add_explicit(&gHeader->streamGen, 1u, memory_order_release);
+
+    if (kind == SimMicSourceFile) {
+        // Keep active = 0 until RunFileLoop begins playing (armed until recording or play).
+        atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+        atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
+        if (!StartFileSourceLocked(preparedFile, deadlineNs)) {
+            FallBackToSilenceLocked();
+            *errOut = SIMMIC_ERR_START_LATE;
+            return NO;
+        }
+    } else {
+        if (kind == SimMicSourceStream) {
+            gStreamSelection = [NSString stringWithFormat:@"%s-%llu", gInstanceId,
+                                                          (unsigned long long)++gStreamSelectionCount];
+            JitterReset();
+            EnsureStreamIdleTimerLocked();
+        }
+        atomic_store_explicit(&gHeader->startFrame, SIMMIC_NO_START_FRAME, memory_order_release);
+        atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+        atomic_store_explicit(&gPlaybackState, SimMicPlaybackIdle, memory_order_release);
+    }
+    gInitialError = nil;
+    *stateOut = BuildStateLocked();
+    return YES;
+}
+
+static BOOL SwitchSource(SimMicSourceKind kind, NSString *arg, BOOL loop,
+                         NSDictionary **stateOut, NSString **errOut) {
+    const uint64_t deadlineNs = NowNs() + SIMMIC_SWITCH_DEADLINE_NS;
     __block BOOL ok = NO;
     __block NSString *err = nil;
-    dispatch_sync(gSourceQueue, ^{
-        if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
-            err = @"helper is shutting down";
-            ok = NO;
-            return;
+    __block NSDictionary *state = nil;
+
+    if (kind != SimMicSourceFile) {
+        // Nothing to prepare: the request takes its ticket and commits in one block.
+        dispatch_sync(gSourceQueue, ^{
+            NSString *commitErr = nil;
+            NSDictionary *committed = nil;
+            ok = CommitSwitchLocked(kind, nil, NO, nil, ++gRequestTicket, deadlineNs,
+                                    &committed, &commitErr);
+            err = commitErr;
+            state = committed;
+        });
+    } else {
+        __block uint64_t ticket = 0;
+        dispatch_sync(gSourceQueue, ^{
+            if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
+                err = SIMMIC_ERR_SHUTTING_DOWN;
+                return;
+            }
+            ticket = ++gRequestTicket;
+        });
+        if (ticket != 0) {
+            // Prepare the file off gSourceQueue, so a slow or failing file never blocks status
+            // or control requests and never interrupts the active source.
+            NSString *prepErr = nil;
+            SimMicFileContext *preparedFile = PrepareFileSource(
+                arg, loop, deadlineNs - SIMMIC_SWITCH_COMMIT_RESERVE_NS, &prepErr);
+            if (!preparedFile) {
+                err = prepErr;
+            } else {
+                dispatch_sync(gSourceQueue, ^{
+                    NSString *commitErr = nil;
+                    NSDictionary *committed = nil;
+                    ok = CommitSwitchLocked(kind, arg, loop, preparedFile, ticket, deadlineNs,
+                                            &committed, &commitErr);
+                    err = commitErr;
+                    state = committed;
+                });
+            }
         }
-
-        StopActiveSourceLocked();
-
-        gActiveSource = kind;
-        gActiveArg = (kind == SimMicSourceFile) ? [arg copy] : nil;
-        gActiveLoop = (kind == SimMicSourceFile) ? loop : NO;
-
-        atomic_store_explicit(&gHeader->sourceKind, HeaderSourceKind(kind), memory_order_release);
-        atomic_fetch_add_explicit(&gHeader->streamGen, 1u, memory_order_release);
-
-        if (kind == SimMicSourceSilence) {
-            atomic_store_explicit(&gHeader->startFrame, SIMMIC_NO_START_FRAME, memory_order_release);
-            atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
-            atomic_store_explicit(&gPlaybackState, SimMicPlaybackIdle, memory_order_release);
-            ok = YES;
-        } else if (kind == SimMicSourceFile) {
-            // Keep active = 0 until RunFileLoop begins playing (armed until recording or play).
-            atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
-            atomic_store_explicit(&gPlaybackState, SimMicPlaybackArmed, memory_order_release);
-            StartFileSourceLocked(preparedFile, arg);
-            ok = YES;
-        } else if (kind == SimMicSourceStream) {
-            ++gStreamSelection;
-            JitterReset();
-            atomic_store_explicit(&gHeader->startFrame, SIMMIC_NO_START_FRAME, memory_order_release);
-            atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
-            atomic_store_explicit(&gPlaybackState, SimMicPlaybackIdle, memory_order_release);
-            EnsureStreamIdleTimerLocked();
-            ok = YES;
-        }
-        if (ok) {
-            gInitialError = nil;
-        }
-    });
-    if (errOut) *errOut = err ?: prepErr;
+    }
+    if (stateOut) *stateOut = state;
+    if (errOut) *errOut = err;
     return ok;
 }
 
-static BOOL PlayActiveFile(NSString **errOut) {
+static BOOL PlayActiveFile(NSDictionary **stateOut, NSString **errOut) {
+    const uint64_t deadlineNs = NowNs() + SIMMIC_SWITCH_DEADLINE_NS;
     __block NSString *targetArg = nil;
     __block BOOL targetLoop = NO;
-    __block uint64_t expectedGen = 0;
+    __block uint64_t ticket = 0;
+    __block uint64_t expectedEpoch = 0;
     __block NSString *err = nil;
     dispatch_sync(gSourceQueue, ^{
         if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
-            err = @"helper is shutting down";
+            err = SIMMIC_ERR_SHUTTING_DOWN;
             return;
         }
         if (gActiveSource != SimMicSourceFile || !gActiveArg.length) {
@@ -1027,7 +1316,8 @@ static BOOL PlayActiveFile(NSString **errOut) {
         }
         targetArg = [gActiveArg copy];
         targetLoop = gActiveLoop;
-        expectedGen = gFileGeneration;
+        ticket = ++gRequestTicket;
+        expectedEpoch = gSourceEpoch;
     });
     if (!targetArg) {
         if (errOut) *errOut = err;
@@ -1035,38 +1325,59 @@ static BOOL PlayActiveFile(NSString **errOut) {
     }
 
     NSString *prepErr = nil;
-    SimMicFileContext *preparedFile = PrepareFileSource(targetArg, targetLoop, &prepErr);
+    SimMicFileContext *preparedFile = PrepareFileSource(
+        targetArg, targetLoop, deadlineNs - SIMMIC_SWITCH_COMMIT_RESERVE_NS, &prepErr);
     if (!preparedFile) {
         if (errOut) *errOut = prepErr;
         return NO;
     }
 
     __block BOOL ok = NO;
+    __block NSDictionary *state = nil;
     dispatch_sync(gSourceQueue, ^{
         if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
-            err = @"helper is shutting down";
-            ok = NO;
+            err = SIMMIC_ERR_SHUTTING_DOWN;
             return;
         }
-        if (gActiveSource != SimMicSourceFile || gFileGeneration != expectedGen ||
-            ![gActiveArg isEqualToString:targetArg] || gActiveLoop != targetLoop) {
-            err = @"Audio source changed while preparing playback.";
-            ok = NO;
+        if (gSourceEpoch != expectedEpoch || gActiveSource != SimMicSourceFile) {
+            err = SIMMIC_ERR_PLAY_CHANGED;
+            return;
+        }
+        if (NowNs() >= deadlineNs) {
+            err = SIMMIC_ERR_SWITCH_LATE;
             return;
         }
         StopFileSourceLocked();
+        gCommittedTicket = ticket;
+        gSourceEpoch++;
+        gPlaybackError = nil;
         preparedFile.manualPlay = YES;
         atomic_store_explicit(&gHeader->sourceKind, SIMMIC_SOURCE_FILE, memory_order_release);
         atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
         atomic_store_explicit(&gPlaybackState, SimMicPlaybackPlaying, memory_order_release);
-        StartFileSourceLocked(preparedFile, targetArg);
+        if (!StartFileSourceLocked(preparedFile, deadlineNs)) {
+            FallBackToSilenceLocked();
+            err = SIMMIC_ERR_START_LATE;
+            return;
+        }
+        state = BuildStateLocked();
         ok = YES;
     });
+    if (stateOut) *stateOut = state;
     if (errOut) *errOut = err;
     return ok;
 }
 
-#pragma mark - Linear PCM Resampler (Stream Audio)
+#pragma mark - PCM Resampler (Stream Audio)
+
+// One second-order low-pass section (transposed direct form II), one state per channel.
+typedef struct {
+    double b0, b1, b2, a1, a2;
+    double z1[SIMMIC_CHANNELS];
+    double z2[SIMMIC_CHANNELS];
+} SimMicBiquad;
+
+#define SIMMIC_DECIMATE_SECTIONS 2
 
 typedef struct {
     uint32_t sampleRate;
@@ -1077,7 +1388,32 @@ typedef struct {
     BOOL hasPrev;
     int16_t *scratch;
     size_t scratchFrames;
+    // Rates above 48 kHz only: the input after the low-pass, as stereo frames.
+    BOOL decimate;
+    SimMicBiquad lowpass[SIMMIC_DECIMATE_SECTIONS];
+    int16_t *filtered;
+    size_t filteredFrames;
 } SimMicResampler;
+
+static void BiquadInitLowpass(SimMicBiquad *b, double sampleRate, double cutoffHz, double q) {
+    double w0 = 2.0 * M_PI * cutoffHz / sampleRate;
+    double cosw = cos(w0);
+    double alpha = sin(w0) / (2.0 * q);
+    double a0 = 1.0 + alpha;
+    memset(b, 0, sizeof(*b));
+    b->b0 = ((1.0 - cosw) / 2.0) / a0;
+    b->b1 = (1.0 - cosw) / a0;
+    b->b2 = b->b0;
+    b->a1 = (-2.0 * cosw) / a0;
+    b->a2 = (1.0 - alpha) / a0;
+}
+
+static inline double BiquadStep(SimMicBiquad *b, uint32_t ch, double x) {
+    double y = b->b0 * x + b->z1[ch];
+    b->z1[ch] = b->b1 * x - b->a1 * y + b->z2[ch];
+    b->z2[ch] = b->b2 * x - b->a2 * y;
+    return y;
+}
 
 static void ResamplerInit(SimMicResampler *r, uint32_t sampleRate, uint32_t channels) {
     memset(r, 0, sizeof(*r));
@@ -1085,12 +1421,24 @@ static void ResamplerInit(SimMicResampler *r, uint32_t sampleRate, uint32_t chan
     r->channels = channels;
     r->phase = 0.0;
     r->hasPrev = NO;
+    // Linear interpolation alone folds sound above 24 kHz back into the output when the input
+    // rate is above 48 kHz. A fourth-order Butterworth low-pass at 20 kHz (two sections) goes
+    // first. It is a small filter, not a full anti-alias filter: at 96 kHz input it takes about
+    // 12 dB from 28 kHz (which would fold to 20 kHz) and more above.
+    r->decimate = sampleRate > SIMMIC_SAMPLE_RATE;
+    if (r->decimate) {
+        BiquadInitLowpass(&r->lowpass[0], (double)sampleRate, SIMMIC_DECIMATE_CUTOFF_HZ, 0.54119610);
+        BiquadInitLowpass(&r->lowpass[1], (double)sampleRate, SIMMIC_DECIMATE_CUTOFF_HZ, 1.30656296);
+    }
 }
 
 static void ResamplerFree(SimMicResampler *r) {
     free(r->scratch);
     r->scratch = NULL;
     r->scratchFrames = 0;
+    free(r->filtered);
+    r->filtered = NULL;
+    r->filteredFrames = 0;
 }
 
 static BOOL ResamplerEnsureScratch(SimMicResampler *r, size_t needFrames) {
@@ -1153,8 +1501,37 @@ static uint32_t ResamplerProcess(SimMicResampler *r, const uint8_t *bytes, uint3
         return 0;
     }
 
+    // The interpolation below reads `bytes` as `channels` per frame. With the low-pass, it
+    // reads the filtered stereo copy.
+    uint32_t channels = r->channels;
+    if (r->decimate) {
+        if (inFrames > r->filteredFrames) {
+            int16_t *next =
+                (int16_t *)realloc(r->filtered, (size_t)inFrames * SIMMIC_CHANNELS * sizeof(int16_t));
+            if (!next) {
+                *outStereo = NULL;
+                return 0;
+            }
+            r->filtered = next;
+            r->filteredFrames = inFrames;
+        }
+        for (uint32_t i = 0; i < inFrames; i++) {
+            int16_t inL = 0, inR = 0;
+            ReadInputFrame(bytes, r->channels, i, &inL, &inR);
+            double l = (double)inL, rr = (double)inR;
+            for (int section = 0; section < SIMMIC_DECIMATE_SECTIONS; section++) {
+                l = BiquadStep(&r->lowpass[section], 0, l);
+                rr = BiquadStep(&r->lowpass[section], 1, rr);
+            }
+            r->filtered[(size_t)i * 2] = ClampS16Double(l);
+            r->filtered[(size_t)i * 2 + 1] = ClampS16Double(rr);
+        }
+        bytes = (const uint8_t *)r->filtered;
+        channels = SIMMIC_CHANNELS;
+    }
+
     if (!r->hasPrev) {
-        ReadInputFrame(bytes, r->channels, 0, &r->prevL, &r->prevR);
+        ReadInputFrame(bytes, channels, 0, &r->prevL, &r->prevR);
         r->hasPrev = YES;
     }
 
@@ -1170,12 +1547,12 @@ static uint32_t ResamplerProcess(SimMicResampler *r, const uint8_t *bytes, uint3
         if (idx < 0) {
             l0 = r->prevL;
             r0 = r->prevR;
-            ReadInputFrame(bytes, r->channels, 0, &l1, &r1);
+            ReadInputFrame(bytes, channels, 0, &l1, &r1);
         } else {
             uint32_t u0 = (uint32_t)idx;
             uint32_t u1 = u0 + 1 < inFrames ? u0 + 1 : inFrames - 1;
-            ReadInputFrame(bytes, r->channels, u0, &l0, &r0);
-            ReadInputFrame(bytes, r->channels, u1, &l1, &r1);
+            ReadInputFrame(bytes, channels, u0, &l0, &r0);
+            ReadInputFrame(bytes, channels, u1, &l1, &r1);
         }
         double dl = (double)l0 + ((double)l1 - (double)l0) * frac;
         double dr = (double)r0 + ((double)r1 - (double)r0) * frac;
@@ -1185,7 +1562,7 @@ static uint32_t ResamplerProcess(SimMicResampler *r, const uint8_t *bytes, uint3
         r->phase += step;
     }
 
-    ReadInputFrame(bytes, r->channels, inFrames - 1, &r->prevL, &r->prevR);
+    ReadInputFrame(bytes, channels, inFrames - 1, &r->prevL, &r->prevR);
     r->phase -= (double)inFrames;
     *outStereo = r->scratch;
     return outCount;
@@ -1248,41 +1625,68 @@ static NSDictionary *BuildHookHealthLocked(void) {
     };
 }
 
-static NSData *EncodeReply(NSDictionary *dict) {
-    NSMutableDictionary *m = dict.mutableCopy;
+// gSourceQueue only. The state that every reply reports.
+static NSDictionary *BuildStateLocked(void) {
+    NSMutableDictionary *m = [NSMutableDictionary new];
+    BOOL connected = gHeader && atomic_load_explicit(&gHeader->active, memory_order_acquire) != 0;
+    uint64_t writeFrame =
+        gHeader ? atomic_load_explicit(&gHeader->writeFrame, memory_order_acquire) : 0;
+    m[@"connected"] = connected ? @YES : @NO;
+    m[@"source"] = SourceName(gActiveSource);
+    if (gActiveSource == SimMicSourceFile) {
+        m[@"playbackState"] =
+            PlaybackStateName(atomic_load_explicit(&gPlaybackState, memory_order_acquire));
+    } else if (gActiveSource == SimMicSourceStream) {
+        m[@"playbackState"] = connected ? @"playing" : @"idle";
+    } else {
+        m[@"playbackState"] = @"idle";
+    }
+    if (gActiveArg) m[@"arg"] = gActiveArg;
+    m[@"loop"] = gActiveLoop ? @YES : @NO;
+    m[@"writeFrame"] = @(writeFrame);
+    m[@"hookHealth"] = BuildHookHealthLocked();
+    m[@"helperInstance"] = @(gInstanceId);
+    if (gInitialError) m[@"initialError"] = gInitialError;
+    if (gActiveSource == SimMicSourceFile && gPlaybackError) {
+        m[@"playbackError"] = gPlaybackError;
+    }
+    if (gActiveSource == SimMicSourceStream && gStreamSelection) {
+        m[@"streamSelection"] = gStreamSelection;
+    }
+    return m;
+}
+
+// `committedState` is the state that a switch, play or audio claim took in its own commit
+// block. With nil (status, and every failed request) the reply has the state as it is now.
+// Only a reply with `ok: true` has `streamSelection`: a refused request must not learn the
+// token of a selection that another client made.
+static NSData *EncodeReply(NSDictionary *fields, NSDictionary *committedState) {
+    __block NSDictionary *state = committedState;
+    if (!state) {
+        dispatch_sync(gSourceQueue, ^{
+            state = BuildStateLocked();
+        });
+    }
+    NSMutableDictionary *m = state.mutableCopy;
+    [m addEntriesFromDictionary:fields];
     m[@"protocol"] = @(SIMMIC_RING_VERSION);
     m[@"helperRevision"] = @(SIMMIC_HELPER_REVISION);
-    dispatch_sync(gSourceQueue, ^{
-        BOOL connected = gHeader && atomic_load_explicit(&gHeader->active, memory_order_acquire) != 0;
-        uint64_t writeFrame =
-            gHeader ? atomic_load_explicit(&gHeader->writeFrame, memory_order_acquire) : 0;
-        m[@"connected"] = connected ? @YES : @NO;
-        if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
-        if (!m[@"playbackState"]) {
-            if (gActiveSource == SimMicSourceFile) {
-                m[@"playbackState"] =
-                    PlaybackStateName(atomic_load_explicit(&gPlaybackState, memory_order_acquire));
-            } else if (gActiveSource == SimMicSourceStream) {
-                m[@"playbackState"] = connected ? @"playing" : @"idle";
-            } else {
-                m[@"playbackState"] = @"idle";
-            }
-        }
-        if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
-        if (!m[@"loop"]) m[@"loop"] = gActiveLoop ? @YES : @NO;
-        if (!m[@"writeFrame"]) m[@"writeFrame"] = @(writeFrame);
-        if (!m[@"hookHealth"]) m[@"hookHealth"] = BuildHookHealthLocked();
-        if (gInitialError) m[@"initialError"] = gInitialError;
-        if (gActiveSource == SimMicSourceStream && gStreamSelection > 0) {
-            m[@"streamSelection"] = @(gStreamSelection);
-        }
-    });
+    if (![m[@"ok"] isEqual:@YES]) [m removeObjectForKey:@"streamSelection"];
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
     if (!json) json = [@"{\"ok\":false}" dataUsingEncoding:NSUTF8StringEncoding];
     NSMutableData *out = json.mutableCopy;
     [out appendBytes:"\n" length:1];
     return out;
+}
+
+static BOOL SendReply(int fd, NSDictionary *fields, NSDictionary *committedState) {
+    NSData *r = EncodeReply(fields, committedState);
+    return WriteAll(fd, r.bytes, r.length);
+}
+
+static BOOL SendError(int fd, NSString *error) {
+    return SendReply(fd, @{ @"ok": @NO, @"error": error }, nil);
 }
 
 static BOOL IsJsonBool(id value) {
@@ -1348,29 +1752,26 @@ static SimMicControlResult HandleControlLine(int fd, NSData *data, uint64_t *own
     NSError *e = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&e];
     if (![parsed isKindOfClass:[NSDictionary class]]) {
-        NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"invalid json" });
-        return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+        return SendError(fd, @"invalid json") ? ControlContinue : ControlClose;
     }
     NSDictionary *cmd = (NSDictionary *)parsed;
     NSString *action = StringField(cmd, @"action");
 
     if ([action isEqualToString:@"status"]) {
-        NSData *r = EncodeReply(@{ @"ok": @YES });
-        return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+        return SendReply(fd, @{ @"ok": @YES }, nil) ? ControlContinue : ControlClose;
     }
 
     if ([action isEqualToString:@"play"]) {
         NSString *err = nil;
-        BOOL ok = PlayActiveFile(&err);
-        NSData *r = EncodeReply(ok
-            ? @{ @"ok": @YES }
-            : @{ @"ok": @NO, @"error": err ?: @"play failed" });
-        return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+        NSDictionary *state = nil;
+        BOOL sent = PlayActiveFile(&state, &err)
+            ? SendReply(fd, @{ @"ok": @YES }, state)
+            : SendError(fd, err ?: @"play failed");
+        return sent ? ControlContinue : ControlClose;
     }
 
     if ([action isEqualToString:@"shutdown"]) {
-        NSData *r = EncodeReply(@{ @"ok": @YES, @"shutdown": @YES });
-        BOOL wrote = WriteAll(fd, r.bytes, r.length);
+        BOOL wrote = SendReply(fd, @{ @"ok": @YES, @"shutdown": @YES }, nil);
         RequestShutdown();
         return wrote ? ControlContinue : ControlClose;
     }
@@ -1378,25 +1779,24 @@ static SimMicControlResult HandleControlLine(int fd, NSData *data, uint64_t *own
     if ([action isEqualToString:@"switch"]) {
         SimMicSourceKind k = ParseSourceName(StringField(cmd, @"source"));
         if (k == SimMicSourceInvalid) {
-            NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown source" });
-            return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+            return SendError(fd, @"unknown source") ? ControlContinue : ControlClose;
         }
         NSString *arg = nil;
         if (!ParseOptionalStringField(cmd, @"arg", &arg)) {
-            NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"invalid arg" });
-            return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+            return SendError(fd, @"invalid arg") ? ControlContinue : ControlClose;
         }
         BOOL loop = NO;
         if (!ParseOptionalBoolField(cmd, @"loop", NO, &loop)) {
-            NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"invalid loop" });
-            return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+            return SendError(fd, @"invalid loop") ? ControlContinue : ControlClose;
         }
         NSString *err = nil;
-        BOOL ok = SwitchSource(k, arg, loop, &err);
-        NSData *r = EncodeReply(ok
-            ? @{ @"ok": @YES }
-            : @{ @"ok": @NO, @"error": err ?: @"switch failed" });
-        return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+        NSDictionary *state = nil;
+        BOOL ok = SwitchSource(k, arg, loop, &state, &err);
+        if (ok) TestHookReplyDelay();
+        // @ref LLP 0026#ios-helper-and-control-protocol — the reply has the committed state
+        BOOL sent = ok ? SendReply(fd, @{ @"ok": @YES }, state)
+                       : SendError(fd, err ?: @"switch failed");
+        return sent ? ControlContinue : ControlClose;
     }
 
     if ([action isEqualToString:@"audio"]) {
@@ -1404,37 +1804,38 @@ static SimMicControlResult HandleControlLine(int fd, NSData *data, uint64_t *own
         if (!ParseOptionalUintRange(cmd, @"sampleRate", SIMMIC_SAMPLE_RATE,
                                     SIMMIC_MIN_STREAM_SAMPLE_RATE, SIMMIC_MAX_STREAM_SAMPLE_RATE,
                                     &sampleRate)) {
-            NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"invalid sampleRate" });
-            return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+            return SendError(fd, @"invalid sampleRate") ? ControlContinue : ControlClose;
         }
         uint32_t channels = 1;
         if (!ParseOptionalUintRange(cmd, @"channels", 1, 1, 2, &channels)) {
-            NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"invalid channels" });
-            return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+            return SendError(fd, @"invalid channels") ? ControlContinue : ControlClose;
         }
 
+        // The claim must name the current stream selection. With no selection, or one from an
+        // earlier selection or another helper process, it is refused and the owner stays.
         id selection = cmd[@"selection"];
         __block BOOL ok = NO;
+        __block NSDictionary *state = nil;
         __block NSString *claimErr = @"Select the stream source before sending audio.";
         dispatch_sync(gSourceQueue, ^{
             if (!gHeader || atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
-                claimErr = @"helper is shutting down";
+                claimErr = SIMMIC_ERR_SHUTTING_DOWN;
                 return;
             }
             if (gActiveSource != SimMicSourceStream) return;
-            if (selection != nil) {
-                BOOL validSelection = NO;
-                if (IsJsonNumber(selection)) {
-                    double d = [(NSNumber *)selection doubleValue];
-                    if (isfinite(d) && d >= 0.0 && floor(d) == d &&
-                        [(NSNumber *)selection unsignedLongLongValue] == gStreamSelection) {
-                        validSelection = YES;
-                    }
-                }
-                if (!validSelection) {
-                    claimErr = @"The stream source was selected again after this claim.";
-                    return;
-                }
+            if (selection == nil || selection == [NSNull null]) {
+                claimErr = @"The audio handshake needs the stream selection from the switch reply.";
+                return;
+            }
+            if (![selection isKindOfClass:[NSString class]] ||
+                ![(NSString *)selection isEqualToString:gStreamSelection]) {
+                NSString *ownPrefix = [NSString stringWithFormat:@"%s-", gInstanceId];
+                BOOL otherInstance = [selection isKindOfClass:[NSString class]] &&
+                                     ![(NSString *)selection hasPrefix:ownPrefix];
+                claimErr = otherInstance
+                    ? @"This stream selection is from another mic helper process."
+                    : @"The stream source was selected again after this claim.";
+                return;
             }
             // Evict any existing stream owner before claiming the stream.
             EvictStreamOwnerFdLocked();
@@ -1446,13 +1847,13 @@ static SimMicControlResult HandleControlLine(int fd, NSData *data, uint64_t *own
             gLastStreamChunkNs = NowNs();
             atomic_fetch_add_explicit(&gHeader->streamGen, 1u, memory_order_release);
             atomic_store_explicit(&gHeader->active, 0u, memory_order_release);
+            state = BuildStateLocked();
             ok = YES;
         });
 
-        NSData *r = EncodeReply(ok
-            ? @{ @"ok": @YES, @"audio": @YES }
-            : @{ @"ok": @NO, @"error": claimErr });
-        if (!WriteAll(fd, r.bytes, r.length)) {
+        BOOL sent = ok ? SendReply(fd, @{ @"ok": @YES, @"audio": @YES }, state)
+                       : SendError(fd, claimErr);
+        if (!sent) {
             if (ok) {
                 uint64_t claimedOwner = *ownerOut;
                 dispatch_sync(gSourceQueue, ^{
@@ -1476,8 +1877,7 @@ static SimMicControlResult HandleControlLine(int fd, NSData *data, uint64_t *own
         return ControlContinue;
     }
 
-    NSData *r = EncodeReply(@{ @"ok": @NO, @"error": @"unknown action" });
-    return WriteAll(fd, r.bytes, r.length) ? ControlContinue : ControlClose;
+    return SendError(fd, @"unknown action") ? ControlContinue : ControlClose;
 }
 
 static void HandleClient(int fd) {
@@ -1621,22 +2021,75 @@ static void HandleClient(int fd) {
     });
 }
 
-static int OpenControlSocket(const char *path) {
-    unlink(path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        perror("socket");
+// Removes a socket file that no process listens on. Returns 0 when `path` is free for bind(),
+// SIMMIC_EXIT_OWNED when a live process accepts connections on it, and -1 when the path is not
+// a socket or cannot be checked. A file is removed only after connect() was refused three
+// times: a listener with a full backlog also refuses, but only for a moment.
+// @ref LLP 0026#ios-helper-and-control-protocol — one live owner for each device's ring and socket
+static int ReclaimAbandonedSocket(const char *path, const struct sockaddr_un *addr) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "[serve-sim-mic] could not check control socket %s: %s\n", path,
+                strerror(errno));
         return -1;
     }
+    if (!S_ISSOCK(st.st_mode)) {
+        fprintf(stderr, "[serve-sim-mic] control socket path %s exists and is not a socket\n", path);
+        return -1;
+    }
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (probe < 0) {
+            perror("socket");
+            return -1;
+        }
+        int res = connect(probe, (const struct sockaddr *)addr, sizeof(*addr));
+        int connectErrno = errno;
+        close(probe);
+        if (res == 0) {
+            fprintf(stderr,
+                    "[serve-sim-mic] control socket %s belongs to a live mic helper; not taking it over\n",
+                    path);
+            return SIMMIC_EXIT_OWNED;
+        }
+        if (connectErrno == ENOENT) return 0;
+        if (connectErrno != ECONNREFUSED) {
+            fprintf(stderr, "[serve-sim-mic] could not check control socket %s: %s\n", path,
+                    strerror(connectErrno));
+            return -1;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    // Remove only the file that was checked, not one that another helper made meanwhile.
+    struct stat again;
+    if (lstat(path, &again) == 0 && again.st_dev == st.st_dev && again.st_ino == st.st_ino) {
+        fprintf(stderr, "[serve-sim-mic] removing abandoned control socket %s\n", path);
+        unlink(path);
+    }
+    return 0;
+}
+
+// Returns the listening fd, -1 on an error, or -SIMMIC_EXIT_OWNED when a live helper has the path.
+static int OpenControlSocket(const char *path) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof(addr.sun_path)) {
         fprintf(stderr, "[serve-sim-mic] control socket path too long: %s\n", path);
-        close(fd);
         return -1;
     }
     strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+
+    int reclaim = ReclaimAbandonedSocket(path, &addr);
+    if (reclaim != 0) return reclaim > 0 ? -reclaim : -1;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return -1;
+    }
 
     // Close the bind -> chmod permission window using umask(077).
     mode_t prevMask = umask(077);
@@ -1706,35 +2159,193 @@ static int OpenControlSocket(const char *path) {
 
 #pragma mark - SHM Setup & Main
 
-static void UnlinkOwnedShm(const char *name) {
-    if (!name || !gShmCreated) return;
-    int fd = shm_open(name, O_RDONLY, 0);
-    if (fd < 0) return;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(SimMicRingHeader)) {
+// The lock file for the ring `shmName`, in the user's temporary directory. That directory is the
+// same for every process of the user (it does not come from TMPDIR), and only the user can
+// write to it.
+static void OwnerLockPath(const char *shmName, char *out, size_t outLen) {
+    char dir[PATH_MAX];
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof(dir));
+    if (n == 0 || n > sizeof(dir)) strlcpy(dir, "/tmp/", sizeof(dir));
+    char safe[SIMMIC_MAX_SHM_NAME_LEN + 1];
+    size_t len = strlen(shmName);
+    if (len > SIMMIC_MAX_SHM_NAME_LEN) len = SIMMIC_MAX_SHM_NAME_LEN;
+    for (size_t i = 0; i < len; i++) {
+        char c = shmName[i];
+        BOOL plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                     c == '.' || c == '-';
+        safe[i] = plain ? c : '_';
+    }
+    safe[len] = 0;
+    snprintf(out, outLen, "%sserve-sim-mic%s.lock", dir, safe);
+}
+
+// Takes the owner lock for the ring `shmName` and keeps it until the process ends. Two helpers
+// for one device (two serve-sim processes with different state directories make the same shm
+// name) cannot both pass this point, also when they start at the same moment. Returns 0,
+// SIMMIC_EXIT_OWNED when another live helper has the lock, or -1 on an error.
+// @ref LLP 0026#ios-helper-and-control-protocol — one live owner for each device's ring and socket
+static int AcquireOwnerLock(const char *shmName) {
+    char path[PATH_MAX];
+    OwnerLockPath(shmName, path, sizeof(path));
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            fprintf(stderr, "[serve-sim-mic] could not open the owner lock %s: %s\n", path,
+                    strerror(errno));
+            return -1;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            int lockErrno = errno;
+            close(fd);
+            if (lockErrno == EINTR) continue;
+            if (lockErrno == EWOULDBLOCK) {
+                fprintf(stderr,
+                        "[serve-sim-mic] shm \"%s\" belongs to a live mic helper (it has the owner "
+                        "lock %s); not taking it over\n",
+                        shmName, path);
+                return SIMMIC_EXIT_OWNED;
+            }
+            fprintf(stderr, "[serve-sim-mic] could not lock %s: %s\n", path, strerror(lockErrno));
+            return -1;
+        }
+        // The system can remove an old file from this directory. If the file was replaced after
+        // open(), the lock is on a file that no later helper opens: take the new one.
+        struct stat locked, named;
+        if (fstat(fd, &locked) == 0 && stat(path, &named) == 0 &&
+            locked.st_dev == named.st_dev && locked.st_ino == named.st_ino) {
+            gOwnerLockFd = fd;
+            return 0;
+        }
         close(fd);
-        return;
+    }
+    fprintf(stderr, "[serve-sim-mic] could not take the owner lock %s\n", path);
+    return -1;
+}
+
+// YES when `pid` is a running process that was started with `--shm <shmName>`: a mic helper for
+// this ring. A PID alone is not enough, because another process can have the PID of a helper
+// that was killed. The arguments of a process of this user can always be read; a read that
+// fails means the process is gone, is a zombie, or belongs to another user.
+static BOOL IsLiveHelperForShm(pid_t pid, const char *shmName) {
+    if (pid <= 0 || pid == getpid()) return NO;
+    if (kill(pid, 0) != 0 && errno == ESRCH) return NO;
+
+    int argMax = 0;
+    size_t size = sizeof(argMax);
+    int argMaxMib[2] = { CTL_KERN, KERN_ARGMAX };
+    if (sysctl(argMaxMib, 2, &argMax, &size, NULL, 0) != 0 || argMax <= 0) return NO;
+    char *buf = (char *)malloc((size_t)argMax);
+    if (!buf) return NO;
+    int argsMib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
+    size = (size_t)argMax;
+    BOOL found = NO;
+    if (sysctl(argsMib, 3, buf, &size, NULL, 0) == 0 && size > sizeof(int)) {
+        // Layout: argc, the executable path, NUL padding, then argc strings.
+        int argc = 0;
+        memcpy(&argc, buf, sizeof(argc));
+        const char *p = buf + sizeof(int);
+        const char *end = buf + size;
+        while (p < end && *p != 0) p++;
+        while (p < end && *p == 0) p++;
+        BOOL previousWasShm = NO;
+        for (int i = 0; i < argc && p < end; i++) {
+            size_t len = strnlen(p, (size_t)(end - p));
+            if (previousWasShm && len == strlen(shmName) && memcmp(p, shmName, len) == 0) {
+                found = YES;
+                break;
+            }
+            previousWasShm = len == 5 && memcmp(p, "--shm", 5) == 0;
+            p += len + 1;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+// For a ring name that exists: the PID of a live helper that owns it, or 0 when it is abandoned
+// (no valid header, or the owner in the header is not a running helper for this name). -1 when
+// the object cannot be read.
+static pid_t LiveOwnerOfExistingShm(const char *name) {
+    int fd = shm_open(name, O_RDONLY, 0);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if ((size_t)st.st_size < sizeof(SimMicRingHeader)) {
+        close(fd);
+        return 0;
     }
     void *map = mmap(NULL, sizeof(SimMicRingHeader), PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
-    if (map == MAP_FAILED) return;
+    if (map == MAP_FAILED) return -1;
     const SimMicRingHeader *h = (const SimMicRingHeader *)map;
-    BOOL isOwner = SimMicRingHeaderValid(h) && h->ownerPid == (uint32_t)getpid();
+    pid_t owner = SimMicRingHeaderValid(h) ? (pid_t)h->ownerPid : 0;
     munmap(map, sizeof(SimMicRingHeader));
-    if (isOwner) {
+    return IsLiveHelperForShm(owner, name) ? owner : 0;
+}
+
+// At exit. Readers that hold this ring see a header that is not valid and look for the next
+// ring within 250 ms (ServeSimMicRing.h), so `magic` goes to 0 before the name is removed. The
+// name is removed only while it still is this process's ring: the check comes first, because it
+// needs the valid header.
+static void ReleaseOwnedShm(const char *name) {
+    if (!name || !gShmCreated || !gOwnHeader) return;
+    BOOL nameIsOurs = NO;
+    int fd = shm_open(name, O_RDONLY, 0);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(SimMicRingHeader)) {
+            void *map = mmap(NULL, sizeof(SimMicRingHeader), PROT_READ, MAP_SHARED, fd, 0);
+            if (map != MAP_FAILED) {
+                const SimMicRingHeader *h = (const SimMicRingHeader *)map;
+                nameIsOurs = SimMicRingHeaderValid(h) && h->ownerPid == (uint32_t)getpid();
+                munmap(map, sizeof(SimMicRingHeader));
+            }
+        }
+        close(fd);
+    }
+    atomic_store_explicit(&gOwnHeader->magic, 0u, memory_order_release);
+    if (nameIsOurs) {
         shm_unlink(name);
     }
 }
 
+// Creates the ring. Returns 0, -1 on an error, or -SIMMIC_EXIT_OWNED when a live helper owns a
+// ring with this name. A ring is replaced only when its owner is verified as gone.
+// @ref LLP 0026#ios-helper-and-control-protocol — one live owner for each device's ring and socket
 static int OpenShm(const char *name) {
-    shm_unlink(name);
-    mode_t prevMask = umask(077);
-    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, SIMMIC_SHM_MODE);
-    int openErrno = errno;
-    umask(prevMask);
+    int fd = -1;
+    for (int attempt = 0; attempt < 3 && fd < 0; attempt++) {
+        mode_t prevMask = umask(077);
+        fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, SIMMIC_SHM_MODE);
+        int openErrno = errno;
+        umask(prevMask);
+        if (fd >= 0) break;
+        if (openErrno != EEXIST) {
+            errno = openErrno;
+            perror("shm_open");
+            return -1;
+        }
+        pid_t owner = LiveOwnerOfExistingShm(name);
+        if (owner > 0) {
+            fprintf(stderr,
+                    "[serve-sim-mic] shm \"%s\" belongs to a live mic helper (pid %d); not taking "
+                    "it over\n",
+                    name, (int)owner);
+            return -SIMMIC_EXIT_OWNED;
+        }
+        if (owner < 0) {
+            fprintf(stderr, "[serve-sim-mic] shm \"%s\" exists and cannot be checked: %s\n", name,
+                    strerror(errno));
+            return -1;
+        }
+        fprintf(stderr, "[serve-sim-mic] replacing abandoned shm \"%s\"\n", name);
+        shm_unlink(name);
+    }
     if (fd < 0) {
-        errno = openErrno;
-        perror("shm_open");
+        fprintf(stderr, "[serve-sim-mic] could not create shm \"%s\"\n", name);
         return -1;
     }
     // Best-effort fchmod to guarantee 0600 even under unusual umask/flags.
@@ -1773,6 +2384,7 @@ static int OpenShm(const char *name) {
     atomic_store_explicit(&h->magic, SIMMIC_RING_MAGIC, memory_order_release);
 
     gHeader = h;
+    gOwnHeader = h;
     gShmCreated = YES;
     return 0;
 }
@@ -1848,6 +2460,9 @@ int main(int argc, const char *argv[]) {
 
         gSourceQueue = dispatch_queue_create("serve-sim.mic.source", DISPATCH_QUEUE_SERIAL);
         gExitSem = dispatch_semaphore_create(0);
+        uint64_t instance = 0;
+        arc4random_buf(&instance, sizeof(instance));
+        snprintf(gInstanceId, sizeof(gInstanceId), "%016llx", (unsigned long long)instance);
 
         // Register SIGINT/SIGTERM BEFORE OpenShm so a signal during startup cleans up cleanly.
         signal(SIGINT, SIG_IGN);
@@ -1866,8 +2481,16 @@ int main(int argc, const char *argv[]) {
 
         int exitCode = 0;
 
-        if (OpenShm(gShmName) < 0) {
-            exitCode = 1;
+        // The owner lock first, then the ring: a ring or socket that exists is replaced only
+        // when no live helper owns it. Nothing below removes another helper's ring or socket.
+        int lockRes = AcquireOwnerLock(gShmName);
+        if (lockRes != 0) {
+            exitCode = lockRes > 0 ? lockRes : 1;
+            goto cleanup;
+        }
+        int shmRes = OpenShm(gShmName);
+        if (shmRes < 0) {
+            exitCode = shmRes == -SIMMIC_EXIT_OWNED ? SIMMIC_EXIT_OWNED : 1;
             goto cleanup;
         }
         if (atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
@@ -1876,10 +2499,10 @@ int main(int argc, const char *argv[]) {
 
         if (initialKind != SimMicSourceSilence) {
             NSString *err = nil;
-            if (!SwitchSource(initialKind, initialArg, initialLoop, &err)) {
+            if (!SwitchSource(initialKind, initialArg, initialLoop, NULL, &err)) {
                 fprintf(stderr, "[serve-sim-mic] initial source failed: %s — falling back to silence\n",
                         err.UTF8String ?: "?");
-                (void)SwitchSource(SimMicSourceSilence, nil, NO, NULL);
+                (void)SwitchSource(SimMicSourceSilence, nil, NO, NULL, NULL);
                 NSString *recordedErr = err ?: @"initial source failed";
                 dispatch_sync(gSourceQueue, ^{
                     gInitialError = [recordedErr copy];
@@ -1887,11 +2510,18 @@ int main(int argc, const char *argv[]) {
             }
         }
 
+        // A signal can arrive while the first source is prepared. A helper that is on its way
+        // out must not make a control socket, or touch one that exists.
+        if (atomic_load_explicit(&gShouldExit, memory_order_acquire)) {
+            goto cleanup;
+        }
+
         // The control socket appears only once the initial source (or fallback) is settled.
         if (socketPath) {
-            if (OpenControlSocket(socketPath) < 0) {
+            int socketRes = OpenControlSocket(socketPath);
+            if (socketRes < 0) {
                 fprintf(stderr, "[serve-sim-mic] control socket open failed: %s\n", socketPath);
-                exitCode = 1;
+                exitCode = socketRes == -SIMMIC_EXIT_OWNED ? SIMMIC_EXIT_OWNED : 1;
                 goto cleanup;
             }
             fprintf(stderr, "[serve-sim-mic] control socket %s\n", socketPath);
@@ -1917,8 +2547,9 @@ int main(int argc, const char *argv[]) {
         UnlinkOwnedSocket(socketPath);
 
         // Stop the active source and clear gHeader atomically inside one gSourceQueue block.
-        // Intentionally do not munmap() before exit: the OS reclaims the mapping on process
-        // exit, avoiding any use-after-unmap hazard if a worker stop ever hits its timeout.
+        // A stopped worker can still be inside a decoder call, but it publishes nothing more
+        // (gPublishLock). Intentionally do not munmap() before exit: the OS reclaims the
+        // mapping on process exit.
         dispatch_sync(gSourceQueue, ^{
             StopActiveSourceLocked();
             gActiveSource = SimMicSourceSilence;
@@ -1930,7 +2561,7 @@ int main(int argc, const char *argv[]) {
             }
         });
 
-        UnlinkOwnedShm(gShmName);
+        ReleaseOwnedShm(gShmName);
 
         dispatch_source_cancel(sigIntSrc);
         dispatch_source_cancel(sigTermSrc);

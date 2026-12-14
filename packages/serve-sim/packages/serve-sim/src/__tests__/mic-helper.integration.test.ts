@@ -1,11 +1,18 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import net from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 
 const HELPER_PATH = join(import.meta.dir, "../../dist/simmic/serve-sim-mic-helper");
+const HELPER_BUILD_SH = join(import.meta.dir, "../../Sources/SimMicHelper/build.sh");
+const READER_PROBE_C = join(import.meta.dir, "../../Sources/SimMicHelper/tests/reader-probe.c");
+const INJECTOR_DIR = join(import.meta.dir, "../../Sources/SimMicInjector");
+// SIMMIC_HELPER_REVISION in SimMicHelper/main.m.
+const HELPER_REVISION = 2;
+// SIMMIC_EXIT_OWNED in SimMicHelper/main.m.
+const EXIT_OWNED = 3;
 
 const SIMMIC_RING_MAGIC = 0x4d535345; // "ESSM"
 const SIMMIC_RING_VERSION = 2;
@@ -21,6 +28,8 @@ const SIMMIC_SOURCE_FILE = 1;
 const SIMMIC_SOURCE_STREAM = 2;
 const SIMMIC_NO_START_FRAME = 0xffffffffffffffffn;
 const SIMMIC_EOF_PAD_FRAMES = 6144;
+const SIMMIC_PLAY_BURST_FRAMES = 2880;
+const SIMMIC_CHUNK_FRAMES = 480;
 
 const SIMMIC_HEALTH_INITIALIZED = 1 << 0;
 const SIMMIC_HEALTH_HOOKS_BOUND = 1 << 1;
@@ -371,8 +380,10 @@ interface HelperReply {
   ok: boolean;
   protocol?: number;
   helperRevision?: number;
-  streamSelection?: number;
+  helperInstance?: string;
+  streamSelection?: string;
   initialError?: string;
+  playbackError?: string;
   connected?: boolean;
   source?: string;
   playbackState?: string;
@@ -554,6 +565,103 @@ async function waitForHelperReady(
   return null;
 }
 
+// A mono 48 kHz clip whose frame `i` has the value 1000 + i. A test can tell which frames of the
+// clip a reader got. The helper and the injector's reader pass these values through unchanged.
+const RAMP_FIRST_SAMPLE = 1000;
+function writeRampWav(filePath: string, numFrames: number): void {
+  const dataBytes = numFrames * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(SIMMIC_SAMPLE_RATE, 24);
+  buf.writeUInt32LE(SIMMIC_SAMPLE_RATE * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < numFrames; i++) buf.writeInt16LE(RAMP_FIRST_SAMPLE + i, 44 + i * 2);
+  writeFileSync(filePath, buf);
+}
+
+interface SpawnedHelper {
+  proc: ChildProcess;
+  stderr: () => string;
+  exited: Promise<number | null>;
+}
+
+function spawnHelper(bin: string, args: string[], env: Record<string, string> = {}): SpawnedHelper {
+  let stderr = "";
+  const proc = spawn(bin, args, {
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, ...env },
+  });
+  proc.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exited = new Promise<number | null>((resolve) => {
+    proc.once("exit", (code) => resolve(code));
+  });
+  return { proc, stderr: () => stderr, exited };
+}
+
+async function waitForExit(
+  helper: SpawnedHelper,
+  budgetMs: number,
+): Promise<number | null | "timeout"> {
+  return Promise.race([
+    helper.exited,
+    new Promise<"timeout">((r) => setTimeout(() => r("timeout"), budgetMs)),
+  ]);
+}
+
+async function stopHelper(helper: SpawnedHelper | null, signal: NodeJS.Signals = "SIGTERM") {
+  if (!helper) return;
+  const { proc } = helper;
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    proc.kill(signal);
+  } catch {}
+  if ((await waitForExit(helper, 2000)) === "timeout") {
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
+    await waitForExit(helper, 2000);
+  }
+}
+
+async function removeHelperFiles(shmName: string, socketPath: string): Promise<void> {
+  try {
+    const sys = await loadFfi();
+    sys.shm_unlink(Buffer.from(`${shmName}\0`));
+  } catch {}
+  try {
+    rmSync(socketPath, { force: true });
+  } catch {}
+}
+
+async function startReadyHelper(
+  bin: string,
+  shmName: string,
+  socketPath: string,
+  extraArgs: string[] = [],
+  env: Record<string, string> = {},
+): Promise<SpawnedHelper> {
+  const helper = spawnHelper(bin, ["--shm", shmName, "--socket", socketPath, ...extraArgs], env);
+  const ready = await waitForHelperReady(socketPath, helper.proc, 5000);
+  if (!ready) {
+    await stopHelper(helper, "SIGKILL");
+    throw new Error(`SimMicHelper did not start on ${socketPath}\nstderr:\n${helper.stderr()}`);
+  }
+  return helper;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 const describeIf = shouldRun ? describe : describe.skip;
 
 describeIf("SimMicHelper integration", () => {
@@ -567,6 +675,8 @@ describeIf("SimMicHelper integration", () => {
   let twoTonePath = "";
   let corruptWavPath = "";
   let emptyWavPath = "";
+  let longTone440Path = "";
+  let corruptAacPath = "";
   let helper: ChildProcess | null = null;
   let helperStderr = "";
 
@@ -611,6 +721,30 @@ describeIf("SimMicHelper integration", () => {
       amplitude: 0.5,
     });
     writeFileSync(corruptWavPath, "not a valid wav file");
+    // An AAC file whose packets are damaged from the middle on: it opens, and its first part
+    // decodes, then the decoder reports an error (not the end of the file).
+    longTone440Path = join(tempDir, "tone-440-1500ms-48k.wav");
+    corruptAacPath = join(tempDir, "damaged-middle.m4a");
+    writeSineWav(longTone440Path, {
+      sampleRate: 48000,
+      channels: 1,
+      freqHz: 440,
+      durationSec: 1.5,
+      amplitude: 0.5,
+    });
+    const converted = spawnSync(
+      "afconvert",
+      ["-f", "m4af", "-d", "aac", longTone440Path, corruptAacPath],
+      { encoding: "utf8", timeout: 30_000 },
+    );
+    if (converted.status !== 0) {
+      throw new Error(`afconvert failed: ${converted.stderr}`);
+    }
+    const aac = readFileSync(corruptAacPath);
+    const damageStart = Math.floor(aac.length / 2);
+    const damageEnd = damageStart + Math.floor(aac.length / 6);
+    for (let i = damageStart; i < damageEnd; i++) aac[i] = (i * 131 + 7) & 0xff;
+    writeFileSync(corruptAacPath, aac);
     writeSineWav(emptyWavPath, {
       sampleRate: 48000,
       channels: 1,
@@ -633,7 +767,7 @@ describeIf("SimMicHelper integration", () => {
           `stderr:\n${helperStderr.slice(0, 800)}`,
       );
     }
-  }, 10_000);
+  }, 40_000);
 
   afterAll(async () => {
     if (helper && helper.exitCode === null && helper.signalCode === null) {
@@ -1147,6 +1281,10 @@ describeIf("SimMicHelper integration", () => {
       expect(missing.ok).toBe(false);
       expect(missing.source).toBe("file");
       expect(missing.connected).toBe(true);
+      // An error names the file, never its directory on the host.
+      expect(missing.error).toContain("does-not-exist.wav");
+      expect(missing.error).not.toContain(tempDir);
+      expect(missing.error).not.toContain("/");
 
       const corrupt = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
@@ -1156,6 +1294,8 @@ describeIf("SimMicHelper integration", () => {
       expect(corrupt.ok).toBe(false);
       expect(corrupt.source).toBe("file");
       expect(corrupt.connected).toBe(true);
+      expect(corrupt.error).toContain("corrupt.wav");
+      expect(corrupt.error).not.toContain(tempDir);
 
       for (const forbidden of ["microphone", "webcam", "mic"]) {
         const res = await sendHelperCommand(SOCKET_PATH, {
@@ -1211,6 +1351,7 @@ describeIf("SimMicHelper integration", () => {
         channels: 1,
       });
       expect(rejectedBeforeStream.ok).toBe(false);
+      expect(rejectedBeforeStream.error).toContain("Select the stream source");
 
       const switched = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
@@ -1222,6 +1363,17 @@ describeIf("SimMicHelper integration", () => {
       expect(switched.connected).toBe(false);
       expect(readHeader(handle.buffer).active).toBe(0);
       expect(readHeader(handle.buffer).sourceKind).toBe(SIMMIC_SOURCE_STREAM);
+      const selection = switched.streamSelection;
+      expect(typeof selection).toBe("string");
+
+      // A claim with no selection is refused.
+      const noSelection = await sendHelperCommand(SOCKET_PATH, {
+        action: "audio",
+        sampleRate: 48000,
+        channels: 1,
+      });
+      expect(noSelection.ok).toBe(false);
+      expect(noSelection.error).toContain("needs the stream selection");
 
       const playOnStream = await sendHelperCommand(SOCKET_PATH, { action: "play" });
       expect(playOnStream.ok).toBe(false);
@@ -1250,7 +1402,11 @@ describeIf("SimMicHelper integration", () => {
 
       // Client 1 claims stream (48 kHz mono): send 10 ms (< 30 ms prefill) and confirm not yet active,
       // then top up to 40 ms (1920 frames) and confirm real samples + underrun silence.
-      const client1 = await openAudioStream(SOCKET_PATH, { sampleRate: 48000, channels: 1 });
+      const client1 = await openAudioStream(SOCKET_PATH, {
+        sampleRate: 48000,
+        channels: 1,
+        selection,
+      });
       expect(client1.reply.ok).toBe(true);
       expect(client1.reply.audio).toBe(true);
       expect(client1.reply.connected).toBe(false);
@@ -1294,7 +1450,11 @@ describeIf("SimMicHelper integration", () => {
 
       // Client 2 claims stream (44.1 kHz stereo) -> must evict Client 1.
       // Send a 440 Hz cosine wave (non-zero at both start and end) split into odd chunk sizes.
-      const client2 = await openAudioStream(SOCKET_PATH, { sampleRate: 44100, channels: 2 });
+      const client2 = await openAudioStream(SOCKET_PATH, {
+        sampleRate: 44100,
+        channels: 2,
+        selection,
+      });
       expect(client2.reply.ok).toBe(true);
       expect(client2.reply.audio).toBe(true);
 
@@ -1386,7 +1546,11 @@ describeIf("SimMicHelper integration", () => {
 
       // Jitter buffer overrun (> 250 ms burst): scan captured window for < 12000 frames of 1111
       // followed by 12000 contiguous frames of 2222 (resilient to read coalescing/splitting).
-      const client3 = await openAudioStream(SOCKET_PATH, { sampleRate: 48000, channels: 1 });
+      const client3 = await openAudioStream(SOCKET_PATH, {
+        sampleRate: 48000,
+        channels: 1,
+        selection,
+      });
       expect(client3.reply.ok).toBe(true);
       const w3Start = readHeader(handle.buffer).writeFrame;
       const burstFrames = 12_000; // 250 ms = full jitter buffer capacity
@@ -1436,7 +1600,11 @@ describeIf("SimMicHelper integration", () => {
       expect((await sendHelperCommand(SOCKET_PATH, { action: "status" })).ok).toBe(true);
 
       // Switching source away from "stream" evicts an active stream owner cleanly.
-      const client4 = await openAudioStream(SOCKET_PATH, { sampleRate: 48000, channels: 1 });
+      const client4 = await openAudioStream(SOCKET_PATH, {
+        sampleRate: 48000,
+        channels: 1,
+        selection,
+      });
       expect(client4.reply.ok).toBe(true);
       const swSilence = await sendHelperCommand(SOCKET_PATH, {
         action: "switch",
@@ -1453,7 +1621,7 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
-  test("reports protocol, helperRevision, and incrementing streamSelection, and rejects stale audio selection without evicting active owner", async () => {
+  test("reports protocol, helperRevision, and a new streamSelection for each selection, and rejects stale audio selection without evicting active owner", async () => {
     const handle = await openExistingShm(SHM_NAME);
     expect(handle).not.toBeNull();
     if (!handle) return;
@@ -1466,26 +1634,31 @@ describeIf("SimMicHelper integration", () => {
       });
       expect(silenceStatus.ok).toBe(true);
       expect(silenceStatus.protocol).toBe(SIMMIC_RING_VERSION);
-      expect(silenceStatus.helperRevision).toBe(1);
+      expect(silenceStatus.helperRevision).toBe(HELPER_REVISION);
       expect(silenceStatus.streamSelection).toBeUndefined();
+      const instance = silenceStatus.helperInstance;
+      expect(instance).toMatch(/^[0-9a-f]{16}$/);
 
+      // The token is a string: "<helper instance>-<count>". A client compares it exactly.
       const sw1 = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" });
       expect(sw1.ok).toBe(true);
       expect(sw1.protocol).toBe(SIMMIC_RING_VERSION);
-      expect(sw1.helperRevision).toBe(1);
-      expect(typeof sw1.streamSelection).toBe("number");
+      expect(sw1.helperRevision).toBe(HELPER_REVISION);
+      expect(sw1.helperInstance).toBe(instance);
+      expect(typeof sw1.streamSelection).toBe("string");
       const sel1 = sw1.streamSelection!;
-      expect(sel1).toBeGreaterThan(0);
+      expect(sel1.startsWith(`${instance}-`)).toBe(true);
 
       const sw2 = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" });
       expect(sw2.ok).toBe(true);
       const sel2 = sw2.streamSelection!;
-      expect(sel2).toBeGreaterThan(sel1);
+      expect(sel2.startsWith(`${instance}-`)).toBe(true);
+      expect(sel2).not.toBe(sel1);
 
       const statusInStream = await sendHelperCommand(SOCKET_PATH, { action: "status" });
       expect(statusInStream.ok).toBe(true);
       expect(statusInStream.protocol).toBe(SIMMIC_RING_VERSION);
-      expect(statusInStream.helperRevision).toBe(1);
+      expect(statusInStream.helperRevision).toBe(HELPER_REVISION);
       expect(statusInStream.streamSelection).toBe(sel2);
 
       // Claim stream with current selection.
@@ -1506,14 +1679,19 @@ describeIf("SimMicHelper integration", () => {
       });
       expect(staleClaim.ok).toBe(false);
       expect(staleClaim.error).toContain("selected again");
+      // A refused claim does not learn the current token.
+      expect(staleClaim.streamSelection).toBeUndefined();
 
-      const boolSelection = await sendHelperCommand(SOCKET_PATH, {
-        action: "audio",
-        sampleRate: 48000,
-        channels: 1,
-        selection: true,
-      });
-      expect(boolSelection.ok).toBe(false);
+      for (const badSelection of [true, 2, null]) {
+        const badClaim = await sendHelperCommand(SOCKET_PATH, {
+          action: "audio",
+          sampleRate: 48000,
+          channels: 1,
+          selection: badSelection,
+        });
+        expect(badClaim.ok).toBe(false);
+        expect(badClaim.streamSelection).toBeUndefined();
+      }
 
       const activeWasEvicted = await Promise.race([
         activeClient.closed.then(() => true),
@@ -1654,11 +1832,14 @@ describeIf("SimMicHelper integration", () => {
       }
       expect(status.ok).toBe(true);
       expect(status.protocol).toBe(SIMMIC_RING_VERSION);
-      expect(status.helperRevision).toBe(1);
+      expect(status.helperRevision).toBe(HELPER_REVISION);
       expect(status.source).toBe("silence");
       expect(status.connected).toBe(false);
       expect(typeof status.initialError).toBe("string");
-      expect(status.initialError!.length).toBeGreaterThan(0);
+      // The error names the file, never its directory on the host.
+      expect(status.initialError).toContain("startup-missing.wav");
+      expect(status.initialError).not.toContain(tempDir);
+      expect(status.initialError).not.toContain("/");
 
       const recovered = await sendHelperCommand(initSock, {
         action: "switch",
@@ -1701,6 +1882,196 @@ describeIf("SimMicHelper integration", () => {
     }
   });
 
+  test("concurrent switches to stream each get the selection that their own commit made", async () => {
+    try {
+      for (let round = 0; round < 40; round++) {
+        const [a, b] = await Promise.all([
+          sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" }),
+          sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" }),
+        ]);
+        expect(a.ok).toBe(true);
+        expect(b.ok).toBe(true);
+        expect(typeof a.streamSelection).toBe("string");
+        // A reply made from a later read of the state gives both callers the newer token.
+        expect(a.streamSelection).not.toBe(b.streamSelection);
+        const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+        expect([a.streamSelection, b.streamSelection]).toContain(status.streamSelection);
+      }
+    } finally {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+    }
+  });
+
+  test("a decode error in the middle of a looping file stops playback and is reported, not replayed", async () => {
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const switched = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: corruptAacPath,
+        loop: true,
+      });
+      expect(switched.ok).toBe(true);
+      expect(switched.playbackError).toBeUndefined();
+      const played = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+      expect(played.ok).toBe(true);
+      const startFrame = readHeader(handle.buffer).startFrame;
+
+      // The file has 1.5 s of sound. A loop that treats the error as the end of the file never
+      // stops; the helper must stop before the length of the file.
+      expect(await waitFor(() => readHeader(handle.buffer).active === 0, 3000)).toBe(true);
+      const stopped = readHeader(handle.buffer);
+      const published = Number(stopped.writeFrame - startFrame) - SIMMIC_EOF_PAD_FRAMES;
+      expect(published).toBeGreaterThan(0);
+      expect(published).toBeLessThan(1.5 * SIMMIC_SAMPLE_RATE);
+
+      const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
+      expect(status.source).toBe("file");
+      expect(status.playbackState).toBe("ended");
+      expect(status.connected).toBe(false);
+      expect(status.playbackError).toContain("could not decode audio file damaged-middle.m4a");
+      expect(status.playbackError).not.toContain(tempDir);
+
+      await sleep(150);
+      expect(readHeader(handle.buffer).writeFrame).toBe(stopped.writeFrame);
+
+      // The next selection clears the error.
+      const next = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "file",
+        arg: tone440Path,
+        loop: false,
+      });
+      expect(next.ok).toBe(true);
+      expect(next.playbackError).toBeUndefined();
+    } finally {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  });
+
+  test("a non-looping clip keeps active for the EOF hold, and its unpaced frames stay inside the reader's window", async () => {
+    const handle = await openExistingShm(SHM_NAME, true);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      writeLastReadNs(handle.buffer, 0n);
+      // The helper may publish this many frames with no wait after startFrame
+      // (ServeSimMicRing.h); the rest is paced at 48 kHz.
+      const unpacedLimit =
+        SIMMIC_PLAY_BURST_FRAMES + SIMMIC_EOF_PAD_FRAMES + 2 * SIMMIC_CHUNK_FRAMES;
+      for (const clipMs of [75, 80]) {
+        const clipPath = join(tempDir, `ramp-${clipMs}ms.wav`);
+        const clipFrames = (clipMs * SIMMIC_SAMPLE_RATE) / 1000;
+        writeRampWav(clipPath, clipFrames);
+        const switched = await sendHelperCommand(SOCKET_PATH, {
+          action: "switch",
+          source: "file",
+          arg: clipPath,
+          loop: false,
+        });
+        expect(switched.ok).toBe(true);
+        const sentAt = performance.now();
+        const played = await sendHelperCommand(SOCKET_PATH, { action: "play" });
+        expect(played.ok).toBe(true);
+
+        let endedAtMs = 0;
+        let padDoneAtMs = 0;
+        const total = clipFrames + SIMMIC_EOF_PAD_FRAMES;
+        while (performance.now() - sentAt < 2000) {
+          const h = readHeader(handle.buffer);
+          const elapsedMs = performance.now() - sentAt;
+          const sinceStart = Number(h.writeFrame - h.startFrame);
+          // `elapsedMs` is from before the request, so it is not less than the time since
+          // startFrame was published.
+          expect(sinceStart).toBeLessThanOrEqual(
+            unpacedLimit + Math.ceil((elapsedMs * SIMMIC_SAMPLE_RATE) / 1000),
+          );
+          if (padDoneAtMs === 0 && sinceStart === total) padDoneAtMs = elapsedMs;
+          if (padDoneAtMs !== 0 && h.active === 0) {
+            endedAtMs = elapsedMs;
+            break;
+          }
+          await sleep(2);
+        }
+        expect(padDoneAtMs).toBeGreaterThan(0);
+        expect(endedAtMs).toBeGreaterThan(0);
+        // `active` stays 1 for 400 ms after the pad, so a reader that is behind gets its last
+        // callbacks. It must end before the reader's 500 ms stale limit.
+        expect(endedAtMs - padDoneAtMs).toBeGreaterThan(330);
+        expect(endedAtMs - padDoneAtMs).toBeLessThan(500);
+        const h = readHeader(handle.buffer);
+        expect(Number(h.writeFrame - h.startFrame)).toBe(total);
+        const pcm = readRingFrames(handle.buffer, h.startFrame, clipFrames);
+        for (let i = 0; i < clipFrames; i++) expect(pcm[i * 2]).toBe(RAMP_FIRST_SAMPLE + i);
+      }
+    } finally {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  });
+
+  test("96 kHz stream audio is low-passed before it is resampled, and 48 kHz stream audio is not", async () => {
+    const handle = await openExistingShm(SHM_NAME);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    // RMS of the left channel of `frames` ring frames after `skip` frames.
+    const ringRms = (from: bigint, skip: number, frames: number): number => {
+      const pcm = readRingFrames(handle.buffer, from + BigInt(skip), frames);
+      let sum = 0;
+      for (let i = 0; i < frames; i++) sum += (pcm[i * 2] ?? 0) ** 2;
+      return Math.sqrt(sum / frames);
+    };
+    const pushTone = async (inRate: number, freqHz: number): Promise<number> => {
+      const switched = await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "stream" });
+      expect(switched.ok).toBe(true);
+      const client = await openAudioStream(SOCKET_PATH, {
+        sampleRate: inRate,
+        channels: 1,
+        selection: switched.streamSelection,
+      });
+      expect(client.reply.ok).toBe(true);
+      try {
+        const wStart = readHeader(handle.buffer).writeFrame;
+        const inFrames = inRate / 5; // 200 ms
+        const pcm = Buffer.alloc(inFrames * 2);
+        for (let i = 0; i < inFrames; i++) {
+          pcm.writeInt16LE(
+            Math.round(Math.sin((2 * Math.PI * freqHz * i) / inRate) * 16000),
+            i * 2,
+          );
+        }
+        client.socket.write(framePcmChunk(pcm));
+        const outFrames = SIMMIC_SAMPLE_RATE / 5;
+        expect(
+          await waitFor(
+            () => readHeader(handle.buffer).writeFrame >= wStart + BigInt(outFrames),
+            2000,
+          ),
+        ).toBe(true);
+        // Skip the first 20 ms: the filter settles.
+        return ringRms(wStart, 960, outFrames - 1920);
+      } finally {
+        client.socket.end();
+        await client.closed;
+      }
+    };
+    try {
+      const fullScaleRms = 16000 / Math.SQRT2;
+      // 1 kHz passes at any rate.
+      expect(await pushTone(48000, 1000)).toBeGreaterThan(fullScaleRms * 0.9);
+      expect(await pushTone(96000, 1000)).toBeGreaterThan(fullScaleRms * 0.9);
+      // 30 kHz at 96 kHz would fold to 18 kHz at full level with no filter. The low-pass
+      // takes at least 12 dB from it.
+      expect(await pushTone(96000, 30000)).toBeLessThan(fullScaleRms * 0.25);
+    } finally {
+      await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  });
+
   test("SIGTERM while a looping file source is actively writing cleanly exits and unlinks shm and socket", async () => {
     expect(helper).not.toBeNull();
     if (!helper) return;
@@ -1721,22 +2092,28 @@ describeIf("SimMicHelper integration", () => {
       expect(play.connected).toBe(true);
       const wBefore = readHeader(handle.buffer).writeFrame;
       expect(await waitFor(() => readHeader(handle.buffer).writeFrame > wBefore, 1000)).toBe(true);
+      expect(readHeader(handle.buffer).magic).toBe(SIMMIC_RING_MAGIC);
+
+      const proc = helper;
+      const exited = new Promise<number | null>((resolve) => {
+        proc.once("exit", (code) => resolve(code));
+      });
+      proc.kill("SIGTERM");
+
+      const exitCode = await Promise.race([
+        exited,
+        new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 3000)),
+      ]);
+      expect(exitCode).toBe(0);
+      helper = null;
+
+      // An app that still has this ring mapped must see that it is gone: `magic` is 0, so the
+      // injector looks for the next ring at once.
+      expect(readHeader(handle.buffer).magic).toBe(0);
+      expect(readHeader(handle.buffer).active).toBe(0);
     } finally {
       await closeShm(handle);
     }
-
-    const proc = helper;
-    const exited = new Promise<number | null>((resolve) => {
-      proc.once("exit", (code) => resolve(code));
-    });
-    proc.kill("SIGTERM");
-
-    const exitCode = await Promise.race([
-      exited,
-      new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 3000)),
-    ]);
-    expect(exitCode).toBe(0);
-    helper = null;
 
     const sys = await loadFfi();
     const unlinked = await waitFor(() => {
@@ -1748,4 +2125,613 @@ describeIf("SimMicHelper integration", () => {
     expect(unlinked).toBe(true);
     expect(existsSync(SOCKET_PATH)).toBe(false);
   });
+});
+
+describeIf("SimMicHelper ownership of the ring and socket", () => {
+  const TAG = `${process.pid.toString(36)}${Date.now().toString(36)}`.slice(-10);
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterAll(async () => {
+    for (const cleanup of cleanups.reverse()) await cleanup();
+  });
+
+  test("a second helper for the same device fails and leaves the first helper's ring and socket in place", async () => {
+    const shm = `/ssmic-own-${TAG}`;
+    const sock = `/tmp/ssmic-own-${TAG}.sock`;
+    const otherSock = `/tmp/ssmic-own2-${TAG}.sock`;
+    const otherShm = `/ssmic-own2-${TAG}`;
+    const first = await startReadyHelper(HELPER_PATH, shm, sock);
+    cleanups.push(async () => {
+      await stopHelper(first);
+      await removeHelperFiles(shm, sock);
+      await removeHelperFiles(otherShm, otherSock);
+    });
+    const handle = await openExistingShm(shm);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const socketIno = statSync(sock).ino;
+      const expectFirstIntact = async () => {
+        expect(first.proc.exitCode).toBeNull();
+        expect(statSync(sock).ino).toBe(socketIno);
+        const status = await sendHelperCommand(sock, { action: "status" });
+        expect(status.ok).toBe(true);
+        // The name still gives the first helper's ring, and the mapping from before is valid.
+        const named = await openExistingShm(shm);
+        expect(named).not.toBeNull();
+        if (named) {
+          expect(readHeader(named.buffer).ownerPid).toBe(first.proc.pid ?? -1);
+          await closeShm(named);
+        }
+        expect(readHeader(handle.buffer).magic).toBe(SIMMIC_RING_MAGIC);
+        expect(readHeader(handle.buffer).ownerPid).toBe(first.proc.pid ?? -1);
+      };
+
+      // Two serve-sim processes with different state directories make these same names.
+      const second = spawnHelper(HELPER_PATH, ["--shm", shm, "--socket", sock]);
+      expect(await waitForExit(second, 5000)).toBe(EXIT_OWNED);
+      expect(second.stderr()).toContain("belongs to a live mic helper");
+      await expectFirstIntact();
+
+      // The same ring with another socket path.
+      const third = spawnHelper(HELPER_PATH, ["--shm", shm, "--socket", otherSock]);
+      expect(await waitForExit(third, 5000)).toBe(EXIT_OWNED);
+      expect(existsSync(otherSock)).toBe(false);
+      await expectFirstIntact();
+
+      // Another ring with the same socket path: the socket check alone must refuse, and the
+      // helper removes only the ring that it made.
+      const fourth = spawnHelper(HELPER_PATH, ["--shm", otherShm, "--socket", sock]);
+      expect(await waitForExit(fourth, 5000)).toBe(EXIT_OWNED);
+      expect(fourth.stderr()).toContain("control socket");
+      expect(await openExistingShm(otherShm)).toBeNull();
+      await expectFirstIntact();
+
+      // Without the owner lock (the system removed the lock file, or the owner is a helper from
+      // before the lock), the ring header's owner is checked: a live helper that was started
+      // for this ring. The lock file is "<user temp dir>serve-sim-mic<name, / as _>.lock".
+      const userTemp = spawnSync("getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" });
+      expect(userTemp.status).toBe(0);
+      const lockPath = `${userTemp.stdout.trim()}serve-sim-mic${shm.replace("/", "_")}.lock`;
+      expect(existsSync(lockPath)).toBe(true);
+      rmSync(lockPath);
+      const fifth = spawnHelper(HELPER_PATH, ["--shm", shm, "--socket", otherSock]);
+      expect(await waitForExit(fifth, 5000)).toBe(EXIT_OWNED);
+      expect(fifth.stderr()).toContain(`(pid ${first.proc.pid})`);
+      await expectFirstIntact();
+    } finally {
+      await closeShm(handle);
+    }
+  }, 30_000);
+
+  test("of helpers that start at the same moment for one device, one stays and owns the ring", async () => {
+    const shm = `/ssmic-race-${TAG}`;
+    const sock = `/tmp/ssmic-race-${TAG}.sock`;
+    const started: SpawnedHelper[] = [];
+    cleanups.push(async () => {
+      for (const helper of started) await stopHelper(helper, "SIGKILL");
+      await removeHelperFiles(shm, sock);
+    });
+    for (let round = 0; round < 5; round++) {
+      const racers = Array.from({ length: 6 }, () =>
+        spawnHelper(HELPER_PATH, ["--shm", shm, "--socket", sock]),
+      );
+      started.push(...racers);
+      // Without one owner, a later starter sees the first one's ring before its header is
+      // valid, takes it for an abandoned ring, and replaces it: two helpers stay.
+      const results = await Promise.all(racers.map((racer) => waitForExit(racer, 1500)));
+      const alive = racers.filter((_, i) => results[i] === "timeout");
+      expect(alive.length).toBe(1);
+      expect(results.filter((result) => result === EXIT_OWNED).length).toBe(racers.length - 1);
+      const owner = alive[0];
+      if (!owner) return;
+      expect(await waitForHelperReady(sock, owner.proc, 3000)).not.toBeNull();
+      const ring = await openExistingShm(shm);
+      expect(ring).not.toBeNull();
+      if (ring) {
+        expect(readHeader(ring.buffer).ownerPid).toBe(owner.proc.pid ?? -1);
+        await closeShm(ring);
+      }
+      await stopHelper(owner);
+      expect(await openExistingShm(shm)).toBeNull();
+      expect(existsSync(sock)).toBe(false);
+    }
+  }, 60_000);
+
+  test("a new helper replaces the ring and socket that a killed helper left", async () => {
+    const shm = `/ssmic-dead-${TAG}`;
+    const sock = `/tmp/ssmic-dead-${TAG}.sock`;
+    const killed = await startReadyHelper(HELPER_PATH, shm, sock);
+    let next: SpawnedHelper | null = null;
+    cleanups.push(async () => {
+      await stopHelper(killed, "SIGKILL");
+      await stopHelper(next);
+      await removeHelperFiles(shm, sock);
+    });
+    const killedPid = killed.proc.pid ?? -1;
+    await stopHelper(killed, "SIGKILL");
+    // The killed helper left both.
+    expect(existsSync(sock)).toBe(true);
+    const left = await openExistingShm(shm);
+    expect(left).not.toBeNull();
+    if (left) {
+      expect(readHeader(left.buffer).ownerPid).toBe(killedPid);
+      await closeShm(left);
+    }
+
+    next = await startReadyHelper(HELPER_PATH, shm, sock);
+    expect(next.stderr()).toContain("replacing abandoned shm");
+    expect(next.stderr()).toContain("removing abandoned control socket");
+    const replaced = await openExistingShm(shm);
+    expect(replaced).not.toBeNull();
+    if (replaced) {
+      expect(readHeader(replaced.buffer).ownerPid).toBe(next.proc.pid ?? -1);
+      expect(readHeader(replaced.buffer).magic).toBe(SIMMIC_RING_MAGIC);
+      await closeShm(replaced);
+    }
+    expect((await sendHelperCommand(sock, { action: "status" })).ok).toBe(true);
+
+    await stopHelper(next);
+    expect(await openExistingShm(shm)).toBeNull();
+    expect(existsSync(sock)).toBe(false);
+  }, 30_000);
+
+  test("a control socket path that is not a socket is never removed", async () => {
+    const shm = `/ssmic-file-${TAG}`;
+    const notSocket = `/tmp/ssmic-file-${TAG}.sock`;
+    writeFileSync(notSocket, "not a socket");
+    cleanups.push(async () => {
+      await removeHelperFiles(shm, notSocket);
+    });
+    const helper = spawnHelper(HELPER_PATH, ["--shm", shm, "--socket", notSocket]);
+    expect(await waitForExit(helper, 5000)).toBe(1);
+    expect(helper.stderr()).toContain("is not a socket");
+    expect(readFileSync(notSocket, "utf8")).toBe("not a socket");
+    expect(await openExistingShm(shm)).toBeNull();
+  });
+
+  test("stream selections are unique for each helper process, and a claim from an earlier process is refused", async () => {
+    const shm = `/ssmic-inst-${TAG}`;
+    const sock = `/tmp/ssmic-inst-${TAG}.sock`;
+    let current: SpawnedHelper | null = await startReadyHelper(HELPER_PATH, shm, sock);
+    cleanups.push(async () => {
+      await stopHelper(current);
+      await removeHelperFiles(shm, sock);
+    });
+
+    const before = await sendHelperCommand(sock, { action: "switch", source: "stream" });
+    expect(before.ok).toBe(true);
+    expect(before.streamSelection).toBe(`${before.helperInstance}-1`);
+    await stopHelper(current);
+
+    // The replacement is a new process for the same device. Its first selection must not have
+    // the token of the first selection of the process before it.
+    current = await startReadyHelper(HELPER_PATH, shm, sock);
+    const after = await sendHelperCommand(sock, { action: "switch", source: "stream" });
+    expect(after.ok).toBe(true);
+    expect(after.helperInstance).not.toBe(before.helperInstance);
+    expect(after.streamSelection).toBe(`${after.helperInstance}-1`);
+    expect(after.streamSelection).not.toBe(before.streamSelection);
+
+    const owner = await openAudioStream(sock, {
+      sampleRate: 48000,
+      channels: 1,
+      selection: after.streamSelection,
+    });
+    expect(owner.reply.ok).toBe(true);
+    expect(owner.reply.streamSelection).toBe(after.streamSelection);
+    try {
+      // A relay that kept its claim from the earlier process reconnects with the old token.
+      const stale = await sendHelperCommand(sock, {
+        action: "audio",
+        sampleRate: 48000,
+        channels: 1,
+        selection: before.streamSelection,
+      });
+      expect(stale.ok).toBe(false);
+      expect(stale.error).toContain("another mic helper process");
+      expect(stale.streamSelection).toBeUndefined();
+      const evicted = await Promise.race([
+        owner.closed.then(() => true),
+        sleep(150).then(() => false),
+      ]);
+      expect(evicted).toBe(false);
+    } finally {
+      owner.socket.end();
+      await owner.closed;
+    }
+  }, 30_000);
+});
+
+describeIf("SimMicHelper with the injector's reader", () => {
+  const TAG = `${process.pid.toString(36)}${Date.now().toString(36)}`.slice(-10);
+  const SHM = `/ssmic-rdr-${TAG}`;
+  const SOCK = `/tmp/ssmic-rdr-${TAG}.sock`;
+  let dir = "";
+  let probe = "";
+  let helper: SpawnedHelper | null = null;
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "serve-sim-mic-reader-"));
+    probe = join(dir, "reader-probe");
+    // The probe is the injector's reader (simmic-source.c) with an audio callback clock.
+    const built = spawnSync(
+      "xcrun",
+      [
+        "clang",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I",
+        INJECTOR_DIR,
+        "-o",
+        probe,
+        READER_PROBE_C,
+      ],
+      { encoding: "utf8", timeout: 120_000 },
+    );
+    if (built.status !== 0) throw new Error(`reader-probe did not build:\n${built.stderr}`);
+    helper = await startReadyHelper(HELPER_PATH, SHM, SOCK);
+  }, 150_000);
+
+  afterAll(async () => {
+    await stopHelper(helper);
+    await removeHelperFiles(SHM, SOCK);
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Arms `clipFrames` of the ramp clip, then records with the probe. The probe's first callback
+  // is the recording that wakes the armed file. Returns how many clip frames the recording got
+  // in order, and what else it got.
+  async function record(clipFrames: number, callbackFrames: number) {
+    const clipPath = join(dir, `ramp-${clipFrames}.wav`);
+    writeRampWav(clipPath, clipFrames);
+    const switched = await sendHelperCommand(SOCK, {
+      action: "switch",
+      source: "file",
+      arg: clipPath,
+      loop: false,
+    });
+    expect(switched.ok).toBe(true);
+    expect(switched.playbackState).toBe("armed");
+
+    // Enough callbacks for the clip, the reader's wait before its first read, and one second.
+    const callbacks = Math.ceil((clipFrames + SIMMIC_SAMPLE_RATE) / callbackFrames);
+    const proc = Bun.spawn([probe, SHM, String(callbackFrames), String(callbacks)], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).arrayBuffer(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
+    const out = new Int16Array(stdout);
+    expect(out.length).toBe(callbackFrames * callbacks);
+
+    // An underrun gives a block of silence and the clip goes on after it, so zeros can be
+    // between clip frames. Every other value must be the next clip frame.
+    let next = 0;
+    let unexpected = 0;
+    let firstAt = -1;
+    for (let i = 0; i < out.length; i++) {
+      const v = out[i] ?? 0;
+      if (v === 0) continue;
+      if (v === RAMP_FIRST_SAMPLE + next) {
+        if (next === 0) firstAt = i;
+        next++;
+      } else {
+        unexpected++;
+      }
+    }
+    return { received: next, unexpected, firstAt };
+  }
+
+  // The reviewed case for the catch-up window: a 75-80 ms clip plus its EOF pad is in the ring
+  // before the recording's next callback. The recording must get the clip from frame 0.
+  for (const callbackFrames of [1024, 2048]) {
+    for (const clipMs of [75, 80]) {
+      test(`a ${clipMs} ms clip plays from its first frame to its last at ${callbackFrames}-frame callbacks`, async () => {
+        const clipFrames = (clipMs * SIMMIC_SAMPLE_RATE) / 1000;
+        const result = await record(clipFrames, callbackFrames);
+        expect(result.unexpected).toBe(0);
+        expect(result.firstAt).toBeGreaterThanOrEqual(0);
+        expect(result.received).toBe(clipFrames);
+      }, 20_000);
+    }
+  }
+
+  // The last callback of a clip. At 4096-frame callbacks the reader is about 220 ms behind the
+  // writer at the end of the file. With `active` at 1 for only 120 ms after the pad, the reader
+  // lost the frames of its last callback in most runs (508 of 8700 here).
+  for (const [clipFrames, callbackFrames] of [
+    [8700, 4096],
+    [8700, 2048],
+    [14400, 4096],
+  ] as const) {
+    test(`the last callback of a ${clipFrames}-frame clip is not cut at ${callbackFrames}-frame callbacks`, async () => {
+      const result = await record(clipFrames, callbackFrames);
+      expect(result.unexpected).toBe(0);
+      expect(result.received).toBe(clipFrames);
+    }, 20_000);
+  }
+});
+
+describeIf("SimMicHelper request order and switch deadline (test build)", () => {
+  const TAG = `${process.pid.toString(36)}${Date.now().toString(36)}`.slice(-10);
+  const SHM = `/ssmic-hook-${TAG}`;
+  const SOCK = `/tmp/ssmic-hook-${TAG}.sock`;
+  let dir = "";
+  let hookBin = "";
+  let helper: SpawnedHelper | null = null;
+  const cleanups: Array<() => Promise<void>> = [];
+  // A file whose name has "<step>-<n>ms" makes that step of the test build wait n ms.
+  const tone = (name: string, freqHz: number, durationSec: number): string => {
+    const filePath = join(dir, name);
+    writeSineWav(filePath, { sampleRate: 48000, channels: 1, freqHz, durationSec, amplitude: 0.5 });
+    return filePath;
+  };
+  const switchFile = (arg: string, timeoutMs = 3000) =>
+    sendHelperCommand(SOCK, { action: "switch", source: "file", arg, loop: false }, timeoutMs);
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "serve-sim-mic-hook-"));
+    const outDir = join(dir, "bin");
+    const built = spawnSync("bash", [HELPER_BUILD_SH, outDir], {
+      encoding: "utf8",
+      timeout: 120_000,
+      env: { ...process.env, SIMMIC_HELPER_TEST_HOOKS: "1" },
+    });
+    if (built.status !== 0) {
+      throw new Error(`the test build of the helper failed:\n${built.stdout}${built.stderr}`);
+    }
+    hookBin = join(outDir, "serve-sim-mic-helper");
+    helper = await startReadyHelper(hookBin, SHM, SOCK);
+  }, 150_000);
+
+  afterAll(async () => {
+    await stopHelper(helper);
+    await removeHelperFiles(SHM, SOCK);
+    for (const cleanup of cleanups.reverse()) await cleanup();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("the release build has no test hooks", () => {
+    const strings = spawnSync("strings", ["-a", HELPER_PATH], { encoding: "utf8" });
+    expect(strings.status).toBe(0);
+    expect(strings.stdout).not.toMatch(/prep-delay|worker-stall|decode-stall|SIMMIC_TEST_/);
+  });
+
+  test("a file switch that was slower than a newer switch does not replace it", async () => {
+    const slow = tone("prep-delay-600ms-slow.wav", 440, 0.3);
+    const fast = tone("prep-delay-150ms-fast.wav", 880, 0.3);
+
+    // An older file request is still in preparation when a newer request commits.
+    const olderFile = switchFile(slow);
+    await sleep(100);
+    const silence = await sendHelperCommand(SOCK, { action: "switch", source: "silence" });
+    expect(silence.ok).toBe(true);
+    const refused = await olderFile;
+    expect(refused.ok).toBe(false);
+    expect(refused.error).toBe("superseded by a newer source selection");
+    expect(refused.source).toBe("silence");
+    expect((await sendHelperCommand(SOCK, { action: "status" })).source).toBe("silence");
+
+    // Two file requests: the newer one is ready first.
+    const older = switchFile(slow);
+    await sleep(60);
+    const newer = switchFile(fast);
+    const [olderReply, newerReply] = await Promise.all([older, newer]);
+    expect(newerReply.ok).toBe(true);
+    expect(newerReply.arg).toBe(fast);
+    expect(olderReply.ok).toBe(false);
+    expect(olderReply.error).toBe("superseded by a newer source selection");
+    expect((await sendHelperCommand(SOCK, { action: "status" })).arg).toBe(fast);
+
+    // Two file requests: the older one is ready first. Both commit, and the newer one stays.
+    const olderFast = switchFile(fast);
+    await sleep(60);
+    const newerSlow = switchFile(slow);
+    const [olderFastReply, newerSlowReply] = await Promise.all([olderFast, newerSlow]);
+    expect(olderFastReply.ok).toBe(true);
+    expect(olderFastReply.arg).toBe(fast);
+    expect(newerSlowReply.ok).toBe(true);
+    expect(newerSlowReply.arg).toBe(slow);
+    expect((await sendHelperCommand(SOCK, { action: "status" })).arg).toBe(slow);
+
+    // `play` is for the file that was active when it arrived.
+    const play = sendHelperCommand(SOCK, { action: "play" });
+    await sleep(100);
+    const toStream = await sendHelperCommand(SOCK, { action: "switch", source: "stream" });
+    expect(toStream.ok).toBe(true);
+    const playReply = await play;
+    expect(playReply.ok).toBe(false);
+    expect(playReply.error).toBe("Audio source changed while preparing playback.");
+    const status = await sendHelperCommand(SOCK, { action: "status" });
+    expect(status.source).toBe("stream");
+    expect(status.streamSelection).toBe(toStream.streamSelection);
+    await sendHelperCommand(SOCK, { action: "switch", source: "silence" });
+  }, 20_000);
+
+  test("a switch reply has the stream selection of its own commit when another commit comes before the reply", async () => {
+    const shm = `/ssmic-rply-${TAG}`;
+    const sock = `/tmp/ssmic-rply-${TAG}.sock`;
+    // This helper waits 300 ms between a switch's commit and its reply.
+    const delayed = await startReadyHelper(hookBin, shm, sock, [], {
+      SIMMIC_TEST_REPLY_DELAY_MS: "300",
+    });
+    cleanups.push(async () => {
+      await stopHelper(delayed);
+      await removeHelperFiles(shm, sock);
+    });
+    const first = sendHelperCommand(sock, { action: "switch", source: "stream" });
+    await sleep(100);
+    const second = sendHelperCommand(sock, { action: "switch", source: "stream" });
+    const [firstReply, secondReply] = await Promise.all([first, second]);
+    expect(firstReply.ok).toBe(true);
+    expect(secondReply.ok).toBe(true);
+    expect(firstReply.streamSelection).toBe(`${firstReply.helperInstance}-1`);
+    expect(secondReply.streamSelection).toBe(`${secondReply.helperInstance}-2`);
+    const status = await sendHelperCommand(sock, { action: "status" });
+    expect(status.streamSelection).toBe(secondReply.streamSelection);
+
+    // The first caller's token is stale now, so its claim is refused and the second caller
+    // keeps the stream.
+    const owner = await openAudioStream(sock, { selection: secondReply.streamSelection });
+    expect(owner.reply.ok).toBe(true);
+    const stale = await sendHelperCommand(sock, {
+      action: "audio",
+      selection: firstReply.streamSelection,
+    });
+    expect(stale.ok).toBe(false);
+    expect(stale.error).toContain("selected again");
+    owner.socket.end();
+    await owner.closed;
+  }, 20_000);
+
+  test("a worker that is stalled in the decoder does not delay the next source and publishes nothing after it", async () => {
+    const handle = await openExistingShm(SHM);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const stalled = tone("decode-stall-1500ms-440.wav", 440, 2);
+      const nextClip = tone("next-1000.wav", 1000, 0.3);
+      expect((await switchFile(stalled)).ok).toBe(true);
+      // The worker publishes its first chunk, then its first read from the file blocks 1.5 s.
+      const stalledPlay = await sendHelperCommand(SOCK, { action: "play" });
+      expect(stalledPlay.ok).toBe(true);
+      const stallStart = performance.now();
+      await sleep(100);
+
+      const requestStart = performance.now();
+      const switched = await switchFile(nextClip);
+      expect(switched.ok).toBe(true);
+      const played = await sendHelperCommand(SOCK, { action: "play" });
+      expect(played.ok).toBe(true);
+      expect(played.playbackState).toBe("playing");
+      expect(played.connected).toBe(true);
+      // Neither request waited for the stalled worker.
+      expect(performance.now() - requestStart).toBeLessThan(700);
+
+      const clipFrames = 0.3 * SIMMIC_SAMPLE_RATE;
+      expect(await waitFor(() => readHeader(handle.buffer).active === 0, 2000)).toBe(true);
+      const ended = readHeader(handle.buffer);
+      expect(Number(ended.writeFrame - ended.startFrame)).toBe(clipFrames + SIMMIC_EOF_PAD_FRAMES);
+      const hz = estimateFreqHz(
+        readRingFrames(handle.buffer, ended.startFrame, clipFrames),
+        clipFrames,
+      );
+      expect(hz).toBeGreaterThan(950);
+      expect(hz).toBeLessThan(1050);
+
+      // After the stalled read returns, that worker publishes nothing.
+      await sleep(Math.max(0, 1800 - (performance.now() - stallStart)));
+      const after = readHeader(handle.buffer);
+      expect(after.writeFrame).toBe(ended.writeFrame);
+      expect(after.active).toBe(0);
+      const status = await sendHelperCommand(SOCK, { action: "status" });
+      expect(status.playbackState).toBe("ended");
+      expect(status.arg).toBe(nextClip);
+    } finally {
+      await sendHelperCommand(SOCK, { action: "switch", source: "silence" });
+      await closeShm(handle);
+    }
+  }, 20_000);
+
+  test("a switch fails at its 2 s deadline, inside the 3 s client timeout, and reports no success", async () => {
+    const handle = await openExistingShm(SHM);
+    expect(handle).not.toBeNull();
+    if (!handle) return;
+    try {
+      const active = tone("active-440.wav", 440, 0.5);
+      expect(
+        (
+          await sendHelperCommand(SOCK, {
+            action: "switch",
+            source: "file",
+            arg: active,
+            loop: true,
+          })
+        ).ok,
+      ).toBe(true);
+      expect((await sendHelperCommand(SOCK, { action: "play" })).ok).toBe(true);
+
+      // The preparation never ends in time: the reply comes before the deadline's reserve, and
+      // the active source goes on.
+      const neverReady = tone("prep-delay-5000ms.wav", 440, 0.3);
+      let start = performance.now();
+      const prepLate = await switchFile(neverReady, 3000);
+      let elapsed = performance.now() - start;
+      expect(prepLate.ok).toBe(false);
+      expect(prepLate.error).toBe("timed out preparing audio file");
+      expect(elapsed).toBeGreaterThan(1500);
+      expect(elapsed).toBeLessThan(2400);
+      expect(prepLate.source).toBe("file");
+      expect(prepLate.arg).toBe(active);
+      expect(prepLate.connected).toBe(true);
+
+      // The preparation ends in time, but the new worker does not start: the reply is an error
+      // at the deadline (not success), the feed is silence, and the late worker publishes nothing.
+      const lateWorker = tone("prep-delay-1500ms-worker-stall-3000ms.wav", 440, 0.3);
+      start = performance.now();
+      const startLate = await switchFile(lateWorker, 3000);
+      elapsed = performance.now() - start;
+      expect(startLate.ok).toBe(false);
+      expect(startLate.error).toBe(
+        "timed out starting the audio file; the microphone sends silence",
+      );
+      expect(elapsed).toBeGreaterThan(1500);
+      expect(elapsed).toBeLessThan(2400);
+      expect(startLate.source).toBe("silence");
+      expect(startLate.connected).toBe(false);
+      const frozen = readHeader(handle.buffer).writeFrame;
+      await sleep(Math.max(0, 3300 - (performance.now() - start)));
+      const after = readHeader(handle.buffer);
+      expect(after.writeFrame).toBe(frozen);
+      expect(after.active).toBe(0);
+      expect(after.sourceKind).toBe(SIMMIC_SOURCE_SILENCE);
+      const status = await sendHelperCommand(SOCK, { action: "status" });
+      expect(status.source).toBe("silence");
+      expect(status.playbackState).toBe("idle");
+    } finally {
+      await closeShm(handle);
+    }
+  }, 20_000);
+
+  test("SIGTERM while the first source is prepared makes no control socket and leaves an abandoned one alone", async () => {
+    const shm = `/ssmic-term-${TAG}`;
+    const deadShm = `/ssmic-termd-${TAG}`;
+    const sock = `/tmp/ssmic-term-${TAG}.sock`;
+    cleanups.push(async () => {
+      await removeHelperFiles(shm, sock);
+      await removeHelperFiles(deadShm, sock);
+    });
+    // A killed helper leaves a socket file that nothing listens on.
+    const killed = await startReadyHelper(HELPER_PATH, deadShm, sock);
+    await stopHelper(killed, "SIGKILL");
+    const leftIno = statSync(sock).ino;
+
+    const slowStart = tone("prep-delay-800ms-startup.wav", 440, 0.3);
+    const starting = spawnHelper(hookBin, [
+      "--shm",
+      shm,
+      "--socket",
+      sock,
+      "--source",
+      "file",
+      "--arg",
+      slowStart,
+    ]);
+    await sleep(250);
+    starting.proc.kill("SIGTERM");
+    expect(await waitForExit(starting, 5000)).toBe(0);
+    // A helper that goes on to open its socket after the signal removes this file.
+    expect(existsSync(sock)).toBe(true);
+    expect(statSync(sock).ino).toBe(leftIno);
+    expect(starting.stderr()).not.toContain("control socket");
+    expect(await openExistingShm(shm)).toBeNull();
+  }, 20_000);
 });
