@@ -7,10 +7,12 @@ const EMU_SRC = "../../../../serve-emu/packages/serve-emu/src";
 const requireFromHub = createRequire(new URL("../../../package.json", import.meta.url));
 
 /**
- * Real-server integration test against `serve-emu` (`WebRtcPublisher` + `node-datachannel`).
- * Proves offering `video` (`recvonly`) followed by `audio` (`recvonly`) negotiates video and
- * delivers video RTP while keeping audio rejected (`answerAcceptsAudio === false`, both for
- * pre-audio `serve-emu` answering `sendonly` without `a=ssrc:` and post-audio unused `inactive`).
+ * Real-server integration test against the serve-emu `WebRtcPublisher` of this checkout, with
+ * `node-datachannel`. Offering `video` then `audio` (both `recvonly`) negotiates video and
+ * delivers video RTP, and `answerAcceptsAudio` stays false: this serve-emu answers audio
+ * `sendonly` without `a=ssrc:`. The `inactive` answer is covered only by the
+ * `webrtc-audio-negotiation` unit tests, with a written SDP. The test lives in the Hub package
+ * because Hub depends on `node-datachannel` and runs serve-emu's middleware.
  *
  * @ref LLP 0032#negotiation — extra recvonly audio m-line preserves video and hides audio UI when server sends no audio
  */
