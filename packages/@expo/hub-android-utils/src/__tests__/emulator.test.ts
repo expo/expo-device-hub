@@ -180,7 +180,9 @@ describe("formatEmulatorCommand", () => {
       port: 5554,
       extraArgs: ["-camera-back", "imagefile:/tmp/a.png"],
     });
-    expect(command.endsWith("-grpc 8554 -grpc-use-token -camera-back imagefile\\:/tmp/a.png")).toBe(true);
+    expect(command.endsWith("-grpc 8554 -grpc-use-token -camera-back imagefile\\:/tmp/a.png")).toBe(
+      true,
+    );
   });
 
   test("puts the boot's variables first, so the command reproduces a preloaded agent", () => {
