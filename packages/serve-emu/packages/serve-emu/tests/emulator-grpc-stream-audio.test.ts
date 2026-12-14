@@ -36,15 +36,15 @@ describe("decodeAudioPacket", () => {
     });
   });
 
-  test("applies the proto3 defaults of an omitted format and sampling rate", () => {
+  test("applies the proto3 defaults, and merges a format sent in parts", () => {
     expect(decodeAudioPacket(Buffer.from([0x1a, 0x01, 0x80])).format).toEqual({
       samplingRate: 48_000,
       channels: "mono",
       sampleFormat: "u8",
     });
-    expect(decodeAudioPacket(Buffer.from([0x0a, 0x02, 0x10, 0x01])).format.samplingRate).toBe(
-      48_000,
-    );
+    // A format in two parts (stereo, then s16) merges, and its sampling rate is the default.
+    const parts = Buffer.from([0x0a, 0x02, 0x10, 0x01, 0x0a, 0x02, 0x18, 0x01]);
+    expect(decodeAudioPacket(parts).format).toEqual(STEREO_48K);
   });
 
   test("rejects enum values that this client does not know", () => {

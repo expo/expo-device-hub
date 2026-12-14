@@ -21,9 +21,11 @@ const PROCESS_TERM_MS = 1_000;
 /**
  * Frames ffmpeg may hold, once it sends packets, before `write()` refuses: it holds about 5, and a
  * caller can write 20 at once after an event-loop block. Bun's child stdin takes about 2.8 s of
- * PCM before `write()` returns false, so the pipe alone shows a stuck ffmpeg late.
+ * PCM before `write()` returns false, so the pipe alone shows a stuck ffmpeg late. Before its first
+ * packet, ffmpeg starts up: 3 s bounds one that reads its input but never writes.
  */
 const MAX_FRAMES_IN_FLIGHT = 30;
+const MAX_FRAMES_BEFORE_FIRST_PACKET = 150;
 
 // @ref-pending LLP 0032#android-audio-track — host Opus encode; ffmpeg has libopus on macOS and EAS Linux
 /**
@@ -181,7 +183,7 @@ export class OpusEncoder {
 
   /**
    * Writes one 20 ms frame. Returns false, and drops the frame, while ffmpeg has not read the
-   * previous input or holds MAX_FRAMES_IN_FLIGHT frames, or after the encoder stopped.
+   * previous input or holds too many frames, or after the encoder stopped.
    */
   write(frame: Buffer): boolean {
     if (frame.length !== OPUS_FRAME_BYTES) {
@@ -190,8 +192,8 @@ export class OpusEncoder {
     if (this.#closed || this.#failed || this.#waitingForDrain || !this.#proc.stdin.writable) {
       return false;
     }
-    // Before the first packet ffmpeg is starting up: only the pipe bounds it.
-    if (this.#packetsOut && this.#framesIn - this.#packetsOut >= MAX_FRAMES_IN_FLIGHT) return false;
+    const limit = this.#packetsOut ? MAX_FRAMES_IN_FLIGHT : MAX_FRAMES_BEFORE_FIRST_PACKET;
+    if (this.#framesIn - this.#packetsOut >= limit) return false;
     try {
       this.#waitingForDrain = !this.#proc.stdin.write(frame);
       this.#framesIn++;
@@ -269,10 +271,7 @@ export class OpusEncoder {
   }
 }
 
-/**
- * Builds a check of whether ffmpeg has the libopus encoder. It caches the answer for each
- * binary, but not a probe that failed to run.
- */
+/** Checks whether ffmpeg has libopus. It caches the answer per binary, not a probe that failed. */
 export function createLibopusProbe(
   options: FfmpegAvailabilityProbeOptions = {},
 ): (signal?: AbortSignal) => Promise<boolean> {
