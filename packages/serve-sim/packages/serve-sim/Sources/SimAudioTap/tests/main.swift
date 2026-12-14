@@ -215,7 +215,7 @@ do {
   check(chunks.samples.isEmpty, "padding takes the partial chunk")
 }
 
-// MARK: SineOscillator and Resampler
+// MARK: SineOscillator
 
 func zeroCrossingFrequency(_ left: [Float], rate: Double) -> Double {
   var crossings = 0
@@ -238,60 +238,6 @@ do {
   // A 1 kHz sine at amplitude 0.25 moves at most 0.033 per sample at 48 kHz; a phase break moves more.
   check(jumps < 0.04, "tone phase is continuous across chunks")
   check(samples.allSatisfy { abs($0) <= 0.25 }, "tone stays at amplitude 0.25")
-}
-
-do {
-  guard let resampler = Resampler(inputRate: 44_100) else {
-    check(false, "resampler for 44.1 kHz")
-    exit(1)
-  }
-  var output: [Float] = []
-  let chunkFrames = 441
-  let input = UnsafeMutablePointer<Float>.allocate(capacity: chunkFrames * 2)
-  var phase = 0.0
-  for _ in 0..<100 {  // 1 s at 44.1 kHz in 10 ms chunks
-    for frame in 0..<chunkFrames {
-      let value = Float(0.25 * sin(phase))
-      input[frame * 2] = value
-      input[frame * 2 + 1] = value
-      phase += 2 * .pi * 1_000 / 44_100
-    }
-    resampler.process(input, frames: chunkFrames, appendingTo: &output)
-  }
-  input.deallocate()
-  let frames = output.count / 2
-  check(abs(frames - 48_000) < 256, "resampler turns 1 s at 44.1 kHz into about 48,000 frames (\(frames))")
-  let left = stride(from: 2_000, to: output.count, by: 2).map { output[$0] }
-  check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 5, "resampler keeps the 1,000 Hz pitch")
-}
-
-do {
-  // Downsampling: 1 s at 96 kHz becomes about 48,000 frames at the same pitch.
-  guard let resampler = Resampler(inputRate: 96_000) else {
-    check(false, "resampler for 96 kHz")
-    exit(1)
-  }
-  var output: [Float] = []
-  let chunkFrames = 4_096
-  let input = UnsafeMutablePointer<Float>.allocate(capacity: chunkFrames * 2)
-  var phase = 0.0
-  var fed = 0
-  while fed < 96_000 {
-    let frames = min(chunkFrames, 96_000 - fed)
-    for frame in 0..<frames {
-      let value = Float(0.25 * sin(phase))
-      input[frame * 2] = value
-      input[frame * 2 + 1] = value
-      phase += 2 * .pi * 1_000 / 96_000
-    }
-    resampler.process(input, frames: frames, appendingTo: &output)
-    fed += frames
-  }
-  input.deallocate()
-  let frames = output.count / 2
-  check(abs(frames - 48_000) < 256, "resampler turns 1 s at 96 kHz into about 48,000 frames (\(frames))")
-  let left = stride(from: 2_000, to: output.count, by: 2).map { output[$0] }
-  check(abs(zeroCrossingFrequency(left, rate: 48_000) - 1_000) < 5, "downsampling keeps the 1,000 Hz pitch")
 }
 
 // MARK: FrameWriter
@@ -362,7 +308,7 @@ do {
 
 do {
   let ring = AudioRing(capacityFrames: 65_536)
-  for rate in [Double.nan, .infinity, 0, -48_000, 1e9] {
+  for rate in [Double.nan, .infinity, 0, -48_000, 1e9, 44_100] {
     check(FrameWriter(ring: ring, inputRate: rate, onFirstAudio: {}, onClosed: {}) == nil, "writer refuses rate \(rate)")
   }
 }
