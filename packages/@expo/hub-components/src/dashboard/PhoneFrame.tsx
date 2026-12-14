@@ -1,10 +1,4 @@
-import {
-  type ComponentType,
-  type CSSProperties,
-  type PointerEvent,
-  useLayoutEffect,
-  useState,
-} from "react";
+import { type ComponentType, type CSSProperties, useLayoutEffect, useState } from "react";
 
 import {
   AudioControls,
@@ -195,13 +189,6 @@ export function PhoneFrame({
     client.status !== "error" &&
     (playback?.state === "blocked" || playback?.state === "error");
   const [hovered, setHovered] = useState(false);
-  // The audio pill is a child of the frame but not part of the screen: it shows no takeover
-  // overlay. `pointerover` fires again when the pointer moves between them.
-  const trackHover = (event: PointerEvent<HTMLElement>) =>
-    setHovered(
-      event.pointerType === "mouse" &&
-        !(event.target as Element).closest?.("[data-audio-controls]"),
-    );
   // The device whose 3D model is loaded or unavailable; the 3D preview loads until it has one.
   const [modelSettledDevice, setModelSettledDevice] = useState<string | null>(null);
   const [dismissedInteractionId, setDismissedInteractionId] = useState<string | null>(null);
@@ -271,6 +258,13 @@ export function PhoneFrame({
   const error = live && client.status === "error" ? (client.error ?? "Disconnected") : null;
   const overlayVisible =
     !!agentInteraction && hovered && dismissedInteractionId !== agentInteraction.id;
+  // The audio pill is a child of the frame but not part of the screen: it shows no takeover
+  // overlay. `pointerover` fires again when the pointer moves between them.
+  const trackHover = (event: { pointerType: string; target: EventTarget }) =>
+    setHovered(
+      event.pointerType === "mouse" &&
+        !(event.target as Element).closest?.("[data-audio-controls]"),
+    );
 
   const takeoverOverlay = (
     <div
