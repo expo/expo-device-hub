@@ -68,9 +68,11 @@ func makeWriter(rate: Double) -> FrameWriter {
   guard
     let made = FrameWriter(
       ring: ring, inputRate: rate,
+      // Signal first, and send `ready` from another queue: a full stderr must not stop
+      // the audio or make the 5 s timer report a missing permission.
       onFirstAudio: {
-        emit(.ready)
         firstAudio.signal()
+        DispatchQueue.global().async { emit(.ready) }
       },
       // The reader closed stdout: nobody listens, so stop quietly.
       onClosed: { shutdown(.clean) })
