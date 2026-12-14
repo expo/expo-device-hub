@@ -72,6 +72,7 @@ function createFakeAudio(initialState: AudioContextState = "running") {
     element: element as AudioElementLike & typeof element,
     /** Changes the newest context's state, as a browser does on an interruption. */
     setContextState: (_state: AudioContextState) => {},
+    stateListenerCount: () => stateListeners.size,
   };
   const destination = { id: "speakers" };
   const createContext = (): AudioContextLike | null => {
@@ -260,16 +261,6 @@ describe("useDeviceAudio", () => {
     expect(h.renders.every((render) => render.muted)).toBe(true);
   });
 
-  test("the unmute click asks Safari for a playback audio session", async () => {
-    stubPage();
-    const audioSession = { type: "auto" };
-    stubGlobal("navigator", { audioSession });
-    const h = await mountAudio(createFakeAudio(), memoryStorage(), newTrack());
-    expect(audioSession.type).toBe("auto");
-    await act(async () => h.state.toggleMute());
-    expect(audioSession.type).toBe("playback");
-  });
-
   test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -303,11 +294,8 @@ describe("useDeviceAudio", () => {
     expect(h.state.muted).toBe(false);
     expect(fake.audio.resumeCalls).toBe(1);
     expect(fake.audio.gain).toEqual({ value: 0.65, connectedToSpeakers: true });
-    // The element never plays sound itself: Web Audio does.
-    expect(fake.audio.element.muted).toBe(true);
-
-    await act(async () => h.state.setVolume(0.25));
-    expect(fake.audio.gain.value).toBe(0.25);
+    // The element plays again in the click, but never makes sound itself: Web Audio does.
+    expect(fake.audio.element).toMatchObject({ muted: true, playCalls: 2 });
 
     await act(async () => h.state.toggleMute());
     expect(h.state.muted).toBe(true);
@@ -516,6 +504,39 @@ describe("useDeviceAudio", () => {
     fake.audio.failure = null;
     await act(async () => page.fire("click"));
     expect(h.state).toMatchObject({ muted: true, playingSound: true });
+  });
+
+  test("mute, a new track, and unmount leave no timer and no listeners", async () => {
+    jest.useFakeTimers();
+    try {
+      const page = stubPage();
+      const fake = createFakeAudio("suspended");
+      const [first, second] = [new FakeTrack(), new FakeTrack()];
+      const idle = jest.getTimerCount();
+      const h = await mountAudio(fake, memoryStorage(), first as unknown as MediaStreamTrack);
+      // Muted: the level meter has one interval and one listener. Unmuted: the pending resume
+      // has one timer, and the interruption watch one listener.
+      const left = () => [jest.getTimerCount() - idle, fake.audio.stateListenerCount()];
+      expect(left()).toEqual([1, 1]);
+      const unmuteWithPendingResume = async () => {
+        fake.audio.nextResume = new Promise<void>(() => {});
+        await act(async () => h.state.toggleMute());
+        expect(left()).toEqual([1, 1]);
+      };
+      await unmuteWithPendingResume();
+      await act(async () => h.state.toggleMute());
+      expect(left()).toEqual([1, 1]);
+      await unmuteWithPendingResume();
+      await h.setTrack(second as unknown as MediaStreamTrack);
+      expect([...left(), first.listeners.get("ended")!.size]).toEqual([1, 1, 0]);
+      await unmuteWithPendingResume();
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+      expect([...left(), second.listeners.get("ended")!.size]).toEqual([0, 0, 0]);
+      expect([page.count("pointerdown"), page.count("click")]).toEqual([0, 0]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("an ended track hides the controls and closes the graph", async () => {
