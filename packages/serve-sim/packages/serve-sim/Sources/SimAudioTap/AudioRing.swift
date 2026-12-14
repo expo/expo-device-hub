@@ -21,6 +21,8 @@ final class AudioRing {
   private let written: UnsafeMutablePointer<UInt64>
   /// The end of the write in progress (equal to `written` between writes). Producer only stores it.
   private let claimed: UnsafeMutablePointer<UInt64>
+  /// The most frames in one write so far: the producer's buffer size. Producer only stores it.
+  private let largest: UnsafeMutablePointer<UInt64>
   /// Consumer only.
   private var readPosition: UInt64 = 0
 
@@ -34,16 +36,23 @@ final class AudioRing {
     written.initialize(to: 0)
     claimed = .allocate(capacity: 1)
     claimed.initialize(to: 0)
+    largest = .allocate(capacity: 1)
+    largest.initialize(to: 0)
   }
 
   deinit {
     samples.deallocate()
     written.deallocate()
     claimed.deallocate()
+    largest.deallocate()
   }
+
+  /// The most frames the producer has written at once.
+  var largestWrite: Int { Int(simaudio_load_relaxed(largest)) }
 
   /// Publishes the claim for `frames` frames and returns where the write starts.
   private func claim(_ frames: Int) -> UInt64 {
+    if UInt64(frames) > simaudio_load_relaxed(largest) { simaudio_store_relaxed(largest, UInt64(frames)) }
     let start = simaudio_load_relaxed(written)
     simaudio_store_relaxed(claimed, start + UInt64(frames))
     // The claim is visible before any sample of this write.

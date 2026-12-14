@@ -40,13 +40,15 @@ final class FrameWriter {
   static let maxBacklogSeconds = 0.2
   /// What is left after a drop.
   static let keepSeconds = 0.1
-  /// No producer data for this long counts as a stall.
+  /// No producer data for this long counts as a stall, or for two of the producer's
+  /// largest writes if that is longer: a producer with 85 ms buffers has 85 ms gaps.
   static let stallNanoseconds: UInt64 = 50_000_000
   static let chunkNanoseconds: UInt64 = 10_000_000
   /// When silence falls further behind the clock than this (stdout was blocked), skip the rest.
   static let maxSilenceDebtNanoseconds: UInt64 = 100_000_000
 
   private let ring: AudioRing
+  private let inputRate: Double
   /// Backlog limits in ring frames, which are at the producer's rate.
   private let maxBacklog: Int
   private let keep: Int
@@ -76,6 +78,7 @@ final class FrameWriter {
   ) {
     guard inputRate == OutputFormat.sampleRate else { return nil }
     self.ring = ring
+    self.inputRate = inputRate
     self.fd = fd
     self.onFirstAudio = onFirstAudio
     self.onClosed = onClosed
@@ -157,7 +160,8 @@ final class FrameWriter {
       // gets one silent chunk per 10 ms of host time.
       guard ready, lastAudio > 0 else { continue }
       let now = DispatchTime.now().uptimeNanoseconds
-      if now - lastAudio <= FrameWriter.stallNanoseconds {
+      let period = UInt64(Double(ring.largestWrite) / inputRate * 1e9)
+      if now - lastAudio <= max(FrameWriter.stallNanoseconds, 2 * period) {
         // Silence starts where the audio stopped; the first stalled pass catches up 50 ms once.
         paced = lastAudio
         continue
@@ -179,6 +183,12 @@ final class FrameWriter {
       while offset < raw.count {
         let count = write(fd, raw.baseAddress! + offset, raw.count - offset)
         if count < 0 && errno == EINTR { continue }
+        if count < 0 && errno == EAGAIN {
+          // A non-blocking stdout that is full: wait until it can take more.
+          var ready = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+          _ = poll(&ready, 1, -1)
+          continue
+        }
         if count <= 0 { return false }
         offset += count
       }

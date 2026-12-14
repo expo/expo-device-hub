@@ -307,6 +307,45 @@ do {
 }
 
 do {
+  // A producer with large buffers: 4,096 frames (85 ms) per write, longer than the
+  // 50 ms base stall limit. Its gaps are its period, not a stall: no silence, real-time pace.
+  var fds: [Int32] = [0, 0]
+  _ = pipe(&fds)
+  let ring = AudioRing(capacityFrames: 65_536)
+  let writer = FrameWriter(ring: ring, inputRate: 48_000, fd: fds[1], onFirstAudio: {}, onClosed: {})!
+  writer.start()
+  var received: [UInt8] = []
+  let reading = DispatchSemaphore(value: 0)
+  let reader = Thread {
+    var buffer = [UInt8](repeating: 0, count: 65_536)
+    while true {
+      let count = read(fds[0], &buffer, buffer.count)
+      if count <= 0 { break }
+      received += buffer.prefix(count)
+    }
+    reading.signal()
+  }
+  reader.start()
+  let audio = [Float](repeating: 0.5, count: 4_096 * 2)
+  let start = Date()
+  for index in 0..<15 {
+    Thread.sleep(until: start + Double(index) * 4_096 / 48_000)
+    ring.write(interleaved: audio, frames: 4_096, channels: 2)
+    writer.notify()
+  }
+  Thread.sleep(forTimeInterval: 0.02)
+  check(writer.stop(), "large-buffer writer stops")
+  let elapsed = Date().timeIntervalSince(start)
+  close(fds[1])
+  reading.wait()
+  close(fds[0])
+  let samples = received.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+  check(!samples.contains(0), "a producer with 85 ms buffers gets no silence (\(samples.filter { $0 == 0 }.count) zero samples)")
+  // Each buffer arrives whole at the start of its 85 ms, so exactly what was written comes out.
+  check(samples.count == 15 * 4_096 * 2, "a producer with 85 ms buffers gets its frames, no more (\(samples.count / 2) frames in \(elapsed) s)")
+}
+
+do {
   let ring = AudioRing(capacityFrames: 65_536)
   for rate in [Double.nan, .infinity, 0, -48_000, 1e9, 44_100] {
     check(FrameWriter(ring: ring, inputRate: rate, onFirstAudio: {}, onClosed: {}) == nil, "writer refuses rate \(rate)")
