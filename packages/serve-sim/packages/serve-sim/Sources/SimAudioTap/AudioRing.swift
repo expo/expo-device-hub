@@ -79,22 +79,6 @@ final class AudioRing {
     simaudio_store_release(written, start + UInt64(frames))
   }
 
-  /// One buffer for each channel.
-  func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int) {
-    guard frames > 0 else { return }
-    let skip = max(0, frames - AudioRing.maxWriteFrames)
-    let left = left + skip
-    let right = right + skip
-    let frames = frames - skip
-    let start = claim(frames)
-    for frame in 0..<frames {
-      let slot = Int((start + UInt64(frame)) & mask) * 2
-      simaudio_store_float(samples + slot, left[frame])
-      simaudio_store_float(samples + slot + 1, right[frame])
-    }
-    simaudio_store_release(written, start + UInt64(frames))
-  }
-
   // MARK: Consumer
 
   /// How far behind `written` a frame can be and still be safe to copy.

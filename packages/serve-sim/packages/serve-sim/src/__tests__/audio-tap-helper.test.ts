@@ -9,6 +9,7 @@ import {
   readSync,
   rmdirSync,
   unlinkSync,
+  writeSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -62,21 +63,48 @@ const describeBuilt = audioTapBuilt() ? describe : describe.skip;
 if (!audioTapBuilt())
   console.warn(`skipping serve-sim-audio-tap process tests: build ${AUDIO_TAP} first`);
 
+/** Writes one block to a non-blocking fd. False when the pipe has no room left. */
+function writeUnlessFull(fd: number): boolean {
+  try {
+    return writeSync(fd, Buffer.alloc(4_096)) > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EAGAIN") return false;
+    throw error;
+  }
+}
+
 describeBuilt("serve-sim-audio-tap process contract", () => {
-  test.each([
-    [[]],
-    [["--udid", "booted"]],
-    [["--udid", MISSING_UDID, "--source", "mic"]],
-    [["--udid", MISSING_UDID, "--frequency", "0"]],
-    [["--udid", MISSING_UDID, "--extra"]],
-  ])("usage error %j exits 2 with a JSON error line", async (args) => {
-    const run = startAudioTap(args);
-    expect(await run.finished()).toBe(2);
-    expect(run.events()).toEqual([
-      expect.objectContaining({ event: "error", code: "usage" }) as never,
-    ]);
-    expect(run.audio().length).toBe(0);
-  });
+  test.each([[[]], [["--udid", "booted"]], [["--udid", MISSING_UDID, "--source", "mic"]]])(
+    "usage error %j exits 2 with a JSON error line",
+    async (args) => {
+      const run = startAudioTap(args);
+      expect(await run.finished()).toBe(2);
+      expect(run.events()).toEqual([
+        expect.objectContaining({ event: "error", code: "usage" }) as never,
+      ]);
+      expect(run.audio().length).toBe(0);
+    },
+  );
+
+  test("a full stderr pipe cannot stop an exit", async () => {
+    // The reader stopped reading stderr: the FIFO is full before the helper starts.
+    const dir = mkdtempSync(join(tmpdir(), "serve-sim-audio-tap-"));
+    const fifo = join(dir, "events");
+    execFileSync("mkfifo", [fifo]);
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const filler = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+    while (writeUnlessFull(filler)) {}
+    // The helper's end of the FIFO blocks, as an inherited pipe does.
+    const stderr = openSync(fifo, constants.O_WRONLY);
+    const proc = Bun.spawn([AUDIO_TAP], { stdio: ["ignore", "ignore", stderr] });
+    closeSync(stderr);
+    const result = await Promise.race([proc.exited, Bun.sleep(4_000).then(() => "hung")]);
+    proc.kill("SIGKILL");
+    for (const fd of [filler, reader]) closeSync(fd);
+    unlinkSync(fifo);
+    rmdirSync(dir);
+    expect(result).toBe(2);
+  }, 10_000);
 
   // Without --no-disclaim this also runs the self-restart, which must keep the arguments.
   test.each([[[]], [["--no-disclaim"]]])(

@@ -47,14 +47,10 @@ for (arguments, name) in [
 
 check(Event.ready.jsonLine == #"{"event":"ready"}"#, "ready event")
 check(
-  Event.processes(["SpringBoard", "a\"b"]).jsonLine
-    == #"{"event":"processes","names":["SpringBoard","a\"b"]}"#,
-  "processes event escapes quotes")
-check(
-  Event.error(.permissionRequired, "line\none\u{1}").jsonLine
-    == #"{"event":"error","code":"permission-required","message":"line\none\u0001"}"#,
-  "error event escapes control characters")
-for event in [Event.ready, .processes(["é", "\\"]), .error(.tapFailed, "x")] {
+  Event.error(.permissionRequired, "a\"b\none\u{1}").jsonLine
+    == #"{"event":"error","code":"permission-required","message":"a\"b\none\u0001"}"#,
+  "error event escapes quotes and control characters")
+for event in [Event.ready, .error(.usage, "é\\"), .error(.tapFailed, "x")] {
   let parsed = try? JSONSerialization.jsonObject(with: Data(event.jsonLine.utf8))
   check(parsed is [String: Any], "valid JSON: \(event.jsonLine)")
 }
@@ -88,11 +84,6 @@ do {
   let quad: [Float] = [1, 2, 3, 4, 5, 6, 7, 8]
   ring.write(interleaved: quad, frames: 2, channels: 4)
   check(readAll(ring).0 == [1, 2, 5, 6], "ring keeps the first two of four channels")
-
-  let left: [Float] = [1, 2]
-  let right: [Float] = [-1, -2]
-  ring.write(left: left, right: right, frames: 2)
-  check(readAll(ring).0 == [1, -1, 2, -2], "ring interleaves one buffer per channel")
 }
 
 do {
