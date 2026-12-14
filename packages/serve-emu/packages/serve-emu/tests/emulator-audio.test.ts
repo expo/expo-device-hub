@@ -287,14 +287,20 @@ describe("EmulatorAudioCapture", () => {
   });
 
   test("ends the call when the emulator sends another format or split frames", async () => {
-    const { streams, capture } = setup();
-    capture.subscribe(() => {});
-    streams.last.send({
-      format: { samplingRate: 44_100, channels: "stereo", sampleFormat: "s16" },
-      audio: pcm(1, 4),
-    });
-    await settle();
-    expect(capture.snapshot().lastError).toContain('streamAudio sent {"samplingRate":44100');
+    for (const format of [
+      { samplingRate: 44_100, channels: "stereo", sampleFormat: "s16" },
+      { samplingRate: 48_000, channels: "mono", sampleFormat: "s16" },
+      { samplingRate: 48_000, channels: "stereo", sampleFormat: "u8" },
+    ] as const) {
+      const { streams, capture } = setup();
+      capture.subscribe(() => {});
+      streams.last.send({ format, audio: pcm(1, 4) });
+      await settle();
+      expect(capture.snapshot().lastError).toBe(
+        `streamAudio: streamAudio sent ${JSON.stringify(format)}`,
+      );
+      capture.close();
+    }
 
     const second = setup();
     second.capture.subscribe(() => {});
@@ -427,6 +433,13 @@ describe("EmulatorAudioCapture", () => {
       waits.push(clock.now() - endedAt);
     }
     expect(waits).toEqual([250, 500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000]);
+    // A call that stayed open (silent) longer than the longest wait was healthy.
+    await clock.advance(10_000);
+    const calls = streams.calls.length;
+    streams.last.end(new Error("unavailable"));
+    await clock.advance(0);
+    await clock.advance(250);
+    expect(streams.calls).toHaveLength(calls + 1);
     capture.close();
   });
 
