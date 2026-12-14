@@ -365,7 +365,6 @@ timed {
     "a stalled producer gets silence at 10 ms per chunk (\(chunks) chunks, \(elapsedChunks) expected)")
   check(writer.stop(), "writer stops")
   check(readyCount == 1, "first audio is reported once")
-
   close(fds[0])
   close(fds[1])
 }
