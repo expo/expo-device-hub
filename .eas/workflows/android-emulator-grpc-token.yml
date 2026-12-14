@@ -46,31 +46,3 @@ jobs:
           # This runner has no host GPU; the last -gpu wins.
           EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS: -gpu swiftshader_indirect -no-snapshot
         run: bun test src/__tests__/emulator-grpc-token.e2e.test.ts
-
-  probe-token-flag-alone:
-    name: "Probe (temporary): -grpc-use-token alone gives a token at boot"
-    runs_on: linux-medium-nested-virtualization
-    steps:
-      - uses: eas/checkout
-
-      - name: Boot with -grpc-use-token and no -grpc, then look for a token
-        run: |
-          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "system-images;android-35;google_apis;x86_64" "platform-tools" "emulator" > /dev/null
-          echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n GrpcProbe-CI -k "system-images;android-35;google_apis;x86_64" --force
-          nohup "$SDK/emulator/emulator" -avd GrpcProbe-CI -no-audio -no-window -no-metrics -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5554 -grpc-use-token > /tmp/probe-emulator.log 2>&1 &
-          for attempt in $(seq 1 180); do
-            if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then break; fi
-            sleep 2
-          done
-          adb -s emulator-5554 shell getprop sys.boot_completed
-          FILES=$(find / -path '*avd/running/pid_*.ini' 2>/dev/null || true)
-          echo "discovery files: $FILES"
-          for file in $FILES; do echo "== $file"; cut -d= -f1 "$file"; done
-          # Passes only when a discovery file names a gRPC port and a token.
-          for file in $FILES; do
-            if grep -q '^grpc.port=' "$file" && grep -q '^grpc.token=' "$file"; then exit 0; fi
-          done
-          echo "No discovery file with grpc.port and grpc.token." >&2
-          exit 1
