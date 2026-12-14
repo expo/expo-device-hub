@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
+import { StrictMode, type ReactElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import {
@@ -183,19 +184,21 @@ async function mountAudio(
   fake: ReturnType<typeof createFakeAudio>,
   storage: ReturnType<typeof memoryStorage>,
   track: MediaStreamTrack | null,
+  strict = false,
 ) {
   let state!: DeviceAudioState;
   function Harness({ track }: { track: MediaStreamTrack | null }) {
     state = useDeviceAudio(track, { storage, ...fake.options });
     return null;
   }
-  await act(async () => void (renderer = create(<Harness track={track} />)));
+  const wrap = (element: ReactElement) => (strict ? <StrictMode>{element}</StrictMode> : element);
+  await act(async () => void (renderer = create(wrap(<Harness track={track} />))));
   return {
     get state() {
       return state;
     },
     setTrack: (next: MediaStreamTrack | null) =>
-      act(async () => renderer!.update(<Harness track={next} />)),
+      act(async () => renderer!.update(wrap(<Harness track={next} />))),
   };
 }
 
@@ -313,6 +316,22 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.element.srcObject).toBeNull();
   });
 
+  test("in StrictMode, one graph stays open, starts muted, and closes on unmount", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    const h = await mountAudio(fake, memoryStorage(), newTrack(), true);
+    // StrictMode runs the effects twice, so the first graph is closed.
+    expect([fake.audio.contexts, fake.audio.closeCalls]).toEqual([2, 1]);
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    expect([fake.audio.contexts, fake.audio.closeCalls]).toEqual([2, 2]);
+  });
+
   test("a track that goes away and comes back starts muted, with no path to the speakers", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -385,6 +404,44 @@ describe("useDeviceAudio", () => {
     await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
     expect(h.state.muted).toBe(true);
     expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+  });
+
+  // Chrome can leave resume() pending, not rejected, when it refuses.
+  test.each([
+    ["suspended", true],
+    ["interrupted", false],
+  ] as const)("a %s context with a pending resume shows muted: %p", async (state, shown) => {
+    jest.useFakeTimers();
+    try {
+      stubPage();
+      const fake = createFakeAudio();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      fake.audio.nextResume = new Promise<void>(() => {});
+      await act(async () => fake.audio.setContextState(state as AudioContextState));
+      expect(h.state.muted).toBe(false);
+      // An interrupted context waits for its next state change instead.
+      await act(async () => void jest.advanceTimersByTime(10_000));
+      expect(h.state.muted).toBe(shown);
+      expect(fake.audio.gain.connectedToSpeakers).toBe(!shown);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("a resume that resolved is not refused, even if the context stays suspended", async () => {
+    jest.useFakeTimers();
+    try {
+      stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.nextResume = Promise.resolve();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      await act(async () => void jest.advanceTimersByTime(10_000));
+      expect(h.state.muted).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("a context the browser closes while unmuted is replaced and resumed", async () => {

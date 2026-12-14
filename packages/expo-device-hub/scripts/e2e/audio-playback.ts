@@ -1,8 +1,9 @@
 /**
  * LLP 0032 browser playback E2E in real Chrome, with the autoplay rule that needs a gesture:
  * the controls appear only after audio RTP arrives, start muted with no path to the speakers,
- * stay muted after a click elsewhere, unmute from a real click on the button, and remember the
- * volume but not the unmute.
+ * stay muted after a click elsewhere, unmute from a real click on the button, play again without
+ * a click when the browser suspends or closes the context, and remember the volume but not the
+ * unmute.
  *
  *   bun run --filter expo-device-hub test:e2e:audio-playback
  *
@@ -121,11 +122,11 @@ export async function runPlaybackChecks(
   state = await waitFor<ControlsState>(
     browser,
     READ_CONTROLS,
-    (next) => next?.muted === "false",
-    "unmute",
+    // resume() settles after the muted state flips.
+    (next) => next?.muted === "false" && next.context === "running",
+    "unmute runs the audio context",
   );
   check(state!.speakers === 1, "Unmute connects the gain node to the speakers once", state);
-  check(state!.context === "running", "Unmute runs the audio context", state);
   check(state!.gain === 1, "Unmute plays at the default volume", state);
   check(state!.videoMuted === true, "The video element stays muted", state);
   log("unmuted by a real click: speakers connected, context running");
@@ -139,6 +140,25 @@ export async function runPlaybackChecks(
   );
   check(Math.abs((state!.gain ?? 0) - 0.3) < 1e-6, "The slider sets the gain", state);
   check(state!.stored === "0.3", "The volume is remembered", state);
+
+  // The browser stops the context while unmuted: it plays again without a click.
+  const contexts = await browser.evaluate<number>("window.__audioE2E.contexts.length");
+  for (const stop of ["suspend", "close"]) {
+    await browser.evaluate(`void window.__audioE2E.contexts.at(-1).${stop}()`);
+    state = await waitFor<ControlsState>(
+      browser,
+      READ_CONTROLS,
+      (next) => next?.muted === "false" && next.context === "running",
+      `resume after ${stop}`,
+    );
+    check(Math.abs((state!.gain ?? 0) - 0.3) < 1e-6, `The volume stays after ${stop}`, state);
+  }
+  const replaced = await browser.evaluate<number>("window.__audioE2E.contexts.length");
+  check(replaced === contexts + 1, "A closed context is replaced once", { contexts, replaced });
+  // The closed context's speaker connection still counts here, but it ended with the context.
+  check(state!.speakers === 2, "The new context is connected to the speakers once", state);
+  await browser.evaluate("void window.__audioE2E.speakerDisconnections++");
+  log("a suspended context resumed and a closed one was replaced, both without a click");
 
   await clickMute(browser);
   state = await waitFor<ControlsState>(
