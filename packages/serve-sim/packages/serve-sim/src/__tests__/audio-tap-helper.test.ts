@@ -29,7 +29,7 @@ const RUNNER = join(import.meta.dir, "../../Sources/SimAudioTap/tests/run.sh");
 const MISSING_UDID = "00000000-0000-4000-8000-00000000A0D1";
 
 describe("SimAudioTap Swift units", () => {
-  test("ring, options, events, and writer", async () => {
+  test("ring, options, events, resampler, and writer", async () => {
     const proc = Bun.spawn(["bash", RUNNER], { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
