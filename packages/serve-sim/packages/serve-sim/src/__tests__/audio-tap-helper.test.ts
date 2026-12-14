@@ -133,7 +133,9 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
       while ((count = readNonBlocking(reader, buffer)) > 0)
         text += buffer.toString("latin1", 0, count);
     };
-    await Bun.sleep(300);
+    // A usage error exits in milliseconds, so a helper still alive after 1 s waits in poll().
+    await Bun.sleep(1_000);
+    expect(proc.exitCode).toBeNull();
     readAll();
     const result = await Promise.race([proc.exited, Bun.sleep(4_000).then(() => "hung")]);
     readAll();

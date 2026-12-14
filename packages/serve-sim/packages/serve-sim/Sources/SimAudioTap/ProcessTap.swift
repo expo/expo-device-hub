@@ -33,7 +33,7 @@ struct TapError: Error {
 // @ref LLP 0032#ios-capture-with-a-host-process-tap — one tap per simulator, launchd_sim descendants only
 final class SimulatorTap {
   static let pollInterval = DispatchTimeInterval.milliseconds(250)
-  /// After its first call the IOProc runs without a break, even on a silent simulator.
+  /// After its first call the IOProc gets buffers without a break, even on a silent simulator.
   static let stoppedNanoseconds: UInt64 = 2_000_000_000
 
   private let launchdSim: pid_t
@@ -48,11 +48,12 @@ final class SimulatorTap {
   private var format: TapFormat?
   /// The IOProc's conversion buffers: all channels (or the left one), and the right one.
   private var scratch: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>)?
-  /// Written by the IOProc: the uptime of its last call in ns, and 1 when a buffer did not
-  /// match the tap's format. Never freed, so a late IOProc call cannot touch freed memory.
+  /// Written by the IOProc: the uptime in ns of its last call that wrote audio, 1 when a buffer
+  /// did not match the tap's format, and the uptime of its first call. Never freed, so a
+  /// late IOProc call cannot touch freed memory.
   private let ioState: UnsafeMutablePointer<UInt64> = {
-    let state = UnsafeMutablePointer<UInt64>.allocate(capacity: 2)
-    state.initialize(repeating: 0, count: 2)
+    let state = UnsafeMutablePointer<UInt64>.allocate(capacity: 3)
+    state.initialize(repeating: 0, count: 3)
     return state
   }()
   var sampleRate: Double { format?.sampleRate ?? OutputFormat.sampleRate }
@@ -118,6 +119,11 @@ final class SimulatorTap {
     ]
     status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID)
     guard status == noErr else { throw TapError(message: "AudioHardwareCreateAggregateDevice failed: \(status)") }
+    // The IOProc reads the aggregate device's stream, and the resampler assumes the tap's
+    // rate. If they differ, the pitch would be wrong: stop instead.
+    if let rate = readValue(aggregateID, kAudioDevicePropertyNominalSampleRate, Float64(0)), rate != format.sampleRate {
+      throw TapError(message: "the aggregate device runs at \(rate) Hz, but the tap at \(format.sampleRate) Hz")
+    }
     emit(.processes(processes.map(\.name).sorted()))
   }
 
@@ -137,7 +143,8 @@ final class SimulatorTap {
     // through raw pointers and converts into the buffers above: no allocation, no locks.
     var status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, _, _ in
       // clock_gettime_nsec_np reads the commpage: no system call, no lock.
-      simaudio_store_relaxed(state, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+      let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+      if simaudio_load_relaxed(state + 2) == 0 { simaudio_store_relaxed(state + 2, now) }
       let count = Int(input.pointee.mNumberBuffers)
       let buffers = (UnsafeRawPointer(input) + buffersOffset).assumingMemoryBound(to: AudioBuffer.self)
       guard count >= 1 else {
@@ -154,6 +161,7 @@ final class SimulatorTap {
           let skip = max(0, frames - maxFrames)
           format.convert(UnsafeRawPointer(data) + skip * channels * bytes, count: (frames - skip) * channels, into: all)
           ring.write(interleaved: all, frames: frames - skip, channels: channels)
+          simaudio_store_relaxed(state, now)
         }
       } else if buffers[0].mNumberChannels > 1 {
         // Interleaved data where the format says one buffer per channel.
@@ -167,6 +175,7 @@ final class SimulatorTap {
           format.convert(UnsafeRawPointer(leftData) + skip * bytes, count: frames - skip, into: all)
           format.convert(UnsafeRawPointer(rightData) + skip * bytes, count: frames - skip, into: right)
           ring.write(left: all, right: right, frames: frames - skip)
+          simaudio_store_relaxed(state, now)
         }
       }
       onAudio()
@@ -205,9 +214,10 @@ final class SimulatorTap {
       onFailure(.failure, .tapFailed, "the tap's buffers do not match its format (\(format?.channels ?? 0) channels, interleaved \(format?.interleaved ?? false))")
       return
     }
-    let lastCall = simaudio_load_relaxed(ioState)
-    if lastCall > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > lastCall + SimulatorTap.stoppedNanoseconds {
-      onFailure(.failure, .tapFailed, "the tap stopped: no audio callback for 2 s")
+    // Calls without buffers or data also count: they would end as a false permission-required.
+    let since = max(simaudio_load_relaxed(ioState), simaudio_load_relaxed(ioState + 2))
+    if since > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > since + SimulatorTap.stoppedNanoseconds {
+      onFailure(.failure, .tapFailed, "the tap gave no audio for 2 s")
       return
     }
     // The IOProc and the resampler were set up for one format. If the host output
