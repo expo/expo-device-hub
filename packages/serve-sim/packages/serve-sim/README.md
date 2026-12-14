@@ -285,7 +285,8 @@ WebRTC viewers that accept audio get the simulator's sound as an Opus track.
 serve-sim runs the audio tap helper, `dist/simaudio/serve-sim-audio-tap`, while at
 least one such viewer is connected. serve-sim never opens the Mac's microphone or
 speakers. `GET /webrtc/stats` reports the audio state under `audio`; if the helper is
-missing or fails, audio is unavailable and video continues.
+missing, audio is off (`helper-missing`); if it fails, audio is unavailable for a
+while. Video continues in both cases.
 
 - `--no-audio-output` or `SERVE_SIM_AUDIO_OUTPUT=0` turns audio off. The setting
   applies when a server starts; a running server keeps its own.

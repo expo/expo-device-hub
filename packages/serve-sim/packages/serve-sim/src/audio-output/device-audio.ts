@@ -241,12 +241,12 @@ export class DeviceAudioOutput {
     this.processes = undefined;
     this.runningSince = undefined;
     const create = this.options.createProcess ?? ((options) => new AudioTapProcess(options));
-    let process: TapProcess | undefined;
-    process = create({
+    let tap: TapProcess | undefined;
+    tap = create({
       command,
       args,
       onChunks: (chunks) => {
-        if (this.process !== process) return;
+        if (this.process !== tap) return;
         this.markRunning();
         for (const [target, count] of this.peers) {
           if (count === 0) continue;
@@ -258,12 +258,12 @@ export class DeviceAudioOutput {
         }
       },
       onEvent: (event) => {
-        if (this.process !== process) return;
+        if (this.process !== tap) return;
         if (event.event === "ready") this.markRunning();
         else if (event.event === "processes") this.processes = event.names;
         else if (event.event === "error" && IMMEDIATE_FAILURES.has(event.code)) {
           // The helper exits after this event. Do not offer audio until then.
-          const failed = process!;
+          const failed = tap!;
           // Track the stop first, so a restart waits until the old helper is gone.
           void this.trackStop(failed);
           this.handleExit({
@@ -274,11 +274,11 @@ export class DeviceAudioOutput {
         }
       },
       onExit: (exit) => {
-        if (process && this.process === process) this.handleExit(exit);
+        if (tap && this.process === tap) this.handleExit(exit);
       },
     });
-    this.process = process;
-    process.start();
+    this.process = tap;
+    tap.start();
   }
 
   private handleExit(exit: AudioTapExit): void {
@@ -359,26 +359,24 @@ export class DeviceAudioOutput {
   }
 
   private stopProcess(): Promise<void> {
-    const process = this.process;
-    if (!process) return this.stopping ?? Promise.resolve();
+    const tap = this.process;
+    if (!tap) return this.stopping ?? Promise.resolve();
     this.noteRunEnded();
-    this.droppedChunks += process.droppedChunks;
+    this.droppedChunks += tap.droppedChunks;
     this.process = undefined;
     this.processes = undefined;
-    return this.trackStop(process);
+    return this.trackStop(tap);
   }
 
   /** Every stop goes through here, so close() and the next start wait for it. */
-  private trackStop(process: TapProcess): Promise<void> {
+  private trackStop(tap: TapProcess): Promise<void> {
     const previous = this.stopping;
-    const tracked: Promise<void> = Promise.all([previous, process.stop().catch(() => {})]).then(
-      () => {
-        if (this.stopping !== tracked) return;
-        this.stopping = undefined;
-        if (this.state === "starting" || this.state === "running") this.state = "idle";
-        this.reconcile();
-      },
-    );
+    const tracked: Promise<void> = Promise.all([previous, tap.stop().catch(() => {})]).then(() => {
+      if (this.stopping !== tracked) return;
+      this.stopping = undefined;
+      if (this.state === "starting" || this.state === "running") this.state = "idle";
+      this.reconcile();
+    });
     this.stopping = tracked;
     return tracked;
   }
