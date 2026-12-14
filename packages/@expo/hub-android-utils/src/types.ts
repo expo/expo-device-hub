@@ -114,7 +114,12 @@ export interface BootDeviceOptions {
    * `extraArgs` or `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` comes later and wins.
    */
   gpu?: string | null;
-  /** Extra `emulator` flags appended after `-port <port>`, passed through verbatim. */
+  /**
+   * gRPC port → `emulator -grpc <port> -grpc-use-token`. Defaults to the console port + 3000;
+   * {@link bootDevice} picks a free port when that one is taken.
+   */
+  grpcPort?: number;
+  /** Extra `emulator` flags appended after `-grpc-use-token`, passed through verbatim. */
   extraArgs?: readonly string[];
   /**
    * Variables added to the emulator's environment. `DYLD_*` variables survive

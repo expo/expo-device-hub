@@ -9,11 +9,15 @@ export function emulatorSerial(port: number): string {
 }
 
 /**
- * The gRPC port of an emulator on the given console port: the emulator's own default pairing
- * (8554 for 5554). The console port is free among emulators, so this port is free among them too.
+ * The preferred gRPC port of an emulator on the given console port: the emulator's own default
+ * pairing (8554 for 5554). `bootDevice` uses another port when this one is taken.
  */
 export function emulatorGrpcPort(consolePort: number): number {
-  return consolePort + 3000;
+  const port = consolePort + 3000;
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new RangeError(`No gRPC port pairs with console port ${consolePort}`);
+  }
+  return port;
 }
 
 /** Split an environment string into argv without running a shell. */
@@ -51,7 +55,7 @@ export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env)
     String(options.port),
     // @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — gRPC with a token from boot
     "-grpc",
-    String(emulatorGrpcPort(options.port)),
+    String(options.grpcPort ?? emulatorGrpcPort(options.port)),
     "-grpc-use-token",
     ...(options.extraArgs ?? []),
     ...(env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS

@@ -53,6 +53,8 @@ describe("buildEmulatorArgs", () => {
       "-grpc-use-token",
     ]);
     expect(emulatorGrpcPort(5682)).toBe(8682);
+    expect(buildEmulatorArgs({ name: "x", port: 5556, grpcPort: 50_123 }, {})).toContain("50123");
+    for (const port of [62_536, 5554.5, -3000]) expect(() => emulatorGrpcPort(port)).toThrow();
   });
 
   test("uses the given GPU mode in place of auto", () => {

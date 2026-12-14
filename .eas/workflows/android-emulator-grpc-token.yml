@@ -7,15 +7,14 @@ name: Android emulator gRPC token
 on:
   pull_request:
     paths:
-      - packages/@expo/hub-android-utils/src/emulator.ts
-      - packages/@expo/hub-android-utils/src/boot-device.ts
-      - packages/@expo/hub-android-utils/src/__tests__/emulator-grpc-token.e2e.test.ts
+      - packages/@expo/hub-android-utils/src/**
+      - packages/@expo/hub-android-utils/package.json
       - .eas/workflows/android-emulator-grpc-token.yml
   pull_request_labeled:
     labels: [eas-approved]
 
 concurrency:
-  cancel_in_progress: ${{ github.event_name == 'pull_request' }}
+  cancel_in_progress: true
   group: ${{ workflow.filename }}-${{ github.ref }}
 
 defaults:
