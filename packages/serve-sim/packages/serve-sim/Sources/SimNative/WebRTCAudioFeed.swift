@@ -92,7 +92,6 @@ final class WebRTCAudioFeed: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Called with the current count now and on every change.
     /// Calls `notify` with the count now and on each change. Observers run under the feed's
     /// lock, so counts reach them in order. They must not call back into the feed.
     /// Nil after `closePeerObservers()`: a stopped capture reports nothing more.
@@ -118,11 +117,11 @@ final class WebRTCAudioFeed: @unchecked Sendable {
 
     /// Removes every observer and waits for each one's delivery to end.
     func closePeerObservers() async {
-        lock.lock()
-        observersClosed = true
-        let observers = Array(peerObservers.values)
-        peerObservers.removeAll()
-        lock.unlock()
+        let observers = lock.withLock {
+            observersClosed = true
+            defer { peerObservers.removeAll() }
+            return Array(peerObservers.values)
+        }
         for observer in observers { await observer.detach() }
     }
 
