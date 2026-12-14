@@ -70,6 +70,9 @@ interface Pipeline {
 /** How long a resume() may stay pending on a suspended context before it counts as refused. */
 const RESUME_TIMEOUT_MS = 2_000;
 
+/** A browser may refuse to resume a hidden page; the hook waits until the page shows again. */
+const pageHidden = () => typeof document !== "undefined" && document.hidden;
+
 interface TrackState {
   track: MediaStreamTrack | null;
   muted: boolean;
@@ -471,7 +474,7 @@ export function useDeviceAudio(
           // Chrome can leave a refused resume() pending. An interrupted context waits for
           // its next state change instead.
           resumeTimerRef.current = setTimeout(() => {
-            if (!settled && ctx.state === "suspended") refused();
+            if (!settled && ctx.state === "suspended" && !pageHidden()) refused();
           }, RESUME_TIMEOUT_MS);
         }
       } else if (sink) {
@@ -507,7 +510,8 @@ export function useDeviceAudio(
 
   // @ref LLP 0032#browser-playback — after an interruption, resume without a click
   // While unmuted, a context that stops (iOS interrupts it, or the browser suspends or closes
-  // it) plays again without a click. A closed one is replaced. Only a refusal shows muted.
+  // it) plays again without a click, once the page is visible. A closed one is replaced. Only
+  // a refusal shows muted.
   useEffect(() => {
     const pipeline = pipelineRef.current;
     const webAudio =
@@ -516,10 +520,16 @@ export function useDeviceAudio(
     const { ctx } = webAudio;
     const onStateChange = () => {
       if (ctx.state === "running" || mutedRef.current || pipelineRef.current !== pipeline) return;
+      if (pageHidden()) return;
       startPlayback(liveTrack, ctx.state === "closed" ? ensurePipeline(liveTrack, true) : pipeline);
     };
     ctx.addEventListener?.("statechange", onStateChange);
-    return () => ctx.removeEventListener?.("statechange", onStateChange);
+    const page = typeof document === "undefined" ? null : document;
+    page?.addEventListener("visibilitychange", onStateChange);
+    return () => {
+      ctx.removeEventListener?.("statechange", onStateChange);
+      page?.removeEventListener("visibilitychange", onStateChange);
+    };
   }, [liveTrack, muted, pipelineVersion, ensurePipeline, startPlayback]);
 
   const setVolume = useCallback((next: number) => {

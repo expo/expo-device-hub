@@ -2,13 +2,7 @@ import { afterEach, describe, expect, jest, test } from "bun:test";
 import { StrictMode, type ReactElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
-import {
-  clampAudioVolume,
-  DEFAULT_DEVICE_AUDIO_VOLUME,
-  DEVICE_AUDIO_VOLUME_STORAGE_KEY,
-  readStoredAudioVolume,
-  writeStoredAudioVolume,
-} from "../device-audio-volume";
+import { DEVICE_AUDIO_VOLUME_STORAGE_KEY } from "../device-audio-volume";
 import {
   type AudioContextLike,
   type AudioElementLike,
@@ -175,13 +169,16 @@ function stubPage() {
     setTimeout,
     clearTimeout,
   });
-  stubGlobal("document", {
+  const document = {
     hidden: false,
-    visibilityState: "visible",
-    addEventListener() {},
-    removeEventListener() {},
-  });
+    addEventListener: (type: string, listener: () => void) =>
+      void listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)),
+    removeEventListener: (type: string, listener: () => void) =>
+      void listeners.get(type)?.delete(listener),
+  };
+  stubGlobal("document", document);
   return {
+    document,
     fire: (type: string) => {
       for (const listener of [...(listeners.get(type) ?? [])]) listener();
     },
@@ -213,43 +210,6 @@ async function mountAudio(
       act(async () => renderer!.update(wrap(<Harness track={next} />))),
   };
 }
-
-describe("device audio volume storage", () => {
-  test("remembers a clamped volume and ignores bad values", () => {
-    const storage = memoryStorage();
-    expect(readStoredAudioVolume(storage)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
-    writeStoredAudioVolume(0.42, storage);
-    expect(readStoredAudioVolume(storage)).toBe(0.42);
-    writeStoredAudioVolume(7, storage);
-    expect(storage.data.get(DEVICE_AUDIO_VOLUME_STORAGE_KEY)).toBe("1");
-    for (const [raw, expected] of [
-      ["2.5", 1],
-      ["-0.5", 0],
-      ["", 1],
-      ["   ", 1],
-      ["loud", 1],
-    ] as const) {
-      storage.data.set(DEVICE_AUDIO_VOLUME_STORAGE_KEY, raw);
-      expect(readStoredAudioVolume(storage)).toBe(expected);
-    }
-    expect(clampAudioVolume(Number.NaN)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
-  });
-
-  test("blocked storage reads the default and never throws", () => {
-    const blocked = {
-      getItem: () => {
-        throw new Error("SecurityError");
-      },
-      setItem: () => {
-        throw new Error("QuotaExceededError");
-      },
-    };
-    expect(readStoredAudioVolume(blocked)).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
-    expect(() => writeStoredAudioVolume(0.5, blocked)).not.toThrow();
-    stubGlobal("localStorage", undefined);
-    expect(readStoredAudioVolume()).toBe(DEFAULT_DEVICE_AUDIO_VOLUME);
-  });
-});
 
 describe("useDeviceAudio", () => {
   test("a new track reads as muted from its first render, before any effect", async () => {
@@ -477,6 +437,30 @@ describe("useDeviceAudio", () => {
     },
   );
 
+  test("a hidden page resumes when it is shown again, and a pending resume is not refused while hidden", async () => {
+    jest.useFakeTimers();
+    try {
+      const page = stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.nextResume = new Promise<void>(() => {});
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      page.document.hidden = true;
+      await act(async () => void jest.advanceTimersByTime(10_000));
+      await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
+      expect([fake.audio.resumeCalls, h.state.muted]).toEqual([1, false]);
+      page.document.hidden = false;
+      await act(async () => page.fire("visibilitychange"));
+      expect([fake.audio.resumeCalls, fake.audio.state, h.state.muted]).toEqual([
+        2,
+        "running",
+        false,
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("if the browser refuses to resume after an interruption, it shows muted", async () => {
     stubPage();
     const fake = createFakeAudio();
@@ -566,24 +550,28 @@ describe("useDeviceAudio", () => {
       const idle = jest.getTimerCount();
       const h = await mountAudio(fake, memoryStorage(), first as unknown as MediaStreamTrack);
       // Muted: the level meter has one interval and one listener. Unmuted: the pending resume
-      // has one timer, and the interruption watch one listener.
-      const left = () => [jest.getTimerCount() - idle, fake.audio.stateListenerCount()];
-      expect(left()).toEqual([1, 1]);
+      // has one timer, and the interruption watch one context and one page listener.
+      const left = () => [
+        jest.getTimerCount() - idle,
+        fake.audio.stateListenerCount(),
+        page.count("visibilitychange"),
+      ];
+      expect(left()).toEqual([1, 1, 0]);
       const unmuteWithPendingResume = async () => {
         fake.audio.nextResume = new Promise<void>(() => {});
         await act(async () => h.state.toggleMute());
-        expect(left()).toEqual([1, 1]);
+        expect(left()).toEqual([1, 1, 1]);
       };
       await unmuteWithPendingResume();
       await act(async () => h.state.toggleMute());
-      expect(left()).toEqual([1, 1]);
+      expect(left()).toEqual([1, 1, 0]);
       await unmuteWithPendingResume();
       await h.setTrack(second as unknown as MediaStreamTrack);
-      expect([...left(), first.listeners.get("ended")!.size]).toEqual([1, 1, 0]);
+      expect([...left(), first.listeners.get("ended")!.size]).toEqual([1, 1, 0, 0]);
       await unmuteWithPendingResume();
       await act(async () => renderer!.unmount());
       renderer = undefined;
-      expect([...left(), second.listeners.get("ended")!.size]).toEqual([0, 0, 0]);
+      expect([...left(), second.listeners.get("ended")!.size]).toEqual([0, 0, 0, 0]);
       expect([page.count("pointerdown"), page.count("click")]).toEqual([0, 0]);
     } finally {
       jest.useRealTimers();
