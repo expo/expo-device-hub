@@ -66,6 +66,8 @@ export type OpusEncoderLike = Pick<OpusEncoder, "write" | "close">;
 
 export type EmulatorAudioClock = {
   now(): number;
+  /** Wall-clock ms, as in the emulator's packet timestamps. */
+  wallNow(): number;
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
 };
@@ -93,6 +95,7 @@ export type EmulatorAudioCaptureSnapshot = {
 
 const realClock: EmulatorAudioClock = {
   now: () => performance.now(),
+  wallNow: () => Date.now(),
   setTimeout: (callback, ms) => {
     const timer = setTimeout(callback, ms);
     timer.unref?.();
@@ -190,12 +193,17 @@ export class EmulatorAudioCapture {
   #tickTimer: unknown = null;
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
-  /** After a stall: when it was seen, the PCM of the last 20 ms, and how much more can go (ms). */
-  #stall: { atMs: number; recent: { atMs: number; ms: number }[]; dropMs: number } | null = null;
+  /**
+   * After a stall: PCM that the emulator made before this wall-clock time is old. The emulator
+   * stamps each packet with the time it made it: on emulator 37, live packets came within 1 ms of
+   * their stamp, and after a 1 s block the queued ones were up to 994 ms old.
+   */
+  #stalePcmBeforeMs = Number.NEGATIVE_INFINITY;
   /** The end of the last event-loop block that was counted. */
   #blockCountedUntilMs = Number.NEGATIVE_INFINITY;
-  /** True while a late tick waits one turn of the event loop. */
-  #tickYielded = false;
+  /** Turns of the event loop that a late tick waited for, and when the last wait was due. */
+  #tickYields = 0;
+  #yieldDueAtMs = 0;
   #clockStartMs = 0;
   /** Frames encoded since the clock started: the encoded time, in frames. */
   #frames = 0;
@@ -264,8 +272,7 @@ export class EmulatorAudioCapture {
     this.#frames = 0;
     this.#lastPcmAtMs = Number.NEGATIVE_INFINITY;
     this.#idle = true;
-    this.#tickYielded = false;
-    this.#stall = null;
+    this.#tickYields = 0;
     this.#blockCountedUntilMs = Number.NEGATIVE_INFINITY;
     this.#startEncoder();
     this.#scheduleTick();
@@ -354,7 +361,7 @@ export class EmulatorAudioCapture {
           }
           // Only audio counts as delivered: an empty packet must not reset the backoff.
           if (packet.audio.length) received = true;
-          this.#receivePcm(packet.audio);
+          this.#receivePcm(packet.audio, Number(packet.timestampUs) / 1_000);
         }, signal);
         if (!signal.aborted) this.#lastError = "streamAudio ended";
       } catch (error) {
@@ -405,44 +412,25 @@ export class EmulatorAudioCapture {
     if (blockMs <= MAX_DRIFT_FRAMES * OPUS_FRAME_MS) return;
     this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
     this.#queue.clear();
-    // The last PCM before the block can be up to one frame older than the block's start.
-    this.#stall = { atMs: now, recent: [], dropMs: blockMs + OPUS_FRAME_MS };
+    this.#stalePcmBeforeMs = this.#clock.wallNow();
   }
 
-  /**
-   * True for the emulator's PCM from during a stall, up to the stall's length. The reader takes it
-   * in bursts of up to 64 KiB (about 333 ms) a turn; live PCM comes about 10 ms each 10 ms. The
-   * emulator may keep all, part or none of it. Capture drops all PCM in the first two frames' time
-   * (the rate cannot tell them apart yet), then ends the stall when at most two frames came in the
-   * last frame's time. Old PCM would keep the stream up to MAX_DRIFT_FRAMES ahead of the clock.
-   */
-  #fromStall(now: number, audioMs: number): boolean {
-    const stall = this.#stall;
-    if (!stall) return false;
-    stall.recent = stall.recent.filter((arrival) => arrival.atMs > now - OPUS_FRAME_MS);
-    stall.recent.push({ atMs: now, ms: audioMs });
-    const burstMs = stall.recent.reduce((sum, arrival) => sum + arrival.ms, 0);
-    if (stall.dropMs > 0 && (now - stall.atMs < 2 * OPUS_FRAME_MS || burstMs > 2 * OPUS_FRAME_MS)) {
-      stall.dropMs -= audioMs;
-      return true;
-    }
-    this.#stall = null;
-    return false;
-  }
-
-  #receivePcm(audio: Buffer): void {
+  #receivePcm(audio: Buffer, madeAtMs: number): void {
     // An empty packet is not sound: it must not keep capture out of its idle state.
     if (!audio.length) return;
     const abort = this.#abort;
     const now = this.#clock.now();
     this.#noteBlock(now);
-    this.#lastPcmAtMs = now;
-    this.#idle = false;
-    const frames = audio.length / OPUS_FRAME_BYTES;
-    if (this.#fromStall(now, frames * OPUS_FRAME_MS)) {
-      this.#droppedFrames += frames; // Can be a part of a frame: the snapshot counts whole ones.
+    // Old PCM, however late it comes, is dropped. It is not sound: the clock fills silence while
+    // it comes. A packet with no stamp (0) is kept.
+    if (madeAtMs && madeAtMs < this.#stalePcmBeforeMs) {
+      this.#droppedFrames += audio.length / OPUS_FRAME_BYTES; // The snapshot counts whole frames.
       return;
     }
+    // Packets come in order, so after a new one none is old, also if the host clock steps back.
+    this.#stalePcmBeforeMs = Number.NEGATIVE_INFINITY;
+    this.#lastPcmAtMs = now;
+    this.#idle = false;
     this.#queue.push(audio);
     // A listener can stop capture while it gets a packet (an encoder may deliver at once).
     while (this.#queue.bytes >= OPUS_FRAME_BYTES && this.#abort === abort) {
@@ -469,12 +457,18 @@ export class EmulatorAudioCapture {
     if (!abort) return;
     const now = Math.max(this.#clock.now(), this.#nextTickAtMs); // Bun can fire it 1 ms early.
     this.#noteBlock(now);
-    if (!this.#tickYielded && now - this.#nextTickAtMs > TICK_LATE_MS) {
-      this.#tickYielded = true;
+    // A block can also come during the wait (it is more than a frame late; less is timer lateness
+    // on a loaded host): then wait one more turn.
+    const late = this.#tickYields
+      ? now - this.#yieldDueAtMs > OPUS_FRAME_MS
+      : now - this.#nextTickAtMs > TICK_LATE_MS;
+    if (this.#tickYields < 2 && late) {
+      this.#tickYields++;
+      this.#yieldDueAtMs = this.#clock.now() + 1;
       this.#tickTimer = this.#clock.setTimeout(() => this.#tick(), 1);
       return;
     }
-    this.#tickYielded = false;
+    this.#tickYields = 0;
     let behind = this.#clockFrames(now) - this.#frames;
     if (now - this.#lastPcmAtMs >= IDLE_AFTER_MS) {
       if (!this.#idle) {

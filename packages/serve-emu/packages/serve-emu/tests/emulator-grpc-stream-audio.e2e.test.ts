@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   EmulatorGrpcClient,
-  ensureEmulatorGrpcEndpoint,
+  findEmulatorGrpcEndpoint,
   type EmulatorAudioPacket,
 } from "../src/emulator-grpc.ts";
 import {
@@ -31,9 +31,9 @@ describe.skipIf(!E2E_SERIAL)("streamAudio on a real emulator", () => {
     try {
       await prepareAudioDevice(serial, buildToneDex(workDir));
       await Bun.sleep(1_500);
-      // The authenticated endpoint that serve-emu uses for every gRPC call, not -grpc.
-      const endpoint = await ensureEmulatorGrpcEndpoint(serial, abort.signal);
-      expect(endpoint.token).toBeTruthy();
+      // The token endpoint from the discovery file. Never `adb emu grpc`: it opens one without.
+      const endpoint = findEmulatorGrpcEndpoint(serial);
+      if (!endpoint?.token) throw new Error(`emulator ${serial} has no gRPC endpoint with a token`);
       client = new EmulatorGrpcClient(endpoint);
       const packets: EmulatorAudioPacket[] = [];
       let streamError: unknown = null;
