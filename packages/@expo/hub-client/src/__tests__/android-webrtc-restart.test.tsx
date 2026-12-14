@@ -93,6 +93,7 @@ let metadata: ReturnType<typeof deferred<Response>>;
 let replacement: ReturnType<typeof deferred<Response>>;
 let authoritative: ReturnType<typeof source>;
 let offers: number;
+let answerSdp: string;
 type Timer = { callback: () => void; delay: number };
 const intervals = new Map<number, Timer>();
 const timeouts = new Map<number, Timer>();
@@ -121,6 +122,7 @@ beforeEach(() => {
   replacement = deferred<Response>();
   authoritative = source(1);
   offers = 0;
+  answerSdp = "answer";
   savedFrames = 0;
   frameVisibleAtClose = [];
   intervals.clear();
@@ -163,7 +165,7 @@ beforeEach(() => {
     }
     if (path === "/webrtc/offer") {
       offers++;
-      return Response.json({ type: "answer", sdp: "answer" });
+      return Response.json({ type: "answer", sdp: answerSdp });
     }
     return Response.json({});
   });
@@ -184,18 +186,27 @@ afterEach(async () => {
   for (const restore of restoreGlobals.splice(0).reverse()) restore();
 });
 
+let renderedAudioTracks: (MediaStreamTrack | null)[] = [];
+
 function Harness({
   device = "emulator-5554",
   enabled = true,
   token = null,
-}: { device?: string; enabled?: boolean; token?: string | null } = {}) {
+  streamMode = "webrtc",
+}: {
+  device?: string;
+  enabled?: boolean;
+  token?: string | null;
+  streamMode?: "webrtc" | "mjpeg";
+} = {}) {
   client = useAndroidDeviceClient({
     baseUrl: "http://device.test",
     device,
     enabled,
     token,
-    streamMode: "webrtc",
+    streamMode,
   });
+  renderedAudioTracks.push(client.audioTrack ?? null);
   return <DeviceScreen client={client} />;
 }
 
@@ -341,6 +352,38 @@ test("an input-only outage keeps healthy Android WebRTC video visible beyond rec
   expect(client.inputError).toBeNull();
   expect(container.querySelector('[role="status"]')).toBeNull();
   expect(Peer.instances).toHaveLength(1);
+});
+
+test("Android device audio never reaches a render that has left the WebRTC transport", async () => {
+  answerSdp = [
+    "v=0",
+    "m=video 9 UDP/TLS/RTP/SAVPF 102",
+    "a=ssrc:1111 cname:v",
+    "a=sendonly",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+    "a=ssrc:2222 cname:a",
+    "a=sendonly",
+    "",
+  ].join("\r\n");
+  await mount();
+  const audio = {
+    kind: "audio",
+    muted: false,
+    readyState: "live",
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  await act(async () =>
+    Peer.instances[0].ontrack?.({ streams: [new browser.MediaStream()], track: audio }),
+  );
+  expect(client.audioTrack).toBe(audio as unknown as MediaStreamTrack);
+
+  renderedAudioTracks = [];
+  await act(async () => root.render(<Harness streamMode="mjpeg" />));
+  // The first render after the switch must already drop the track, before the
+  // WebRTC hook clears its own state in an effect.
+  expect(renderedAudioTracks.length).toBeGreaterThan(0);
+  expect(renderedAudioTracks.every((track) => track === null)).toBe(true);
 });
 
 test("a peer failure still hides interrupted Android video after reconnect grace", async () => {
