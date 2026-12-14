@@ -74,9 +74,14 @@ class FakeAudioContext extends EventTarget {
       return Promise.reject(Object.assign(new Error(), { name: "NotAllowedError" }));
     if (resumeMode === "stay-suspended") return Promise.resolve();
     if (resumeMode === "hang") return new Promise<void>(() => {});
-    this.state = "running";
-    this.dispatchEvent(new Event("statechange"));
-    return Promise.resolve();
+    // Like a browser: in a later task, set running, resolve, then fire statechange.
+    return new Promise<void>((resolve) =>
+      setTimeout(() => {
+        this.state = "running";
+        resolve();
+        this.dispatchEvent(new Event("statechange"));
+      }),
+    );
   }
   close() {
     this.closeCalls += 1;
@@ -276,15 +281,16 @@ test("reverts to muted when resume rejects or resolves non-running, and resets m
 
 test("after an interruption while unmuted, resumes without a click; shows muted only if refused; replaces a closed AudioContext", async () => {
   await renderSim(makeAudioStream());
-  await act(async () => qBtn()!.click());
+  // Lets the click's resume() settle, as it would before the next real event.
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  await click();
   const ctx = audioContexts[0]!;
   const interrupt = async (c: FakeAudioContext, state: string, mode: typeof resumeMode) => {
     resumeMode = mode;
     await act(async () => {
       c.state = state as AudioContextState;
       c.dispatchEvent(new Event("statechange"));
-      await Promise.resolve();
-      await Promise.resolve();
+      await Bun.sleep(1);
     });
   };
   await interrupt(ctx, "interrupted", "ok");
@@ -310,7 +316,7 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
     await interrupt(ctx, "suspended", mode);
     expect([pressed(), connected(ctx)], mode).toEqual(["false", false]);
     resumeMode = "ok";
-    await act(async () => qBtn()!.click());
+    await click();
     expect(pressed()).toBe("true");
   }
   await interrupt(ctx, "closed", "ok");
@@ -322,11 +328,11 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
     true,
   ]);
   // Closed while muted: replaced without resume(), so the next click can still play.
-  await act(async () => qBtn()!.click());
+  await click();
   await interrupt(next, "closed", "ok");
   const third = audioContexts.at(-1)!;
   expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([3, 0, "false"]);
-  await act(async () => qBtn()!.click());
+  await click();
   expect([third.resumeCalls, pressed(), connected(third)]).toEqual([1, "true", true]);
 });
 
