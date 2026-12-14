@@ -124,7 +124,7 @@ final class SimulatorTap {
     if let rate = readValue(aggregateID, kAudioDevicePropertyNominalSampleRate, Float64(0)), rate != format.sampleRate {
       throw TapError(message: "the aggregate device runs at \(rate) Hz, but the tap at \(format.sampleRate) Hz")
     }
-    emit(.processes(processes.map(\.name).sorted()))
+    post(.processes(processes.map(\.name).sorted()))
   }
 
   /// Starts the IOProc. `onAudio` runs on the HAL's real-time thread: it must not block.
@@ -155,7 +155,7 @@ final class SimulatorTap {
         let channels = Int(max(buffers[0].mNumberChannels, 1))
         if channels > maxChannels {
           simaudio_store_relaxed(state + 1, 1)
-        } else if let data = buffers[0].mData {
+        } else if let data = buffers[0].mData, Int(buffers[0].mDataByteSize) >= bytes * channels {
           let frames = Int(buffers[0].mDataByteSize) / (bytes * channels)
           // Only the newest frames fit; the ring keeps no more than this anyway.
           let skip = max(0, frames - maxFrames)
@@ -163,13 +163,13 @@ final class SimulatorTap {
           ring.write(interleaved: all, frames: frames - skip, channels: channels)
           simaudio_store_relaxed(state, now)
         }
-      } else if buffers[0].mNumberChannels > 1 {
+      } else if buffers[0].mNumberChannels > 1 || (count >= 2 && buffers[1].mNumberChannels > 1) {
         // Interleaved data where the format says one buffer per channel.
         simaudio_store_relaxed(state + 1, 1)
       } else if let leftData = buffers[0].mData {
         // One buffer per channel; a single buffer is mono.
         let rightBuffer = count >= 2 ? buffers[1] : buffers[0]
-        if let rightData = rightBuffer.mData {
+        if let rightData = rightBuffer.mData, Int(min(buffers[0].mDataByteSize, rightBuffer.mDataByteSize)) >= bytes {
           let frames = Int(min(buffers[0].mDataByteSize, rightBuffer.mDataByteSize)) / bytes
           let skip = max(0, frames - maxFrames)
           format.convert(UnsafeRawPointer(leftData) + skip * bytes, count: frames - skip, into: all)
@@ -214,7 +214,7 @@ final class SimulatorTap {
       onFailure(.failure, .tapFailed, "the tap's buffers do not match its format (\(format?.channels ?? 0) channels, interleaved \(format?.interleaved ?? false))")
       return
     }
-    // Calls without buffers or data also count: they would end as a false permission-required.
+    // Calls without buffers, data, or frames also count: they would end as a false permission-required.
     let since = max(simaudio_load_relaxed(ioState), simaudio_load_relaxed(ioState + 2))
     if since > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > since + SimulatorTap.stoppedNanoseconds {
       onFailure(.failure, .tapFailed, "the tap gave no audio for 2 s")
@@ -230,6 +230,10 @@ final class SimulatorTap {
         "the tap's format changed from \(sampleRate) Hz to \(read.mSampleRate) Hz, \(read.mBitsPerChannel)-bit")
       return
     }
+    if let rate = readValue(aggregateID, kAudioDevicePropertyNominalSampleRate, Float64(0)), rate != sampleRate {
+      onFailure(.failure, .tapFailed, "the aggregate device's rate changed from \(sampleRate) Hz to \(rate) Hz")
+      return
+    }
     let processes = simulatorProcesses()
     let ids = processes.map(\.id)
     guard Set(ids) != Set(tapped) else { return }
@@ -242,7 +246,7 @@ final class SimulatorTap {
     // On failure keep the old list, so the next refresh tries again.
     guard status == noErr else { return }
     tapped = ids
-    emit(.processes(processes.map(\.name).sorted()))
+    post(.processes(processes.map(\.name).sorted()))
   }
 
   /// Stops the IOProc and destroys the aggregate device and the tap. Call on `queue`.

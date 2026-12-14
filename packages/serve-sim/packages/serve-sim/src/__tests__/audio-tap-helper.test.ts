@@ -135,7 +135,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     };
     // A usage error exits in milliseconds, so a helper still alive after 1 s waits in poll().
     await Bun.sleep(1_000);
-    expect(proc.exitCode).toBeNull();
+    const exitedEarly = proc.exitCode; // Checked after cleanup, so a failure leaks nothing.
     readAll();
     const result = await Promise.race([proc.exited, Bun.sleep(4_000).then(() => "hung")]);
     readAll();
@@ -143,6 +143,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     for (const fd of [filler, reader]) closeSync(fd);
     unlinkSync(fifo);
     rmdirSync(dir);
+    expect(exitedEarly).toBeNull();
     expect(result).toBe(2);
     expect(text).toContain('"code":"usage"');
   }, 10_000);

@@ -86,7 +86,8 @@ function terminateFixture(udid: string): void {
 /** The left channel of the last `seconds` of audio. */
 function lastSeconds(run: AudioTapRun, seconds: number): Float32Array {
   const audio = run.audio();
-  return leftChannel(audio.subarray(Math.max(0, audio.length - seconds * BYTES_PER_SECOND)));
+  const end = audio.length - (audio.length % 8); // Start on a frame, even mid-read.
+  return leftChannel(audio.subarray(Math.max(0, end - seconds * BYTES_PER_SECOND), end));
 }
 
 async function startTap(udid: string, processName: string): Promise<AudioTapRun> {
@@ -114,7 +115,9 @@ describe.skipIf(!OPTED_IN || first === null || !artifacts)(
     }, 300_000);
 
     afterEach(async () => {
-      for (const run of runs.splice(0)) expect(await run.stop()).toBe(0);
+      // Stop every run before an assertion can fail, so none outlives the test.
+      const codes = await Promise.all(runs.splice(0).map((run) => run.stop()));
+      expect(codes).toEqual(codes.map(() => 0));
     });
 
     afterAll(() => {
