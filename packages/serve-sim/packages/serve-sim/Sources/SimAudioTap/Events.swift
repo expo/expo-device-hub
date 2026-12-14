@@ -64,6 +64,8 @@ func emit(_ event: Event) {
   defer { stderrLock.unlock() }
   _ = bytes.withUnsafeBytes { writeAll(2, $0) }
 }
+private let eventQueue = DispatchQueue(label: "serve-sim-audio-tap.events")  // Non-fatal events, in order.
+func post(_ event: Event) { eventQueue.async { emit(event) } }  // A full stderr blocks no caller.
 
 /// Writes all of `bytes`. A non-blocking fd that is full waits in poll(). False when the reader is gone.
 func writeAll(_ fd: Int32, _ bytes: UnsafeRawBufferPointer) -> Bool {
@@ -106,9 +108,7 @@ func armExitTimer(_ code: ExitCode) {
 /// or where nothing needs it: the tap and aggregate device are private to this process.
 /// If another exit is already under way, this thread waits for it instead.
 func fail(_ exitCode: ExitCode, _ code: ErrorCode, _ message: String) -> Never {
-  guard claimExit() else {
-    while true { pause() }
-  }
+  guard claimExit() else { while true { pause() } }
   armExitTimer(exitCode)
   emit(.error(code, message))
   _exit(exitCode.rawValue)
