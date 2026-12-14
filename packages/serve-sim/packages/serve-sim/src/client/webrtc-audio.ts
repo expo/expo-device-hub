@@ -143,10 +143,8 @@ export function hasActiveAudioSyncSource(
   for (const receiver of receivers) {
     if (receiver.track?.kind !== "audio") continue;
     for (const source of receiver.getSynchronizationSources?.() ?? []) {
-      if (
-        typeof source.audioLevel !== "number" ||
-        source.audioLevel < AUDIO_ACTIVITY_RMS_THRESHOLD
-      ) {
+      // Written as !(>=) so NaN never counts as sound.
+      if (!((source.audioLevel ?? Number.NaN) >= AUDIO_ACTIVITY_RMS_THRESHOLD)) {
         continue;
       }
       if (typeof source.timestamp === "number") {
