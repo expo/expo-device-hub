@@ -359,9 +359,10 @@ export function useDeviceAudio(
     if (pipeline.webAudio && pipeline.sink) ignoreErrors(() => pipeline.sink?.play?.());
     return () => {
       liveTrack.removeEventListener("ended", onEnded);
-      clearTimeout(resumeTimerRef.current);
-      setSessionHeld(false);
+      // A click on a newer track may already own the pipeline, its resume timer and the session.
       if (pipelineRef.current?.track === liveTrack) {
+        clearTimeout(resumeTimerRef.current);
+        setSessionHeld(false);
         teardownPipeline(pipelineRef.current);
         pipelineRef.current = null;
       }
