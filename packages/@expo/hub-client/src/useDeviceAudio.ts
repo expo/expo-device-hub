@@ -27,7 +27,11 @@ export interface DeviceAudioState {
   muted: boolean;
   /** 0 to 1. Remembered for this browser. */
   volume: number;
-  /** While muted: the device is playing sound. Always false while unmuted. */
+  /**
+   * While muted: the device is playing sound. Always false while unmuted. It needs a running
+   * `AudioContext`, so it stays false until the first click, tap or key press on the page
+   * when the browser keeps a new context suspended.
+   */
   playingSound: boolean;
   /** Call only from a viewer's click or key press: unmuting starts playback in that gesture. */
   toggleMute: () => void;

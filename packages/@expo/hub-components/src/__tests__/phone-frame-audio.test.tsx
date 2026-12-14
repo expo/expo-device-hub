@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { DeviceScreen, type DeviceClient } from "@expo/hub-client";
+import { DeviceScreen, type AgentInteraction, type DeviceClient } from "@expo/hub-client";
 import { type DeviceModelScreenProps } from "@expo/hub-client/models";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
+import { AgentDeviceOverlay } from "../dashboard/AgentDeviceOverlay";
 import { PhoneFrame } from "../dashboard/PhoneFrame";
 import { layer } from "../theme/tokens";
 import { type Device } from "../dashboard/data";
@@ -28,6 +29,8 @@ function stubPage(innerWidth: number) {
     addEventListener() {},
     removeEventListener() {},
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
   });
   stubGlobal("document", {
     hidden: false,
@@ -68,9 +71,10 @@ const byId = (id: string) => renderer!.root.findAllByProps({ "data-testid": id }
 const controlsInsideScreen = () =>
   byId("device-screen-clip")[0]!.findAllByProps({ "data-testid": "device-audio-controls" });
 
-function render(nextClient: DeviceClient, mode: "2d" | "3d") {
+function render(nextClient: DeviceClient, mode: "2d" | "3d", agentInteraction?: AgentInteraction) {
   const element = (
     <PhoneFrame
+      agentInteraction={agentInteraction}
       device={device}
       client={nextClient}
       DeviceScreen={DeviceScreen}
@@ -111,6 +115,35 @@ test("PhoneFrame puts the control in the screen corner on a phone-sized page", a
   expect(controls.props["data-audio-placement"]).toBe("overlay");
   // AudioControls cannot import `layer`, so it copies the value: keep it above the screen.
   expect(controls.props.style.zIndex).toBeGreaterThan(layer.screenOverlay);
+});
+
+test("hovering the audio pill below the frame shows no agent takeover overlay", async () => {
+  stubPage(1280);
+  // The agent finger animation runs while an interaction is active.
+  stubGlobal("requestAnimationFrame", () => 0);
+  stubGlobal("cancelAnimationFrame", () => {});
+  const interaction: AgentInteraction = {
+    id: "agent-1",
+    deviceId: device.id,
+    timestamp: new Date().toISOString(),
+    segments: [{ startMs: 0, frames: [{ atMs: 0, points: [{ x: 0.5, y: 0.5 }] }] }],
+  };
+  await render(client, "2d", interaction);
+  const frame = byId("device-screen-frame")[0]!;
+  const overlayVisible = () => renderer!.root.findByType(AgentDeviceOverlay).props.visible;
+  const over = (insidePill: boolean) =>
+    act(async () =>
+      frame.props.onPointerOver({
+        pointerType: "mouse",
+        target: { closest: (selector: string) => (insidePill ? { selector } : null) },
+      }),
+    );
+  await over(true);
+  expect(overlayVisible()).toBe(false);
+  await over(false);
+  expect(overlayVisible()).toBe(true);
+  await over(true);
+  expect(overlayVisible()).toBe(false);
 });
 
 test("PhoneFrame shows no control for MJPEG, H.264, or an idle client", async () => {
