@@ -135,7 +135,7 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
 Each layer adds unit tests and at least one end-to-end test:
 
 - **iOS tap helper.** A real simulator plays a tone, and the helper captures that frequency. A second simulator's tone is not captured. These tests need the macOS permission, so they run locally and are skipped on CI with a stated reason until an approved launcher is in the CI image.
-- **iOS and Android audio tracks.** A real server, and a node-datachannel test peer that receives the Opus RTP. ffmpeg decodes it, and the test checks the frequency. iOS uses the tone source, so it runs on CI.
+- **iOS and Android audio tracks.** A real server and a test WebRTC peer that receives the Opus RTP, decodes it, and checks the tone frequency, and that video still arrives. serve-emu uses a node-datachannel peer and decodes with ffmpeg [observed: PR #758]. serve-sim uses a werift peer, decodes with AudioToolbox, and feeds a fake helper that speaks the helper contract, so it runs on CI without the macOS permission [observed: PR #756, PR #757].
 - **Browser controls.** Component tests cover muted start, the volume slider, unmute from a click, the hidden control without WebRTC, and the negotiation with servers that do not send audio. Each PR documents a manual test in Chrome, Safari, and Firefox.
 
 ## Out of scope
