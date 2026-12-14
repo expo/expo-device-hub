@@ -249,6 +249,7 @@ test.each([
   "--enable",
   "--disable",
   "--allow-any-host-when-insecure",
+  "--no-audio-output",
 ])("rejects --adopt with %s before executing its normal operation", async (flag) => {
   await fixture(async ({ cli, bodies }) => {
     const needsValue = [
