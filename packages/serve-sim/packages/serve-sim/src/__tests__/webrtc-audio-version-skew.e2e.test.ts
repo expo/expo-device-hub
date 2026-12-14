@@ -144,6 +144,7 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       source: buildSkewAnswerInterceptor(mode),
     });
     try {
+      await cdp.evaluate<void>("delete window.__AUDIO_MODE__"); // a retry's old page must not match
       await cdp.send("Page.navigate", { url: `${baseUrl}/?device=${encodeURIComponent(udid!)}` });
       const videoReady = await pollUntil(
         () =>
@@ -191,6 +192,7 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       const audioIdx = accepted!.offerSdp.indexOf("m=audio ");
       expect(videoIdx).toBeGreaterThan(-1);
       expect(audioIdx).toBeGreaterThan(videoIdx);
+      expect(accepted!.offerSdp.slice(audioIdx).split("\nm=")[0]).toContain("a=recvonly");
       if (mode !== "passthrough") {
         expect(sdpAnswerAcceptsAudio(accepted!.answerSdp)).toBe(false);
         expect(state.hasAudioControls).toBe(false);
