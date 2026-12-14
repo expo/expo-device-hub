@@ -5,9 +5,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// A send-only audio device for libwebrtc that never opens a host audio device.
 ///
-/// libwebrtc records from this device only when serve-sim pushes PCM to it. It has
-/// no Core Audio, AVAudioEngine, or AVCaptureDevice code, so it cannot open the
-/// Mac's microphone or speakers and cannot cause a macOS microphone prompt.
+/// libwebrtc records from this device only when serve-sim pushes PCM to it. It makes
+/// no Core Audio, AVAudioEngine, or AVCaptureDevice calls (it uses only Core Audio
+/// types), so it cannot open the Mac's microphone or speakers and cannot cause a
+/// macOS microphone prompt.
 /// Playout requests succeed and do nothing: nothing ever reads the playout data.
 @interface SSPushAudioDevice : NSObject
 
