@@ -340,6 +340,11 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
   expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([3, 0, "false"]);
   await click();
   expect([third.resumeCalls, pressed(), connected(third)]).toEqual([1, "true", true]);
+  // Closed with an ended track: released and muted, so a later track never plays unasked.
+  const sink = audioElements.at(-1)!;
+  (sink.srcObject as unknown as FakeMediaStream).getAudioTracks()[0]!.readyState = "ended";
+  await interrupt(third, "closed", "ok");
+  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([3, "false", null]);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {

@@ -62,12 +62,8 @@ export class DeviceAudioController {
     }
     this.stopAnalyserPoll();
     this.setActivity(false);
-    if (this.audioContext.state === "closed") {
-      // Replaces the closed context; setTrack() resumes the new one only if unmuted.
-      const track = this.currentTrack;
-      this.currentTrack = null;
-      return this.setTrack(track);
-    }
+    // Replaces the closed context; setTrack() resumes the new one only if unmuted.
+    if (this.audioContext.state === "closed") return this.setTrack(this.currentTrack, true);
     // @ref LLP 0032#browser-playback — after an interruption, resume without a click; mute only if refused
     if (!this.muted && !this.resuming) this.playWebAudio();
   };
@@ -78,10 +74,11 @@ export class DeviceAudioController {
     this.onActivityChange = options.onActivityChange;
   }
 
-  setTrack(track: MediaStreamTrack | null): void {
+  /** `rebuild` replaces the pipeline even for the same track (a closed AudioContext). */
+  setTrack(track: MediaStreamTrack | null, rebuild = false): void {
     if (this.disposed) return;
     const liveTrack = track && track.readyState !== "ended" ? track : null;
-    if (liveTrack === this.currentTrack) return;
+    if (liveTrack === this.currentTrack && !rebuild) return;
 
     this.teardownTrackResources();
     // A pending resume() or play() belongs to the old pipeline; its result must not touch this one.
