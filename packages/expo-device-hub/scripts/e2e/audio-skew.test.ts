@@ -33,7 +33,7 @@ describe("audio skew E2E checks", () => {
       [{ connectionState: "failed" }, "connect"],
       [{ framesDecoded: 0 }, "decode"],
       [{ videoMuted: false }, "muted"],
-      [{ answerAcceptsAudio: true }, "must not send audio"],
+      [{ answerAcceptsAudio: true }, "this server sends audio"],
       [{ audioTrackShown: true }, "no device audio track"],
       [{ errors: ["boom"] }, "boom"],
     ];
