@@ -194,11 +194,11 @@ export class EmulatorAudioCapture {
   #encoderRestartTimer: unknown = null;
   #nextTickAtMs = 0;
   /**
-   * After a stall: PCM that the emulator made before this wall-clock time is old. The emulator
-   * stamps each packet with the time it made it: on emulator 37, live packets came within 1 ms of
-   * their stamp, and after a 1 s block the queued ones were up to 994 ms old.
+   * When capture last saw a stall. PCM that the emulator made before it is old. The emulator stamps
+   * each packet with the wall-clock time when it made it: on emulator 37, live packets came within
+   * 1 ms of their stamp, and after a 1 s block the queued ones were up to 994 ms old.
    */
-  #stalePcmBeforeMs = Number.NEGATIVE_INFINITY;
+  #stallSeenAtMs = Number.NEGATIVE_INFINITY;
   /** The end of the last event-loop block that was counted. */
   #blockCountedUntilMs = Number.NEGATIVE_INFINITY;
   /** Turns of the event loop that a late tick waited for, and when the last wait was due. */
@@ -274,6 +274,7 @@ export class EmulatorAudioCapture {
     this.#idle = true;
     this.#tickYields = 0;
     this.#blockCountedUntilMs = Number.NEGATIVE_INFINITY;
+    this.#stallSeenAtMs = Number.NEGATIVE_INFINITY;
     this.#startEncoder();
     this.#scheduleTick();
     void this.#readLoop(abort.signal);
@@ -371,8 +372,8 @@ export class EmulatorAudioCapture {
       if (signal.aborted) break;
       this.#streamRestarts++;
       // A call with audio, or one open longer than the longest wait (silent), was healthy.
-      attempt = received || this.#clock.now() - openedAt >= RETRY_MAX_MS ? 0 : attempt + 1;
-      const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.max(0, attempt - 1));
+      attempt = received || this.#clock.now() - openedAt >= RETRY_MAX_MS ? 1 : attempt + 1;
+      const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (attempt - 1));
       await new Promise<void>((resolve) => {
         const timer = this.#clock.setTimeout(done, delay);
         function done() {
@@ -401,18 +402,22 @@ export class EmulatorAudioCapture {
    * skips the lost time instead of catching up, and drops the emulator's sound from during it.
    */
   #noteBlock(now: number): void {
-    const blockStart = Math.max(this.#nextTickAtMs, this.#blockCountedUntilMs);
-    const blockMs = now - blockStart;
-    if (blockMs < BLOCK_MS) return;
-    this.#blockCountedUntilMs = now;
+    // A block counts from when the waiting timer was due, so timer lateness in each of the tick's
+    // waits does not add up to a block. A stall counts from the tick's time, also across its waits.
+    const dueAt = this.#tickYields ? this.#yieldDueAtMs : this.#nextTickAtMs;
+    const blockStart = Math.max(dueAt, this.#blockCountedUntilMs);
     const blockedSince = this.#encoderBlockedSinceMs;
-    if (blockedSince !== null) {
-      this.#encoderBlockedSinceMs = blockedSince + now - Math.max(blockStart, blockedSince);
+    if (now - blockStart >= BLOCK_MS) {
+      this.#blockCountedUntilMs = now;
+      if (blockedSince !== null) {
+        this.#encoderBlockedSinceMs = blockedSince + now - Math.max(blockStart, blockedSince);
+      }
     }
-    if (blockMs <= MAX_DRIFT_FRAMES * OPUS_FRAME_MS) return;
+    const stallMs = now - Math.max(this.#nextTickAtMs, this.#stallSeenAtMs);
+    if (stallMs <= MAX_DRIFT_FRAMES * OPUS_FRAME_MS) return;
+    this.#stallSeenAtMs = now;
     this.#clockStartMs = now - (this.#frames + 1) * OPUS_FRAME_MS;
     this.#queue.clear();
-    this.#stalePcmBeforeMs = this.#clock.wallNow();
   }
 
   #receivePcm(audio: Buffer, madeAtMs: number): void {
@@ -422,13 +427,12 @@ export class EmulatorAudioCapture {
     const now = this.#clock.now();
     this.#noteBlock(now);
     // Old PCM, however late it comes, is dropped. It is not sound: the clock fills silence while
-    // it comes. A packet with no stamp (0) is kept.
-    if (madeAtMs && madeAtMs < this.#stalePcmBeforeMs) {
+    // it comes. A packet with no stamp (0) is kept. Its age is on the wall clock and the time since
+    // the stall on the monotonic one, so a step of the wall clock cannot drop live PCM.
+    if (madeAtMs && this.#clock.wallNow() - madeAtMs > now - this.#stallSeenAtMs) {
       this.#droppedFrames += audio.length / OPUS_FRAME_BYTES; // The snapshot counts whole frames.
       return;
     }
-    // Packets come in order, so after a new one none is old, also if the host clock steps back.
-    this.#stalePcmBeforeMs = Number.NEGATIVE_INFINITY;
     this.#lastPcmAtMs = now;
     this.#idle = false;
     this.#queue.push(audio);

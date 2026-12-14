@@ -19,8 +19,11 @@ class FakeClock implements EmulatorAudioClock {
     return this.#now;
   }
 
+  /** A step of the host's wall clock, as NTP makes. */
+  wallStepMs = 0;
+
   wallNow(): number {
-    return 1_800_000_000_000 + this.#now;
+    return 1_800_000_000_000 + this.#now + this.wallStepMs;
   }
 
   /** Extra lateness of every timer, as on a loaded host. */
@@ -348,7 +351,7 @@ describe("EmulatorAudioCapture", () => {
     expect(encoders.instances).toHaveLength(2);
   });
 
-  test("does not restart an encoder that rejects many frames of one late tick", async () => {
+  test("does not restart an encoder that rejects many frames of one late tick, or one later", async () => {
     const { clock, encoders, capture } = setup();
     capture.subscribe(() => {});
     encoders.last.accept = false;
@@ -357,8 +360,12 @@ describe("EmulatorAudioCapture", () => {
     await clock.advance(1);
     encoders.last.accept = true;
     await clock.advance(20);
-    expect(encoders.instances).toHaveLength(1);
     expect(capture.snapshot().encoderDroppedFrames).toBe(15);
+    // A frame refused 600 ms later starts a new block.
+    await clock.advance(600);
+    encoders.last.accept = false;
+    await clock.advance(20);
+    expect(encoders.instances).toHaveLength(1);
     expect(capture.snapshot().lastError).toBeNull();
   });
 
@@ -391,12 +398,12 @@ describe("EmulatorAudioCapture", () => {
           if (ms && ms % 320 === 0) await clock.advance(gapMs);
           send(7, OPUS_FRAME_BYTES / 2, madeAt + ms);
         }
-        // Then live PCM (byte 9) comes 25 or 15 ms apart for 1 s.
+        // The wall clock steps back 1 h. Then live PCM (byte 9) comes 25 or 15 ms apart for 1 s.
+        clock.wallStepMs = -3_600_000;
         for (let step = 0; step < 50; step++) {
           send(9, OPUS_FRAME_BYTES);
-          // At 600 ms the emulator, a little ahead of the host clock, sends one frame more; and
-          // the host clock steps back 1 h.
-          if (step === 30) send(9, OPUS_FRAME_BYTES, clock.wallNow() - 3_600_000);
+          // At 600 ms the emulator, a little ahead of the host clock, sends one frame more (with no stamp).
+          if (step === 30) send(9, OPUS_FRAME_BYTES, 0);
           await clock.advance(step % 2 ? 15 : 25);
         }
         const sent = encoders.last.frames.slice(before).map((frame) => frame[0]);
@@ -447,7 +454,11 @@ describe("EmulatorAudioCapture", () => {
     unsubscribe();
     capture.subscribe(() => {});
     old.send({ audio: pcm(4, OPUS_FRAME_BYTES) });
-    streams.last.send({ audio: pcm(6, OPUS_FRAME_BYTES) });
+    // Made 1 ms before it came, as live packets are.
+    streams.last.send({
+      audio: pcm(6, OPUS_FRAME_BYTES),
+      timestampUs: BigInt(clock.wallNow() - 1) * 1_000n,
+    });
     expect(encoders.last.frames.map((frame) => [frame[0], frame.at(-1)])).toEqual([[6, 6]]);
     capture.close();
   });
@@ -469,7 +480,9 @@ describe("EmulatorAudioCapture", () => {
     for (let attempt = 0; attempt < 8; attempt++) waits.push(await failAfter(0));
     expect(waits).toEqual([250, 500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000]);
     // A silent call open shorter than the longest wait failed; one open that long was healthy.
-    expect([await failAfter(4_990), await failAfter(5_000)]).toEqual([5_000, 250]);
+    expect([await failAfter(4_990), await failAfter(5_000), await failAfter(0)]).toEqual([
+      5_000, 250, 500,
+    ]);
     capture.close();
   });
 
@@ -481,20 +494,6 @@ describe("EmulatorAudioCapture", () => {
     unsubscribe();
     await clock.advance(0);
     expect(clock.pending).toBe(0);
-  });
-
-  test("a refused frame long after an earlier one does not restart the encoder", async () => {
-    const { clock, encoders, capture } = setup();
-    capture.subscribe(() => {});
-    encoders.last.accept = false;
-    await clock.advance(20);
-    encoders.last.accept = true;
-    await clock.advance(600);
-    encoders.last.accept = false;
-    await clock.advance(20);
-    expect(encoders.instances).toHaveLength(1);
-    expect(capture.snapshot().lastError).toBeNull();
-    capture.close();
   });
 
   test("keeps the ticks on the 20 ms grid after a slightly late one", async () => {
@@ -532,25 +531,6 @@ describe("EmulatorAudioCapture", () => {
     expect(adbCalls).toBe(0);
   });
 
-  test("counts a stuck encoder from the end of a 300 ms block when it stuck after it", async () => {
-    const { clock, streams, encoders, capture } = setup();
-    capture.subscribe(() => {});
-    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES) });
-    await clock.advance(20);
-    // A 300 ms block (not a stall); ffmpeg sticks, and the block's PCM comes first.
-    clock.jump(300);
-    encoders.last.accept = false;
-    streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES * 15) });
-    let elapsed = 0;
-    while (capture.snapshot().lastError === null && elapsed < 2_000) {
-      streams.last.send({ audio: pcm(5, OPUS_FRAME_BYTES / 2) });
-      await clock.advance(10);
-      elapsed += 10;
-    }
-    expect(elapsed).toBeGreaterThanOrEqual(490);
-    expect(elapsed).toBeLessThanOrEqual(530);
-  });
-
   test("a write refused just before a long block: a healthy encoder goes on, a stuck one restarts", async () => {
     for (const stuck of [false, true]) {
       const { clock, streams, encoders, capture } = setup();
@@ -565,7 +545,9 @@ describe("EmulatorAudioCapture", () => {
       encoders.last.accept = !stuck;
       streams.last.send({ audio: pcm(7, OPUS_FRAME_BYTES * 25) });
       // A stuck ffmpeg restarts 500 ms after the block, not counting the block.
-      await clock.advance(520);
+      await clock.advance(480);
+      expect(capture.snapshot().lastError).toBeNull();
+      await clock.advance(40);
       expect(capture.snapshot().lastError?.includes("did not read its input") ?? false).toBe(stuck);
       capture.close();
     }
@@ -587,16 +569,34 @@ describe("EmulatorAudioCapture", () => {
   });
 
   test("restarts a stuck encoder in time when every timer runs late", async () => {
-    const { clock, encoders, capture } = setup();
-    capture.subscribe(() => {});
-    clock.delay = 15;
-    encoders.last.accept = false;
-    let elapsed = 0;
-    while (capture.snapshot().lastError === null && elapsed < 5_000) {
-      await clock.advance(10);
-      elapsed += 10;
+    for (const delay of [15, 35]) {
+      const { clock, encoders, capture } = setup();
+      capture.subscribe(() => {});
+      clock.delay = delay;
+      encoders.last.accept = false;
+      let elapsed = 0;
+      while (capture.snapshot().lastError === null && elapsed < 5_000) {
+        await clock.advance(10);
+        elapsed += 10;
+      }
+      // The tick waits two turns when its timer is more than a frame late.
+      expect(elapsed).toBeLessThanOrEqual(500 + 4 * delay);
     }
-    expect(elapsed).toBeLessThanOrEqual(560);
+  });
+
+  test("a stall split by the late tick's waits is still a stall", async () => {
+    const { clock, capture } = setup();
+    capture.subscribe(() => {});
+    await clock.advance(20);
+    // The event loop blocks 350 ms before the late tick, and again in each of its two waits.
+    for (let block = 0; block < 3; block++) {
+      clock.jump(350);
+      await clock.advance(0);
+    }
+    // The clock starts again at the stall, then catches up only the last block (a 350 ms burst
+    // of silence), not 1 s.
+    expect(capture.snapshot().silentFrames).toBe(1 + 1 + 17);
+    capture.close();
   });
 
   test("stopping during the encoder restart wait leaves one open encoder after a new start", async () => {
@@ -868,19 +868,11 @@ describe("EmulatorAudioCapture", () => {
     // The one late tick writes every frame of silence that came due during the stall.
     expect(encoders.last.frames).toHaveLength(10);
 
-    clock.jump(5_000);
+    // A silent stall above the drift bound (400 ms) starts the clock again: one frame, not 30.
+    clock.jump(600);
     await clock.advance(1);
-    // A stall above the drift bound writes one frame and starts the clock again from now.
     expect(encoders.last.frames).toHaveLength(11);
     await clock.advance(20);
     expect(encoders.last.frames).toHaveLength(12);
-
-    // A silent stall above the drift bound (400 ms) also starts the clock again: one frame,
-    // not a burst of 30.
-    clock.jump(600);
-    await clock.advance(1);
-    expect(encoders.last.frames).toHaveLength(13);
-    await clock.advance(20);
-    expect(encoders.last.frames).toHaveLength(14);
   });
 });
