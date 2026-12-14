@@ -68,8 +68,4 @@ export { useMobileViewport } from "./useMobileViewport";
 
 export { usePlaybackRecovery } from "./usePlaybackRecovery";
 
-export {
-  type DeviceAudioState,
-  useDeviceAudio,
-  type UseDeviceAudioOptions,
-} from "./useDeviceAudio";
+export { type DeviceAudioState, useDeviceAudio } from "./useDeviceAudio";
