@@ -38,6 +38,8 @@ export class DeviceAudioController {
   private disposed = false;
   private resuming = false;
   private gestureAttempt = 0;
+  private rebuildOnUnmute = false;
+  private replacedNotRun = false;
 
   private currentTrack: MediaStreamTrack | null = null;
   private sink: HTMLAudioElement | null = null;
@@ -56,14 +58,24 @@ export class DeviceAudioController {
   private readonly onContextStateChange = () => {
     if (this.disposed || !this.audioContext) return;
     if (this.audioContext.state === "running") {
-      this.resuming = false;
+      this.resuming = this.replacedNotRun = false;
       if (this.muted) this.startAnalyserPoll();
       return;
     }
     this.stopAnalyserPoll();
     this.setActivity(false);
-    // `rebuild` replaces the closed context even for the same track; resumes only if unmuted.
-    if (this.audioContext.state === "closed") return this.setTrack(this.currentTrack, true);
+    if (this.audioContext.state === "closed") {
+      // Unmuted: one replacement, resumed. Muted, or closed again before it ran: release it,
+      // and the next click builds a new one.
+      if (!this.muted && !this.replacedNotRun) {
+        this.replacedNotRun = true;
+        return this.setTrack(this.currentTrack, true);
+      }
+      this.teardownWebAudioNodes();
+      this.closeAudioContext();
+      this.rebuildOnUnmute = true;
+      return this.mute();
+    }
     // @ref LLP 0032#browser-playback — after an interruption, resume without a click; mute only if refused
     if (!this.muted && !this.resuming) this.playWebAudio();
   };
@@ -79,6 +91,7 @@ export class DeviceAudioController {
     const liveTrack = track && track.readyState !== "ended" ? track : null;
     if (liveTrack === this.currentTrack && !rebuild) return;
 
+    this.rebuildOnUnmute = false;
     this.teardownTrackResources();
     // A pending resume() or play() belongs to the old pipeline; its result must not touch this one.
     ++this.gestureAttempt;
@@ -141,6 +154,7 @@ export class DeviceAudioController {
   /** Starts audio playback synchronously inside a user click gesture. */
   unmute(): boolean {
     if (this.disposed || !this.currentTrack) return false;
+    if (this.rebuildOnUnmute) this.setTrack(this.currentTrack, true);
     if (this.usingWebAudio) return this.playWebAudio();
     const attempt = ++this.gestureAttempt;
     if (!this.sink) return false;
@@ -169,8 +183,11 @@ export class DeviceAudioController {
     this.setActivity(false);
     void this.sink?.play?.()?.catch?.(() => {});
     this.resuming = true;
+    let settled = false;
+    // The promise or the timeout, whichever comes first; the other one does nothing.
     const settle = (failed: boolean) => {
-      if (this.disposed || attempt !== this.gestureAttempt) return;
+      if (settled || this.disposed || attempt !== this.gestureAttempt) return;
+      settled = true;
       this.resuming = false;
       // iOS Safari keeps an interrupted context waiting; that is no refusal. A statechange resumes.
       if (!failed && (this.audioContext?.state as string) === "interrupted") return;

@@ -270,10 +270,10 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
 
     // "no-ssrc": old serve-emu answer while RTP flows. "no-rtp": accepted audio, capture never starts.
     const connectLoopback = async (answer: "audio" | "no-ssrc" | "no-rtp" = "audio") => {
+      await cdp.evaluate<void>("window.__OLD_DOC__ = true"); // so a retry offer of the old page never counts
       await cdp.send("Page.navigate", { url: `${baseUrl}/?device=${encodeURIComponent(udid!)}` });
-      expect(await waitExpr("Boolean(window.__PENDING_OFFER__?.sdp)"), "no /webrtc/offer").toBe(
-        true,
-      );
+      const fresh = "!window.__OLD_DOC__ && Boolean(window.__PENDING_OFFER__?.sdp)";
+      expect(await waitExpr(fresh), "no /webrtc/offer").toBe(true);
       const offerSdp = await cdp.evaluate<string>("window.__PENDING_OFFER__.sdp");
       const reply = await cdp.send(
         "Runtime.evaluate",
@@ -442,9 +442,9 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       }
     } finally {
       if (typeof script.identifier === "string") {
-        await raw.send("Page.removeScriptToEvaluateOnNewDocument", {
-          identifier: script.identifier,
-        });
+        await raw
+          .send("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier })
+          .catch(() => {});
       }
       await raw.send("Target.closeTarget", { targetId }).catch(() => {});
     }

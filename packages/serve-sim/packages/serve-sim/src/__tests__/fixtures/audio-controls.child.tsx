@@ -175,10 +175,8 @@ const renderSim = (
     ),
   );
 const setSlider = (slider: HTMLInputElement, value: string) => {
-  Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")?.set?.call(
-    slider,
-    value,
-  );
+  const set = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")?.set;
+  set?.call(slider, value);
   // Dispatch both input (Preact compat path) and change (React path).
   slider.dispatchEvent(new dom.Event("input", { bubbles: true }) as never);
   slider.dispatchEvent(new dom.Event("change", { bubbles: true }) as never);
@@ -299,13 +297,13 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
       await Bun.sleep(1);
     });
   };
+  // A settled attempt's resume timeout does nothing, even if the state changes before its event.
+  ctx.state = "suspended";
+  await act(() => Bun.sleep(RESUME_TIMEOUT_MS + 50));
+  expect(pressed()).toBe("true");
   await interrupt(ctx, "interrupted", "ok");
-  expect([pressed(), ctx.resumeCalls, ctx.state, connected(ctx)]).toEqual([
-    "true",
-    2,
-    "running",
-    true,
-  ]);
+  expect([pressed(), ctx.resumeCalls, ctx.state]).toEqual(["true", 2, "running"]);
+  expect(connected(ctx)).toBe(true);
   // While iOS keeps the context interrupted, a pending or resolved resume() is not a refusal.
   for (const mode of ["hang", "stay-suspended"] as const) {
     await interrupt(ctx, "interrupted", mode);
@@ -327,24 +325,26 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
   }
   await interrupt(ctx, "closed", "ok");
   const next = audioContexts.at(-1)!;
-  expect([audioContexts.length, next.resumeCalls, pressed(), connected(next)]).toEqual([
-    2,
-    1,
-    "true",
-    true,
-  ]);
-  // Closed while muted: replaced without resume(), so the next click can still play.
+  expect([audioContexts.length, next.resumeCalls, pressed()]).toEqual([2, 1, "true"]);
+  expect(connected(next)).toBe(true);
+  // Closed while muted: released with no new context; the next click builds one and plays.
   await click();
   await interrupt(next, "closed", "ok");
-  const third = audioContexts.at(-1)!;
-  expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([3, 0, "false"]);
+  expect([audioContexts.length, pressed()]).toEqual([2, "false"]);
   await click();
-  expect([third.resumeCalls, pressed(), connected(third)]).toEqual([1, "true", true]);
+  const third = audioContexts.at(-1)!;
+  expect([audioContexts.length, third.resumeCalls, pressed()]).toEqual([3, 1, "true"]);
+  expect(connected(third)).toBe(true);
+  // A replacement closed before it ran is not replaced again: no endless rebuilds.
+  await interrupt(third, "closed", "hang");
+  await interrupt(audioContexts.at(-1)!, "closed", "ok");
+  expect([audioContexts.length, pressed()]).toEqual([4, "false"]);
   // Closed with an ended track: released and muted, so a later track never plays unasked.
+  await click();
   const sink = audioElements.at(-1)!;
   (sink.srcObject as unknown as FakeMediaStream).getAudioTracks()[0]!.readyState = "ended";
-  await interrupt(third, "closed", "ok");
-  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([3, "false", null]);
+  await interrupt(audioContexts.at(-1)!, "closed", "ok");
+  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([5, "false", null]);
 });
 
 test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers volume only", async () => {
@@ -386,9 +386,8 @@ test("scoped placement portals to Simulator actions row, corner without one (ful
     expect(qControls(simSlot as unknown as ParentNode)).toBeNull();
 
     const actionsRow = mkEl("div");
-    actionsRow.append(
-      mkEl("div", { "data-simulator-toolbar": "", "aria-label": "Simulator actions" }),
-    );
+    const toolbar = { "data-simulator-toolbar": "", "aria-label": "Simulator actions" };
+    actionsRow.append(mkEl("div", toolbar));
     await act(async () => {
       column.append(actionsRow);
       await Promise.resolve();

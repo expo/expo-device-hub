@@ -219,11 +219,15 @@ export function AudioControls({
           role="img"
           aria-label="Device is playing sound"
           title="Device is playing sound"
-          className="serve-sim-audio-bars"
+          className="inline-flex h-[12px] shrink-0 items-center gap-[2px]"
         >
-          <span className="serve-sim-audio-bar" />
-          <span className="serve-sim-audio-bar" />
-          <span className="serve-sim-audio-bar" />
+          {["0s", "0.2s", "0.4s"].map((delay) => (
+            <span
+              key={delay}
+              className="serve-sim-audio-bar h-full w-[2px] origin-bottom rounded-[1px]"
+              style={{ animationDelay: delay }}
+            />
+          ))}
         </span>
       )}
       <input
