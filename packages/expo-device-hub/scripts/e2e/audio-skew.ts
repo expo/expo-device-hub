@@ -8,8 +8,10 @@
  *
  * Set one or both. The suite never selects, boots or shuts down a device.
  *
- * It runs the serve-sim and serve-emu of this checkout, so it fails on purpose once they send
- * audio: from then on, run it against a build from before the audio layers.
+ * It runs the serve-sim and serve-emu of this checkout, so it is a check for the time before
+ * they send audio, and it fails on purpose once they do: from then on, run it against a build
+ * from before the audio layers. The frozen old answers in the `webrtc-audio-negotiation` unit
+ * tests keep the old servers covered in CI.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream } from "node:fs";
