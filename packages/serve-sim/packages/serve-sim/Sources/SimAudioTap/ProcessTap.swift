@@ -154,7 +154,8 @@ final class SimulatorTap {
       }
       if format.interleaved {
         let channels = Int(max(buffers[0].mNumberChannels, 1))
-        if channels > maxChannels {
+        // One buffer holds every channel; several buffers are a layout the format does not describe.
+        if count > 1 || channels > maxChannels {
           simaudio_store_relaxed(state + 1, 1)
         } else if let data = buffers[0].mData, Int(buffers[0].mDataByteSize) >= bytes * channels {
           let frames = Int(buffers[0].mDataByteSize) / (bytes * channels)
