@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildEmulatorArgs,
+  emulatorGrpcPort,
   emulatorSerial,
   formatEmulatorCommand,
   spawnEmulator,
@@ -38,7 +39,20 @@ describe("buildEmulatorArgs", () => {
       "-no-boot-anim",
       "-port",
       "5554",
+      "-grpc",
+      "8554",
+      "-grpc-use-token",
     ]);
+  });
+
+  test("starts gRPC with a token on the port that pairs with the console port", () => {
+    const args = buildEmulatorArgs({ name: "x", port: 5556 }, {});
+    expect(args.slice(args.indexOf("-grpc"), args.indexOf("-grpc") + 3)).toEqual([
+      "-grpc",
+      "8556",
+      "-grpc-use-token",
+    ]);
+    expect(emulatorGrpcPort(5682)).toBe(8682);
   });
 
   test("uses the given GPU mode in place of auto", () => {
@@ -67,13 +81,13 @@ describe("buildEmulatorArgs", () => {
       port: 5554,
       extraArgs: ["-camera-back", "imagefile:/tmp/a.png"],
     });
-    expect(args.slice(-4)).toEqual(["-port", "5554", "-camera-back", "imagefile:/tmp/a.png"]);
+    expect(args.slice(-3)).toEqual(["-grpc-use-token", "-camera-back", "imagefile:/tmp/a.png"]);
   });
 
   test("adds nothing when extraArgs is empty or omitted", () => {
     const plain = buildEmulatorArgs({ name: "x", port: 5554 });
     expect(buildEmulatorArgs({ name: "x", port: 5554, extraArgs: [] })).toEqual(plain);
-    expect(plain.at(-1)).toBe("5554");
+    expect(plain.at(-1)).toBe("-grpc-use-token");
   });
 
   test("appends EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS after extraArgs", () => {
@@ -142,14 +156,14 @@ describe("buildEmulatorArgs", () => {
       { EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS: " " },
     );
     expect(blank).toEqual(plain);
-    expect(plain.at(-1)).toBe("5554");
+    expect(plain.at(-1)).toBe("-grpc-use-token");
   });
 
   test("reads EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS from process.env by default", () => {
     process.env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS = "-gpu host";
     expect(buildEmulatorArgs({ name: "x", port: 5554 }).slice(-2)).toEqual(["-gpu", "host"]);
     const command = formatEmulatorCommand("/sdk/emulator/emulator", { name: "x", port: 5554 });
-    expect(command.endsWith("-port 5554 -gpu host")).toBe(true);
+    expect(command.endsWith("-port 5554 -grpc 8554 -grpc-use-token -gpu host")).toBe(true);
   });
 });
 
@@ -166,7 +180,7 @@ describe("formatEmulatorCommand", () => {
       port: 5554,
       extraArgs: ["-camera-back", "imagefile:/tmp/a.png"],
     });
-    expect(command.endsWith("-port 5554 -camera-back imagefile\\:/tmp/a.png")).toBe(true);
+    expect(command.endsWith("-grpc 8554 -grpc-use-token -camera-back imagefile\\:/tmp/a.png")).toBe(true);
   });
 
   test("puts the boot's variables first, so the command reproduces a preloaded agent", () => {

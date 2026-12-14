@@ -8,6 +8,14 @@ export function emulatorSerial(port: number): string {
   return `emulator-${port}`;
 }
 
+/**
+ * The gRPC port of an emulator on the given console port: the emulator's own default pairing
+ * (8554 for 5554). The console port is free among emulators, so this port is free among them too.
+ */
+export function emulatorGrpcPort(consolePort: number): number {
+  return consolePort + 3000;
+}
+
 /** Split an environment string into argv without running a shell. */
 function parseExtraArgs(value: string): string[] {
   // Preserve $NAME literally; spawn does not perform shell expansion.
@@ -26,6 +34,9 @@ function parseExtraArgs(value: string): string[] {
  * `null` omits the flag to preserve the AVD configuration.
  * `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` is appended last, with shell-style quoting,
  * so a `-gpu` there wins: the emulator takes the last `-gpu`.
+ * `-grpc <port> -grpc-use-token` starts gRPC at boot with the console token as its bearer token,
+ * and the discovery file names the port and the token. On emulator 37.3.10, `-grpc-use-token`
+ * alone started no gRPC on macOS, and the EAS Linux image starts none at boot without these flags.
  */
 export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env): string[] {
   return [
@@ -38,6 +49,10 @@ export function buildEmulatorArgs(options: BootDeviceOptions, env = process.env)
     "-no-boot-anim",
     "-port",
     String(options.port),
+    // @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — gRPC with a token from boot
+    "-grpc",
+    String(emulatorGrpcPort(options.port)),
+    "-grpc-use-token",
     ...(options.extraArgs ?? []),
     ...(env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS
       ? parseExtraArgs(env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS)

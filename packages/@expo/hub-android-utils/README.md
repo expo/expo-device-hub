@@ -81,7 +81,9 @@ if (created) {
   operational failure.
 - `bootDevice(options)` launches the AVD headlessly via the `emulator` binary
   (`-no-window -no-audio -no-metrics -gpu <mode> -no-boot-anim`), with usage metrics
-  collection disabled to avoid the consent warning or prompt. `options.gpu` sets
+  collection disabled to avoid the consent warning or prompt. It starts gRPC at boot with
+  a token (`-grpc <console port + 3000> -grpc-use-token`), so the emulator's discovery file
+  names the gRPC port and the token. `options.gpu` sets
   the mode; `null` omits the flag. Without an explicit mode, saved AVD GPU
   settings (including Auto) are preserved. A readable AVD without GPU settings
   gets `host` on a physical Apple-silicon Mac, `auto` elsewhere. The emulator is

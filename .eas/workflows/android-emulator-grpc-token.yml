@@ -1,0 +1,76 @@
+name: Android emulator gRPC token
+
+# Boots an emulator on the EAS Linux image with Device Hub's arguments (bootDevice in
+# @expo/hub-android-utils) and checks that gRPC has a token from boot: the discovery file names
+# the port and the token, a call with the token works, and one without it is refused.
+# @ref-pending LLP 0032#android-capture-with-grpc-streamaudio — emulators start with a gRPC token
+on:
+  pull_request:
+    paths:
+      - packages/@expo/hub-android-utils/src/emulator.ts
+      - packages/@expo/hub-android-utils/src/boot-device.ts
+      - packages/@expo/hub-android-utils/src/__tests__/emulator-grpc-token.e2e.test.ts
+      - .eas/workflows/android-emulator-grpc-token.yml
+  pull_request_labeled:
+    labels: [eas-approved]
+
+concurrency:
+  cancel_in_progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ workflow.filename }}-${{ github.ref }}
+
+defaults:
+  tools:
+    node: 24
+    bun: 1.3.14
+
+jobs:
+  linux-emulator:
+    name: Android emulator gRPC token (Linux, Device Hub arguments)
+    runs_on: linux-medium-nested-virtualization
+    steps:
+      - uses: eas/checkout
+
+      - name: Install dependencies and an AVD
+        run: |
+          bun install --frozen-lockfile
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "system-images;android-35;google_apis;x86_64" "platform-tools" "emulator" > /dev/null
+          echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n GrpcToken-CI -k "system-images;android-35;google_apis;x86_64" --force
+          grep Pkg.Revision "$SDK/emulator/source.properties"
+
+      - name: Boot with Device Hub's arguments and call gRPC
+        working_directory: packages/@expo/hub-android-utils
+        env:
+          HUB_ANDROID_GRPC_E2E_AVD: GrpcToken-CI
+          # This runner has no host GPU; the last -gpu wins.
+          EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS: -gpu swiftshader_indirect -no-snapshot
+        run: bun test src/__tests__/emulator-grpc-token.e2e.test.ts
+
+  probe-token-flag-alone:
+    name: "Probe (temporary): -grpc-use-token alone gives a token at boot"
+    runs_on: linux-medium-nested-virtualization
+    steps:
+      - uses: eas/checkout
+
+      - name: Boot with -grpc-use-token and no -grpc, then look for a token
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "system-images;android-35;google_apis;x86_64" "platform-tools" "emulator" > /dev/null
+          echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n GrpcProbe-CI -k "system-images;android-35;google_apis;x86_64" --force
+          nohup "$SDK/emulator/emulator" -avd GrpcProbe-CI -no-audio -no-window -no-metrics -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5554 -grpc-use-token > /tmp/probe-emulator.log 2>&1 &
+          for attempt in $(seq 1 180); do
+            if [ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then break; fi
+            sleep 2
+          done
+          adb -s emulator-5554 shell getprop sys.boot_completed
+          FILES=$(find / -path '*avd/running/pid_*.ini' 2>/dev/null || true)
+          echo "discovery files: $FILES"
+          for file in $FILES; do echo "== $file"; cut -d= -f1 "$file"; done
+          # Passes only when a discovery file names a gRPC port and a token.
+          for file in $FILES; do
+            if grep -q '^grpc.port=' "$file" && grep -q '^grpc.token=' "$file"; then exit 0; fi
+          done
+          echo "No discovery file with grpc.port and grpc.token." >&2
+          exit 1
