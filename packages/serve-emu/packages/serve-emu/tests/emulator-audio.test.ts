@@ -554,18 +554,22 @@ describe("EmulatorAudioCapture", () => {
   });
 
   test("a tick that fires up to 1 ms early sends its frame, with no extra timer", async () => {
-    const { clock, encoders, capture } = setup();
-    const setTimeout = clock.setTimeout.bind(clock);
-    let timers = 0;
-    clock.setTimeout = (callback, ms) => {
-      timers++;
-      return setTimeout(callback, ms);
-    };
-    clock.delay = -0.8;
-    capture.subscribe(() => {});
-    await clock.advance(200);
-    expect([encoders.last.frames.length, timers]).toEqual([10, 11]);
-    capture.close();
+    // performance.now() has fractions: the start + k frames can round 1 ULP down.
+    for (const startMs of [0, 1000.137]) {
+      const { clock, encoders, capture } = setup();
+      clock.jump(startMs);
+      const setTimeout = clock.setTimeout.bind(clock);
+      let timers = 0;
+      clock.setTimeout = (callback, ms) => {
+        timers++;
+        return setTimeout(callback, ms);
+      };
+      clock.delay = -0.8;
+      capture.subscribe(() => {});
+      await clock.advance(2_000);
+      expect([encoders.last.frames.length, timers]).toEqual([100, 101]);
+      capture.close();
+    }
   });
 
   test("restarts a stuck encoder in time when every timer runs late", async () => {
@@ -582,6 +586,27 @@ describe("EmulatorAudioCapture", () => {
       // The tick waits two turns when its timer is more than a frame late.
       expect(elapsed).toBeLessThanOrEqual(500 + 4 * delay);
     }
+  });
+
+  test("a 400 ms block caught up in the late tick's wait is not a stall", async () => {
+    const { clock, streams, encoders, capture } = setup();
+    capture.subscribe(() => {});
+    const send = (byte: number, frames: number) =>
+      streams.last.send({ audio: pcm(byte, frames * OPUS_FRAME_BYTES) });
+    send(3, 1);
+    await clock.advance(20);
+    send(3, 1);
+    // A 400 ms block (the drift bound); its PCM and half a live frame come in the tick's wait.
+    clock.jump(420);
+    await clock.advance(0);
+    send(3, 19);
+    send(5, 0.5);
+    await clock.advance(9);
+    send(6, 0.5);
+    await clock.advance(20);
+    expect(encoders.last.frames.map((frame) => [frame[0], frame.at(-1)])).toContainEqual([5, 6]);
+    expect(capture.snapshot().silentFrames).toBe(0);
+    capture.close();
   });
 
   test("a stall split by the late tick's waits is still a stall", async () => {
