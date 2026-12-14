@@ -150,7 +150,12 @@ static inline int fail_closed(void) {
   return atomic_load_explicit(&g_fail_closed, memory_order_acquire);
 }
 
-static void note_stream_usage(AudioObjectID dev, const void *data, UInt32 size);
+typedef struct {
+  void *id;  // mIOProc
+  int any;   // 1 when a stream in the list is on
+} Usage;
+static int parse_stream_usage(const void *data, UInt32 size, Usage *out);
+static void commit_stream_usage(AudioObjectID dev, const Usage *u);
 static void refresh_wrap_format(AudioObjectID dev);
 static void note_format(AudioObjectID dev, UInt32 sel, const void *data, UInt32 size);
 
@@ -808,15 +813,28 @@ static OSStatus hook_SetData(AudioObjectID obj, const AudioObjectPropertyAddress
                              const void *q, UInt32 size, const void *data) {
   if (!AudioObjectSetPropertyData) return ERR_UNSPECIFIED;
   if (!active() || a == NULL) return AudioObjectSetPropertyData(obj, a, qs, q, size, data);
-  if (a->mSelector == SEL_STREAM_USAGE && a->mScope == SCOPE_INPUT) {
-    note_stream_usage(obj, data, size);
-  }
+  // `input_on` must follow what the client's IOProc really has. A set that
+  // the HAL refuses changes nothing for the client, so it must change
+  // nothing here: a wrapper that turned input off for a refused request gave
+  // the recording silence until the next usage set.
+  // @ref LLP 0026#ios-injector-and-ring — stream usage is committed after the setter succeeds
+  int usage_set =
+      a->mSelector == SEL_STREAM_USAGE && a->mScope == SCOPE_INPUT && !is_fake_stream(obj);
+  Usage usage;
+  int usage_ok = usage_set && parse_stream_usage(data, size, &usage);
   if (fake_set(obj, a)) {
+    // No HAL property is behind a fake input, so this hook is the setter.
+    if (usage_set && !usage_ok) {
+      trace("set", obj, a, ERR_BAD_SIZE, size, data, 1);
+      return ERR_BAD_SIZE;
+    }
+    if (usage_ok) commit_stream_usage(obj, &usage);
     trace("set", obj, a, 0, size, data, 1);
     return 0;
   }
   OSStatus e = AudioObjectSetPropertyData(obj, a, qs, q, size, data);
   trace("set", obj, a, e, size, data, 0);
+  if (e == 0 && usage_ok) commit_stream_usage(obj, &usage);
   if (e == 0 && a->mSelector != SEL_STREAM_USAGE) {
     invalidate_device(obj);  // the set can change its streams (an aggregate's composition)
     if (a->mSelector == SEL_NOMINAL_RATE || a->mSelector == SEL_BUFFER_FRAMES) refresh_wrap_format(obj);
@@ -851,7 +869,8 @@ _Static_assert(offsetof(FakeBufferList, mBuffers) == offsetof(AudioBufferList, m
                "FakeBufferList must match AudioBufferList");
 _Static_assert(__atomic_always_lock_free(sizeof(double), 0), "the rate must be lock-free");
 
-typedef struct {
+typedef struct Wrap {
+  struct Wrap *next;        // g_wraps; guarded by g_wrap_lock
   AudioDeviceIOProc proc;   // NULL for a block IOProc: the wrapping block calls it
   void *client;
   AudioObjectID dev;
@@ -954,29 +973,20 @@ static OSStatus wrap_proc(AudioObjectID dev, const AudioTimeStamp *now, const Au
   return w->proc(dev, now, wrap_input(w, in, out), inTime, out, outTime, w->client);
 }
 
-// Active IOProc wrappers, keyed by (dev, id) for 'suse' sets, format changes,
+// Live IOProc wrappers, keyed by (dev, id) for 'suse' sets, format changes,
 // and teardown in hook_DestroyIOProc(). Freed once AudioDeviceDestroyIOProcID
-// returns 0. If more than MAX_WRAPS live IOProcs exist simultaneously, circular
-// eviction drops only the tracking slot (never frees a live Wrap).
-#define MAX_WRAPS 64
+// returns 0. A list through the wrappers themselves, which the create hooks
+// allocate on the control path, so there is no table that can fill. A fixed
+// table had to drop a live wrapper for the 65th IOProc: that wrapper then
+// missed every rate, stream-usage, and stop update, and was never freed.
+// @ref LLP 0026#ios-injector-and-ring — every live IOProc wrapper stays tracked
 static pthread_mutex_t g_wrap_lock = PTHREAD_MUTEX_INITIALIZER;  // memory only
-static Wrap *g_wraps[MAX_WRAPS];
-static int g_wrap_next;
+static Wrap *g_wraps;
 
 static void register_wrap(Wrap *w) {
   pthread_mutex_lock(&g_wrap_lock);
-  int slot = -1;
-  for (int i = 0; i < MAX_WRAPS; i++) {
-    if (g_wraps[i] == NULL) {
-      slot = i;
-      break;
-    }
-  }
-  if (slot < 0) {
-    slot = g_wrap_next;
-    g_wrap_next = (g_wrap_next + 1) % MAX_WRAPS;
-  }
-  g_wraps[slot] = w;
+  w->next = g_wraps;
+  g_wraps = w;
   pthread_mutex_unlock(&g_wrap_lock);
   simmic_health_set(SIMMIC_HEALTH_IOPROC_WRAPPED);
   simmic_health_count_ioproc_wrap();
@@ -988,9 +998,8 @@ static void refresh_wrap_format(AudioObjectID dev) {
   UInt32 frames = buffer_frames(dev);
   probe_exit();
   pthread_mutex_lock(&g_wrap_lock);
-  for (int i = 0; i < MAX_WRAPS; i++) {
-    Wrap *w = g_wraps[i];
-    if (w == NULL || w->dev != dev) continue;
+  for (Wrap *w = g_wraps; w != NULL; w = w->next) {
+    if (w->dev != dev) continue;
     atomic_store(&w->rate, rate);
     atomic_store(&w->buffer_frames, frames);
   }
@@ -1014,9 +1023,8 @@ static void note_format(AudioObjectID dev, UInt32 sel, const void *data, UInt32 
     return;
   }
   pthread_mutex_lock(&g_wrap_lock);
-  for (int i = 0; i < MAX_WRAPS; i++) {
-    Wrap *w = g_wraps[i];
-    if (w == NULL || w->dev != dev) continue;
+  for (Wrap *w = g_wraps; w != NULL; w = w->next) {
+    if (w->dev != dev) continue;
     if (rate > 0) atomic_store(&w->rate, rate);
     if (frames > 0) atomic_store(&w->buffer_frames, frames);
   }
@@ -1031,28 +1039,36 @@ typedef struct {
 } StreamUsage;
 #define USAGE_HEADER ((UInt32)offsetof(StreamUsage, mStreamIsOn))
 
-static void note_stream_usage(AudioObjectID dev, const void *data, UInt32 size) {
-  if (data == NULL || size < USAGE_HEADER) return;
+// Returns 1 for a complete payload: the header and all mNumberStreams
+// entries. A list that is shorter than its count is refused, not cut: its
+// missing entries could be the ones that are on.
+static int parse_stream_usage(const void *data, UInt32 size, Usage *out) {
+  if (data == NULL || size < USAGE_HEADER) return 0;
   const char *p = data;
-  void *id;
   UInt32 n;
-  memcpy(&id, p + offsetof(StreamUsage, mIOProc), sizeof(id));
+  memcpy(&out->id, p + offsetof(StreamUsage, mIOProc), sizeof(out->id));
   memcpy(&n, p + offsetof(StreamUsage, mNumberStreams), sizeof(n));
-  UInt32 max_n = (size - USAGE_HEADER) / 4;
-  if (n > max_n) n = max_n;
-  int any = 0;
+  if (n > (size - USAGE_HEADER) / 4) return 0;
+  out->any = 0;
   for (UInt32 i = 0; i < n; i++) {
     UInt32 on;
     memcpy(&on, p + USAGE_HEADER + 4 * i, sizeof(on));
-    any |= on != 0;
+    out->any |= on != 0;
   }
+  return 1;
+}
+
+// Only for a usage that is in effect: the real setter returned 0, or the
+// device's input is fake and hook_SetData() is the setter.
+static void commit_stream_usage(AudioObjectID dev, const Usage *u) {
+  void *id = u->id;
+  int any = u->any;
   int matched = 0;
   UInt32 frames = 0;
   double rate = 0;
   pthread_mutex_lock(&g_wrap_lock);
-  for (int i = 0; i < MAX_WRAPS; i++) {
-    Wrap *w = g_wraps[i];
-    if (w == NULL || w->dev != dev || (void *)w->id != id) continue;
+  for (Wrap *w = g_wraps; w != NULL; w = w->next) {
+    if (w->dev != dev || (void *)w->id != id) continue;
     // A live mic does not replay old sound: drop ring data when input starts.
     if (any && !atomic_load(&w->input_on)) simmic_reader_resync(&w->reader);
     atomic_store(&w->input_on, any);
@@ -1152,10 +1168,10 @@ static OSStatus hook_DestroyIOProc(AudioObjectID dev, AudioDeviceIOProcID id) {
   Wrap *destroyed = NULL;
   if (id != NULL) {
     pthread_mutex_lock(&g_wrap_lock);
-    for (int i = 0; i < MAX_WRAPS; i++) {
-      Wrap *w = g_wraps[i];
-      if (w != NULL && w->dev == dev && w->id == id) {
-        g_wraps[i] = NULL;
+    for (Wrap **link = &g_wraps; *link != NULL; link = &(*link)->next) {
+      Wrap *w = *link;
+      if (w->dev == dev && w->id == id) {
+        *link = w->next;
         destroyed = w;
         break;
       }
@@ -1188,10 +1204,14 @@ static OSStatus hook_DevStop(AudioObjectID dev, AudioDeviceIOProcID id) {
   UInt32 frames = 0;
   double rate = 0;
   pthread_mutex_lock(&g_wrap_lock);
-  for (int i = 0; i < MAX_WRAPS; i++) {
-    Wrap *w = g_wraps[i];
-    if (w == NULL || w->dev != dev || (id != NULL && w->id != id)) continue;
-    if (e == 0) simmic_reader_resync(&w->reader);
+  for (Wrap *w = g_wraps; w != NULL; w = w->next) {
+    if (w->dev != dev) continue;
+    // Only the IOProc that stopped starts again without old ring data. A NULL
+    // id stops the hardware for a timing client (it balances
+    // AudioDeviceStart(dev, NULL)) and stops no IOProc, so a recording on
+    // this device must keep its position.
+    // @ref LLP 0026#ios-injector-and-ring — AudioDeviceStop resyncs only the IOProc it names
+    if (e == 0 && id != NULL && w->id == id) simmic_reader_resync(&w->reader);
     UInt32 f = atomic_load(&w->max_frames);
     if (f >= frames) {
       frames = f;

@@ -7,6 +7,13 @@
 
 #include "include/ServeSimMicRing.h"
 
+// 1 in a diagnostic build only (SIMMIC_DIAGNOSTICS=1 in build.sh). It adds
+// SIMMIC_DIRECT and SIMMIC_SOURCE=tone, which start the hooks without the
+// loader and give audio without the helper. The release dylib has neither.
+#ifndef SIMMIC_DIAGNOSTICS
+#define SIMMIC_DIAGNOSTICS 0
+#endif
+
 // Logging. Off unless SIMMIC_LOG or SIMMIC_TRACE=1 is set, and only in a
 // process where initialize() ran. Never call from the audio thread.
 void simmic_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -27,7 +34,9 @@ typedef struct {
   int pinned;           // keep `read` pinned at `startFrame` when priming finishes (exact frame-0 start)
   uint64_t read;        // next ring frame
   double frac;          // fractional read position for resampling
+#if SIMMIC_DIAGNOSTICS
   double phase;         // tone source
+#endif
   const void *ring;     // the mapping `read` belongs to; compared, never dereferenced
   uint32_t owner;
   uint32_t gen;

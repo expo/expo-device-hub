@@ -13,7 +13,9 @@
 // hand: writes may arrive in chunks of up to 40 ms without an underrun. An
 // underrun gives one block of silence and waits again.
 //
-// SIMMIC_SOURCE=tone gives a built-in sine (SIMMIC_TONE_HZ, default 440).
+// A diagnostic build (SIMMIC_DIAGNOSTICS=1 in build.sh) also has
+// SIMMIC_SOURCE=tone, a built-in sine (SIMMIC_TONE_HZ, default 440). The
+// release build has no source but the ring.
 //
 // A 250 ms timer on a utility queue (never the audio thread) opens the ring,
 // maps a new one when the helper is replaced, and mirrors this process's hook
@@ -38,14 +40,33 @@
 #define DEFAULT_SHM_NAME "/dev.expo.serve-sim.mic"
 #define TICK_NS (250ull * NSEC_PER_MSEC)
 #define REOPEN_STALE_NS (2000ull * NSEC_PER_MSEC)  // also look for a new ring after 2 s of no writes
+// While the helper is idle (`active` is 0) it does not write, so the check
+// above would map the ring again every 2 s in every app. Idle rings get the
+// same identity check at this lower rate.
+#define IDLE_CHECK_NS (5000ull * NSEC_PER_MSEC)
 #define CUSHION_FRAMES 1920u                       // 40 ms at 48 kHz
-// Max age of a freshly triggered file clip's startFrame that a new reader will
-// catch up to so it receives exact frame 0 instead of skipping the opening burst.
-#define FILE_START_CATCHUP_FRAMES 9600u            // 200 ms at 48 kHz
+// A reader with no position starts a file clip at `startFrame` (exact frame
+// 0) when the clip started at most this long ago. Later, it joins at the
+// newest frame, like a live microphone.
+#define FILE_START_AGE_FRAMES 9600u                // 200 ms at 48 kHz
+// The same limit in ring frames, as `writeFrame - startFrame`. A clip that is
+// `t` old has at most 48000 * t paced frames, plus the frames the writer
+// publishes with no wait: the start burst and, after a short non-looping clip,
+// the EOF zero pad. The burst can pass its size by less than one chunk, and
+// the pacing runs at most one chunk ahead. Without the burst and the pad in
+// this limit, a 75-80 ms clip plus its pad passed it before the first
+// callback, and the recording was silent.
+// @ref LLP 0026#ios-injector-and-ring — the catch-up window covers the burst and the EOF pad
+#define FILE_START_CATCHUP_FRAMES                                              \
+  (FILE_START_AGE_FRAMES + SIMMIC_PLAY_BURST_FRAMES + SIMMIC_EOF_PAD_FRAMES + \
+   2u * SIMMIC_CHUNK_FRAMES)
 // The writer may be writing up to this many frames past writeFrame. Data
 // further than CAPACITY - OVERRUN_MARGIN behind writeFrame can be overwritten.
 #define OVERRUN_MARGIN 4800u
 #define SAFE_SPAN (SIMMIC_CAPACITY_FRAMES - OVERRUN_MARGIN)
+// A reader that starts at `startFrame` stays up to this far behind the writer.
+_Static_assert(FILE_START_CATCHUP_FRAMES <= SAFE_SPAN,
+               "the file catch-up window must fit in the readable part of the ring");
 
 #pragma mark - Hook health
 
@@ -188,9 +209,8 @@ static void sync_health(SimMicRingHeader *h) {
   }
 }
 
-static void tick(void *ctx) {
-  (void)ctx;
-  uint64_t now = now_ns();
+// Timer queue only. `now` is a parameter so that a test can pass the time.
+static void tick_at(uint64_t now) {
   if (g_draining && now - g_retired_ns >= TICK_NS && atomic_load(&g_readers[g_retired_slot]) == 0) {
     if (g_retired) munmap(g_retired, SIMMIC_SHM_SIZE);
     g_retired = NULL;
@@ -198,11 +218,20 @@ static void tick(void *ctx) {
   }
   SimMicRingHeader *cur = atomic_load(&g_ring);
   int lost = cur == NULL || !SimMicRingHeaderValid(cur) || !owner_alive(cur);
+  // The owner PID is alive and the header is valid, but nothing is written:
+  // maybe a new helper made a new ring with this name. The old helper can be
+  // idle, not reaped, or still running, or another process can have its PID,
+  // so only a second mapping of the name can tell. An app that stays on the
+  // unlinked ring records silence, and its lastReadNs never wakes an armed
+  // file in the new helper.
+  // @ref LLP 0026#ios-injector-and-ring — an idle ring gets an identity check every 5 s
   int stale = 0;
-  if (!lost && atomic_load_explicit(&cur->active, memory_order_relaxed) != 0 &&
-      writer_stale(cur, now, REOPEN_STALE_NS) && now - g_stale_check_ns > REOPEN_STALE_NS) {
-    stale = 1;  // the helper is alive and active, but silent: maybe a new helper made a new ring
-    g_stale_check_ns = now;
+  if (!lost && writer_stale(cur, now, REOPEN_STALE_NS)) {
+    int idle = atomic_load_explicit(&cur->active, memory_order_relaxed) == 0;
+    if (now - g_stale_check_ns > (idle ? IDLE_CHECK_NS : REOPEN_STALE_NS)) {
+      stale = 1;
+      g_stale_check_ns = now;
+    }
   }
   // One swap at a time: the old epoch must drain before the next swap.
   if ((lost || stale) && !g_draining) {
@@ -218,6 +247,7 @@ static void tick(void *ctx) {
       g_retired = cur;
       g_retired_slot = old;
       g_retired_ns = now;
+      g_stale_check_ns = now;  // this mapping is new: its first identity check is one interval away
       attach_health(next);
       simmic_log("source: ring %s mapped, owner %u", g_name, next->ownerPid);
     }
@@ -225,10 +255,17 @@ static void tick(void *ctx) {
   sync_health(atomic_load(&g_ring));
 }
 
+static void tick(void *ctx) {
+  (void)ctx;
+  tick_at(now_ns());
+}
+
 #pragma mark - Reader (audio thread)
 
+#if SIMMIC_DIAGNOSTICS
 static int g_tone;
 static double g_tone_hz = 440.0;
+#endif
 
 void simmic_reader_resync(SimMicReader *r) {
   atomic_store_explicit(&r->resync, 1, memory_order_relaxed);
@@ -296,12 +333,12 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   // samples the writer has overwritten: start again at the newest frame.
   // For a freshly started/resumed file clip (within FILE_START_CATCHUP_FRAMES),
   // start at `startFrame` so the recording receives exact frame 0 with no clipped
-  // opening burst.
+  // opening burst. The window is at most SAFE_SPAN (static assert above).
   if (!r->synced) {
     uint32_t src_kind = atomic_load_explicit(&h->sourceKind, memory_order_acquire);
     uint64_t sf = atomic_load_explicit(&h->startFrame, memory_order_acquire);
     if (src_kind == SIMMIC_SOURCE_FILE && sf != SIMMIC_NO_START_FRAME && w >= sf &&
-        w - sf <= FILE_START_CATCHUP_FRAMES && w - sf <= SAFE_SPAN) {
+        w - sf <= FILE_START_CATCHUP_FRAMES) {
       r->read = sf;
       r->frac = 0;
       r->synced = 1;
@@ -383,6 +420,7 @@ void simmic_source_read(SimMicReader *r, float *out, uint32_t frames, double rat
     silence(out, frames);
     return;
   }
+#if SIMMIC_DIAGNOSTICS
   if (g_tone) {
     double step = 2.0 * M_PI * g_tone_hz / rate;
     if (!isfinite(step)) {
@@ -395,6 +433,7 @@ void simmic_source_read(SimMicReader *r, float *out, uint32_t frames, double rat
     }
     return;
   }
+#endif
   if (atomic_exchange_explicit(&r->resync, 0, memory_order_relaxed)) {
     r->synced = 0;
     r->pinned = 0;
@@ -409,6 +448,13 @@ void simmic_source_read(SimMicReader *r, float *out, uint32_t frames, double rat
 
 void simmic_source_init(void) {
   mach_timebase_info(&g_tb);
+  const char *name = getenv("SIMMIC_SHM_NAME");
+  if (name == NULL || *name == 0 || strlen(name) >= sizeof(g_name)) name = DEFAULT_SHM_NAME;
+  strlcpy(g_name, name, sizeof(g_name));
+  simmic_log("source: ring %s", g_name);
+#if SIMMIC_DIAGNOSTICS
+  // The release build has no tone: the ring is the only source, so an app
+  // never gets audio that serve-sim did not select (simmic-main.c).
   const char *src = getenv("SIMMIC_SOURCE");
   const char *hz = getenv("SIMMIC_TONE_HZ");
   if (hz) {
@@ -416,16 +462,11 @@ void simmic_source_init(void) {
     if (isfinite(parsed) && parsed > 0.0) g_tone_hz = parsed;
   }
   g_tone = src && strcmp(src, "tone") == 0;
-  const char *name = getenv("SIMMIC_SHM_NAME");
-  if (name == NULL || *name == 0 || strlen(name) >= sizeof(g_name)) name = DEFAULT_SHM_NAME;
-  strlcpy(g_name, name, sizeof(g_name));
-  if (g_tone) {
-    simmic_log("source: tone %.0f Hz", g_tone_hz);
-  } else {
-    simmic_log("source: ring %s", g_name);
-  }
+  if (g_tone) simmic_log("source: tone %.0f Hz in place of the ring", g_tone_hz);
+#endif
 
-  // The timer runs in tone mode too: it reports hook health through the ring.
+  // The timer also runs in a diagnostic build's tone mode: it reports hook
+  // health through the ring.
   dispatch_queue_attr_t attr =
       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
   dispatch_queue_t q = dispatch_queue_create("dev.expo.serve-sim.mic.timer", attr);

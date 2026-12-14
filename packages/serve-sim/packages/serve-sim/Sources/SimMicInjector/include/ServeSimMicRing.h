@@ -17,6 +17,11 @@
 // after the helper was killed). They drop old samples when `streamGen` or
 // `ownerPid` changes.
 //
+// A reader treats a header that is no longer valid as a lost ring: it emits
+// silence and looks for a new region with the same name within 250 ms. A
+// writer that stops must store 0 in `magic` before it unlinks the region, so
+// that attached readers do not wait for the slower idle identity check.
+//
 // A reader that copies samples checks them afterwards, like a seqlock read:
 // an acquire-release fence, then `writeFrame` and `streamGen` again. If the writer
 // passed the copied frames (writeFrame - SIMMIC_CAPACITY_FRAMES > first
@@ -63,6 +68,16 @@
 
 // Sentinel for SimMicRingHeader.startFrame when no clip-start boundary is published.
 #define SIMMIC_NO_START_FRAME    UINT64_MAX
+
+// File playback. The writer paces a file at 48 kHz by wall clock, except for
+// the frames below, which it publishes with no wait. A reader snaps to
+// `startFrame` only while `writeFrame - startFrame` is inside its catch-up
+// window, and it derives that window from these values (simmic-source.c). So
+// the writer must use these names, and must not publish more unpaced frames
+// after `startFrame` than they allow.
+#define SIMMIC_CHUNK_FRAMES      480u   // largest single write: 10 ms
+#define SIMMIC_PLAY_BURST_FRAMES 2880u  // 60 ms at a clip start or resume
+#define SIMMIC_EOF_PAD_FRAMES    6144u  // 128 ms of zeros after the last frame of a non-looping clip
 
 typedef struct {
   // Cache line 0 (bytes 0..63): immutable metadata + helper lifecycle
