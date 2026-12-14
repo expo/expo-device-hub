@@ -18,7 +18,7 @@ const requireFromHub = createRequire(new URL("../../../package.json", import.met
  *
  * @ref LLP 0032#negotiation — extra recvonly audio m-line preserves video and hides audio UI when server sends no audio
  */
-test("real serve-emu WebRtcPublisher negotiates video and keeps audio rejected when offered video + audio", async () => {
+test("real serve-emu WebRtcPublisher negotiates video when offered video + audio, and its answer does not accept audio", async () => {
   // oxlint-disable-next-line typescript/no-explicit-any -- serve-emu does not export internal WebRtcPublisher
   const ndc = requireFromHub("node-datachannel") as any;
   // oxlint-disable-next-line typescript/no-explicit-any -- serve-emu does not export internal WebRtcPublisher
