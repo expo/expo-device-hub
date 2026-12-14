@@ -1,8 +1,8 @@
 /**
  * LLP 0032 browser playback E2E in real Chrome, with the autoplay rule that needs a gesture:
  * the controls appear only after audio RTP arrives, start muted with no path to the speakers,
- * show the "playing sound" sign, unmute from a real click, remember the volume but not the
- * unmute, and stay hidden when the answer accepts audio but no audio arrives.
+ * stay muted after a click elsewhere, unmute from a real click on the button, remember the
+ * volume but not the unmute, and stay hidden when the answer accepts audio but no audio arrives.
  *
  *   bun run --filter expo-device-hub test:e2e:audio-playback
  *
@@ -19,7 +19,6 @@ import { openBrowser } from "./browser-driver";
 type Browser = Awaited<ReturnType<typeof openBrowser>>;
 type ControlsState = {
   muted: string;
-  playing: string;
   volume: string;
   stored: string | null;
   context: string | null;
@@ -36,7 +35,6 @@ const READ_CONTROLS = `(() => {
   const gain = probe.gains.at(-1);
   return {
     muted: controls.dataset.audioMuted,
-    playing: controls.dataset.audioPlaying,
     volume: controls.querySelector('input[type="range"]').value,
     stored: localStorage.getItem("expo-device-hub:audio-volume"),
     context: probe.contexts.at(-1)?.state ?? null,
@@ -115,16 +113,12 @@ export async function runPlaybackChecks(
   );
   log(`controls appeared muted; context ${state!.context}`);
 
-  // Any click on the page wakes the level meter; the speakers stay disconnected.
+  // A click elsewhere on the page is a gesture too, and still plays no sound.
   await browser.click(700, 600);
-  state = await waitFor<ControlsState>(
-    browser,
-    READ_CONTROLS,
-    (next) => next?.playing === "true",
-    "playing-sound sign while muted",
-  );
-  check(state!.muted === "true" && state!.speakers === 0, "The sign plays no sound", state);
-  log("playing-sound sign shown while muted, no speaker connection");
+  await pause(500);
+  state = await browser.evaluate<ControlsState>(READ_CONTROLS);
+  check(state!.muted === "true" && state!.speakers === 0, "A page click plays no sound", state);
+  log("a click elsewhere keeps it muted, no speaker connection");
 
   await clickMute(browser);
   state = await waitFor<ControlsState>(
@@ -136,7 +130,6 @@ export async function runPlaybackChecks(
   check(state!.speakers === 1, "Unmute connects the gain node to the speakers once", state);
   check(state!.context === "running", "Unmute runs the audio context", state);
   check(state!.gain === 1, "Unmute plays at the default volume", state);
-  check(state!.playing === "false", "No playing sign while unmuted", state);
   check(state!.videoMuted === true, "The video element stays muted", state);
   check(state!.touches === 0, "A click on the controls sends no touch to the device", state);
   log("unmuted by a real click: speakers connected, context running");
