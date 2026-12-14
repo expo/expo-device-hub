@@ -51,12 +51,11 @@ final class SimulatorTap {
   private var format: TapFormat?
   /// The IOProc's conversion buffers: all channels (or the left one), and the right one.
   private var scratch: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>)?
-  /// Written by the IOProc: the uptime in ns of its last call that wrote audio, 1 when a buffer
-  /// did not match the tap's format, and the uptime of its first call. Never freed, so a
-  /// late IOProc call cannot touch freed memory.
+  /// Written by the IOProc: the uptime in ns of its last call that wrote audio, and 1 when a
+  /// buffer did not match the tap's format. Never freed, so a late IOProc call cannot touch freed memory.
   private let ioState: UnsafeMutablePointer<UInt64> = {
-    let state = UnsafeMutablePointer<UInt64>.allocate(capacity: 3)
-    state.initialize(repeating: 0, count: 3)
+    let state = UnsafeMutablePointer<UInt64>.allocate(capacity: 2)
+    state.initialize(repeating: 0, count: 2)
     return state
   }()
   var sampleRate: Double { format?.sampleRate ?? OutputFormat.sampleRate }
@@ -147,7 +146,6 @@ final class SimulatorTap {
     var status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, _, _ in
       // clock_gettime_nsec_np reads the commpage: no system call, no lock.
       let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-      if simaudio_load_relaxed(state + 2) == 0 { simaudio_store_relaxed(state + 2, now) }
       let count = Int(input.pointee.mNumberBuffers)
       let buffers = (UnsafeRawPointer(input) + buffersOffset).assumingMemoryBound(to: AudioBuffer.self)
       guard count >= 1 else {
@@ -211,14 +209,14 @@ final class SimulatorTap {
       onFailure(.permissionRequired, .permissionRequired, "macOS denied System Audio Recording")
       return
     }
-    // Without these two checks, no audio would end as a false permission-required after 5 s,
-    // or as silence forever after `ready`.
+    // A buffer that does not match the format is a tap failure, not a missing permission.
     if simaudio_load_relaxed(ioState + 1) == 1 {
       onFailure(.failure, .tapFailed, "the tap's buffers do not match its format (\(format?.channels ?? 0) channels, interleaved \(format?.interleaved ?? false))")
       return
     }
-    // Calls without buffers, data, or frames also count: they would end as a false permission-required.
-    let since = max(simaudio_load_relaxed(ioState), simaudio_load_relaxed(ioState + 2))
+    // Only after audio, or a stopped tap would send silence forever. Before it, the contract's
+    // 5 s timer reports permission-required.
+    let since = simaudio_load_relaxed(ioState)
     if since > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > since + SimulatorTap.stoppedNanoseconds {
       onFailure(.failure, .tapFailed, "the tap gave no audio for 2 s")
       return

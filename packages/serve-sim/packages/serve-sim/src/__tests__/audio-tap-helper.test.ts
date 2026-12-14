@@ -149,7 +149,7 @@ describeBuilt("serve-sim-audio-tap process contract", () => {
     expect(text).toContain('"code":"usage"');
   }, 10_000);
 
-  // Without --no-disclaim this also runs the self-restart, which must keep the arguments.
+  // Without --no-disclaim the helper may restart itself; the arguments must survive it.
   test.each([[[]], [["--no-disclaim"]]])(
     "tap mode with no matching simulator exits 4 %j",
     async (extra) => {
