@@ -1,3 +1,4 @@
+import { createKeychainMailbox } from "../../native";
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
 import { basename, isAbsolute } from "path";
 import { capabilitiesToApply, capabilityDefinition } from "./registry";
@@ -67,6 +68,28 @@ const CONFIG_VAR = "SERVE_SIM_CAPABILITIES_CONFIG";
 // @ref LLP 0011#boot-is-a-readiness-barrier — a just-booted iOS 27 simulator can take more than 15 s per spawn.
 const ARMING_TIMEOUT_MS = 30_000;
 
+// @ref LLP 0033#running-and-closed-apps — only withdraw unclaimed files for the departing owner.
+function withdrawQueuedRequests(record: RecordedCapability | undefined, ownerPid?: number) {
+  if (!Array.isArray(record?.queuedRequests)) return;
+  for (const item of record.queuedRequests) {
+    if (ownerPid !== undefined && item.ownerPid !== ownerPid) continue;
+    try {
+      createKeychainMailbox(item.container).withdrawSync(item.name);
+    } catch {
+      console.warn(
+        "Could not withdraw a queued Keychain request. It may still apply before expiry.",
+      );
+    }
+  }
+}
+
+function withoutOwner(record: RecordedCapability, ownerPid: number): RecordedCapability {
+  const remaining = { ...record, ownerPids: record.ownerPids.filter((pid) => pid !== ownerPid) };
+  if (record.queuedRequests)
+    remaining.queuedRequests = record.queuedRequests.filter((item) => item.ownerPid !== ownerPid);
+  return remaining;
+}
+
 function releaseLaunchStateUnlocked(
   udid: string,
   ownerPid: number,
@@ -81,8 +104,8 @@ function releaseLaunchStateUnlocked(
       kept[name] = record;
       continue;
     }
-    const owners = record.ownerPids.filter((pid) => pid !== ownerPid);
-    if (owners.length > 0) kept[name] = { ...record, ownerPids: owners };
+    withdrawQueuedRequests(record, ownerPid);
+    if (record.ownerPids.length > 1) kept[name] = withoutOwner(record, ownerPid);
     else released.push(record);
   }
   const sessionPids = previous.sessionPids?.filter((pid) => pid !== ownerPid);
@@ -771,12 +794,10 @@ export async function configureCapability(
             ...state,
             capabilities: {
               ...state.capabilities,
-              [definition.name]: {
-                ...current,
-                ownerPids: current.ownerPids.filter((pid) => pid !== ownerPid),
-              },
+              [definition.name]: withoutOwner(current, ownerPid),
             },
           });
+          withdrawQueuedRequests(current, ownerPid);
           return;
         }
       }
@@ -960,14 +981,18 @@ async function enableCapabilitiesUnlocked(
     }
   }
   const added = Object.fromEntries(
-    capabilities.map((capability) => [
-      capability.name,
-      {
-        ...capability,
-        bundleId,
-        ownerPids: ownersFor(previous?.capabilities[capability.name], ownerPid),
-      },
-    ]),
+    capabilities.map((capability) => {
+      const current = previous?.capabilities[capability.name];
+      return [
+        capability.name,
+        {
+          ...capability,
+          bundleId,
+          ...(current?.queuedRequests && { queuedRequests: current.queuedRequests }),
+          ownerPids: ownersFor(current, ownerPid),
+        },
+      ];
+    }),
   );
   const state: LaunchState = {
     ...(previous ?? { launchArgs: [], capabilities: {} }),
@@ -1024,8 +1049,9 @@ export async function releaseCapabilityOwnership(
       // Only ownership changed; the config and the running app's reader stay in place.
       writeLaunchState(udid, {
         ...state,
-        capabilities: { ...state.capabilities, [name]: { ...capability, ownerPids: owners } },
+        capabilities: { ...state.capabilities, [name]: withoutOwner(capability, ownerPid) },
       });
+      withdrawQueuedRequests(capability, ownerPid);
     }
   });
 }
@@ -1064,6 +1090,7 @@ async function disableCapabilityUnlocked(
     assertCapabilityLoaderBuilt(udid);
     state.sessionPids = [...new Set([...(state.sessionPids ?? []), process.pid])];
     if (!(await withdrawLaunchState(udid, state))) armedHere.add(udid);
+    withdrawQueuedRequests(previous?.capabilities[name]);
     return;
   }
   // A launch-only record (no capability, nothing armed) is not ours to clear: a no-op disable keeps it.
@@ -1091,6 +1118,7 @@ async function disableCapabilityUnlocked(
   } else {
     return;
   }
+  withdrawQueuedRequests(previous?.capabilities[name]);
   if (relaunch && removed && booted) await relaunchTarget(udid, bundleId, state);
 }
 

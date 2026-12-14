@@ -37,6 +37,8 @@ export interface RecordedCapability extends Capability {
   bundleId: string | null;
   /** Empty keeps the capability alive after a one-shot command exits. */
   ownerPids: number[];
+  /** Unclaimed CLI requests, without their contents. */
+  queuedRequests?: { ownerPid: number; container: string; name: string }[];
   /** Boot enrollment survives session release; policy changes do not withdraw it. */
   resident?: {
     /** Null only between preboot preparation and binding the new Simulator boot. */

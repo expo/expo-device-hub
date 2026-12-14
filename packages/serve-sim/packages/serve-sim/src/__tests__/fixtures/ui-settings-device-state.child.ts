@@ -21,7 +21,9 @@ mock.module("child_process", () => ({
   },
 }));
 
+const native = { ...(await import("../../native")) };
 mock.module("../../native", () => ({
+  ...native,
   setHardwareKeyboard: async (_udid: string, enabled: boolean) => {
     hardwareKeyboardUpdates.push(enabled);
     return hardwareKeyboardResult;
