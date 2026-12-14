@@ -73,12 +73,11 @@ export function sdpAnswerAcceptsAudio(sdp: unknown): boolean {
 
 /**
  * Checks the browser-local audio transceiver currentDirection after setRemoteDescription.
- * Undefined passes through for environments/mocks without currentDirection.
+ * Undefined (no audio transceiver) fails closed.
  */
 export function transceiverAcceptsAudio(
   direction: RTCRtpTransceiverDirection | null | undefined,
 ): boolean {
-  if (direction === undefined) return true;
   return direction === "recvonly" || direction === "sendrecv";
 }
 

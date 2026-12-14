@@ -66,10 +66,11 @@ describe("sdpAnswerAcceptsAudio", () => {
 });
 
 describe("transceiverAcceptsAudio", () => {
-  test("accepts recvonly, sendrecv, and undefined; rejects inactive, sendonly, stopped, null", () => {
+  test("accepts recvonly and sendrecv; rejects inactive, sendonly, stopped, null, undefined", () => {
     expect(transceiverAcceptsAudio("recvonly")).toBe(true);
     expect(transceiverAcceptsAudio("sendrecv")).toBe(true);
-    expect(transceiverAcceptsAudio(undefined)).toBe(true);
+    // Browsers always define currentDirection; undefined means no audio transceiver.
+    expect(transceiverAcceptsAudio(undefined)).toBe(false);
     expect(transceiverAcceptsAudio("inactive")).toBe(false);
     expect(transceiverAcceptsAudio("sendonly")).toBe(false);
     expect(transceiverAcceptsAudio("stopped")).toBe(false);
