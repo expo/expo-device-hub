@@ -5,9 +5,10 @@
 //     whether it runs audio input or output IO. Reading these properties opens no device
 //     and asks for no permission. `self` is the probe, which these reads make a HAL client.
 //
-//   audio-probe decode-opus
+//   audio-probe decode-opus [channels]
 //     Reads Opus packets from stdin, each as a 4-byte little-endian length and the packet,
-//     decodes them with AudioToolbox, and writes 48 kHz mono float32 PCM to stdout.
+//     decodes them with AudioToolbox, and writes 48 kHz float32 PCM to stdout: mono, or
+//     interleaved when channels is 2.
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <stdio.h>
@@ -52,6 +53,7 @@ static int probeProcess(pid_t pid) {
 typedef struct {
   unsigned char *data;
   UInt32 size;
+  UInt32 channels;
   AudioStreamPacketDescription description;
   int consumed;
 } PacketInput;
@@ -68,7 +70,7 @@ static OSStatus providePacket(AudioConverterRef converter, UInt32 *packetCount,
   input->consumed = 1;
   buffers->mBuffers[0].mData = input->data;
   buffers->mBuffers[0].mDataByteSize = input->size;
-  buffers->mBuffers[0].mNumberChannels = 1;
+  buffers->mBuffers[0].mNumberChannels = input->channels;
   input->description.mStartOffset = 0;
   input->description.mDataByteSize = input->size;
   input->description.mVariableFramesInPacket = 0;
@@ -77,28 +79,28 @@ static OSStatus providePacket(AudioConverterRef converter, UInt32 *packetCount,
   return noErr;
 }
 
-static int decodeOpus(void) {
+static int decodeOpus(UInt32 channels) {
   AudioStreamBasicDescription opus = {0};
   opus.mSampleRate = 48000;
   opus.mFormatID = kAudioFormatOpus;
-  opus.mChannelsPerFrame = 1;
+  opus.mChannelsPerFrame = channels;
   opus.mFramesPerPacket = 960;
   AudioStreamBasicDescription pcm = {0};
   pcm.mSampleRate = 48000;
   pcm.mFormatID = kAudioFormatLinearPCM;
   pcm.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-  pcm.mChannelsPerFrame = 1;
+  pcm.mChannelsPerFrame = channels;
   pcm.mBitsPerChannel = 32;
-  pcm.mBytesPerFrame = 4;
+  pcm.mBytesPerFrame = 4 * channels;
   pcm.mFramesPerPacket = 1;
-  pcm.mBytesPerPacket = 4;
+  pcm.mBytesPerPacket = 4 * channels;
   AudioConverterRef converter = NULL;
   OSStatus status = AudioConverterNew(&opus, &pcm, &converter);
   if (status != noErr) {
     fprintf(stderr, "AudioConverterNew failed: %d\n", (int)status);
     return 1;
   }
-  float output[5760];
+  float output[5760 * 2];
   unsigned char packet[4000];
   unsigned char header[4];
   while (fread(header, 1, 4, stdin) == 4) {
@@ -107,11 +109,11 @@ static int decodeOpus(void) {
       fprintf(stderr, "bad packet length %u\n", length);
       return 1;
     }
-    PacketInput input = {.data = packet, .size = length};
-    UInt32 frames = sizeof(output) / sizeof(output[0]);
+    PacketInput input = {.data = packet, .size = length, .channels = channels};
+    UInt32 frames = sizeof(output) / sizeof(output[0]) / channels;
     AudioBufferList list;
     list.mNumberBuffers = 1;
-    list.mBuffers[0].mNumberChannels = 1;
+    list.mBuffers[0].mNumberChannels = channels;
     list.mBuffers[0].mDataByteSize = sizeof(output);
     list.mBuffers[0].mData = output;
     status = AudioConverterFillComplexBuffer(converter, providePacket, &input, &frames, &list, NULL);
@@ -119,7 +121,7 @@ static int decodeOpus(void) {
       fprintf(stderr, "decode failed: %d\n", (int)status);
       return 1;
     }
-    fwrite(output, sizeof(float), frames, stdout);
+    fwrite(output, sizeof(float), frames * channels, stdout);
   }
   AudioConverterDispose(converter);
   return 0;
@@ -133,7 +135,10 @@ int main(int argc, char **argv) {
     }
     return result;
   }
-  if (argc == 2 && strcmp(argv[1], "decode-opus") == 0) return decodeOpus();
-  fprintf(stderr, "usage: audio-probe process <pid|self>... | audio-probe decode-opus\n");
+  if ((argc == 2 || argc == 3) && strcmp(argv[1], "decode-opus") == 0) {
+    int channels = argc == 3 ? atoi(argv[2]) : 1;
+    if (channels == 1 || channels == 2) return decodeOpus((UInt32)channels);
+  }
+  fprintf(stderr, "usage: audio-probe process <pid|self>... | audio-probe decode-opus [1|2]\n");
   return 2;
 }

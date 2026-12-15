@@ -12,13 +12,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Playout requests succeed and do nothing: nothing ever reads the playout data.
 @interface SSPushAudioDevice : NSObject
 
-/// Mono at `sampleRate`. The push methods downmix interleaved input to mono.
+/// Stereo at `sampleRate`. libwebrtc records both channels as they are pushed.
 - (instancetype)initWithSampleRate:(double)sampleRate NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
-/// Delivers interleaved float32 frames to libwebrtc on the calling thread.
-/// Returns NO and drops the frames when libwebrtc is not recording, or for more than
-/// one second of frames.
+/// Delivers interleaved float32 stereo frames to libwebrtc on the calling thread.
+/// Returns NO and drops the frames when libwebrtc is not recording, when `channelCount`
+/// is not 2, or for more than one second of frames.
 - (BOOL)pushInterleavedFloat32:(const float *)samples
                     frameCount:(NSUInteger)frameCount
                   channelCount:(NSUInteger)channelCount;

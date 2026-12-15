@@ -1250,7 +1250,7 @@ final class WebRTCPublisher: @unchecked Sendable {
                 self.attachVideoTrack(to: peerConnection, session: session,
                                       codec: lowLevelOffer ? "VP8" : request.codec)
                 let audioTransceiver = self.answerAudio(on: peerConnection)
-                peerConnection.answer(for: constraints) { answer, error in
+                peerConnection.answer(for: constraints) { created, error in
                     self.queue.async {
                         if let error {
                             self.failOffer(session, error, completion)
@@ -1260,10 +1260,14 @@ final class WebRTCPublisher: @unchecked Sendable {
                             self.failOffer(session, self.makeError("WebRTC offer was superseded"), completion)
                             return
                         }
-                        guard let answer else {
+                        guard let created else {
                             self.failOffer(session, self.makeError("answer creation returned nil"), completion)
                             return
                         }
+                        // @ref LLP 0032#negotiation — item 7: libwebrtc answers with its own Opus defaults, without stereo.
+                        let answer = LKRTCSessionDescription(
+                            type: .answer, sdp: OpusStereoPolicy.addingStereo(toAnswer: created.sdp)
+                        )
                         if H264LevelPolicy.negotiatedLevel(offer: request.sdp, answer: answer.sdp) != nil,
                            (self.encodeCanvas.width == 0 || self.encodeCanvas.height == 0) {
                             self.failOffer(
