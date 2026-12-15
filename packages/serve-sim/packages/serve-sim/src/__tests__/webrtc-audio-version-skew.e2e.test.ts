@@ -427,7 +427,9 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         async () => {
           levels = await cdp.evaluate<number[][]>(stereoLevels);
           const [[left440, left880], [right440, right880]] = levels as [number[], number[]];
-          return left440! - left880! > 20 && right880! - right440! > 20;
+          // Each tone is clearly present on its side, and 20 dB above the other side's tone.
+          const heard = left440! > -60 && right880! > -60;
+          return heard && left440! - left880! > 20 && right880! - right440! > 20;
         },
         5_000,
         200,

@@ -65,6 +65,8 @@ export class DeviceAudioController {
     this.stopAnalyserPoll();
     this.setActivity(false);
     if (this.audioContext.state === "closed") {
+      // No track yet (a restart): the next one builds a new context.
+      if (!this.currentTrack) return;
       // Unmuted: one replacement, resumed. Muted, or closed again before it ran: release the
       // pipeline and keep the closed context, so the next click builds a new one.
       if (!this.muted && !this.replacedNotRun) {
@@ -247,6 +249,8 @@ export class DeviceAudioController {
   resetForNewPreview(): void {
     this.mute();
     this.setActivity(false);
+    // A context kept open for a restart's next track is not for the new preview.
+    if (!this.currentTrack) this.closeAudioContext();
   }
 
   dispose(): void {

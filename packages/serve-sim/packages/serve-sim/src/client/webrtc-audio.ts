@@ -161,11 +161,13 @@ export function hasActiveAudioSyncSource(
 }
 
 const OPUS_RTPMAP = /^a=rtpmap:(\d+) opus\/48000\/2$/i;
-const FMTP = /^a=fmtp:(\d+) (.*)$/;
+const FMTP = /^a=fmtp:(\d+)(?:\s+(.*))?$/;
+const STEREO_PARAM = /^stereo=/i;
 
 /**
  * Asks for stereo Opus: sets `stereo=1` on each Opus `a=fmtp` line of the audio sections,
- * and adds the line after `a=rtpmap` when Opus has none. Other lines stay as they are.
+ * and adds the line after `a=rtpmap` when Opus has none. A line that already asks for stereo,
+ * and every other line, stays as it is.
  * @ref LLP 0032#negotiation — stereo from capture to playback; the offer asks for stereo=1
  */
 export function requestStereoOpus(sdp: string): string {
@@ -181,12 +183,19 @@ export function requestStereoOpus(sdp: string): string {
       const opus = new Set(section.flatMap((line) => OPUS_RTPMAP.exec(line)?.[1] ?? []));
       const withFmtp = new Set<string>();
       const rewritten = section.map((line) => {
-        const [, pt, params] = FMTP.exec(line) ?? [];
+        const [, pt, params = ""] = FMTP.exec(line) ?? [];
         if (!pt || !opus.has(pt)) return line;
         withFmtp.add(pt);
-        const kept = params!.split(";").filter((param) => !/^\s*stereo=/.test(param));
-        if (kept.length === params!.split(";").length) return `${line};stereo=1`;
-        return line.replace(/(^a=fmtp:\d+ |;)\s*stereo=[^;]*/, "$1stereo=1");
+        const all = params
+          .split(";")
+          .map((param) => param.trim())
+          .filter(Boolean);
+        const stereo = all.filter((param) => STEREO_PARAM.test(param));
+        if (stereo.length > 0 && stereo.every((param) => param.slice(7).trim() === "1")) {
+          return line;
+        }
+        const kept = all.filter((param) => !STEREO_PARAM.test(param));
+        return `a=fmtp:${pt} ${[...kept, "stereo=1"].join(";")}`;
       });
       return rewritten.flatMap((line) => {
         const pt = OPUS_RTPMAP.exec(line)?.[1];

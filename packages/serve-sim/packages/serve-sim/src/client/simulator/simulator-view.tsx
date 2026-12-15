@@ -1476,7 +1476,7 @@ export function SimulatorView({
           audioTrack={audioState.track}
           statsAudioActive={audioState.statsActive}
           portalTarget={playbackOverlayTarget}
-          resetKey={url}
+          resetKey={wsUrlProp ?? url}
         />
       )}
       {!hideControls && (

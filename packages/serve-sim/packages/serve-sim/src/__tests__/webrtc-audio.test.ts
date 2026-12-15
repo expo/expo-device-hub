@@ -217,7 +217,19 @@ describe("requestStereoOpus", () => {
     const once = requestStereoOpus(OFFER);
     expect(requestStereoOpus(once)).toBe(once);
     const mono = OFFER.replace("minptime=10;", "stereo=0;minptime=10;");
-    expect(requestStereoOpus(mono)).toContain("a=fmtp:111 stereo=1;minptime=10;useinbandfec=1\r\n");
+    expect(requestStereoOpus(mono)).toContain("a=fmtp:111 minptime=10;useinbandfec=1;stereo=1\r\n");
+  });
+
+  test("replaces every stereo value in any case, and keeps a line that already asks for stereo", () => {
+    const fmtp = (line: string) =>
+      requestStereoOpus(`m=audio 9 RTP/AVP 111\na=rtpmap:111 opus/48000/2\n${line}`).split("\n")[2];
+    expect(fmtp("a=fmtp:111 stereo=0;minptime=10;STEREO=0")).toBe(
+      "a=fmtp:111 minptime=10;stereo=1",
+    );
+    expect(fmtp("a=fmtp:111 minptime=10;")).toBe("a=fmtp:111 minptime=10;stereo=1");
+    expect(fmtp("a=fmtp:111 ")).toBe("a=fmtp:111 stereo=1");
+    expect(fmtp("a=fmtp:111")).toBe("a=fmtp:111 stereo=1");
+    expect(fmtp("a=fmtp:111 minptime=10; Stereo=1")).toBe("a=fmtp:111 minptime=10; Stereo=1");
   });
 
   test("adds an fmtp line when Opus has none, and keeps LF-only SDP", () => {

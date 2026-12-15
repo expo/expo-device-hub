@@ -128,7 +128,8 @@ const { DuoPanelStreams } = await import("../../client/components/duo-panel-stre
 const { setStreamAudioStatsActive, setStreamAudioTrack } =
   await import("../../client/webrtc-audio-stream");
 const { AUDIO_VOLUME_STORAGE_KEY } = await import("../../client/audio-volume");
-const { forgetUnmutedPreview } = await import("../../client/components/audio-controls");
+const { AudioControls, forgetUnmutedPreview } =
+  await import("../../client/components/audio-controls");
 const { RESUME_TIMEOUT_MS } = await import("../../client/simulator/audio-playback");
 
 let dom: Window;
@@ -418,7 +419,70 @@ test("keeps unmute across a restart the viewer did not ask for; a new preview st
   await click();
   await remount();
   await renderSim(makeAudioStream());
-  expect([pressed(), connected()]).toEqual(["false", false]);
+  expect([pressed(), connected(audioContexts.at(-1))]).toEqual(["false", false]);
+  // Back to the device unmuted before the switch: a new preview, so muted.
+  await remount();
+  await renderSim(makeAudioStream(), "webrtc", "http://localhost:3200");
+  expect(pressed()).toBe("false");
+});
+
+test("names a preview by its device, also when devices share a server URL", async () => {
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  // An embedded server gives every device the same `url`; `wsUrl` names the device.
+  const sim = (udid: string) =>
+    act(async () =>
+      root.render(
+        <SimulatorView
+          url="http://127.0.0.1:3100"
+          wsUrl={`ws://127.0.0.1:3100/helper/${udid}/ws`}
+          streamMode="webrtc"
+          webRtcStream={makeAudioStream()}
+          onStreamTouch={input}
+          hideControls
+        />,
+      ),
+    );
+  await sim("A");
+  await click();
+  await remount();
+  await sim("B");
+  expect(pressed()).toBe("false");
+  await click();
+  await sim("A");
+  expect(pressed()).toBe("false");
+  // With no key, nothing is remembered.
+  const track = new FakeTrack("audio") as unknown as MediaStreamTrack;
+  await remount();
+  await act(async () => root.render(<AudioControls audioTrack={track} />));
+  await click();
+  await remount();
+  await act(async () => root.render(<AudioControls audioTrack={track} />));
+  expect(pressed()).toBe("false");
+});
+
+test("while a restart has no track: a close waits for the next track; a device switch releases the context", async () => {
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  const close = (ctx: FakeAudioContext) =>
+    act(async () => {
+      ctx.state = "closed";
+      ctx.dispatchEvent(new Event("statechange"));
+      await Bun.sleep(1);
+    });
+  await renderSim(makeAudioStream());
+  await click();
+  await renderSim(null);
+  expect(audioContexts[0]!.closeCalls).toBe(0);
+  await close(audioContexts[0]!);
+  // The next track builds a context, and one replacement is still allowed for it.
+  resumeMode = "hang";
+  await renderSim(makeAudioStream());
+  resumeMode = "ok";
+  await close(audioContexts.at(-1)!);
+  expect([audioContexts.length, pressed()]).toEqual([3, "true"]);
+  await renderSim(null);
+  const kept = audioContexts.at(-1)!;
+  await renderSim(null, "webrtc", "http://localhost:3300");
+  expect(kept.closeCalls).toBe(1);
 });
 
 test("a refused replacement does not block the one replacement after the next click", async () => {
@@ -619,7 +683,7 @@ test("DuoPanelStreams renders one visible audio control outside hidden sources a
         <DuoModelView onTouch={input} onScroll={input}>
           {(target) => (
             <DuoPanelStreams
-              streamUrl="http://localhost:3100/stream.avcc"
+              streamUrl="http://localhost:3100/helper/A/stream.avcc"
               mode="webrtc"
               activeScreenId={activeScreenId}
               playbackOverlayTarget={target}
@@ -633,11 +697,23 @@ test("DuoPanelStreams renders one visible audio control outside hidden sources a
         </DuoModelView>,
       ),
     );
-  // Unmuted in the single view of the same device: the Duo view stays unmuted.
-  await renderSim(makeAudioStream());
+  // Unmuted in the single view of the same device (an embedded server's URLs): Duo stays unmuted.
+  await act(async () =>
+    root.render(
+      <SimulatorView
+        url="http://localhost:3100"
+        wsUrl="ws://localhost:3100/helper/A/ws"
+        streamMode="webrtc"
+        webRtcStream={makeAudioStream()}
+        onStreamTouch={input}
+        hideControls
+      />,
+    ),
+  );
   await act(async () => (qBtn()!.click(), await Bun.sleep(1)));
   await remount();
   await renderDuo(1);
+  await act(() => Bun.sleep(1));
   const buttons = container.querySelectorAll('[data-testid="audio-mute-button"]');
   expect(buttons).toHaveLength(1);
   expect(buttons[0]!.closest('[aria-hidden="true"], [data-duo-panel]')).toBeNull();
