@@ -73,12 +73,15 @@ mock.module("../../socket/client-control", () => ({
   },
 }));
 
-type OpenOptions = { udid: string; signal: AbortSignal; onError: (message: string) => void };
+type FailureReason = "disconnected" | "claim-ended" | "track-ended";
+type OpenOptions = {
+  udid: string;
+  signal: AbortSignal;
+  onError: (message: string, reason: FailureReason) => void;
+};
 type TestSession = {
   label: string;
   start(): void;
-  pause(): void;
-  resume(): void;
   stop(): void;
 };
 const sessionLog: string[] = [];
@@ -86,12 +89,6 @@ const defaultOpenMic = async (_options: OpenOptions): Promise<TestSession> => ({
   label: "Test microphone",
   start() {
     sessionLog.push("start");
-  },
-  pause() {
-    sessionLog.push("pause");
-  },
-  resume() {
-    sessionLog.push("resume");
   },
   stop() {
     sessionLog.push("stop");
@@ -103,7 +100,12 @@ type HeldMic = { udid: string; session: TestSession; abort: AbortController };
 let heldMic: HeldMic | null = null;
 let micSupported = true;
 let failedMicMessage: string | null = null;
-type FailureListener = (udid: string, abort: AbortController, message: string) => void;
+type FailureListener = (
+  udid: string,
+  abort: AbortController,
+  message: string,
+  reason: FailureReason,
+) => void;
 const failureListeners = new Set<FailureListener>();
 mock.module("../../client/utils/browser-mic", () => ({
   BROWSER_MIC_FRAME_BLOCKED: "frame blocked",
@@ -133,12 +135,17 @@ mock.module("../../client/utils/browser-mic", () => ({
       heldMic = null;
     }
   },
-  reportBrowserMicFailure: (udid: string, abort: AbortController, message: string) => {
+  reportBrowserMicFailure: (
+    udid: string,
+    abort: AbortController,
+    message: string,
+    reason: FailureReason,
+  ) => {
     if (heldMic && heldMic.abort === abort) {
       heldMic = null;
       if (failureListeners.size === 0) failedMicMessage = message;
     }
-    for (const listener of Array.from(failureListeners)) listener(udid, abort, message);
+    for (const listener of Array.from(failureListeners)) listener(udid, abort, message, reason);
   },
   onBrowserMicFailure: (listener: FailureListener) => {
     failureListeners.add(listener);
@@ -483,7 +490,7 @@ test("picking the browser microphone while a file plays hot-swaps to the stream"
   expect(primary()).toBe("Disable");
 });
 
-test("switching from the browser to a file pauses the stream until the switch lands", async () => {
+test("switching from the browser to a file keeps the stream sending until the switch lands", async () => {
   await mount(IDLE);
   await pickBrowser();
   await click("aria-label", "Enable");
@@ -501,13 +508,16 @@ test("switching from the browser to a file pauses the stream until the switch la
       params: { source: "file", target: "/tmp/speech.wav", loop: false, udid: UDID },
     },
   ]);
-  expect(sessionLog).toEqual(["start", "pause"]);
+  // The helper plays the stream until the file commits, so the session is not stopped before that.
+  expect(sessionLog).toEqual(["start"]);
+  expect(audioStops).toEqual([]);
   expect(heldMic).toBeNull();
   release();
   await settle();
-  expect(sessionLog).toEqual(["start", "pause", "stop"]);
+  expect(sessionLog).toEqual(["start", "stop"]);
   expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
   expect(pill()).toBe("armed");
+  expect(banners("error")).toEqual([]);
 });
 
 test("Clear on a playing source switches the helper to silence and offers Enable again", async () => {
@@ -675,11 +685,11 @@ test("a browser microphone failure releases the helper's stream and shows the re
   await mount(IDLE);
   await pickBrowser();
   await click("aria-label", "Enable");
-  reportBrowserMicFailure(UDID, opens[0]!.signal as never, "wrong controller");
+  reportBrowserMicFailure(UDID, opens[0]!.signal as never, "wrong controller", "track-ended");
   await settle();
   expect(banners("error")).toEqual([]);
   const held = heldMic!;
-  reportBrowserMicFailure(UDID, held.abort, "The microphone stopped.");
+  reportBrowserMicFailure(UDID, held.abort, "The microphone stopped.", "track-ended");
   await settle();
   expect(banners("error")).toEqual(["The microphone stopped."]);
   expect(pill()).toBe("disconnected");
@@ -735,8 +745,6 @@ test("Cancel during the permission prompt stops the late microphone and sends no
     start() {
       sessionLog.push("start");
     },
-    pause() {},
-    resume() {},
     stop() {
       sessionLog.push("stop");
     },
@@ -804,8 +812,6 @@ test("page hide cancels a pending microphone request without leaving the panel b
   complete({
     label: "Late microphone",
     start() {},
-    pause() {},
-    resume() {},
     stop: () => sessionLog.push("stop"),
   });
   await settle();
@@ -866,12 +872,12 @@ test("clearing an active browser microphone stops capture and switches the helpe
     action: "mic.switch",
     params: { udid: UDID, source: "silence" },
   });
-  expect(sessionLog).toEqual(["start", "pause", "stop"]);
+  expect(sessionLog).toEqual(["start", "stop"]);
   expect(primary()).toBe("Enable");
   expect(preview()).toMatchObject({ mode: "silence" });
 });
 
-test("a rejected file switch resumes the paused browser microphone when the helper kept stream", async () => {
+test("a rejected file switch keeps the browser microphone sending when the helper kept stream", async () => {
   await mount(IDLE);
   await pickBrowser();
   await click("aria-label", "Enable");
@@ -882,7 +888,7 @@ test("a rejected file switch resumes the paused browser microphone when the help
   failureStderr = "could not decode audio file";
   await pickFile("broken.wav");
 
-  expect(sessionLog).toEqual(["start", "pause", "resume"]);
+  expect(sessionLog).toEqual(["start"]);
   expect(heldMic?.udid).toBe(UDID);
   expect(preview()).toMatchObject({ mode: "browser", micName: "Test microphone" });
   expect(primary()).toBe("Disable");
@@ -890,7 +896,7 @@ test("a rejected file switch resumes the paused browser microphone when the help
   expect(banners("warning")).toEqual([]);
 });
 
-test("recovery retries a live timeout status reply before deciding whether to stop the browser mic", async () => {
+test("recovery retries a live timeout status reply before it decides whether to stop the browser mic", async () => {
   await mount(IDLE);
   await pickBrowser();
   await click("aria-label", "Enable");
@@ -909,7 +915,7 @@ test("recovery retries a live timeout status reply before deciding whether to st
   await settle();
 
   expect(fetched.length - fetchesBefore).toBe(2);
-  expect(sessionLog).toEqual(["start", "pause", "resume"]);
+  expect(sessionLog).toEqual(["start"]);
   expect(heldMic?.udid).toBe(UDID);
   expect(preview()).toMatchObject({ mode: "browser", micName: "Test microphone" });
   expect(primary()).toBe("Disable");
@@ -1171,7 +1177,7 @@ test("onBrowserMicFailure matches simulator UDIDs case-insensitively", async () 
   await pickBrowser();
   await click("aria-label", "Enable");
   const held = heldMic!;
-  reportBrowserMicFailure(UDID.toLowerCase(), held.abort, "The microphone stopped.");
+  reportBrowserMicFailure(UDID.toLowerCase(), held.abort, "The microphone stopped.", "track-ended");
   await settle();
   expect(banners("error")).toEqual(["The microphone stopped."]);
   expect(pill()).toBe("disconnected");
@@ -1187,4 +1193,269 @@ test("mic.enable JSON stdout with playing state marks the pill Active and shows 
   expect(pill()).toBe("active");
   expect(playButton()?.["aria-label"]).toBe("Replay");
   expect(primary()).toBe("Disable");
+});
+
+const ENDED = { ...PLAYING, playbackState: "ended", loop: false, connected: false };
+const STREAM = { alive: true, source: "stream", connected: true };
+// The abort controller of the running browser session. A switch away releases the held session.
+const leavingSession = () => ({ abort: heldMic!.abort });
+
+test("a poll that finds the ended file playing again does not open the browser microphone the user picked", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus(ENDED);
+  expect(primary()).toBe("Enable");
+
+  // The user picks the browser microphone and does not click Enable.
+  await pickBrowser();
+  expect(preview()?.mode).toBe("browser");
+  expect(opens).toEqual([]);
+  await pollStatus(ENDED);
+  expect(preview()?.mode).toBe("browser");
+
+  // Another tab or the CLI plays the same file again.
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(opens).toEqual([]);
+  expect(sessionLog).toEqual([]);
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+  // The panel shows the feed that plays, not the source that was never enabled.
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("active");
+});
+
+test("a poll that finds the ended file playing again does not switch to a file the user staged", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus(ENDED);
+
+  await pickFile("other.wav");
+  expect(preview()).toMatchObject({ mode: "file", fileName: "other.wav" });
+  await click("aria-label", "Loop: off — tap to toggle");
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(loopButton()["aria-pressed"]).toBe(false);
+  expect(primary()).toBe("Disable");
+});
+
+test("a file whose upload ends after another session replayed the ended file waits for Enable", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus(ENDED);
+
+  let finishUpload!: (path: string) => void;
+  uploadImpl = (file, prefix, ext) => {
+    uploads.push({ name: file.name, prefix, ext });
+    return new Promise<string>((resolve) => {
+      finishUpload = resolve;
+    });
+  };
+  const input = find("type", "file")!;
+  const file = new File([new Uint8Array([1, 2])], "slow.wav", { type: "audio/wav" });
+  const upload = (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [file], value: "slow.wav" },
+  });
+  await settle();
+  // The panel still shows the ended file, so this poll changes only the enabled state.
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(preview()?.mode).toBe("uploading");
+  expect(primary()).toBe("Disable");
+
+  finishUpload("/tmp/slow.wav");
+  await upload;
+  await settle();
+  // The user picked the file while nothing was enabled, so it does not replace the replay.
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+});
+
+test("a refused microphone and a failed status read show the playing file again on the next poll, with no second request", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+
+  openMic = async () => {
+    throw Object.assign(new Error("Microphone access was refused."), { name: "NotAllowedError" });
+  };
+  // The status read after the failed switch gets no answer from the helper.
+  status = { alive: true, error: "helper timeout" };
+  await pickBrowser();
+  expect(opens).toHaveLength(1);
+  expect(banners("error")).toEqual(["Microphone access was refused."]);
+  // No read landed, so the panel still has the source that the user picked.
+  expect(preview()?.mode).toBe("browser");
+
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("active");
+  expect(banners("error")).toEqual(["Microphone access was refused."]);
+
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(opens).toHaveLength(1);
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+});
+
+for (const reason of ["track-ended", "claim-ended"] as const) {
+  test(`the outgoing browser microphone that fails (${reason}) during a switch to a file leaves no error`, async () => {
+    await mount(IDLE);
+    await pickBrowser();
+    await click("aria-label", "Enable");
+    const { abort } = leavingSession();
+    let release!: () => void;
+    actionGates.set(
+      "mic.switch",
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    await pickFile("speech.wav");
+    expect(calls.at(-1)?.action).toBe("mic.switch");
+
+    reportBrowserMicFailure(UDID, abort, "The microphone stopped.", reason);
+    await settle();
+    expect(banners("error")).toEqual([]);
+    // The switch is still in flight: the panel did not give it up.
+    expect(find("aria-label", "Choose microphone source")?.disabled).toBe(true);
+
+    release();
+    await settle();
+    expect(banners("error")).toEqual([]);
+    expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+    expect(primary()).toBe("Disable");
+    expect(pill()).toBe("armed");
+    expect(audioStops).toEqual([]);
+  });
+}
+
+test("a closed preview connection during a switch away from the browser microphone still fails the feed", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const { abort } = leavingSession();
+  actionGates.set("mic.switch", new Promise(() => {}));
+  await pickFile("speech.wav");
+
+  reportBrowserMicFailure(UDID, abort, "The preview connection closed.", "disconnected");
+  await settle();
+  expect(banners("error")).toEqual(["The preview connection closed."]);
+  expect(primary()).toBe("Enable");
+  expect(pill()).toBe("disconnected");
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+});
+
+test("a rejected file switch reports the browser microphone that ended during the switch", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const { abort } = leavingSession();
+  let release!: () => void;
+  actionGates.set(
+    "mic.switch",
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  status = STREAM;
+  failingActions.push("mic.switch");
+  await pickFile("broken.wav");
+  reportBrowserMicFailure(UDID, abort, "The microphone stopped.", "track-ended");
+  await settle();
+  expect(banners("error")).toEqual([]);
+
+  release();
+  await settle();
+  // The helper kept the stream, but this tab has no capture to send to it.
+  expect(banners("error")).toEqual(["The microphone stopped."]);
+  expect(preview()?.mode).toBe("browser");
+  expect(primary()).toBe("Enable");
+  expect(pill()).toBe("disconnected");
+  expect(heldMic).toBeNull();
+  expect(sessionLog).toEqual(["start", "stop"]);
+});
+
+test("a feed that the server ended is selected again when the user picks Browser microphone", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  reportBrowserMicFailure(UDID, heldMic!.abort, "This tab no longer sends audio.", "claim-ended");
+  await settle();
+  expect(banners("error")).toEqual(["This tab no longer sends audio."]);
+  expect(sessionLog).toEqual(["start", "stop"]);
+
+  // The helper still has the stream as its source, with no tab that sends audio.
+  await pollStatus({ alive: true, source: "stream", connected: false });
+  expect(opens).toHaveLength(1);
+  expect(pill()).toBe("disconnected");
+
+  await pickBrowser();
+  expect(opens).toHaveLength(2);
+  expect(calls.map((call) => [call.action, call.params.source])).toEqual([
+    ["mic.enable", "stream"],
+    ["mic.switch", "stream"],
+  ]);
+  expect(sessionLog).toEqual(["start", "stop", "start"]);
+  expect(banners("error")).toEqual([]);
+});
+
+test("picking Browser microphone clears the messages of the file source", async () => {
+  await mount(IDLE);
+  await pickFile("photo.png", "image/png");
+  expect(banners("error")).toEqual(["Unsupported file type: image/png"]);
+  await pickBrowser();
+  expect(banners("error")).toEqual([]);
+  expect(preview()?.mode).toBe("browser");
+
+  await click("aria-label", "Clear source");
+  const input = find("type", "file")!;
+  const large = { name: "long.wav", type: "audio/wav", size: 200 * 1024 * 1024 };
+  await (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [large], value: "long.wav" },
+  });
+  await settle();
+  expect(banners("warning")).toEqual(["Large audio file (>100 MB) — the upload may take a while"]);
+  await pickBrowser();
+  expect(banners("warning")).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+test("the clear icon stays readable when disabled, and a disabled Source button does not look clickable", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  const clear = String(find("aria-label", "Clear source")!.className).split(" ");
+  expect(clear).toContain("text-white/80");
+  expect(clear).toContain("disabled:opacity-50");
+  expect(clear).toContain("disabled:cursor-not-allowed");
+  expect(clear.filter((name) => name.startsWith("hover:"))).toEqual([]);
+
+  const sourceButton = String(find("aria-label", "Choose microphone source")!.className).split(" ");
+  expect(sourceButton).toContain("disabled:opacity-50");
+  expect(sourceButton).toContain("disabled:cursor-not-allowed");
+  expect(sourceButton.filter((name) => name.startsWith("hover:"))).toEqual([]);
+  expect(sourceButton.filter((name) => name.startsWith("enabled:hover:")).length).toBe(3);
+});
+
+test("the armed text does not promise the beginning of the file for a recording", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  expect(pill()).toBe("armed");
+  const text = findAll(tree, (props) => typeof props.children === "string")
+    .map((props) => props.children as string)
+    .filter((children) => children.includes("an app records"));
+  expect(text).toEqual(["Plays when an app records. Play now restarts from the beginning."]);
 });
