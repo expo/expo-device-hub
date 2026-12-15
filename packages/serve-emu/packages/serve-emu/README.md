@@ -785,7 +785,8 @@ available viewer transports, and ICE configuration to the authenticated UI;
 `/health` redacts TURN credentials.
 
 WebRTC also carries an emulator's audio output. When the offer has a receivable
-Opus audio m-line, the device is an emulator, and the host's ffmpeg has
+Opus audio m-line, the device is an emulator with a gRPC endpoint with a token
+(Device Hub starts emulators with `-grpc-use-token`), and the host's ffmpeg has
 libopus, the answer sends 20 ms stereo Opus packets on that m-line (gRPC
 `streamAudio`, encoded on the host), with `stereo=1;sprop-stereo=1` in its
 Opus `a=fmtp` line. Otherwise the answer marks every audio

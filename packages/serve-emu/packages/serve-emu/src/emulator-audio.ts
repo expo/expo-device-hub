@@ -5,6 +5,7 @@ import {
   type AudioOutputFormat,
   type EmulatorAudioPacket,
   type EmulatorGrpcDiscoveryDependencies,
+  type GrpcEndpoint,
 } from "./emulator-grpc.ts";
 import type { WebRtcAudioSource } from "./webrtc-publisher.ts";
 import {
@@ -519,12 +520,17 @@ export function createEmulatorAudioSource(
   options: {
     capture?: EmulatorAudioCapture;
     canEncode?: (signal?: AbortSignal) => Promise<boolean>;
+    findEndpoint?: (serial: string) => GrpcEndpoint | null;
   } = {},
 ): WebRtcAudioSource {
   const capture = options.capture ?? new EmulatorAudioCapture({ serial });
   const canEncode = options.canEncode ?? supportsLibopus;
+  const findEndpoint = options.findEndpoint ?? findEmulatorGrpcEndpoint;
   return {
-    available: async (signal) => isEmulatorSerial(serial) && (await canEncode(signal)),
+    // Capture reads only an endpoint with a token: without one, answer audio inactive instead of
+    // sending silence for ever (LLP 0032 Negotiation 2).
+    available: async (signal) =>
+      isEmulatorSerial(serial) && !!findEndpoint(serial)?.token && (await canEncode(signal)),
     subscribe: (listener) => capture.subscribe(listener),
     close: () => capture.close(),
     snapshot: () => capture.snapshot(),

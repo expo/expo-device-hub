@@ -669,11 +669,20 @@ describe("WebRtcPublisher audio", () => {
 });
 
 describe("createEmulatorAudioSource", () => {
-  test("offers audio only for an emulator whose ffmpeg has libopus", async () => {
+  test("offers audio only for an emulator with a gRPC token whose ffmpeg has libopus", async () => {
     const canEncode = async () => true;
-    expect(await createEmulatorAudioSource("emulator-5554", { canEncode }).available()).toBe(true);
-    expect(await createEmulatorAudioSource("R5CT1234567", { canEncode }).available()).toBe(false);
-    const noOpus = createEmulatorAudioSource("emulator-5554", { canEncode: async () => false });
-    expect(await noOpus.available()).toBe(false);
+    const token = { port: 8554, token: "secret", avdName: null };
+    const findEndpoint = () => token;
+    const source = (serial: string, options = {}) =>
+      createEmulatorAudioSource(serial, { canEncode, findEndpoint, ...options });
+    expect(await source("emulator-5554").available()).toBe(true);
+    expect(await source("R5CT1234567").available()).toBe(false);
+    expect(await source("emulator-5554", { canEncode: async () => false }).available()).toBe(false);
+    // Capture uses only a token endpoint, so audio without one would only ever be silence.
+    for (const endpoint of [null, { ...token, token: null }]) {
+      expect(await source("emulator-5554", { findEndpoint: () => endpoint }).available()).toBe(
+        false,
+      );
+    }
   });
 });
