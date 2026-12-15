@@ -1,10 +1,13 @@
+import { isEmulatorSerial } from "./device-capabilities.ts";
 import {
   EmulatorGrpcClient,
   findEmulatorGrpcEndpoint,
   type AudioOutputFormat,
   type EmulatorAudioPacket,
   type EmulatorGrpcDiscoveryDependencies,
+  type GrpcEndpoint,
 } from "./emulator-grpc.ts";
+import type { WebRtcAudioSource } from "./webrtc-publisher.ts";
 import {
   OPUS_CHANNELS,
   OPUS_FRAME_BYTES,
@@ -12,6 +15,7 @@ import {
   OPUS_SAMPLE_RATE,
   OpusEncoder,
   type OpusEncoderOptions,
+  supportsLibopus,
 } from "./opus-encoder.ts";
 
 /** The format that serve-emu asks `streamAudio` for: what Opus encodes without resampling. */
@@ -505,4 +509,30 @@ export class EmulatorAudioCapture {
     if (!encoder || this.#encoder !== encoder) return;
     this.#encoderBlockedSinceMs ??= this.#clock.now();
   }
+}
+
+/**
+ * The WebRTC audio source of one device: its emulator capture. Audio is available only for an
+ * emulator, and only when ffmpeg has libopus; otherwise the answer turns audio off.
+ */
+export function createEmulatorAudioSource(
+  serial: string,
+  options: {
+    capture?: EmulatorAudioCapture;
+    canEncode?: (signal?: AbortSignal) => Promise<boolean>;
+    findEndpoint?: (serial: string) => GrpcEndpoint | null;
+  } = {},
+): WebRtcAudioSource {
+  const capture = options.capture ?? new EmulatorAudioCapture({ serial });
+  const canEncode = options.canEncode ?? supportsLibopus;
+  const findEndpoint = options.findEndpoint ?? findEmulatorGrpcEndpoint;
+  return {
+    // Capture reads only an endpoint with a token: without one, answer audio inactive instead of
+    // sending silence for ever (LLP 0032 Negotiation 2).
+    available: async (signal) =>
+      isEmulatorSerial(serial) && !!findEndpoint(serial)?.token && (await canEncode(signal)),
+    subscribe: (listener) => capture.subscribe(listener),
+    close: () => capture.close(),
+    snapshot: () => capture.snapshot(),
+  };
 }

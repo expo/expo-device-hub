@@ -97,6 +97,7 @@ import {
   isEmulatorSerial,
   type EmulatorCaptureOptions,
 } from "./device-capabilities.ts";
+import { createEmulatorAudioSource } from "./emulator-audio.ts";
 import {
   GPU_CAPTURE_REPLACED_CODE,
   GpuCaptureReplacedError,
@@ -1083,6 +1084,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
     const generation = sessionGeneration;
     const task = openWebRtcPublisher({
       settings: webRtcStreamSettings,
+      audio: createEmulatorAudioSource(opts.serial),
       onKeyframeRequest: requestVideoReset,
     })
       .then((publisher) => {

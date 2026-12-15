@@ -69,11 +69,22 @@ export function oggOpusFile(packets: Buffer[]): Buffer {
   return Buffer.concat(pages);
 }
 
-/** Decodes Ogg Opus to 48 kHz mono s16le samples with ffmpeg. */
-export function decodeOggOpus(ogg: Buffer): Int16Array {
+/** Decodes Ogg Opus to 48 kHz s16le samples with ffmpeg: mono, or interleaved stereo. */
+export function decodeOggOpus(ogg: Buffer, channels: 1 | 2 = 1): Int16Array {
   const result = spawnSync(
     resolveFfmpeg(),
-    ["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "pipe:1"],
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      "pipe:0",
+      "-f",
+      "s16le",
+      "-ac",
+      `${channels}`,
+      "pipe:1",
+    ],
     { input: ogg, maxBuffer: 64 * 1024 * 1024 },
   );
   if (result.status !== 0) throw new Error(`ffmpeg decode failed: ${result.stderr}`);
@@ -81,15 +92,21 @@ export function decodeOggOpus(ogg: Buffer): Int16Array {
   return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.length / 2));
 }
 
-/** 20 ms frames of a stereo sine at `amplitude` (0 to 1), as s16le. */
-export function sineFrames(frequency: number, frames: number, amplitude = 0.5): Buffer[] {
+/** 20 ms frames of a stereo sine at `amplitude` (0 to 1), as s16le; the right channel can differ. */
+export function sineFrames(
+  frequency: number,
+  frames: number,
+  amplitude = 0.5,
+  rightFrequency = frequency,
+): Buffer[] {
   return Array.from({ length: frames }, (_, frameIndex) => {
     const frame = Buffer.alloc(3840);
     for (let sample = 0; sample < 960; sample++) {
       const time = (frameIndex * 960 + sample) / 48_000;
-      const value = Math.round(amplitude * 32767 * Math.sin(2 * Math.PI * frequency * time));
-      frame.writeInt16LE(value, sample * 4);
-      frame.writeInt16LE(value, sample * 4 + 2);
+      const sine = (hz: number) =>
+        Math.round(amplitude * 32767 * Math.sin(2 * Math.PI * hz * time));
+      frame.writeInt16LE(sine(frequency), sample * 4);
+      frame.writeInt16LE(sine(rightFrequency), sample * 4 + 2);
     }
     return frame;
   });

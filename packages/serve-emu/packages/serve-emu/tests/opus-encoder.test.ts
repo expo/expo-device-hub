@@ -11,7 +11,7 @@ import {
   opusEncoderArgs,
   supportsLibopus,
 } from "../src/opus-encoder.ts";
-import { dominantFrequency } from "./fixtures/audio.ts";
+import { dominantFrequency, stereoChannel } from "./fixtures/audio.ts";
 import { decodeOggOpus, oggOpusFile, oggPage, sineFrames } from "./fixtures/opus.ts";
 
 const OPUS_HEAD = Buffer.concat([Buffer.from("OpusHead", "latin1"), Buffer.alloc(11)]);
@@ -315,13 +315,16 @@ async function encodeWithFfmpeg(
 describe("OpusEncoder with ffmpeg", () => {
   // Needs ffmpeg with libopus; the Android audio output EAS workflow installs it and runs this.
   test.skipIf(!ffmpegHasLibopus)(
-    "encodes 20 ms frames to packets that decode to the same tone",
+    "encodes 20 ms frames to packets that decode to the same tone on each channel",
     async () => {
-      const { packets, reasons } = await encodeWithFfmpeg(sineFrames(440, 50));
+      const { packets, reasons } = await encodeWithFfmpeg(sineFrames(440, 50, 0.5, 1_000));
       expect(reasons).toEqual([]);
       expect(packets.length).toBeGreaterThanOrEqual(45);
-      const samples = decodeOggOpus(oggOpusFile(packets));
-      expect(dominantFrequency(samples.subarray(4_800, 4_800 + 19_200))).toBe(440);
+      // No downmix: each channel keeps its own tone (LLP 0032, stereo from capture to playback).
+      const samples = decodeOggOpus(oggOpusFile(packets), 2);
+      const [left, right] = [stereoChannel(samples, 0), stereoChannel(samples, 1)];
+      expect(dominantFrequency(left.subarray(4_800, 4_800 + 19_200))).toBe(440);
+      expect(dominantFrequency(right.subarray(4_800, 4_800 + 19_200))).toBe(1_000);
     },
     15_000,
   );

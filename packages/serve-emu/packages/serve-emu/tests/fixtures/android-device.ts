@@ -101,7 +101,12 @@ export async function prepareAudioDevice(serial: string, toneDex: string): Promi
 }
 
 /** Plays a sine of `frequency` Hz for `millis` ms as app media audio, and waits for it. */
-export function playTone(serial: string, frequency: number, millis: number): Promise<void> {
+export function playTone(
+  serial: string,
+  frequency: number,
+  millis: number,
+  rightFrequency = frequency,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       "adb",
@@ -109,7 +114,7 @@ export function playTone(serial: string, frequency: number, millis: number): Pro
         "-s",
         serial,
         "shell",
-        `CLASSPATH=${TONE_DEX_ON_DEVICE} app_process / Tone ${frequency} ${millis}`,
+        `CLASSPATH=${TONE_DEX_ON_DEVICE} app_process / Tone ${frequency} ${millis} ${rightFrequency}`,
       ],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
