@@ -2,10 +2,10 @@
 
 **Type:** Decision
 **Status:** Draft
-**Systems:** ServeSim, ServeEmu, HubClient, CI
+**Systems:** ServeSim, ServeEmu, HubClient, HubComponents, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-12-11
-**Revised:** 2026-12-14 (Android capture: gRPC token at boot); 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
+**Revised:** 2026-12-15 (Negotiation: stereo from capture to playback; Browser playback: keep unmute across a restart); 2026-12-14 (Browser playback: the playing-sound sign needs a running `AudioContext`; where the UI lives); 2026-12-14 (Android capture: gRPC token at boot); 2026-12-14 (Browser playback: resume after an interruption; permission lost after a rebuild); 2026-12-11 (Negotiation: old serve-emu answers `sendonly` with no audio)
 **Related:** LLP 0002, LLP 0007, LLP 0026
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
@@ -116,16 +116,25 @@ Spike on a Medium Phone API 37 AVD, emulator 37.2.13, macOS host, 2026-12-09 [ob
    The control hides again when the peer restarts or closes. The last check also hides the control when a server accepts audio but then cannot capture, for example when the iOS permission is missing.
 
 6. **Send audio packets without gaps.** While capture runs, a server sends Opus packets continuously, also during silence. It does not use Opus DTX. The browser needs packets for check 5 and for the "device is playing sound" sign.
+7. **Stereo from capture to playback.** Audio keeps 2 channels at every step. No layer mixes the channels to mono [confirmed: Eric Dauenhauer, 2026-12-15].
+   - **Capture.** The iOS helper and Android `streamAudio` give 2 channels.
+   - **Encode.** Each server encodes 2-channel Opus, and its answer's Opus `a=fmtp` line has `stereo=1` and `sprop-stereo=1`.
+   - **Offer.** The browser's offer asks for stereo: its Opus `a=fmtp` line has `stereo=1`. libwebrtc encodes Opus in mono unless the remote description asks for stereo, and Chrome does not ask by default [inferred].
+   - **Playback.** The browser plays both channels and does not mix them to mono. The volume control and the "playing sound" sign do not change the channel count.
+   - **Why.** Left and right stay correct, and sound that is out of phase between the channels does not cancel. Stereo Opus at about 64 kbps is small next to the video bitrate [inferred].
+   - **Test.** Each layer's end-to-end test sends a different tone on each channel and checks that each tone arrives on its own channel.
 
 ### Browser playback
 
 1. **Always start muted.** A new preview never plays device sound before the viewer acts. This holds even when the device is playing sound.
 2. **Obvious controls.** While audio is available, a mute button and a volume slider are visible on the device view. While muted and the device plays sound, the view shows that the device is playing sound.
+   - **The sign needs a running `AudioContext`.** The browser measures the sound level with Web Audio [observed: PR #765 `useDeviceAudio`]. A browser can keep the `AudioContext` suspended until the first click, and then the sign does not show before that click [inferred].
 3. **Unmute only from a viewer action.** The click on the mute button starts playback in that gesture, so browser autoplay rules allow it.
    - **After an interruption, resume.** When playback stops while the viewer has it unmuted (for example, iOS Safari interrupts the audio, or the browser suspends or closes the `AudioContext`), the browser tries to resume playback without a click. If the browser refuses, the control shows muted, and the viewer must click to hear sound again [confirmed: Eric Dauenhauer, 2026-12-14].
+   - **Keep unmute across a restart that the viewer did not ask for.** Examples are an ICE retry, a codec restart, and a Duo 2D or 3D switch. Each gives a new audio track. When the viewer had audio unmuted, the new track plays unmuted, and the browser uses the resume rule above. If the browser refuses, the control shows muted. A new preview (a page load or a different device) still starts muted [confirmed: Eric Dauenhauer, 2026-12-15].
 4. **Remember volume, not mute.** The browser remembers the volume level for each browser. Mute always starts on.
 5. **No audio control without WebRTC.** MJPEG and H.264 previews carry no audio, so the control is hidden.
-6. **Where the UI lives.** Device Hub shows the control in `@expo/hub-client` for iOS and Android. The serve-sim standalone preview has its own control. The serve-emu standalone preview gets no audio UI.
+6. **Where the UI lives.** `@expo/hub-client` has the control (`AudioControls`) and the playback hook (`useDeviceAudio`), for iOS and Android. In the Device Hub dashboard, the device frame in `@expo/hub-components` owns the audio and shows the control below the frame, so audio continues across a 2D and 3D switch [observed: PR #765 `PhoneFrame.tsx`]. The serve-sim standalone preview has its own control. The serve-emu standalone preview gets no audio UI.
 
 ### Capture lifetime
 
