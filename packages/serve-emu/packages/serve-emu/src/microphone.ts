@@ -193,7 +193,7 @@ export async function handleMicrophoneRequest(
     const operationId = context.operationId ?? injectors.beginOperation();
     try {
       const options = parseMicrophoneReplayOptions(url.searchParams);
-      await injectors.syncBoot(serial);
+      await injectors.syncBoot(serial, { beforeOperationId: operationId });
       context.beforeMutation?.();
       if (!injectors.isOperationCurrent(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
@@ -212,7 +212,7 @@ export async function handleMicrophoneRequest(
   const operationId = context.operationId ?? injectors.beginOperation();
   try {
     if (request.method === "DELETE") {
-      await injectors.syncBoot(serial);
+      await injectors.syncBoot(serial, { beforeOperationId: operationId });
       context.beforeMutation?.();
       if (!injectors.commitOperation(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
@@ -221,7 +221,7 @@ export async function handleMicrophoneRequest(
     }
     if (request.method === "PATCH") {
       const { loop } = parseMicrophoneLoopOption(url.searchParams);
-      await injectors.syncBoot(serial);
+      await injectors.syncBoot(serial, { beforeOperationId: operationId });
       context.beforeMutation?.();
       if (!injectors.isOperationCurrent(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
@@ -232,7 +232,10 @@ export async function handleMicrophoneRequest(
     }
     const options = parseMicrophonePlayOptions(url.searchParams);
     assertMicrophoneSupported(serial);
-    const initialBootId = await injectors.syncBoot(serial);
+    const initialBootId = await injectors.syncBoot(serial, { beforeOperationId: operationId });
+    if (!injectors.isOperationCurrent(serial, operationId)) {
+      throw new MicrophoneInputError("microphone request was superseded", 409);
+    }
     const bytes = await readBodyLimited(request, MAX_MIC_AUDIO_UPLOAD_BYTES);
     const decode = context.decode ?? ((audio, signal) => decodeMicAudio(audio, signal));
     const pcm = await decode(bytes, request.signal);

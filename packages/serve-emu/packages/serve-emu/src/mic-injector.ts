@@ -177,6 +177,10 @@ export class MicInjector {
   /** The last known recording state. Live audio is kept only while it is true and fresh. */
   #recording = false;
   #lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;
+  /** True while pacing waits out stop carryover before the first write of a resumed recording. */
+  #drainingCarryover = false;
+  /** True while `#loop()` is awaiting `#verifyBoot`, so re-entrant `dispose()` does not self-deadlock. */
+  #verifyingBoot = false;
   #state: MicrophoneStreamState = "idle";
   #lastError: string | null = null;
   #stream: AudioInjectionStream | null = null;
@@ -282,8 +286,8 @@ export class MicInjector {
     const source = this.#source;
     if (source?.kind !== "stream" || source.id !== streamId) return false;
     source.buffer.setSampleRate(sampleRate);
-    if (!this.#isRecordingFresh()) {
-      // LLP 0026 (Android rule 2a) — audio that nothing records must not queue.
+    if (!this.#isRecordingFresh() || this.#drainingCarryover) {
+      // LLP 0026 (Android rule 4) — audio that nothing records must not queue.
       source.buffer.clear();
       return true;
     }
@@ -361,7 +365,7 @@ export class MicInjector {
   async dispose(): Promise<void> {
     if (this.#abort.signal.aborted) return;
     this.#abort.abort(new Error("microphone injector disposed"));
-    if (this.#run) {
+    if (this.#run && !this.#verifyingBoot) {
       const active = this.#run.catch(() => {});
       if (!(await this.#settlesWithin(active, END_TIMEOUT_MS))) {
         // A write that waits for an HTTP/2 drain wakes only when the call settles. An emulator
@@ -380,6 +384,8 @@ export class MicInjector {
     this.#streamAbort.abort(new Error("microphone injector disposed"));
     this.#resetStream();
     this.#recording = false;
+    this.#lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;
+    this.#drainingCarryover = false;
     this.#state = "idle";
   }
 
@@ -574,6 +580,9 @@ export class MicInjector {
           this.#lastError = MIC_BUSY_ERROR;
           this.#source = null;
           this.#state = "idle";
+          this.#recording = false;
+          this.#lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;
+          this.#drainingCarryover = false;
           this.#stream = null;
           this.#resetStream();
           this.#run = null;
@@ -596,15 +605,20 @@ export class MicInjector {
         this.#lastError = message;
         this.#state = "waiting";
         this.#recording = false;
+        this.#lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;
+        this.#drainingCarryover = false;
         if (this.#source?.kind === "stream") this.#source.buffer.clear();
         this.#stream = null;
         this.#resetStream();
         if (this.#verifyBoot) {
           let sameBoot = true;
+          this.#verifyingBoot = true;
           try {
             sameBoot = await this.#verifyBoot(signal);
           } catch {
             sameBoot = true;
+          } finally {
+            this.#verifyingBoot = false;
           }
           if (!sameBoot) {
             if (!signal.aborted) {
@@ -806,6 +820,7 @@ export class MicInjector {
         // recording stops, keep the full unread estimate so the next recording drains it before
         // new writes begin; polling cannot prove how early a new recording started, so we never
         // credit unverified idle-poll time as drained audio.
+        this.#drainingCarryover = false;
         if (!paused) {
           // Live audio queued just before the stop would play stale at the next recording.
           const source = this.#source;
@@ -842,6 +857,9 @@ export class MicInjector {
         carryoverMs = 0;
         staleCarryoverMs = 0;
         clearSawInactive();
+        // While waiting out stop carryover before the first write of the resumed recording, drop
+        // incoming live PCM so it does not fill the 240 ms jitter buffer and lock in extra delay.
+        this.#drainingCarryover = sentMs + PACKET_MS > MAX_AHEAD_MS;
       }
       if (sentMs - (this.#now() - startedAt) < -MAX_AHEAD_MS) {
         // The event loop stalled. A burst to catch up would overwrite itself in realtime
@@ -855,6 +873,7 @@ export class MicInjector {
         // The call or the recording can change during the wait. Check them again.
         continue;
       }
+      this.#drainingCarryover = false;
       await stream.write(this.#nextPacket());
       hasWritten = true;
       onWrite?.();
@@ -968,23 +987,30 @@ export class MicInjectors {
     return true;
   }
 
+  #advanceWatermarks(serial: string, seq: number): void {
+    if (seq > (this.#disposedSeq.get(serial) ?? 0)) this.#disposedSeq.set(serial, seq);
+    if (seq > (this.#committedSeq.get(serial) ?? 0)) this.#committedSeq.set(serial, seq);
+  }
+
   /**
    * Verifies that `serial` still belongs to the same emulator boot. When the boot identity
    * changes (or disappears), disposes the stale injector so a new emulator on the same serial
-   * starts clean. Returns the current boot identity, or null if unavailable.
+   * starts clean. Pass `beforeOperationId` when checking on entry to a request that already
+   * captured an `operationId`, so older operations are invalidated without self-invalidating
+   * the caller. Returns the current boot identity, or null if unavailable.
    */
-  async syncBoot(serial: string): Promise<string | null> {
+  async syncBoot(serial: string, options?: { beforeOperationId?: number }): Promise<string | null> {
     let bootId: string | null;
     try {
       bootId = await this.#readBootId(serial);
     } catch {
       return this.#bootIds.get(serial) ?? this.#pendingBootIds.get(serial) ?? null;
     }
+    const ceilingSeq = options?.beforeOperationId;
     if (this.#injectors.has(serial)) {
       const recorded = this.#bootIds.get(serial);
       if (recorded !== undefined && recorded !== null && bootId !== recorded) {
-        await this.delete(serial);
-        if (bootId !== null) this.#pendingBootIds.set(serial, bootId);
+        await this.#deleteWithSeq(serial, { ceilingSeq, nextBootId: bootId });
         return bootId;
       }
       if ((recorded === undefined || recorded === null) && bootId !== null) {
@@ -993,9 +1019,7 @@ export class MicInjectors {
     } else {
       const pending = this.#pendingBootIds.get(serial);
       if (pending !== undefined && pending !== null && bootId !== pending) {
-        const seq = ++this.#nextSeq;
-        this.#disposedSeq.set(serial, seq);
-        this.#committedSeq.set(serial, seq);
+        this.#advanceWatermarks(serial, ceilingSeq ?? ++this.#nextSeq);
       }
       if (bootId !== null) this.#pendingBootIds.set(serial, bootId);
       else this.#pendingBootIds.delete(serial);
@@ -1075,21 +1099,27 @@ export class MicInjectors {
     );
   }
 
+  async #deleteWithSeq(
+    serial: string,
+    options?: { ceilingSeq?: number; nextBootId?: string | null },
+  ): Promise<void> {
+    this.#advanceWatermarks(serial, options?.ceilingSeq ?? ++this.#nextSeq);
+    this.#bootIds.delete(serial);
+    if (options?.nextBootId) this.#pendingBootIds.set(serial, options.nextBootId);
+    else this.#pendingBootIds.delete(serial);
+    const injector = this.#injectors.get(serial);
+    if (!injector) return;
+    this.#injectors.delete(serial);
+    await injector.dispose();
+  }
+
   /**
    * Removes and disposes a serial's injector and invalidates pending operations for `serial`,
    * even when no injector exists yet. Call it when its emulator stops or changes boot, so a new
    * emulator that gets the same serial does not record the old audio.
    */
   async delete(serial: string): Promise<void> {
-    const seq = ++this.#nextSeq;
-    this.#disposedSeq.set(serial, seq);
-    this.#committedSeq.set(serial, seq);
-    this.#bootIds.delete(serial);
-    this.#pendingBootIds.delete(serial);
-    const injector = this.#injectors.get(serial);
-    if (!injector) return;
-    this.#injectors.delete(serial);
-    await injector.dispose();
+    await this.#deleteWithSeq(serial);
   }
 
   async disposeAll(): Promise<void> {

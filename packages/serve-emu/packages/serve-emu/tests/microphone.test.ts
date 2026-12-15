@@ -37,8 +37,8 @@ const json = async (response: Response | null) =>
 
 /** Injectors that never see a recording, so they never open a call. */
 function quietInjectors(): MicInjectors {
-  return new MicInjectors(
-    (serial) =>
+  return new MicInjectors({
+    create: (serial) =>
       new MicInjector(serial, {
         isRecording: async () => false,
         openStream: async () => {
@@ -53,7 +53,8 @@ function quietInjectors(): MicInjectors {
             });
           }),
       }),
-  );
+    readBootId: () => null,
+  });
 }
 
 function request(method: string, path: string, body?: Uint8Array): Request {
@@ -127,8 +128,8 @@ describe("handleMicrophoneRequest", () => {
   });
 
   test("clears source and busy error on DELETE after FAILED_PRECONDITION (grpc-status 9)", async () => {
-    const injectors = new MicInjectors(
-      (serial) =>
+    const injectors = new MicInjectors({
+      create: (serial) =>
         new MicInjector(serial, {
           isRecording: async () => true,
           openAfterRecordingMs: 0,
@@ -148,7 +149,8 @@ describe("handleMicrophoneRequest", () => {
           },
           log: () => {},
         }),
-    );
+      readBootId: () => null,
+    });
 
     const played = await call(injectors, "POST", "/api/microphone/audio?label=tone", {
       body: new Uint8Array([1, 2, 3]),
@@ -472,16 +474,26 @@ describe("middleware microphone routes", () => {
       const bodyReady = new Promise<void>((resolve) => {
         releaseChunk = resolve;
       });
+      let notifyReading!: () => void;
+      const reading = new Promise<void>((resolve) => {
+        notifyReading = resolve;
+      });
       const wavBytes = pcmWav(Buffer.alloc(16, 1));
+      let pulls = 0;
       const stream = new ReadableStream<Uint8Array>({
-        async start(controller) {
-          controller.enqueue(wavBytes.subarray(0, 12));
+        async pull(controller) {
+          pulls++;
+          if (pulls === 1) {
+            controller.enqueue(wavBytes.subarray(0, 12));
+            return;
+          }
+          notifyReading();
           await bodyReady;
           controller.enqueue(wavBytes.subarray(12));
           controller.close();
         },
       });
-      return { stream, releaseChunk };
+      return { stream, reading, releaseChunk };
     };
 
     // Case 1: /api/avds/stop while POST body is still uploading.
@@ -499,14 +511,14 @@ describe("middleware microphone routes", () => {
           },
         },
       );
-      const { stream, releaseChunk } = buildStreamingWav();
+      const { stream, reading, releaseChunk } = buildStreamingWav();
       const pendingUpload = router.handleRequest(
         new Request(`http://router.test/api/microphone/audio?device=${SERIAL}&label=stale`, {
           method: "POST",
           body: stream,
         }),
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await reading;
       const stopRes = await router.handleRequest(
         new Request("http://router.test/api/avds/stop", {
           method: "POST",
@@ -537,14 +549,14 @@ describe("middleware microphone routes", () => {
           listAllDevices: async () => devices,
         },
       );
-      const { stream, releaseChunk } = buildStreamingWav();
+      const { stream, reading, releaseChunk } = buildStreamingWav();
       const pendingUpload = router.handleRequest(
         new Request(`http://router.test/api/microphone/audio?device=${SERIAL}&label=stale`, {
           method: "POST",
           body: stream,
         }),
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await reading;
       await router.stopAll();
       releaseChunk();
       const uploadRes = await pendingUpload;
@@ -623,8 +635,49 @@ describe("middleware microphone routes", () => {
       new Request("http://router.test/api/microphone/replay", { method: "POST" }),
     );
     expect(replay!.status).toBe(409);
+    expect(await replay!.json()).toMatchObject({ ok: false, error: "no audio clip loaded" });
     const status = await router.handleRequest(new Request("http://router.test/api/microphone"));
     expect(parseMicrophoneStatusResponse(await status!.json()).microphone).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+
+    // Also verify PATCH, POST upload, and offline DELETE succeed/report accurately right after a boot change.
+    const uploaded2 = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?label=boot2&loop=false", {
+        method: "POST",
+        body: new Uint8Array(pcmWav(Buffer.alloc(16, 1))),
+      }),
+    );
+    expect(uploaded2!.status).toBe(200);
+    bootId = "pid_333.ini:3000:8554";
+    const patchAfterBoot = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?loop=true", { method: "PATCH" }),
+    );
+    expect(patchAfterBoot!.status).toBe(409);
+    expect(await patchAfterBoot!.json()).toMatchObject({
+      ok: false,
+      error: "no audio clip loaded",
+    });
+
+    // First POST upload directly after a boot change (without an intervening GET) must not self-invalidate.
+    bootId = "pid_444.ini:4000:8554";
+    const uploadedAfterPendingBootChange = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?label=boot4&loop=false", {
+        method: "POST",
+        body: new Uint8Array(pcmWav(Buffer.alloc(16, 1))),
+      }),
+    );
+    expect(uploadedAfterPendingBootChange!.status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "boot4" });
+
+    // DELETE directly after emulator exit (bootId -> null) must return 200 idle silence, not 409 superseded.
+    bootId = null;
+    const deletedAfterExit = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio", { method: "DELETE" }),
+    );
+    expect(deletedAfterExit!.status).toBe(200);
+    expect(parseMicrophoneStatusResponse(await deletedAfterExit!.json()).microphone).toMatchObject({
       stream: "idle",
       source: { kind: "silence" },
     });
@@ -632,6 +685,15 @@ describe("middleware microphone routes", () => {
   });
 
   test("keeps a paused microphone stream open across an ADB offline-to-online glitch on the same boot", async () => {
+    const waitForStreamState = async (expected: string, injectors: MicInjectors) => {
+      const deadline = Date.now() + 2_000;
+      while (injectors.status(SERIAL).stream !== expected) {
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for stream=${expected}`);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
     let devices: Device[] = [{ serial: SERIAL, state: "device" }];
     let bootId: string | null = "pid_500.ini:1000:8554";
     let recording = true;
@@ -669,11 +731,9 @@ describe("middleware microphone routes", () => {
     );
     expect(uploaded!.status).toBe(200);
     // Let the stream open, then pause between recordings (LLP 0026 Android rule 3).
-    await new Promise((r) => setTimeout(r, 50));
-    expect(injectors.status(SERIAL).stream).toBe("streaming");
+    await waitForStreamState("streaming", injectors);
     recording = false;
-    await new Promise((r) => setTimeout(r, 320));
-    expect(injectors.status(SERIAL).stream).toBe("paused");
+    await waitForStreamState("paused", injectors);
 
     // ADB temporarily reports the live emulator offline, but the host emulator process is unchanged.
     devices = [{ serial: SERIAL, state: "offline" }];
@@ -723,6 +783,7 @@ describe("middleware microphone routes", () => {
           },
           log: () => {},
         }),
+      readBootId: () => null,
     });
     const fakeApp = {
       serial: SERIAL,

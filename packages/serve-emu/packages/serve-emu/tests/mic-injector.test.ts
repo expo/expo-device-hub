@@ -1568,14 +1568,106 @@ describe("MicInjector live streams", () => {
     expect(injector.status().stream).toBe("streaming");
     await injector.dispose();
   });
+
+  test("resets recording freshness on grpc-status 9 busy exit so a later startStream drops idle PCM", async () => {
+    const clock = new FakeClock();
+    let recording = true;
+    let calls = 0;
+    const injector = new MicInjector("emulator-5554", {
+      now: () => clock.now,
+      wait: clock.wait,
+      isRecording: async () => recording,
+      openAfterRecordingMs: 0,
+      openStream: async () => {
+        calls++;
+        if (calls === 1) {
+          const done = Promise.reject(
+            new Error("injectAudio: grpc-status 9 (There can be only one microphone active)"),
+          );
+          done.catch(() => {});
+          return {
+            done,
+            write: async () => {
+              throw new Error("call has ended");
+            },
+            end: async () => {},
+          };
+        }
+        return fakeStream();
+      },
+      log: () => {},
+    });
+
+    injector.play(constantPcm(40, 100), { loop: false, label: "first" });
+    await clock.advance(0);
+    expect(injector.status().stream).toBe("idle");
+    expect(injector.status().lastError).toContain("Another Hub is already connected");
+
+    // Recording stops immediately after busy exit; within RECORDING_STALE_MS, a new live stream
+    // must still drop idle PCM while waiting.
+    recording = false;
+    await clock.advance(100);
+    const { streamId } = injector.startStream({ sampleRate: 44_100 });
+    expect(injector.pushStreamPcm(streamId, constantPcm(100, 200), 44_100)).toBe(true);
+    expect(injector.status().source).toMatchObject({
+      kind: "stream",
+      bufferedMs: 0,
+      droppedMs: 0,
+    });
+    await injector.dispose();
+  });
+
+  test("drops live PCM while waiting out stop carryover on resume so latency does not build up", async () => {
+    const { clock, injector, streams, setRecording } = setup();
+    setRecording(true);
+    const { streamId } = injector.startStream({ sampleRate: 44_100 });
+    await clock.advance(0);
+    expect(streams.length).toBe(1);
+
+    // Stop recording after packets have been written so stop carryover is charged (~350 ms).
+    setRecording(false);
+    await clock.advance(RECORDING_POLL_MS + PACKET_MS);
+    expect(injector.status().stream).toBe("paused");
+
+    // Resume recording: while pacing waits out the carryover before writing, live PCM must not
+    // accumulate in the jitter buffer or increment droppedMs.
+    setRecording(true);
+    await clock.advance(RECORDING_POLL_MS);
+    expect(injector.status().stream).toBe("streaming");
+    const writesAtResume = streams[0]!.packets.length;
+    for (let i = 0; i < 6; i++) {
+      expect(injector.pushStreamPcm(streamId, constantPcm(20, 400), 44_100)).toBe(true);
+      await clock.advance(20);
+    }
+    expect(streams[0]!.packets.length).toBe(writesAtResume);
+    expect(injector.status().source).toMatchObject({
+      kind: "stream",
+      bufferedMs: 0,
+      droppedMs: 0,
+    });
+
+    // Once carryover finishes draining, new live PCM flows normally again.
+    await clock.advance(300);
+    const writesAfterDrain = streams[0]!.packets.length;
+    expect(writesAfterDrain).toBeGreaterThan(writesAtResume);
+    expect(injector.pushStreamPcm(streamId, constantPcm(40, 200), 44_100)).toBe(true);
+    await clock.advance(40);
+    expect(
+      streams[0]!.packets.slice(writesAfterDrain).some((packet) => everySample(packet, 100)),
+    ).toBe(true);
+    await injector.dispose();
+  });
 });
 
 describe("MicInjectors", () => {
   test("keeps one injector per serial and reports idle without creating one", async () => {
     const created: string[] = [];
-    const injectors = new MicInjectors((serial) => {
-      created.push(serial);
-      return new MicInjector(serial, { openStream: async () => fakeStream() });
+    const injectors = new MicInjectors({
+      create: (serial) => {
+        created.push(serial);
+        return new MicInjector(serial, { openStream: async () => fakeStream() });
+      },
+      readBootId: () => null,
     });
     expect(injectors.status("emulator-5554")).toMatchObject({ stream: "idle" });
     expect(created).toEqual([]);
@@ -1586,9 +1678,10 @@ describe("MicInjectors", () => {
   });
 
   test("delete disposes a serial's injector, and the next get makes a new one", async () => {
-    const injectors = new MicInjectors(
-      (serial) => new MicInjector(serial, { isRecording: async () => false }),
-    );
+    const injectors = new MicInjectors({
+      create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+      readBootId: () => null,
+    });
     const old = injectors.get("emulator-5554");
     old.play(Buffer.alloc(4), { label: "old.wav", loop: true });
     await injectors.delete("emulator-5554");
@@ -1597,6 +1690,50 @@ describe("MicInjectors", () => {
     expect(injectors.get("emulator-5554")).not.toBe(old);
     // Deleting a serial with no injector does nothing.
     await injectors.delete("emulator-5556");
+    await injectors.disposeAll();
+  });
+
+  test("verifyBoot called from MicInjector.#loop settles cleanly without deadlocking on boot change", async () => {
+    let bootId: string | null = "pid_1.ini:1000:8554";
+    let verifySettled = false;
+    const injectors: MicInjectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          openStream: async () => {
+            bootId = "pid_2.ini:2000:8554";
+            throw new Error("emulator disconnected");
+          },
+          verifyBoot: async () => {
+            const same = await injectors.verifyBoot(serial);
+            verifySettled = true;
+            return same;
+          },
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+
+    const old = injectors.get("emulator-5554");
+    old.play(constantPcm(40, 100), { label: "boot1", loop: false });
+    const deadline = Date.now() + 500;
+    while (!verifySettled) {
+      if (Date.now() > deadline) {
+        throw new Error("verifyBoot deadlocked inside MicInjector.#loop");
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(injectors.status("emulator-5554")).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    // The new boot identity must have been recorded so the next operation starts cleanly on boot 2.
+    const op = injectors.beginOperation();
+    expect(await injectors.syncBoot("emulator-5554", { beforeOperationId: op })).toBe(
+      "pid_2.ini:2000:8554",
+    );
+    expect(injectors.commitOperation("emulator-5554", op)).toBe(true);
     await injectors.disposeAll();
   });
 });
