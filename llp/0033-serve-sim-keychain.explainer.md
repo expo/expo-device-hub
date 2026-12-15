@@ -77,8 +77,15 @@ The CLI selects a single booted iOS Simulator. When several booted iOS Simulator
 
 The `keychain.set`, `keychain.delete`, and `keychain.list` host actions run the same functions in the server process, so values never reach a child process's arguments ([LLP 0003](0003-serve-sim-http-api.spec.md#keychain-actions)).
 
+## Hub client
+
+`@expo/hub-client` sets `capabilities.keychain` when serve-sim's preview config has `keychain: true` and the client has controls connection settings for the device. `listKeychainKeys`, `setKeychainValues`, and `deleteKeychainValues` take an explicit app ID and return promises, so a write keeps its result while a relaunch moves the foreground to SpringBoard and back. They use the expo-secure-store layout, with SecureStore's `keychainService` as an option. The client waits up to 120 s, or 300 s with a relaunch. Device setup and lock contention can take longer. A write whose reply is lost through a timeout or a dropped connection asks the caller to verify the outcome in the app [observed: `ios-keychain.ts`, `useIosDevice.ts`]. Android clients report the capability as off.
+
+Controls require the helper to acknowledge writes and deletes. Open the app or request a relaunch. A failed action with no helper reply rejects. The client accepts `applied: false` from earlier preview builds as an unconfirmed result. The client refuses Keychain actions whose full JSON message exceeds the standalone server's 4 MiB WebSocket limit, including UTF-8, escaping, and the request ID [observed: `control-socket.ts`, `exec-ws.ts`].
+
 ## Not there yet
 
 - No Hub UI yet.
+- No Android support: serve-emu has no equivalent of the in-app write.
 - Items protected by biometrics (`kSecAttrAccessControl`) are not written.
 - Local queued requests can outlive the CLI that submitted them. The helper claims and removes them on its next launch. Older regular mailbox files are pruned on the next host request. Expiry bounds when an operation can take effect. File removal also needs a helper or host cleanup pass.
