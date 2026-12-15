@@ -66,15 +66,19 @@ export const emuCameraFeeds: EmulatorCameraFeeds = {
   seedPlaceholders: seedCameraFeeds,
 };
 
-const androidSession = new AndroidSession(router, async () => {
-  const listed = await listAndroidEmulators();
-  return {
-    ...listed,
-    devices: listed.devices.filter((device) =>
-      isSessionDevice(SERVER_SINGLE_DEVICE, device.platform, device.id),
-    ),
-  };
-});
+const androidSession = new AndroidSession(
+  router,
+  async () => {
+    const listed = await listAndroidEmulators();
+    return {
+      ...listed,
+      devices: listed.devices.filter((device) =>
+        isSessionDevice(SERVER_SINGLE_DEVICE, device.platform, device.id),
+      ),
+    };
+  },
+  serveEmuOptions.streamMode === "aim" ? serveEmuOptions.aimVideo : undefined,
+);
 
 export const startAndroidScreenRecording = async (directory: string): Promise<RecordingStart> =>
   // Both throw before any disk write, naming the variable to fix.

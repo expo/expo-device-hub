@@ -46,6 +46,11 @@ disabled because no video preamble is read in this control-only mode.
 
 ## AIM compositor video
 
+The AIM subscription and scrcpy control protocol dates from 2026-12-07.
+For saved video, the Hub shares the subscription with the recorder. See
+[LLP 0023](0023-android-recording-independent-of-stream.rfc.md#aim-recording-target)
+for the device selection and recording limits.
+
 A Hub operator can bind one local AIM compositor socket to one Android serial with
 `--platform android --single-device <serial> --aim-video-socket <absolute-path>`.
 The binding enables the `aim` capture source for that device. The guest runs a
