@@ -1,5 +1,10 @@
 import { raiseH264OfferLevel } from "./webrtc-sdp-level";
-import { answerAcceptsAudio, videoOnlyStream, watchAudioTrack } from "./webrtc-audio";
+import {
+  answerAcceptsAudio,
+  offerStereoOpus,
+  videoOnlyStream,
+  watchAudioTrack,
+} from "./webrtc-audio";
 import { startPlaybackStallWatchdog, type PlaybackStallWatchdog } from "./playback-stall-watchdog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readStatsBeforeDeadline } from "./bounded-webrtc-stats";
@@ -625,7 +630,14 @@ export function useWebRtcStream({
         };
 
         const offer = await peer.createOffer();
-        await peer.setLocalDescription(offer);
+        const stereoSdp = offer.sdp && offerStereoOpus(offer.sdp);
+        try {
+          await peer.setLocalDescription({ type: offer.type, sdp: stereoSdp });
+        } catch (error) {
+          if (stereoSdp === offer.sdp) throw error;
+          // A browser that refuses a changed offer still gets video, with mono audio.
+          await peer.setLocalDescription(offer);
+        }
         await waitForIce(peer);
         const local = peer.localDescription;
         if (!local) throw new Error("WebRTC offer was not created");

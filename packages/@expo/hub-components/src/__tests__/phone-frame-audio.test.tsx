@@ -47,18 +47,20 @@ const device = {
   platform: "ios",
   deviceModel: "ios:iphone-18-pro",
 } as Device;
+const newAudioTrack = () =>
+  ({
+    kind: "audio",
+    readyState: "live",
+    addEventListener() {},
+    removeEventListener() {},
+  }) as unknown as MediaStreamTrack;
 const client = {
   platform: "ios",
   status: "streaming",
   framePresented: true,
   screen: { width: 1206, height: 2622 },
   videoKind: "video",
-  audioTrack: {
-    kind: "audio",
-    readyState: "live",
-    addEventListener() {},
-    removeEventListener() {},
-  } as unknown as MediaStreamTrack,
+  audioTrack: newAudioTrack(),
   capabilities: { clipboard: false, fold: false },
   attachVideo() {},
   sendTouch() {},
@@ -74,12 +76,16 @@ const controlsInsideScreen = () =>
 function render(
   nextClient: DeviceClient,
   mode: "2d" | "3d",
-  extra: { agentInteraction?: AgentInteraction; preserveKeyboardFocus?: boolean } = {},
+  extra: {
+    agentInteraction?: AgentInteraction;
+    preserveKeyboardFocus?: boolean;
+    device?: Device;
+  } = {},
 ) {
   const element = (
     <PhoneFrame
-      {...extra}
       device={device}
+      {...extra}
       client={nextClient}
       DeviceScreen={DeviceScreen}
       DeviceModelScreen={FakeModelScreen}
@@ -110,6 +116,22 @@ test("PhoneFrame shows one control below the frame and keeps unmute across 2D an
   expect(byId("device-audio-controls")).toHaveLength(1);
   expect(byId("device-audio-controls")[0]!.props["data-audio-muted"]).toBe("false");
   expect(controlsInsideScreen()).toHaveLength(0);
+});
+
+test("PhoneFrame keeps unmute across a restart, and another device starts muted", async () => {
+  stubPage(1280);
+  await render(client, "2d");
+  await act(async () => byId("device-audio-mute-button")[0]!.props.onClick());
+  const muted = () => byId("device-audio-controls")[0]!.props["data-audio-muted"];
+
+  // A restart gives the same device a new audio track.
+  await render({ ...client, audioTrack: newAudioTrack() }, "2d");
+  expect(muted()).toBe("false");
+
+  await render({ ...client, audioTrack: newAudioTrack() }, "2d", {
+    device: { ...device, id: "phone-2" },
+  });
+  expect(muted()).toBe("true");
 });
 
 test("PhoneFrame puts the control in the screen corner on a phone-sized page", async () => {

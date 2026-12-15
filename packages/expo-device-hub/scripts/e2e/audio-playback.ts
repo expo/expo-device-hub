@@ -3,8 +3,8 @@
  * the controls appear only after audio RTP arrives, start muted with no path to the speakers,
  * show the "playing sound" sign after a click elsewhere, unmute from a real click on the
  * button, play again without a click when the browser suspends or closes the context, remember
- * the volume but not the unmute, and stay hidden when the answer accepts audio but no audio
- * arrives.
+ * the volume but not the unmute, keep the unmute across a restart, keep each tone of a stereo
+ * sender on its own channel, and stay hidden when the answer accepts audio but no audio arrives.
  *
  *   bun run --filter expo-device-hub test:e2e:audio-playback
  *
@@ -60,6 +60,42 @@ const MUTE_BUTTON_CENTER = `(() => {
   const rect = document.querySelector('[data-testid="device-audio-mute-button"]').getBoundingClientRect();
   return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
 })()`;
+
+/** The sender's tone on each channel, left then right, as in audio-playback-page.tsx. */
+const CHANNEL_TONES_HZ = [440, 1000];
+
+/**
+ * Splits the newest gain node's output, the sound that goes to the speakers, into its 2
+ * channels, and reads the level of each sender tone in each channel, in dB.
+ */
+const READ_CHANNEL_TONES = `(async () => {
+  const gain = window.__audioE2E.gains.at(-1);
+  const ctx = gain.context;
+  const splitter = ctx.createChannelSplitter(2);
+  gain.connect(splitter);
+  const analysers = [0, 1].map((channel) => {
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 8192;
+    analyser.smoothingTimeConstant = 0;
+    splitter.connect(analyser, channel);
+    return analyser;
+  });
+  await new Promise((done) => setTimeout(done, 600));
+  const levels = analysers.map((analyser) => {
+    const bins = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(bins);
+    const at = (hz) => {
+      const bin = Math.round((hz * analyser.fftSize) / ctx.sampleRate);
+      return Math.round(Math.max(bins[bin - 1], bins[bin], bins[bin + 1]));
+    };
+    return ${JSON.stringify(CHANNEL_TONES_HZ)}.map(at);
+  });
+  gain.disconnect(splitter);
+  return { channelCount: gain.channelCount, levels };
+})()`;
+
+/** How far below its own tone the other channel's tone must be in each channel. */
+const CHANNEL_SEPARATION_DB = 30;
 
 function check(condition: unknown, message: string, detail?: unknown): asserts condition {
   if (!condition)
@@ -171,6 +207,37 @@ export async function runPlaybackChecks(
   check(state!.speakers === 2, "The new context is connected to the speakers once", state);
   await browser.evaluate("void window.__audioE2E.speakerDisconnections++");
   log("a suspended context resumed and a closed one was replaced, both without a click");
+
+  // A restart the viewer did not ask for (an ICE retry) gives a new track: it plays unmuted.
+  const beforeRestart = await browser.evaluate<number>("window.__audioE2E.contexts.length");
+  await browser.evaluate("window.__audioE2E.restart()");
+  state = await waitFor<ControlsState>(
+    browser,
+    `(() => window.__audioE2E.contexts.length > ${beforeRestart} ? ${READ_CONTROLS} : null)()`,
+    (next) => next?.muted === "false" && next.context === "running",
+    "unmuted after a restart",
+  );
+  check(Math.abs((state!.gain ?? 0) - 0.3) < 1e-6, "The volume stays after a restart", state);
+  // As above, the old context's connection ended when the restart closed it.
+  check(state!.speakers === 2, "The restart's context is connected to the speakers once", state);
+  await browser.evaluate("void window.__audioE2E.speakerDisconnections++");
+  log("restart: the new track plays unmuted, without a click");
+
+  // @ref LLP 0032#negotiation — each tone arrives on its own channel
+  const tones = await browser.evaluate<{ channelCount: number; levels: number[][] }>(
+    READ_CHANNEL_TONES,
+  );
+  check(tones.channelCount === 2, "The gain node has 2 channels", tones);
+  const [[leftOwn, leftOther], [rightOther, rightOwn]] = tones.levels as [
+    [number, number],
+    [number, number],
+  ];
+  check(
+    leftOwn - leftOther >= CHANNEL_SEPARATION_DB && rightOwn - rightOther >= CHANNEL_SEPARATION_DB,
+    `Each tone stays on its own channel, ${CHANNEL_SEPARATION_DB} dB above the other tone`,
+    tones,
+  );
+  log(`stereo: left ${leftOwn}/${leftOther} dB, right ${rightOwn}/${rightOther} dB (own/other)`);
 
   await clickMute(browser);
   state = await waitFor<ControlsState>(

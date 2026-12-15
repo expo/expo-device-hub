@@ -62,6 +62,8 @@ function createFakeAudio(initialState: AudioContextState = "running") {
     closeCalls: 0,
     disconnected: { source: false, analyser: false },
     gain: { value: 0, connectedToSpeakers: false },
+    /** Every gain node made, with the channel settings the hook gave it. */
+    gainNodes: [] as Array<Record<string, unknown>>,
     level: 0,
     webAudio: true,
     /** How the next unmute fails, if it does. */
@@ -99,16 +101,24 @@ function createFakeAudio(initialState: AudioContextState = "running") {
         disconnect: () => void (audio.disconnected.analyser = true),
         getFloatTimeDomainData: (samples: Float32Array) => samples.fill(audio.level),
       }),
-      createGain: () => ({
-        gain: audio.gain,
-        connect: (target: unknown) => {
-          if (target === destination && audio.failure === "cannot connect") throw new Error("No");
-          if (target === destination) audio.gain.connectedToSpeakers = true;
-        },
-        disconnect: (target?: unknown) => {
-          if (!target || target === destination) audio.gain.connectedToSpeakers = false;
-        },
-      }),
+      createGain: () => {
+        // Browser defaults: up to 2 channels, following the input's channel count.
+        const node = {
+          channelCount: 2,
+          channelCountMode: "max",
+          channelInterpretation: "speakers",
+          gain: audio.gain,
+          connect: (target: unknown) => {
+            if (target === destination && audio.failure === "cannot connect") throw new Error("No");
+            if (target === destination) audio.gain.connectedToSpeakers = true;
+          },
+          disconnect: (target?: unknown) => {
+            if (!target || target === destination) audio.gain.connectedToSpeakers = false;
+          },
+        };
+        audio.gainNodes.push(node);
+        return node;
+      },
       resume: () => {
         audio.resumeCalls++;
         if (audio.failure === "throws") throw new Error("InvalidStateError");
@@ -200,8 +210,8 @@ async function mountAudio(
 ) {
   let state!: DeviceAudioState;
   const renders: Array<{ available: boolean; muted: boolean }> = [];
-  function Harness({ track }: { track: MediaStreamTrack | null }) {
-    state = useDeviceAudio(track, { storage, ...fake.options });
+  function Harness({ track, previewKey }: { track: MediaStreamTrack | null; previewKey?: string }) {
+    state = useDeviceAudio(track, { storage, previewKey, ...fake.options });
     renders.push({ available: state.available, muted: state.muted });
     return null;
   }
@@ -212,8 +222,8 @@ async function mountAudio(
       return state;
     },
     renders,
-    setTrack: (next: MediaStreamTrack | null) =>
-      act(async () => renderer!.update(wrap(<Harness track={next} />))),
+    setTrack: (next: MediaStreamTrack | null, previewKey?: string) =>
+      act(async () => renderer!.update(wrap(<Harness track={next} previewKey={previewKey} />))),
   };
 }
 
@@ -259,6 +269,7 @@ describe("useDeviceAudio", () => {
     stubPage();
     const h = await mountAudio(createFakeAudio(), memoryStorage(), newTrack());
     expect(h.renders[0]).toEqual({ available: true, muted: true });
+    await act(async () => h.state.toggleMute());
     await act(async () => h.state.toggleMute());
     h.renders.length = 0;
     await h.setTrack(newTrack());
@@ -377,18 +388,39 @@ describe("useDeviceAudio", () => {
     expect(fake.audio.gain.value).toBe(0.3);
   });
 
-  test("a new track starts muted again and the old graph is closed", async () => {
+  test("the speaker path keeps 2 channels: the gain node never mixes stereo to mono", async () => {
     stubPage();
     const fake = createFakeAudio();
     const h = await mountAudio(fake, memoryStorage(), newTrack());
     await act(async () => h.state.toggleMute());
+    expect(fake.audio.gainNodes).toHaveLength(1);
+    // "explicit" 2 channels: stereo stays stereo, and mono plays on both channels.
+    expect(fake.audio.gainNodes[0]).toMatchObject({
+      channelCount: 2,
+      channelCountMode: "explicit",
+      channelInterpretation: "speakers",
+    });
+  });
+
+  test("a restart's new track plays unmuted when the viewer had it unmuted, and the old graph is closed", async () => {
+    stubPage();
+    const audioSession = { type: "ambient" };
+    stubGlobal("navigator", { audioSession });
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.setVolume(0.5));
+    await act(async () => h.state.toggleMute());
     expect(h.state.muted).toBe(false);
 
+    fake.audio.state = "suspended";
     await h.setTrack(newTrack());
-    expect(h.state.muted).toBe(true);
+    expect(h.state.muted).toBe(false);
     expect(fake.audio.closeCalls).toBe(1);
     expect(fake.audio.disconnected).toEqual({ source: true, analyser: true });
-    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    // The new graph plays at the same volume, resumed without a click.
+    expect([fake.audio.contexts, fake.audio.resumeCalls]).toEqual([2, 2]);
+    expect(fake.audio.gain).toEqual({ value: 0.5, connectedToSpeakers: true });
+    expect(audioSession.type).toBe("playback");
 
     await act(async () => renderer!.unmount());
     renderer = undefined;
@@ -412,24 +444,58 @@ describe("useDeviceAudio", () => {
     expect([fake.audio.contexts, fake.audio.closeCalls]).toEqual([2, 2]);
   });
 
-  test("a track that goes away and comes back starts muted, with no path to the speakers", async () => {
+  test("audio that goes away for a restart comes back unmuted; a muted viewer's comes back muted", async () => {
     stubPage();
     const fake = createFakeAudio();
-    const track = newTrack();
-    const h = await mountAudio(fake, memoryStorage(), track);
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
     await act(async () => h.state.toggleMute());
-    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
 
     await h.setTrack(null);
     expect(fake.audio.gain.connectedToSpeakers).toBe(false);
-    await h.setTrack(track);
-    expect(h.state).toMatchObject({ available: true, muted: true });
-    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    await h.setTrack(newTrack());
+    expect(h.state).toMatchObject({ available: true, muted: false });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
     expect(fake.audio.contexts).toBe(2);
 
     await act(async () => h.state.toggleMute());
+    await h.setTrack(newTrack());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+  });
+
+  test("a refused resume on the restart's track shows muted, and the next track starts muted", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+
+    fake.audio.failure = "rejects";
+    await h.setTrack(newTrack());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+
+    fake.audio.failure = null;
+    const resumes = fake.audio.resumeCalls;
+    await h.setTrack(newTrack());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.resumeCalls).toBe(resumes);
+  });
+
+  test("a new preview key starts muted, even if the viewer had audio unmuted", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), null);
+    await h.setTrack(newTrack(), "device-a");
+    await act(async () => h.state.toggleMute());
+
+    await h.setTrack(newTrack(), "device-a");
     expect(h.state.muted).toBe(false);
-    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+    await h.setTrack(newTrack(), "device-b");
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    // The unmute belonged to device A: coming back to it starts muted too.
+    await h.setTrack(newTrack(), "device-a");
+    expect(h.state.muted).toBe(true);
   });
 
   test.each(["rejects", "throws", "cannot connect"] as const)(
@@ -676,8 +742,11 @@ describe("useDeviceAudio", () => {
       await act(async () => h.state.toggleMute());
       expect(left()).toEqual([1, 1, 0]);
       await unmuteWithPendingResume();
+      // The new track keeps the unmute, so it has its own resume timer and listeners.
       await h.setTrack(second as unknown as MediaStreamTrack);
-      expect([...left(), first.listeners.get("ended")!.size]).toEqual([1, 1, 0, 0]);
+      expect([...left(), first.listeners.get("ended")!.size]).toEqual([1, 1, 1, 0]);
+      await act(async () => h.state.toggleMute());
+      expect(left()).toEqual([1, 1, 0]);
       await unmuteWithPendingResume();
       await act(async () => renderer!.unmount());
       renderer = undefined;
