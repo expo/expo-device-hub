@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MicTool } from "../client/components/mic-tool";
 import { MicInlineBanner, MicSourcePreview, MicStatusPill } from "../client/components/mic-tool-ui";
+import { actionTimeoutMs } from "../host-actions-utils";
 import {
+  MIC_COMMAND_TIMEOUT_MS,
   MIC_LARGE_AUDIO_BYTES,
   MIC_LARGE_AUDIO_WARNING,
   MIC_POLL_INTERVAL_MS,
@@ -330,6 +332,22 @@ describe("isOversizedMicAudio", () => {
 describe("MIC_POLL_INTERVAL_MS", () => {
   test("matches the camera's 3 s poll", () => {
     expect(MIC_POLL_INTERVAL_MS).toBe(3000);
+  });
+});
+
+describe("MIC_COMMAND_TIMEOUT_MS", () => {
+  // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a command with no reply ends the socket
+  test("is longer than this action and one action of another page, each at the server's limit", () => {
+    const configured = process.env.SERVE_SIM_ACTION_TIMEOUT_MS;
+    delete process.env.SERVE_SIM_ACTION_TIMEOUT_MS;
+    try {
+      // The server runs the mic actions of a device one at a time, and stops each at this limit.
+      const serverLimit = actionTimeoutMs();
+      expect(serverLimit).toBe(120_000);
+      expect(MIC_COMMAND_TIMEOUT_MS).toBe(2 * serverLimit + 30_000);
+    } finally {
+      if (configured !== undefined) process.env.SERVE_SIM_ACTION_TIMEOUT_MS = configured;
+    }
   });
 });
 
