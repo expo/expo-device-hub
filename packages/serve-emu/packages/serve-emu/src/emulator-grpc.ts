@@ -73,10 +73,10 @@ function discoveryProcessIsAlive(file: string): boolean {
   }
 }
 
-export function findEmulatorGrpcEndpoint(
+function findEmulatorDiscoveryRecord(
   serial: string,
   dependencies: EmulatorGrpcDiscoveryDependencies = {},
-): GrpcEndpoint | null {
+): (GrpcEndpoint & { file: string; modifiedMs: number }) | null {
   const parsedSerial = parseEmulatorSerial(serial);
   if (!parsedSerial) return null;
   const directories = dependencies.discoveryDirs ?? discoveryDirs;
@@ -84,7 +84,7 @@ export function findEmulatorGrpcEndpoint(
   const processIsAlive = dependencies.processIsAlive ?? discoveryProcessIsAlive;
   const readText = dependencies.readText ?? ((path: string) => readFileSync(path, "utf8"));
   const readModifiedMs = dependencies.modifiedMs ?? ((path: string) => statSync(path).mtimeMs);
-  const candidates: Array<GrpcEndpoint & { modifiedMs: number }> = [];
+  const candidates: Array<GrpcEndpoint & { file: string; modifiedMs: number }> = [];
   for (const dir of directories()) {
     let files: string[];
     try {
@@ -115,6 +115,7 @@ export function findEmulatorGrpcEndpoint(
         modifiedMs = readModifiedMs(path);
       } catch {}
       candidates.push({
+        file,
         port,
         token: values.get("grpc.token") || null,
         avdName: values.get("avd.name") || null,
@@ -123,7 +124,14 @@ export function findEmulatorGrpcEndpoint(
     }
   }
   candidates.sort((left, right) => right.modifiedMs - left.modifiedMs);
-  const endpoint = candidates[0];
+  return candidates[0] ?? null;
+}
+
+export function findEmulatorGrpcEndpoint(
+  serial: string,
+  dependencies: EmulatorGrpcDiscoveryDependencies = {},
+): GrpcEndpoint | null {
+  const endpoint = findEmulatorDiscoveryRecord(serial, dependencies);
   return endpoint
     ? {
         port: endpoint.port,
@@ -131,6 +139,18 @@ export function findEmulatorGrpcEndpoint(
         avdName: endpoint.avdName,
       }
     : null;
+}
+
+/**
+ * Identifies the running emulator process behind `serial` from its discovery file's pid, mtime,
+ * and gRPC port. Returns null when no live discovery file exists.
+ */
+export function findEmulatorBootIdentity(
+  serial: string,
+  dependencies: EmulatorGrpcDiscoveryDependencies = {},
+): string | null {
+  const record = findEmulatorDiscoveryRecord(serial, dependencies);
+  return record ? `${record.file}:${record.modifiedMs}:${record.port}` : null;
 }
 
 async function portIsReachable(
@@ -606,7 +626,7 @@ const AUDIO_CHANNELS = { mono: 0, stereo: 1 } as const;
 const AUDIO_DELIVERY_MODE = { blocking: 0, realtime: 1 } as const;
 
 /** The emulator rejects a sampling rate above 48 kHz with INVALID_ARGUMENT. */
-export const MAX_AUDIO_SAMPLING_RATE = 48_000;
+const MAX_AUDIO_SAMPLING_RATE = 48_000;
 
 /**
  * The largest `AudioPacket.audio` that serve-emu sends: 100 ms of 48 kHz stereo 16-bit audio.

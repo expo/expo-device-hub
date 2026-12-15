@@ -98,7 +98,7 @@ bun run --filter serve-emu start
 # -> http://localhost:3300
 ```
 
-`setup` downloads the pinned `scrcpy-server-v4.0` into `vendor/` and builds the browser UI. The CLI also runs the scrcpy setup lazily on first start, so you can skip the setup step for a quick local run.
+`setup` downloads the pinned `scrcpy-server-v4.0` into `vendor/`, builds the browser UI, and compiles `dist/mic-primer.dex` from `MicPrimer.java` (using `javac` and the Android SDK's `android.jar` / `d8`). The CLI also runs the scrcpy setup lazily on first start, so you can skip the setup step for a quick local run (without `dist/mic-primer.dex`, microphone injection falls back to waiting 1 s after an app starts recording).
 
 The download comes from the scrcpy GitHub release. To use a mirror, set `SERVE_EMU_SCRCPY_BASE_URL` to a base URL that keeps the release layout (`<base>/v4.0/scrcpy-server-v4.0`). A download that fails with a server or network error is tried up to 3 times. If the mirror fails, the download falls back to the GitHub release.
 
@@ -636,6 +636,50 @@ by emulator serial, holding whatever image was posted last, so delete them by
 hand if a fixture is sensitive. A launch always rewrites both feeds rather than
 adopting what it finds, because serials are recycled and the file left behind
 belongs to an unrelated earlier run.
+
+### Microphone
+
+serve-emu can play an audio file into an emulator's microphone, so an app that
+records hears it. The host microphone is never used.
+
+```sh
+curl "$BASE/api/microphone"
+curl -X POST "$BASE/api/microphone/audio?loop=true&label=voice" \
+  --data-binary @voice.wav
+curl -X DELETE "$BASE/api/microphone/audio"
+```
+
+`POST /api/microphone/audio` replaces the current audio. `DELETE` sends
+silence. `GET /api/microphone` reports the state of the injection and the
+audio that plays. WAV files (PCM or float) always work. Other formats need
+`ffmpeg` (or `SERVE_EMU_FFMPEG`), or `afconvert` on macOS. serve-emu converts
+all audio to 44.1 kHz mono. An upload can be at most 50 MB, and audio can be at
+most 10 minutes long; longer audio returns `400`.
+
+serve-emu uses the emulator's `injectAudio` gRPC call, which is fragile. The
+rules are in LLP 0026, and serve-emu follows them for you:
+
+- **The AVD must keep `hw.audioInput = yes`, and `-no-audio` is fine.** Emulators
+  started with `-no-audio` or `-noaudio` keep `virtio-snd-pci` attached and still
+  receive `injectAudio` while avoiding host microphone activation and speaker
+  playback (LLP 0026). Only disabling virtual input (`hw.audioInput = no`) blocks
+  capture.
+- **Audio flows only while an app records.** On the first microphone request,
+  serve-emu primes the emulator's `injectAudio` stream using a tiny on-device
+  `app_process` helper (`dist/mic-primer.dex`), then polls
+  `dumpsys media.audio_policy` every 250 ms and streams audio only while an app
+  records. That avoids the ~1 s cold-boot open delay so even the first
+  recording gets audio within about one poll (~150–250 ms), while keeping
+  video-only sessions completely hands-off. If priming fails on an unsupported
+  image, serve-emu falls back to waiting 1 s after an app starts recording.
+- **The call stays open for the life of the emulator.** A call that ends while
+  nothing records makes later calls record silence until the emulator
+  restarts. If serve-emu stops while the emulator keeps running, restart the
+  emulator before you inject audio again.
+- **Stopping an emulator through serve-emu clears its audio.** serve-emu
+  ends the call and forgets the audio after `POST /api/avds/stop`, so a new
+  emulator with the same serial records silence until you post audio again.
+- **Emulators only.** A physical device returns `409`.
 
 ### Sessions
 

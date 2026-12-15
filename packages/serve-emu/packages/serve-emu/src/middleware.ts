@@ -30,6 +30,7 @@ import {
   getDisplayRotation,
   setUserRotation,
   watchOrientationEvents,
+  type Device,
   type DisplayRotation,
   type NightModeStatus,
 } from "./adb.ts";
@@ -77,6 +78,8 @@ import {
   isCameraPath,
   readCameraWiring,
 } from "./camera.ts";
+import { MicInjectors } from "./mic-injector.ts";
+import { handleMicrophoneRequest, isMicrophonePath, MicrophoneInputError } from "./microphone.ts";
 import {
   clearAppData,
   forceStopApp,
@@ -2467,6 +2470,10 @@ export type RouterDefaults = Partial<AppOptions> & {
 };
 
 export type RouterDependencies = {
+  /** Microphone injectors, one per emulator serial. */
+  micInjectors?: MicInjectors;
+  /** Identifies the current emulator boot for a serial, or null if unavailable. */
+  readBootId?: (serial: string) => Promise<string | null> | string | null;
   listDevices?: typeof listDevices;
   listAllDevices?: typeof listAllDevices;
   listAvds?: typeof listAvds;
@@ -2515,14 +2522,30 @@ export function createRouter(
       "sessionToken must be one or more letters, digits, '-', '.', '_', or '~'. Omit it to leave the router open.",
     );
   }
-  const readOnlineDevices = dependencies.listDevices ?? listDevices;
-  const readAllDevices = dependencies.listAllDevices ?? listAllDevices;
+  const rawReadOnlineDevices = dependencies.listDevices ?? listDevices;
+  const rawReadAllDevices = dependencies.listAllDevices ?? listAllDevices;
   const readAvds = dependencies.listAvds ?? listAvds;
   const readRunningAvds = dependencies.listRunningAvds ?? listRunningAvds;
   const resolveAvds = dependencies.resolveRunningAvds ?? resolveRunningAvds;
   const launchEmulator = dependencies.startEmulator ?? startEmulator;
   const killEmulator = dependencies.stopEmulator ?? stopEmulator;
   const readWiring = dependencies.readCameraWiring ?? readCameraWiring;
+  const micInjectors =
+    dependencies.micInjectors ?? new MicInjectors({ readBootId: dependencies.readBootId });
+  const pruneOfflineMicrophones = async (devices: Device[]): Promise<void> => {
+    const online = new Set(devices.filter((d) => d.state === "device").map((d) => d.serial));
+    await micInjectors.pruneOffline(online);
+  };
+  const readOnlineDevices = async (): Promise<Device[]> => {
+    const devices = await rawReadOnlineDevices();
+    await pruneOfflineMicrophones(devices);
+    return devices;
+  };
+  const readAllDevices = async (): Promise<Device[]> => {
+    const devices = await rawReadAllDevices();
+    await pruneOfflineMicrophones(devices);
+    return devices;
+  };
   const createDeviceApp = dependencies.createApp ?? createApp;
   const hardwareEncoderError = dependencies.getHardwareEncoderError ?? getHardwareEncoderError;
   const apps = new Map<string, EmuApp>();
@@ -3548,6 +3571,8 @@ export function createRouter(
           stoppingSerials.delete(serial);
           throw err;
         }
+        // A new boot can get the same serial. It must not record this emulator's audio.
+        await micInjectors.delete(serial);
         if (selectedSerial === serial) {
           selectionRevision++;
           selectedSerial = null;
@@ -3568,6 +3593,35 @@ export function createRouter(
         return Response.json({ ok: false, error: errMsg(err) }, { status: 503 });
       }
       const response = await handleCameraRequest(req, url, { serial, readWiring });
+      if (response) return response;
+    }
+
+    // The microphone injector lives as long as the emulator, not a stream session, so these
+    // routes must not start one either.
+    if (isMicrophonePath(url.pathname)) {
+      if (stopped) {
+        return Response.json({ ok: false, error: "serve-emu router is stopping" }, { status: 503 });
+      }
+      const operationId = micInjectors.beginOperation();
+      let serial: string;
+      try {
+        serial = await resolveSerial(url.searchParams.get("device"));
+      } catch (err) {
+        return Response.json({ ok: false, error: errMsg(err) }, { status: 503 });
+      }
+      const response = await handleMicrophoneRequest(req, url, {
+        serial,
+        injectors: micInjectors,
+        operationId,
+        beforeMutation: () => {
+          if (stopped || stoppingSerials.has(serial)) {
+            throw new MicrophoneInputError(
+              stopped ? "serve-emu router is stopping" : `emulator ${serial} is stopping`,
+              409,
+            );
+          }
+        },
+      });
       if (response) return response;
     }
 
@@ -3659,6 +3713,7 @@ export function createRouter(
       await Promise.allSettled([
         recordingFinish,
         recordingStartTask,
+        micInjectors.disposeAll(),
         ...liveStops,
         ...startupTasks,
         ...sourceTasks,

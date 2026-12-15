@@ -1,8 +1,8 @@
-import { mkdtemp, readFile, rm, rmdir, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AudioFormatRequest } from "./emulator-grpc.ts";
-import { execBuffer, execText } from "./exec.ts";
+import { ExecError, execBuffer, execText } from "./exec.ts";
 import { resolveFfmpeg } from "./h264-encoder.ts";
 
 /**
@@ -15,15 +15,52 @@ export const MIC_FORMAT: AudioFormatRequest = {
   sampleFormat: "s16",
   mode: "realtime",
 };
-export const MIC_BYTES_PER_FRAME = 2;
+const MIC_BYTES_PER_FRAME = 2;
 export const MIC_BYTES_PER_SECOND = MIC_FORMAT.samplingRate * MIC_BYTES_PER_FRAME;
 
 /** The longest audio file that serve-emu decodes: 10 minutes, about 53 MB of PCM. */
-export const MAX_MIC_AUDIO_SECONDS = 600;
+const MAX_MIC_AUDIO_SECONDS = 600;
 /** The largest audio file that serve-emu reads. */
-export const MAX_MIC_AUDIO_FILE_BYTES = 200 * 1024 * 1024;
+const MAX_MIC_AUDIO_FILE_BYTES = 200 * 1024 * 1024;
 
 const CONVERT_TIMEOUT_MS = 60_000;
+/** ffmpeg runs with `-loglevel error`, so its stderr is short. */
+const MAX_FFMPEG_STDERR_BYTES = 64 * 1024;
+/** Room for WAV headers and metadata chunks around MAX_MIC_AUDIO_SECONDS of PCM. */
+const MAX_AFCONVERT_WAV_HEADER_BYTES = 64 * 1024;
+const AFCONVERT_SIZE_POLL_MS = 100;
+
+/**
+ * The ffmpeg demuxers that may read an audio file. An upload can be any bytes, and ffmpeg
+ * picks the demuxer from the content. Without this list, an "audio" file that is an HLS
+ * playlist or a concat list makes ffmpeg read the host files or URLs that it names.
+ * `mov` also reads MP4 and M4A, and `asf` reads WMA; they follow no external references unless
+ * asked to.
+ */
+export const MIC_FFMPEG_DEMUXERS = [
+  "wav",
+  "w64",
+  "mp3",
+  "aac",
+  "mov",
+  "flac",
+  "ogg",
+  "matroska",
+  "caf",
+  "aiff",
+  "amr",
+  "asf",
+] as const;
+
+/** The audio cannot be used: the caller's file is at fault, or no converter can read it. */
+export class MicAudioError extends Error {
+  readonly status = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "MicAudioError";
+  }
+}
 
 /** Mono, signed 16-bit little-endian PCM at {@link MIC_FORMAT}'s rate. */
 export type MicPcm = Buffer;
@@ -40,7 +77,7 @@ const WAVE_FORMAT_PCM = 1;
 const WAVE_FORMAT_IEEE_FLOAT = 3;
 const WAVE_FORMAT_EXTENSIBLE = 0xfffe;
 
-export function isWav(bytes: Buffer): boolean {
+function isWav(bytes: Buffer): boolean {
   return (
     bytes.length >= 12 &&
     bytes.toString("ascii", 0, 4) === "RIFF" &&
@@ -53,7 +90,7 @@ export function isWav(bytes: Buffer): boolean {
  * throw, so the caller can try a converter.
  */
 export function decodeWav(bytes: Buffer): MicPcm {
-  if (!isWav(bytes)) throw new Error("not a RIFF/WAVE file");
+  if (!isWav(bytes)) throw new MicAudioError("not a RIFF/WAVE file");
   let format: WavFormat | null = null;
   let data: Buffer | null = null;
   let offset = 12;
@@ -64,14 +101,14 @@ export function decodeWav(bytes: Buffer): MicPcm {
     // A streamed WAV can declare a data size larger than the file. Use what is there.
     const end = Math.min(start + size, bytes.length);
     if (id === "fmt ") {
-      if (end - start < 16) throw new Error("WAV fmt chunk is too short");
+      if (end - start < 16) throw new MicAudioError("WAV fmt chunk is too short");
       let tag = bytes.readUInt16LE(start);
       const bitsPerSample = bytes.readUInt16LE(start + 14);
       if (tag === WAVE_FORMAT_EXTENSIBLE && end - start >= 26) {
         tag = bytes.readUInt16LE(start + 24);
       }
       if (tag !== WAVE_FORMAT_PCM && tag !== WAVE_FORMAT_IEEE_FLOAT) {
-        throw new Error(`WAV codec 0x${tag.toString(16)} is not PCM`);
+        throw new MicAudioError(`WAV codec 0x${tag.toString(16)} is not PCM`);
       }
       format = {
         encoding: tag === WAVE_FORMAT_IEEE_FLOAT ? "float" : "int",
@@ -86,8 +123,8 @@ export function decodeWav(bytes: Buffer): MicPcm {
     // Chunks are padded to an even size.
     offset = start + size + (size % 2);
   }
-  if (!format) throw new Error("WAV file has no fmt chunk");
-  if (!data) throw new Error("WAV file has no data chunk");
+  if (!format) throw new MicAudioError("WAV file has no fmt chunk");
+  if (!data) throw new MicAudioError("WAV file has no data chunk");
   const { encoding, channels, sampleRate, bitsPerSample, blockAlign } = format;
   const valid =
     channels >= 1 &&
@@ -99,13 +136,13 @@ export function decodeWav(bytes: Buffer): MicPcm {
       : [8, 16, 24, 32].includes(bitsPerSample)) &&
     blockAlign === (bitsPerSample / 8) * channels;
   if (!valid) {
-    throw new Error(
+    throw new MicAudioError(
       `unsupported WAV format: ${encoding} ${bitsPerSample}-bit, ${channels} channels, ${sampleRate} Hz`,
     );
   }
   const frames = Math.floor(data.length / blockAlign);
   if (frames / sampleRate > MAX_MIC_AUDIO_SECONDS) {
-    throw new Error(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
+    throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
   }
   const bytesPerSample = bitsPerSample / 8;
   const read = (position: number): number => {
@@ -173,29 +210,53 @@ export type DecodeMicAudioDependencies = {
 };
 
 /**
- * Decode an audio file to {@link MicPcm}. WAV is decoded here. Other formats need FFmpeg
- * (`SERVE_EMU_FFMPEG` or `ffmpeg` on PATH) or, on macOS, `afconvert`.
+ * Decode audio bytes (such as an upload) to {@link MicPcm}. WAV is decoded here. Other formats
+ * need FFmpeg (`SERVE_EMU_FFMPEG` or `ffmpeg` on PATH) or, on macOS, `afconvert`.
  */
-export async function decodeMicAudioFile(
-  path: string,
+export async function decodeMicAudio(
+  bytes: Uint8Array,
   signal?: AbortSignal,
   dependencies: DecodeMicAudioDependencies = {},
 ): Promise<MicPcm> {
-  const info = await stat(path);
-  if (!info.isFile()) throw new Error(`${path} is not a file`);
-  if (info.size > MAX_MIC_AUDIO_FILE_BYTES) {
-    throw new Error(`audio file is larger than ${MAX_MIC_AUDIO_FILE_BYTES} bytes`);
+  if (bytes.length === 0) throw new MicAudioError("audio file is empty");
+  if (bytes.length > MAX_MIC_AUDIO_FILE_BYTES) {
+    throw new MicAudioError(`audio file is larger than ${MAX_MIC_AUDIO_FILE_BYTES} bytes`);
   }
-  const bytes = await readFile(path);
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return decodeWavOr(buffer, async () => {
+    // The converters read files, so write the upload to a private temporary file.
+    const directory = await mkdtemp(join(tmpdir(), "serve-emu-mic-"));
+    const input = join(directory, "upload");
+    try {
+      await writeFile(input, buffer, { mode: 0o600 });
+      return await convertWithTool(input, signal, dependencies);
+    } finally {
+      await rm(input, { force: true });
+      await rmdir(directory).catch(() => {});
+    }
+  });
+}
+
+async function decodeWavOr(bytes: Buffer, convert: () => Promise<MicPcm>): Promise<MicPcm> {
+  return assertHasSamples(await decodeWavOrConvert(bytes, convert));
+}
+
+async function decodeWavOrConvert(bytes: Buffer, convert: () => Promise<MicPcm>): Promise<MicPcm> {
   if (isWav(bytes)) {
     try {
       return decodeWav(bytes);
     } catch (error) {
-      // A WAV with a compressed codec can still be converted below.
-      if (!(error instanceof Error) || !/is not PCM/.test(error.message)) throw error;
+      // A WAV with a compressed codec can still be converted.
+      if (!(error instanceof MicAudioError) || !/is not PCM/.test(error.message)) throw error;
     }
   }
-  return convertWithTool(path, signal, dependencies);
+  return convert();
+}
+
+/** A file with no whole sample is the caller's fault, so reject it here and not at play. */
+function assertHasSamples(pcm: MicPcm): MicPcm {
+  if (pcm.length < MIC_BYTES_PER_FRAME) throw new MicAudioError("audio has no samples");
+  return pcm;
 }
 
 async function convertWithTool(
@@ -207,7 +268,11 @@ async function convertWithTool(
   const runBuffer = dependencies.runBuffer ?? execBuffer;
   const failures: string[] = [];
   const ffmpeg = (dependencies.resolveFfmpeg ?? resolveFfmpeg)();
-  const maxBuffer = MAX_MIC_AUDIO_SECONDS * MIC_BYTES_PER_SECOND + 1024 * 1024;
+  const maxPcmBytes = MAX_MIC_AUDIO_SECONDS * MIC_BYTES_PER_SECOND;
+  // Bound the decode by the samples ffmpeg writes, not by `-t`. `-t` counts the container's
+  // timeline, so an audio track that starts after a video track was cut short, not rejected.
+  // Room for one byte more than the limit (so too long audio is seen) and for stderr.
+  const maxBuffer = maxPcmBytes + 2 + MAX_FFMPEG_STDERR_BYTES;
   const converted = await runBuffer(
     ffmpeg,
     [
@@ -215,10 +280,13 @@ async function convertWithTool(
       "-hide_banner",
       "-loglevel",
       "error",
+      // Read only the local file, and only as audio (see MIC_FFMPEG_DEMUXERS).
+      "-protocol_whitelist",
+      "file",
+      "-format_whitelist",
+      MIC_FFMPEG_DEMUXERS.join(","),
       "-i",
       path,
-      "-t",
-      String(MAX_MIC_AUDIO_SECONDS),
       "-ac",
       "1",
       "-ar",
@@ -229,6 +297,10 @@ async function convertWithTool(
     ],
     { timeout: CONVERT_TIMEOUT_MS, maxBuffer, signal, lane: "background" },
   );
+  const tooLong =
+    converted.stdout.length > maxPcmBytes ||
+    (converted.error instanceof ExecError && converted.error.code === "output-limit");
+  if (tooLong) throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
   if (converted.status === 0 && !converted.error && converted.stdout.length > 0) {
     // ffmpeg writes whole 16-bit samples; drop a torn last byte if the pipe was cut.
     return converted.stdout.subarray(0, converted.stdout.length - (converted.stdout.length % 2));
@@ -240,22 +312,49 @@ async function convertWithTool(
   if ((dependencies.platform ?? process.platform) === "darwin") {
     const directory = await mkdtemp(join(tmpdir(), "serve-emu-mic-"));
     const output = join(directory, "converted.wav");
+    const maxWavBytes = maxPcmBytes + MAX_AFCONVERT_WAV_HEADER_BYTES;
+    const convertAbort = new AbortController();
+    const convertSignal = signal
+      ? AbortSignal.any([signal, convertAbort.signal])
+      : convertAbort.signal;
+    let oversized = false;
+    const poll = setInterval(() => {
+      void stat(output)
+        .then((info) => {
+          if (info.size > maxWavBytes) {
+            oversized = true;
+            convertAbort.abort(
+              new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`),
+            );
+          }
+        })
+        .catch(() => {});
+    }, AFCONVERT_SIZE_POLL_MS);
     try {
       const result = await runExec(
         "afconvert",
         ["-f", "WAVE", "-d", `LEI16@${MIC_FORMAT.samplingRate}`, "-c", "1", path, output],
-        { timeout: CONVERT_TIMEOUT_MS, signal, lane: "background" },
+        { timeout: CONVERT_TIMEOUT_MS, signal: convertSignal, lane: "background" },
       );
-      if (result.status === 0 && !result.error) return decodeWav(await readFile(output));
+      clearInterval(poll);
+      if (oversized) throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
+      if (result.status === 0 && !result.error) {
+        const outInfo = await stat(output);
+        if (outInfo.size > maxWavBytes) {
+          throw new MicAudioError(`audio is longer than ${MAX_MIC_AUDIO_SECONDS} s`);
+        }
+        return decodeWav(await readFile(output));
+      }
       failures.push(
         `afconvert: ${result.error?.message || result.stderr.trim() || `exit status ${result.status}`}`,
       );
     } finally {
+      clearInterval(poll);
       await rm(output, { force: true });
       await rmdir(directory).catch(() => {});
     }
   }
-  throw new Error(
-    `cannot decode ${path}: use a PCM WAV file, or install ffmpeg (${failures.join("; ")})`,
+  throw new MicAudioError(
+    `cannot decode the audio file: use a PCM WAV file, or install ffmpeg (${failures.join("; ")})`,
   );
 }
