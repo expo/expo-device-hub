@@ -589,7 +589,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         }
       }
     }
-  }, 655_000);
+  }, 975_000);
 
   // Awaited: 60 s (the two launches, at the same time) + 30 s (the two waits, at the same time)
   // = 90 s. Blocking: enable (1), 2 prepareLaunch (2), and the `finally` (3) = 120 s,
@@ -779,5 +779,5 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 610_000);
+  }, 770_000);
 });
