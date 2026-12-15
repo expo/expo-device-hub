@@ -47,8 +47,9 @@ const MIC_HELPER_EXIT_OWNED = 3;
 // helper's whole 2000 ms switch deadline. Before that, it can wait about 170 ms to replace an
 // abandoned socket.
 const HELPER_START_TIMEOUT_MS = 5000;
-// A live owner that does not answer in this time cannot be adopted or asked to stop.
-const OWNER_REPLY_TIMEOUT_MS = 1000;
+// A live owner that does not answer in this time cannot be adopted or asked to stop. An owner
+// that is starting has the ring before it has the socket, so it gets the time of a new helper.
+const OWNER_REPLY_TIMEOUT_MS = HELPER_START_TIMEOUT_MS;
 const OWNER_EXIT_TIMEOUT_MS = 3000;
 const POLL_MS = 50;
 
@@ -110,7 +111,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((done) => setTimeout(done, ms));
 }
 
-function spawnMicHelper(args: SpawnMicHelperArgs): StartedMicHelper {
+export function spawnMicHelper(args: SpawnMicHelperArgs): StartedMicHelper {
   const dir = micStateDir();
   ensureStateDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -334,13 +335,7 @@ export async function ensureMicHelperWithSource(
     return { streamSelection: reply.streamSelection };
   };
 
-  /**
-   * Applies the request to a helper that already runs: one that this state directory started
-   * earlier, or a live owner that another serve-sim started (adoption).
-   */
-  const useRunningHelper = async (status: MicHelperReply): Promise<EnsureMicHelperResult> => {
-    // The PID file names the helper that answers on the device's socket, and no other process.
-    if (isHelperPid(status.pid) && readPid(udid) !== status.pid) recordPid(udid, status.pid);
+  const applyToRunningHelper = async (status: MicHelperReply): Promise<EnsureMicHelperResult> => {
     const current = currentMicFeed(status);
     if (!opts.source) {
       // Session defaults carry no source. They join the feed that a live session or a standalone
@@ -371,6 +366,35 @@ export async function ensureMicHelperWithSource(
     };
   };
 
+  /**
+   * Applies the request to a helper that already runs: one that this state directory started
+   * earlier, or a live owner that another serve-sim started (adoption). Returns null when the
+   * helper exited after its `status` reply. The caller then starts a new helper.
+   */
+  const useRunningHelper = async (
+    status: MicHelperReply,
+  ): Promise<EnsureMicHelperResult | null> => {
+    // The PID file names the helper that answers on the device's socket, and no other process.
+    const unrecordedPid =
+      isHelperPid(status.pid) && readPid(udid) !== status.pid ? status.pid : null;
+    let result: EnsureMicHelperResult;
+    try {
+      result = await applyToRunningHelper(status);
+      // The serve-sim that started this helper can stop it at any time, and default arming can
+      // send it no command. So its PID is recorded only after one more reply from that PID.
+      // @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: an adopted owner must still answer
+      if (unrecordedPid !== null) {
+        const confirmed = await sendCommand(udid, { action: "status" });
+        if (confirmed.pid !== unrecordedPid) return null;
+      }
+    } catch (error) {
+      if (!isMicHelperSocketDownError(error)) throw error;
+      return null;
+    }
+    if (unrecordedPid !== null) recordPid(udid, unrecordedPid);
+    return result;
+  };
+
   let source = opts.source;
   let previous: ResolvedMicSource | null = null;
   let helperBin: string | undefined;
@@ -385,10 +409,14 @@ export async function ensureMicHelperWithSource(
       if (!opts.forceBuild && !isMicHelperSocketDownError(error) && checkAlive(udid)) throw error;
     }
     if (status) {
-      if (!opts.forceBuild && isCurrentMicHelper(status)) return useRunningHelper(status);
+      if (!opts.forceBuild && isCurrentMicHelper(status)) {
+        const reused = await useRunningHelper(status);
+        if (reused) return reused;
+      }
       // A helper from an earlier release writes a ring header the injector rejects or lacks a source
-      // this release uses, and a forced build must run the new binary. Replace it. It keeps its feed
-      // when that feed has an owner, or when it is only the start of an explicit source.
+      // this release uses, and a forced build must run the new binary. Replace it, and a helper
+      // that exited after its reply. It keeps its feed when that feed has an owner, or when it is
+      // only the start of an explicit source.
       if (source || isFeedOwned(udid)) {
         previous = currentMicFeed(status);
         source ??= previous;
@@ -428,24 +456,46 @@ export async function ensureMicHelperWithSource(
   stopHelper(udid);
   let { helper, outcome } = await start();
 
+  // The owner can change between two steps here: it exits, or the helper of another serve-sim
+  // takes its place. Each of the two changes gets one more start, so this loop ends.
   // @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: adopt a live owner, or stop it and start again
-  if ("exitStatus" in outcome && outcome.exitStatus === MIC_HELPER_EXIT_OWNED) {
-    let owner: MicHelperReply;
+  let startedAfterGoneOwner = false;
+  let askedOwnerToStop = false;
+  while ("exitStatus" in outcome && outcome.exitStatus === MIC_HELPER_EXIT_OWNED) {
+    let owner: MicHelperReply | null = null;
     try {
       owner = await readLiveOwnerStatus(sendCommand, udid, ownerReplyTimeoutMs);
     } catch (error) {
-      throw liveOwnerError(udid, undefined, `it does not answer (${errorText(error)})`);
+      // An owner that exited after the new helper found it gives the same error as an owner that
+      // never opens its socket. One more start tells the two apart.
+      if (startedAfterGoneOwner || !isMicHelperSocketDownError(error)) {
+        throw liveOwnerError(udid, undefined, `it does not answer (${errorText(error)})`);
+      }
     }
     // The owner has the same ring, socket and protocol as a helper that this call would start,
     // and the apps of the device read its ring. A forced build must run the new binary.
-    if (!opts.forceBuild && isCurrentMicHelper(owner) && isHelperPid(owner.pid)) {
-      return useRunningHelper(owner);
+    if (owner && !opts.forceBuild && isCurrentMicHelper(owner) && isHelperPid(owner.pid)) {
+      const adopted = await useRunningHelper(owner);
+      if (adopted) return adopted;
+      if (startedAfterGoneOwner) {
+        throw new Error(
+          `The mic helper (pid ${owner.pid}) of ${udid} exited while serve-sim adopted it. Retry.`,
+        );
+      }
+      owner = null;
     }
-    await shutDownLiveOwner(sendCommand, hasExited, udid, owner, ownerExitTimeoutMs);
+    if (owner) {
+      // The owner that got `shutdown` is gone, so this one started after it. Two serve-sim
+      // processes that each replace the other's helper would never end.
+      if (askedOwnerToStop) {
+        throw liveOwnerError(udid, owner.pid, "it took the ring after the earlier owner shut down");
+      }
+      await shutDownLiveOwner(sendCommand, hasExited, udid, owner, ownerExitTimeoutMs);
+      askedOwnerToStop = true;
+    } else {
+      startedAfterGoneOwner = true;
+    }
     ({ helper, outcome } = await start());
-    if ("exitStatus" in outcome && outcome.exitStatus === MIC_HELPER_EXIT_OWNED) {
-      throw liveOwnerError(udid, owner.pid, "a mic helper still owns the ring after shutdown");
-    }
   }
   if ("exitStatus" in outcome) {
     throw new Error(

@@ -11,6 +11,8 @@ const UDID = "5A1F0C2E-7B3D-4E6A-9C8B-0D1E2F3A4B5C";
 const INSERT = "DYLD_INSERT_LIBRARIES";
 let deviceState: "Booted" | "Shutdown" = "Booted";
 const launchd = new Map<string, string>();
+// How many of the next changes to launchd's insert variable fail, as when launchd refuses them.
+let refusedInsertChanges = 0;
 
 mock.module("../../device-session", () => ({
   ...sessions,
@@ -37,6 +39,10 @@ function native(args: string[]): string {
   if (args[0] === "spawn" && args[2] === "launchctl") {
     if (deviceState !== "Booted") throw new Error(`Device is not booted: ${line}`);
     if (args[3] === "getenv") return launchd.get(args[4]!) ?? "";
+    if (args[4] === INSERT && refusedInsertChanges > 0) {
+      refusedInsertChanges--;
+      throw new Error(`launchd refused: ${line}`);
+    }
     if (args[3] === "setenv") {
       launchd.set(args[4]!, args[5]!);
       return "";
@@ -80,6 +86,7 @@ beforeEach(() => {
   state = useTempStateDir();
   deviceState = "Booted";
   launchd.clear();
+  refusedInsertChanges = 0;
   micDylib = join(state.dir, "libSimMicInjector.dylib");
   writeFileSync(micDylib, "");
   stoppedHelpers = [];
@@ -103,6 +110,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  refusedInsertChanges = 0;
   await middleware?.dispose?.();
   middleware = undefined;
   for (const udid of devicesArmedHere()) await releaseSession(udid, process.pid, () => {});
@@ -110,7 +118,9 @@ afterEach(async () => {
   state.restore();
 });
 
-async function grid(action: "shutdown" | "start"): Promise<void> {
+async function gridRequest(
+  action: "shutdown" | "start",
+): Promise<{ status: number | undefined; body: unknown }> {
   const response = await middleware!(
     new Request(`http://localhost/.sim/grid/api/${action}`, {
       method: "POST",
@@ -118,8 +128,11 @@ async function grid(action: "shutdown" | "start"): Promise<void> {
       body: JSON.stringify({ udid: UDID }),
     }),
   );
-  expect(await response?.json()).toEqual({ ok: true });
-  expect(response?.status).toBe(200);
+  return { status: response?.status, body: await response?.json() };
+}
+
+async function grid(action: "shutdown" | "start"): Promise<void> {
+  expect(await gridRequest(action)).toEqual({ status: 200, body: { ok: true } });
 }
 
 const inserted = () => (launchd.get(INSERT) ?? "").split(":").filter(Boolean);
@@ -230,4 +243,63 @@ test("grid start arms no mic for --disable mic, and none without session overrid
   expect(inserted()).toEqual([]);
   expect(readLaunchState(UDID)).toBeNull();
   expect(ensuredSources).toEqual([]);
+});
+
+test("grid start arms only the mic, and no other default capability", async () => {
+  // A second default capability, as the camera or the clipboard is in the CLI. A session arms
+  // such a capability once, at session start.
+  const prepared: string[] = [];
+  const otherDylib = join(state.dir, "libOther.dylib");
+  writeFileSync(otherDylib, "");
+  registerCapability({
+    name: "other",
+    defaultEnabled: true,
+    scope: "userApps",
+    loadPhase: "startup",
+    setEnabled: async ({ enabled }) => {
+      if (enabled) prepared.push("other");
+      return enabled ? { dylib: otherDylib } : null;
+    },
+  });
+
+  deviceState = "Shutdown";
+  middleware = sessionMiddleware({ enable: [], disable: [] });
+  await grid("start");
+  expect(ensuredSources).toEqual([null]);
+  expect(prepared).toEqual([]);
+  expect(Object.keys(readLaunchState(UDID)?.capabilities ?? {})).toEqual(["mic"]);
+  expect(inserted()).toEqual([capabilityLoaderPath(), micDylib]);
+
+  // The same call without the limit, as at session start, does prepare it.
+  expect(await applyDefaultCapabilities(UDID, null, {}, { armSession: true })).toEqual([
+    "mic",
+    "other",
+  ]);
+  expect(prepared).toEqual(["other"]);
+});
+
+test("grid start fails with status 500 when a failed arming cannot be taken back", async () => {
+  deviceState = "Shutdown";
+  middleware = sessionMiddleware({ enable: [], disable: [] });
+
+  // launchd refuses the insert once: the publication fails and is withdrawn. The device starts
+  // without the mic, and the start succeeds.
+  refusedInsertChanges = 1;
+  await grid("start");
+  expect(inserted()).toEqual([]);
+  expect(readLaunchState(UDID)).toBeNull();
+  expect(refusedInsertChanges).toBe(0);
+
+  // launchd refuses every change: the launch environment cannot be restored either. It is then
+  // unknown, so the start must not report success.
+  await grid("shutdown");
+  refusedInsertChanges = Number.POSITIVE_INFINITY;
+  const failed = await gridRequest("start");
+  expect(failed).toEqual({
+    status: 500,
+    body: {
+      ok: false,
+      error: `Could not restore capability launch state on ${UDID}. Retry cleanup before launching apps.`,
+    },
+  });
 });

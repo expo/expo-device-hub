@@ -72,10 +72,10 @@ describe("mic runtime", () => {
       writeFileSync(micHelperPidFile(udid), String(helper.pid));
       writeFileSync(micHelperSocketFile(udid), "");
 
-      stopExistingMicHelper(
-        udid,
-        () => `/opt/simmic/serve-sim-mic-helper --shm ${micShmNameForUdid(udid)} --source silence`,
-      );
+      stopExistingMicHelper(udid, () => ({
+        comm: "/opt/simmic/serve-sim-mic-helper",
+        args: `/opt/simmic/serve-sim-mic-helper --shm ${micShmNameForUdid(udid)} --source silence`,
+      }));
 
       expect(hasProcessExited(helper.pid!)).toBe(true);
       expect(existsSync(micHelperPidFile(udid))).toBe(false);
@@ -535,10 +535,17 @@ function fakeMicHost(
     /** A new helper keeps running and never opens its socket. */
     neverServes?: boolean;
     shutdown?: "accept" | "refuse" | "ignore" | "replaced";
+    /**
+     * What the live owner does at the first `status` request after a new helper exited with
+     * status 3: it is gone before it replies, it replies and then exits, or it replies and the
+     * helper of a third serve-sim takes its place.
+     */
+    ownerAtFirstRead?: "gone" | "exits-after-reply" | "replaced-after-reply";
   } = {},
 ) {
   let nextPid = 5000;
   let refused = init.refusedStatusReads ?? 0;
+  let ownerAtFirstRead = init.ownerAtFirstRead;
   const exited = new Set<number>();
   const newHelper = (pid: number, feed: ResolvedMicSource): FakeHelper => ({
     pid,
@@ -630,7 +637,19 @@ function fakeMicHost(
           throw socketDown(init.refusedCode ?? "ECONNREFUSED");
         }
       }
-      const serving = host.serving;
+      let serving = host.serving;
+      if (serving && ownerAtFirstRead && request.action === "status" && calls.spawned.length > 0) {
+        const reply = statusOf(serving);
+        exited.add(serving.pid);
+        host.serving =
+          ownerAtFirstRead === "replaced-after-reply"
+            ? newHelper(serving.pid + 1, { kind: "silence" })
+            : null;
+        const gone = ownerAtFirstRead === "gone";
+        ownerAtFirstRead = undefined;
+        if (!gone) return reply;
+        serving = null;
+      }
       if (!serving) throw socketDown("ENOENT");
       if (request.action === "status") return statusOf(serving);
       if (request.action === "switch") {
@@ -1004,7 +1023,8 @@ describe("a new mic helper that exits with status 3", () => {
       previousFeed: other,
     });
     expect(calls.spawned).toHaveLength(1);
-    expect(actionsOf(calls.commands)).toEqual(["status", "switch"]);
+    // The last `status` confirms that the owner still answers, before its PID is recorded.
+    expect(actionsOf(calls.commands)).toEqual(["status", "switch", "status"]);
     expect(calls.recorded).toEqual([7000]);
     expect(host.pidFile).toBe(7000);
     expect(host.serving?.pid).toBe(7000);
@@ -1067,7 +1087,6 @@ describe("a new mic helper that exits with status 3", () => {
   test.each([
     ["refuse", "unknown action"],
     ["ignore", "it did not exit after the shutdown request"],
-    ["replaced", "a mic helper still owns the ring after shutdown"],
   ] as const)(
     "an owner that cannot be replaced (%s) fails the enable and names its PID",
     async (shutdown, reason) => {
@@ -1101,6 +1120,133 @@ describe("a new mic helper that exits with status 3", () => {
     },
   );
 
+  // Another serve-sim replaced the owner at the same time: its new helper has the ring.
+  test("a helper that took the ring after the shutdown is adopted, and named when a forced build cannot use it", async () => {
+    const earlier: MicHelperReply = {
+      ok: true,
+      protocol: MIC_HELPER_PROTOCOL,
+      helperRevision: MIC_HELPER_REVISION + 1,
+      pid: 7000,
+      source: "silence",
+    };
+    const adopting = fakeMicHost({
+      running: { pid: 7000, recorded: false, status: earlier },
+      shutdown: "replaced",
+    });
+    expect(
+      await ensureMicHelperWithSource(
+        { udid, source: { kind: "silence" }, forceBuild: false },
+        adopting.deps,
+      ),
+    ).toEqual({ shmName, spawnedPid: null });
+    expect(adopting.calls.spawned).toHaveLength(2);
+    expect(adopting.calls.recorded).toEqual([7001]);
+    expect(adopting.host.serving?.pid).toBe(7001);
+    expect(actionsOf(adopting.calls.commands).filter((a) => a === "shutdown")).toHaveLength(1);
+
+    const forced = fakeMicHost({ running: { pid: 7000, recorded: false }, shutdown: "replaced" });
+    await expect(
+      ensureMicHelperWithSource(
+        { udid, source: { kind: "silence" }, forceBuild: true },
+        forced.deps,
+      ),
+    ).rejects.toThrow(
+      `Another mic helper (pid 7001) owns the microphone of ${udid} and could not be ` +
+        "replaced: it took the ring after the earlier owner shut down. Stop it with " +
+        "`kill 7001`, then retry.",
+    );
+    // The second owner gets no `shutdown`: two serve-sim processes must not replace each other.
+    expect(actionsOf(forced.calls.commands).filter((a) => a === "shutdown")).toHaveLength(1);
+    expect(forced.calls.recorded).toEqual([]);
+    expect(forced.host.pidFile).toBeNull();
+    expect(forced.host.serving?.pid).toBe(7001);
+  });
+
+  test("an owner that exited before it was asked is not an owner: serve-sim starts once more", async () => {
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      ownerAtFirstRead: "gone",
+    });
+    expect(
+      await ensureMicHelperWithSource(
+        { udid, source: { kind: "silence" }, forceBuild: false },
+        deps,
+      ),
+    ).toEqual({ shmName, spawnedPid: 5001 });
+    expect(calls.spawned.map((s) => s.pid)).toEqual([5000, 5001]);
+    expect(calls.recorded).toEqual([5001]);
+    expect(host.serving?.pid).toBe(5001);
+  });
+
+  test.each([
+    ["default arming", null, { shmName, spawnedPid: 5001 }],
+    [
+      "an explicit source",
+      { kind: "stream" } as ResolvedMicSource,
+      { shmName, spawnedPid: 5001, streamSelection: `${(5001).toString(16).padStart(16, "0")}-2` },
+    ],
+  ])(
+    "an owner that exits after its reply is not adopted, and its PID is not recorded (%s)",
+    async (_name, source, expected) => {
+      const { deps, calls, host } = fakeMicHost({
+        running: { pid: 7000, recorded: false },
+        ownerAtFirstRead: "exits-after-reply",
+      });
+      expect(await ensureMicHelperWithSource({ udid, source, forceBuild: false }, deps)).toEqual(
+        expected,
+      );
+      expect(calls.spawned.map((s) => s.pid)).toEqual([5000, 5001]);
+      expect(calls.recorded).toEqual([5001]);
+      expect(host.pidFile).toBe(5001);
+      expect(host.serving?.pid).toBe(5001);
+    },
+  );
+
+  test("an owner that another helper replaced after its reply is not recorded; the new owner is adopted", async () => {
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      ownerAtFirstRead: "replaced-after-reply",
+    });
+    expect(
+      await ensureMicHelperWithSource({ udid, source: null, forceBuild: false }, deps),
+    ).toEqual({ shmName, spawnedPid: null });
+    expect(calls.recorded).toEqual([7001]);
+    expect(host.pidFile).toBe(7001);
+  });
+
+  test("a helper of this state directory that exits after its reply is replaced, with its owned feed", async () => {
+    let exits = true;
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, feed: other },
+      feedOwned: true,
+      rejectSwitch: () => {
+        if (!exits) return undefined;
+        // The helper exits when the first switch arrives.
+        exits = false;
+        host.serving = null;
+        throw Object.assign(new Error("mic helper socket not found"), { code: "ENOENT" });
+      },
+    });
+    const result = await ensureMicHelperWithSource(
+      { udid, source: { kind: "silence" }, forceBuild: false },
+      deps,
+    );
+    expect(result).toEqual({ shmName, spawnedPid: 5000 });
+    // The new helper starts with the feed that has an owner, and then gets the switch.
+    expect(calls.spawned).toEqual([
+      {
+        pid: 5000,
+        helperBin: "/stub/serve-sim-mic-helper",
+        source: "file",
+        arg: other.arg,
+        loop: true,
+      },
+    ]);
+    expect(calls.stopped).toEqual([7000]);
+    expect(host.pidFile).toBe(5000);
+    expect(host.serving?.feed).toEqual({ kind: "silence" });
+  });
+
   test("an owner that does not answer fails the enable", async () => {
     const { deps, calls, host } = fakeMicHost({ earlyExit: 3 });
     await expect(
@@ -1109,6 +1255,8 @@ describe("a new mic helper that exits with status 3", () => {
       `Another mic helper owns the microphone of ${udid} and could not be replaced: ` +
         "it does not answer (mic helper socket not found).",
     );
+    // One more start, in case the owner exited. It finds an owner again.
+    expect(calls.spawned).toHaveLength(2);
     expect(calls.recorded).toEqual([]);
     expect(host.pidFile).toBeNull();
   });

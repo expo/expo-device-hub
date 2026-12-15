@@ -240,9 +240,12 @@ describe("mic status", () => {
     const otherUdid = randomUUID().toUpperCase();
     const pidFile = micHelperPidFile(reusedUdid);
     mkdirSync(dirname(pidFile), { recursive: true });
-    const commandOf = (device: string) =>
-      `/opt/serve-sim/dist/simmic/serve-sim-mic-helper --shm ${micShmNameForUdid(device)} ` +
-      `--socket ${micHelperSocketFile(device)} --source silence`;
+    const commandOf = (device: string) => ({
+      comm: "/opt/serve-sim/dist/simmic/serve-sim-mic-helper",
+      args:
+        `/opt/serve-sim/dist/simmic/serve-sim-mic-helper --shm ${micShmNameForUdid(device)} ` +
+        `--socket ${micHelperSocketFile(device)} --source silence`,
+    });
 
     writeFileSync(pidFile, String(dummyHelper.pid));
     stopMicHelper(reusedUdid, () => commandOf(otherUdid));
@@ -259,6 +262,35 @@ describe("mic status", () => {
       expect(hasProcessExited(own.pid!)).toBe(true);
     } finally {
       own.kill("SIGKILL");
+    }
+  });
+
+  // After PID reuse, the PID can be a shell whose arguments quote the helper's command line,
+  // with this device's ring and socket. `ps -o comm=` shows that the program is the shell.
+  test("stopMicHelper spares a shell whose arguments name the helper of this device", () => {
+    const reusedUdid = randomUUID().toUpperCase();
+    const pidFile = micHelperPidFile(reusedUdid);
+    mkdirSync(dirname(pidFile), { recursive: true });
+    const helperLine =
+      `/opt/serve-sim/dist/simmic/serve-sim-mic-helper --shm ${micShmNameForUdid(reusedUdid)} ` +
+      `--socket ${micHelperSocketFile(reusedUdid)} --source silence`;
+    const shell = spawn("/bin/sh", ["-c", `while :; do sleep 0.1; done; : ${helperLine}`], {
+      stdio: "ignore",
+    });
+    try {
+      writeFileSync(pidFile, String(shell.pid));
+      // The real `ps`, with no stand-in.
+      stopMicHelper(reusedUdid);
+      expect(existsSync(pidFile)).toBe(false);
+      expect(hasProcessExited(shell.pid!)).toBe(false);
+
+      // A stand-in reader: the program is the helper only when `comm` says so.
+      writeFileSync(pidFile, String(shell.pid));
+      stopMicHelper(reusedUdid, () => ({ comm: "/bin/sh", args: `/bin/sh -c ${helperLine}` }));
+      expect(existsSync(pidFile)).toBe(false);
+      expect(hasProcessExited(shell.pid!)).toBe(false);
+    } finally {
+      shell.kill("SIGKILL");
     }
   });
 

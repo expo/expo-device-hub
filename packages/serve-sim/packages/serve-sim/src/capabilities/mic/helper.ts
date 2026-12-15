@@ -1,7 +1,7 @@
 import { execFileSync } from "child_process";
 import { createHash } from "crypto";
 import { existsSync, readFileSync, unlinkSync } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { hasProcessExited, isProcessAlive, sleepSync } from "../../process-utils";
 import { stateDir } from "../../state-paths";
 
@@ -206,15 +206,26 @@ function waitForExit(pid: number, budgetMs: number): boolean {
 
 const MIC_HELPER_BINARY = "serve-sim-mic-helper";
 
-/** Returns the command line of `pid`: the program and its arguments. Throws when the lookup fails. */
-export type MicProcessCommandReader = (pid: number) => string;
+/** What `ps` reports for a process. */
+export interface MicProcessCommand {
+  /** The program (`ps -o comm=`), with its directory when it was started with one. */
+  comm: string;
+  /** The program and its arguments (`ps -o args=`). */
+  args: string;
+}
 
-function readMicProcessCommand(pid: number): string {
-  return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "ignore"],
-    timeout: 5_000,
-  }).trim();
+/** Returns the program and the command line of `pid`. Throws when the lookup fails. */
+export type MicProcessCommandReader = (pid: number) => MicProcessCommand;
+
+function readMicProcessCommand(pid: number): MicProcessCommand {
+  // Two calls: the program can have spaces, so one line with both columns cannot be split.
+  const column = (name: string) =>
+    execFileSync("ps", ["-ww", "-o", `${name}=`, "-p", String(pid)], {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
+    }).trim();
+  return { comm: column("comm"), args: column("args") };
 }
 
 function escapeRegExp(text: string): string {
@@ -224,12 +235,14 @@ function escapeRegExp(text: string): string {
 /**
  * True when `command` is the mic helper of this device: the helper binary, started with this
  * device's ring name or socket path. The binary name alone is not enough, because the helper of
- * another Simulator has the same name.
+ * another Simulator has the same name. The arguments alone are not enough either: a shell whose
+ * arguments quote the helper's command line is not the helper.
  */
-function isDeviceMicHelperCommand(command: string, udid: string): boolean {
-  if (!new RegExp(`(^|/)${escapeRegExp(MIC_HELPER_BINARY)}(\\s|$)`).test(command)) return false;
+function isDeviceMicHelperCommand({ comm, args }: MicProcessCommand, udid: string): boolean {
+  if (basename(comm) !== MIC_HELPER_BINARY) return false;
+  if (!new RegExp(`(^|/)${escapeRegExp(MIC_HELPER_BINARY)}(\\s|$)`).test(args)) return false;
   const started = (flag: string, value: string) =>
-    new RegExp(`\\s${flag}\\s+${escapeRegExp(value)}(\\s|$)`).test(command);
+    new RegExp(`\\s${flag}\\s+${escapeRegExp(value)}(\\s|$)`).test(args);
   return (
     started("--shm", micShmNameForUdid(udid)) || started("--socket", micHelperSocketFile(udid))
   );
