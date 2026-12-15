@@ -8,18 +8,35 @@ public enum OpusStereoPolicy {
 
     public static func addingStereo(toAnswer sdp: String) -> String {
         let separator = sdp.contains("\r\n") ? "\r\n" : "\n"
-        let lines = sdp.components(separatedBy: separator)
+        var rewritten: [String] = []
+        var section: [String] = []
+        // Payload types are scoped to their m= section, so each audio section is rewritten alone.
+        func flush() {
+            rewritten += section.first?.hasPrefix("m=audio ") == true ? addingStereo(toAudio: section) : section
+            section = []
+        }
+        for line in sdp.components(separatedBy: separator) {
+            if line.hasPrefix("m=") { flush() }
+            section.append(line)
+        }
+        flush()
+        return rewritten.joined(separator: separator)
+    }
+
+    private static func addingStereo(toAudio lines: [String]) -> [String] {
         let opus = Set(lines.compactMap(opusPayloadType))
-        guard !opus.isEmpty else { return sdp }
-        let withFmtp = Set(lines.compactMap(fmtpPayloadType).filter(opus.contains))
+        guard !opus.isEmpty else { return lines }
+        let withFmtp = Set(lines.compactMap { fmtp($0)?.payloadType }.filter(opus.contains))
         var rewritten: [String] = []
         for line in lines {
-            if let payloadType = fmtpPayloadType(line), opus.contains(payloadType) {
-                let parameters = line.dropFirst("a=fmtp:\(payloadType) ".count).split(separator: ";")
-                let kept = parameters.map { $0.trimmingCharacters(in: .whitespaces) }.filter {
-                    let name = $0.split(separator: "=").first?.lowercased()
-                    return name != "stereo" && name != "sprop-stereo"
-                }
+            if let (payloadType, parameters) = fmtp(line), opus.contains(payloadType) {
+                let kept = parameters.split(separator: ";")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { parameter in
+                        let name = parameter.split(separator: "=", maxSplits: 1).first?
+                            .trimmingCharacters(in: .whitespaces).lowercased()
+                        return !parameter.isEmpty && name != "stereo" && name != "sprop-stereo"
+                    }
                 rewritten.append("a=fmtp:\(payloadType) \((kept + stereo).joined(separator: ";"))")
                 continue
             }
@@ -28,7 +45,7 @@ public enum OpusStereoPolicy {
                 rewritten.append("a=fmtp:\(payloadType) \(stereo.joined(separator: ";"))")
             }
         }
-        return rewritten.joined(separator: separator)
+        return rewritten
     }
 
     private static func opusPayloadType(_ line: String) -> String? {
@@ -38,10 +55,12 @@ public enum OpusStereoPolicy {
         return String(parts[0])
     }
 
-    private static func fmtpPayloadType(_ line: String) -> String? {
+    /// The payload type and the parameter text of an fmtp line, which may have no parameters.
+    private static func fmtp(_ line: String) -> (payloadType: String, parameters: Substring)? {
         guard line.hasPrefix("a=fmtp:") else { return nil }
         let body = line.dropFirst("a=fmtp:".count)
-        guard let space = body.firstIndex(of: " ") else { return nil }
-        return String(body[..<space])
+        let payloadType = body.prefix { $0 != " " }
+        guard !payloadType.isEmpty else { return nil }
+        return (String(payloadType), body.dropFirst(payloadType.count))
     }
 }
