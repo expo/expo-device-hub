@@ -8,7 +8,10 @@ mkdir -p "$OUT_DIR"
 SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 APP="$OUT_DIR/ServeSimMicFixture.app"
 
-rm -rf "$APP"
+# Remove only the files that this script writes, so a wrong output folder
+# never loses a tree.
+rm -f "$APP/ServeSimMicFixture" "$APP/Info.plist" "$APP/_CodeSignature/CodeResources"
+if [ -d "$APP/_CodeSignature" ]; then rmdir "$APP/_CodeSignature"; fi
 mkdir -p "$APP"
 
 xcrun --sdk iphonesimulator clang \
