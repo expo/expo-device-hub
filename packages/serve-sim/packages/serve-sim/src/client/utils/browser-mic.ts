@@ -93,6 +93,32 @@ export function stopBrowserMicExcept(udid: string | null): void {
   if (heldMic && !sameSimulator(heldMic.udid, udid)) clearHeld(true);
 }
 
+// The commands of the Microphone tool for each simulator. Like the capture, the queue belongs to
+// the page: the tool starts again each time the viewer opens the Tools panel, and the socket that
+// has the commands of the earlier tool stays.
+const micCommands = new Map<string, Promise<void>>();
+
+/**
+ * Runs `send` after each earlier command of this page for the simulator has its result. So the
+ * commands of the Microphone tool, and its stop of the audio after a selection of the stream that
+ * it gave up, reach the server in the order of the viewer's actions, also when the Tools panel
+ * closed and opened between two of them.
+ */
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: the commands go out in the order of the events (I6)
+export function queueMicCommand<T>(udid: string, send: () => T | Promise<T>): Promise<T> {
+  const key = udid.toUpperCase();
+  const command = (micCommands.get(key) ?? Promise.resolve()).then(send);
+  const settled = command.then(
+    () => {},
+    () => {},
+  );
+  micCommands.set(key, settled);
+  void settled.then(() => {
+    if (micCommands.get(key) === settled) micCommands.delete(key);
+  });
+  return command;
+}
+
 // A feed can fail while its tool is unmounted, so failures route through here.
 export function reportBrowserMicFailure(
   udid: string,

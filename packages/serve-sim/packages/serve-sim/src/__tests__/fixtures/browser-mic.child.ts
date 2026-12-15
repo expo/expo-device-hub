@@ -39,6 +39,7 @@ const {
   heldBrowserMic,
   holdBrowserMic,
   onBrowserMicFailure,
+  queueMicCommand,
   releaseBrowserMic,
   reportBrowserMicFailure,
   startBrowserMic,
@@ -941,4 +942,60 @@ test("held session and failure lookups match simulator UDIDs case-insensitively"
   reportBrowserMicFailure(UDID.toUpperCase(), abort, "The microphone stopped.", "track-ended");
   expect(takeBrowserMicFailure(UDID.toLowerCase())).toBe("The microphone stopped.");
   expect(takeBrowserMicFailure(UDID.toUpperCase())).toBeNull();
+});
+
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: the commands go out in the order of the events (I6)
+test("the commands of the page for one simulator run one at a time, in the order of the calls", async () => {
+  const log: string[] = [];
+  const first = deferred<string>();
+  const one = queueMicCommand(UDID.toUpperCase(), () => {
+    log.push("first starts");
+    return first.promise;
+  });
+  // The stop of the audio is not a promise. It waits for its turn too.
+  const two = queueMicCommand(UDID.toLowerCase(), () => {
+    log.push("stop of the audio");
+  });
+  const three = queueMicCommand(UDID.toUpperCase(), () => {
+    log.push("third starts");
+    return "third";
+  });
+  await flush();
+  expect(log).toEqual(["first starts"]);
+
+  first.resolve("first");
+  expect(await one).toBe("first");
+  expect(await two).toBeUndefined();
+  expect(await three).toBe("third");
+  expect(log).toEqual(["first starts", "stop of the audio", "third starts"]);
+});
+
+test("a command that fails gives its error to its caller, and the next command runs", async () => {
+  const log: string[] = [];
+  const failed = queueMicCommand(UDID, async () => {
+    throw new Error("The microphone operation ended before this command.");
+  });
+  const thrown = queueMicCommand(UDID, () => {
+    throw new Error("control socket not open");
+  });
+  const next = queueMicCommand(UDID, () => {
+    log.push("next starts");
+    return "next";
+  });
+  await expect(failed).rejects.toThrow("The microphone operation ended before this command.");
+  await expect(thrown).rejects.toThrow("control socket not open");
+  expect(await next).toBe("next");
+  expect(log).toEqual(["next starts"]);
+});
+
+test("a command for another simulator does not wait", async () => {
+  const log: string[] = [];
+  const first = deferred<void>();
+  const one = queueMicCommand(UDID, () => first.promise);
+  await queueMicCommand("11111111-2222-3333-4444-555555555555", () => {
+    log.push("other simulator");
+  });
+  expect(log).toEqual(["other simulator"]);
+  first.resolve();
+  await one;
 });
