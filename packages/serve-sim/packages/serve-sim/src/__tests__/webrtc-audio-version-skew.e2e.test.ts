@@ -7,6 +7,7 @@ import { CHROME, startTestBrowser } from "./browser-e2e";
 import { SERVE_SIM_CLI } from "./e2e-helpers";
 import { e2eDevice, requireE2E } from "./e2e-preconditions";
 import { freePortAsync, pollUntil } from "./helpers";
+import { RESUME_TIMEOUT_MS } from "../client/simulator/audio-playback";
 import { sdpAnswerAcceptsAudio } from "../client/webrtc-audio";
 
 const udid = e2eDevice();
@@ -168,6 +169,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         videoMuted: boolean;
         videoWidth: number;
         videoHeight: number;
+        hasAudioControls: boolean;
+        hasAudioMuteButton: boolean;
       }>(`(() => {
         const video = document.querySelector("video");
         return {
@@ -175,6 +178,8 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
           videoMuted: Boolean(video?.muted),
           videoWidth: video?.videoWidth ?? 0,
           videoHeight: video?.videoHeight ?? 0,
+          hasAudioControls: Boolean(document.querySelector('[data-testid="audio-controls"]')),
+          hasAudioMuteButton: Boolean(document.querySelector('[data-testid="audio-mute-button"]')),
         };
       })()`);
 
@@ -190,6 +195,11 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       expect(accepted!.offerSdp.slice(audioIdx).split("\nm=")[0]).toContain("a=recvonly");
       if (mode !== "passthrough") {
         expect(sdpAnswerAcceptsAudio(accepted!.answerSdp)).toBe(false);
+        expect(state.hasAudioControls).toBe(false);
+        expect(state.hasAudioMuteButton).toBe(false);
+      } else if (!sdpAnswerAcceptsAudio(accepted!.answerSdp)) {
+        expect(state.hasAudioControls).toBe(false);
+        expect(state.hasAudioMuteButton).toBe(false);
       }
 
       const screenshotPath =
@@ -208,8 +218,238 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
   }
 
   test("video plays with unmodified serve-sim and with old-server answers (inactive / no a=ssrc:)", async () => {
+    // passthrough: proves unmodified serve-sim on this branch answers without audio and plays video.
     await verifyPreview("passthrough");
+    // old-serve-sim: proves a=inactive audio m-line keeps video playing and audio controls hidden even after I2.
     await verifyPreview("old-serve-sim");
+    // old-serve-emu: proves a=sendonly without a=ssrc: keeps video playing and audio controls hidden.
     await verifyPreview("old-serve-emu");
   }, 120_000);
+
+  let loopbackRun = 0;
+  test("shipped Preact bundle handles real Chrome loopback WebRTC audio RTP end-to-end", async () => {
+    const raw = browser!.cdp;
+    const run = ++loopbackRun;
+    // A timed-out attempt may still run during the retry: its next CDP call or wait stops it.
+    const live = () => {
+      if (run !== loopbackRun) throw new Error("superseded by a retry");
+    };
+    const cdp = {
+      send: (...args: Parameters<typeof raw.send>) => (live(), raw.send(...args)),
+      evaluate: <T>(expr: string, session?: string) => (live(), raw.evaluate<T>(expr, session)),
+    };
+    const targetId = (await cdp.send("Target.createTarget", { url: "about:blank" }))
+      .targetId as string;
+    const senderSession = (await cdp.send("Target.attachToTarget", { targetId, flatten: true }))
+      .sessionId as string;
+    await cdp.send("Page.bringToFront");
+
+    // An evaluate that meets a document being replaced fails: poll again. cdp throws on a retry first.
+    const waitExpr = (expr: string, ms = 20_000) =>
+      pollUntil(() => cdp.evaluate<boolean>(expr).catch(() => false), ms, 200);
+    // On failure, print the control's state: CI keeps only the log.
+    const expectUi = async (expr: string, ms?: number) => {
+      const ok = await waitExpr(expr, ms);
+      const state = `JSON.stringify({ html: document.querySelector('[data-testid="audio-controls"]')?.outerHTML ?? null, stored: localStorage.getItem("serve-sim:audio-volume"), video: document.querySelector("video")?.videoWidth, pcs: (window.__PCS__ ?? []).map((p) => [p.connectionState, p.iceConnectionState, p.getReceivers().map((r) => r.track.kind + ":" + r.track.muted)]) })`;
+      expect(ok, ok ? "" : await cdp.evaluate<string>(state)).toBe(true);
+    };
+    const offerHook = `(() => {
+      const Peer = window.RTCPeerConnection;
+      window.__PCS__ = [];
+      window.RTCPeerConnection = class extends Peer {
+        constructor(...args) { super(...args); window.__PCS__.push(this); }
+      };
+      const orig = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+        if (!url.includes("/webrtc/offer")) return orig(input, init);
+        const sdp = JSON.parse(String(init?.body ?? "{}")).sdp ?? "";
+        const answerSdp = await new Promise((resolve) => { window.__PENDING_OFFER__ = { sdp, resolve }; });
+        return new Response(JSON.stringify({ type: "answer", sdp: answerSdp }), {
+          status: 200, headers: { "content-type": "application/json" },
+        });
+      };
+    })();`;
+
+    // "no-ssrc": old serve-emu answer while RTP flows. "no-rtp": accepted audio, capture never starts.
+    const connectLoopback = async (answer: "audio" | "no-ssrc" | "no-rtp" = "audio") => {
+      await cdp.evaluate<void>("window.__OLD_DOC__ = true"); // so a retry offer of the old page never counts
+      await cdp.send("Page.navigate", { url: `${baseUrl}/?device=${encodeURIComponent(udid!)}` });
+      const fresh = "!window.__OLD_DOC__ && Boolean(window.__PENDING_OFFER__?.sdp)";
+      expect(await waitExpr(fresh), "no /webrtc/offer").toBe(true);
+      const offerSdp = await cdp.evaluate<string>("window.__PENDING_OFFER__.sdp");
+      const reply = await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `(async () => {
+            window.__TX__?.close(); window.__TX_CTX__?.close(); clearInterval(window.__TX_DRAW__);
+            const tx = (window.__TX__ = new RTCPeerConnection());
+            await tx.setRemoteDescription({ type: "offer", sdp: ${JSON.stringify(offerSdp)} });
+            const c = Object.assign(document.createElement("canvas"), { width: 64, height: 64 });
+            const ctx2d = c.getContext("2d");
+            const vStream = c.captureStream(15);
+            let t = 0;
+            const draw = () => { ctx2d.fillStyle = t++ % 2 ? "#22c55e" : "#16a34a"; ctx2d.fillRect(0, 0, 64, 64); };
+            draw(); window.__TX_DRAW__ = setInterval(draw, 100);
+            tx.addTrack(vStream.getVideoTracks()[0]);
+            const ctx = (window.__TX_CTX__ = new AudioContext()); await ctx.resume();
+            const osc = ctx.createOscillator(); osc.frequency.value = 440;
+            const dest = ctx.createMediaStreamDestination(); osc.connect(dest); osc.start();
+            tx.addTrack(dest.stream.getAudioTracks()[0]);
+            await tx.setLocalDescription(await tx.createAnswer());
+            if (${JSON.stringify(answer === "no-rtp")}) {
+              const sender = tx.getSenders().find((s) => s.track?.kind === "audio");
+              const params = sender.getParameters();
+              for (const e of params.encodings) e.active = false;
+              await sender.setParameters(params);
+            }
+            await new Promise((r) => {
+              if (tx.iceGatheringState === "complete") return r();
+              const timer = setTimeout(r, 1500);
+              tx.addEventListener("icegatheringstatechange", () => { if (tx.iceGatheringState === "complete") { clearTimeout(timer); r(); } });
+            });
+            let sdp = tx.localDescription.sdp;
+            if (${JSON.stringify(answer === "no-ssrc")}) {
+              let inAudio = false;
+              sdp = sdp.split(/\\r?\\n/).filter((l) => {
+                if (l.startsWith("m=")) inAudio = l.startsWith("m=audio ");
+                return !(inAudio && (l.startsWith("a=ssrc:") || l.startsWith("a=ssrc-group:") || l.startsWith("a=msid:")));
+              }).join("\\r\\n");
+            }
+            return sdp;
+          })()`,
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: true,
+        },
+        senderSession,
+      );
+      if (reply.exceptionDetails) throw new Error(JSON.stringify(reply.exceptionDetails));
+      const answerSdp = (reply.result as { value: string }).value;
+      await cdp.evaluate<void>(
+        `(() => { const p = window.__PENDING_OFFER__; window.__PENDING_OFFER__ = null; p.resolve(${JSON.stringify(answerSdp)}); })()`,
+      );
+    };
+
+    const script = await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: offerHook });
+    try {
+      // Positive path: real Opus RTP + a=ssrc: + native unmute with zero user gesture on viewer tab.
+      await connectLoopback();
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-controls"]') && document.querySelector('[data-testid="audio-playing-indicator"]'))`,
+      );
+
+      const beforeClick = await cdp.evaluate<{
+        userActivation: boolean;
+        placement: string | null;
+        overlapsVideo: boolean;
+        pressed: string | null;
+        videoMuted: boolean;
+      }>(`(() => {
+        const controls = document.querySelector('[data-testid="audio-controls"]');
+        const btn = document.querySelector('[data-testid="audio-mute-button"]');
+        const video = document.querySelector("video");
+        const c = controls.getBoundingClientRect(), v = video.getBoundingClientRect();
+        return {
+          userActivation: Boolean(navigator.userActivation?.hasBeenActive),
+          placement: controls.getAttribute("data-audio-placement"),
+          overlapsVideo: !(c.right <= v.left || c.left >= v.right || c.bottom <= v.top || c.top >= v.bottom),
+          pressed: btn.getAttribute("aria-pressed"),
+          videoMuted: Boolean(video.muted),
+        };
+      })()`);
+      expect(beforeClick).toMatchObject({
+        userActivation: false,
+        placement: "actions-row",
+        overlapsVideo: false,
+        pressed: "false",
+        videoMuted: true,
+      });
+
+      // Real browser mouse click to unmute (exercises Chrome autoplay gesture policy) + Preact input slider.
+      // Measured per click: the "playing sound" bars come and go, and the row can rewrap.
+      const clickMute = async () => {
+        const { x, y } = await cdp.evaluate<{ x: number; y: number }>(`(() => {
+          const b = document.querySelector('[data-testid="audio-mute-button"]').getBoundingClientRect();
+          return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+        })()`);
+        for (const type of ["mousePressed", "mouseReleased"] as const) {
+          await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+        }
+      };
+      await clickMute();
+      await cdp.evaluate<void>(`(() => {
+        const s = document.querySelector('[data-testid="audio-volume-slider"]');
+        // A retry starts with 0.6 stored; remove it so only this input can store it.
+        localStorage.removeItem("serve-sim:audio-volume");
+        s.value = "60"; s.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && !document.querySelector('[data-testid="audio-playing-indicator"]') && localStorage.getItem("serve-sim:audio-volume") === "0.6")`,
+        5_000,
+      );
+      // Mask both stats signals (sync sources and audio inbound-rtp levels), so after the re-mute
+      // the indicator can only come from decoded Opus PCM: muted <audio> sink -> AnalyserNode.
+      await cdp.evaluate<void>(`(() => {
+        RTCRtpReceiver.prototype.getSynchronizationSources = () => [];
+        const getStats = RTCPeerConnection.prototype.getStats;
+        RTCPeerConnection.prototype.getStats = async function (...args) {
+          const out = new Map();
+          (await getStats.apply(this, args)).forEach((v, k) => out.set(k, v.type === "inbound-rtp" && v.kind === "audio" ? { ...v, audioLevel: 0, totalAudioEnergy: 0, totalSamplesDuration: 0 } : v));
+          return out;
+        };
+      })()`);
+      // Past the resume timeout and a stats tick: still unmuted, <video> still muted.
+      await Bun.sleep(RESUME_TIMEOUT_MS + 250);
+      expect(
+        await cdp.evaluate<boolean>(
+          `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && document.querySelector("video")?.muted === true)`,
+        ),
+      ).toBe(true);
+      await clickMute();
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-playing-indicator"]'))`,
+        5_000,
+      );
+
+      // Reload remembers volume (60%) but restarts muted.
+      await connectLoopback();
+      await expectUi(
+        `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "false" && document.querySelector('[data-testid="audio-volume-slider"]')?.value === "60")`,
+      );
+
+      // Each negative case reads the viewer's own receiver, so it fails if the wrong gate hid it.
+      const viewerAudio = `(async () => {
+        const pc = window.__PCS__.at(-1);
+        const track = pc.getReceivers().find((r) => r.track.kind === "audio")?.track;
+        let packets = 0;
+        for (const s of (await pc.getStats()).values())
+          if (s.type === "inbound-rtp" && s.kind === "audio") packets = s.packetsReceived;
+        return { muted: track?.muted ?? null, packets,
+          controls: Boolean(document.querySelector('[data-testid="audio-controls"]')) };
+      })()`;
+      for (const [answer, expected] of [
+        ["no-ssrc", { muted: false, controls: false }],
+        ["no-rtp", { muted: true, packets: 0, controls: false }],
+      ] as const) {
+        await connectLoopback(answer);
+        expect(await waitExpr(`Boolean(document.querySelector("video")?.videoWidth > 0)`)).toBe(
+          true,
+        );
+        await Bun.sleep(1_500);
+        const seen = await cdp.evaluate<{ muted: boolean; packets: number; controls: boolean }>(
+          viewerAudio,
+        );
+        expect(seen, answer).toMatchObject(expected);
+        if (answer === "no-ssrc") expect(seen.packets).toBeGreaterThan(0);
+      }
+    } finally {
+      if (typeof script.identifier === "string") {
+        await raw
+          .send("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier })
+          .catch(() => {});
+      }
+      await raw.send("Target.closeTarget", { targetId }).catch(() => {});
+    }
+  }, 90_000);
 });

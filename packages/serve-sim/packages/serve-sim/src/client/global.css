@@ -170,3 +170,25 @@ details.lem-section > summary:hover .lem-chevron {
 .grid-tile:hover {
   border-color: #555 !important;
 }
+
+@keyframes serve-sim-audio-bar-pulse {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.serve-sim-audio-bar {
+  background: var(--color-accent, #a5b4fc);
+  animation: serve-sim-audio-bar-pulse 0.9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .serve-sim-audio-bar {
+    animation: none;
+    transform: scaleY(0.75);
+  }
+}
