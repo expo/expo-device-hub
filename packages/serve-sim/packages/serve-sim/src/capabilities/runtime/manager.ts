@@ -677,6 +677,7 @@ export async function withAppLaunchState(
 type ConfigureOptions = {
   /** Join a live preview's setup without replacing its helper. */
   preserveOtherOwners?: boolean;
+  armSession?: boolean;
   bundleId?: string | null;
   options?: Record<string, string>;
   enabled: boolean;
@@ -722,6 +723,7 @@ export async function configureCapability(
     options = {},
     enabled,
     preserveOtherOwners,
+    armSession = false,
     relaunch = true,
     ownerPid = process.pid,
   }: ConfigureOptions,
@@ -757,6 +759,33 @@ export async function configureCapability(
         }
         return;
       }
+    }
+    if (!enabled && armSession && ownerPid !== null) {
+      const state = readLaunchState(udid);
+      if (!state) return;
+      const current = state.capabilities[definition.name];
+      if (current?.ownerPids.length) {
+        if (!current.ownerPids.includes(ownerPid)) return;
+        if (current.ownerPids.length > 1) {
+          writeLaunchState(udid, {
+            ...state,
+            capabilities: {
+              ...state.capabilities,
+              [definition.name]: {
+                ...current,
+                ownerPids: current.ownerPids.filter((pid) => pid !== ownerPid),
+              },
+            },
+          });
+          return;
+        }
+      }
+      await disableCapabilityUnlocked(udid, bundleId, definition.name, {
+        relaunch: false,
+        armSession: true,
+      });
+      await definition.setEnabled(context);
+      return;
     }
     if (!enabled) {
       if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
@@ -1017,7 +1046,7 @@ async function disableCapabilityUnlocked(
   udid: string,
   bundleId: string | null,
   name: string,
-  { relaunch = true }: EnableOptions = {},
+  { relaunch = true, armSession = false }: EnableOptions & { armSession?: boolean } = {},
 ): Promise<void> {
   const previous = readLaunchState(udid);
   if (previous?.capabilities[name]?.resident) {
@@ -1030,6 +1059,13 @@ async function disableCapabilityUnlocked(
     Object.entries(previous?.capabilities ?? {}).filter(([key]) => key !== name),
   );
   const state: LaunchState = { ...(previous ?? { launchArgs: [] }), capabilities: rest };
+  // @ref LLP 0003#capability-actions — keep the loader armed in the same publication.
+  if (armSession) {
+    assertCapabilityLoaderBuilt(udid);
+    state.sessionPids = [...new Set([...(state.sessionPids ?? []), process.pid])];
+    if (!(await withdrawLaunchState(udid, state))) armedHere.add(udid);
+    return;
+  }
   // A launch-only record (no capability, nothing armed) is not ours to clear: a no-op disable keeps it.
   const armed =
     removed || existsSync(capabilityConfigPath(udid)) || managedStartupDylibs(udid).length > 0;

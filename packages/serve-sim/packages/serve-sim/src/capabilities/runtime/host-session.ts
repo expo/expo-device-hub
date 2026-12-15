@@ -63,8 +63,13 @@ function exitReleaseFailure(error: unknown): string {
 
 const backend: CapabilitySessionBackend = {
   ownerPid: process.pid,
-  configure: (udid, definition, enabled, preserveOtherOwners) =>
-    configureCapability(udid, definition, { enabled, relaunch: false, preserveOtherOwners }),
+  configure: (udid, definition, enabled, preserveOtherOwners, armSession) =>
+    configureCapability(udid, definition, {
+      enabled,
+      relaunch: false,
+      preserveOtherOwners,
+      armSession,
+    }),
   releaseOwnership: (udid, name) => releaseCapabilityOwnership(udid, name, process.pid),
   isEnabled: (...args) => isCapabilityEnabled(...args),
   isArmed: (...args) => isCapabilityArmed(...args),
@@ -77,7 +82,7 @@ const backend: CapabilitySessionBackend = {
 export function createHostCapabilitySession(
   definition: CapabilityDefinition,
   enabled = true,
-  options: { now?: () => number; preserveOtherOwners?: boolean } = {},
+  options: { now?: () => number; openedDevices?: Set<string>; preserveOtherOwners?: boolean } = {},
 ) {
   return createCapabilitySession(definition, enabled, backend, options);
 }
