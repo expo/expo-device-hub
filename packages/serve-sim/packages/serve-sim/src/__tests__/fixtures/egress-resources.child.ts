@@ -23,7 +23,11 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import * as config from "../../capabilities/runtime/config";
-import { readLaunchState, writeLaunchState } from "../../capabilities/runtime/state";
+import {
+  assertDeviceOwnership,
+  readLaunchState,
+  writeLaunchState,
+} from "../../capabilities/runtime/state";
 import { releaseLaunchState } from "../../capabilities/runtime/manager";
 import { launchApp, relaunchAppWithPreparation } from "../../launch-app";
 import { useTempStateDir, withShimsAsync } from "../helpers";
@@ -383,6 +387,58 @@ for (const shutdown of ["direct", "grid", "owned", "release", "retirement"] as c
     expect(readFileSync(config.capabilityConfigPath(udid))).toEqual(startup);
   });
 }
+
+test("orphan CLI restart admits a retained guard before arming preview capabilities", async () => {
+  const log = join(state.dir, "orphan-restart");
+  await withShimsAsync(
+    { xcrun: bootShim(log, "own", { pid: process.pid, startedAt: "1720000000:42" }) },
+    async () => {
+      const boot = await startResidentEgress(udid, "passthrough", () => {});
+      expect(releaseLaunchState(udid, process.pid)).toBe(true);
+      const guard = readLaunchState(udid)!.capabilities.egressGuard!;
+      expect(guard.ownerPids).toEqual([]);
+      expect(() => assertDeviceOwnership(udid, process.pid)).toThrow(
+        "another session still owns it",
+      );
+      // The boot shim accepts the resident self-check and stops at the first launchctl call.
+      const cli = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "../../index.ts"),
+          udid,
+          "--orphan",
+          "--require-token",
+          "--transport",
+          "webrtc",
+          "--enable",
+          "egressGuard",
+          "--quiet",
+        ],
+        { env: { ...process.env }, stdout: "pipe", stderr: "pipe" },
+      );
+      const timer = setTimeout(() => cli.kill("SIGKILL"), 10000);
+      try {
+        const [code, stdout, stderr] = await Promise.all([
+          cli.exited,
+          new Response(cli.stdout).text(),
+          new Response(cli.stderr).text(),
+        ]);
+        expect(stderr, stdout).toMatch(/"phase":"loader-(arming|and-defaults)"/);
+        expect(code).toBe(1);
+      } finally {
+        clearTimeout(timer);
+      }
+      expect(readLaunchState(udid)?.capabilities.egressGuard?.resident?.boot).toEqual(boot);
+      await verifyResidentEgressPolicy(udid, "block");
+      const calls = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).args);
+      expect(calls.filter((args) => args[1] === "boot")).toHaveLength(1);
+      expect(calls.some((args) => args[3] === "launchctl")).toBe(true);
+    },
+  );
+}, 15000);
 
 test("transaction reuses a live boot and publishes the requested policy without booting", async () => {
   await withShimsAsync(

@@ -1,3 +1,6 @@
+import * as assets from "../capabilities/runtime/assets";
+import { createHostCapabilitySession } from "../capabilities/runtime/host-session";
+import { keychainCapability } from "../sim-keychain";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
@@ -8,6 +11,7 @@ import {
   enableCapabilities,
   isCapabilityEnabled,
   readLaunchState,
+  renderCapabilityConfig,
   releaseSessionSync,
 } from "../capabilities/runtime/manager";
 import { writeLaunchState } from "../capabilities/runtime/state";
@@ -83,6 +87,158 @@ afterEach(() => {
 });
 
 describe("clipboard session", () => {
+  test.each([
+    "dispose",
+    "reboot",
+    "owner exit",
+    "same loader",
+    "missing loader",
+    "missing after reboot",
+  ])("Keychain shares a live preview (%s)", async (scenario) => {
+    const reboot = scenario === "reboot";
+    const loader = join(state.dir, "libServeSimCapabilityLoader.dylib");
+    const dylib = join(state.dir, "libSimKeychain.dylib");
+    writeFileSync(loader, "");
+    writeFileSync(dylib, "");
+    const keychain = {
+      ...reader,
+      name: "keychain",
+      scope: "userApps" as const,
+      dylib,
+      ownerPids: [process.ppid],
+    };
+    const original = { launchArgs: [], capabilities: { keychain }, sessionPids: [process.ppid] };
+    writeLaunchState(UDID, original);
+    const config = capabilityConfigPath(UDID);
+    const contents = renderCapabilityConfig(original);
+    writeFileSync(config, contents);
+    const env = join(state.dir, UDID + ".env");
+    const vars = JSON.stringify({
+      SERVE_SIM_CAPABILITIES_CONFIG: config,
+      DYLD_INSERT_LIBRARIES: scenario === "same loader" ? assets.capabilityLoaderPath() : loader,
+    });
+    writeFileSync(env, vars);
+    const session = createHostCapabilitySession(keychainCapability, true, {
+      preserveOtherOwners: true,
+    });
+    try {
+      if (scenario.startsWith("missing")) {
+        const missing = join(state.dir, "missing", "libServeSimCapabilityLoader.dylib");
+        const before =
+          scenario === "missing loader"
+            ? JSON.stringify({
+                SERVE_SIM_CAPABILITIES_CONFIG: config,
+                DYLD_INSERT_LIBRARIES: missing,
+              })
+            : "{}";
+        writeFileSync(env, before);
+        const path = spyOn(assets, "capabilityLoaderPath").mockReturnValue(missing);
+        try {
+          await expect(session.prepare(UDID)).rejects.toThrow("Capability loader not built");
+          expect(readFileSync(env, "utf8")).toBe(before);
+          expect(readFileSync(config, "utf8")).toBe(contents);
+          expect(readLaunchState(UDID)?.capabilities.keychain?.ownerPids).toEqual([process.ppid]);
+        } finally {
+          path.mockRestore();
+        }
+        return;
+      }
+      await session.prepare(UDID);
+      if (scenario === "owner exit" || scenario === "same loader") {
+        releaseSessionSync(UDID, process.ppid, () => {});
+        expect(readLaunchState(UDID)?.capabilities.keychain?.ownerPids).toEqual([process.pid]);
+        expect(readFileSync(env, "utf8")).toBe(vars);
+        expect(readFileSync(config, "utf8")).toBe(contents);
+        return;
+      }
+      expect(readFileSync(env, "utf8")).toBe(vars);
+      expect(readFileSync(config, "utf8")).toBe(contents);
+      if (reboot) {
+        // Reboot clears the environment, but ownership and the original helper stay intact.
+        writeFileSync(env, "{}");
+        await session.initialize(UDID, true);
+        expect(JSON.parse(readFileSync(env, "utf8")).SERVE_SIM_CAPABILITIES_CONFIG).toBe(config);
+        expect(readLaunchState(UDID)?.capabilities.keychain?.dylib).toBe(dylib);
+      }
+    } finally {
+      await session.dispose();
+    }
+    if (!reboot) expect(readFileSync(env, "utf8")).toBe(vars);
+    expect(readLaunchState(UDID)?.capabilities.keychain?.ownerPids).toEqual([process.ppid]);
+    expect(JSON.parse(readFileSync(env, "utf8")).SERVE_SIM_CAPABILITIES_CONFIG).toBe(config);
+    expect(readFileSync(config, "utf8")).toBe(contents);
+  });
+
+  test.each([false, true])(
+    "Keychain refuses a foreign warm reservation (armed=%s)",
+    async (armed) => {
+      const keychain = { ...reader, name: "keychain", ownerPids: [process.ppid] };
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        exclusivePid: process.ppid,
+        capabilities: armed ? { keychain } : {},
+      });
+      const before = readLaunchState(UDID);
+      const session = createHostCapabilitySession(keychainCapability, true, {
+        preserveOtherOwners: true,
+      });
+      try {
+        await expect(session.prepare(UDID)).rejects.toThrow("another session");
+      } finally {
+        await session.dispose();
+      }
+      expect(readLaunchState(UDID)).toEqual(before);
+      expect(existsSync(process.env.TEST_CLIPBOARD_CALLS!)).toBe(false);
+    },
+  );
+
+  test("a disabled Keychain session leaves a live foreign owner alone and cleans stale state", async () => {
+    const owner = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const disabled = createHostCapabilitySession(keychainCapability, false, {
+      preserveOtherOwners: true,
+    });
+    try {
+      const definition = {
+        name: "keychain",
+        dylib: "/test/libSimKeychain.dylib",
+        scope: "userApps" as const,
+        bundleId: null,
+        ownerPids: [owner.pid],
+      };
+      await enableCapabilities(UDID, null, [definition], { relaunch: false });
+      writeLaunchState(UDID, {
+        launchArgs: [],
+        capabilities: { keychain: definition },
+        sessionPids: [owner.pid],
+      });
+      const launchFile = join(state.dir, `launch-${UDID}.json`);
+      const recordedOwner = readFileSync(launchFile, "utf8");
+      const callLog = process.env.TEST_CLIPBOARD_CALLS!;
+      const calls = readFileSync(callLog, "utf8");
+      const initialization = disabled.initialize(UDID);
+      await initialization;
+      expect(readFileSync(callLog, "utf8")).toBe(calls);
+      expect(readLaunchState(UDID)?.sessionPids).toEqual([owner.pid]);
+      expect(disabled.initialize(UDID)).toBe(initialization);
+
+      owner.stdin.end();
+      expect(await owner.exited).toBe(0);
+      expect(readFileSync(launchFile, "utf8")).toBe(recordedOwner);
+      const refreshed = disabled.initialize(UDID);
+      expect(refreshed).not.toBe(initialization);
+      await refreshed;
+      expect(readFileSync(capabilityConfigPath(UDID), "utf8")).toBe("");
+    } finally {
+      if (owner.exitCode === null && owner.signalCode === null) owner.kill("SIGTERM");
+      await owner.exited;
+      await disabled.dispose();
+    }
+  });
+
   test("initializes each device once, including simultaneous requests, without restarting apps", async () => {
     const clipboard = createClipboardSession();
     await Promise.all([
@@ -467,7 +623,7 @@ describe("clipboard release at process exit", () => {
     `).finally(() => rmSync(lock, { force: true }));
     expect(code).toBe(0);
     expect(stderr).toContain(
-      `Could not release the clipboard reader on ${UDID} at exit: an update in this process still holds ` +
+      `Could not release capabilities on ${UDID} at exit: an update in this process still holds ` +
         "the device lock. The loader can stay until the simulator reboots or serve-sim sets it up again.",
     );
     expect(stderr).not.toContain("Run cleanup again");
@@ -481,7 +637,7 @@ describe("clipboard release at process exit", () => {
     `).finally(() => rmSync(lock, { force: true }));
     expect(code).toBe(0);
     expect(stderr).toContain(
-      `Could not release the clipboard reader on ${UDID} at exit: another process held the device lock ` +
+      `Could not release capabilities on ${UDID} at exit: another process held the device lock ` +
         "for 5 s. The loader can stay until the simulator reboots or serve-sim sets it up again.",
     );
     expect(stderr).not.toContain("Retry cleanup");

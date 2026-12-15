@@ -48,3 +48,42 @@ fi
     state.restore();
   }
 });
+
+test("shutdown clears the loader when reading the Simulator insert takes more than 15 seconds", async () => {
+  const state = useTempStateDir();
+  const log = join(state.dir, "commands");
+  try {
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+if [ "$5" = "getenv" ] && [ "$6" = "DYLD_INSERT_LIBRARIES" ]; then
+  sleep 16
+  echo '/ours/libServeSimCapabilityLoader.dylib:/foreign/libOther.dylib'
+else
+  echo "$*" >> "$LOADER_TEST_LOG"
+fi
+`,
+      },
+      async () => {
+        const manager = join(import.meta.dir, "../capabilities/runtime/manager.ts");
+        execFileSync(
+          process.execPath,
+          [
+            "-e",
+            `
+        const { releaseSessionSync } = await import(${JSON.stringify(manager)});
+        releaseSessionSync("TEST-DEVICE", process.pid, () => {});
+      `,
+          ],
+          { env: { ...process.env, LOADER_TEST_LOG: log }, timeout: 25_000 },
+        );
+      },
+    );
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      "simctl spawn TEST-DEVICE launchctl unsetenv SERVE_SIM_CAPABILITIES_CONFIG",
+      "simctl spawn TEST-DEVICE launchctl setenv DYLD_INSERT_LIBRARIES /foreign/libOther.dylib",
+    ]);
+  } finally {
+    state.restore();
+  }
+}, 30_000);

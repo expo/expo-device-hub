@@ -65,6 +65,8 @@ test.each([
           args[2] === "launchctl" &&
           (args[3] === "setenv" || args[3] === "unsetenv"),
       );
+    const observedDevice = selected === extra ? first : extra;
+    let observer: ReturnType<typeof spawn> | undefined;
     try {
       await waitFor(() => stdout.includes('"port"') && existsSync(file("server", extra)));
       const initial = read("server", first);
@@ -78,6 +80,24 @@ test.each([
         });
       }
       expect(existsSync(file("launch", fresh))).toBe(false);
+      // Keep a second preview open on the device the warm server will retire.
+      expect(read("launch", observedDevice).exclusivePid).toBe(child.pid);
+      observer = spawn(
+        process.execPath,
+        [
+          join(import.meta.dir, "fixtures/warm-preview-observer.child.ts"),
+          observedDevice,
+          first,
+          extra,
+        ],
+        { stdio: ["pipe", "pipe", "inherit"] },
+      );
+      let observerOutput = "";
+      observer.stdout!.on("data", (data) => {
+        observerOutput += data;
+      });
+      await waitFor(() => observerOutput.includes("observed"));
+      expect(read("launch", observedDevice).capabilities.keychain.ownerPids).toEqual([child.pid]);
       const selectedMutations = mutations(selected).length;
       const selectedConfig =
         selected === extra
@@ -131,6 +151,7 @@ test.each([
           commands().filter((args) => args[0] === "shutdown" && args[1] === udid),
         ).toHaveLength(1);
       }
+      expect(observer.exitCode).toBeNull();
       expect(child.exitCode).toBeNull();
       child.kill("SIGTERM");
       expect((await exited)[0], stderr).toBe(0);
@@ -139,6 +160,13 @@ test.each([
       expect(existsSync(file("server", selected))).toBe(false);
       expect(existsSync(join(state.dir, `owner-port-${initial.port}.json`))).toBe(false);
     } finally {
+      if (observer && observer.exitCode === null && observer.signalCode === null) {
+        const stopped = once(observer, "exit");
+        observer.stdin?.end();
+        const kill = setTimeout(() => observer?.kill("SIGKILL"), 1500);
+        await stopped;
+        clearTimeout(kill);
+      }
       clearTimeout(childTimeout);
       if (child.exitCode === null && child.signalCode === null) {
         terminate();

@@ -328,6 +328,10 @@ Sources:
 
 ### Keychain
 
+Anyone with the preview token can list keys, set values, and delete items from the preview.
+Use HTTPS and WSS for remote previews. Pass `--disable keychain` if viewers should not
+have this access. Without a token, Controls require a same-origin, loopback-only preview.
+
 `serve-sim keychain set` writes values into an installed app's keychain, so a preview can start
 signed in without app code that imports tokens. The default format matches
 [`expo-secure-store`](https://docs.expo.dev/versions/latest/sdk/securestore/), so

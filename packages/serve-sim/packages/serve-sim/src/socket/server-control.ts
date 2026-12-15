@@ -150,6 +150,10 @@ interface ExecChannelOptions {
   deviceName?: (udid: string) => string | undefined;
   /** Trusted initial settings from the owning middleware, never from action parameters. */
   streamSettings?: StreamSettings;
+  /** Whether the owner permits Keychain Controls for this preview. */
+  allowKeychainControls?: (host: string | null) => boolean;
+  /** Owning middleware policy/setup, awaited before Keychain actions. */
+  prepareKeychain?: (udid: string) => Promise<void>;
 }
 
 /** Runs a host action; `isCancelled` reports that the sending socket has closed. */
@@ -421,6 +425,17 @@ function wireExecSocket(
       send({ id, error: "Network capture is same-origin only." });
       return;
     }
+    if (
+      action.startsWith("keychain.") &&
+      (!opts.allowKeychainControls?.(request.headers.get("host")) ||
+        !isSameOriginRequest(upgradeAuthHeaders(request)))
+    ) {
+      send({
+        id,
+        error: "Keychain Controls require a same-origin request to a local or token-gated preview.",
+      });
+      return;
+    }
     if (!reserveAction(id)) return;
     let params = msg.params as Record<string, unknown> | undefined;
     try {
@@ -438,6 +453,7 @@ function wireExecSocket(
           opts.serveSimBinPath ?? "serve-sim",
           opts.streamSettings,
           opts.deviceName,
+          opts.prepareKeychain,
           () => closed,
         );
       })
@@ -507,7 +523,14 @@ function isAllowedExecOrigin(
  */
 export function createExecWebSocketHandler(opts: ExecChannelOptions) {
   const cameraActions = new Map<string, Promise<void>>();
-  const runAction: ExecRunAction = (msg, binPath, streamSettings, deviceName, isCancelled) => {
+  const runAction: ExecRunAction = (
+    msg,
+    binPath,
+    streamSettings,
+    deviceName,
+    prepareKeychain,
+    isCancelled,
+  ) => {
     const { action, params } = msg;
     const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
     if (
@@ -516,7 +539,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
         action !== "camera.stopWebcam") ||
       typeof udid !== "string"
     ) {
-      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+      return runHostActionAsync(msg, binPath, streamSettings, deviceName, prepareKeychain);
     }
     const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
       // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
@@ -526,7 +549,7 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
       if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
         throw new InvalidHostActionError("connection closed before the camera action ran");
       }
-      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+      return runHostActionAsync(msg, binPath, streamSettings, deviceName, prepareKeychain);
     });
     const settled = result.then(
       () => {},

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from "fs";
-import { basename } from "path";
+import { basename, isAbsolute } from "path";
 import { capabilitiesToApply, capabilityDefinition } from "./registry";
 import type { CapabilityContext, CapabilityDefinition, CapabilityOverrides } from "./capability";
 import {
@@ -28,6 +28,7 @@ import {
   clearLaunchState,
   writeLaunchState,
   ownerIsGone,
+  reservedByAnotherSession,
   assertDeviceOwnership,
 } from "./state";
 import {
@@ -112,10 +113,13 @@ export function releaseLaunchState(udid: string, ownerPid: number): boolean {
 }
 
 /** Reserve before native preparation; publication and retirement honor the same device lock. */
-export async function reserveDeviceSession(udid: string, signal?: AbortSignal): Promise<void> {
+export async function reserveDeviceSession(
+  udid: string,
+  { signal, orphanStartup = false }: { signal?: AbortSignal; orphanStartup?: boolean } = {},
+): Promise<void> {
   await withLaunchStateLock(udid, async () => {
     signal?.throwIfAborted();
-    assertDeviceOwnership(udid, process.pid);
+    assertDeviceOwnership(udid, process.pid, orphanStartup ? "orphanStartup" : "exclusive");
     recordDeviceSessionUnlocked(udid, { exclusive: true });
   });
 }
@@ -499,7 +503,7 @@ export function removeCapabilityLoaderSync(udid: string): void {
   if (retainResidentEnrollment(udid)) return;
   try {
     simctlSync(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);
-    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], ARMING_TIMEOUT_MS);
     const rest = withoutOurs(current, managedStartupDylibs(udid)).join(":");
     const clear =
       rest === ""
@@ -671,6 +675,8 @@ export async function withAppLaunchState(
 }
 
 type ConfigureOptions = {
+  /** Join a live preview's setup without replacing its helper. */
+  preserveOtherOwners?: boolean;
   bundleId?: string | null;
   options?: Record<string, string>;
   enabled: boolean;
@@ -715,12 +721,43 @@ export async function configureCapability(
     bundleId = null,
     options = {},
     enabled,
+    preserveOtherOwners,
     relaunch = true,
     ownerPid = process.pid,
   }: ConfigureOptions,
 ): Promise<void> {
   const context: CapabilityContext = { udid, bundleId, options, enabled };
-  await withLaunchStateLock(udid, async () => {
+  return withLaunchStateLock(udid, async () => {
+    // @ref LLP 0011#prepared-process-adoption — an added owner would block warm retirement.
+    if (ownerPid !== null && reservedByAnotherSession(udid, ownerPid)) {
+      throw new Error(
+        `Cannot configure ${definition.name} on ${udid}: another session reserved it.`,
+      );
+    }
+    // @ref LLP 0033#where-the-capability-starts — another installation may own the working helper.
+    if (enabled && preserveOtherOwners && ownerPid !== null) {
+      const state = readLaunchState(udid);
+      const current = state?.capabilities[definition.name];
+      if (state && current?.ownerPids.length && existsSync(current.dylib)) {
+        const joined = {
+          ...state,
+          capabilities: {
+            ...state.capabilities,
+            [definition.name]: { ...current, ownerPids: ownersFor(current, ownerPid) },
+          },
+        };
+        if (
+          await isCapabilityArmed(udid, definition.name, {}, simctl, { acceptSharedLoader: true })
+        ) {
+          // Ownership alone changes neither launchd nor the running apps' config.
+          if (!current.ownerPids.includes(ownerPid)) writeLaunchState(udid, joined);
+        } else {
+          assertCapabilityLoaderBuilt(udid);
+          await publishLaunchState(udid, joined);
+        }
+        return;
+      }
+    }
     if (!enabled) {
       if (!hasForeignCapabilityOwner(udid, definition, ownerPid)) {
         await disableCapabilityUnlocked(udid, bundleId, definition.name, { relaunch: false });
@@ -1026,8 +1063,10 @@ export async function isCapabilityArmed(
   name: string,
   expectedEnv: Record<string, string> = {},
   read: (args: string[]) => Promise<string> = simctl,
+  { acceptSharedLoader = false } = {},
 ): Promise<boolean> {
-  const capability = readLaunchState(udid)?.capabilities[name];
+  const state = readLaunchState(udid);
+  const capability = state?.capabilities[name];
   if (
     !capability ||
     Object.entries(expectedEnv).some(([key, value]) => capability.env?.[key] !== value)
@@ -1058,8 +1097,14 @@ export async function isCapabilityArmed(
   const inserts = insertEnv.split(":");
   const needsStartupInsert =
     capability.loadPhase === "startup" || capability.loadPhase === "startupAndDeferred";
+  const loader = capabilityLoaderPath(udid);
   return (
-    inserts.includes(capabilityLoaderPath(udid)) &&
+    ((inserts.includes(loader) && existsSync(loader)) ||
+      (acceptSharedLoader &&
+        !state?.capabilities.egressGuard?.resident &&
+        inserts.some(
+          (path) => isAbsolute(path) && isCapabilityLoaderPath(path) && existsSync(path),
+        ))) &&
     (!needsStartupInsert || inserts.includes(capability.dylib))
   );
 }

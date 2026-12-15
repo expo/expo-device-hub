@@ -1,31 +1,39 @@
 import { expect, test } from "bun:test";
 
+import { waitForLaunchUpdates, withLaunchStateLock } from "../capabilities/runtime/lock";
 import { runShutdownSteps } from "../shutdown-budget";
+import { useTempStateDir } from "./helpers";
 
-test("disarms even when capture teardown stalls past its share", async () => {
+test("disarms when capture teardown stalls past its deadline", async () => {
   const order: string[] = [];
   const started = Date.now();
   await runShutdownSteps({
     stopCapture: () => new Promise(() => order.push("capture")),
     disarm: async () => void order.push("disarm"),
-    totalMs: 400,
-    captureShareMs: 100,
+    captureTimeoutMs: 100,
   });
   expect(order).toEqual(["capture", "disarm"]);
   expect(Date.now() - started).toBeLessThan(350);
 });
 
-test("keeps the whole budget bounded when both steps stall", async () => {
-  const started = Date.now();
-  await runShutdownSteps({
-    stopCapture: () => new Promise(() => {}),
-    disarm: () => new Promise(() => {}),
-    totalMs: 300,
-    captureShareMs: 100,
-  });
-  const elapsed = Date.now() - started;
-  expect(elapsed).toBeGreaterThanOrEqual(290);
-  expect(elapsed).toBeLessThan(600);
+test("waits for capability teardown to release the launch lock before returning", async () => {
+  const state = useTempStateDir();
+  try {
+    let disarmed = false;
+    await runShutdownSteps({
+      stopCapture: async () => {},
+      disarm: () =>
+        withLaunchStateLock("fixture-device", async () => {
+          await Bun.sleep(100);
+          disarmed = true;
+        }),
+      captureTimeoutMs: 10,
+    });
+    expect(disarmed).toBe(true);
+  } finally {
+    await waitForLaunchUpdates();
+    state.restore();
+  }
 });
 
 test("disarms after a failed capture teardown", async () => {
@@ -35,8 +43,7 @@ test("disarms after a failed capture teardown", async () => {
       throw new Error("teardown failed");
     },
     disarm: async () => void (disarmed = true),
-    totalMs: 300,
-    captureShareMs: 100,
+    captureTimeoutMs: 100,
   });
   expect(disarmed).toBe(true);
 });
@@ -61,8 +68,7 @@ test("leaves no timer running once both steps finish early", async () => {
     await runShutdownSteps({
       stopCapture: async () => {},
       disarm: async () => {},
-      totalMs: 60_000,
-      captureShareMs: 30_000,
+      captureTimeoutMs: 30_000,
     });
     expect(live.size).toBe(0);
   } finally {

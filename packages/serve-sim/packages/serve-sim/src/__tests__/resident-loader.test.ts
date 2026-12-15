@@ -307,11 +307,9 @@ test("capability health accepts the boot's pinned resident loader", async () => 
     capabilityConfigPath(udid),
     formatCapabilityConfig({ egressGuard: guard, networkCapture: capture }),
   );
-  const insert = [
-    join(state.dir, "libServeSimCapabilityLoader.dylib"),
-    guard.dylib,
-    capture.dylib,
-  ].join(":");
+  const loader = join(state.dir, "libServeSimCapabilityLoader.dylib");
+  writeFileSync(loader, "");
+  const insert = [loader, guard.dylib, capture.dylib].join(":");
   expect(
     await isCapabilityArmed(udid, "networkCapture", {}, async (args) =>
       args.at(-1) === "DYLD_INSERT_LIBRARIES" ? insert : capabilityConfigPath(udid),

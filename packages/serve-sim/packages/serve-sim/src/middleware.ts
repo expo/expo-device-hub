@@ -85,6 +85,7 @@ import {
   isUsableSessionToken,
   matchesBearerToken,
   upgradeAuthHeaders,
+  isSameOriginRequest,
 } from "./session-auth";
 import {
   eventLogEventForAction,
@@ -104,7 +105,7 @@ import {
 } from "./devicekit-chrome";
 import { serveDeviceKitModelAsset } from "./devicekit-model";
 import { validatePanelRoute } from "./panel-route";
-import { isAllowedHost, refusedHostMessage } from "./host-allowlist";
+import { isAllowedHost, isLoopbackHostHeader, refusedHostMessage } from "./host-allowlist";
 import { createExecWebSocketHandler, type UiRequestHandler } from "./socket/server-control";
 import { crashRuntime } from "./crash/runtime";
 import { handleCrashesRequestAfter, handleCrashReportRequest } from "./crash/routes";
@@ -133,6 +134,10 @@ import {
   readSimPasteboardResult,
   writeSimPasteboard,
 } from "./capabilities/clipboard";
+import { reservedByAnotherSession } from "./capabilities/runtime/state";
+import { isCapabilityEnabled } from "./capabilities/runtime/manager";
+import { createHostCapabilitySession } from "./capabilities/runtime/host-session";
+import { keychainCapability, locateKeychainDylib } from "./sim-keychain";
 
 /** Captured traffic is decrypted credentials and clipboard text is user data; `no-cache` would still let a cache keep a copy. */
 const NO_STORE = { "Cache-Control": "no-store, private", Pragma: "no-cache" } as const;
@@ -980,6 +985,7 @@ export function previewConfigForState(
   shareUrl?: string,
   disableShare = false,
   singleDevice?: string,
+  keychain = false,
 ): ServeSimState & {
   basePath: string;
   isRunningOnEAS: boolean;
@@ -1014,6 +1020,8 @@ export function previewConfigForState(
   shareUrl?: string;
   disableShare?: boolean;
   singleDevice?: string;
+  /** The keychain actions can reach apps on this device. */
+  keychain?: boolean;
 } {
   const gridApiBase = (base === "" ? "" : base) + "/grid/api";
   const legacyCodec = typeof streamSettingsOrCodec === "string" ? streamSettingsOrCodec : undefined;
@@ -1057,6 +1065,7 @@ export function previewConfigForState(
     ...(requirePreviewToken ? { requireToken: true } : {}),
     ...(shareUrl ? { shareUrl } : {}),
     ...(disableShare ? { disableShare: true } : {}),
+    ...(keychain ? { keychain: true } : {}),
   };
 }
 
@@ -1539,6 +1548,8 @@ export interface SimMiddlewareOptions {
    * stream helpers pass it, because they can outlive the session that owns the capability loader.
    */
   clipboard?: boolean | "unmanaged";
+  /** The keychain helper, which keychain actions need, with the same values as `clipboard`. */
+  keychain?: boolean | "unmanaged";
   /**
    * The server listens on loopback only. Without the token gate, network capture is refused unless
    * this is set: anyone who can load the preview could otherwise read captured traffic. An embedder
@@ -2012,17 +2023,49 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   const clipboardOption = options?.clipboard ?? true;
   const clipboard =
     clipboardOption === "unmanaged" ? null : createClipboardSession(clipboardOption);
-  const initializeClipboard = async (udid: string, rebooted = false): Promise<void> => {
-    try {
-      await clipboard?.initialize(udid, rebooted);
-    } catch (error) {
-      console.error(`[serve-sim] Could not initialize the simulator clipboard on ${udid}:`, error);
-    }
+  // @ref LLP 0033#where-the-capability-starts — Keychain and network capture share the listener policy.
+  const protectedPreview = requirePreviewToken || options?.loopbackOnly === true;
+  let keychainClosed = false;
+  const keychainAllowed = () =>
+    protectedPreview && (requirePreviewToken || (!allowAnyHostWhenInsecure && !shareUrl));
+  const allowKeychainControls = (host: SimReq["headers"]["host"] | null) =>
+    !keychainClosed && keychainAllowed() && (requirePreviewToken || isLoopbackHostHeader(host));
+  // An embedder that cannot attest its mount leaves any existing helper with its owner.
+  const keychainOption = options?.keychain ?? (keychainAllowed() ? true : undefined);
+  const keychainAvailable = locateKeychainDylib() !== null;
+  const keychainAdvertised = (udid: string, headers: SimReq["headers"]) =>
+    allowKeychainControls(headers.host) &&
+    isSameOriginRequest(headers) &&
+    keychainOption !== undefined &&
+    keychainOption !== false &&
+    keychainAvailable &&
+    !reservedByAnotherSession(udid) &&
+    (keychainOption !== "unmanaged" || isCapabilityEnabled(udid, keychainCapability.name));
+  const keychain =
+    keychainOption === undefined ||
+    keychainOption === "unmanaged" ||
+    (keychainOption === true && !keychainAvailable)
+      ? null
+      : createHostCapabilitySession(keychainCapability, keychainOption, {
+          preserveOtherOwners: true,
+        });
+  const initializeCapabilities = async (udid: string, rebooted = false): Promise<void> => {
+    if (reservedByAnotherSession(udid)) return;
+    const sessions = { clipboard, keychain };
+    await Promise.all(
+      Object.entries(sessions).map(async ([name, session]) => {
+        try {
+          await session?.initialize(udid, rebooted);
+        } catch (error) {
+          console.error(`[serve-sim] Could not set up the ${name} capability on ${udid}:`, error);
+        }
+      }),
+    );
   };
   // Every host that mounts this middleware gets the same rule, so capture never runs on an ungated
   // preview that others can reach. The refusal covers the panel, the exec socket, and the CLI.
   captureRuntime.refuseCapture(
-    requirePreviewToken || options?.loopbackOnly
+    protectedPreview
       ? null
       : "Network capture needs a token-gated preview when the preview is reachable beyond loopback. " +
           "Without the gate, anyone who can load the preview could read captured traffic. Serve on " +
@@ -2246,7 +2289,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (url === base || url === base + "/") {
       const states = await readServeSimStates(policy?.device);
       const state = selectServeSimState(states, selectedDevice);
-      if (state && !awaitingAdoption) void initializeClipboard(state.device);
+      if (state && !awaitingAdoption) void initializeCapabilities(state.device);
       let html = loadHtml();
 
       if (!state) {
@@ -2286,6 +2329,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
             shareUrl,
             disableShare,
             policy?.device,
+            keychainAdvertised(remoteState.device, req.headers),
           ),
         );
         const configScript = `<script>window.__SIM_PREVIEW__=${config}</script>`;
@@ -2547,7 +2591,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           streamSettings,
           gridStateToken(execToken, { requirePreviewToken, loopbackOnly: options?.loopbackOnly }),
           async () => {
-            await initializeClipboard(udid, true);
+            await initializeCapabilities(udid, true);
             await enableNetworkCaptureForStartedDevice(udid, networkCapture);
           },
         )
@@ -2737,7 +2781,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (url === base + "/api") {
       const states = await readServeSimStates(policy?.device);
       const state = selectServeSimState(states, selectedDevice);
-      if (state && !awaitingAdoption) void initializeClipboard(state.device);
+      if (state && !awaitingAdoption) void initializeCapabilities(state.device);
       // The web UI polls /api every ~2s, so logging every hit floods the
       // debug stream with identical lines. Only log when the selection
       // result changes.
@@ -2779,6 +2823,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
+                keychainAdvertised(remoteState.device, req.headers),
               )
             : null,
         ),
@@ -3112,7 +3157,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       const computeConfig = async (): Promise<string> => {
         const states = await readServeSimStates(policy?.device);
         const state = selectServeSimState(states, selectedDevice);
-        if (state && !awaitingAdoption) void initializeClipboard(state.device);
+        if (state && !awaitingAdoption) void initializeCapabilities(state.device);
         const remoteState = state
           ? rewriteStateForRequestHost(
               state,
@@ -3134,6 +3179,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
                 shareUrl,
                 disableShare,
                 policy?.device,
+                keychainAdvertised(remoteState.device, req.headers),
               )
             : null,
         );
@@ -3474,6 +3520,13 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     path: `${base}/exec-ws`,
     execToken,
     streamSettings,
+    allowKeychainControls,
+    prepareKeychain: async (udid) => {
+      if (keychainOption === false) {
+        throw new Error("The keychain capability is off on this server.");
+      }
+      await keychain?.prepare(udid);
+    },
     corsOrigins,
     ssePrefixes: sseStreamPaths(base),
     onUiRequest: handleUiRequest,
@@ -3672,7 +3725,19 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     finish();
   };
   fetchMiddleware.dispose = async () => {
-    await clipboard?.dispose();
+    keychainClosed = true;
+    // In turn: the last session to release a device also releases its capability loader.
+    const failures: unknown[] = [];
+    for (const session of [clipboard, keychain]) {
+      try {
+        await session?.dispose();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Could not release preview capabilities");
   };
   return fetchMiddleware;
 }
