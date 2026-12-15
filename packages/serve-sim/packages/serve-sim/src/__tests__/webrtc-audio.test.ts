@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   extractInboundAudioActive,
   hasActiveAudioSyncSource,
+  requestStereoOpus,
   sdpAnswerAcceptsAudio,
   transceiverAcceptsAudio,
 } from "../client/webrtc-audio";
@@ -182,5 +183,54 @@ describe("audio stats helpers", () => {
         5_000,
       ),
     ).toBe(true);
+  });
+});
+
+describe("requestStereoOpus", () => {
+  /// The audio block of a Chrome offer, with a video block that also says `opus`-like text.
+  const OFFER = [
+    "v=0",
+    "m=video 9 UDP/TLS/RTP/SAVPF 96",
+    "a=rtpmap:96 VP8/90000",
+    "a=fmtp:96 x-note=opus",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9",
+    "a=recvonly",
+    "a=rtpmap:111 opus/48000/2",
+    "a=fmtp:111 minptime=10;useinbandfec=1",
+    "a=rtpmap:63 red/48000/2",
+    "a=fmtp:63 111/111",
+    "a=rtpmap:9 G722/8000",
+    "",
+  ].join("\r\n");
+
+  test("adds stereo=1 to the Opus fmtp line of the audio section only", () => {
+    const lines = requestStereoOpus(OFFER).split("\r\n");
+    expect(lines.filter((line) => line.startsWith("a=fmtp:"))).toEqual([
+      "a=fmtp:96 x-note=opus",
+      "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1",
+      "a=fmtp:63 111/111",
+    ]);
+    expect(lines.length).toBe(OFFER.split("\r\n").length);
+  });
+
+  test("is idempotent, and turns stereo=0 into stereo=1", () => {
+    const once = requestStereoOpus(OFFER);
+    expect(requestStereoOpus(once)).toBe(once);
+    const mono = OFFER.replace("minptime=10;", "stereo=0;minptime=10;");
+    expect(requestStereoOpus(mono)).toContain("a=fmtp:111 stereo=1;minptime=10;useinbandfec=1\r\n");
+  });
+
+  test("adds an fmtp line when Opus has none, and keeps LF-only SDP", () => {
+    const bare = "m=audio 9 RTP/AVP 109\na=rtpmap:109 OPUS/48000/2\na=recvonly\n";
+    expect(requestStereoOpus(bare)).toBe(
+      "m=audio 9 RTP/AVP 109\na=rtpmap:109 OPUS/48000/2\na=fmtp:109 stereo=1\na=recvonly\n",
+    );
+  });
+
+  test("leaves an SDP without audio Opus unchanged", () => {
+    const videoOnly = OFFER.split("m=audio")[0]!;
+    expect(requestStereoOpus(videoOnly)).toBe(videoOnly);
+    const noOpus = "m=audio 9 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+    expect(requestStereoOpus(noOpus)).toBe(noOpus);
   });
 });

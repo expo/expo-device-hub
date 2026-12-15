@@ -12,6 +12,7 @@ import { raiseH264OfferLevel } from "../webrtc-sdp-level";
 import {
   extractInboundAudioActive,
   hasActiveAudioSyncSource,
+  requestStereoOpus,
   sdpAnswerAcceptsAudio,
   transceiverAcceptsAudio,
   type InboundAudioEnergySample,
@@ -473,13 +474,21 @@ export function useWebRtcStream({
         };
 
         const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
+        // Both copies ask for stereo: the posted one makes the server encode 2 channels, and
+        // our own makes Chrome decode 2 (with only the posted one, the loopback e2e played
+        // mono). A browser that refuses a changed offer, as the spec allows, keeps its own.
+        // @ref LLP 0032#negotiation — stereo from capture to playback
+        try {
+          await pc.setLocalDescription({ type: "offer", sdp: requestStereoOpus(offer.sdp ?? "") });
+        } catch {
+          await pc.setLocalDescription(offer);
+        }
         await waitForIce(pc);
         const local = pc.localDescription;
         if (!local) throw new Error("WebRTC offer was not created");
-        // Only what the encoder reads is rewritten; our own description stays as the
-        // browser built it. See raiseH264OfferLevel.
-        const offerSdp = codec === "h264" ? raiseH264OfferLevel(local.sdp) : local.sdp;
+        // The H.264 level is raised only in the copy the encoder reads. See raiseH264OfferLevel.
+        const stereoSdp = requestStereoOpus(local.sdp);
+        const offerSdp = codec === "h264" ? raiseH264OfferLevel(stereoSdp) : stereoSdp;
         const response = await postWebRtcOffer({
           url: offerUrl,
           signal: lifecycleController.signal,

@@ -57,11 +57,16 @@ let audioBeforeVideo = false;
 let unmuteDuringSetRemote = false;
 let statsAudioLevel = 0;
 let peers: FakePeer[] = [];
+let refuseMungedOffer = false;
+let postedOffers: string[] = [];
+const BROWSER_OFFER =
+  "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1";
 
 class FakePeer {
   connectionState = "connected";
   iceGatheringState = "complete";
-  localDescription = { type: "offer" as const, sdp: "v=0\r\nm=video 9\r\nm=audio 9" };
+  localDescription: RTCSessionDescriptionInit | null = null;
+  localCalls: Array<string | undefined> = [];
   transceiverCalls: Array<{ kind: string; init?: RTCRtpTransceiverInit }> = [];
   audioTransceiver: { currentDirection: RTCRtpTransceiverDirection | null } | null = null;
   ontrack?: (event: { track: FakeTrack; streams: FakeMediaStream[] }) => void;
@@ -81,9 +86,15 @@ class FakePeer {
     return { setCodecPreferences() {} };
   }
   async createOffer() {
-    return this.localDescription;
+    return { type: "offer" as const, sdp: BROWSER_OFFER };
   }
-  async setLocalDescription() {}
+  async setLocalDescription(desc: RTCSessionDescriptionInit) {
+    this.localCalls.push(desc.sdp);
+    // As the spec says and Firefox does: a changed offer is refused.
+    if (refuseMungedOffer && desc.sdp !== BROWSER_OFFER)
+      throw new Error("InvalidModificationError");
+    this.localDescription = desc;
+  }
   async setRemoteDescription(desc: RTCSessionDescriptionInit) {
     if (this.audioTransceiver) this.audioTransceiver.currentDirection = answerAudioDir;
     const emitVideo = () =>
@@ -154,6 +165,8 @@ beforeEach(() => {
   unmuteDuringSetRemote = false;
   statsAudioLevel = 0;
   peers = [];
+  refuseMungedOffer = false;
+  postedOffers = [];
   latest = null;
   streamRefs = [];
   renderCount = 0;
@@ -165,12 +178,14 @@ beforeEach(() => {
     RTCPeerConnection: FakePeer,
     RTCRtpReceiver: { getCapabilities: () => ({ codecs: [] }) },
     MediaStream: FakeMediaStream,
-    fetch: async (input: string) =>
-      new Response(
+    fetch: async (input: string, init?: RequestInit) => {
+      if (input.includes("/offer")) postedOffers.push(JSON.parse(String(init?.body)).sdp);
+      return new Response(
         JSON.stringify(
           input.includes("/offer") ? { type: "answer", sdp: answerSdp } : { ok: true },
         ),
-      ),
+      );
+    },
   });
   const container = dom.document.createElement("div") as unknown as HTMLDivElement;
   dom.document.body.append(container as never);
@@ -205,6 +220,32 @@ test("offers audio recvonly AFTER video, gates on first unmute, and avoids host 
   // WeakMap update does not re-render the host App component or change the video MediaStream ref.
   expect(renderCount).toBe(rendersBeforeUnmute);
   expect(streamRefs.filter(Boolean)).toHaveLength(1);
+});
+
+test("asks for stereo Opus in the offer it sets and posts, also when munging is refused", async () => {
+  const stereoFmtp = "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1";
+  await act(async () => {
+    root.render(<Harness />);
+    await flush();
+  });
+  expect(peers[0]!.localCalls).toHaveLength(1);
+  expect(peers[0]!.localCalls[0]).toContain(stereoFmtp);
+  expect(postedOffers).toHaveLength(1);
+  expect(postedOffers[0]).toContain(stereoFmtp);
+
+  await act(async () => root.unmount());
+  root = createRoot(dom.document.body.appendChild(dom.document.createElement("div")) as never);
+  refuseMungedOffer = true;
+  await act(async () => {
+    root.render(<Harness />);
+    await flush();
+  });
+  const peer = peers.at(-1)!;
+  expect(peer.localCalls).toEqual([expect.stringContaining(stereoFmtp), BROWSER_OFFER]);
+  expect(peer.localDescription?.sdp).toBe(BROWSER_OFFER);
+  // The server still reads stereo=1 and encodes 2 channels.
+  expect(postedOffers.at(-1)).toContain(stereoFmtp);
+  expect(latest!.stream).not.toBeNull();
 });
 
 test("handles audio ontrack arriving before video ontrack and unmute during setRemoteDescription", async () => {
