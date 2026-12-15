@@ -179,6 +179,7 @@ const KeychainTargetParams = {
   service: z.string().min(1).max(256).optional(),
   accessGroup: z.string().min(1).max(256).optional(),
 };
+const KeychainPrefix = z.string().max(256).optional();
 
 function UiSetting(option: string) {
   const spec = UI_OPTIONS[option];
@@ -222,6 +223,7 @@ const ACTION_SCHEMAS = {
       accessible: z.enum(KEYCHAIN_ACCESSIBLE).optional(),
       relaunch: z.boolean().default(false),
       username: z.string().max(1024).optional(),
+      keyPrefix: KeychainPrefix,
     })
     .meta({
       description:
@@ -232,12 +234,13 @@ const ACTION_SCHEMAS = {
       ...KeychainTargetParams,
       keys: z.array(KeychainKey).min(1).max(MAX_KEYCHAIN_KEYS),
       relaunch: z.boolean().default(false),
+      keyPrefix: KeychainPrefix,
     })
     .meta({
       description:
-        "Delete values from an app's keychain. For Expo SecureStore, open the app or use relaunch: true so the helper can confirm the delete.",
+        "Delete values from an app's keychain. For Expo SecureStore, React Native Keychain, and KeychainSwift, open the app or use relaunch: true so the helper can confirm the delete.",
     }),
-  "keychain.list": z.object(KeychainTargetParams).meta({
+  "keychain.list": z.object({ ...KeychainTargetParams, keyPrefix: KeychainPrefix }).meta({
     description: "List the keys an app stored in its keychain. Values are never returned.",
   }),
   "capabilities.list": z.object({ udid: UpperUdid }).meta({
@@ -891,6 +894,7 @@ function keychainTarget(
     options: {
       service: p.service,
       username: p.username,
+      keyPrefix: p.keyPrefix,
       accessGroup: p.accessGroup,
       accessible: p.accessible,
     },

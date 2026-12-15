@@ -101,7 +101,21 @@ const ACCESS_SERVICES = [APP, " keychain-access-fixture "].map((service) => ({
     { op: "delete" as const, service, account: b64(ACCESS_DATA_KEY), attributesAsData: true },
   ],
 }));
+const SWIFT_PREFIX = " qa_ ";
+const SWIFT_KEY = "keychain-swift-fixture-token";
+const SWIFT_ACCOUNT = `${SWIFT_PREFIX}${SWIFT_KEY}`;
+const SWIFT_OTHER = { service: "keychain-swift-fixture-other", account: b64(SWIFT_ACCOUNT) };
+const SWIFT_DATA = {
+  service: "",
+  account: b64(`${SWIFT_PREFIX}data-account`),
+  attributesAsData: true,
+};
+const SWIFT_DELETES: KeychainOperation[] = [
+  { op: "delete", account: b64(SWIFT_ACCOUNT) },
+  { op: "delete", ...SWIFT_DATA },
+];
 const FIXTURE_DELETES: KeychainOperation[] = [
+  ...SWIFT_DELETES,
   ...ACCESS_SERVICES.flatMap(({ deletes }) => deletes),
   ...MIXED_DELETES,
   ...LIST_BUDGET_DELETES,
@@ -328,6 +342,12 @@ describeOrSkip("keychain round trip", () => {
       { target: ITEM, replacement: { ...ITEM, attributesAsData: false } },
       // A malformed wire request must not broaden a replacement to the whole service.
       { target: ITEM, replacement: { service: ITEM.service } as typeof ITEM },
+      { target: ITEM, replacement: { ...ITEM, service: undefined } },
+      { target: { ...ITEM, service: undefined }, replacement: ITEM },
+      {
+        target: { ...ITEM, service: undefined },
+        replacement: { ...ITEM, service: undefined },
+      },
     ];
     for (const { target, replacement } of identities) {
       const value = `preserved-${Date.now()}`;
@@ -492,7 +512,11 @@ describeOrSkip("keychain round trip", () => {
       const outcome = await runKeychainOperations(
         udid!,
         APP,
-        [...lists, { ...set("bounded-reply-fixture"), ...LIST_BUDGET_ITEMS[0]! }],
+        [
+          ...lists,
+          { op: "list-service-less", keyPrefix: "budget-item-" },
+          { ...set("bounded-reply-fixture"), ...LIST_BUDGET_ITEMS[0]! },
+        ],
         timeout,
       );
       if (!outcome.applied) throw new Error("The helper did not confirm the mixed batch.");
@@ -501,6 +525,7 @@ describeOrSkip("keychain round trip", () => {
         status: -50,
         error: "keychain list exceeds the answer size limit",
       });
+      expect(outcome.results.at(-2)).toEqual({ status: 0, items: [] });
       expect(outcome.results.at(-1)).toEqual({ status: 0 });
     } finally {
       await runKeychainOperations(udid!, APP, LIST_BUDGET_DELETES, timeout);
@@ -1137,4 +1162,74 @@ describeOrSkip("keychain round trip", () => {
     },
     90_000,
   );
+
+  test("the built CLI clears KeychainSwift aliases and round trips a service-less account", async () => {
+    terminate();
+    launch("-ServeSimFixtureKeychainAccountOnly", SWIFT_ACCOUNT);
+    const args = ["--format", "keychain-swift", "--key-prefix", SWIFT_PREFIX];
+    const ok = {
+      status: 0,
+      output: { applied: true, keys: [{ key: SWIFT_KEY, status: 0, ok: true }] },
+    };
+    try {
+      const seededAfter = seenValues().length;
+      expect(
+        await runKeychainOperations(udid!, APP, [
+          { op: "set", ...SWIFT_OTHER, data: b64("fixture-other-service") },
+          { op: "set", ...SWIFT_DATA, data: b64("fixture-data-account") },
+        ]),
+      ).toEqual({ applied: true, results: [{ status: 0 }, { status: 0 }] });
+      await waitForLastSeen("value=fixture-other-service", { after: seededAfter });
+      for (const value of ["fixture-swift-first", "fixture-swift-replacement"]) {
+        const after = seenValues().length;
+        expect(
+          keychainCli(
+            ["set", APP, ...args, "--from-file", "-"],
+            JSON.stringify({ [SWIFT_KEY]: value }),
+          ),
+        ).toMatchObject(ok);
+        await waitForLastSeen(`value=${value}`, { after });
+      }
+      const listed = await runKeychainOperations(udid!, APP, [{ op: "list" }]);
+      const matches =
+        listed.applied &&
+        listed.results[0]?.items?.filter(({ account }) => account === b64(SWIFT_ACCOUNT));
+      expect(matches).toEqual([expect.objectContaining({ service: "", accountAsData: false })]);
+      expect(
+        await runKeychainOperations(udid!, APP, [
+          { op: "list-service-less", keyPrefix: `${SWIFT_PREFIX}-other` },
+        ]),
+      ).toEqual({ applied: true, results: [{ status: 0, items: [] }] });
+      expect(keychainCli(["list", APP, ...args])).toMatchObject({
+        status: 0,
+        output: { keys: [SWIFT_KEY] },
+      });
+
+      const beforeDelete = seenValues().length;
+      expect(keychainCli(["delete", APP, SWIFT_KEY, ...args])).toMatchObject(ok);
+      await waitForLastSeen("status=-25300", { after: beforeDelete });
+      expect(keychainCli(["list", APP, ...args])).toMatchObject({
+        status: 0,
+        output: { keys: [] },
+      });
+    } finally {
+      await runKeychainOperations(udid!, APP, SWIFT_DELETES, { timeoutMs: 10_000 });
+    }
+  }, 90_000);
+
+  test("the app refuses a delete that would cover every item without a service or account", async () => {
+    const outcome = await runKeychainOperations(
+      udid!,
+      APP,
+      [
+        { op: "delete", account: "" },
+        { op: "delete-service", service: "" },
+        { op: "delete", account: "", service: "" },
+      ],
+      { timeoutMs: 10_000 },
+    );
+    expect(outcome.applied && outcome.results.map((result) => result.status)).toEqual([
+      -50, -50, -50,
+    ]);
+  }, 30_000);
 });

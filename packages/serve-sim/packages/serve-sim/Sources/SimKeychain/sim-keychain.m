@@ -46,25 +46,31 @@ static id attribute(NSData *bytes, BOOL asData) {
 
 // Service, account, and access group identify a generic password. Without an account, a query
 // covers every item in the service, as a library that keeps one item per service deletes them.
-// Generic is an attribute: matching on it would miss an item stored with another value, and the
-// add would then collide.
+// Without a service, it covers the account in every service, for a library that sets no service.
+// A query needs one of the two, not empty, so it never covers every item, nor every item without
+// a service or without an account. Generic is an attribute: matching
+// on it would miss an item stored with another value, and the add would then collide.
 static NSMutableDictionary *itemQuery(NSDictionary *operation, BOOL needsAccount, NSString **error) {
-  NSString *service = operation[@"service"];
+  id service = operation[@"service"];
   BOOL hasAccount = operation[@"account"] != nil;
   NSData *account = base64(operation[@"account"]);
   BOOL asData = [operation[@"attributesAsData"] isEqual:@YES];
-  if (![service isKindOfClass:NSString.class]) {
-    *error = @"needs a service string";
+  if (service != nil && ![service isKindOfClass:NSString.class]) {
+    *error = @"service must be a string";
     return nil;
   }
   if ((hasAccount || needsAccount) && (account == nil || attribute(account, asData) == nil)) {
     *error = @"needs a base64 account";
     return nil;
   }
-  NSMutableDictionary *query = [@{
-    (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-    (__bridge id)kSecAttrService : service,
-  } mutableCopy];
+  // A query with neither would match every generic password the app can reach.
+  if ([service length] == 0 && account.length == 0) {
+    *error = @"needs a nonempty service or account";
+    return nil;
+  }
+  NSMutableDictionary *query =
+      [@{(__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword} mutableCopy];
+  if (service != nil) query[(__bridge id)kSecAttrService] = service;
   if (hasAccount) query[(__bridge id)kSecAttrAccount] = attribute(account, asData);
   if (operation[@"accessGroup"] != nil) {
     if (![operation[@"accessGroup"] isKindOfClass:NSString.class]) {
@@ -271,7 +277,10 @@ static NSDictionary *setItem(NSDictionary *operation, BOOL clearFirst) {
 
   status = deleteQueries(scopedClears);
   if (status != errSecSuccess) return result(status, error);
-  status = targetStatus;
+  // An account-only clear-and-set must add without a service. An update could match
+  // a different service written by the app after the clear.
+  status = clearFirst && query[(__bridge id)kSecAttrService] == nil
+      ? errSecItemNotFound : targetStatus;
   if (status == errSecSuccess) {
     status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
   }
@@ -290,7 +299,14 @@ static NSString *attributeBase64(id value) {
 }
 
 // Attributes only. Values never leave the app through this channel.
-static NSDictionary *listItems(NSDictionary *operation, size_t *metadataBudget) {
+// @ref LLP 0033#formats-the-cli-and-host-actions — filter before charging the reply budget.
+static NSDictionary *listItems(NSDictionary *operation, size_t *metadataBudget, BOOL serviceLess) {
+  NSString *prefix = nil;
+  if (serviceLess) {
+    id value = operation[@"keyPrefix"];
+    if (![value isKindOfClass:NSString.class]) return result(errSecParam, @"needs a key prefix string");
+    prefix = value;
+  }
   NSMutableDictionary *query = [@{
     (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
     (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitAll,
@@ -309,10 +325,21 @@ static NSDictionary *listItems(NSDictionary *operation, size_t *metadataBudget) 
   NSMutableArray *items = [NSMutableArray array];
   size_t used = 0;
   for (NSDictionary *row in rows) {
-    NSString *service = row[(__bridge id)kSecAttrService];
+    // Security can return the empty default service as data.
+    id service = row[(__bridge id)kSecAttrService];
+    if (service == nil || ([service isKindOfClass:NSData.class] && [service length] == 0))
+      service = @"";
+    if (![service isKindOfClass:NSString.class]) continue;
     id rawAccount = row[(__bridge id)kSecAttrAccount];
+    if (serviceLess) {
+      if ([service length] != 0 || ![rawAccount isKindOfClass:NSString.class]
+          || [rawAccount length] <= prefix.length) continue;
+      if (prefix.length != 0
+          && [rawAccount compare:prefix options:NSLiteralSearch range:NSMakeRange(0, prefix.length)] != NSOrderedSame)
+        continue;
+    }
     NSString *account = attributeBase64(rawAccount);
-    if (![service isKindOfClass:NSString.class] || account == nil) continue;
+    if (account == nil) continue;
     NSMutableDictionary *item = [@{
       @"service" : service,
       @"account" : account,
@@ -339,7 +366,8 @@ static NSDictionary *run(id operation, size_t *metadataBudget) {
   if ([op isEqual:@"delete"]) return deleteItem(operation, YES);
   if ([op isEqual:@"delete-service"]) return deleteItem(operation, NO);
   if ([op isEqual:@"delete-aliases"]) return deleteAliases(operation);
-  if ([op isEqual:@"list"]) return listItems(operation, metadataBudget);
+  if ([op isEqual:@"list"]) return listItems(operation, metadataBudget, NO);
+  if ([op isEqual:@"list-service-less"]) return listItems(operation, metadataBudget, YES);
   return @{@"status" : @(errSecParam), @"error" : @"unknown op"};
 }
 

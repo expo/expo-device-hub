@@ -7,7 +7,7 @@ import { type SelectOption } from "../primitives";
 
 /** The field beside the key: an option of the format, such as the service the app passes. */
 interface KeychainField {
-  option: "service" | "username";
+  option: "service" | "username" | "keyPrefix";
   label: string;
   description: string;
   placeholder: string;
@@ -56,6 +56,19 @@ export const KEYCHAIN_FORMAT_UI: Record<
     },
     empty: "This service has no items.",
     note: "Lists and changes local Keychain items only.",
+  },
+  "keychain-swift": {
+    label: "KeychainSwift",
+    keyPlaceholder: "accessToken",
+    field: {
+      option: "keyPrefix",
+      label: "Key prefix",
+      description: "KeychainSwift(keyPrefix:)",
+      placeholder: "None",
+      required: false,
+    },
+    empty: "No local KeychainSwift keys match this prefix.",
+    note: "Set and Delete clear matching local accounts across services, including items from other libraries.",
   },
   "react-native-keychain": {
     label: "react-native-keychain",

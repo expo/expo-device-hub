@@ -809,14 +809,17 @@ including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.expla
 ### Keychain actions
 
 `keychain.set`, `keychain.delete`, and `keychain.list` take
-`{udid, bundleId, format?, service?, accessGroup?}`. Single-device mode supplies
+`{udid, bundleId, format?, service?, accessGroup?, keyPrefix?}`. Single-device mode supplies
 the pinned Simulator. The default format is `expo-secure-store`. Pass the app's
 `keychainService` if it uses a custom service. The `generic-password` format
 requires an explicit service. In `keychain-access`, the service defaults to the
 app's bundle ID. That format lists and changes local string accounts in the
 selected service. An app may still read an existing iCloud-synchronized item.
 In `react-native-keychain`, each key names a service, so omit the separate
-service option.
+service option. The `keychain-swift` format uses the optional `keyPrefix`
+and omits the service. List shows service-less string accounts with that
+prefix, while Set and Delete match the prefixed account across services
+in one access group.
 
 - `keychain.set` accepts `values` (1 to 200 string keys and values), `accessible?`,
   and `relaunch?`. For `react-native-keychain`, it also accepts `username?`
