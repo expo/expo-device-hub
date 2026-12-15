@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-12-14 (microphone actions and `/helper/<udid>/mic/status`; Claude Code, directed by Eric Dauenhauer); 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-12-15 (no `streamSelection` in a microphone action reply; Claude Code, directed by Eric Dauenhauer); 2026-12-14 (microphone actions and `/helper/<udid>/mic/status`; Claude Code, directed by Eric Dauenhauer); 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002, LLP 0003.000, LLP 0026
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -809,11 +809,10 @@ Each action runs the matching `serve-sim mic` command and returns one JSON objec
 in `stdout`:
 
 - `mic.enable`: `{udid, enabled: true, source, arg, loop, helperRelaunched}`. A
-  `stream` source adds `streamSelection`, the token of the selection that this
-  action made. A `file` source adds `playbackState` and `connected` when the helper
-  reports them for that file.
+  `file` source adds `playbackState` and `connected` when the helper reports them
+  for that file.
 - `mic.switch` and `mic.play`: the state of the helper after the change, as in
-  `mic.status`, with `ok: true`. A switch to `stream` adds `streamSelection`.
+  `mic.status`, with `ok: true`.
 - `mic.status`: `{udid, alive}`. For a live helper it also has `source`,
   `playbackState` (`idle`, `armed`, `playing` or `ended`), `connected`, `arg`,
   `loop`, `writeFrame`, `hookHealth`, `protocol` and `helperRevision`. It has
@@ -832,8 +831,10 @@ routes.
 
 These replies are for a remote viewer, so they are not the output of the CLI on
 the host. `arg` is the whole path only for a staged upload, and the file name for
-every other file. No reply has a process ID of the host or a path of the host in
-its text, and a failed action returns `stderr` without paths of the host.
+every other file. No reply has a process ID of the host or a directory of the host
+in its text, and a failed action returns `stderr` without directories of the host.
+No reply has `streamSelection`, the token of a stream selection: it stays in
+serve-sim.
 [LLP 0026](0026-device-audio-input.decision.md#ios-cli-host-actions-and-status)
 has the list of fields and the reason for each rule.
 
