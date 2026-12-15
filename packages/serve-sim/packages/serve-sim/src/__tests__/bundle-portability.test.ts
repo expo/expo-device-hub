@@ -71,7 +71,11 @@ describe("published sources", () => {
       files: string[];
     };
     const published = pkg.files.filter((file) => file.startsWith("src/capabilities/mic/"));
-    expect(published).toEqual(["src/capabilities/mic/frames.ts", "src/capabilities/mic/helper.ts"]);
+    expect(published).toEqual([
+      "src/capabilities/mic/frames.ts",
+      "src/capabilities/mic/helper.ts",
+      "src/capabilities/mic/stream-selection.ts",
+    ]);
     const transpiler = new Bun.Transpiler({ loader: "ts" });
     const missing: string[] = [];
     for (const file of published) {

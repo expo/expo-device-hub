@@ -14,6 +14,7 @@ import {
   writeMicAudio,
 } from "../capabilities/mic/frames";
 import { micHelperSocketFile } from "../capabilities/mic/helper";
+import { micActionResultForPreview } from "../capabilities/mic/preview";
 import {
   MAX_MIC_PCM_BYTES,
   MAX_MIC_SAMPLE_RATE,
@@ -737,33 +738,48 @@ test("audio for a device with no helper socket ends the claim", () => {
   expect(ownsMicAudioStream(udid, sender)).toBe(false);
 });
 
+/**
+ * The result of a stream selection as `runHostActionAsync` returns it: `stdout` is what
+ * `serve-sim mic` printed. The result has no token in its stdout, and serve-sim reads the token by
+ * the object.
+ */
+function selectionResult(
+  action: "mic.enable" | "mic.switch",
+  udid: string,
+  stdout: string,
+  exitCode = 0,
+) {
+  return micActionResultForPreview(
+    action,
+    { udid, source: "stream" },
+    { stdout, stderr: "", exitCode },
+  );
+}
+
+const cliOutput = (count: number) =>
+  JSON.stringify({ ok: true, source: "stream", streamSelection: `${INSTANCE}-${count}` });
+
 test("applyMicActionResult claims on stream enable/switch and closes on disable or non-stream source", () => {
   const udid = randomUUID();
   const first = owner();
   const second = owner();
-  const stream = (count: number) => ({
-    exitCode: 0,
-    stdout: JSON.stringify({ ok: true, source: "stream", streamSelection: `${INSTANCE}-${count}` }),
-  });
+  const enable = (count: number, exitCode = 0) =>
+    selectionResult("mic.enable", udid, cliOutput(count), exitCode);
+  const switched = (count: number) => selectionResult("mic.switch", udid, cliOutput(count));
 
-  applyMicActionResult(
-    "mic.enable",
-    { udid, source: "stream" },
-    { ...stream(1), exitCode: 1 },
-    first,
-  );
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, enable(1, 1), first);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(1), null);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, enable(1), null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(1), first);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, enable(1), first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
   applyMicActionResult(
     "mic.switch",
     { udid: udid.toUpperCase(), source: "stream" },
-    stream(2),
+    switched(2),
     second,
   );
   expect(ownsMicAudioStream(udid, first)).toBe(false);
@@ -772,35 +788,40 @@ test("applyMicActionResult claims on stream enable/switch and closes on disable 
   applyMicActionResult("mic.switch", { udid, source: "silence" }, { exitCode: 0 }, first);
   expect(ownsMicAudioStream(udid, second)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(3), first);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, enable(3), first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
   // A successful stream switch whose sending socket closed (owner === null) clears the old claim.
-  applyMicActionResult("mic.switch", { udid, source: "stream" }, stream(4), null);
+  applyMicActionResult("mic.switch", { udid, source: "stream" }, switched(4), null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(5), first);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, enable(5), first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
   applyMicActionResult("mic.disable", { udid }, { exitCode: 0 }, null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 });
 
-test("a stream selection whose reply has no token makes no claim and ends the earlier claim", () => {
+test("a stream selection for which serve-sim has no token makes no claim and ends the earlier claim", () => {
   const udid = randomUUID();
   const first = owner();
   const second = owner();
-  const enable = (stdout: string | undefined, sender: symbol) =>
-    applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0, stdout }, sender);
+  const enable = (stdout: string, sender: symbol) =>
+    applyMicActionResult(
+      "mic.enable",
+      { udid, source: "stream" },
+      selectionResult("mic.enable", udid, stdout),
+      sender,
+    );
 
   for (const stdout of [
-    undefined,
     "",
     "null",
     "not json",
     JSON.stringify({ ok: true, source: "stream" }),
     // The counter of helper revision 1: the same number in every helper process.
     JSON.stringify({ ok: true, source: "stream", streamSelection: 1 }),
+    // serve-sim keeps this string, and the relay refuses it: it does not have the token's form.
     JSON.stringify({ ok: true, source: "stream", streamSelection: "1" }),
   ]) {
     enable(JSON.stringify({ streamSelection: TOKEN }), first);
@@ -812,7 +833,42 @@ test("a stream selection whose reply has no token makes no claim and ends the ea
   }
 });
 
-test("applyMicActionResult forwards streamSelection from stdout to the helper handshake", async () => {
+test("applyMicActionResult takes no token from stdout, and none from a copy of the result", () => {
+  const udid = randomUUID();
+  const first = owner();
+  const second = owner();
+  const claimed = () => {
+    applyMicActionResult(
+      "mic.enable",
+      { udid, source: "stream" },
+      selectionResult("mic.enable", udid, cliOutput(1)),
+      first,
+    );
+    expect(ownsMicAudioStream(udid, first)).toBe(true);
+  };
+
+  // What a client can send back, or a caller that did not use `runHostActionAsync`: the token is
+  // in the text, and serve-sim did not keep it for this object.
+  claimed();
+  const handMade = { exitCode: 0, stdout: cliOutput(2), stderr: "" };
+  applyMicActionResult("mic.switch", { udid, source: "stream" }, handMade, second);
+  expect(ownsMicAudioStream(udid, second)).toBe(false);
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+
+  // What the exec channel sends to a client: a copy of the fields of the result.
+  claimed();
+  const result = selectionResult("mic.switch", udid, cliOutput(2));
+  expect(result.stdout).not.toContain("streamSelection");
+  applyMicActionResult("mic.switch", { udid, source: "stream" }, { ...result }, second);
+  expect(ownsMicAudioStream(udid, second)).toBe(false);
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+
+  // The object itself has the token.
+  applyMicActionResult("mic.switch", { udid, source: "stream" }, result, second);
+  expect(ownsMicAudioStream(udid, second)).toBe(true);
+});
+
+test("applyMicActionResult forwards the token that serve-sim kept to the helper handshake", async () => {
   let handshake = "";
   const udid = await helper((socket) => {
     socket.once("data", (chunk) => {
@@ -823,10 +879,7 @@ test("applyMicActionResult forwards streamSelection from stdout to the helper ha
   applyMicActionResult(
     "mic.switch",
     { udid, source: "stream" },
-    {
-      exitCode: 0,
-      stdout: JSON.stringify({ ok: true, source: "stream", streamSelection: `${INSTANCE}-9` }),
-    },
+    selectionResult("mic.switch", udid, cliOutput(9)),
     sender,
   );
   writeMicAudio(udid, 48_000, pcmChunk(8, 5), sender);

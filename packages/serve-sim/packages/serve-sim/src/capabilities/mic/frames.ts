@@ -7,6 +7,7 @@ import {
   MIN_MIC_SAMPLE_RATE,
 } from "../../socket/control-utils";
 import { isMicHelperSocketDownError, micHelperSocketFile } from "./helper";
+import { micActionStreamSelection } from "./stream-selection";
 
 // Sends the PCM of a viewer's browser microphone from `/exec-ws` to the mic helper of a device.
 // @ref LLP 0026#ios-browser-microphone-transport — the relay and its claim
@@ -238,9 +239,10 @@ function helperInstanceOf(selection: string): string | undefined {
 }
 
 /**
- * Gives the feed of a device to `owner`. `selection` is the `streamSelection` token from the
- * reply to the switch that selected the stream for this owner. Returns false, and leaves the
- * device with no claim, when `selection` is not a token: the helper accepts no audio without one.
+ * Gives the feed of a device to `owner`. `selection` is the `streamSelection` token that
+ * serve-sim kept for the switch that selected the stream for this owner. Returns false, and
+ * leaves the device with no claim, when `selection` is not a token: the helper accepts no audio
+ * without one.
  */
 export function claimMicAudioStream(udid: string, owner: symbol, selection: string): boolean {
   const key = normalizeUdid(udid);
@@ -251,38 +253,30 @@ export function claimMicAudioStream(udid: string, owner: symbol, selection: stri
   return true;
 }
 
-function parseStreamSelection(stdout: string | undefined): string | undefined {
-  try {
-    const value = (JSON.parse(stdout ?? "") as { streamSelection?: unknown } | null)
-      ?.streamSelection;
-    return typeof value === "string" && helperInstanceOf(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** A stream source claims the feed for the socket that set it; any other source ends the claim. */
+/**
+ * A stream source claims the feed for the socket that set it; any other source ends the claim.
+ * `result` must be the object that `runHostActionAsync` returned: the token of the selection is
+ * not in its stdout, and a copy of the object has none.
+ */
 export function applyMicActionResult(
   action: string,
   params: Record<string, unknown> | undefined,
-  result: { exitCode: number; stdout?: string },
+  result: { exitCode: number },
   owner: symbol | null,
 ): void {
   if (result.exitCode !== 0 || typeof params?.udid !== "string") return;
   if (action !== "mic.enable" && action !== "mic.switch" && action !== "mic.disable") return;
+  // @ref LLP 0026#ios-cli-host-actions-and-status — rule 7: the token of a stream selection stays in serve-sim
   const selection =
     action !== "mic.disable" && params.source === "stream"
-      ? parseStreamSelection(result.stdout)
+      ? micActionStreamSelection(result)
       : undefined;
-  if (owner && selection) {
-    claimMicAudioStream(params.udid, owner, selection);
-  } else {
-    // Every other result ends the claim of an earlier viewer: a disable, a source that is not
-    // the stream, a stream selection whose socket closed before the action finished, and a
-    // stream selection whose reply has no token. In the last two, the helper made a new
-    // selection, so the token of the earlier claim is not valid.
-    closeMicAudioStream(params.udid);
-  }
+  if (owner && selection && claimMicAudioStream(params.udid, owner, selection)) return;
+  // Every other result ends the claim of an earlier viewer: a disable, a source that is not
+  // the stream, a stream selection whose socket closed before the action finished, and a
+  // stream selection for which serve-sim has no token of the helper's form. In the last two,
+  // the helper made a new selection, so the token of the earlier claim is not valid.
+  closeMicAudioStream(params.udid);
 }
 
 /** The helper is gone or refused the stream. A full socket is only a temporary drop. */

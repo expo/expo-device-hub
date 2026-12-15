@@ -10,6 +10,7 @@ import {
   closeMicAudioStreams,
   ownsMicAudioStream,
 } from "../capabilities/mic/frames";
+import { micActionResultForPreview } from "../capabilities/mic/preview";
 import {
   MAX_MIC_PCM_BYTES,
   MAX_MIC_SAMPLE_RATE,
@@ -22,6 +23,14 @@ const UDID = "11111111-2222-3333-4444-555555555555";
 const MIXED_UDID = "aabbccdd-2222-3333-4444-555555555555";
 // What `mic enable --stream --quiet` prints: the token of the stream selection it committed.
 const STREAM_STDOUT = JSON.stringify({ ok: true, streamSelection: "0123456789abcdef-1" });
+// What `runHostActionAsync` returns for that output: stdout has no token, and serve-sim reads the
+// token by this object.
+const streamResult = () =>
+  micActionResultForPreview(
+    "mic.enable",
+    { udid: UDID, source: "stream" },
+    { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 },
+  );
 
 function audioPacket(udid: string, sampleRate: number, pcm: Buffer, opcode = 3): Buffer {
   const device = Buffer.from(udid, "utf-8");
@@ -293,7 +302,7 @@ test("bounds mic ownership notifications to 64 devices per socket", () => {
 });
 
 test("serializes mic actions per device case-insensitively and independently of camera actions", async () => {
-  const result = { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 };
+  const result = streamResult();
   let finishOlderMic: ((value: typeof result) => void) | undefined;
   let finishCamera: ((value: typeof result) => void) | undefined;
   const started: string[] = [];
@@ -389,7 +398,7 @@ test("serializes mic actions per device case-insensitively and independently of 
 });
 
 test("a closed viewer's late mic stream enable leaves a newer viewer's claim intact", async () => {
-  const result = { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 };
+  const result = streamResult();
   let finishFirst: ((value: typeof result) => void) | undefined;
   const first = new Promise<typeof result>((resolve) => {
     finishFirst = resolve;
@@ -555,7 +564,7 @@ test("mic.disable for a shut-down simulator named Booted does not go to the runn
 });
 
 test("two mounted handlers run the mic actions of one device one at a time", async () => {
-  const result = { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 };
+  const result = streamResult();
   const finish: Array<(value: typeof result) => void> = [];
   const started: string[] = [];
   const action = spyOn(hostActions, "runHostActionAsync").mockImplementation((msg) => {
