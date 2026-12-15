@@ -1412,6 +1412,79 @@ test("a feed that the server ended is selected again when the user picks Browser
   expect(banners("error")).toEqual([]);
 });
 
+for (const reason of ["claim-ended", "disconnected", "track-ended"] as const) {
+  test(`Clear after this tab's browser microphone stopped (${reason}) does not silence the source of another session`, async () => {
+    await mount(IDLE);
+    await pickBrowser();
+    await click("aria-label", "Enable");
+    // Another tab switches the helper to a file. This tab's feed stops before its next poll.
+    reportBrowserMicFailure(UDID, heldMic!.abort, "This tab no longer sends audio.", reason);
+    await settle();
+    expect(primary()).toBe("Enable");
+    expect(preview()?.mode).toBe("browser");
+
+    await click("aria-label", "Clear source");
+    expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+    expect(preview()?.mode).toBe("silence");
+    expect(banners("error")).toEqual([]);
+    // Clear changed only the panel, so no action is in flight.
+    expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+
+    // The file of the other tab still plays, and the next poll shows it.
+    await pollStatus({ ...PLAYING, loop: false });
+    expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+    expect(primary()).toBe("Disable");
+    expect(pill()).toBe("active");
+    expect(calls.map((call) => call.action)).toEqual(["mic.enable"]);
+  });
+}
+
+test("Disable during the permission prompt of a hot switch keeps Clear disabled until the helper stops", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  let complete!: (session: TestSession) => void;
+  openMic = () =>
+    new Promise((resolve) => {
+      complete = resolve;
+    });
+  await pickBrowser();
+  // The prompt is open and the file is still the feed, so the primary button is Disable.
+  expect(opens).toHaveLength(1);
+  expect(primary()).toBe("Disable");
+  expect(find("aria-label", "Clear source")?.disabled).toBe(false);
+
+  let release!: () => void;
+  actionGates.set(
+    "mic.disable",
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  await click("aria-label", "Disable");
+  expect(opens[0]!.signal.aborted).toBe(true);
+  // A Clear now would queue a switch to silence behind mic.disable, for a helper that is gone.
+  expect(find("aria-label", "Clear source")?.disabled).toBe(true);
+
+  release();
+  await settle();
+  complete({
+    label: "Late microphone",
+    start() {
+      sessionLog.push("start");
+    },
+    stop() {
+      sessionLog.push("stop");
+    },
+  });
+  await settle();
+  expect(sessionLog).toEqual(["stop"]);
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.disable"]);
+  expect(banners("error")).toEqual([]);
+  expect(primary()).toBe("Enable");
+  expect(find("aria-label", "Clear source")?.disabled).toBe(false);
+});
+
 test("picking Browser microphone clears the messages of the file source", async () => {
   await mount(IDLE);
   await pickFile("photo.png", "image/png");
@@ -1458,4 +1531,38 @@ test("the armed text does not promise the beginning of the file for a recording"
     .map((props) => props.children as string)
     .filter((children) => children.includes("an app records"));
   expect(text).toEqual(["Plays when an app records. Play now restarts from the beginning."]);
+});
+
+test("a disabled primary button does not look clickable", async () => {
+  await mount(IDLE);
+  const enable = String(find("aria-label", "Enable")!.className).split(" ");
+  expect(enable).toContain("disabled:opacity-50");
+  expect(enable).toContain("disabled:cursor-not-allowed");
+
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  const disable = String(find("aria-label", "Disable")!.className).split(" ");
+  expect(disable).toContain("disabled:opacity-50");
+  expect(disable).toContain("disabled:cursor-not-allowed");
+});
+
+test("the panel says that the feed is for user apps, not for all apps", async () => {
+  // The capability has the scope userApps: Safari and system apps do not get the feed.
+  const texts = () =>
+    findAll(tree, (props) => typeof props.children === "string" || typeof props.title === "string")
+      .flatMap((props) => [props.children, props.title])
+      .filter((text): text is string => typeof text === "string");
+  await mount(IDLE);
+  expect(texts()).toContain(
+    "Choose an audio file or this browser’s microphone, then enable it for user apps.",
+  );
+  expect(find("aria-label", "Enable")!.title).toBe(
+    "Enable the selected microphone feed for user apps",
+  );
+  expect(texts().filter((text) => text.includes("all apps"))).toEqual([]);
+
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  expect(find("aria-label", "Disable")!.title).toBe("Stop the microphone feed in user apps");
+  expect(texts().filter((text) => text.includes("all apps"))).toEqual([]);
 });

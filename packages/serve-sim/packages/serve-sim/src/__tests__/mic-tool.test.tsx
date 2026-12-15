@@ -9,6 +9,7 @@ import {
   type MicPillState,
   audioFileExtension,
   isAudioFile,
+  isMicFileSourceKey,
   isOversizedMicAudio,
   micActionParams,
   micSourceKey,
@@ -221,6 +222,14 @@ describe("micSourceKey", () => {
     expect(micSourceKey("silence", "/tmp/a.wav", true)).toBe(micSourceKey("silence", "", false));
     expect(micSourceKey("browser", "/tmp/a.wav", true)).toBe(micSourceKey("browser", "", false));
     expect(micSourceKey("browser", "", false)).not.toBe(micSourceKey("silence", "", false));
+  });
+
+  test("only the key of a file is a file key", () => {
+    expect(isMicFileSourceKey(micSourceKey("file", "/tmp/a.wav", false))).toBe(true);
+    expect(isMicFileSourceKey(micSourceKey("file", "speech.wav", true))).toBe(true);
+    expect(isMicFileSourceKey(micSourceKey("browser", "", false))).toBe(false);
+    expect(isMicFileSourceKey(micSourceKey("silence", "", false))).toBe(false);
+    expect(isMicFileSourceKey(null)).toBe(false);
   });
 });
 

@@ -94,6 +94,11 @@ export function micSourceKey(source: MicSource, filePath: string, loop: boolean)
   return source === "file" ? `file::${filePath}::${loop ? "loop" : "once"}` : `${source}::::`;
 }
 
+/** True for a key that `micSourceKey` made for a file. */
+export function isMicFileSourceKey(key: string | null): boolean {
+  return key !== null && key.startsWith("file::");
+}
+
 export function micStatusSourceKey(reply: {
   source?: string;
   arg?: string;

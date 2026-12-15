@@ -30,6 +30,7 @@ import {
   type MicStatusResponse,
   audioFileExtension,
   isAudioFile,
+  isMicFileSourceKey,
   isOversizedMicAudio,
   micActionParams,
   micSourceKey,
@@ -615,6 +616,9 @@ export function MicTool({ udid }: { udid: string }) {
     busyRef.current = true;
     stopBrowserMic();
     setPendingPrimary("disable");
+    // Disable can end the permission prompt of a hot switch. The prompt state must end with it:
+    // Clear is available during a prompt, and here it would queue a switch behind `mic.disable`.
+    setAwaitingPermission(false);
     setPendingSwitch(false);
     setPendingPlay(false);
     setError(null);
@@ -741,13 +745,16 @@ export function MicTool({ udid }: { udid: string }) {
 
   // While a source is enabled, the hot switch above changes the helper to silence.
   // An ended one-shot file has enabled=false while still loaded on the helper, so clear it there too.
+  // In every other case Clear changes only the panel. After this tab's browser feed stopped
+  // (`micStopped`, a closed connection, an ended track), the last applied source is still the
+  // stream, but the helper's source can be the one that another session set since then.
+  // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 10: Clear changes the helper only for an enabled source or a file that is not enabled
   const clearSource = useCallback(() => {
     uploadSeqRef.current++;
     setUploading(false);
     cancelBrowserRequest();
     const wasEnabled = enabledRef.current;
-    const clearHelperFile =
-      !wasEnabled && appliedSourceRef.current !== null && appliedSourceRef.current !== SILENCE_KEY;
+    const clearHelperFile = !wasEnabled && isMicFileSourceKey(appliedSourceRef.current);
     showSource("silence");
     setDroppedFileName(null);
     setError(null);
@@ -923,7 +930,7 @@ export function MicTool({ udid }: { udid: string }) {
         className="flex flex-col gap-2.5"
       >
         <p className="m-0 text-[10px] leading-[1.5] text-white/45">
-          Choose an audio file or this browser’s microphone, then enable it for all apps.
+          Choose an audio file or this browser’s microphone, then enable it for user apps.
         </p>
 
         <input
@@ -1010,15 +1017,15 @@ export function MicTool({ udid }: { udid: string }) {
               }
               disabled={primaryDisabled}
               className={[
-                "flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 border-none rounded-[7px] text-[12px] font-semibold cursor-pointer disabled:opacity-50 min-h-[36px]",
+                "flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 border-none rounded-[7px] text-[12px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed min-h-[36px]",
                 enabled
                   ? "bg-white/[0.16] text-white enabled:hover:bg-white/[0.22]"
                   : "bg-success-emerald text-[#062018] enabled:hover:brightness-[1.08]",
               ].join(" ")}
               title={
                 enabled
-                  ? "Stop the microphone feed in all apps"
-                  : "Enable the selected microphone feed for all apps"
+                  ? "Stop the microphone feed in user apps"
+                  : "Enable the selected microphone feed for user apps"
               }
               aria-pressed={enabled}
               aria-label={canCancelEnable ? "Cancel" : enabled ? "Disable" : "Enable"}
