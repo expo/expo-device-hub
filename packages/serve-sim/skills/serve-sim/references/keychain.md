@@ -29,10 +29,10 @@ Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](
 
 - **Running app:** the change applies at once. The next `SecureStore.getItemAsync` returns it. An
   app that cached its sign-in state does not notice; pass `--relaunch`.
-- **Closed app:** Expo SecureStore sets and Generic password sets and deletes can queue for up to
-  an hour. SecureStore deletes and React Native Keychain sets and deletes require a reply. If the
-  helper has not claimed the request by the deadline, the CLI withdraws it and exits with an error.
-  Open the app in an up-to-date serve-sim session or pass `--relaunch`.
+- **Closed app:** Expo SecureStore sets and Generic password or KeychainAccess sets and deletes
+  can queue for up to an hour. SecureStore deletes and React Native Keychain sets and deletes
+  require a reply. If the helper has not claimed the request by the deadline, the CLI withdraws
+  it and exits with an error. Open the app in an up-to-date serve-sim session or pass `--relaunch`.
 - **`--relaunch`:** restarts the app and waits for the helper to acknowledge the change. Early
   native launch callbacks can read before the write; restart again after acknowledgement if the
   app caches that read. If publishing fails after the app stops, serve-sim attempts to restart it
@@ -48,7 +48,11 @@ Shared options: `--format <format>` (default `expo-secure-store`; see [Formats](
 | ----------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | `expo-secure-store`     | Generic password, service `<keychainService>:no-auth`, account and generic = key bytes as data | `--service` = SecureStore `keychainService` (default `app`) |
 | `generic-password`      | Generic password, given service, account = key as a string                                     | `--service` required                                        |
+| `keychain-access`       | Generic password, service = `--service` or the bundle ID, account = key as a string            | `--service` = `Keychain(service:)` (default the bundle ID)  |
 | `react-native-keychain` | Generic password, service = key, account = username as a string, data = password               | `--username` (default empty); no `--service`                |
+
+For KeychainAccess, serve-sim lists and changes local string accounts in the selected service.
+An existing item created with `.synchronizable(true)` stays in iCloud and the app may still read it.
 
 `delete` with `expo-secure-store` checks all three places SecureStore reads (`:no-auth`, `:auth`,
 and the legacy service) before deleting any alias. If the aliases match across multiple access

@@ -15,8 +15,8 @@ interface KeychainField {
 }
 
 /**
- * How the section names each layout, its field, and an empty list. `note` warns where a write
- * reaches items beyond the listed key, as the library's own does.
+ * How the section names each layout and its field. `note` explains format-specific limits
+ * before list and write actions.
  */
 export const KEYCHAIN_FORMAT_UI: Record<
   KeychainFormat,
@@ -43,6 +43,19 @@ export const KEYCHAIN_FORMAT_UI: Record<
       required: true,
     },
     empty: "This service has no items.",
+  },
+  "keychain-access": {
+    label: "KeychainAccess",
+    keyPlaceholder: "accessToken",
+    field: {
+      option: "service",
+      label: "Service",
+      description: "Defaults to the app’s bundle ID",
+      placeholder: "Bundle ID",
+      required: false,
+    },
+    empty: "This service has no items.",
+    note: "Lists and changes local Keychain items only.",
   },
   "react-native-keychain": {
     label: "react-native-keychain",
