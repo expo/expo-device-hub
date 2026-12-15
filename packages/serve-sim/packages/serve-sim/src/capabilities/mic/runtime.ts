@@ -11,6 +11,8 @@ import { buildMicDylib, buildMicHelper, locateMicDylib, locateMicHelper } from "
 import {
   isMicHelperAlive,
   isMicHelperConnectionClosedError,
+  isMicHelperShuttingDownError,
+  micHelperReplyError,
   isMicHelperSocketDownError,
   micHelperPidFile,
   micHelperSocketFile,
@@ -342,7 +344,9 @@ export async function ensureMicHelperWithSource(
   // @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: a closed connection alone is not a gone helper
   const isGoneHelperError = async (error: unknown, pid: number | null): Promise<boolean> => {
     if (isMicHelperSocketDownError(error)) return true;
-    if (!isMicHelperConnectionClosedError(error) || pid === null) return false;
+    const notAnswered =
+      isMicHelperConnectionClosedError(error) || isMicHelperShuttingDownError(error);
+    if (!notAnswered || pid === null) return false;
     const deadline = Date.now() + closedHelperExitTimeoutMs;
     while (!hasExited(pid)) {
       if (Date.now() >= deadline) return false;
@@ -353,7 +357,7 @@ export async function ensureMicHelperWithSource(
 
   const switchTo = async (source: ResolvedMicSource): Promise<MicHelperReply> => {
     const reply = await sendCommand(udid, switchCommand(source));
-    if (!reply.ok) throw new Error(reply.error || "mic helper rejected switch");
+    if (!reply.ok) throw micHelperReplyError(reply, "mic helper rejected switch");
     return reply;
   };
   // The token comes from the reply to this call's own switch: the helper takes it in the same
@@ -617,7 +621,8 @@ async function shutDownLiveOwner(
       throw liveOwnerError(udid, owner.pid, stillLives);
     }
   }
-  if (reply && !reply.ok) {
+  // An owner that is already stopping refuses the request: wait for it as after an accepted one.
+  if (reply && !reply.ok && !isMicHelperShuttingDownError(micHelperReplyError(reply, ""))) {
     throw liveOwnerError(udid, owner.pid, reply.error || "it refused the shutdown request");
   }
   const deadline = Date.now() + exitTimeoutMs;

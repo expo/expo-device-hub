@@ -176,13 +176,39 @@ export function isMicHelperConnectionClosedError(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === MIC_HELPER_CLOSED_CODE;
 }
 
+// The helper's reply to a request that arrives after it began to stop (`SIMMIC_ERR_SHUTTING_DOWN`
+// in Sources/SimMicHelper/main.m). It sends this in place of a closed connection when the request
+// is read before its control thread ends.
+const MIC_HELPER_SHUTTING_DOWN = "helper is shutting down";
+const MIC_HELPER_SHUTTING_DOWN_CODE = "ERR_MIC_HELPER_SHUTTING_DOWN";
+
+/** The error for a refused reply. A helper that is stopping gets a code that callers can test. */
+export function micHelperReplyError(reply: MicHelperReply, fallback: string): Error {
+  const error = new Error(reply.error || fallback);
+  return reply.error === MIC_HELPER_SHUTTING_DOWN
+    ? Object.assign(error, { code: MIC_HELPER_SHUTTING_DOWN_CODE })
+    : error;
+}
+
+/**
+ * True when the helper refused a request because it is stopping. Like a closed connection, this
+ * does not prove that the process is gone yet: wait for it before another helper starts.
+ */
+export function isMicHelperShuttingDownError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === MIC_HELPER_SHUTTING_DOWN_CODE;
+}
+
 function liveMicHelperPid(udid: string): number | null {
   const pid = readMicHelperPid(udid);
   return pid !== null && isProcessAlive(pid) ? pid : null;
 }
 
 export function isMicHelperAlive(udid: string, pause: (ms: number) => void = sleepSync): boolean {
-  if (liveMicHelperPid(udid) === null) return false;
+  // A helper that this process started and that was killed stays a zombie until it is reaped, and
+  // `kill(pid, 0)` still finds it. Its socket file stays too. So look at the process state here;
+  // the polled status route keeps the cheaper check.
+  const pid = readMicHelperPid(udid);
+  if (pid === null || hasProcessExited(pid)) return false;
   const socketPath = micHelperSocketFile(udid);
   for (let attempt = 0; ; attempt++) {
     if (existsSync(socketPath)) return true;
