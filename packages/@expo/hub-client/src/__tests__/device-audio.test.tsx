@@ -1,0 +1,534 @@
+import { afterEach, describe, expect, jest, test } from "bun:test";
+import { StrictMode, type ReactElement } from "react";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+
+import { DEVICE_AUDIO_VOLUME_STORAGE_KEY } from "../device-audio-volume";
+import {
+  type AudioContextLike,
+  type AudioElementLike,
+  type DeviceAudioState,
+  useDeviceAudio,
+} from "../useDeviceAudio";
+import { createGlobalStubs } from "./test-globals";
+
+class FakeTrack {
+  readonly kind = "audio";
+  readyState: MediaStreamTrackState = "live";
+  muted = false;
+  readonly listeners = new Map<string, Set<() => void>>();
+  addEventListener(type: string, listener: () => void) {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+  removeEventListener(type: string, listener: () => void) {
+    this.listeners.get(type)?.delete(listener);
+  }
+  end() {
+    this.readyState = "ended";
+    for (const listener of [...(this.listeners.get("ended") ?? [])]) listener();
+  }
+}
+const newTrack = () => new FakeTrack() as unknown as MediaStreamTrack;
+
+/** A fake Web Audio graph and `<audio>` element that record what would reach the speakers. */
+function createFakeAudio(initialState: AudioContextState = "running") {
+  const stateListeners = new Set<() => void>();
+  let elementVolume = 1;
+  const element = {
+    muted: true,
+    volumeReadOnly: false,
+    playCalls: 0,
+    srcObject: null as MediaProvider | null,
+    get volume() {
+      return elementVolume;
+    },
+    set volume(value: number) {
+      if (!element.volumeReadOnly) elementVolume = value;
+    },
+    play: async () => void element.playCalls++,
+    pause() {},
+  };
+  const audio = {
+    state: initialState,
+    contexts: 0,
+    resumeCalls: 0,
+    closeCalls: 0,
+    disconnected: { source: false },
+    gain: { value: 0, connectedToSpeakers: false },
+    webAudio: true,
+    /** How the next unmute fails, if it does. */
+    failure: null as "rejects" | "throws" | "cannot connect" | null,
+    /** The promise the next resume() returns, to settle it from the test. */
+    nextResume: null as Promise<void> | null,
+    elementsCreated: 0,
+    element: element as AudioElementLike & typeof element,
+    /** Changes the newest context's state, as a browser does on an interruption. */
+    setContextState: (_state: AudioContextState) => {},
+    stateListenerCount: () => stateListeners.size,
+  };
+  const destination = { id: "speakers" };
+  const createContext = (): AudioContextLike | null => {
+    if (!audio.webAudio) return null;
+    audio.contexts++;
+    const context = { state: audio.state };
+    audio.setContextState = (state) => {
+      context.state = audio.state = state;
+      for (const listener of stateListeners) listener();
+    };
+    return {
+      get state() {
+        return context.state;
+      },
+      destination,
+      createMediaStreamSource: () => ({
+        connect() {},
+        disconnect: () => void (audio.disconnected.source = true),
+      }),
+      createGain: () => ({
+        gain: audio.gain,
+        connect: (target: unknown) => {
+          if (target === destination && audio.failure === "cannot connect") throw new Error("No");
+          if (target === destination) audio.gain.connectedToSpeakers = true;
+        },
+        disconnect: (target?: unknown) => {
+          if (!target || target === destination) audio.gain.connectedToSpeakers = false;
+        },
+      }),
+      resume: () => {
+        audio.resumeCalls++;
+        if (audio.failure === "throws") throw new Error("InvalidStateError");
+        const pending = audio.nextResume;
+        audio.nextResume = null;
+        return (
+          pending ??
+          (async () => {
+            if (audio.failure === "rejects") throw new Error("NotAllowedError");
+            context.state = audio.state = "running";
+            for (const listener of stateListeners) listener();
+          })()
+        );
+      },
+      close: async () => {
+        audio.closeCalls++;
+        context.state = "closed";
+      },
+      addEventListener: (_type: string, listener: () => void) => void stateListeners.add(listener),
+      removeEventListener: (_type: string, listener: () => void) =>
+        void stateListeners.delete(listener),
+    } as unknown as AudioContextLike;
+  };
+  return {
+    audio,
+    options: {
+      createAudioContext: createContext,
+      createAudioElement: () => {
+        audio.elementsCreated++;
+        return audio.element;
+      },
+      createMediaStream: (track: MediaStreamTrack) => ({ track }) as unknown as MediaStream,
+    },
+  };
+}
+
+function memoryStorage(volume?: string) {
+  const data = new Map<string, string>(
+    volume === undefined ? [] : [[DEVICE_AUDIO_VOLUME_STORAGE_KEY, volume]],
+  );
+  return {
+    data,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+  };
+}
+
+const { stubGlobal, restoreGlobals } = createGlobalStubs();
+let renderer: ReactTestRenderer | undefined;
+afterEach(async () => {
+  if (renderer) await act(async () => renderer?.unmount());
+  renderer = undefined;
+  restoreGlobals();
+});
+
+function stubPage() {
+  const listeners = new Map<string, Set<() => void>>();
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    addEventListener: (type: string, listener: () => void) =>
+      void listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)),
+    removeEventListener: (type: string, listener: () => void) =>
+      void listeners.get(type)?.delete(listener),
+    setTimeout,
+    clearTimeout,
+  });
+  const document = {
+    hidden: false,
+    addEventListener: (type: string, listener: () => void) =>
+      void listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)),
+    removeEventListener: (type: string, listener: () => void) =>
+      void listeners.get(type)?.delete(listener),
+  };
+  stubGlobal("document", document);
+  return {
+    document,
+    fire: (type: string) => {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener();
+    },
+    count: (type: string) => listeners.get(type)?.size ?? 0,
+  };
+}
+
+async function mountAudio(
+  fake: ReturnType<typeof createFakeAudio>,
+  storage: ReturnType<typeof memoryStorage>,
+  track: MediaStreamTrack | null,
+  strict = false,
+) {
+  let state!: DeviceAudioState;
+  const renders: Array<{ available: boolean; muted: boolean }> = [];
+  function Harness({ track }: { track: MediaStreamTrack | null }) {
+    state = useDeviceAudio(track, { storage, ...fake.options });
+    renders.push({ available: state.available, muted: state.muted });
+    return null;
+  }
+  const wrap = (element: ReactElement) => (strict ? <StrictMode>{element}</StrictMode> : element);
+  await act(async () => void (renderer = create(wrap(<Harness track={track} />))));
+  return {
+    get state() {
+      return state;
+    },
+    renders,
+    setTrack: (next: MediaStreamTrack | null) =>
+      act(async () => renderer!.update(wrap(<Harness track={next} />))),
+  };
+}
+
+describe("useDeviceAudio", () => {
+  test("a new track reads as muted from its first render, before any effect", async () => {
+    stubPage();
+    const h = await mountAudio(createFakeAudio(), memoryStorage(), newTrack());
+    expect(h.renders[0]).toEqual({ available: true, muted: true });
+    await act(async () => h.state.toggleMute());
+    h.renders.length = 0;
+    await h.setTrack(newTrack());
+    expect(h.renders.length).toBeGreaterThan(0);
+    expect(h.renders.every((render) => render.muted)).toBe(true);
+  });
+
+  test("starts muted with no path to the speakers, and restores the remembered volume", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage("0.4"), newTrack());
+    expect(h.state).toMatchObject({ available: true, muted: true, volume: 0.4 });
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    expect(fake.audio.element.muted).toBe(true);
+    // The muted element plays: Chrome gives Web Audio samples only while it does.
+    expect(fake.audio.element.playCalls).toBe(1);
+  });
+
+  test("no track means no audio and no audio context", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), null);
+    expect(h.state.available).toBe(false);
+    expect(fake.audio.contexts).toBe(0);
+  });
+
+  test("unmute connects the gain node at the remembered volume and resumes in the click", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    const storage = memoryStorage();
+    const h = await mountAudio(fake, storage, newTrack());
+    await act(async () => h.state.setVolume(0.65));
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    expect(storage.data.get(DEVICE_AUDIO_VOLUME_STORAGE_KEY)).toBe("0.65");
+
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.resumeCalls).toBe(1);
+    expect(fake.audio.gain).toEqual({ value: 0.65, connectedToSpeakers: true });
+    // The element plays again in the click, but never makes sound itself: Web Audio does.
+    expect(fake.audio.element).toMatchObject({ muted: true, playCalls: 2 });
+
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    // Mute is never remembered, only the volume.
+    expect([...storage.data.keys()]).toEqual([DEVICE_AUDIO_VOLUME_STORAGE_KEY]);
+  });
+
+  test("works when the browser keeps HTMLMediaElement.volume read-only (iOS Safari)", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    fake.audio.element.volumeReadOnly = true;
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    expect(h.state.volumeSupported).toBe(true);
+    await act(async () => h.state.toggleMute());
+    await act(async () => h.state.setVolume(0.3));
+    expect(fake.audio.gain.value).toBe(0.3);
+  });
+
+  test("a new track starts muted again and the old graph is closed", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+
+    await h.setTrack(newTrack());
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.closeCalls).toBe(1);
+    expect(fake.audio.disconnected).toEqual({ source: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    expect(fake.audio.closeCalls).toBe(2);
+    expect(fake.audio.element.srcObject).toBeNull();
+  });
+
+  test("in StrictMode, one graph stays open, starts muted, and closes on unmount", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    const h = await mountAudio(fake, memoryStorage(), newTrack(), true);
+    // StrictMode runs the effects twice, so the first graph is closed.
+    expect([fake.audio.contexts, fake.audio.closeCalls]).toEqual([2, 1]);
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    expect([fake.audio.contexts, fake.audio.closeCalls]).toEqual([2, 2]);
+  });
+
+  test("a track that goes away and comes back starts muted, with no path to the speakers", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const track = newTrack();
+    const h = await mountAudio(fake, memoryStorage(), track);
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+
+    await h.setTrack(null);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    await h.setTrack(track);
+    expect(h.state).toMatchObject({ available: true, muted: true });
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+    expect(fake.audio.contexts).toBe(2);
+
+    await act(async () => h.state.toggleMute());
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+  });
+
+  test.each(["rejects", "throws", "cannot connect"] as const)(
+    "if the unmute click %s, it shows muted again",
+    async (failure) => {
+      stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.failure = failure;
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      expect(h.state.muted).toBe(true);
+      expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+      // A failed connection stops the attempt: the context is not woken for it.
+      if (failure === "cannot connect") expect(fake.audio.resumeCalls).toBe(0);
+    },
+  );
+
+  test("a refusal from an earlier click does not mute a later unmute", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    let rejectFirst!: (error: Error) => void;
+    fake.audio.nextResume = new Promise<void>((_, reject) => (rejectFirst = reject));
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    for (let click = 0; click < 3; click++) await act(async () => h.state.toggleMute());
+    await act(async () => rejectFirst(new Error("AbortError")));
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+  });
+
+  // @ref LLP 0032#browser-playback — after an interruption, resume without a click
+  test.each(["interrupted", "suspended"])(
+    "an unmuted %s context resumes, still unmuted",
+    async (state) => {
+      stubPage();
+      const fake = createFakeAudio();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      await act(async () => fake.audio.setContextState(state as AudioContextState));
+      expect(fake.audio.resumeCalls).toBe(2);
+      expect(fake.audio.state).toBe("running");
+      expect(h.state.muted).toBe(false);
+      expect(fake.audio.gain.connectedToSpeakers).toBe(true);
+    },
+  );
+
+  test.each(["interrupted", "suspended", "closed"])(
+    "after a mute, a context that becomes %s is not resumed or connected",
+    async (state) => {
+      stubPage();
+      const fake = createFakeAudio();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      for (let click = 0; click < 2; click++) await act(async () => h.state.toggleMute());
+      await act(async () => fake.audio.setContextState(state as AudioContextState));
+      expect(fake.audio).toMatchObject({ resumeCalls: 1, contexts: 1 });
+      expect([h.state.muted, fake.audio.gain.connectedToSpeakers]).toEqual([true, false]);
+    },
+  );
+
+  test("a hidden page resumes when it is shown again, and a pending resume is not refused while hidden", async () => {
+    jest.useFakeTimers();
+    try {
+      const page = stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.nextResume = new Promise<void>(() => {});
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      page.document.hidden = true;
+      await act(async () => void jest.advanceTimersByTime(10_000));
+      await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
+      expect([fake.audio.resumeCalls, h.state.muted]).toEqual([1, false]);
+      page.document.hidden = false;
+      await act(async () => page.fire("visibilitychange"));
+      expect([fake.audio.resumeCalls, fake.audio.state, h.state.muted]).toEqual([
+        2,
+        "running",
+        false,
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("if the browser refuses to resume after an interruption, it shows muted", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    fake.audio.failure = "rejects";
+    await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+  });
+
+  // Chrome can leave resume() pending, not rejected, when it refuses.
+  test.each([
+    ["suspended", true],
+    ["interrupted", false],
+  ] as const)("a %s context with a pending resume shows muted: %p", async (state, shown) => {
+    jest.useFakeTimers();
+    try {
+      stubPage();
+      const fake = createFakeAudio();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      fake.audio.nextResume = new Promise<void>(() => {});
+      await act(async () => fake.audio.setContextState(state as AudioContextState));
+      expect(h.state.muted).toBe(false);
+      // An interrupted context waits for its next state change instead.
+      await act(async () => void jest.advanceTimersByTime(10_000));
+      expect(h.state.muted).toBe(shown);
+      expect(fake.audio.gain.connectedToSpeakers).toBe(!shown);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("a resume that resolved is not refused, even if the context stays suspended", async () => {
+    jest.useFakeTimers();
+    try {
+      stubPage();
+      const fake = createFakeAudio("suspended");
+      fake.audio.nextResume = Promise.resolve();
+      const h = await mountAudio(fake, memoryStorage(), newTrack());
+      await act(async () => h.state.toggleMute());
+      await act(async () => void jest.advanceTimersByTime(10_000));
+      expect(h.state.muted).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("a context the browser closes while unmuted is replaced and resumed", async () => {
+    stubPage();
+    const fake = createFakeAudio("suspended");
+    const h = await mountAudio(fake, memoryStorage("0.4"), newTrack());
+    await act(async () => h.state.toggleMute());
+    await act(async () => fake.audio.setContextState("closed"));
+    expect(fake.audio.contexts).toBe(2);
+    expect(fake.audio.state).toBe("running");
+    expect(h.state.muted).toBe(false);
+    expect(fake.audio.gain).toEqual({ value: 0.4, connectedToSpeakers: true });
+    // The new context is watched too.
+    await act(async () => fake.audio.setContextState("interrupted" as AudioContextState));
+    expect(fake.audio.resumeCalls).toBe(3);
+  });
+
+  test("mute, a new track, and unmount leave no resume timer and no listeners", async () => {
+    jest.useFakeTimers();
+    try {
+      const page = stubPage();
+      const fake = createFakeAudio("suspended");
+      const [first, second] = [new FakeTrack(), new FakeTrack()];
+      const h = await mountAudio(fake, memoryStorage(), first as unknown as MediaStreamTrack);
+      const idle = jest.getTimerCount();
+      const left = () => [
+        jest.getTimerCount() - idle,
+        fake.audio.stateListenerCount(),
+        page.count("visibilitychange"),
+      ];
+      const unmuteWithPendingResume = async () => {
+        fake.audio.nextResume = new Promise<void>(() => {});
+        await act(async () => h.state.toggleMute());
+        expect(left()).toEqual([1, 1, 1]);
+      };
+      await unmuteWithPendingResume();
+      await act(async () => h.state.toggleMute());
+      expect(left()).toEqual([0, 0, 0]);
+      await unmuteWithPendingResume();
+      await h.setTrack(second as unknown as MediaStreamTrack);
+      expect([...left(), first.listeners.get("ended")!.size]).toEqual([0, 0, 0, 0]);
+      await unmuteWithPendingResume();
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+      expect([...left(), second.listeners.get("ended")!.size]).toEqual([0, 0, 0, 0]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("an ended track hides the controls and closes the graph", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const track = new FakeTrack();
+    const h = await mountAudio(fake, memoryStorage(), track as unknown as MediaStreamTrack);
+    await act(async () => track.end());
+    expect(h.state.available).toBe(false);
+    expect(fake.audio.closeCalls).toBe(1);
+  });
+
+  test("without Web Audio, falls back to the element and reports a read-only volume", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    fake.audio.webAudio = false;
+    fake.audio.element.volumeReadOnly = true;
+    const h = await mountAudio(fake, memoryStorage("0.5"), newTrack());
+    expect(h.state).toMatchObject({ muted: true, volumeSupported: false });
+    expect(fake.audio.element.playCalls).toBe(0);
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.element).toMatchObject({ muted: false, playCalls: 1 });
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.element.muted).toBe(true);
+    // Web Audio is tried again in the first unmute only; later unmutes keep the element.
+    const created = fake.audio.elementsCreated;
+    await act(async () => h.state.toggleMute());
+    await act(async () => h.state.toggleMute());
+    await act(async () => h.state.toggleMute());
+    expect(fake.audio.elementsCreated).toBe(created);
+    expect(fake.audio.element.muted).toBe(false);
+  });
+});

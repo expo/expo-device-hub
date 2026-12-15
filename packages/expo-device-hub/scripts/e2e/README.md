@@ -111,3 +111,13 @@ HUB_E2E_UDID=<owned-booted-udid> HUB_E2E_EMULATOR_SERIAL=<owned-emulator-serial>
 
 The iOS run needs the serve-sim build above. The Android run starts serve-emu from
 source with `bun`.
+
+## Audio playback (LLP 0032)
+
+`audio-playback.ts` checks LLP 0032 browser playback in headless Chrome with the autoplay
+rule that needs a gesture. A sender tab on another origin sends a tone and video. It needs
+Chrome and no device.
+
+```sh
+bun run --filter expo-device-hub test:e2e:audio-playback
+```
