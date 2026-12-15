@@ -25,6 +25,7 @@ import {
 } from "./e2e-helpers";
 import { e2eDevice, readInsert, requireE2E } from "./e2e-preconditions";
 import { useTempStateDir, waitFor } from "./helpers";
+import { analyzeTwoToneReplay, type TwoToneSpec } from "./mic-replay-analysis";
 
 const PKG_DIR = join(import.meta.dir, "../..");
 const FIXTURE = join(PKG_DIR, "dist/mic-fixture/ServeSimMicFixture.app");
@@ -39,16 +40,32 @@ const MISSING_SYMBOL = 0x20;
 const TONE_DB = -9.0;
 const RECORDER = ["-mode", "recorder", "-format", "aac", "-rate", "44100"];
 const SECOND_NS = 1_000_000_000n;
-// Long enough that a 2-3 s cold-launch skew between the two apps on loaded CI still leaves
-// >= 1 s of shared audio, while sequential recordings remain well below 0.
+// Each app records 6.0 s, so the two recordings still share audio when one app starts later
+// than the other. One run on iOS 27.2 (Xcode 27.2, one Mac): the recordings started 0.27 s
+// apart and had 4.77 s of audio from the same time. So about 4 s of start difference is left
+// above the limit of 1 s. Not measured on the CI runtimes. Recordings one after the other give
+// a value below 0.
 const OVERLAP_CLIP_SECONDS = "6.0";
-// One continuous RemoteIO capture across `mic play` (~0.3 s leading silence + ~1-2 s play latency
-// + 4.8 s two-tone file + trailing silence) avoids inter-run priming silence.
+// One continuous RemoteIO capture across `mic play`: silence, the 4.8 s two-tone file, silence.
+// It has no priming silence between runs. 3 runs on iOS 27.2 (Xcode 27.2, one Mac): `mic play`
+// returned in 0.08 s to 0.09 s, the silence before the sound was 0.33 s to 0.38 s, and the
+// silence after it was 2.83 s to 2.86 s. The check needs 0.1 s of silence after the sound, so
+// `mic play` can be about 2.7 s slower. Not measured on the CI runtimes.
 const REPLAY_RUN_SECONDS = "8.0";
-const REPLAY_FIRST_HZ = 1000;
-const REPLAY_FIRST_SEC = 1.8;
-const REPLAY_SECOND_HZ = 500;
-const REPLAY_SECOND_SEC = 3.0;
+const REPLAY_SPEC: TwoToneSpec = {
+  firstHz: 1000,
+  firstSec: 1.8,
+  secondHz: 500,
+  secondSec: 3.0,
+  toneDb: TONE_DB,
+};
+// A test body blocks in each `cli()` and `simctl()` call, and Bun cannot stop a blocked test.
+// So each of these calls has this limit, and the timeout of each test is a sum that the
+// comment above the test gives: the awaited waits, 20 s for each blocking call in the body and
+// the `finally`, the limits of `springboardPid` (60 s, one `simctl()` call with its default
+// limit) and `readInsert` (30 s) where the test calls them, and 10 s. The slowest calls in 3
+// runs on iOS 27.2 (one Mac) were `mic enable` at 1.5 s and `simctl launch` at 0.2 s.
+const BLOCKING_CALL_TIMEOUT_MS = 20_000;
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(SERVE_SIM_CLI) && existsSync(FIXTURE);
 let scratch = "";
@@ -57,7 +74,9 @@ let stateDir: ReturnType<typeof useTempStateDir> | undefined;
 requireE2E("mic lifecycle", ready);
 
 function cli(args: string[]): string {
-  return runServeSimCli(["mic", ...args, "-d", udid!, "--quiet"]);
+  return runServeSimCli(["mic", ...args, "-d", udid!, "--quiet"], {
+    timeoutMs: BLOCKING_CALL_TIMEOUT_MS,
+  });
 }
 
 /** A 2 s, 44.1 kHz mono 16-bit PCM sine at amplitude 0.5. */
@@ -146,11 +165,14 @@ const results = (app: string) => lines(app).filter((line) => line.kind === "resu
 
 function terminate(app: string): void {
   try {
-    simctl(["terminate", udid!, app]);
+    simctl(["terminate", udid!, app], { timeoutMs: BLOCKING_CALL_TIMEOUT_MS });
   } catch {}
 }
 
-/** Stops any prior instance and clears results.tsv so the next launch starts clean. */
+/**
+ * Stops any prior instance and clears results.tsv so the next launch starts clean. One blocking
+ * call: `beforeAll` looked up the container that `resultsPath` reads.
+ */
 function prepareLaunch(app: string): void {
   terminate(app);
   // Terminate first so a previous run cannot append a stale line after deletion.
@@ -165,10 +187,10 @@ function launchedPid(stdout: string): string {
   expect(pid).toMatch(/^\d+$/);
   return pid;
 }
-/** Launches the fixture with a fresh results.tsv and returns its pid. */
+/** Launches the fixture with a fresh results.tsv and returns its pid. Two blocking calls. */
 function launch(app: string, args: string[]): string {
   prepareLaunch(app);
-  return launchedPid(simctl(launchArgs(app, args)));
+  return launchedPid(simctl(launchArgs(app, args), { timeoutMs: BLOCKING_CALL_TIMEOUT_MS }));
 }
 const execFileAsync = promisify(execFile);
 /**
@@ -253,141 +275,18 @@ function readMonoFloatCaf(path: string): { sampleRate: number; samples: Float32A
   return { sampleRate, samples };
 }
 
-function windowRmsDb(samples: Float32Array, start: number, count: number): number {
-  if (count <= 0) return -200;
-  let sumSq = 0;
-  for (let i = 0; i < count; i++) {
-    const sample = samples[start + i]!;
-    sumSq += sample * sample;
-  }
-  const rms = Math.sqrt(sumSq / count);
-  return rms > 0 ? 20 * Math.log10(rms) : -200;
-}
-
-/** Sine-equivalent RMS level (dBFS) at `hz` over `[start, start + count)`. */
-function goertzelDb(
-  samples: Float32Array,
-  start: number,
-  count: number,
-  rate: number,
-  hz: number,
-): number {
-  if (count <= 0) return -200;
-  const omega = (2 * Math.PI * hz) / rate;
-  const coeff = 2 * Math.cos(omega);
-  let q1 = 0;
-  let q2 = 0;
-  for (let i = 0; i < count; i++) {
-    const q0 = coeff * q1 - q2 + samples[start + i]!;
-    q2 = q1;
-    q1 = q0;
-  }
-  const power = q1 * q1 + q2 * q2 - q1 * q2 * coeff;
-  const rms = Math.sqrt(Math.max(0, 2 * power)) / count;
-  return rms > 0 ? 20 * Math.log10(rms) : -200;
-}
-
 /**
- * Verifies a continuous RemoteIO recording across `mic play`: leading silence, frame-0 1000 Hz
- * opening (tightly bounded within 150 ms of 1.8 s), 3.0 s 500 Hz continuation with no return of
- * 1000 Hz, and trailing silence.
+ * Verifies a continuous RemoteIO recording across `mic play`: silence, the first tone from
+ * frame 0, the second tone with no return of the first tone, and silence.
  */
 function expectTwoToneReplayCaf(cafPath: string, minFrames: number, ioFrames: number): void {
+  // The fixture writes the file at the `-rate` of the launch, so `sampleRate` is the argument
+  // of this test and not a property of the device. The analysis needs it for its windows.
   const { sampleRate, samples } = readMonoFloatCaf(cafPath);
-  expect(sampleRate).toBe(44_100);
   expect(samples.length).toBe(ioFrames);
   expect(samples.length).toBeGreaterThanOrEqual(minFrames);
-
-  const soundThreshold = 1e-4; // -80 dBFS; exact silence is 0.0
-  let firstSound = -1;
-  let lastSound = -1;
-  for (let i = 0; i < samples.length; i++) {
-    if (Math.abs(samples[i]!) > soundThreshold) {
-      if (firstSound < 0) firstSound = i;
-      lastSound = i;
-    }
-  }
-  expect(firstSound, "expected leading silence before mic play").toBeGreaterThan(
-    Math.round(sampleRate * 0.05),
-  );
-  expect(windowRmsDb(samples, 0, firstSound)).toBeLessThan(-100);
-  expect(lastSound, "expected trailing silence after replay finishes").toBeLessThan(
-    samples.length - Math.round(sampleRate * 0.1),
-  );
-  expect(windowRmsDb(samples, lastSound + 1, samples.length - lastSound - 1)).toBeLessThan(-100);
-
-  // 20 ms = 882 samples at 44.1 kHz, exact integer cycles for both 1000 Hz (20) and 500 Hz (10).
-  const winSamples = Math.round(sampleRate * 0.02);
-  const windows: Array<{
-    offsetSec: number;
-    rmsDb: number;
-    db1000: number;
-    db500: number;
-  }> = [];
-  for (let start = firstSound; start + winSamples <= lastSound + 1; start += winSamples) {
-    windows.push({
-      offsetSec: (start - firstSound) / sampleRate,
-      rmsDb: windowRmsDb(samples, start, winSamples),
-      db1000: goertzelDb(samples, start, winSamples, sampleRate, REPLAY_FIRST_HZ),
-      db500: goertzelDb(samples, start, winSamples, sampleRate, REPLAY_SECOND_HZ),
-    });
-  }
-  const soundSec = (lastSound - firstSound + 1) / sampleRate;
-  const expectedTotalSec = REPLAY_FIRST_SEC + REPLAY_SECOND_SEC;
-  const replayStats = JSON.stringify({
-    firstSound,
-    lastSound,
-    soundSec,
-    firstWin: windows[0],
-    windowCount: windows.length,
-  });
-
-  // The first 20 ms of sound is already the 1000 Hz opening at full level (robust vs -9.03 dB).
-  expect(windows.length, replayStats).toBeGreaterThan(20);
-  expect(windows[0]!.db1000, replayStats).toBeGreaterThanOrEqual(TONE_DB - 2.0);
-  expect(windows[0]!.db1000, replayStats).toBeLessThanOrEqual(TONE_DB + 1.5);
-  expect(windows[0]!.db500, replayStats).toBeLessThan(windows[0]!.db1000 - 15);
-
-  // Transition to 500 Hz occurs ~1.80 s after firstSound, rejecting start offsets > 0.15 s.
-  const first500Idx = windows.findIndex(
-    (w) => w.db500 >= TONE_DB - 2.0 && w.db500 <= TONE_DB + 1.5 && w.db1000 < w.db500 - 12,
-  );
-  expect(first500Idx, replayStats).toBeGreaterThan(0);
-  const openingSec = windows[first500Idx]!.offsetSec;
-  expect(openingSec, replayStats).toBeGreaterThanOrEqual(REPLAY_FIRST_SEC - 0.15);
-  expect(openingSec, replayStats).toBeLessThanOrEqual(REPLAY_FIRST_SEC + 0.1);
-
-  expect(soundSec, replayStats).toBeGreaterThanOrEqual(expectedTotalSec - 0.15);
-  expect(soundSec, replayStats).toBeLessThanOrEqual(expectedTotalSec + 0.15);
-
-  // Whole opening segment is 1000 Hz at full level; whole second segment is 500 Hz at full level.
-  const openingEnd = firstSound + Math.max(1, first500Idx - 1) * winSamples;
-  expect(
-    goertzelDb(samples, firstSound, openingEnd - firstSound, sampleRate, REPLAY_FIRST_HZ),
-    replayStats,
-  ).toBeGreaterThanOrEqual(TONE_DB - 1.5);
-  const openingRmsDb = windowRmsDb(samples, firstSound, openingEnd - firstSound);
-  expect(openingRmsDb, replayStats).toBeGreaterThanOrEqual(TONE_DB - 1.5);
-  expect(openingRmsDb, replayStats).toBeLessThanOrEqual(TONE_DB + 1.5);
-
-  const secondStart = firstSound + (first500Idx + 1) * winSamples;
-  const secondEnd = lastSound + 1 - winSamples;
-  expect(secondEnd - secondStart, replayStats).toBeGreaterThan(
-    Math.round(sampleRate * (REPLAY_SECOND_SEC - 0.25)),
-  );
-  expect(
-    goertzelDb(samples, secondStart, secondEnd - secondStart, sampleRate, REPLAY_SECOND_HZ),
-    replayStats,
-  ).toBeGreaterThanOrEqual(TONE_DB - 1.5);
-  const secondRmsDb = windowRmsDb(samples, secondStart, secondEnd - secondStart);
-  expect(secondRmsDb, replayStats).toBeGreaterThanOrEqual(TONE_DB - 1.5);
-  expect(secondRmsDb, replayStats).toBeLessThanOrEqual(TONE_DB + 1.5);
-
-  // The opening 1000 Hz tone never returns once the 500 Hz part has started.
-  const strayOpening = windows
-    .slice(first500Idx)
-    .find((w) => w.db1000 >= TONE_DB - 6 || w.db1000 > w.db500 - 10);
-  expect(strayOpening, JSON.stringify({ strayOpening, replayStats })).toBeUndefined();
+  const analysis = analyzeTwoToneReplay(samples, sampleRate, REPLAY_SPEC);
+  expect(analysis.failures, JSON.stringify(analysis.stats)).toEqual([]);
 }
 
 /** One number for each channel of a recording, from a comma-separated field of the fixture. */
@@ -471,7 +370,12 @@ beforeAll(async () => {
   stateDir = useTempStateDir();
   wav1000 = tone(1000);
   wav660 = tone(660);
-  wavTwoTone = twoTone(REPLAY_FIRST_HZ, REPLAY_FIRST_SEC, REPLAY_SECOND_HZ, REPLAY_SECOND_SEC);
+  wavTwoTone = twoTone(
+    REPLAY_SPEC.firstHz,
+    REPLAY_SPEC.firstSec,
+    REPLAY_SPEC.secondHz,
+    REPLAY_SPEC.secondSec,
+  );
   cli(["disable"]);
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
@@ -532,6 +436,8 @@ afterAll(async () => {
 }, 120_000);
 
 describe.skipIf(!ready)("device-wide mic lifecycle", () => {
+  // Awaited: 30 s (applyDefaultCapabilities) + 1 s + 30 s (record) = 61 s. Blocking: 1 launch (2)
+  // and the `finally` (2) = 80 s, `readInsert` 30 s, `springboardPid` 60 s. With 10 s: 241 s.
   test("a session arms the mic by default, and an app records exact silence through bound hooks", async () => {
     registerCapability(micCapability);
     try {
@@ -564,8 +470,10 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         }
       }
     }
-  }, 90_000);
+  }, 241_000);
 
+  // Awaited: 2 records of 30 s = 60 s. Blocking: enable (1), 2 launches (4), and the `finally`
+  // (2) = 140 s. With 10 s: 210 s.
   test("AVAudioRecorder (AAC) and AVAudioEngine record a file tone at its frequency and level", async () => {
     try {
       cli(["enable", "--file", wav1000, "--loop"]);
@@ -581,8 +489,10 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 90_000);
+  }, 210_000);
 
+  // Awaited: 3 records of 30 s = 90 s. Blocking: enable (1), 3 launches (6), and the `finally`
+  // (2) = 180 s. With 10 s: 280 s.
   test("RemoteIO, VoiceProcessingIO and AudioQueue record a file tone at its frequency and level", async () => {
     try {
       cli(["enable", "--file", wav1000, "--loop"]);
@@ -599,8 +509,10 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 120_000);
+  }, 280_000);
 
+  // Awaited: 30 s (applyDefaultCapabilities) + 25 s + 30 s + 30 s + 5 s + 45 s = 165 s. Blocking:
+  // enable (1), 1 launch (2), 3 changes (3), and the `finally` (2) = 160 s. With 10 s: 335 s.
   test("one running app follows switch, disable, and enable without a restart", async () => {
     registerCapability(micCapability);
     try {
@@ -640,7 +552,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
           message: "expected running app to re-attach to the new mic helper ring",
         });
       });
-      // Only 2 runs (~17 s) remain after run 5; keep all inner waits strictly under 180 s.
+      // Only 2 runs (about 17 s) remain after run 5.
       await waitForDone(APP, pid, 45_000);
 
       const runs = results(APP);
@@ -668,8 +580,11 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         }
       }
     }
-  }, 180_000);
+  }, 335_000);
 
+  // Awaited: 60 s (the two launches, at the same time) + 30 s (the two waits, at the same time)
+  // = 90 s. Blocking: enable (1), 2 prepareLaunch (2), and the `finally` (3) = 120 s,
+  // `springboardPid` 60 s. With 10 s: 280 s.
   test("two apps that record at once both get the whole feed", async () => {
     try {
       cli(["enable", "--file", wav660, "--loop"]);
@@ -721,8 +636,11 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(SECOND_APP);
       }
     }
-  }, 120_000);
+  }, 280_000);
 
+  // Awaited: 2 s + 25 s + 5 s + 1.2 s + 25 s + 25 s + 5 s + 15 s + 0.2 s + 3 s + 30 s = 136.4 s.
+  // Blocking: enable (1), 4 launches (8), play (1), and the `finally` (2) = 240 s. With 10 s:
+  // 386.4 s.
   test("file source arms at frame 0 until recording starts, pauses on stop, resumes in place, and replays via mic play", async () => {
     try {
       cli(["enable", "--file", wavTwoTone]);
@@ -765,9 +683,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       // `serve-sim mic play` replays the ended file from frame 0 at once without waiting for an
       // app. Record one continuous RemoteIO clip across `mic play` and analyze the CAF samples
       // directly so there is no inter-run priming silence and any start offset > 150 ms fails.
-      const beforeStatus = await readMicStatus(udid!);
-      const beforePlay = beforeStatus.writeFrame ?? 0;
-      const beforeWrapCount = beforeStatus.hookHealth?.ioProcWrapCount ?? 0;
+      const beforePlay = (await readMicStatus(udid!)).writeFrame ?? 0;
       const replayPid = launch(APP, [
         "-mode",
         "remoteio",
@@ -776,21 +692,18 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         "-seconds",
         REPLAY_RUN_SECONDS,
       ]);
+      // The fixture writes its `input` line when the RemoteIO unit has given it the first
+      // frames, so after this wait the recording reads the feed. `ioProcWrapCount` of the
+      // status does not show that: it changes when the IOProc is registered, which is before
+      // the first input callback.
       await waitFor(
-        () => lines(APP).some((line) => line.kind === "start" && line.values.pid === replayPid),
+        () => lines(APP).some((line) => line.kind === "input" && line.values.pid === replayPid),
         {
           timeoutMs: 15_000,
-          message: () => `expected replay start line in ${JSON.stringify(lines(APP))}`,
+          message: () => `expected the input line of the replay in ${JSON.stringify(lines(APP))}`,
         },
       );
-      await waitFor(
-        async () =>
-          ((await readMicStatus(udid!)).hookHealth?.ioProcWrapCount ?? 0) > beforeWrapCount,
-        {
-          timeoutMs: 15_000,
-          message: "expected replay RemoteIO unit to wrap its IOProc before mic play",
-        },
-      );
+      // The analysis needs more than 50 ms of silence before the sound.
       await Bun.sleep(200);
       const playOut = JSON.parse(cli(["play"])) as {
         ok?: boolean;
@@ -830,8 +743,10 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 180_000);
+  }, 387_000);
 
+  // Awaited: 2 records of 30 s = 60 s. Blocking: enable (1), 3 refused calls (3), 2 launches (4),
+  // switch (1), and the `finally` (2) = 220 s. With 10 s: 290 s.
   test("a rejected host-microphone source keeps the current feed, and silence stays exact", async () => {
     try {
       cli(["enable", "--file", wav1000, "--loop"]);
@@ -855,5 +770,5 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 90_000);
+  }, 290_000);
 });
