@@ -455,19 +455,17 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
     150_000,
   );
 
-  // The owner gets SIGTERM while it has the first `status` request of the wait for the new
-  // helper. A file of the test build (`worker-stall-<n>ms`) keeps the owner from an answer for
-  // 450 ms. At its exit, the owner sends the reply or closes the connection with no reply: the
-  // second was 2 of 6 runs [observed: 2026-12-15, macOS, the test build of the helper]. So the
-  // test repeats the sequence until a connection closes. The enable must succeed each time. The
-  // test does not fail when no connection closes in 12 tries (about 7% at that rate), because a
-  // required close would make it flaky: the unit tests of the closed connection in
-  // mic-runtime.test.ts cover that path every time, and this test checks the real helper's exit.
+  // The owner is killed while it has the first `status` request of the wait for the new helper.
+  // A file of the test build (`worker-stall-<n>ms`) keeps the owner from an answer for 450 ms.
+  // With SIGTERM the owner sent the reply or closed the connection with no reply, the second in
+  // 2 of 6 runs [observed: 2026-12-15, macOS, the test build of the helper]. SIGKILL closes the
+  // connection with no reply every time (5 of 5 runs [observed: PR #691 third fix review,
+  // 2026-12-15]), so the test uses it and requires the close.
   test("exit status 3: an owner that exits with the status request of a new helper not answered does not fail the enable", async () => {
     const stallFile = join(dir, "worker-stall-450ms.wav");
     writeSilentWav(stallFile);
     let closedProbes = 0;
-    for (let attempt = 0; attempt < 12 && closedProbes === 0; attempt++) {
+    for (let attempt = 0; attempt < 3 && closedProbes === 0; attempt++) {
       const udid = newDevice();
       const ownerPid = await startOwner(buildHookHelper(), udid);
       // The owner cannot answer `status` while the worker of this file starts.
@@ -486,7 +484,7 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
           sendCommand: async (id, command) => {
             if (!signalled) {
               signalled = true;
-              setTimeout(() => process.kill(ownerPid, "SIGTERM"), 50);
+              setTimeout(() => process.kill(ownerPid, "SIGKILL"), 50);
             }
             try {
               return await sendMicHelperCommand(id, command);
@@ -505,6 +503,7 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
       expect(readMicHelperPid(udid)).toBe(result.spawnedPid);
       expect((await sendMicHelperCommand(udid, { action: "status" })).pid).toBe(result.spawnedPid!);
     }
+    expect(closedProbes).toBeGreaterThan(0);
   }, 150_000);
 
   // A live helper also closes a connection with no reply, for example over its client limit. It
