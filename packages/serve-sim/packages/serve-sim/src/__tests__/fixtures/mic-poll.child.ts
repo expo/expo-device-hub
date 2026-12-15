@@ -1512,10 +1512,13 @@ test("a pick of Browser microphone during a switch from it to a file selects the
   );
   await pickFile("speech.wav");
   await click("children", "Browser microphone");
-  expect(opens).toHaveLength(2);
+  // One operation at a time: the microphone opens when the switch to the file has its reply.
+  expect(opens).toHaveLength(1);
+  expect(sessionLog).toEqual(["start"]);
 
   release();
   await settle();
+  expect(opens).toHaveLength(2);
   expect(sentSources()).toEqual([...SWITCH_TO_FILE_CALLS, ["mic.switch", "stream"]]);
   expect(preview()?.mode).toBe("browser");
   expect(primary()).toBe("Disable");
@@ -1540,6 +1543,306 @@ test("a pick of Browser microphone after a refused switch to a file with no stat
   expect(opens).toHaveLength(2);
   expect(sentSources()).toEqual([...SWITCH_TO_FILE_CALLS, ["mic.switch", "stream"]]);
   expect(sessionLog).toEqual(["start", "stop", "start"]);
+});
+
+// One operation at a time. A change that the user makes during an action waits for its reply.
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: one operation at a time, and the states of the panel
+function gate(action: string) {
+  let release!: () => void;
+  actionGates.set(
+    action,
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  return () => release();
+}
+const sentTargets = () => calls.map((call) => call.params.target ?? call.params.source);
+
+test("a track that ends during a switch from a file to the browser microphone leaves Clear with the panel only", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  const release = gate("mic.switch");
+  await pickBrowser();
+  const sent = [
+    ["mic.enable", "file"],
+    ["mic.switch", "stream"],
+  ];
+  expect(sentSources()).toEqual(sent);
+
+  // The capture is ready, and the reply to the switch has not come.
+  opens[0]!.onError("The microphone stopped.", "track-ended");
+  await settle();
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual(["The microphone stopped."]);
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+  release();
+  await settle();
+
+  // The switch can have landed, and another session can have the source since then.
+  await click("aria-label", "Clear source");
+  expect(sentSources()).toEqual(sent);
+  expect(preview()?.mode).toBe("silence");
+  expect(audioStops).toEqual([UDID]);
+
+  await pollStatus({ alive: true, source: "stream", connected: false });
+  expect(preview()?.mode).toBe("browser");
+  expect(primary()).toBe("Disable");
+  expect(sentSources()).toEqual(sent);
+});
+
+test("a track that ends during Enable of the browser microphone on an ended file leaves Clear with the panel only", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus(ENDED);
+  await pickBrowser();
+  const release = gate("mic.enable");
+  await click("aria-label", "Enable");
+  const sent = [
+    ["mic.enable", "file"],
+    ["mic.enable", "stream"],
+  ];
+  expect(sentSources()).toEqual(sent);
+
+  opens[0]!.onError("The microphone stopped.", "track-ended");
+  await settle();
+  release();
+  await settle();
+  expect(primary()).toBe("Enable");
+
+  await click("aria-label", "Clear source");
+  expect(sentSources()).toEqual(sent);
+  expect(preview()?.mode).toBe("silence");
+});
+
+test("a second file dropped during a switch from the browser microphone keeps the capture until the first switch has its reply", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const release = gate("mic.switch");
+  await pickFile("first.wav");
+  await pickFile("second.wav");
+  // The second file waits. The capture still feeds the helper, which has not committed a file.
+  expect(sentTargets()).toEqual(["stream", "/tmp/first.wav"]);
+  expect(sessionLog).toEqual(["start"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "second.wav" });
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(true);
+
+  release();
+  await settle();
+  expect(sentTargets()).toEqual(["stream", "/tmp/first.wav", "/tmp/second.wav"]);
+  expect(sessionLog).toEqual(["start", "stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "second.wav" });
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("armed");
+  expect(banners("error")).toEqual([]);
+  expect(audioStops).toEqual([]);
+});
+
+test("two refused files during a switch from the browser microphone keep its capture", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  status = STREAM;
+  failingActions.push("mic.switch", "mic.switch");
+  const release = gate("mic.switch");
+  await pickFile("broken1.wav");
+  await pickFile("broken2.wav");
+  release();
+  await settle();
+  expect(sentTargets()).toEqual(["stream", "/tmp/broken1.wav", "/tmp/broken2.wav"]);
+  expect(sessionLog).toEqual(["start"]);
+  expect(heldMic?.udid).toBe(UDID);
+  expect(preview()).toMatchObject({ mode: "browser", micName: "Test microphone" });
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual(["could not open audio file"]);
+});
+
+test("a second file dropped after the outgoing track ended does not hide that failure when the first file is refused", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const { abort } = leavingSession();
+  status = { alive: true, source: "stream", connected: false };
+  failingActions.push("mic.switch");
+  const release = gate("mic.switch");
+  await pickFile("broken1.wav");
+  reportBrowserMicFailure(UDID, abort, "The microphone stopped.", "track-ended");
+  await settle();
+  await pickFile("broken2.wav");
+  expect(banners("error")).toEqual([]);
+  expect(sessionLog).toEqual(["start"]);
+
+  release();
+  await settle();
+  // The helper kept the stream and this tab has no capture for it. The feed ended, so the second
+  // file is a source that the user picked with nothing enabled: it waits for Enable.
+  expect(sentTargets()).toEqual(["stream", "/tmp/broken1.wav"]);
+  expect(banners("error")).toEqual(["The microphone stopped."]);
+  expect(primary()).toBe("Enable");
+  expect(pill()).toBe("disconnected");
+  expect(sessionLog).toEqual(["start", "stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "broken2.wav" });
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+});
+
+test("a refused first file does not stop the second file that the user dropped during the switch", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  status = { ...PLAYING, loop: false };
+  failingActions.push("mic.switch");
+  const release = gate("mic.switch");
+  await pickFile("broken.wav");
+  await pickFile("good.wav");
+  expect(sentTargets()).toEqual(["/tmp/speech.wav", "/tmp/broken.wav"]);
+
+  release();
+  await settle();
+  expect(sentTargets()).toEqual(["/tmp/speech.wav", "/tmp/broken.wav", "/tmp/good.wav"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "good.wav" });
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual([]);
+});
+
+test("a file dropped while Enable of the browser microphone is in flight replaces the stream after it lands", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  const release = gate("mic.enable");
+  await click("aria-label", "Enable");
+  await pickFile("speech.wav");
+  expect(sentSources()).toEqual([["mic.enable", "stream"]]);
+  expect(sessionLog).toEqual([]);
+
+  release();
+  await settle();
+  expect(sentSources()).toEqual([
+    ["mic.enable", "stream"],
+    ["mic.switch", "file"],
+  ]);
+  expect(sessionLog).toEqual(["start", "stop"]);
+  expect(audioStops).toEqual([]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("armed");
+});
+
+test("a picked file ends the microphone prompt at once and waits for Enable", async () => {
+  await mount(IDLE);
+  let complete!: (session: TestSession) => void;
+  openMic = () =>
+    new Promise((resolve) => {
+      complete = resolve;
+    });
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  expect(primary()).toBe("Cancel");
+
+  let finishUpload!: (path: string) => void;
+  uploadImpl = () =>
+    new Promise<string>((resolve) => {
+      finishUpload = resolve;
+    });
+  const input = find("type", "file")!;
+  const file = new File([new Uint8Array([1, 2])], "slow.wav", { type: "audio/wav" });
+  const upload = (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [file], value: "slow.wav" },
+  });
+  await settle();
+  // The request ends before the upload does: its Enable cannot land with the file on its way.
+  expect(opens[0]!.signal.aborted).toBe(true);
+  expect(primary()).toBe("Enable");
+
+  complete({ label: "Late microphone", start() {}, stop: () => sessionLog.push("stop") });
+  finishUpload("/tmp/slow.wav");
+  await upload;
+  await settle();
+  expect(sessionLog).toEqual(["stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "slow.wav" });
+  expect(primary()).toBe("Enable");
+  expect(calls).toEqual([]);
+});
+
+test("a second pick of Browser microphone while its Enable is in flight asks for nothing new", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Choose microphone source");
+  const release = gate("mic.enable");
+  await click("aria-label", "Enable");
+  await click("children", "Browser microphone");
+  expect(opens).toHaveLength(1);
+
+  release();
+  await settle();
+  expect(opens).toHaveLength(1);
+  expect(sentSources()).toEqual([["mic.enable", "stream"]]);
+  expect(sessionLog).toEqual(["start"]);
+  expect(primary()).toBe("Disable");
+});
+
+test("Disable during a switch from the browser microphone stops the capture at once", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const release = gate("mic.switch");
+  await pickFile("speech.wav");
+  await click("aria-label", "Disable");
+  expect(sessionLog).toEqual(["start", "stop"]);
+  // `mic.disable` goes out after the switch that is in flight.
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.switch"]);
+
+  release();
+  await settle();
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.switch", "mic.disable"]);
+  expect(primary()).toBe("Enable");
+  expect(pill()).toBe("ready");
+  expect(banners("error")).toEqual([]);
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+});
+
+const ENDED_ELSEWHERE = { ...ENDED, arg: "/tmp/other.wav" };
+
+test("Clear on an ended file that this panel did not apply changes only the panel, and polls keep it cleared", async () => {
+  await mount(ENDED_ELSEWHERE);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "other.wav" });
+  expect(primary()).toBe("Enable");
+
+  await click("aria-label", "Clear source");
+  expect(calls).toEqual([]);
+  expect(preview()?.mode).toBe("silence");
+  await pollStatus(ENDED_ELSEWHERE);
+  await pollStatus(ENDED_ELSEWHERE);
+  expect(preview()?.mode).toBe("silence");
+  expect(calls).toEqual([]);
+
+  // Another session plays the file again: the panel shows the feed.
+  await pollStatus({ ...ENDED_ELSEWHERE, playbackState: "playing", connected: true });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "other.wav" });
+  expect(primary()).toBe("Disable");
+  expect(calls).toEqual([]);
+});
+
+test("Clear after an action of this panel changes only the panel until a status read shows the ended file again", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus(ENDED);
+  failingActions.push("mic.enable");
+  await click("aria-label", "Enable");
+  expect(banners("error")).toEqual(["could not open audio file"]);
+  // No status read came after the refused Enable, so the last one is not current.
+  await click("aria-label", "Clear source");
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.enable"]);
+  expect(preview()?.mode).toBe("silence");
+
+  await pollStatus(ENDED);
+  expect(preview()?.mode).toBe("silence");
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.enable"]);
 });
 
 test("Disable during the permission prompt of a hot switch keeps Clear disabled until the helper stops", async () => {
