@@ -459,7 +459,10 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
   // helper. A file of the test build (`worker-stall-<n>ms`) keeps the owner from an answer for
   // 450 ms. At its exit, the owner sends the reply or closes the connection with no reply: the
   // second was 2 of 6 runs [observed: 2026-12-15, macOS, the test build of the helper]. So the
-  // test repeats the sequence until a connection closes. The enable must succeed each time.
+  // test repeats the sequence until a connection closes. The enable must succeed each time. The
+  // test does not fail when no connection closes in 12 tries (about 7% at that rate), because a
+  // required close would make it flaky: the unit tests of the closed connection in
+  // mic-runtime.test.ts cover that path every time, and this test checks the real helper's exit.
   test("exit status 3: an owner that exits with the status request of a new helper not answered does not fail the enable", async () => {
     const stallFile = join(dir, "worker-stall-450ms.wav");
     writeSilentWav(stallFile);

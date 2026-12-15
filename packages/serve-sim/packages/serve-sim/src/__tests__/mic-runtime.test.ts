@@ -510,8 +510,10 @@ type SwitchCommand = { action: "switch"; source: string; arg?: string; loop?: bo
  * - `exits`: the helper is gone, and nothing serves the socket.
  * - `exits-and-closes`: the helper took the request, and exited before it sent a reply.
  * - `closes`: the helper closed the connection with no reply, and lives.
+ * - `exits-shutting-down`: the helper began to stop, refused the request with
+ *   "helper is shutting down", and then exited.
  */
-type NoReply = "exits" | "exits-and-closes" | "closes";
+type NoReply = "exits" | "exits-and-closes" | "closes" | "exits-shutting-down";
 
 /** The error of sendMicHelperCommand for a connection that closed before a reply. */
 const closedConnection = () =>
@@ -661,6 +663,13 @@ function fakeMicHost(
           exited.add(serving.pid);
           const next = nextOwners.shift();
           host.serving = next === undefined ? null : newHelper(next, { kind: "silence" });
+        }
+        if (noReply === "exits-shutting-down") {
+          return {
+            ok: false,
+            pid: serving.pid,
+            error: "helper is shutting down",
+          } as MicHelperReply;
         }
         throw noReply === "exits" ? socketDown("ENOENT") : closedConnection();
       }
@@ -1343,6 +1352,7 @@ describe("a new mic helper that exits with status 3", () => {
   test.each([
     ["its socket is down", "exits"],
     ["it closes the connection with no reply", "exits-and-closes"],
+    ["it refuses the request because it is already stopping", "exits-shutting-down"],
   ] as const)(
     "an owner that is gone at the shutdown request counts as stopped (%s)",
     async (_name, noReply) => {
@@ -1448,25 +1458,31 @@ describe("a new mic helper that exits with status 3", () => {
     expect(host.serving?.feed).toEqual({ kind: "silence" });
   });
 
-  test("a helper of this state directory that exits during the switch closes the connection and is replaced, with its owned feed", async () => {
-    const { deps, calls, host } = fakeMicHost({
-      running: { pid: 7000, feed: other },
-      feedOwned: true,
-      noReply: (request, pid) =>
-        pid === 7000 && request.action === "switch" ? "exits-and-closes" : undefined,
-    });
-    const result = await ensureMicHelperWithSource(
-      { udid, source: { kind: "silence" }, forceBuild: false },
-      deps,
-    );
-    expect(result).toEqual({ shmName, spawnedPid: 5000 });
-    expect(calls.spawned.map(({ pid, source, arg }) => ({ pid, source, arg }))).toEqual([
-      { pid: 5000, source: "file", arg: other.arg },
-    ]);
-    expect(calls.stopped).toEqual([7000]);
-    expect(host.pidFile).toBe(5000);
-    expect(host.serving?.feed).toEqual({ kind: "silence" });
-  });
+  test.each([
+    ["closes the connection", "exits-and-closes"],
+    ["refuses it as shutting down", "exits-shutting-down"],
+  ] as const)(
+    "a helper of this state directory that exits during the switch %s and is replaced, with its owned feed",
+    async (_name, noReply) => {
+      const { deps, calls, host } = fakeMicHost({
+        running: { pid: 7000, feed: other },
+        feedOwned: true,
+        noReply: (request, pid) =>
+          pid === 7000 && request.action === "switch" ? noReply : undefined,
+      });
+      const result = await ensureMicHelperWithSource(
+        { udid, source: { kind: "silence" }, forceBuild: false },
+        deps,
+      );
+      expect(result).toEqual({ shmName, spawnedPid: 5000 });
+      expect(calls.spawned.map(({ pid, source, arg }) => ({ pid, source, arg }))).toEqual([
+        { pid: 5000, source: "file", arg: other.arg },
+      ]);
+      expect(calls.stopped).toEqual([7000]);
+      expect(host.pidFile).toBe(5000);
+      expect(host.serving?.feed).toEqual({ kind: "silence" });
+    },
+  );
 
   test("a helper of this state directory that closes the connection and lives is not stopped or replaced", async () => {
     const { deps, calls, host } = fakeMicHost({
