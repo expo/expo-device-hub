@@ -1,20 +1,27 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "events";
+import { existsSync, readFileSync } from "fs";
+import { dirname, join, relative, resolve } from "path";
 import * as device from "../device";
 import * as hostActions from "../host-actions";
+import * as sim from "../simctl";
 import {
   applyMicActionResult,
   closeMicAudioStreams,
+  ownsMicAudioStream,
+} from "../capabilities/mic/frames";
+import {
   MAX_MIC_PCM_BYTES,
   MAX_MIC_SAMPLE_RATE,
   MIN_MIC_SAMPLE_RATE,
-  ownsMicAudioStream,
-} from "../mic-frames";
+} from "../socket/control-utils";
 import { createExecWebSocketHandler, parseBinaryMicAudio } from "../socket/server-control";
 import { runChildSuite } from "./fixtures/run-child-suite";
 
 const UDID = "11111111-2222-3333-4444-555555555555";
 const MIXED_UDID = "aabbccdd-2222-3333-4444-555555555555";
+// What `mic enable --stream --quiet` prints: the token of the stream selection it committed.
+const STREAM_STDOUT = JSON.stringify({ ok: true, streamSelection: "0123456789abcdef-1" });
 
 function audioPacket(udid: string, sampleRate: number, pcm: Buffer, opcode = 3): Buffer {
   const device = Buffer.from(udid, "utf-8");
@@ -286,7 +293,7 @@ test("bounds mic ownership notifications to 64 devices per socket", () => {
 });
 
 test("serializes mic actions per device case-insensitively and independently of camera actions", async () => {
-  const result = { stdout: "", stderr: "", exitCode: 0 };
+  const result = { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 };
   let finishOlderMic: ((value: typeof result) => void) | undefined;
   let finishCamera: ((value: typeof result) => void) | undefined;
   const started: string[] = [];
@@ -382,7 +389,7 @@ test("serializes mic actions per device case-insensitively and independently of 
 });
 
 test("a closed viewer's late mic stream enable leaves a newer viewer's claim intact", async () => {
-  const result = { stdout: "", stderr: "", exitCode: 0 };
+  const result = { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 };
   let finishFirst: ((value: typeof result) => void) | undefined;
   const first = new Promise<typeof result>((resolve) => {
     finishFirst = resolve;
@@ -473,7 +480,7 @@ test("mic.disable resolves shut-down simulator names without requiring a booted 
     );
     await Bun.sleep(10);
 
-    expect(resolveAny).toHaveBeenCalledWith("Shutdown iPhone");
+    expect(resolveAny).toHaveBeenCalledWith("Shutdown iPhone", { preferLiteralBootedName: true });
     expect(resolveBooted).toHaveBeenCalledWith("Shutdown iPhone");
     expect(dispatched).toEqual([{ action: "mic.disable", params: { udid: UDID } }]);
     expect(socket.sent.find((m) => m.id === 1)).toEqual({
@@ -494,10 +501,140 @@ test("mic.disable resolves shut-down simulator names without requiring a booted 
   }
 });
 
+test("mic.disable for a shut-down simulator named Booted does not go to the running simulator", async () => {
+  const literal = {
+    name: "Booted",
+    udid: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    state: "Shutdown",
+  };
+  const running = {
+    name: "Other phone",
+    udid: "BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    state: "Booted",
+  };
+  const lookup = spyOn(sim, "simctl").mockImplementation(async (args) => {
+    const devices = [literal, running];
+    return JSON.stringify({
+      devices: {
+        runtime: args.includes("booted") ? devices.filter((d) => d.state === "Booted") : devices,
+      },
+    });
+  });
+  const dispatched: Array<{ action: unknown; params: unknown }> = [];
+  const action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => {
+    dispatched.push({ action: msg.action, params: msg.params });
+    return { stdout: "", stderr: "", exitCode: 0 };
+  });
+  const socket = new TestSocket();
+  const disable = (id: number, udid: string) =>
+    socket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ id, action: "mic.disable", params: { udid } })),
+      false,
+    );
+  try {
+    createExecWebSocketHandler({ path: "/exec-ws", execToken: "mic-test" })(
+      new Request("http://localhost/exec-ws"),
+      socket,
+    );
+    socket.emit("message", Buffer.from('{"token":"mic-test"}'), false);
+    disable(1, "Booted");
+    await Bun.sleep(10);
+    expect(dispatched).toEqual([{ action: "mic.disable", params: { udid: literal.udid } }]);
+
+    // With no simulator of that name, "booted" is still the alias for the one that runs.
+    literal.name = "Former literal";
+    disable(2, "booted");
+    await Bun.sleep(10);
+    expect(dispatched[1]).toEqual({ action: "mic.disable", params: { udid: running.udid } });
+  } finally {
+    socket.close();
+    action.mockRestore();
+    lookup.mockRestore();
+  }
+});
+
+test("two mounted handlers run the mic actions of one device one at a time", async () => {
+  const result = { stdout: STREAM_STDOUT, stderr: "", exitCode: 0 };
+  const finish: Array<(value: typeof result) => void> = [];
+  const started: string[] = [];
+  const action = spyOn(hostActions, "runHostActionAsync").mockImplementation((msg) => {
+    started.push(String(msg.action));
+    return new Promise((resolve) => finish.push(resolve));
+  });
+  const mount = () => {
+    const socket = new TestSocket();
+    createExecWebSocketHandler({ path: "/exec-ws", execToken: "mic-test" })(
+      new Request("http://localhost/exec-ws"),
+      socket,
+    );
+    socket.emit("message", Buffer.from('{"token":"mic-test"}'), false);
+    return socket;
+  };
+  const [first, second] = [mount(), mount()];
+  const send = (socket: TestSocket, name: string, udid: string) =>
+    socket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ id: 1, action: name, params: { udid, source: "stream" } })),
+      false,
+    );
+  try {
+    send(first, "mic.enable", UDID.toLowerCase());
+    send(second, "mic.switch", UDID.toUpperCase());
+    await Bun.sleep(5);
+    // The second handler's action waits for the first handler's action on the same device.
+    expect(started).toEqual(["mic.enable"]);
+    finish[0]!(result);
+    await Bun.sleep(5);
+    expect(started).toEqual(["mic.enable", "mic.switch"]);
+    finish[1]!(result);
+    await Bun.sleep(5);
+    expect(second.sent.find((m) => m.id === 1)).toMatchObject({ id: 1, exitCode: 0 });
+  } finally {
+    for (const resolve of finish) resolve(result);
+    await Bun.sleep(0);
+    first.close();
+    second.close();
+    action.mockRestore();
+  }
+});
+
 test("client-control mic binary helpers round-trip and enforce guards", async () => {
   const { exitCode, output } = await runChildSuite("mic-client-control.child.ts", {
     timeoutMs: 45_000,
   });
-  expect(output).toContain("5 pass");
+  expect(output).toContain("7 pass");
   expect(exitCode).toBe(0);
 }, 60_000);
+
+test("mic audio and stop round-trip through a ws server and client", async () => {
+  const { exitCode, output } = await runChildSuite("mic-exec-ws-roundtrip.child.ts", {
+    timeoutMs: 45_000,
+  });
+  expect(output).toContain("1 pass");
+  expect(exitCode).toBe(0);
+}, 60_000);
+
+test("server-control gets the wire limits without loading the mic relay", () => {
+  // The relay has the claims of the whole process and opens sockets to helpers. The exec channel
+  // needs only the limits of the wire format, as for the camera.
+  const srcDir = join(import.meta.dir, "..");
+  const transpiler = new Bun.Transpiler({ loader: "tsx" });
+  const seen = new Set<string>();
+  const queue = [join(srcDir, "socket/server-control.ts")];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const { path, kind } of transpiler.scanImports(readFileSync(file, "utf8"))) {
+      if (kind !== "import-statement" || !path.startsWith(".")) continue;
+      const base = resolve(dirname(file), path);
+      const target = [`${base}.ts`, `${base}.tsx`, join(base, "index.ts")].find(existsSync);
+      if (target) queue.push(target);
+    }
+  }
+  const loaded = [...seen].map((file) => relative(srcDir, file));
+  expect(loaded).toContain("socket/control-utils.ts");
+  expect(loaded).not.toContain("capabilities/mic/frames.ts");
+  expect(loaded).not.toContain("capabilities/camera/frames.ts");
+});
