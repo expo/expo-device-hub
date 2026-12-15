@@ -1,26 +1,101 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { parseLogTimestampUs } from "./log-timestamp";
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+const USER_APP_CONTAINER_RE = /\/containers\/bundle\/application\/[^/]+\/[^/]+\.app\//i;
+// Per-500ms-bucket min/max timestamps (~1 hour retention at 2 buckets/sec).
+// Never fabricates timestamps; exact coverage/eviction queries assume maxGapMs >= 500ms (crash runtime uses 10s).
+const BUCKET_US = 500_000;
+const MAX_BUCKETS = 7_200;
+const MAX_STOPPED_RANGES = 256;
 export type LogScope = "all" | "user-apps";
 
-function isUserAppLog(raw: string): boolean {
+interface ParsedLogMeta {
+  processImagePath: string | null;
+  processId: number | null;
+  timestampUs: number | null;
+}
+
+class TimestampBuckets {
+  private readonly buckets = new Map<string, { min: number; max: number }>();
+  private expiredMinUs: number | null = null;
+  private expiredMaxUs: number | null = null;
+
+  record(us: number, partition = ""): void {
+    const key = `${partition}:${Math.floor(us / BUCKET_US)}`;
+    const existing = this.buckets.get(key);
+    if (existing) {
+      if (us < existing.min) existing.min = us;
+      if (us > existing.max) existing.max = us;
+      return;
+    }
+    this.buckets.set(key, { min: us, max: us });
+    if (this.buckets.size > MAX_BUCKETS) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        const dropped = this.buckets.get(oldestKey)!;
+        this.buckets.delete(oldestKey);
+        if (this.expiredMinUs === null || dropped.min < this.expiredMinUs) {
+          this.expiredMinUs = dropped.min;
+        }
+        if (this.expiredMaxUs === null || dropped.max > this.expiredMaxUs) {
+          this.expiredMaxUs = dropped.max;
+        }
+      }
+    }
+  }
+
+  newestAtOrBefore(atUs: number): number | null {
+    let newest: number | null = null;
+    for (const bucket of this.buckets.values()) {
+      if (bucket.min > atUs) continue;
+      const candidate = bucket.max <= atUs ? bucket.max : bucket.min;
+      if (newest === null || candidate > newest) newest = candidate;
+    }
+    return newest;
+  }
+
+  hasInRange(startUs: number, endUs: number): boolean {
+    if (this.expiredMinUs !== null && this.expiredMinUs <= endUs && this.expiredMaxUs! >= startUs) {
+      return true;
+    }
+    for (const bucket of this.buckets.values()) {
+      if (bucket.min <= endUs && bucket.max >= startUs) return true;
+    }
+    return false;
+  }
+}
+
+function parseLogMeta(raw: string): ParsedLogMeta | null {
+  try {
+    const entry: unknown = JSON.parse(raw);
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const record = entry as Record<string, unknown>;
+    return {
+      processImagePath:
+        typeof record.processImagePath === "string" ? record.processImagePath : null,
+      processId:
+        typeof record.processID === "number" && Number.isFinite(record.processID)
+          ? record.processID
+          : null,
+      timestampUs: parseLogTimestampUs(record.timestamp),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isUserAppImagePath(path: string | null | undefined): boolean {
+  return path != null && USER_APP_CONTAINER_RE.test(path);
+}
+
+function isUserAppMeta(meta: ParsedLogMeta | null): boolean {
   // Like metrics-sampler's parseUserAppRows, classify by the emitting executable's
   // app container. Unlike metrics, do not narrow to the currently foreground PID:
   // background/terminated processes still have useful records in the replay ring.
   // simctl already scopes this source to one device; paths may be device-relative.
-  try {
-    const entry: unknown = JSON.parse(raw);
-    return (
-      !!entry &&
-      typeof entry === "object" &&
-      "processImagePath" in entry &&
-      typeof entry.processImagePath === "string" &&
-      /\/containers\/bundle\/application\/[^/]+\/[^/]+\.app\//i.test(entry.processImagePath)
-    );
-  } catch {
-    return false;
-  }
+  return isUserAppImagePath(meta?.processImagePath);
 }
 
 const LINE_BUFFER_LIMIT = 1024 * 1024;
@@ -34,16 +109,19 @@ export interface LogLine {
   raw: string;
 }
 
-function emittedBy(raw: string, processName: string, processId: number | null): boolean {
-  try {
-    const entry = JSON.parse(raw) as { processImagePath?: unknown; processID?: unknown };
-    const path = entry.processImagePath;
-    if (typeof path !== "string" || path.slice(path.lastIndexOf("/") + 1) !== processName)
-      return false;
-    return processId === null || entry.processID === processId;
-  } catch {
-    return false;
-  }
+export function logLineTimestampUs(line: LogLine): number {
+  return parseLogMeta(line.raw)?.timestampUs ?? line.at * 1_000;
+}
+
+function matchesProcess(
+  meta: ParsedLogMeta | null,
+  processName: string,
+  processId: number | null,
+): boolean {
+  if (!meta?.processImagePath) return false;
+  const path = meta.processImagePath;
+  if (path.slice(path.lastIndexOf("/") + 1) !== processName) return false;
+  return processId === null || meta.processId === processId;
 }
 
 function spawnDeviceLogStream(udid: string): ChildProcess {
@@ -73,6 +151,14 @@ export class DeviceLogBuffer {
   private head = 0;
   private bytes = 0;
   private seq = 0;
+  private readonly observed = new TimestampBuckets();
+  private readonly evicted = new TimestampBuckets();
+  private earliestSeenUs: number | null = null;
+  private firstStartedAtUs: number | null = null;
+  private stoppedRanges: { startUs: number; endUs: number | null }[] = [];
+  private stoppedDroppedCount = 0;
+  private expiredStoppedMinUs: number | null = null;
+  private expiredStoppedMaxUs: number | null = null;
   private stopped = false;
   private readonly batchListeners = new Set<(lines: readonly LogLine[]) => void>();
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -122,6 +208,7 @@ export class DeviceLogBuffer {
 
   stop(): void {
     this.stopped = true;
+    if (this.firstStartedAtUs !== null) this.markStopped();
     this.clearIdle();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -156,6 +243,7 @@ export class DeviceLogBuffer {
 
   tailBefore({
     at,
+    atUs,
     count,
     processName,
     processId = null,
@@ -163,22 +251,75 @@ export class DeviceLogBuffer {
     maxGapMs,
   }: {
     at: number;
+    atUs?: number;
     count: number;
     processName: string;
     processId?: number | null;
     maxBytes?: number;
     maxGapMs?: number;
   }): { lines: LogLine[]; reason: "app-windowed" | "buffer-rolled-past" | "no-app-lines" } {
+    const cutoffUs = atUs ?? at * 1_000;
+    const maxGapUs = maxGapMs === undefined ? undefined : maxGapMs * 1_000;
+    const matches: { line: LogLine; lineAtUs: number }[] = [];
+    let newestRetainedBeforeUs: number | null = null;
+    let oldestRetainedBeforeUs: number | null = null;
+    for (let i = this.head; i < this.lines.length; i += 1) {
+      const line = this.lines[i]!;
+      const meta = parseLogMeta(line.raw);
+      const lineAtUs = meta?.timestampUs ?? line.at * 1_000;
+      if (lineAtUs > cutoffUs) continue;
+      if (newestRetainedBeforeUs === null || lineAtUs > newestRetainedBeforeUs) {
+        newestRetainedBeforeUs = lineAtUs;
+      }
+      if (oldestRetainedBeforeUs === null || lineAtUs < oldestRetainedBeforeUs) {
+        oldestRetainedBeforeUs = lineAtUs;
+      }
+      if (matchesProcess(meta, processName, processId)) {
+        matches.push({ line, lineAtUs });
+      }
+    }
+
+    const observedBeforeUs = this.observed.newestAtOrBefore(cutoffUs);
+    const newestBeforeUs =
+      newestRetainedBeforeUs === null
+        ? observedBeforeUs
+        : observedBeforeUs === null
+          ? newestRetainedBeforeUs
+          : Math.max(newestRetainedBeforeUs, observedBeforeUs);
+    if (newestBeforeUs === null) return { lines: [], reason: "buffer-rolled-past" };
+    // The ring can hold lines from after the gap, so measure it from the newest observation before `cutoffUs`.
+    if (maxGapUs !== undefined && newestBeforeUs < cutoffUs - maxGapUs) {
+      return { lines: [], reason: "buffer-rolled-past" };
+    }
+    if (this.hasStoppedBetween(newestBeforeUs, cutoffUs)) {
+      return { lines: [], reason: "buffer-rolled-past" };
+    }
+    if (matches.length === 0) {
+      const windowStartUs = maxGapUs === undefined ? Number.NEGATIVE_INFINITY : cutoffUs - maxGapUs;
+      const earliestUs =
+        this.earliestSeenUs === null
+          ? oldestRetainedBeforeUs
+          : oldestRetainedBeforeUs === null
+            ? this.earliestSeenUs
+            : Math.min(this.earliestSeenUs, oldestRetainedBeforeUs);
+      const startedAfterWindow =
+        maxGapUs !== undefined &&
+        (this.firstStartedAtUs === null ||
+          this.firstStartedAtUs > windowStartUs ||
+          earliestUs === null ||
+          earliestUs > windowStartUs);
+      const windowLost =
+        startedAfterWindow ||
+        this.evicted.hasInRange(windowStartUs, cutoffUs) ||
+        (maxGapUs !== undefined && this.hasStoppedBetween(windowStartUs, cutoffUs));
+      return { lines: [], reason: windowLost ? "buffer-rolled-past" : "no-app-lines" };
+    }
+
+    matches.sort((a, b) => a.lineAtUs - b.lineAtUs || a.line.seq - b.line.seq);
     const kept: LogLine[] = [];
     let bytes = 0;
-    let sawAppLine = false;
-    let newestBefore: LogLine | undefined;
-    for (let i = this.lines.length - 1; i >= this.head && kept.length < count; i -= 1) {
-      const line = this.lines[i]!;
-      if (line.at > at) continue;
-      newestBefore ??= line;
-      if (!emittedBy(line.raw, processName, processId)) continue;
-      sawAppLine = true;
+    for (let i = matches.length - 1; i >= 0 && kept.length < count; i -= 1) {
+      const { line } = matches[i]!;
       const size = Buffer.byteLength(line.raw);
       if (maxBytes === undefined || bytes + size <= maxBytes) {
         kept.push(line);
@@ -191,12 +332,6 @@ export class DeviceLogBuffer {
       kept.push({ ...line, raw: fitted });
       break;
     }
-    if (!newestBefore) return { lines: [], reason: "buffer-rolled-past" };
-    // The ring can hold lines from after the gap, so measure it from the newest line before `at`.
-    if (maxGapMs !== undefined && newestBefore.at < at - maxGapMs) {
-      return { lines: [], reason: "buffer-rolled-past" };
-    }
-    if (!sawAppLine) return { lines: [], reason: "no-app-lines" };
     return { lines: kept.reverse(), reason: "app-windowed" };
   }
 
@@ -235,6 +370,9 @@ export class DeviceLogBuffer {
       return;
     }
     this.child = child;
+    const nowUs = this.deps.now() * 1_000;
+    if (this.firstStartedAtUs === null) this.firstStartedAtUs = nowUs;
+    this.closeStoppedRange(nowUs);
     this.decoder = new StringDecoder("utf8");
     this.partial = "";
     this.dropping = false;
@@ -258,6 +396,7 @@ export class DeviceLogBuffer {
 
   private onChildGone(): void {
     this.child = null;
+    this.markStopped();
     this.consecutiveFailures += 1;
     this.scheduleRestart();
   }
@@ -286,7 +425,20 @@ export class DeviceLogBuffer {
         this.dropping = false;
         continue;
       }
-      if (raw && (this.scope === "all" || isUserAppLog(raw))) batch.push(this.append(raw));
+      if (raw) {
+        if (this.scope === "all") {
+          batch.push(this.append(raw));
+        } else {
+          const meta = parseLogMeta(raw);
+          let arrivedAt: number | undefined;
+          if (meta) {
+            const seenUs = meta.timestampUs ?? (arrivedAt = this.deps.now()) * 1_000;
+            this.observed.record(seenUs, String(this.intervalFor(seenUs)));
+            this.recordEarliestSeen(seenUs);
+          }
+          if (isUserAppMeta(meta)) batch.push(this.append(raw, arrivedAt));
+        }
+      }
     }
     if (this.partial.length > LINE_BUFFER_LIMIT) {
       this.partial = "";
@@ -300,18 +452,78 @@ export class DeviceLogBuffer {
     }
   }
 
-  private append(raw: string): LogLine {
-    const line: LogLine = { seq: ++this.seq, at: this.deps.now(), raw };
+  private append(raw: string, at = this.deps.now()): LogLine {
+    const line: LogLine = { seq: ++this.seq, at, raw };
     this.lines.push(line);
     this.bytes += Buffer.byteLength(raw);
     this.evictOverflow();
     return line;
   }
 
+  private recordEarliestSeen(us: number): void {
+    if (this.earliestSeenUs === null || us < this.earliestSeenUs) {
+      this.earliestSeenUs = us;
+    }
+  }
+
+  private intervalFor(us: number): number {
+    let interval = this.stoppedDroppedCount;
+    for (let i = 0; i < this.stoppedRanges.length; i += 1) {
+      const range = this.stoppedRanges[i]!;
+      if (range.endUs !== null && us >= range.endUs) interval = this.stoppedDroppedCount + i + 1;
+      else break;
+    }
+    return interval;
+  }
+
+  private markStopped(): void {
+    const last = this.stoppedRanges[this.stoppedRanges.length - 1];
+    if (last && last.endUs === null) return;
+    this.stoppedRanges.push({ startUs: this.deps.now() * 1_000, endUs: null });
+    while (this.stoppedRanges.length > MAX_STOPPED_RANGES) {
+      const dropped = this.stoppedRanges.shift()!;
+      this.stoppedDroppedCount += 1;
+      if (this.expiredStoppedMinUs === null || dropped.startUs < this.expiredStoppedMinUs) {
+        this.expiredStoppedMinUs = dropped.startUs;
+      }
+      const droppedEndUs = dropped.endUs ?? dropped.startUs;
+      if (this.expiredStoppedMaxUs === null || droppedEndUs > this.expiredStoppedMaxUs) {
+        this.expiredStoppedMaxUs = droppedEndUs;
+      }
+    }
+  }
+
+  private closeStoppedRange(atUs: number): void {
+    const last = this.stoppedRanges[this.stoppedRanges.length - 1];
+    if (last && last.endUs === null) last.endUs = atUs;
+  }
+
+  private hasStoppedBetween(fromUs: number, toUs: number): boolean {
+    if (
+      this.expiredStoppedMinUs !== null &&
+      this.expiredStoppedMinUs < toUs &&
+      this.expiredStoppedMaxUs! > fromUs
+    ) {
+      return true;
+    }
+    for (let i = this.stoppedRanges.length - 1; i >= 0; i -= 1) {
+      const range = this.stoppedRanges[i]!;
+      if (range.startUs < toUs && (range.endUs === null || range.endUs > fromUs)) return true;
+    }
+    return false;
+  }
+
   private evictOverflow(): void {
     while (this.bytes > this.deps.maxBytes && this.lines.length - this.head > 1) {
-      this.bytes -= Buffer.byteLength(this.lines[this.head]!.raw);
+      const dropped = this.lines[this.head]!;
+      this.bytes -= Buffer.byteLength(dropped.raw);
       this.head += 1;
+      const droppedAtUs = logLineTimestampUs(dropped);
+      this.evicted.record(droppedAtUs);
+      if (this.scope === "all") {
+        this.observed.record(droppedAtUs, String(this.intervalFor(droppedAtUs)));
+      }
+      this.recordEarliestSeen(droppedAtUs);
     }
     if (this.head > 0 && (this.head > 2048 || this.head * 2 >= this.lines.length)) {
       this.lines = this.lines.slice(this.head);

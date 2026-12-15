@@ -1,3 +1,5 @@
+import { parseLogTimestamp } from "../../log-timestamp";
+
 export type DeviceLogLevel = "debug" | "info" | "default" | "error" | "fault";
 
 export const DEVICE_LOG_LEVELS: DeviceLogLevel[] = ["debug", "info", "default", "error", "fault"];
@@ -78,16 +80,6 @@ export function deviceLogMatches(line: DeviceLogFields, query: string): boolean 
     line.message.toLowerCase().includes(needle) ||
     (line.pid !== null && String(line.pid).includes(needle))
   );
-}
-
-function parseLogTimestamp(timestamp: string): number | null {
-  if (!timestamp) return null;
-  const trimmed = timestamp
-    .replace(" ", "T")
-    .replace(/(\.\d{3})\d+/, "$1")
-    .replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
-  const ms = Date.parse(trimmed);
-  return Number.isNaN(ms) ? null : ms;
 }
 
 export function formatLogClock(timestamp: string): string {

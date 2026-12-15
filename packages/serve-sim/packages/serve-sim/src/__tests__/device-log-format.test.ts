@@ -5,6 +5,7 @@ import {
   formatLogLine,
   parseDeviceLogEntry,
 } from "../client/utils/device-log-format";
+import { parseLogTimestamp, parseLogTimestampUs } from "../log-timestamp";
 
 const sample = {
   timestamp: "2026-08-28 12:54:11.123456-0700",
@@ -98,6 +99,22 @@ describe("log time", () => {
   test("returns empty when the timestamp will not parse", () => {
     expect(formatLogClock("")).toBe("");
     expect(formatLogClock("not a date")).toBe("");
+  });
+
+  test("preserves sub-millisecond precision for cutoffs and ordering while flooring ms", () => {
+    const ordered = [
+      "2026-12-10 14:30:23.319001-0800",
+      "2026-12-10 14:30:23.319700-0800",
+      "2026-12-10 14:30:23.3198 -0800",
+      "2026-12-10 14:30:23.319999-0800",
+    ].map((ts) => parseLogTimestampUs(ts));
+    expect(ordered.every((v) => v !== null)).toBe(true);
+    expect(ordered[0]!).toBeLessThan(ordered[1]!);
+    expect(ordered[1]!).toBeLessThan(ordered[2]!);
+    expect(ordered[2]!).toBeLessThan(ordered[3]!);
+    expect(parseLogTimestamp("2026-12-10 14:30:23.3198 -0800")).toBe(
+      Date.parse("2026-12-10 14:30:23.319 -0800"),
+    );
   });
 });
 

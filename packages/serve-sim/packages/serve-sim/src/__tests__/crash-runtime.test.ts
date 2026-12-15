@@ -1331,6 +1331,520 @@ describe("createCrashRuntime log tail", () => {
     expect(runtime.listFor(UDID_A)[0]?.logTailSource).toBe("none");
     runtime.stop();
   });
+
+  const oslogTs = (ms: number): string =>
+    `${new Date(ms - 8 * 3_600_000).toISOString().slice(0, -1).replace("T", " ")}000-0800`;
+
+  const containerAppLine = (
+    message: string,
+    {
+      udid = UDID_A,
+      processID = 4242,
+      timestamp,
+      subsystem,
+    }: { udid?: string; processID?: number; timestamp?: string; subsystem?: string } = {},
+  ): string =>
+    JSON.stringify({
+      processImagePath: `${bundleRoot(udid)}/Demo`,
+      processID,
+      ...(timestamp ? { timestamp } : {}),
+      ...(subsystem ? { subsystem } : {}),
+      eventMessage: message,
+    });
+
+  function makeScopedCache(maxBytes = 1 << 20, initialClock = 0) {
+    let ringClock = initialClock;
+    let lastSpawned: FakeLogChild | undefined;
+    const cache = createLogBufferCache({
+      spawnLogStream: () => {
+        lastSpawned = new FakeLogChild();
+        return lastSpawned as unknown as ChildProcess;
+      },
+      maxBytes,
+      restartDelayMs: 1000,
+      now: () => ringClock,
+    });
+    return {
+      cache,
+      setClock: (ms: number) => {
+        ringClock = ms;
+      },
+      open: (scope: "all" | "user-apps", udid = UDID_A) => {
+        const before = lastSpawned;
+        const buffer = cache.ensure(udid, scope);
+        return { buffer, child: lastSpawned !== before ? lastSpawned! : before! };
+      },
+    };
+  }
+
+  test("preserves pre-crash app lines from user-apps when system daemon chatter evicts the all ring", async () => {
+    const probeAt = "2026-12-10 14:30:23.3198 -0800";
+    const probeMs = Date.parse(probeAt);
+    const { cache, open, setClock } = makeScopedCache(
+      4096,
+      Date.parse("2026-12-10 14:30:22.482 -0800"),
+    );
+    const all = open("all");
+    const apps = open("user-apps");
+
+    const nslog = containerAppLine("DEMO_CRASH_MARKER_NSLOG", {
+      timestamp: "2026-12-10 14:30:22.482217-0800",
+    });
+    const oslog = containerAppLine("DEMO_CRASH_MARKER_OSLOG", {
+      timestamp: "2026-12-10 14:30:22.483434-0800",
+    });
+    for (const child of [all.child, apps.child]) child.emitLines(nslog + "\n" + oslog + "\n");
+
+    // Flood with > 4096 bytes of system daemon logs before and after captureTime so `all` evicts
+    // the Demo lines while still holding newer system lines before captureTime.
+    for (let i = 0; i < 24; i++) {
+      const preCrash = i < 18;
+      const eventMs = preCrash ? probeMs - 600 + i * 30 : probeMs + 80 + (i - 18) * 10;
+      setClock(eventMs);
+      const line = JSON.stringify({
+        timestamp: oslogTs(eventMs),
+        processImagePath: "/RuntimeRoot/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        processID: 1136,
+        eventMessage: `SpringBoard noise ${i} ${"z".repeat(180)}`,
+      });
+      for (const child of [all.child, apps.child]) child.emitLines(line + "\n");
+    }
+
+    expect(
+      all.buffer.tailBefore({
+        at: probeMs,
+        count: 60,
+        processName: "Demo",
+        processId: 4242,
+        maxGapMs: 10_000,
+      }),
+    ).toEqual({ lines: [], reason: "buffer-rolled-past" });
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: probeAt, pid: 4242 }));
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(runtime.getFor(UDID_A, record.id)!.occurrences[0]!.logTail).toEqual([nslog, oslog]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("reads pre-crash lines when only the user-apps ring was warmed", async () => {
+    const probeAt = "2026-12-10 14:30:23.3198 -0800";
+    const { cache, open, setClock } = makeScopedCache(
+      1 << 20,
+      Date.parse("2026-12-10 14:30:22.482 -0800"),
+    );
+    const { child } = open("user-apps");
+
+    const nslog = containerAppLine("DEMO_CRASH_MARKER_NSLOG", {
+      timestamp: "2026-12-10 14:30:22.482217-0800",
+    });
+    const oslog = containerAppLine("DEMO_CRASH_MARKER_OSLOG", {
+      timestamp: "2026-12-10 14:30:22.483434-0800",
+    });
+    child.emitLines(nslog + "\n" + oslog + "\n");
+    setClock(Date.parse("2026-12-10 14:30:23.100 -0800"));
+    child.emitLines(
+      daemonLine("system chatter").replace("{", '{"timestamp":"2026-12-10 14:30:23.100000-0800",') +
+        "\n",
+    );
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: probeAt, pid: 4242 }));
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([nslog, oslog]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("keeps pre-crash NDJSON lines whose stdout chunk arrived after captureTime", async () => {
+    const probeAt = "2026-12-10 14:30:23.3198 -0800";
+    const probeMs = Date.parse(probeAt);
+    const nslog = containerAppLine("DEMO_CRASH_MARKER_NSLOG", {
+      timestamp: "2026-12-10 14:30:22.482217-0800",
+    });
+    const oslog = containerAppLine("DEMO_CRASH_MARKER_OSLOG", {
+      timestamp: "2026-12-10 14:30:22.483434-0800",
+    });
+    const cache = warmRing([
+      { at: probeMs - 500, raw: daemonLine("pre-crash daemon") },
+      { at: probeMs + 500, raw: nslog },
+      { at: probeMs + 500, raw: oslog },
+    ]);
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: probeAt, pid: 4242 }));
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([nslog, oslog]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("falls back to the all ring when user-apps missed the crash window", async () => {
+    const probeAt = "2026-12-10 14:30:23.3198 -0800";
+    const probeMs = Date.parse(probeAt);
+    const { cache, open, setClock } = makeScopedCache(1 << 20, probeMs - 800);
+    const all = open("all");
+    const apps = open("user-apps");
+
+    const marker = containerAppLine("DEMO_CRASH_MARKER_NSLOG", {
+      timestamp: "2026-12-10 14:30:22.482217-0800",
+    });
+    all.child.emitLines(marker + "\n");
+
+    setClock(probeMs + 9_000);
+    apps.child.emitLines(
+      containerAppLine("LATER_APP_LINE", { timestamp: "2026-12-10 14:30:32.319800-0800" }) + "\n",
+    );
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: probeAt, pid: 4242 }));
+
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([marker]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("prefers a newer all tail over a stale or stopped user-apps tail", async () => {
+    const { cache, open, setClock } = makeScopedCache(1 << 20, crashMs - 6_000);
+    const all1 = open("all", UDID_A);
+    const apps1 = open("user-apps", UDID_A);
+    const startup1 = containerAppLine("startup", { timestamp: oslogTs(crashMs - 6_000) });
+    const abort1 = containerAppLine("abort", { timestamp: oslogTs(crashMs - 50) });
+    all1.buffer.subscribeBatch(() => {});
+    apps1.buffer.subscribeBatch(() => {});
+    all1.child.emitLines(startup1 + "\n");
+    apps1.child.emitLines(startup1 + "\n");
+    setClock(crashMs - 5_500);
+    apps1.buffer.stop();
+    setClock(crashMs - 50);
+    all1.child.emitLines(abort1 + "\n");
+
+    // Also when user-apps stays active via daemon ticks but lacks the newer -50ms app line.
+    const all2 = open("all", UDID_B);
+    const apps2 = open("user-apps", UDID_B);
+    const startup2 = containerAppLine("startup", {
+      udid: UDID_B,
+      timestamp: oslogTs(crashMs - 6_000),
+    });
+    const abort2 = containerAppLine("abort", {
+      udid: UDID_B,
+      timestamp: oslogTs(crashMs - 50),
+    });
+    all2.buffer.subscribeBatch(() => {});
+    apps2.buffer.subscribeBatch(() => {});
+    setClock(crashMs - 6_000);
+    all2.child.emitLines(startup2 + "\n");
+    apps2.child.emitLines(startup2 + "\n");
+    setClock(crashMs - 50);
+    all2.child.emitLines(abort2 + "\n");
+    apps2.child.emitLines(daemonLine("tick") + "\n");
+
+    const runtime = createCrashRuntime({
+      reportsDir: "/reports",
+      ensureDir: () => {},
+      watchDir: (_dir, listener) => {
+        emit = listener;
+        return { close: () => {} };
+      },
+      readReport: async (path) => files.get(path.replace("/reports/", "")) ?? "",
+      readDir: async () => [],
+      statFile: async () => ({ mtimeMs: 0, ino: 1 }),
+      now: () => clock,
+      onError: (message) => errors.push(message),
+      logBuffers: cache,
+    });
+    await runtime.start();
+    files.set("A-1.ips", ips({ udid: UDID_A, capturedAt: CRASH_AT, pid: 4242, symbol: "A()" }));
+    files.set("B-1.ips", ips({ udid: UDID_B, capturedAt: CRASH_AT, pid: 4242, symbol: "B()" }));
+    emit("rename", "A-1.ips");
+    emit("rename", "B-1.ips");
+    await flush();
+
+    expect(runtime.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([startup1, abort1]);
+    expect(runtime.listFor(UDID_B)[0]!.occurrences[0]!.logTail).toEqual([startup2, abort2]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("prefers a fuller all tail when user-apps started late with the same latest timestamp", async () => {
+    const { cache, open, setClock } = makeScopedCache(1 << 20, crashMs - 500);
+    const all = open("all");
+    const errorLine = containerAppLine("error", { timestamp: oslogTs(crashMs - 500) });
+    all.child.emitLines(errorLine + "\n");
+
+    const apps = open("user-apps");
+    setClock(crashMs - 50);
+    const exitLine = containerAppLine("exit", { timestamp: oslogTs(crashMs - 50) });
+    all.child.emitLines(exitLine + "\n");
+    apps.child.emitLines(exitLine + "\n");
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    expect(runtime.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([errorLine, exitLine]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("falls back to all when user-apps returns an empty app-windowed tail", async () => {
+    const { cache, open, setClock } = makeScopedCache(1 << 20, crashMs - 50);
+    const all = open("all");
+    const apps = open("user-apps");
+    setClock(crashMs - 50);
+    const usable = containerAppLine("usable", { timestamp: oslogTs(crashMs - 50) });
+    const oversizedMeta = containerAppLine("dropped", {
+      timestamp: oslogTs(crashMs - 50),
+      subsystem: "s".repeat(70 * 1024),
+    });
+    all.child.emitLines(usable + "\n");
+    apps.child.emitLines(oversizedMeta + "\n");
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    expect(runtime.listFor(UDID_A)[0]!.logTailSource).toBe("app-windowed");
+    expect(runtime.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([usable]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("preserves sub-millisecond crash cutoffs and cross-scope event ordering", async () => {
+    const probeAt = "2026-12-10 14:30:23.3198 -0800";
+    const { cache, open, setClock } = makeScopedCache(
+      1 << 20,
+      Date.parse("2026-12-10 14:30:23.319 -0800"),
+    );
+    const all = open("all");
+    const apps = open("user-apps");
+
+    const preCrashApps = containerAppLine("older-apps", {
+      timestamp: "2026-12-10 14:30:23.319001-0800",
+    });
+    const preCrashAll = containerAppLine("newer-all", {
+      timestamp: "2026-12-10 14:30:23.319700-0800",
+    });
+    const postCrash = containerAppLine("post-crash", {
+      timestamp: "2026-12-10 14:30:23.319999-0800",
+    });
+    setClock(Date.parse("2026-12-10 14:30:23.320 -0800"));
+    apps.child.emitLines(preCrashApps + "\n" + postCrash + "\n");
+    all.child.emitLines(preCrashAll + "\n" + postCrash + "\n");
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: probeAt, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([preCrashAll]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("reports buffer-rolled-past when user-apps started mid-window and all evicted the marker", async () => {
+    const { cache, open, setClock } = makeScopedCache(4096, crashMs - 2_000);
+    const all = open("all");
+    all.child.emitLines(
+      containerAppLine("lost-marker", { timestamp: oslogTs(crashMs - 2_000) }) + "\n",
+    );
+
+    setClock(crashMs - 1_000);
+    const apps = open("user-apps");
+    apps.child.emitLines(
+      daemonLine("tick").replace("{", `{"timestamp":${JSON.stringify(oslogTs(crashMs - 1_000))},`) +
+        "\n",
+    );
+    for (let i = 0; i < 24; i += 1) {
+      const t = crashMs - 900 + i * 35;
+      setClock(t);
+      const noise = JSON.stringify({
+        timestamp: oslogTs(t),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: `noise ${i} ${"z".repeat(200)}`,
+      });
+      all.child.emitLines(noise + "\n");
+      apps.child.emitLines(noise + "\n");
+    }
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("buffer-rolled-past");
+    expect(record.occurrences[0]!.logTail).toEqual([]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("ignores a delayed pre-window timestamp when user-apps started after the evicted marker", async () => {
+    const { cache, open, setClock } = makeScopedCache(4096, crashMs - 15_000);
+    const all = open("all");
+    all.child.emitLines(
+      daemonLine("start").replace(
+        "{",
+        `{"timestamp":${JSON.stringify(oslogTs(crashMs - 15_000))},`,
+      ) + "\n",
+    );
+    setClock(crashMs - 9_950);
+    all.child.emitLines(
+      containerAppLine("lost-marker", { timestamp: oslogTs(crashMs - 9_950) }) + "\n",
+    );
+
+    setClock(crashMs - 9_900);
+    const apps = open("user-apps");
+    setClock(crashMs - 9_800);
+    apps.child.emitLines(
+      daemonLine("delayed").replace(
+        "{",
+        `{"timestamp":${JSON.stringify(oslogTs(crashMs - 10_100))},`,
+      ) + "\n",
+    );
+    for (let i = 0; i < 24; i += 1) {
+      const t = crashMs - 900 + i * 35;
+      setClock(t);
+      const noise = JSON.stringify({
+        timestamp: oslogTs(t),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: `noise ${i} ${"z".repeat(200)}`,
+      });
+      all.child.emitLines(noise + "\n");
+      apps.child.emitLines(noise + "\n");
+    }
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("buffer-rolled-past");
+    expect(record.occurrences[0]!.logTail).toEqual([]);
+    runtime.stop();
+    cache.stopAll();
+  });
+
+  test("skips ineligible user-apps silence when the crashed binary is outside an app container", async () => {
+    const nonContainerPath = `/Users/USER/Library/Developer/CoreSimulator/Devices/${UDID_A}/data/tmp/Demo.app/Demo`;
+    const nonContainerIps = ips({ capturedAt: CRASH_AT, pid: 4242 }).replaceAll(
+      `${bundleRoot(UDID_A)}/Demo`,
+      nonContainerPath,
+    );
+    const appMsg = JSON.stringify({
+      processImagePath: nonContainerPath,
+      processID: 4242,
+      timestamp: oslogTs(crashMs - 200),
+      eventMessage: "tmp-marker",
+    });
+
+    const appsOnly = makeScopedCache(1 << 20, crashMs - 15_000);
+    const onlyApps = appsOnly.open("user-apps");
+    onlyApps.child.emitLines(daemonLine("early") + "\n");
+    appsOnly.setClock(crashMs - 200);
+    onlyApps.child.emitLines(appMsg + "\n");
+    appsOnly.setClock(crashMs);
+    onlyApps.child.emitLines(daemonLine("crash") + "\n");
+
+    const runtimeAppsOnly = runtimeWithRing(appsOnly.cache);
+    await runtimeAppsOnly.start();
+    files.set("Demo-1.ips", nonContainerIps);
+    emit("rename", "Demo-1.ips");
+    await flush();
+    expect(runtimeAppsOnly.listFor(UDID_A)[0]!.logTailSource).toBe("none");
+    expect(runtimeAppsOnly.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([]);
+    runtimeAppsOnly.stop();
+    appsOnly.cache.stopAll();
+
+    const withAll = makeScopedCache(1 << 20, crashMs - 15_000);
+    const bothApps = withAll.open("user-apps");
+    const bothAll = withAll.open("all");
+    bothApps.child.emitLines(daemonLine("early") + "\n");
+    withAll.setClock(crashMs - 200);
+    bothApps.child.emitLines(appMsg + "\n");
+    bothAll.child.emitLines(appMsg + "\n");
+
+    const runtimeWithAll = runtimeWithRing(withAll.cache);
+    await runtimeWithAll.start();
+    emit("rename", "Demo-1.ips");
+    await flush();
+    expect(runtimeWithAll.listFor(UDID_A)[0]!.logTailSource).toBe("app-windowed");
+    expect(runtimeWithAll.listFor(UDID_A)[0]!.occurrences[0]!.logTail).toEqual([appMsg]);
+    runtimeWithAll.stop();
+    withAll.cache.stopAll();
+  });
+
+  test("preserves retained delayed app marker in all scope when newer daemon line is evicted", async () => {
+    const { cache, open, setClock } = makeScopedCache(560, crashMs - 9_900);
+    const all = open("all");
+    all.child.emitLines(
+      JSON.stringify({
+        timestamp: oslogTs(crashMs - 9_900),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: "x".repeat(180),
+      }) + "\n",
+    );
+    setClock(crashMs - 9_800);
+    const delayedMarker = containerAppLine("delayed-ok", {
+      timestamp: oslogTs(crashMs - 10_100),
+    });
+    all.child.emitLines(delayedMarker + "\n");
+    setClock(crashMs + 1_000);
+    all.child.emitLines(
+      JSON.stringify({
+        timestamp: oslogTs(crashMs + 1_000),
+        processImagePath: "/usr/libexec/SpringBoard",
+        eventMessage: "y".repeat(180),
+      }) + "\n",
+    );
+
+    const runtime = runtimeWithRing(cache);
+    await runtime.start();
+    files.set("Demo-1.ips", ips({ capturedAt: CRASH_AT, pid: 4242 }));
+    emit("rename", "Demo-1.ips");
+    await flush();
+
+    const record = runtime.listFor(UDID_A)[0]!;
+    expect(record.logTailSource).toBe("app-windowed");
+    expect(record.occurrences[0]!.logTail).toEqual([delayedMarker]);
+    runtime.stop();
+    cache.stopAll();
+  });
 });
 
 test("a report read from a stopped generation cannot enter the replacement store", async () => {
