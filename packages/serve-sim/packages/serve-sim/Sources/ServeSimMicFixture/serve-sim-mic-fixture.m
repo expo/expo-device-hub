@@ -36,6 +36,9 @@
 //                        [startNs=<ns> stopNs=<ns>]
 //                        (an unknown mode gives status=unknown-mode and no start line)
 //   MICFIX health present=<0|1> flags=0x<hex> pid=<pid> when=<after-setup|after-recording>
+//   MICFIX input  <mode> pid=<pid> frames=<N> afterMs=<ms>
+//                        (remoteio, vpio and queue only: written during the recording,
+//                        when the app has its first frames)
 //   MICFIX done   <mode> pid=<pid>
 //
 // The permission, session, setup, event, io and engine lines are diagnostics.
@@ -480,13 +483,32 @@ static Sink *SinkCreate(double rate, double seconds, BOOL forRender) {
 }
 
 // Only the one audio thread writes `used`. The recording thread reads it
-// after the audio has stopped.
+// during the recording (SleepAndReportInput) and after the audio has stopped.
 static void SinkAppend(Sink *s, const float *src, size_t n) {
   size_t used = atomic_load_explicit(&s->used, memory_order_relaxed);
   if (src == NULL || n == 0 || used >= s->cap) return;
   if (n > s->cap - used) n = s->cap - used;
   memcpy(s->data + used, src, n * sizeof(float));
   atomic_store_explicit(&s->used, used + n, memory_order_release);
+}
+
+// Sleeps until `seconds` after `startNs`. When the audio thread has stored its
+// first frames, it writes one `input` line. A test that changes the feed
+// during a recording waits for this line: after it, the recording reads the
+// feed. A started unit does not show this, because its first callback can
+// come later.
+static void SleepAndReportInput(NSString *mode, Sink *s, uint64_t startNs, double seconds) {
+  uint64_t endNs = startNs + (uint64_t)(seconds * 1e9);
+  while (atomic_load_explicit(&s->used, memory_order_acquire) == 0 && NowNs() < endNs) {
+    usleep(2000);
+  }
+  size_t used = atomic_load_explicit(&s->used, memory_order_acquire);
+  if (used > 0) {
+    Report(@"input\t%@\tpid=%d\tframes=%zu\tafterMs=%.1f", mode, getpid(), used,
+           (double)(NowNs() - startNs) / 1e6);
+  }
+  uint64_t nowNs = NowNs();
+  if (nowNs < endNs) [NSThread sleepForTimeInterval:(double)(endNs - nowNs) / 1e9];
 }
 
 static BOOL WriteFloats(NSString *path, const float *data, size_t n, double rate, NSError **err) {
@@ -605,7 +627,7 @@ static BOOL RunIOUnit(NSString *mode, AudioComponent comp, Sink *s, double rate,
   CHECK("init", AudioUnitInitialize(s->unit));
   CHECK("start", AudioOutputUnitStart(s->unit));
   *startNs = NowNs();
-  [NSThread sleepForTimeInterval:seconds];
+  SleepAndReportInput(mode, s, *startNs, seconds);
   *stopNs = NowNs();
   AudioOutputUnitStop(s->unit);
   return YES;
@@ -683,7 +705,7 @@ static BOOL RunQueue(NSString *mode, AudioQueueRef *q, Sink *s, double rate, dou
   }
   CHECK("start", AudioQueueStart(*q, NULL));
   *startNs = NowNs();
-  [NSThread sleepForTimeInterval:seconds];
+  SleepAndReportInput(mode, s, *startNs, seconds);
   *stopNs = NowNs();
   atomic_store_explicit(&s->stopping, true, memory_order_release);
   AudioQueueStop(*q, true);
