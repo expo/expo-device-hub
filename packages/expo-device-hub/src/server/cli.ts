@@ -154,7 +154,6 @@ async function main(): Promise<void> {
     if (server.listening) fail(String(error));
   });
 
-  const MIC_WS_ROUTE = "/vendor/serve-emu/ws/microphone";
   // Match standalone serve-emu's 512 KiB ceiling so mic-ws.ts closes >256 KiB frames with 1009
   // without buffering ws's 100 MiB default payload limit.
   const MIC_WS_MAX_PAYLOAD_BYTES = 512 * 1024;
@@ -165,7 +164,9 @@ async function main(): Promise<void> {
     const normalizedRoute = route.startsWith("/") ? route : `/${route}`;
     const wss = new WebSocketServer({
       noServer: true,
-      ...(normalizedRoute === MIC_WS_ROUTE ? { maxPayload: MIC_WS_MAX_PAYLOAD_BYTES } : {}),
+      ...(normalizedRoute.endsWith("/ws/microphone")
+        ? { maxPayload: MIC_WS_MAX_PAYLOAD_BYTES }
+        : {}),
     });
     wss.on("connection", (socket, request) =>
       wsHandler(socket, toUpgradeRequest(request, normalizedRoute), wss),
@@ -194,7 +195,9 @@ async function main(): Promise<void> {
       server.close();
       // Notify live microphone sockets with `mic-stopped: shutdown` synchronously before the
       // generic close loop terminates remaining sockets.
-      void hubServer.disposeAndroidMicrophones().catch(() => {});
+      try {
+        void hubServer.disposeAndroidMicrophones?.().catch(() => {});
+      } catch {}
       for (const wss of webSocketRoutes.values()) {
         for (const client of wss.clients) client.close(1001, "Server stopping");
       }

@@ -12,6 +12,9 @@ export default async () => null;
 export const staticFileHeaders = {};
 export const webSocketHandlers = {};
 export const startAndroidScreenRecording = async () => ({ started: false, reason: 'stub' });
+export const disposeAndroidMicrophones = async () => {
+  console.log('microphones disposed');
+};
 export const shutdownAndroid = async () => {
   if (process.env.STUB_ANDROID === 'reject') throw new Error('Android failed on purpose');
   console.log('Android stopped');
@@ -88,8 +91,12 @@ describe("Hub CLI shutdown", () => {
     const result = await interruptWhenReady({});
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("microphones disposed");
     expect(result.stdout).toContain("Android stopped");
     expect(result.stdout).toContain("serve-sim stopped");
+    expect(result.stdout.indexOf("microphones disposed")).toBeLessThan(
+      result.stdout.indexOf("Android stopped"),
+    );
   }, 15_000);
 
   test("logs a failed serve-sim release and still exits 0", async () => {

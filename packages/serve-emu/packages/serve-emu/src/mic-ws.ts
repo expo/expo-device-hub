@@ -316,6 +316,7 @@ export function attachMicSocket(
     }
     try {
       const frame = decodeMicPcmFrame(data);
+      // Defensive fallback: every source change or disposal already ends the socket via `onEnd`.
       if (!injector.pushStreamPcm(streamId, frame.pcm, frame.sampleRate)) {
         ended = true;
         sendMicMessage(socket, { type: "mic-stopped", reason: "stopped" });

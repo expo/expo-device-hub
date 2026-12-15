@@ -762,6 +762,21 @@ describe("router.attachMicrophoneWebSocket", () => {
         type: "mic-status",
         microphone: { serial: SERIAL, source: { kind: "stream", label: "boot2" } },
       });
+
+      // Direct online boot change with NO intervening /api/devices or verifyBoot: syncBoot on
+      // attach must dispose the stale boot2 socket without cancelling the new boot3 socket.
+      bootId = "pid_250.ini:2500:8554";
+      const directReboot = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(directReboot.socket, {
+        request: upgrade("?label=boot3"),
+      });
+      expect(rebooted.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+      expect(rebooted.closed).toEqual({ code: 1001, reason: "shutdown" });
+      expect(directReboot.closed).toBeNull();
+      expect(directReboot.sent[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "boot3" } },
+      });
       await routerBoot.stopAll();
     }
 
