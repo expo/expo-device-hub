@@ -1439,6 +1439,109 @@ for (const reason of ["claim-ended", "disconnected", "track-ended"] as const) {
   });
 }
 
+// Starts a switch from the running browser microphone to `speech.wav`, then closes the preview
+// connection before the reply to `mic.switch` comes: the feed fails, and the action is rejected.
+async function closeConnectionDuringSwitchToFile() {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  const { abort } = leavingSession();
+  let rejectSwitch!: (error: Error) => void;
+  actionGates.set(
+    "mic.switch",
+    new Promise((_resolve, reject) => {
+      rejectSwitch = reject;
+    }),
+  );
+  await pickFile("speech.wav");
+  expect(calls.at(-1)?.action).toBe("mic.switch");
+  reportBrowserMicFailure(UDID, abort, "The preview connection closed.", "disconnected");
+  rejectSwitch(new Error("WebSocket closed"));
+  await settle();
+  // The next action opens a new connection.
+  actionGates.delete("mic.switch");
+  expect(primary()).toBe("Enable");
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+}
+const SWITCH_TO_FILE_CALLS = [
+  ["mic.enable", "stream"],
+  ["mic.switch", "file"],
+];
+const sentSources = () => calls.map((call) => [call.action, call.params.source]);
+
+test("Clear after the preview connection closed during a switch from the browser microphone to a file sends nothing", async () => {
+  await closeConnectionDuringSwitchToFile();
+
+  // The helper did not confirm the file: it can have the stream, or the source of another session.
+  await click("aria-label", "Clear source");
+  expect(sentSources()).toEqual(SWITCH_TO_FILE_CALLS);
+  expect(preview()?.mode).toBe("silence");
+  expect(banners("error")).toEqual([]);
+  expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
+
+  // Another tab sends the stream, and the next poll shows it.
+  await pollStatus(STREAM);
+  expect(preview()?.mode).toBe("browser");
+  expect(primary()).toBe("Disable");
+  expect(sentSources()).toEqual(SWITCH_TO_FILE_CALLS);
+});
+
+test("a switch to a file that landed although the preview connection closed keeps the name of the file", async () => {
+  uploadImpl = async () => "/tmp/serve-sim-micsrc-1.wav";
+  await closeConnectionDuringSwitchToFile();
+
+  await pollStatus({ ...ARMED, arg: "/tmp/serve-sim-micsrc-1.wav" });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+  expect(primary()).toBe("Disable");
+  expect(pill()).toBe("armed");
+  expect(sentSources()).toEqual(SWITCH_TO_FILE_CALLS);
+});
+
+test("a pick of Browser microphone during a switch from it to a file selects the stream again", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  // The menu stays open while a dropped file starts the switch.
+  await click("aria-label", "Choose microphone source");
+  let release!: () => void;
+  actionGates.set(
+    "mic.switch",
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  await pickFile("speech.wav");
+  await click("children", "Browser microphone");
+  expect(opens).toHaveLength(2);
+
+  release();
+  await settle();
+  expect(sentSources()).toEqual([...SWITCH_TO_FILE_CALLS, ["mic.switch", "stream"]]);
+  expect(preview()?.mode).toBe("browser");
+  expect(primary()).toBe("Disable");
+  expect(sessionLog).toEqual(["start", "stop", "start"]);
+});
+
+test("a pick of Browser microphone after a refused switch to a file with no status read connects the tab again", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  status = null;
+  failingActions.push("mic.switch");
+  await pickFile("broken.wav");
+  // Wait for the status reads that the tool tries again, 200 ms apart.
+  await Bun.sleep(450);
+  await settle();
+  // No read showed the stream, so the tool stopped this tab's capture.
+  expect(sessionLog).toEqual(["start", "stop"]);
+  expect(banners("error")).toEqual(["could not open audio file"]);
+
+  await pickBrowser();
+  expect(opens).toHaveLength(2);
+  expect(sentSources()).toEqual([...SWITCH_TO_FILE_CALLS, ["mic.switch", "stream"]]);
+  expect(sessionLog).toEqual(["start", "stop", "start"]);
+});
+
 test("Disable during the permission prompt of a hot switch keeps Clear disabled until the helper stops", async () => {
   await mount(IDLE);
   await pickFile("speech.wav");

@@ -142,8 +142,14 @@ export function MicTool({ udid }: { udid: string }) {
   const enablingRef = useRef(false);
   const busyRef = useRef(false);
   const mountedRef = useRef(true);
-  // The source this panel last applied or read from the helper. Null when the helper is not running.
+  // The source that the helper last confirmed to this panel: the reply to an action from here, or a
+  // status read. An action that is in flight does not change it. Null when the helper is not
+  // running or its source is not known. Clear and a cancelled enable write silence before their
+  // switch lands: with silence, no later action of this panel changes the helper for this value.
+  // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 10: a source is applied only after the helper's reply
   const appliedSourceRef = useRef<string | null>(null);
+  // The source of the `applySource` call that is in flight, for the hot-switch effect only.
+  const pendingApplyRef = useRef<{ generation: number; key: string } | null>(null);
   const restoredFailureRef = useRef<string | null>(null);
   const commandsRef = useRef<Promise<unknown>>(Promise.resolve());
 
@@ -290,8 +296,11 @@ export function MicTool({ udid }: { udid: string }) {
       const shown: MicSource =
         reply.source === "stream" ? "browser" : reply.source === "file" ? "file" : "silence";
       const path = shown === "file" ? (reply.arg ?? "") : "";
+      // The name that the user dropped stays with its path. The helper knows only the path.
+      const keepsName =
+        shown === "file" && sourceRef.current === "file" && filePathRef.current === path;
       showSource(shown, path);
-      setDroppedFileName(path ? (path.split("/").pop() ?? null) : null);
+      if (!keepsName) setDroppedFileName(path ? (path.split("/").pop() ?? null) : null);
       if (shown === "file") showLoop(reply.loop === true);
       appliedSourceRef.current = key;
       return shown;
@@ -464,7 +473,7 @@ export function MicTool({ udid }: { udid: string }) {
           browserSessionRef.current = session;
           setBrowserLabel(session.label);
         }
-        appliedSourceRef.current = sourceKey;
+        pendingApplyRef.current = { generation, key: sourceKey };
         browserOwnsHelperRef.current = source === "browser";
         // Enable also starts a helper that is not running. Switch needs a running helper.
         const res = await micAction(
@@ -478,6 +487,10 @@ export function MicTool({ udid }: { udid: string }) {
               res.stdout.trim() ||
               `Could not update microphone (${res.exitCode})`,
           );
+        // Only now is the source applied. When this operation ends before the reply (a closed
+        // connection, Disable, a page hide), the last confirmed source stays, and Clear does not
+        // take the source of this call for a file that the helper has.
+        appliedSourceRef.current = sourceKey;
         if (leaving) stopBrowserMic();
         const nextPlayback: MicPlaybackState =
           source === "file" ? parsePlaybackState(res.stdout, "armed") : "idle";
@@ -505,7 +518,6 @@ export function MicTool({ udid }: { udid: string }) {
         if (enable) {
           stopBrowserMic();
           // Nothing was enabled, so the helper keeps its source and the user keeps the selection.
-          appliedSourceRef.current = previousSourceKey;
           return;
         }
         const applyActualStatus = (actual: MicStatusResponse | null) => {
@@ -560,6 +572,9 @@ export function MicTool({ udid }: { udid: string }) {
             return;
           }
           stopBrowserMic();
+          // No read landed and this tab's capture stopped: the stream is no longer a source that
+          // this panel applied. A pick of Browser microphone must connect the tab again.
+          if (!micStatusLanded(helper)) appliedSourceRef.current = null;
           applyActualStatus(helper);
           return;
         }
@@ -571,6 +586,7 @@ export function MicTool({ udid }: { udid: string }) {
         applyActualStatus(actual);
       } finally {
         if (current()) {
+          pendingApplyRef.current = null;
           enablingRef.current = false;
           busyRef.current = false;
           setAwaitingPermission(false);
@@ -603,7 +619,12 @@ export function MicTool({ udid }: { udid: string }) {
   useEffect(() => {
     if (handledChangeRef.current === localChange) return;
     handledChangeRef.current = localChange;
-    if (!enabled || appliedSourceRef.current === sourceKey) return;
+    // While a call is in flight, the change is compared with the source of that call: a change back
+    // to the last confirmed source must still reach the helper after it.
+    const pending = pendingApplyRef.current;
+    const target =
+      pending?.generation === operationRef.current ? pending.key : appliedSourceRef.current;
+    if (!enabled || target === sourceKey) return;
     void applySource(false);
   }, [localChange, enabled, sourceKey, applySource]);
 
