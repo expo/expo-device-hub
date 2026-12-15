@@ -349,6 +349,16 @@ describe("setOpusStereo", () => {
     expect(result.endsWith("a=fmtp:111 minptime=10")).toBe(true);
   });
 
+  test("merges repeated fmtp lines and parameters into one line, so no stereo=0 is left", () => {
+    const answer = ["m=audio 9 RTP 111", "a=mid:1", "a=fmtp:111 minptime=10;stereo=0;STEREO=0"];
+    answer.push("a=rtcp-mux", "a=fmtp:111 useinbandfec=1;stereo=0;sprop-stereo=0;sprop-stereo=1");
+    expect(setOpusStereo(answer.join("\r\n"), "1", 111).split("\r\n")).toEqual([
+      ...answer.slice(0, 2),
+      "a=fmtp:111 minptime=10;stereo=1;useinbandfec=1;sprop-stereo=1",
+      "a=rtcp-mux",
+    ]);
+  });
+
   test("adds the fmtp after the Opus rtpmap, or at the section end, and keeps line endings", () => {
     const answer = ["m=audio 9 RTP 111", "a=mid:1", "a=rtpmap:111 opus/48000/2", "a=rtcp-mux"];
     expect(setOpusStereo(answer.join("\n"), "1", 111)).toBe(

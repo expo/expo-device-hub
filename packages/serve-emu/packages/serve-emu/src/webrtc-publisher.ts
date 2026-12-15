@@ -318,15 +318,24 @@ export function setOpusStereo(sdp: string, mid: string, payloadType: number): st
   const section = sectionForMid(lines, mid);
   if (!section) return sdp;
   const prefix = `a=fmtp:${payloadType} `;
-  const index = lines.findIndex(
-    (line, at) => at >= section.start && at < section.end && line.startsWith(prefix),
-  );
-  const params = (index >= 0 ? lines[index]!.slice(prefix.length).split(";") : [])
+  // One line with each parameter once (RFC 7587): a later stereo=0 would win in libwebrtc.
+  const found: number[] = [];
+  for (let at = section.start; at < section.end; at++) {
+    if (lines[at]!.startsWith(prefix)) found.push(at);
+  }
+  const params = found
+    .flatMap((at) => lines[at]!.slice(prefix.length).split(";"))
     .map((param) => param.trim())
-    .filter((param) => param && !/^sprop-stereo=/i.test(param));
+    .filter(Boolean);
+  const isStereo = (param: string) => /^(sprop-)?stereo=/i.test(param);
   const stereoAt = params.findIndex((param) => /^stereo=/i.test(param));
-  params.splice(stereoAt >= 0 ? stereoAt : params.length, stereoAt >= 0 ? 1 : 0, "stereo=1");
-  const fmtp = `${prefix}${[...params, "sprop-stereo=1"].join(";")}`;
+  const kept = params
+    .map((param, at) => (at === stereoAt ? "stereo=1" : param))
+    .filter((param, at) => at === stereoAt || !isStereo(param));
+  if (stereoAt < 0) kept.push("stereo=1");
+  const fmtp = `${prefix}${[...kept, "sprop-stereo=1"].join(";")}`;
+  for (const at of found.slice(1).reverse()) lines.splice(at, 1);
+  const index = found[0] ?? -1;
   if (index >= 0) lines[index] = fmtp;
   else {
     const rtpmap = lines.findIndex(
