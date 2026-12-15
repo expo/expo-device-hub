@@ -6,7 +6,7 @@
 **Role:** Root
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-10-02
-**Revised:** 2026-12-08 (planned Android live camera, Claude Code directed by Eric Dauenhauer); 2026-12-04 (Android Microphone section in the steady inspector, Claude Code); 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-11-06 (Linux for `EmulatorCapture`; Claude Code, directed by Krystof Woldrich); 2026-11-04 (added the `EmulatorCapture` package row; Claude Code, directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
+**Revised:** 2026-12-15 (Hub toolbar live microphone pill, Gemini 4 Neon); 2026-12-08 (planned Android live camera, Claude Code directed by Eric Dauenhauer); 2026-12-04 (Android Microphone section in the steady inspector, Claude Code); 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-11-06 (Linux for `EmulatorCapture`; Claude Code, directed by Krystof Woldrich); 2026-11-04 (added the `EmulatorCapture` package row; Claude Code, directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
 
 ## Summary
 
@@ -305,7 +305,10 @@ and behave like the website's]
 The order follows the website: an Android device leads with Back, Home, Recents and Dismiss
 keyboard, in the order of its navigation bar; Screenshot and Reload follow on both
 platforms. The controls that only the Hub has come last: the Clipboard menu, the Keyboard
-toggle of a phone layout, and Rotate. The inspector keeps its rows for the Android buttons.
+toggle of a phone layout, Rotate, and — while this browser is requesting or streaming live
+microphone audio — a persistent live-mic status pill with a quick Stop/Cancel button so the
+user can stop capture even when the Microphone inspector section is collapsed. The inspector
+keeps its rows for the Android buttons.
 [observed: `StreamControls.tsx`, `StreamPanel.tsx`, `DeviceOptionsSection.tsx`]
 
 Three things differ from the website on purpose:

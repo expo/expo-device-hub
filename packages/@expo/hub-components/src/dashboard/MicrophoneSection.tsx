@@ -79,7 +79,7 @@ function summarize(
   }
   if (browser === "streaming") {
     return {
-      tone: "success",
+      tone: "danger",
       pulse: true,
       label: "Browser microphone live",
       hint: stream === "streaming" ? "Streaming" : "Waiting for an app to record",

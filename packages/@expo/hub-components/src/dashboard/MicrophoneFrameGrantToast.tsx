@@ -23,6 +23,8 @@ let lastToast = 0;
 export type MicrophoneFrameGrantToastDeps = {
   takeGrant?: () => BrowserMicrophoneFrameGrant | null;
   mayAllow?: () => Promise<boolean>;
+  /** Dismisses an active grant toast (for example once the user starts browser mic capture). */
+  dismiss?: boolean;
 };
 
 /**
@@ -39,22 +41,35 @@ export function useMicrophoneFrameGrantToast(
   const latestDeps = useRef(deps);
   latestDeps.current = deps;
   const shown = useRef<string | null>(null);
+  // Only check the reload marker once per mount so switching devices (toggling `enabled`
+  // false -> true without a reload) never consumes a fresh marker written during this load.
+  const checkedRef = useRef(false);
+  const dismiss = Boolean(deps?.dismiss);
+  const dismissRef = useRef(dismiss);
+  dismissRef.current = dismiss;
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!dismiss || shown.current === null) return;
+    sonnerToast.dismiss(shown.current);
+    shown.current = null;
+  }, [dismiss]);
+
+  useEffect(() => {
+    if (!enabled || checkedRef.current) return;
     let cancelled = false;
     // Defer past the initial commit so `<ClipboardToaster />` is listening before Sonner
     // receives the toast, and so StrictMode's throwaway mount does not consume the marker.
     const timer = setTimeout(() => {
       if (cancelled) return;
+      checkedRef.current = true;
       const takeGrant = latestDeps.current?.takeGrant ?? takeFrameMicrophonePermissionGrant;
       const mayAllow = latestDeps.current?.mayAllow ?? browserMayAllowMicrophone;
       const grant = takeGrant();
-      if (!grant) return;
+      if (!grant || dismissRef.current) return;
       void Promise.resolve()
         .then(() => mayAllow())
         .then((allowed) => {
-          if (cancelled || !allowed) return;
+          if (cancelled || !allowed || dismissRef.current) return;
           if (shown.current !== null) sonnerToast.dismiss(shown.current);
           shown.current = `${TOAST_ID}-${++lastToast}`;
           sonnerToast.custom(() => <MicrophoneFrameGrantToast grant={grant} />, {

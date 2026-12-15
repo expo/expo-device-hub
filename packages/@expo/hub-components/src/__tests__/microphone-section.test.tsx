@@ -516,7 +516,7 @@ describe("MicrophoneSection", () => {
     expect(shown).toContain("Browser microphone live");
     expect(shown).toContain(detail);
     expect(shown).not.toContain("Paused: no app is recording");
-    expect(statusDot()).toMatchObject({ tone: "success", pulse: true });
+    expect(statusDot()).toMatchObject({ tone: "danger", pulse: true });
     expect(hasButton("Use browser mic")).toBe(false);
     expect(hasButton("Clear")).toBe(false);
     expect(button("Stop browser mic").theme).toBe("secondary-destructive");
@@ -539,7 +539,11 @@ describe("MicrophoneSection", () => {
       );
     });
     expect(shownText()).toContain("Mic live");
+    const statusNodes = renderer!.root.findAll((node) => node.props?.role === "status");
+    expect(statusNodes).toHaveLength(1);
+    expect(statusNodes[0]!.type).toBe("span");
     const stopBtn = button("Stop");
+    expect(stopBtn.size).toBe("2xs");
     expect(stopBtn["aria-label"]).toBe("Stop browser microphone");
     await act(async () => stopBtn.onClick());
     expect(onStop).toHaveBeenCalledTimes(1);
@@ -553,7 +557,24 @@ describe("MicrophoneSection", () => {
       );
     });
     expect(shownText()).toContain("Mic…");
+    expect(button("Cancel").size).toBe("2xs");
     expect(button("Cancel")["aria-label"]).toBe("Cancel browser microphone request");
+  });
+
+  test("shows Paused: no app is recording for a paused clip or another client's paused stream", async () => {
+    await mount(
+      microphoneClient({
+        microphone: microphoneStatus(audioSource(), { stream: "paused" }),
+      }),
+    );
+    expect(shownText()).toContain("Paused: no app is recording");
+
+    await mount(
+      microphoneClient({
+        microphone: microphoneStatus(streamSource("Another tab"), { stream: "paused" }),
+      }),
+    );
+    expect(shownText()).toContain("Paused: no app is recording");
   });
 
   test("a stream from another client shows its label and can be cleared or taken over", async () => {
@@ -654,7 +675,7 @@ describe("MicrophoneSection", () => {
     });
     await mount(rejectedClient);
     expect(button("Stop browser mic").disabled).toBeFalsy();
-    expect(statusDot().tone).toBe("success");
+    expect(statusDot().tone).toBe("danger");
     const markup = html(rejectedClient);
     expect(markup).toContain('role="alert"');
     expect(markup).toContain("audio clip is longer than 10 minutes");

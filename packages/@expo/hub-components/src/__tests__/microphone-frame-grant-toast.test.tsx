@@ -324,6 +324,178 @@ test("StreamPanel shows the grant toast after reload when framed with microphone
   }
 });
 
+test("does not re-consume a marker on enabled true -> false -> true toggle and dismisses when capture starts", async () => {
+  const { stubGlobal, restoreGlobals } = createGlobalStubs();
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const shown = spyOn(toast, "custom").mockImplementation(() => "test");
+  const dismissed = spyOn(toast, "dismiss").mockImplementation(() => "test");
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    let takeCalls = 0;
+    const deps: MicrophoneFrameGrantToastDeps = {
+      takeGrant: () => {
+        takeCalls++;
+        return takeCalls === 1 ? null : "unknown";
+      },
+      mayAllow: async () => true,
+    };
+    await act(async () => {
+      renderer = create(<Harness enabled={true} deps={deps} />);
+    });
+    await act(async () => flush());
+    expect(takeCalls).toBe(1);
+    expect(shown).not.toHaveBeenCalled();
+
+    // Switching devices toggles enabled false -> true within the same load: must not re-check.
+    await act(async () => renderer!.update(<Harness enabled={false} deps={deps} />));
+    await act(async () => renderer!.update(<Harness enabled={true} deps={deps} />));
+    await act(async () => flush());
+    expect(takeCalls).toBe(1);
+    expect(shown).not.toHaveBeenCalled();
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+
+    // Starting browser mic capture (dismiss: true) dismisses an active grant toast immediately.
+    const activeDeps: MicrophoneFrameGrantToastDeps = {
+      takeGrant: () => "allowed",
+      mayAllow: async () => true,
+    };
+    await act(async () => {
+      renderer = create(<Harness enabled={true} deps={activeDeps} />);
+    });
+    await act(async () => flush());
+    expect(shown).toHaveBeenCalledTimes(1);
+    const toastId = shown.mock.calls[0]![1]!.id;
+    await act(async () => {
+      renderer!.update(<Harness enabled={true} deps={{ ...activeDeps, dismiss: true }} />);
+    });
+    expect(dismissed).toHaveBeenCalledWith(toastId);
+  } finally {
+    try {
+      if (renderer) await act(async () => renderer!.unmount());
+    } finally {
+      shown.mockRestore();
+      dismissed.mockRestore();
+      restoreGlobals();
+    }
+  }
+});
+
+test("StreamPanel wires browserMicrophone controls only for requesting/streaming and dismisses grant toast", async () => {
+  const { stubGlobal, restoreGlobals } = createGlobalStubs();
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  class Element {}
+  stubGlobal("HTMLElement", Element);
+  stubGlobal(
+    "MutationObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const storage = new Map<string, string>([
+    ["serve-sim:frame-permission-requested:microphone", "1"],
+  ]);
+  stubGlobal("document", {
+    documentElement: { getAttribute: () => "ltr" },
+    permissionsPolicy: { allowsFeature: (feature: string) => feature === "microphone" },
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  stubGlobal("requestAnimationFrame", () => 0);
+  stubGlobal("navigator", {
+    permissions: { query: async () => ({ state: "prompt" }) },
+  });
+  stubGlobal("window", {
+    parent: { postMessage() {} },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    },
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  });
+
+  const shown = spyOn(toast, "custom").mockImplementation(() => "test");
+  const dismissed = spyOn(toast, "dismiss").mockImplementation(() => "test");
+  let stopCalls = 0;
+  let renderer: ReactTestRenderer | undefined;
+  const androidDevice = {
+    id: "emulator-5554",
+    name: "Pixel 9",
+    platform: "android" as const,
+    version: "15",
+    booted: true,
+    physical: false,
+    supported: true,
+  };
+  const makeClient = (browserMicrophoneState: "idle" | "requesting" | "streaming") =>
+    ({
+      platform: "android",
+      status: "streaming",
+      screen: { width: 412, height: 915 },
+      capabilities: { clipboard: false, microphone: true },
+      clipboardPending: null,
+      deviceSettings: {},
+      deviceSettingsPending: new Set(),
+      browserMicrophoneState,
+      stopBrowserMicrophone: () => {
+        stopCalls++;
+      },
+    }) as unknown as DeviceClient;
+  try {
+    await act(async () => {
+      renderer = create(
+        <StreamPanel
+          device={androidDevice}
+          client={makeClient("idle")}
+          DeviceScreen={() => null}
+          displayScreen={(screen) => screen ?? null}
+        />,
+      );
+    });
+    await act(async () => flush());
+    expect(shown).toHaveBeenCalledTimes(1);
+    const toastId = shown.mock.calls[0]![1]!.id;
+    expect(
+      renderer!.root.findAll((n) => n.props?.["aria-label"] === "Stop browser microphone"),
+    ).toHaveLength(0);
+
+    // Transition to streaming -> pill appears, Stop invokes client.stopBrowserMicrophone(), toast dismissed.
+    await act(async () => {
+      renderer!.update(
+        <StreamPanel
+          device={androidDevice}
+          client={makeClient("streaming")}
+          DeviceScreen={() => null}
+          displayScreen={(screen) => screen ?? null}
+        />,
+      );
+    });
+    expect(dismissed).toHaveBeenCalledWith(toastId);
+    const stopButtons = renderer!.root.findAll(
+      (n) => n.type === "button" && n.props?.["aria-label"] === "Stop browser microphone",
+    );
+    expect(stopButtons).toHaveLength(1);
+    await act(async () => stopButtons[0]!.props.onClick());
+    expect(stopCalls).toBe(1);
+  } finally {
+    try {
+      if (renderer) await act(async () => renderer!.unmount());
+    } finally {
+      shown.mockRestore();
+      dismissed.mockRestore();
+      restoreGlobals();
+    }
+  }
+});
+
 test("MicrophoneFrameGrantToast renders accessible status markup with design tokens only", () => {
   for (const grant of ["allowed", "unknown"] as BrowserMicrophoneFrameGrant[]) {
     const markup = renderToStaticMarkup(<MicrophoneFrameGrantToast grant={grant} />);

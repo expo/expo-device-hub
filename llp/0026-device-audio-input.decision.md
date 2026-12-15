@@ -2,7 +2,7 @@
 
 **Type:** Decision
 **Status:** Draft
-**Systems:** ServeSim, ServeEmu, Hub, HubClient, AndroidUtils, CI
+**Systems:** ServeSim, ServeEmu, Hub, HubClient, HubComponents, AndroidUtils, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-11-24
 **Revised:** 2026-12-17 (a restarted reader joins the same stream at the newest frame; a paused file resumes at the writer's position, not at a reader's; a viewer gets no process ID in error text; the exec WebSocket keeps the client's spelling of the UDID; Disable stays available during an upload); 2026-12-16 (a cut FLAC on macOS 26.5 fails as a decode error; host actions: no `lastHookPid` in `hookHealth`, the client's spelling of the UDID; browser microphone capture and Microphone tool: a file takes the place of a change to the browser microphone whose action has not gone out on the socket); 2026-12-15 (host-side helper lifecycle; host actions: path redaction by line, the stream selection token stays in serve-sim; CI gate: 6.0 s overlap clips and continuous RemoteIO replay check, with tone checks in 20 ms windows and local numbers marked as local; browser microphone transport: the relay reads that token by the result object; browser microphone capture and Microphone tool: one operation slot, the Clear rule, the page command queue, the time limit of a command, and a file that takes the place of a waiting change; Android `/ws/microphone` browser microphone transport); 2026-12-14 (host-side helper lifecycle; CLI, host actions and status; browser microphone transport; browser microphone capture and Microphone tool); 2026-12-10

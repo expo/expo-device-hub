@@ -190,9 +190,18 @@ export function StreamPanel({
   };
   // Android has its own navigation buttons; iOS has only Home.
   const android = client.platform === "android";
+  const browserMicrophone =
+    client.browserMicrophoneState === "requesting" || client.browserMicrophoneState === "streaming"
+      ? {
+          state: client.browserMicrophoneState,
+          onStop: () => client.stopBrowserMicrophone(),
+        }
+      : undefined;
   // If a host frame reloaded the dashboard after granting `allow="microphone"`,
-  // prompt the user to click "Use browser mic" again.
-  useMicrophoneFrameGrantToast(Boolean(client.capabilities.microphone));
+  // prompt the user to click "Use browser mic" again. Dismiss once capture starts.
+  useMicrophoneFrameGrantToast(Boolean(client.capabilities.microphone), {
+    dismiss: browserMicrophone !== undefined,
+  });
 
   const controls = (
     <StreamControls
@@ -214,14 +223,7 @@ export function StreamPanel({
           ? { open: keyboardOpen, onToggle: toggleKeyboard }
           : undefined
       }
-      browserMicrophone={
-        client.browserMicrophoneState !== "idle"
-          ? {
-              state: client.browserMicrophoneState,
-              onStop: () => client.stopBrowserMicrophone(),
-            }
-          : undefined
-      }
+      browserMicrophone={browserMicrophone}
     />
   );
   const foldError = client.fold?.error && (

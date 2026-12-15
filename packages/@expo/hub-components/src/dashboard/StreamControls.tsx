@@ -205,8 +205,6 @@ export function StreamControls({
       />
       {browserMicrophone && (
         <div
-          role="status"
-          aria-live="polite"
           style={{
             display: "inline-flex",
             alignItems: "center",
@@ -228,6 +226,8 @@ export function StreamControls({
             size={6}
           />
           <span
+            role="status"
+            aria-live="polite"
             style={{
               ...textSize.xs,
               fontWeight: 500,
@@ -239,7 +239,7 @@ export function StreamControls({
           </span>
           <Button
             theme="secondary-destructive"
-            size="xs"
+            size="2xs"
             aria-label={
               browserMicrophone.state === "streaming"
                 ? "Stop browser microphone"
