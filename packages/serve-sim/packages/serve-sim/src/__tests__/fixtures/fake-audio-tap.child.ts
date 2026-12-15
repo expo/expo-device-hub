@@ -5,6 +5,7 @@
 // FAKE_AUDIO_TAP_LOG: append one JSON line per start and stop, with argv.
 // FAKE_AUDIO_TAP_FAIL: an error code to report after FAKE_AUDIO_TAP_FAIL_AFTER_MS (default 0).
 // FAKE_AUDIO_TAP_PATTERN: `tone` (default) or `alternate`: 500 ms tone, 500 ms of zeros.
+// FAKE_AUDIO_TAP_RIGHT_FREQUENCY: the right channel's tone (default: `--frequency`, as on the left).
 // FAKE_AUDIO_TAP_STUBBORN=1: ignore SIGTERM, and start a child that holds stdout and stderr.
 // FAKE_AUDIO_TAP_UNTERMINATED: an error code to write without a newline, then exit with 5.
 // FAKE_AUDIO_TAP_STUBBORN_CHILD=1: exit on SIGTERM, but start a child that ignores SIGTERM and
@@ -44,6 +45,7 @@ if (process.env.FAKE_AUDIO_TAP_CHECK_DEVICE === "1") {
   }
 }
 const frequency = Number(option("--frequency") ?? "440");
+const rightFrequency = Number(process.env.FAKE_AUDIO_TAP_RIGHT_FREQUENCY ?? frequency);
 const alternate = process.env.FAKE_AUDIO_TAP_PATTERN === "alternate";
 log("start");
 
@@ -101,10 +103,11 @@ const timer = setInterval(() => {
     for (let frame = 0; frame < FRAMES; frame += 1) {
       const index = (sent + chunk) * FRAMES + frame;
       const silent = alternate && Math.floor(index / (SAMPLE_RATE / 2)) % 2 === 1;
-      const value = silent ? 0 : 0.5 * Math.sin((2 * Math.PI * frequency * index) / SAMPLE_RATE);
+      const wave = (hz: number) =>
+        silent ? 0 : 0.5 * Math.sin((2 * Math.PI * hz * index) / SAMPLE_RATE);
       const offset = (chunk * FRAMES + frame) * 8;
-      buffer.writeFloatLE(value, offset);
-      buffer.writeFloatLE(value, offset + 4);
+      buffer.writeFloatLE(wave(frequency), offset);
+      buffer.writeFloatLE(wave(rightFrequency), offset + 4);
     }
   }
   sent = due;

@@ -8,7 +8,10 @@ import { RTCPeerConnection, RTCRtpCodecParameters } from "werift";
 import { pollUntil } from "./helpers";
 
 const PROBE_SOURCE = join(import.meta.dir, "fixtures/audio-probe.c");
+// LLP 0032 negotiation item 7: a different tone on each channel shows that left and right
+// stay apart from the helper to the decoder.
 export const TONE_HZ = 1_000;
+export const RIGHT_TONE_HZ = 1_500;
 
 type AudioSection = { port: number; direction: string; ssrc: boolean; fmtp: string[] } | null;
 
@@ -36,7 +39,10 @@ function parseAudioSection(audio: string): NonNullable<AudioSection> {
   };
 }
 
-/** LLP 0032 negotiation: a server that sends audio answers sendonly with an SSRC and no DTX. */
+/**
+ * LLP 0032 negotiation: a server that sends audio answers sendonly with an SSRC, no DTX,
+ * and stereo Opus.
+ */
 export function expectSendingAnswer(sdp: string): void {
   const audio = audioSection(sdp);
   expect(audio).not.toBeNull();
@@ -44,6 +50,11 @@ export function expectSendingAnswer(sdp: string): void {
   expect(audio!.direction).toBe("sendonly");
   expect(audio!.ssrc).toBe(true);
   expect(audio!.fmtp.join("\n")).not.toContain("usedtx=1");
+  const opus = audio!.fmtp.find((line) => line.startsWith("a=fmtp:111 "));
+  expect(opus).toBeDefined();
+  const parameters = opus!.slice("a=fmtp:111 ".length).split(";");
+  expect(parameters).toContain("stereo=1");
+  expect(parameters).toContain("sprop-stereo=1");
 }
 
 /** A server that does not send audio answers inactive or rejects the m-line. */
@@ -84,11 +95,15 @@ export type Signaling = {
   close(sessionId: string): Promise<void>;
 };
 
-/** A receive-only peer. `audio: false` makes the offer of a browser from before audio. */
+/**
+ * A receive-only peer. `audio: false` makes the offer of a browser from before audio.
+ * The offer asks for stereo Opus, as the browser does (LLP 0032); `stereo: false` does not.
+ */
 export async function connectViewer(
   signaling: Signaling,
-  options: { audio: boolean; offerDtx?: boolean; extraAudio?: boolean },
+  options: { audio: boolean; offerDtx?: boolean; extraAudio?: boolean; stereo?: boolean },
 ): Promise<Viewer> {
+  const stereo = options.stereo ?? true;
   const pc = new RTCPeerConnection({
     codecs: {
       video: [
@@ -101,7 +116,7 @@ export async function connectViewer(
           channels: 2,
           payloadType: 111,
           // What browsers offer, so the fmtp line exists for `offerDtx`.
-          parameters: "minptime=10;useinbandfec=1",
+          parameters: `minptime=10;useinbandfec=1${stereo ? ";stereo=1" : ""}`,
         }),
       ],
     },
@@ -156,7 +171,8 @@ export async function connectViewer(
 type HostAudioIo = { pid: number; halClient: boolean; input: boolean; output: boolean };
 
 export type AudioProbe = {
-  decodeOpus(packets: Buffer[]): Float32Array;
+  /** Interleaved when `channels` is 2. */
+  decodeOpus(packets: Buffer[], channels: 1 | 2): Float32Array;
   /** Whether each process is a Core Audio client, and whether it runs input or output IO. */
   hostAudioIo(pids: (number | "self")[]): HostAudioIo[];
 };
@@ -179,7 +195,7 @@ export function buildAudioProbe(dir: string): AudioProbe {
     { stdio: "pipe" },
   );
   return {
-    decodeOpus(packets) {
+    decodeOpus(packets, channels) {
       const framed = Buffer.concat(
         packets.flatMap((payload) => {
           const length = Buffer.alloc(4);
@@ -187,7 +203,10 @@ export function buildAudioProbe(dir: string): AudioProbe {
           return [length, payload];
         }),
       );
-      const pcm = execFileSync(probe, ["decode-opus"], { input: framed, maxBuffer: 64 << 20 });
+      const pcm = execFileSync(probe, ["decode-opus", String(channels)], {
+        input: framed,
+        maxBuffer: 64 << 20,
+      });
       return new Float32Array(pcm.buffer, pcm.byteOffset, Math.floor(pcm.length / 4));
     },
     hostAudioIo(pids) {
@@ -207,14 +226,13 @@ export function descendantPids(pid: number): number[] {
 }
 
 /**
- * Three seconds of a source that alternates 500 ms of a 0.5-amplitude TONE_HZ sine with
- * 500 ms of zeros: a packet for every 20 ms, also in the silence, and the tone decodes intact.
- * RTP timestamps measure the sender. Arrival times would measure the test process instead.
+ * Three seconds of a source that alternates 500 ms of 0.5-amplitude tones (TONE_HZ on the
+ * left, RIGHT_TONE_HZ on the right) with 500 ms of zeros: a packet for every 20 ms, also in
+ * the silence, and each tone decodes intact on its own channel. RTP timestamps measure the
+ * sender. Arrival times would measure the test process instead.
  */
 export async function expectContinuousTone(viewer: Viewer, probe: AudioProbe): Promise<void> {
-  const count = 150;
-  expect(await pollUntil(() => viewer.audioPackets().length >= count, 30_000, 50)).toBe(true);
-  const packets = viewer.audioPackets().slice(0, count);
+  const packets = await firstPackets(viewer);
   // 960 ticks of the 48 kHz RTP clock is one 20 ms Opus frame. DTX skips at least 400 ms
   // (19,200 ticks) of silence. A few lost UDP packets skip 1,920 or 2,880.
   const steps = packets
@@ -224,15 +242,56 @@ export async function expectContinuousTone(viewer: Viewer, probe: AudioProbe): P
   expect(Math.max(...steps)).toBeLessThanOrEqual(960 * 3);
   expect(Math.min(...steps)).toBe(960);
 
-  const pcm = probe.decodeOpus(packets.map((packet) => packet.payload));
+  // The stereo flag of each packet's TOC byte (RFC 6716, section 3.1): the encoder sent 2 channels.
+  expect(packets.filter((packet) => !isStereoPacket(packet)).length).toBe(0);
+  const pcm = probe.decodeOpus(
+    packets.map((packet) => packet.payload),
+    2,
+  );
+  expect(pcm.length).toBeGreaterThan(48_000 * 2 * 2);
+  expectTone(channel(pcm, 0), TONE_HZ, RIGHT_TONE_HZ);
+  expectTone(channel(pcm, 1), RIGHT_TONE_HZ, TONE_HZ);
+}
+
+/** A peer whose offer has no stereo=1 hears both channels mixed into one. */
+export async function expectMonoMix(viewer: Viewer, probe: AudioProbe): Promise<void> {
+  const packets = await firstPackets(viewer);
+  expect(packets.filter(isStereoPacket).length).toBe(0);
+  const pcm = probe.decodeOpus(
+    packets.map((packet) => packet.payload),
+    1,
+  );
   expect(pcm.length).toBeGreaterThan(48_000 * 2);
-  const peak = pcm.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+  for (const hz of [TONE_HZ, RIGHT_TONE_HZ]) {
+    for (const other of [500, 750, 1_250, 2_000]) {
+      expect(tonePower(pcm, hz)).toBeGreaterThan(tonePower(pcm, other) * 50);
+    }
+  }
+}
+
+async function firstPackets(viewer: Viewer): Promise<ReceivedAudio[]> {
+  const count = 150;
+  expect(await pollUntil(() => viewer.audioPackets().length >= count, 30_000, 50)).toBe(true);
+  return viewer.audioPackets().slice(0, count);
+}
+
+function isStereoPacket(packet: ReceivedAudio): boolean {
+  return (packet.payload[0]! & 0x04) !== 0;
+}
+
+function channel(interleaved: Float32Array, index: number): Float32Array {
+  return interleaved.filter((_, sample) => sample % 2 === index);
+}
+
+/** `hz` is clearly present at its level, and `absent` (the other channel's tone) is not. */
+function expectTone(samples: Float32Array, hz: number, absent: number): void {
+  const peak = samples.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
   // Gain control or noise suppression would change the level.
   expect(peak).toBeGreaterThan(0.3);
   expect(peak).toBeLessThan(0.7);
-  const tone = tonePower(pcm, TONE_HZ);
-  for (const other of [500, 750, 1_250, 1_500, 2_000]) {
-    expect(tone).toBeGreaterThan(tonePower(pcm, other) * 50);
+  const tone = tonePower(samples, hz);
+  for (const other of [absent, 500, 750, 1_250, 2_000]) {
+    expect(tone).toBeGreaterThan(tonePower(samples, other) * 50);
   }
 }
 
@@ -242,9 +301,10 @@ export function toneChunk(index: number, alternate: boolean): Buffer {
   for (let frame = 0; frame < 480; frame += 1) {
     const sample = index * 480 + frame;
     const silent = alternate && Math.floor(sample / 24_000) % 2 === 1;
-    const value = silent ? 0 : 0.5 * Math.sin((2 * Math.PI * TONE_HZ * sample) / 48_000);
-    buffer.writeFloatLE(value, frame * 8);
-    buffer.writeFloatLE(value, frame * 8 + 4);
+    const wave = (hz: number) =>
+      silent ? 0 : 0.5 * Math.sin((2 * Math.PI * hz * sample) / 48_000);
+    buffer.writeFloatLE(wave(TONE_HZ), frame * 8);
+    buffer.writeFloatLE(wave(RIGHT_TONE_HZ), frame * 8 + 4);
   }
   return buffer;
 }

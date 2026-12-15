@@ -10,6 +10,7 @@ import {
   buildAudioProbe,
   connectViewer,
   expectContinuousTone,
+  expectMonoMix,
   expectSendingAnswer,
   expectSilentAnswer,
   toneChunk,
@@ -94,7 +95,7 @@ describe.skipIf(!udid)("WebRTC audio track", () => {
     }
   }, 40_000);
 
-  test("sends the pushed PCM as continuous Opus without host audio devices", async () => {
+  test("sends the pushed stereo PCM as continuous Opus without host audio devices", async () => {
     capture.setAudioOutputEnabled(true);
     const viewer = await connectViewer(signaling, { audio: true, offerDtx: true });
     try {
@@ -110,6 +111,18 @@ describe.skipIf(!udid)("WebRTC audio track", () => {
       const [control, serveSim] = probe.hostAudioIo(["self", process.pid]);
       expect(control).toMatchObject({ halClient: true });
       expect(serveSim).toEqual({ pid: process.pid, halClient: false, input: false, output: false });
+    } finally {
+      await viewer.close();
+    }
+    expect(await pollUntil(() => peerCounts.at(-1) === 0, 15_000, 50)).toBe(true);
+  }, 60_000);
+
+  test("an offer without stereo=1 hears both channels mixed into mono", async () => {
+    capture.setAudioOutputEnabled(true);
+    const viewer = await connectViewer(signaling, { audio: true, stereo: false });
+    try {
+      expectSendingAnswer(viewer.answerSdp);
+      await expectMonoMix(viewer, probe);
     } finally {
       await viewer.close();
     }

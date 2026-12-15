@@ -70,8 +70,11 @@ typedef OSStatus (^SSAudioDeviceDeliverRecordedDataBlock)(
 @interface SSPushAudioDevice () <LKRTCAudioDevice>
 @end
 
-// One second. It bounds the mono buffer and keeps the byte size within a UInt32.
+// One second. It keeps the byte size of libwebrtc's buffer within a UInt32.
 static const NSUInteger SSMaxPushFrames = 48000;
+// @ref LLP 0032#negotiation — item 7: libwebrtc gets both channels. With one, it would encode
+// a mono mix even for a stereo receiver.
+static const NSUInteger SSChannelCount = 2;
 
 @implementation SSPushAudioDevice {
   // Guards every field below. Delivery holds it, so stopRecording and
@@ -84,8 +87,6 @@ static const NSUInteger SSMaxPushFrames = 48000;
   BOOL _playing;
   BOOL _recordingInitialized;
   BOOL _recording;
-  int16_t *_mono;
-  NSUInteger _monoCapacity;
   Float64 _sampleTime;
 }
 
@@ -97,52 +98,46 @@ static const NSUInteger SSMaxPushFrames = 48000;
   return self;
 }
 
-- (void)dealloc {
-  free(_mono);
-}
-
 #pragma mark - Push
 
 - (BOOL)pushInterleavedFloat32:(const float *)samples
                     frameCount:(NSUInteger)frameCount
                   channelCount:(NSUInteger)channelCount {
-  if (frameCount == 0 || channelCount == 0 || frameCount > SSMaxPushFrames) return NO;
+  if (frameCount == 0 || channelCount != SSChannelCount || frameCount > SSMaxPushFrames) return NO;
   [_lock lock];
   if (!_recording || _delegate == nil) {
     [_lock unlock];
     return NO;
   }
-  if (_monoCapacity < frameCount) {
-    int16_t *grown = realloc(_mono, frameCount * sizeof(int16_t));
-    if (grown == NULL) {
-      [_lock unlock];
-      return NO;
-    }
-    _mono = grown;
-    _monoCapacity = frameCount;
-  }
-  for (NSUInteger frame = 0; frame < frameCount; frame++) {
-    float sum = 0;
-    for (NSUInteger channel = 0; channel < channelCount; channel++) {
-      sum += samples[frame * channelCount + channel];
-    }
-    float value = sum / (float)channelCount;
-    // NaN fails both comparisons and becomes silence.
-    if (!(value > -1.0f)) value = value <= -1.0f ? -1.0f : 0.0f;
-    if (value > 1.0f) value = 1.0f;
-    _mono[frame] = (int16_t)lrintf(value * 32767.0f);
-  }
-  AudioBufferList list;
-  list.mNumberBuffers = 1;
-  list.mBuffers[0].mNumberChannels = 1;
-  list.mBuffers[0].mDataByteSize = (UInt32)(frameCount * sizeof(int16_t));
-  list.mBuffers[0].mData = _mono;
+  const NSUInteger sampleCount = frameCount * SSChannelCount;
+  // @ref LLP 0032#negotiation — item 7: libwebrtc m144 reads only frameCount samples from
+  // deliverRecordedData's inputData, which drops half of every stereo push. Through the
+  // render block it supplies a buffer sized for both channels.
+  SSAudioDeviceRenderRecordedDataBlock render =
+      ^OSStatus(AudioUnitRenderActionFlags *renderFlags, const AudioTimeStamp *renderTime,
+                NSInteger bus, UInt32 frames, AudioBufferList *inputData, void *context) {
+        if (frames != frameCount || inputData->mNumberBuffers != 1) return kAudio_ParamError;
+        AudioBuffer *buffer = &inputData->mBuffers[0];
+        if (buffer->mNumberChannels != SSChannelCount || buffer->mData == NULL ||
+            buffer->mDataByteSize < sampleCount * sizeof(int16_t)) {
+          return kAudio_ParamError;
+        }
+        int16_t *target = buffer->mData;
+        for (NSUInteger index = 0; index < sampleCount; index++) {
+          float value = samples[index];
+          // NaN fails both comparisons and becomes silence.
+          if (!(value > -1.0f)) value = value <= -1.0f ? -1.0f : 0.0f;
+          if (value > 1.0f) value = 1.0f;
+          target[index] = (int16_t)lrintf(value * 32767.0f);
+        }
+        return noErr;
+      };
   AudioTimeStamp timestamp = {0};
   timestamp.mSampleTime = _sampleTime;
   timestamp.mFlags = kAudioTimeStampSampleTimeValid;
   AudioUnitRenderActionFlags flags = 0;
-  OSStatus status = _delegate.deliverRecordedData(&flags, &timestamp, 1, (UInt32)frameCount, &list,
-                                                  NULL, nil);
+  OSStatus status = _delegate.deliverRecordedData(&flags, &timestamp, 1, (UInt32)frameCount, NULL,
+                                                  NULL, render);
   _sampleTime += frameCount;
   [_lock unlock];
   return status == noErr;
@@ -166,7 +161,7 @@ static const NSUInteger SSMaxPushFrames = 48000;
 }
 
 - (NSInteger)inputNumberOfChannels {
-  return 1;
+  return SSChannelCount;
 }
 
 - (NSTimeInterval)inputLatency {

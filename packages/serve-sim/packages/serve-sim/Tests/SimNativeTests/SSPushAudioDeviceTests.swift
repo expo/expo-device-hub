@@ -4,7 +4,7 @@ import WebRTCAudioShim
 @testable import SimNative
 
 /// Drives the push device the way libwebrtc does, through its `LKRTCAudioDevice` selectors,
-/// with a delegate that records the mono frames it receives.
+/// with a delegate that records the interleaved int16 frames it receives.
 final class SSPushAudioDeviceTests: XCTestCase {
     func testRefusesPushesUntilRecordingAndAfterStop() {
         let device = SSPushAudioDevice(sampleRate: 48_000)
@@ -14,15 +14,31 @@ final class SSPushAudioDeviceTests: XCTestCase {
         XCTAssertTrue(push(device, [0.5, 0.5]))
         _ = device.perform(NSSelectorFromString("stopRecording"))
         XCTAssertFalse(push(device, [0.5, 0.5]))
-        XCTAssertEqual(delegate.frames, [[16_384]])
+        XCTAssertEqual(delegate.frames, [[16_384, 16_384]])
     }
 
-    func testDownmixesToMonoClampsAndSilencesNaN() {
+    func testKeepsBothChannelsClampsAndSilencesNaN() {
         let device = SSPushAudioDevice(sampleRate: 48_000)
         let delegate = RecordingDelegate()
         record(device, delegate)
-        XCTAssertTrue(push(device, [0.5, 0.5, 2, 2, -3, -1, .nan, 0]))
-        XCTAssertEqual(delegate.frames, [[16_384, 32_767, -32_767, 0]])
+        XCTAssertTrue(push(device, [0.5, -0.25, 2, 0, -3, -1, .nan, 0.25]))
+        XCTAssertEqual(delegate.frames, [[16_384, -8_192, 32_767, 0, -32_767, -32_767, 0, 8_192]])
+    }
+
+    func testReportsTwoInputChannels() {
+        let device = SSPushAudioDevice(sampleRate: 48_000)
+        XCTAssertEqual(device.value(forKey: "inputNumberOfChannels") as? Int, 2)
+    }
+
+    func testRefusesAChannelCountOtherThanTwo() {
+        let device = SSPushAudioDevice(sampleRate: 48_000)
+        let delegate = RecordingDelegate()
+        record(device, delegate)
+        let mono: [Float] = [0.5, 0.5]
+        XCTAssertFalse(mono.withUnsafeBufferPointer {
+            device.pushInterleavedFloat32($0.baseAddress!, frameCount: 2, channelCount: 1)
+        })
+        XCTAssertEqual(delegate.frames, [])
     }
 
     func testRefusesMoreThanOneSecondInOnePush() {
@@ -31,7 +47,7 @@ final class SSPushAudioDeviceTests: XCTestCase {
         record(device, delegate)
         XCTAssertFalse(push(device, [Float](repeating: 0, count: 48_001 * 2)))
         XCTAssertTrue(push(device, [Float](repeating: 0, count: 48_000 * 2)))
-        XCTAssertEqual(delegate.frames.map(\.count), [48_000])
+        XCTAssertEqual(delegate.frames.map(\.count), [96_000])
     }
 
     func testStopWaitsForADeliveryInFlight() {
@@ -69,7 +85,7 @@ final class SSPushAudioDeviceTests: XCTestCase {
         bytes.withUnsafeBytes { XCTAssertFalse(feed.push(UnsafeRawBufferPointer(rebasing: $0[..<12]))) }
         let shifted = [UInt8(0)] + bytes
         shifted.withUnsafeBytes { XCTAssertTrue(feed.push(UnsafeRawBufferPointer(rebasing: $0[1...]))) }
-        XCTAssertEqual(delegate.frames, [[16_384, -16_384], [16_384, -16_384]])
+        XCTAssertEqual(delegate.frames, [[16_384, 16_384, -16_384, -16_384], [16_384, 16_384, -16_384, -16_384]])
     }
 
     func testVideoStatisticsNeverFallBackToAnAudioEntry() {
@@ -95,20 +111,44 @@ final class SSPushAudioDeviceTests: XCTestCase {
     }
 }
 
-/// Answers the `deliverRecordedData` selector of libwebrtc's audio device delegate.
+/// Answers the `deliverRecordedData` selector of libwebrtc's audio device delegate the way
+/// libwebrtc m144 does (`ObjCAudioDeviceModule::OnDeliverRecordedData`): from `inputData` it
+/// reads only `frameCount` samples, whatever the channel count; through the render block it
+/// supplies room for `frameCount` frames of the device's channels.
 private final class RecordingDelegate: NSObject, @unchecked Sendable {
+    typealias Render = @convention(block) (
+        UnsafeMutablePointer<AudioUnitRenderActionFlags>, UnsafePointer<AudioTimeStamp>, Int, UInt32,
+        UnsafeMutablePointer<AudioBufferList>, UnsafeMutableRawPointer?
+    ) -> OSStatus
     typealias Deliver = @convention(block) (
         UnsafeMutablePointer<AudioUnitRenderActionFlags>, UnsafePointer<AudioTimeStamp>, Int, UInt32,
-        UnsafePointer<AudioBufferList>?, UnsafeMutableRawPointer?, AnyObject?
+        UnsafePointer<AudioBufferList>?, UnsafeMutableRawPointer?, Render?
     ) -> OSStatus
 
+    /// The samples of each delivery, interleaved.
     private(set) var frames: [[Int16]] = []
     var onDeliver: () -> Void = {}
 
-    @objc lazy var deliverRecordedData: Deliver = { [unowned self] _, _, _, count, list, _, _ in
-        guard let buffer = list?.pointee.mBuffers, let data = buffer.mData else { return -1 }
-        let samples = data.assumingMemoryBound(to: Int16.self)
-        self.frames.append(Array(UnsafeBufferPointer(start: samples, count: Int(count))))
+    @objc lazy var deliverRecordedData: Deliver = { [unowned self] flags, time, bus, count, list, _, render in
+        var samples: [Int16]
+        if let list {
+            guard let data = list.pointee.mBuffers.mData else { return -1 }
+            samples = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: Int16.self), count: Int(count)))
+        } else {
+            guard let render else { return -1 }
+            // libwebrtc sizes this from the device's inputNumberOfChannels.
+            let channels = UInt32(SSPushAudioDevice(sampleRate: 48_000).value(forKey: "inputNumberOfChannels") as! Int)
+            samples = [Int16](repeating: 0, count: Int(count * channels))
+            let status = samples.withUnsafeMutableBytes { raw -> OSStatus in
+                var buffers = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(mNumberChannels: channels, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+                )
+                return render(flags, time, bus, count, &buffers, nil)
+            }
+            guard status == noErr else { return status }
+        }
+        self.frames.append(samples)
         self.onDeliver()
         return noErr
     }
