@@ -90,7 +90,16 @@ interface SimCaptureHandle {
   subscribe(codec: number, onFrame: RawFrameCallback): Promise<NativeUnsubscribe>;
 }
 
+interface NativeKeychainMailbox {
+  tryLock(path: string): boolean;
+  unlock(): void;
+  publish(nonce: string, request: string, now: number): Promise<string>;
+  readAnswer(nonce: string): Promise<string | null>;
+  finish(name: string, keepQueued: boolean): Promise<boolean>;
+}
+
 interface NativeAddon {
+  KeychainMailbox: new (container: string) => NativeKeychainMailbox;
   convertScreenshot(bytes: Uint8Array, maxWidth: number, quality?: number): Promise<Uint8Array>;
   SimHID: new (udid: string) => SimHIDHandle;
   SimCapture: new (
@@ -211,6 +220,11 @@ let addon: NativeAddon | undefined;
 function load(): NativeAddon {
   if (!addon) addon = require(resolveAddon()) as NativeAddon;
   return addon;
+}
+
+/** Descriptor-relative I/O for a mailbox the app can change while it is open. */
+export function createKeychainMailbox(container: string): NativeKeychainMailbox {
+  return new (load().KeychainMailbox)(container);
 }
 
 /**

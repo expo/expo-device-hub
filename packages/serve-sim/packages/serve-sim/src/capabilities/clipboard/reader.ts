@@ -6,7 +6,7 @@ import { debugPasteboard } from "../../debug";
 import { frontmostAppOf } from "../../foreground-tracker";
 import { isCapabilityEnabled } from "../runtime/manager";
 import { readLaunchState } from "../runtime/state";
-import { simctl } from "../../simctl";
+import { isContainerPath, simctl } from "../../simctl";
 import { withStateLock } from "../../state-lock";
 import {
   MAX_PASTEBOARD_TEXT_BYTES,
@@ -140,11 +140,6 @@ async function takeInjectedAnswer(
   } finally {
     if (claimed) await fs.rm(readingPath, { force: true });
   }
-}
-
-/** A real data container, not "(null)" and not a relative path we would write into cwd. */
-function isContainerPath(container: string): boolean {
-  return container.startsWith("/");
 }
 
 export async function requestInjectedPasteboard(
