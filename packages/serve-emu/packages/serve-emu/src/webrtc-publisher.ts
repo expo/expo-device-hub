@@ -307,6 +307,39 @@ function sectionForMid(
   return null;
 }
 
+/**
+ * Sets `stereo=1;sprop-stereo=1` on the Opus fmtp of the audio m-line that serve-emu sends on.
+ * node-datachannel copies the offer's fmtp into the answer, and Chrome offers no `stereo=1`.
+ */
+export function setOpusStereo(sdp: string, mid: string, payloadType: number): string {
+  // @ref-pending LLP 0032#negotiation — stereo from capture to playback
+  const eol = sdpEol(sdp);
+  const lines = sdp.split(/\r?\n/);
+  const section = sectionForMid(lines, mid);
+  if (!section) return sdp;
+  const prefix = `a=fmtp:${payloadType} `;
+  const index = lines.findIndex(
+    (line, at) => at >= section.start && at < section.end && line.startsWith(prefix),
+  );
+  const params = (index >= 0 ? lines[index]!.slice(prefix.length).split(";") : [])
+    .map((param) => param.trim())
+    .filter((param) => param && !/^sprop-stereo=/i.test(param));
+  const stereoAt = params.findIndex((param) => /^stereo=/i.test(param));
+  params.splice(stereoAt >= 0 ? stereoAt : params.length, stereoAt >= 0 ? 1 : 0, "stereo=1");
+  const fmtp = `${prefix}${[...params, "sprop-stereo=1"].join(";")}`;
+  if (index >= 0) lines[index] = fmtp;
+  else {
+    const rtpmap = lines.findIndex(
+      (line, at) =>
+        at >= section.start && at < section.end && line.startsWith(`a=rtpmap:${payloadType} `),
+    );
+    let end = section.end; // Before the empty string after a final line break.
+    while (end > section.start + 1 && lines[end - 1] === "") end--;
+    lines.splice(rtpmap >= 0 ? rtpmap + 1 : end, 0, fmtp);
+  }
+  return lines.join(eol);
+}
+
 export function injectVideoSsrc(sdp: string, mid: string, ssrc: number): string {
   return injectSsrc(sdp, mid, ssrc, "video");
 }
@@ -692,7 +725,10 @@ class WebRtcPeer {
     if (/^m=audio /m.test(sdp)) {
       const audioMid = audio ? audio.media.mid : null;
       sdp = setAudioDirections(sdp, audioMid);
-      if (audioMid !== null) sdp = injectSsrc(sdp, audioMid, this.audioSsrc, "audio");
+      if (audio) {
+        sdp = injectSsrc(sdp, audio.media.mid, this.audioSsrc, "audio");
+        sdp = setOpusStereo(sdp, audio.media.mid, audio.media.payloadType);
+      }
     }
     return { type: finalDescription.type, sdp };
   }

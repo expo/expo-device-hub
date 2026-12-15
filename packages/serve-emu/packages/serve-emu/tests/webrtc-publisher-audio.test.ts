@@ -5,6 +5,7 @@ import {
   setAudioDirections,
   injectVideoSsrc,
   selectOpusMedia,
+  setOpusStereo,
   type WebRtcAudioSource,
   WebRtcPublisher,
 } from "../src/webrtc-publisher.ts";
@@ -331,6 +332,34 @@ describe("setAudioDirections", () => {
   });
 });
 
+describe("setOpusStereo", () => {
+  test("sets stereo=1 and sprop-stereo=1 on the sent Opus fmtp only", () => {
+    // node-datachannel copies the offer's fmtp into the answer; Chrome offers no stereo=1.
+    const answer = [
+      ...ANSWER_VIDEO,
+      ...["m=audio 9 RTP 111 63", "a=mid:1", "a=sendonly", "a=rtpmap:111 opus/48000/2"],
+      ...["a=fmtp:111 minptime=10;stereo=0;useinbandfec=1", "a=fmtp:63 111/111"],
+      ...["m=audio 9 RTP 111", "a=mid:2", "a=rtpmap:111 opus/48000/2", "a=fmtp:111 minptime=10"],
+    ].join("\r\n");
+    const result = setOpusStereo(answer, "1", 111);
+    expect(section(result, "audio")).toContain(
+      "a=fmtp:111 minptime=10;stereo=1;useinbandfec=1;sprop-stereo=1",
+    );
+    expect(result).toContain("a=fmtp:63 111/111\r\nm=audio 9 RTP 111");
+    expect(result.endsWith("a=fmtp:111 minptime=10")).toBe(true);
+  });
+
+  test("adds the fmtp after the Opus rtpmap, or at the section end, and keeps line endings", () => {
+    const answer = ["m=audio 9 RTP 111", "a=mid:1", "a=rtpmap:111 opus/48000/2", "a=rtcp-mux"];
+    expect(setOpusStereo(answer.join("\n"), "1", 111)).toBe(
+      [...answer.slice(0, 3), "a=fmtp:111 stereo=1;sprop-stereo=1", "a=rtcp-mux"].join("\n"),
+    );
+    expect(setOpusStereo("m=audio 9 RTP 111\na=mid:1\n", "1", 111)).toBe(
+      "m=audio 9 RTP 111\na=mid:1\na=fmtp:111 stereo=1;sprop-stereo=1\n",
+    );
+  });
+});
+
 describe("WebRtcPublisher audio", () => {
   test("answers an offer without audio exactly as before, and never asks the source", async () => {
     const source = new FakeAudioSource();
@@ -386,6 +415,7 @@ describe("WebRtcPublisher audio", () => {
     });
     const audioLines = section(answer.sdp, "audio");
     expect(audioLines).toContain("a=sendonly");
+    expect(audioLines).toContain("a=fmtp:111 stereo=1;sprop-stereo=1");
     const audioSsrc = Number(/^a=ssrc:(\d+) cname:serve-emu$/m.exec(audioLines.join("\n"))?.[1]);
     const videoSsrc = Number(/a=ssrc:(\d+)/.exec(section(answer.sdp, "video").join("\n"))![1]);
     expect(audioSsrc).toBeGreaterThan(0);

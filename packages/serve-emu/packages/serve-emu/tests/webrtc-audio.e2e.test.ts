@@ -12,7 +12,7 @@ import {
   prepareAudioDevice,
   tapCenter,
 } from "./fixtures/android-device.ts";
-import { dominantFrequency, windowPeaks } from "./fixtures/audio.ts";
+import { dominantFrequency, stereoChannel, windowPeaks } from "./fixtures/audio.ts";
 import { decodeOggOpus, oggOpusFile } from "./fixtures/opus.ts";
 
 const ndc = createRequire(import.meta.url)("node-datachannel") as typeof nodeDataChannel;
@@ -89,7 +89,8 @@ async function connectTestPeer(serverUrl: string) {
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
   );
   const audio = new ndc.Audio("1", "RecvOnly");
-  audio.addOpusCodec(OPUS_PT);
+  // Chrome's Opus fmtp, with the stereo=1 that the browser layer adds (LLP 0032).
+  audio.addOpusCodec(OPUS_PT, "minptime=10;useinbandfec=1;stereo=1");
   const videoTrack = pc.addTrack(video);
   const audioTrack = pc.addTrack(audio);
   const received = { video: [] as RtpPacket[], audio: [] as RtpPacket[] };
@@ -149,9 +150,12 @@ describe.skipIf(!E2E_SERIAL)("WebRTC audio from a real serve-emu and emulator", 
       const audioLines = audioSection(peer.answer.sdp);
       expect(audioLines).toContain("a=sendonly");
       expect(audioLines).toMatch(/a=ssrc:\d+ cname:serve-emu/);
+      expect(audioLines).toContain(
+        `a=fmtp:${OPUS_PT} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1`,
+      );
 
       await Bun.sleep(1_500);
-      await playTone(serial, 1_000, 1_500);
+      await playTone(serial, 1_000, 1_500, 1_500); // 1 kHz left, 1.5 kHz right
       await Bun.sleep(1_000);
       await tapCenter(serial);
       await Bun.sleep(1_500);
@@ -170,7 +174,8 @@ describe.skipIf(!E2E_SERIAL)("WebRTC audio from a real serve-emu and emulator", 
       );
       expect([...steps]).toEqual([960]);
 
-      const samples = decodeOggOpus(oggOpusFile(ordered.map((packet) => packet.payload)));
+      const stereo = decodeOggOpus(oggOpusFile(ordered.map((packet) => packet.payload)), 2);
+      const [samples, right] = [stereoChannel(stereo, 0), stereoChannel(stereo, 1)];
       const peaks = windowPeaks(samples, WINDOW_SAMPLES);
       console.log(`webrtc audio e2e: 100 ms window peaks ${peaks.join(",")}`);
       const loudest = Math.max(...peaks);
@@ -181,6 +186,7 @@ describe.skipIf(!E2E_SERIAL)("WebRTC audio from a real serve-emu and emulator", 
       expect(Math.max(...peaks.slice(0, 5))).toBeLessThan(100);
       const middle = (loud[Math.floor(loud.length / 2)]! - 1) * WINDOW_SAMPLES;
       expect(dominantFrequency(samples.subarray(middle, middle + 3 * WINDOW_SAMPLES))).toBe(1_000);
+      expect(dominantFrequency(right.subarray(middle, middle + 3 * WINDOW_SAMPLES))).toBe(1_500);
       expect(Math.max(...peaks.slice(loud.at(-1)! + 5))).toBeGreaterThan(100);
     } finally {
       await peer?.close();

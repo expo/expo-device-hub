@@ -26,6 +26,11 @@ export function dominantFrequency(samples: ArrayLike<number>): number {
   return best;
 }
 
+/** One channel (0 left, 1 right) of interleaved stereo samples. */
+export function stereoChannel(samples: Int16Array, channel: 0 | 1): Int16Array {
+  return samples.filter((_, index) => index % 2 === channel);
+}
+
 /** The largest absolute sample in each window of `windowSamples`. */
 export function windowPeaks(samples: ArrayLike<number>, windowSamples: number): number[] {
   const peaks: number[] = [];

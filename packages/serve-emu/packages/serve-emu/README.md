@@ -786,8 +786,9 @@ available viewer transports, and ICE configuration to the authenticated UI;
 
 WebRTC also carries an emulator's audio output. When the offer has a receivable
 Opus audio m-line, the device is an emulator, and the host's ffmpeg has
-libopus, the answer sends 20 ms Opus packets on that m-line (gRPC
-`streamAudio`, encoded on the host). Otherwise the answer marks every audio
+libopus, the answer sends 20 ms stereo Opus packets on that m-line (gRPC
+`streamAudio`, encoded on the host), with `stereo=1;sprop-stereo=1` in its
+Opus `a=fmtp` line. Otherwise the answer marks every audio
 m-line `inactive`, and video works as before. One capture for each emulator
 serves every viewer; it runs only while a viewer's audio track is open, and it
 sends silence while the device plays nothing. Emulators keep `-no-audio`, so

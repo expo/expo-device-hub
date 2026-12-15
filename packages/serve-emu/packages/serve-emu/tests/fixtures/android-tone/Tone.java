@@ -2,18 +2,18 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 
-/** Plays a 48 kHz stereo sine as app media audio. Run with app_process (android-device.ts). */
+/** Plays a 48 kHz stereo sine (args: Hz, ms, right Hz) as app media audio, with app_process. */
 public final class Tone {
   public static void main(String[] args) throws Exception {
     int frequency = Integer.parseInt(args[0]);
     int millis = Integer.parseInt(args[1]);
+    int right = args.length > 2 ? Integer.parseInt(args[2]) : frequency;
     int rate = 48000;
     int frames = rate * millis / 1000;
     short[] pcm = new short[frames * 2];
     for (int i = 0; i < frames; i++) {
-      short value = (short) Math.round(0.5 * 32767 * Math.sin(2 * Math.PI * frequency * i / rate));
-      pcm[2 * i] = value;
-      pcm[2 * i + 1] = value;
+      pcm[2 * i] = (short) Math.round(0.5 * 32767 * Math.sin(2 * Math.PI * frequency * i / rate));
+      pcm[2 * i + 1] = (short) Math.round(0.5 * 32767 * Math.sin(2 * Math.PI * right * i / rate));
     }
     AudioTrack track = new AudioTrack.Builder()
         .setAudioAttributes(new AudioAttributes.Builder()
