@@ -1,9 +1,10 @@
 /**
  * LLP 0032 browser playback E2E in real Chrome, with the autoplay rule that needs a gesture:
  * the controls appear only after audio RTP arrives, start muted with no path to the speakers,
- * stay muted after a click elsewhere, unmute from a real click on the button, play again without
- * a click when the browser suspends or closes the context, and remember the volume but not the
- * unmute.
+ * show the "playing sound" sign after a click elsewhere, unmute from a real click on the
+ * button, play again without a click when the browser suspends or closes the context, remember
+ * the volume but not the unmute, and stay hidden when the answer accepts audio but no audio
+ * arrives.
  *
  *   bun run --filter expo-device-hub test:e2e:audio-playback
  *
@@ -14,17 +15,20 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
+import { answerAcceptsAudio } from "../../../@expo/hub-client/src/webrtc-audio";
 import { openBrowser } from "./browser-driver";
 
 type Browser = Awaited<ReturnType<typeof openBrowser>>;
 type ControlsState = {
   muted: string;
+  playing: string;
   volume: string;
   stored: string | null;
   context: string | null;
   speakers: number;
   gain: number | null;
   videoMuted: boolean | null;
+  touches: number;
 } | null;
 
 const READ_CONTROLS = `(() => {
@@ -34,12 +38,14 @@ const READ_CONTROLS = `(() => {
   const gain = probe.gains.at(-1);
   return {
     muted: controls.dataset.audioMuted,
+    playing: controls.dataset.audioPlaying,
     volume: controls.querySelector('input[type="range"]').value,
     stored: localStorage.getItem("expo-device-hub:audio-volume"),
     context: probe.contexts.at(-1)?.state ?? null,
     speakers: probe.speakerConnections - probe.speakerDisconnections,
     gain: gain ? gain.gain.value : null,
     videoMuted: document.querySelector("video")?.muted ?? null,
+    touches: probe.touches,
   };
 })()`;
 
@@ -111,12 +117,16 @@ export async function runPlaybackChecks(
   );
   log(`controls appeared muted; context ${state!.context}`);
 
-  // A click elsewhere on the page is a gesture too, and still plays no sound.
+  // Any click on the page wakes the level meter; the speakers stay disconnected.
   await browser.click(700, 600);
-  await pause(500);
-  state = await browser.evaluate<ControlsState>(READ_CONTROLS);
-  check(state!.muted === "true" && state!.speakers === 0, "A page click plays no sound", state);
-  log("a click elsewhere keeps it muted, no speaker connection");
+  state = await waitFor<ControlsState>(
+    browser,
+    READ_CONTROLS,
+    (next) => next?.playing === "true",
+    "playing-sound sign while muted",
+  );
+  check(state!.muted === "true" && state!.speakers === 0, "The sign plays no sound", state);
+  log("playing-sound sign shown while muted, no speaker connection");
 
   await clickMute(browser);
   state = await waitFor<ControlsState>(
@@ -128,7 +138,9 @@ export async function runPlaybackChecks(
   );
   check(state!.speakers === 1, "Unmute connects the gain node to the speakers once", state);
   check(state!.gain === 1, "Unmute plays at the default volume", state);
+  check(state!.playing === "false", "No playing sign while unmuted", state);
   check(state!.videoMuted === true, "The video element stays muted", state);
+  check(state!.touches === 0, "A click on the controls sends no touch to the device", state);
   log("unmuted by a real click: speakers connected, context running");
 
   await browser.evaluate(SET_VOLUME(0.3));
@@ -181,6 +193,34 @@ export async function runPlaybackChecks(
 
   const errors = await browser.evaluate<string[]>("window.__audioE2E.errors");
   check(errors.length === 0, "No page errors", errors);
+}
+
+export async function runNoRtpCheck(
+  browser: Browser,
+  pageUrl: string,
+  log: (step: string) => void,
+) {
+  await load(browser, `${pageUrl}?mode=no-rtp`, "no-rtp");
+  const answer = await waitFor<string>(
+    browser,
+    "window.__audioE2E.answer",
+    (sdp) => sdp.length > 0,
+    "no-rtp answer",
+  );
+  check(answerAcceptsAudio(answer), "The no-rtp answer accepts audio (sendonly with an SSRC)");
+  // The peer connected: video from the same answer decodes.
+  await waitFor<number>(
+    browser,
+    "window.__audioE2E.framesDecoded",
+    (frames) => frames > 0,
+    "no-rtp video",
+  );
+  await pause(4_000);
+  const state = await browser.evaluate<ControlsState>(READ_CONTROLS);
+  check(state === null, "No control without audio RTP", state);
+  const errors = await browser.evaluate<string[]>("window.__audioE2E.errors");
+  check(errors.length === 0, "No page errors", errors);
+  log("answer accepted audio but no RTP arrived: no control");
 }
 
 /**
@@ -265,6 +305,7 @@ if (import.meta.main) {
       join(artifacts, "controls.png"),
       Buffer.from(await browser.screenshot(), "base64"),
     );
+    await runNoRtpCheck(browser, pageUrl, log);
   } catch (error) {
     failed = true;
     console.error(String(error));

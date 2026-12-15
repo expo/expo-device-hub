@@ -1,6 +1,10 @@
 import { type ComponentType, type CSSProperties, useLayoutEffect, useState } from "react";
 
 import {
+  AudioControls,
+  type DeviceAudioState,
+  useDeviceAudio,
+  useMobileViewport,
   usePlaybackRecovery,
   type AgentInteraction,
   type DeviceClient,
@@ -83,6 +87,24 @@ const PLACEHOLDER_RATIO: Record<Device["platform"], number> = {
   android: 320 / 711,
 };
 
+/** Below the frame on a wide page; in the screen's corner on a phone, where the toolbar is far. */
+function FrameAudioControls({
+  audio,
+  preserveKeyboardFocus,
+}: {
+  audio: DeviceAudioState;
+  preserveKeyboardFocus: boolean;
+}) {
+  const viewport = useMobileViewport();
+  return (
+    <AudioControls
+      audio={audio}
+      placement={viewport.mobile ? "overlay" : "below-frame"}
+      preserveKeyboardFocus={preserveKeyboardFocus}
+    />
+  );
+}
+
 /**
  * The selected device's screen. When a {@link DeviceClient} connection is active
  * (a serve-sim/serve-emu server is selected) it renders the live, interactive
@@ -154,6 +176,13 @@ export function PhoneFrame({
   onLoadingChange?: (loading: boolean) => void;
 }) {
   const playback = usePlaybackRecovery(client ?? {});
+  const live = client && client.status !== "idle";
+  // The frame owns the device audio, not the screen inside it: the controls then sit outside
+  // the clipped screen, work while the 3D model loads, and keep playing across 2D and 3D.
+  const audio = useDeviceAudio(live && client?.videoKind === "video" ? client.audioTrack : null);
+  const audioControls = audio.available && (
+    <FrameAudioControls audio={audio} preserveKeyboardFocus={preserveKeyboardFocus} />
+  );
   const needsRecovery =
     !!client &&
     client.status !== "idle" &&
@@ -214,7 +243,6 @@ export function PhoneFrame({
         .map((corner) => `${corner.toFixed(3)}cqw`)
         .join(" ")
     : undefined;
-  const live = client && client.status !== "idle";
   // The model needs the device's model file and, for the iPhone Duo, its fold state and both displays.
   const modelPreview =
     live && foldPreview?.mode === "3d" && DeviceModelScreen
@@ -230,6 +258,13 @@ export function PhoneFrame({
   const error = live && client.status === "error" ? (client.error ?? "Disconnected") : null;
   const overlayVisible =
     !!agentInteraction && hovered && dismissedInteractionId !== agentInteraction.id;
+  // The audio pill is a child of the frame but not part of the screen: it shows no takeover
+  // overlay. `pointerover` fires again when the pointer moves between them. Touch and pen
+  // leave the hover state as it is.
+  const trackHover = (event: { pointerType: string; target: EventTarget }) => {
+    if (event.pointerType !== "mouse") return;
+    setHovered(!(event.target as Element).closest?.("[data-audio-controls]"));
+  };
 
   const takeoverOverlay = (
     <div
@@ -259,9 +294,7 @@ export function PhoneFrame({
         data-device-model={modelPreview.model.id}
         data-agent-active={agentInteraction ? "true" : "false"}
         style={modelStageStyle(modelPreview.model)}
-        onPointerEnter={(event) => {
-          if (event.pointerType === "mouse") setHovered(true);
-        }}
+        onPointerOver={trackHover}
         onPointerLeave={() => setHovered(false)}
       >
         <div data-testid="device-screen-clip" style={{ position: "absolute", inset: 0 }}>
@@ -272,6 +305,7 @@ export function PhoneFrame({
             modelUrl={modelPreview.url}
             onCopy={onCopy}
             preserveKeyboardFocus={preserveKeyboardFocus}
+            showAudioControls={false}
             onModelSettledChange={(settled) => setModelSettledDevice(settled ? device.id : null)}
             {...modelOptions}
           />
@@ -288,6 +322,7 @@ export function PhoneFrame({
           />
           {takeoverOverlay}
         </div>
+        {audioControls}
       </div>
     );
   }
@@ -332,6 +367,7 @@ export function PhoneFrame({
             agentInteraction={agentInteraction}
             onCopy={onCopy}
             preserveKeyboardFocus={preserveKeyboardFocus}
+            showAudioControls={false}
           />
         )}
       </div>
@@ -357,9 +393,7 @@ export function PhoneFrame({
       data-display-corners={displayCorners ? "device" : undefined}
       data-agent-active={agentInteraction ? "true" : "false"}
       style={borderRadius ? { ...wrapperStyle, borderRadius } : wrapperStyle}
-      onPointerEnter={(event) => {
-        if (event.pointerType === "mouse") setHovered(true);
-      }}
+      onPointerOver={trackHover}
       onPointerLeave={() => setHovered(false)}
     >
       {DeviceShape ? (
@@ -388,6 +422,7 @@ export function PhoneFrame({
           {screenContent}
         </div>
       )}
+      {audioControls}
     </div>
   );
 }

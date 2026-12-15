@@ -32,6 +32,7 @@ export type SkewResult = {
   framesDecoded: number;
   audioPackets: number;
   audioTrackShown: boolean;
+  controlShown: boolean;
   videoMuted: boolean | null;
   errors: string[];
 };
@@ -54,6 +55,7 @@ export function skewFailures(result: SkewResult): string[] {
   if (result.answerAcceptsAudio)
     failures.push("this server sends audio; run the suite against a server without audio");
   if (result.audioTrackShown) failures.push("no device audio track may be reported");
+  if (result.controlShown) failures.push("no audio control may show");
   if (result.errors.length) failures.push(`page errors: ${result.errors.join("; ")}`);
   return failures;
 }

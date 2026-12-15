@@ -19,8 +19,10 @@ import {
   useState,
 } from "react";
 
+import { AudioControls } from "../AudioControls";
 import { listenForInputCancellation } from "../input-cancellation";
 import { type DeviceClient, type DeviceDisplay } from "../types";
+import { useDeviceAudio } from "../useDeviceAudio";
 import { useDeviceKeyboard } from "../useDeviceKeyboard";
 
 import { type DeviceModelDescription, modelDisplay } from "./device-models";
@@ -67,6 +69,9 @@ export interface DeviceModelScreenProps {
    * a consumer's keyboard capture input keeps a mobile browser's keyboard open.
    */
   preserveKeyboardFocus?: boolean;
+  /** Show the device audio controls. Set false when an enclosing frame plays the audio, and on
+   * all but one view of a client: two unmuted views of one client play the track twice. */
+  showAudioControls?: boolean;
 }
 
 const HOST_STYLE: CSSProperties = {
@@ -162,6 +167,7 @@ export function DeviceModelScreen({
   onModelSettledChange,
   onCopy,
   preserveKeyboardFocus = false,
+  showAudioControls = true,
 }: DeviceModelScreenProps) {
   const {
     fold: reportedFold,
@@ -169,11 +175,14 @@ export function DeviceModelScreen({
     displays,
     screen,
     framePresented,
+    videoKind,
+    audioTrack,
     cancelInput,
     sendTouch,
     sendMultiTouch,
     sendScroll,
   } = client;
+  const audio = useDeviceAudio(showAudioControls && videoKind === "video" ? audioTrack : null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   // A non-finite angle, from a custom client, is an unknown angle. Views and
   // the scene's spring built from it would stay non-finite for good.
@@ -258,7 +267,9 @@ export function DeviceModelScreen({
       aria-hidden={hidden || undefined}
       inert={hidden || undefined}
       style={hidden ? { ...HOST_STYLE, opacity: 0, pointerEvents: "none" } : HOST_STYLE}
-      onPointerDownCapture={() => {
+      onPointerDownCapture={(event) => {
+        // The audio controls keep the focus they take, so Space toggles mute.
+        if ((event.target as Element).closest?.("[data-audio-controls]")) return;
         if (!preserveKeyboardFocus) hostRef.current?.focus({ preventScroll: true });
       }}
       onBlur={releasePressedKeys}
@@ -302,6 +313,9 @@ export function DeviceModelScreen({
           <ScreenSource client={client} />
         )}
       </DuoModelView>
+      {showAudioControls && (
+        <AudioControls audio={audio} preserveKeyboardFocus={preserveKeyboardFocus} />
+      )}
     </div>
   );
 }
