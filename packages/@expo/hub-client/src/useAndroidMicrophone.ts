@@ -105,7 +105,7 @@ export function useAndroidMicrophone({
     }
     session.stop();
     setBrowserMicrophoneState("idle");
-    if (refreshAfterClose) {
+    if (refreshAfterClose && session.state === "streaming") {
       // Clear local stream display immediately so UI does not stall on "stream" while WS closes.
       setMicrophone((current) =>
         current.status?.source.kind === "stream"
@@ -159,6 +159,7 @@ export function useAndroidMicrophone({
 
       setMicrophoneError(null);
       setMicrophonePending(true);
+      let refreshAfterFinish = false;
 
       void sessionFetch(deviceApiUrl(baseUrl, path, device), init)
         .then(async (response) => {
@@ -182,12 +183,24 @@ export function useAndroidMicrophone({
           if (!isCurrent()) return;
           if (sessionMode === "replace-on-success") replacingSessionRef.current = false;
           setMicrophoneError("Microphone update failed");
+          // If another source displaced our stream while this upload was in flight, onEnd skipped
+          // its refresh assuming the upload response would update status; reconcile after finish.
+          if (sessionMode === "replace-on-success" && !sessionRef.current) {
+            refreshAfterFinish = true;
+          }
         })
         .finally(() => {
           if (!tracker.finish(request)) return;
           if (sessionMode === "replace-on-success") replacingSessionRef.current = false;
           versionRef.current++;
           setMicrophonePending(false);
+          if (
+            refreshAfterFinish &&
+            scopeRef.current === scope &&
+            connectionScopeRef.current === connectionScope
+          ) {
+            refreshRef.current();
+          }
         });
     },
     [active, baseUrl, connectionScope, device, scope, scopeRef, sessionFetch, stopSession],

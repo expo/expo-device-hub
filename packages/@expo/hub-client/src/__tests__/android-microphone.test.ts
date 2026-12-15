@@ -331,4 +331,23 @@ describe("applying a microphone read", () => {
     };
     expect(applyMicrophoneRead(held, physical, false).supported).toBe(false);
   });
+
+  test("androidMicrophoneErrorMessage extracts both string and structured Hub error payloads", () => {
+    expect(androidMicrophoneErrorMessage(400, { error: "bad wav" })).toBe("bad wav");
+    expect(
+      androidMicrophoneErrorMessage(401, {
+        ok: false,
+        error: { code: "unauthorized", message: "Session token required" },
+      }),
+    ).toBe("Session token required");
+    expect(
+      androidMicrophoneErrorMessage(403, {
+        ok: false,
+        error: { code: "forbidden", message: "Forbidden origin" },
+      }),
+    ).toBe("Forbidden origin");
+    expect(androidMicrophoneErrorMessage(500, { ok: false, error: { code: "oops" } })).toBe(
+      "Microphone update failed (500)",
+    );
+  });
 });

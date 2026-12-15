@@ -134,7 +134,7 @@ export class FakeWorkletNode extends FakeNode {
 
 export class FakeAudioContext {
   sampleRate = 48_000;
-  state: "suspended" | "running" | "closed" = "running";
+  state: "suspended" | "running" | "closed" | "interrupted" = "running";
   readonly destination = new FakeNode("destination");
   readonly processors = new Map<string, new () => FakeProcessor>();
   readonly workletNodes: FakeWorkletNode[] = [];

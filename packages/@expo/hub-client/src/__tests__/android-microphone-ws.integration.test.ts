@@ -36,7 +36,10 @@ const { createRouter, fromWsMicSocket } = (await import(`${EMU_SRC}/middleware.t
 };
 const { MicInjector, MicInjectors } = (await import(`${EMU_SRC}/mic-injector.ts`)) as {
   MicInjector: new (serial: string, dependencies: object) => Injector;
-  MicInjectors: new (create: (serial: string) => Injector) => {
+  MicInjectors: new (options: {
+    create: (serial: string) => Injector;
+    readBootId: (serial: string) => string | null;
+  }) => {
     get(serial: string): Injector;
     disposeAll(): Promise<void>;
   };
@@ -61,8 +64,8 @@ type Incoming = { url?: string; headers: Record<string, string | string[] | unde
 const packets: Buffer[] = [];
 let callsOpened = 0;
 let callsEnded = 0;
-const injectors = new MicInjectors(
-  (serial) =>
+const injectors = new MicInjectors({
+  create: (serial) =>
     new MicInjector(serial, {
       isRecording: async () => true,
       openStream: async () => {
@@ -79,7 +82,8 @@ const injectors = new MicInjectors(
       },
       log: () => {},
     }),
-);
+  readBootId: () => null,
+});
 const devices = [{ serial: SERIAL, state: "device" }];
 const router = createRouter(
   { sessionToken: TOKEN },

@@ -177,6 +177,8 @@ export interface BrowserMicrophoneSessionOptions {
   onClosed?: () => void;
   /** Maximum time to wait for a suspended `AudioContext` to resume (Safari/WebKit guard). */
   resumeTimeoutMs?: number;
+  /** Maximum time to wait for `/ws/microphone` to accept the stream (`mic-status`). */
+  connectTimeoutMs?: number;
   environment?: Partial<BrowserMicrophoneEnvironment>;
 }
 
@@ -526,6 +528,7 @@ function createScriptCapture(
 const SOCKET_OPEN = 1;
 const STOP_MESSAGE = JSON.stringify({ type: "stop" });
 const DEFAULT_RESUME_TIMEOUT_MS = 2_500;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const RESUME_TIMEOUT = "Could not start browser audio capture. Click to try again.";
 
 /**
@@ -622,13 +625,15 @@ export function startBrowserMicrophoneSession(
   const run = async () => {
     if (ended) return;
     environment.window?.addEventListener("pagehide", onPageHide);
-    if (isBlockedByPolicy(environment)) {
-      requestFrameMicrophonePermission(environment);
-      return fail(POLICY_BLOCKED);
-    }
+    // @ref LLP 0010#framed-previews — check browser API support before requesting a frame reload
     const mediaDevices = environment.navigator?.mediaDevices;
     if (typeof mediaDevices?.getUserMedia !== "function") {
       return fail(environment.isSecureContext ? NO_CAPTURE : INSECURE_PAGE);
+    }
+    if (!environment.AudioContext) return fail(NO_AUDIO);
+    if (isBlockedByPolicy(environment)) {
+      requestFrameMicrophonePermission(environment);
+      return fail(POLICY_BLOCKED);
     }
 
     let media: BrowserMicStream;
@@ -651,10 +656,9 @@ export function startBrowserMicrophoneSession(
     }
     for (const track of tracks) track.addEventListener("ended", onTrackEnded);
 
-    if (!environment.AudioContext) return fail(NO_AUDIO);
     const audio = new environment.AudioContext();
     context = audio;
-    if (audio.state === "suspended") {
+    if (audio.state !== "running") {
       const resumeTimeoutMs = options.resumeTimeoutMs ?? DEFAULT_RESUME_TIMEOUT_MS;
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -670,7 +674,7 @@ export function startBrowserMicrophoneSession(
         wake = null;
       });
       if (ended) return;
-      if (timedOut && audio.state === "suspended") {
+      if (timedOut && audio.state !== "running") {
         return fail(RESUME_TIMEOUT);
       }
     }
@@ -704,7 +708,6 @@ export function startBrowserMicrophoneSession(
     capture = active;
     nodes.push(active.node);
 
-    let opened = false;
     let accepted = false;
     let backendError: string | null = null;
     let live: BrowserMicSocket;
@@ -721,14 +724,17 @@ export function startBrowserMicrophoneSession(
     }
     live.binaryType = "arraybuffer";
     socket = live;
+    let resolveAccepted: (() => void) | null = null;
     live.addEventListener("message", (event: { data: unknown }) => {
       if (ended) return;
       const message = parseAndroidMicrophoneWsMessage(event.data);
       if (!message) return;
       if (message.type === "mic-status") {
+        const firstAccept = !accepted;
         accepted = true;
         backendError = null;
         options.onStatus?.(message.microphone);
+        if (firstAccept) resolveAccepted?.();
       } else if (message.type === "error") {
         // The backend sends its reason before refusing an unaccepted socket. Once the stream is
         // accepted, keep errors non-sticky so a later network drop is not masked by an old frame error.
@@ -739,18 +745,28 @@ export function startBrowserMicrophoneSession(
         finish(message.reason, STOPPED_MESSAGES[message.reason]);
       }
     });
-    const onDrop = () => fail(backendError ?? (opened ? CONNECTION_LOST : CONNECT_FAILED));
+    const onDrop = () => fail(backendError ?? (accepted ? CONNECTION_LOST : CONNECT_FAILED));
     live.addEventListener("close", onDrop);
     live.addEventListener("error", onDrop);
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    let connectTimedOut = false;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
     await new Promise<void>((resolve) => {
       wake = resolve;
-      live.addEventListener("open", () => {
-        opened = true;
+      resolveAccepted = resolve;
+      connectTimer = setTimeout(() => {
+        connectTimedOut = true;
         resolve();
-      });
+      }, connectTimeoutMs);
+    }).finally(() => {
+      if (connectTimer !== null) clearTimeout(connectTimer);
+      resolveAccepted = null;
+      wake = null;
     });
-    wake = null;
     if (ended) return;
+    if (connectTimedOut && !accepted) {
+      return fail(CONNECT_FAILED);
+    }
 
     // The gain is 0, so the microphone never plays on the speakers. The path to the destination
     // only makes the browser run the capture node.

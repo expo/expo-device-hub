@@ -108,9 +108,19 @@ afterEach(async () => {
   restoreGlobals();
 });
 
-type Props = { device?: string; active?: boolean; token?: string };
+type Props = {
+  device?: string;
+  active?: boolean;
+  token?: string;
+  startSession?: (options: BrowserMicrophoneSessionOptions) => FakeSession;
+};
 
-function Harness({ device = "emulator-5554", active = true, token = "secret" }: Props) {
+function Harness({
+  device = "emulator-5554",
+  active = true,
+  token = "secret",
+  startSession: customStartSession = startSession,
+}: Props) {
   const scope = `${BASE}|${device}`;
   const scopeRef = useRef(scope);
   useLayoutEffect(() => {
@@ -123,7 +133,7 @@ function Harness({ device = "emulator-5554", active = true, token = "secret" }: 
     scope,
     scopeRef,
     token,
-    startSession,
+    startSession: customStartSession,
   });
   return null;
 }
@@ -716,4 +726,118 @@ test("a saved stopBrowserMicrophone from device A does not stop capture on devic
   await act(async () => client.stopBrowserMicrophone());
   expect(sessions[0]!.stops).toBe(1);
   expect(client.browserMicrophoneState).toBe("idle");
+});
+
+test("cancelling while requesting does not overwrite another client's live stream with silence", async () => {
+  respond = () => ok(LIVE);
+  await mount();
+  expect(client.microphone?.source).toEqual(LIVE);
+
+  // Start requesting (not yet streaming), then cancel with a deferred close.
+  let closeCallback: (() => void) | undefined;
+  const deferredStart = (options: BrowserMicrophoneSessionOptions) => {
+    const session: FakeSession = {
+      options,
+      stops: 0,
+      stop() {
+        session.stops++;
+        closeCallback = options.onClosed;
+      },
+    };
+    sessions.push(session);
+    return session;
+  };
+  await update({ startSession: deferredStart });
+  await act(async () => client.startBrowserMicrophone());
+  expect(client.browserMicrophoneState).toBe("requesting");
+
+  await act(async () => client.stopBrowserMicrophone());
+  expect(client.browserMicrophoneState).toBe("idle");
+  // Other client's live stream stays visible instead of flashing silence.
+  expect(client.microphone?.source).toEqual(LIVE);
+  await act(async () => closeCallback?.());
+});
+
+test("deferred onClosed refreshes once closed and ignores stale closes after a newer start", async () => {
+  const closeCallbacks: Array<(() => void) | undefined> = [];
+  const deferredStart = (options: BrowserMicrophoneSessionOptions) => {
+    const session: FakeSession = {
+      options,
+      stops: 0,
+      stop() {
+        log.push("stop");
+        session.stops++;
+        closeCallbacks.push(options.onClosed);
+      },
+    };
+    sessions.push(session);
+    return session;
+  };
+  await mount({ startSession: deferredStart });
+  await act(async () => client.startBrowserMicrophone());
+  await act(async () => sessions[0]!.options.onStreaming?.());
+  log.length = 0;
+
+  // Stop without closing yet: no refresh GET until onClosed fires.
+  await act(async () => client.stopBrowserMicrophone());
+  expect(log).toEqual(["stop"]);
+
+  // A new capture starts before the old socket closes: the old onClosed must NOT trigger a GET.
+  await act(async () => client.startBrowserMicrophone());
+  log.length = 0;
+  await act(async () => closeCallbacks[0]?.());
+  expect(log).toEqual([]);
+
+  // Stopping the second session and firing its onClosed triggers exactly one refresh GET.
+  await act(async () => client.stopBrowserMicrophone());
+  expect(log).toEqual(["stop"]);
+  await act(async () => closeCallbacks[1]?.());
+  expect(log).toEqual(["stop", "GET /api/microphone"]);
+});
+
+test("reconciles status when an upload hits a network error after onEnd('replaced') was suppressed", async () => {
+  await mount();
+  await act(async () => client.startBrowserMicrophone());
+  await act(async () => sessions[0]!.options.onStreaming?.());
+  await act(async () =>
+    sessions[0]!.options.onStatus?.({
+      supported: true,
+      status: { supported: true, stream: "streaming", source: LIVE, lastError: null },
+    }),
+  );
+
+  const pendingUpload = deferred<Response>();
+  respond = (call) => (call.method === "POST" ? pendingUpload.promise : ok(CLIP));
+  log.length = 0;
+  await act(async () => client.setMicrophoneAudio(new Blob(["wav"]), { label: "upload.wav" }));
+
+  // Another client replaces our stream while the upload is in flight -> onEnd suppresses refresh.
+  await act(async () => sessions[0]!.options.onEnd?.({ reason: "replaced", error: "replaced" }));
+  expect(client.browserMicrophoneState).toBe("idle");
+  expect(log).toEqual(["POST /api/microphone/audio"]);
+
+  // Upload then fails with a network error -> hook must refresh to pick up the new source.
+  await act(async () => pendingUpload.reject(new Error("offline")));
+  expect(client.microphoneError).toBe("Microphone update failed");
+  expect(log).toEqual(["POST /api/microphone/audio", "GET /api/microphone"]);
+  expect(client.microphone?.source).toEqual(CLIP);
+});
+
+test("keeps a backend busy error when followed by mic-stopped('stopped')", async () => {
+  const busyError =
+    "Only one Hub can send microphone audio to this emulator. Another Hub is already connected.";
+  respond = () =>
+    Response.json({
+      ok: true,
+      microphone: { ...microphone(SILENCE), lastError: busyError },
+    });
+  await mount();
+  await act(async () => client.startBrowserMicrophone());
+  await act(async () => sessions[0]!.options.onStreaming?.());
+  await act(async () => {
+    sessions[0]!.options.onError?.(busyError);
+    sessions[0]!.options.onEnd?.({ reason: "stopped", error: null });
+  });
+  expect(client.browserMicrophoneState).toBe("idle");
+  expect(client.microphoneError).toBe(busyError);
 });

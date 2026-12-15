@@ -109,6 +109,10 @@ export function parseAndroidMicrophoneWsMessage(raw: unknown): AndroidMicrophone
 export function androidMicrophoneErrorMessage(status: number, payload: unknown): string {
   const data = asRecord(payload);
   if (data && typeof data.error === "string" && data.error.trim().length > 0) return data.error;
+  const nested = asRecord(data?.error);
+  if (nested && typeof nested.message === "string" && nested.message.trim().length > 0) {
+    return nested.message;
+  }
   return `Microphone update failed (${status})`;
 }
 

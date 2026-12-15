@@ -46,11 +46,32 @@ function start(browser: FakeBrowser, options: { token?: string; label?: string }
   return { session, events };
 }
 
+/** Emits the server's initial `mic-status` that accepts a live stream socket. */
+function acceptSocket(browser: FakeBrowser, label = "browser") {
+  browser.socket.message({
+    type: "mic-status",
+    microphone: {
+      serial: DEVICE,
+      supported: true,
+      stream: "waiting",
+      source: {
+        kind: "stream",
+        label,
+        sampleRate: browser.sampleRate,
+        bufferedMs: 0,
+        droppedMs: 0,
+      },
+      lastError: null,
+    },
+  });
+}
+
 /** Starts a session and takes it to the point where audio flows. */
 async function startStreaming(browser: FakeBrowser, options?: { token?: string; label?: string }) {
   const started = start(browser, options);
   await waitFor(() => browser.sockets.length === 1, "the socket");
   browser.socket.open();
+  acceptSocket(browser, options?.label ?? "browser");
   await waitFor(() => started.events.streaming === 1, "the stream");
   return started;
 }
@@ -192,14 +213,19 @@ describe("capture with an AudioWorklet", () => {
     expect(browser.context.resumeCalls).toBe(0);
   });
 
-  test("reports streaming only after the socket opens", async () => {
+  test("reports streaming only after the backend accepts the socket with mic-status", async () => {
     const browser = createFakeBrowser();
     const { events } = start(browser);
     await waitFor(() => browser.sockets.length === 1, "the socket");
     await settle();
     expect(events.streaming).toBe(0);
     expect(browser.context.sources).toHaveLength(0);
+    // An HTTP 101 open alone must not connect audio or signal streaming before mic-status.
     browser.socket.open();
+    await settle();
+    expect(events.streaming).toBe(0);
+    expect(browser.context.sources).toHaveLength(0);
+    acceptSocket(browser);
     await waitFor(() => events.streaming === 1, "the stream");
     expect(browser.socket.binaryType).toBe("arraybuffer");
   });
@@ -643,10 +669,13 @@ describe("browser support checks", () => {
 
   test("a socket that the backend refuses reports the backend's reason", async () => {
     const browser = createFakeBrowser();
-    const { events } = await startStreaming(browser);
+    const { events } = start(browser);
+    await waitFor(() => browser.sockets.length === 1, "the socket");
+    browser.socket.open();
     const refusal = "microphone injection needs an Android emulator; R5CT000 is not one";
     browser.socket.message({ type: "error", error: refusal });
     browser.socket.drop(1008, "microphone needs an Android emulator");
+    expect(events.streaming).toBe(0);
     expect(events.errors).toEqual([refusal]);
     expect(events.ends).toEqual([{ reason: "failed", error: refusal }]);
     expectReleased(browser);
@@ -920,12 +949,10 @@ describe("messages from the backend", () => {
         lastError: null,
       },
     });
-    expect(events.statuses).toEqual([
-      {
-        supported: true,
-        status: { supported: true, stream: "waiting", source, lastError: null },
-      },
-    ]);
+    expect(events.statuses.at(-1)).toEqual({
+      supported: true,
+      status: { supported: true, stream: "waiting", source, lastError: null },
+    });
   });
 
   test("an error for a bad frame reaches onError, keeps the stream, and does not mask a later drop", async () => {
@@ -971,19 +998,168 @@ describe("messages from the backend", () => {
       resumeTimeoutMs: 15,
       onEnd: (end) => events.ends.push(end),
     });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitFor(() => events.ends.length === 1, "resume timeout");
     expect(events.ends).toEqual([
       { reason: "failed", error: "Could not start browser audio capture. Click to try again." },
     ]);
     expectReleased(browser);
   });
 
+  test("resumes an interrupted AudioContext (WebKit) and times out if it never runs", async () => {
+    const browser = createFakeBrowser();
+    browser.contextState = "interrupted";
+    const neverResumes = deferred<void>();
+    let resumeCalls = 0;
+    browser.resume = () => {
+      resumeCalls++;
+      return neverResumes.promise;
+    };
+    const ends: BrowserMicrophoneEnd[] = [];
+    startBrowserMicrophoneSession({
+      baseUrl: BASE_URL,
+      device: DEVICE,
+      environment: browser.environment,
+      resumeTimeoutMs: 15,
+      onEnd: (end) => ends.push(end),
+    });
+    await waitFor(() => ends.length === 1, "interrupted resume timeout");
+    expect(resumeCalls).toBe(1);
+    expect(ends).toEqual([
+      { reason: "failed", error: "Could not start browser audio capture. Click to try again." },
+    ]);
+    expectReleased(browser);
+  });
+
+  test("times out and releases hardware if /ws/microphone never accepts the stream", async () => {
+    const browser = createFakeBrowser();
+    const ends: BrowserMicrophoneEnd[] = [];
+    let streaming = 0;
+    startBrowserMicrophoneSession({
+      baseUrl: BASE_URL,
+      device: DEVICE,
+      environment: browser.environment,
+      connectTimeoutMs: 15,
+      onStreaming: () => streaming++,
+      onEnd: (end) => ends.push(end),
+    });
+    await waitFor(() => ends.length === 1, "connect timeout");
+    expect(streaming).toBe(0);
+    expect(ends).toEqual([
+      { reason: "failed", error: "Could not connect the browser microphone to the device." },
+    ]);
+    expect(browser.socket.closeCalls).toEqual([{ code: 1000, reason: "stopped" }]);
+    expectReleased(browser);
+  });
+
+  test("reports CONNECT_FAILED (not CONNECTION_LOST) when an unaccepted socket closes after open", async () => {
+    const browser = createFakeBrowser();
+    const { events } = start(browser);
+    await waitFor(() => browser.sockets.length === 1, "the socket");
+    browser.socket.open();
+    // Hub auth or single-device refusal closes 1008 immediately without sending mic-status or error.
+    browser.socket.drop(1008, "Unauthorized");
+    await settle();
+    expect(events.streaming).toBe(0);
+    expect(events.ends).toEqual([
+      { reason: "failed", error: "Could not connect the browser microphone to the device." },
+    ]);
+    expectReleased(browser);
+  });
+
+  test("does not request a frame permission reload when getUserMedia or AudioContext is unsupported", async () => {
+    // 1. Insecure framed page where featurePolicy blocks microphone.
+    const insecure = createFakeBrowser();
+    insecure.window.embed();
+    insecure.document.permissionsPolicy = { allowsFeature: () => false };
+    insecure.environment.isSecureContext = false;
+    insecure.environment.navigator = {};
+    const insecureEnds: BrowserMicrophoneEnd[] = [];
+    startBrowserMicrophoneSession({
+      baseUrl: BASE_URL,
+      device: DEVICE,
+      environment: insecure.environment,
+      onEnd: (end) => insecureEnds.push(end),
+    });
+    await waitFor(() => insecureEnds.length === 1, "insecure page failure");
+    expect(insecureEnds).toEqual([
+      {
+        reason: "failed",
+        error: "Microphone capture needs a secure page. Open this page over HTTPS or on localhost.",
+      },
+    ]);
+    expect(insecure.window.parentMessages).toEqual([]);
+    expect(insecure.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+
+    // 2. Framed page lacking AudioContext where featurePolicy blocks microphone.
+    const noAudio = createFakeBrowser();
+    noAudio.window.embed();
+    noAudio.document.permissionsPolicy = { allowsFeature: () => false };
+    noAudio.environment.AudioContext = null;
+    const noAudioEnds: BrowserMicrophoneEnd[] = [];
+    startBrowserMicrophoneSession({
+      baseUrl: BASE_URL,
+      device: DEVICE,
+      environment: noAudio.environment,
+      onEnd: (end) => noAudioEnds.push(end),
+    });
+    await waitFor(() => noAudioEnds.length === 1, "no audio failure");
+    expect(noAudioEnds).toEqual([
+      { reason: "failed", error: "This browser does not support audio capture." },
+    ]);
+    expect(noAudio.window.parentMessages).toEqual([]);
+    expect(noAudio.window.sessionStorage.getItem(FRAME_MIC_PERMISSION_REQUESTED_KEY)).toBeNull();
+  });
+
+  test("fires onClosed immediately without a socket and only after socket close once opened", async () => {
+    // 1. Stopped before any socket exists -> onClosed fires synchronously inside stop().
+    const preSocket = createFakeBrowser();
+    const pendingGrant = deferred<FakeMediaStream>();
+    preSocket.getUserMedia = () => pendingGrant.promise;
+    let preClosed = 0;
+    const preSession = startBrowserMicrophoneSession({
+      baseUrl: BASE_URL,
+      device: DEVICE,
+      environment: preSocket.environment,
+      onClosed: () => preClosed++,
+    });
+    await waitFor(() => preSocket.mediaRequests.length === 1, "getUserMedia call");
+    preSession.stop();
+    expect(preClosed).toBe(1);
+
+    // 2. Stopped while socket is open -> onClosed waits until the socket close event arrives.
+    const active = createFakeBrowser();
+    let activeClosed = 0;
+    let streaming = 0;
+    const activeSession = startBrowserMicrophoneSession({
+      baseUrl: BASE_URL,
+      device: DEVICE,
+      environment: active.environment,
+      onStreaming: () => streaming++,
+      onClosed: () => activeClosed++,
+    });
+    await waitFor(() => active.sockets.length === 1, "active socket");
+    active.socket.open();
+    acceptSocket(active);
+    await waitFor(() => streaming === 1, "active streaming");
+    activeSession.stop();
+    expect(activeClosed).toBe(0);
+    active.socket.drop(1000, "stopped");
+    expect(activeClosed).toBe(1);
+    // Repeated close events must not fire onClosed twice.
+    active.socket.drop(1000, "stopped");
+    expect(activeClosed).toBe(1);
+  });
+
   test("a message that it does not know is ignored", async () => {
     const browser = createFakeBrowser();
     const { events } = await startStreaming(browser);
+    const initialStatuses = events.statuses.length;
     browser.socket.emit("message", { data: "not json" });
     browser.socket.emit("message", { data: new ArrayBuffer(8) });
     browser.socket.message({ type: "frame" });
-    expect(events).toEqual({ streaming: 1, statuses: [], errors: [], ends: [] });
+    expect(events.streaming).toBe(1);
+    expect(events.statuses).toHaveLength(initialStatuses);
+    expect(events.errors).toEqual([]);
+    expect(events.ends).toEqual([]);
   });
 });
