@@ -52,6 +52,8 @@ function gestureOnDisplay(
   switch (gesture.type) {
     case "tap":
     case "touch":
+      // @ref LLP 0008#aim-compositor-video — Accessibility bounds already follow Android's rotation.
+      if (gesture.coordinateSpace === "display") return gesture;
       return { ...gesture, ...map(gesture.x, gesture.y) };
     case "swipe": {
       const from = map(gesture.x1, gesture.y1);
@@ -65,7 +67,7 @@ function gestureOnDisplay(
 
 /** Control-only scrcpy injects into the Android display independently of the video source. */
 export function createScrcpyDisplayControls(
-  session: ScrcpyControlSession,
+  session: Pick<ScrcpyControlSession, "controlSocket">,
   options: {
     panelSize(): Screen;
     frameRotation(): number;

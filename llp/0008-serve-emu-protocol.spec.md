@@ -2,10 +2,10 @@
 
 **Type:** Spec
 **Status:** Active
-**Systems:** ServeEmu, Hub, HubClient
+**Systems:** ServeEmu, Hub, HubClient, HubComponents
 **Author:** Imported from expo/serve-emu in #78 (original authors are in that repo)
 **Date:** 2026-09-09
-**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-emu/packages/serve-emu/docs/protocol.md`; links and paths updated); 2026-10-17 (upgrade checklist revalidates the omitted server-default arguments); 2026-11-25 (touch coordinates in gRPC mode follow the frame's and the display's rotations; Claude Code, directed by Illia Panasenko); 2026-12-08 (planned live camera socket `/ws/camera` and camera HTTP fields; Claude Code, directed by Eric Dauenhauer); 2026-12-11 (`CameraWatcher` DEX detection for `inUse` and `physicalRotation`; Gemini 4 Neon, directed by Eric Dauenhauer); 2026-12-14 (review adjustments: subprotocol requirement, `start` detach/queue semantics, `inUse !== false` and `physicalRotation: null` fallback, router `/ws` parity notes, best-effort boot qualification; Gemini 4 Neon, directed by Eric Dauenhauer)
+**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-emu/packages/serve-emu/docs/protocol.md`; links and paths updated); 2026-10-17 (upgrade checklist revalidates the omitted server-default arguments); 2026-11-25 (touch coordinates in gRPC mode follow the frame's and the display's rotations; Claude Code, directed by Illia Panasenko); 2026-12-08 (planned live camera socket `/ws/camera` and camera HTTP fields; Claude Code, directed by Eric Dauenhauer); 2026-12-11 (`CameraWatcher` DEX detection for `inUse` and `physicalRotation`; Gemini 4 Neon, directed by Eric Dauenhauer); 2026-12-14 (review adjustments: subprotocol requirement, `start` detach/queue semantics, `inUse !== false` and `physicalRotation: null` fallback, router `/ws` parity notes, best-effort boot qualification; Gemini 4 Neon, directed by Eric Dauenhauer). 2026-12-15 (Android accessibility taps use display coordinates, Codex)
 **Related:** LLP 0009, LLP 0029, LLP 0030
 
 > File paths such as `src/…` are relative to `packages/serve-emu/packages/serve-emu`, unless the text gives a path from the repository root.
@@ -66,6 +66,17 @@ video packets. Configuration and an IDR make the subscription decodable. A
 single byte `17` on this same socket requests fresh SPS/PPS and an IDR,
 including when Android is idle. Closing the socket releases the subscription.
 The ordinary scrcpy control socket carries gestures [observed: `src/aim-video.ts`].
+
+The AIM video frame follows the unrotated panel. By default, taps and touches
+use fractions of that frame, and `serve-emu` maps them to Android's
+rotated display. Accessibility node bounds already follow the display.
+The Hub marks both touch events from a node selection with
+`coordinateSpace: "display"`. The standalone `POST /api/accessibility/tap`
+uses the same marker and normalizes the node center by the snapshot's
+`screen` size. Control-only scrcpy uses these coordinates directly with
+the rotated display dimensions [observed:
+`packages/@expo/hub-components/src/dashboard/AccessibilitySection.tsx`,
+`src/server.ts` and `src/scrcpy-display-input.ts`].
 
 ## Video preamble
 
@@ -151,7 +162,7 @@ In `grpc-screenshot` mode, a touch passes through three coordinate spaces that c
 - Emulator gRPC `sendTouch` takes **unrotated panel** pixels. The emulator does not apply its rotation; Android applies its own display rotation to the touch [observed: raw `ABS_MT_POSITION_X` in `getevent` scales x by the panel width at every rotation].
 - scrcpy's control-only server injects in **display** coordinates: the panel turned by Android's display rotation [observed: `dumpsys input` recent events].
 
-Android numbers both rotations the same way, so rotation 1 of the frame and of the display show the panel's top on the left. The two rotations differ whenever the foreground app does not follow the device. A portrait-locked launcher keeps display rotation 0 while the emulator is turned on its side, and `POST /api/orientation` locks the display rotation without turning the emulator. The frames do not carry the display rotation, so scrcpy input reads it with `dumpsys window displays` at the start of each tap, swipe or touch sequence and keeps it until the sequence's last pointer goes up, so one gesture never spans two coordinate spaces. A failed read falls back to assuming that the display follows the frame [observed: `createScrcpyControls` in `src/grpc-session.ts`]. A `wm size` override still scales scrcpy touches by the panel size rather than the display's.
+Android numbers both rotations the same way, so rotation 1 of the frame and of the display show the panel's top on the left. The two rotations differ whenever the foreground app does not follow the device. A portrait-locked launcher keeps display rotation 0 while the emulator is turned on its side, and `POST /api/orientation` locks the display rotation without turning the emulator. The frames do not carry the display rotation, so scrcpy input reads it with `dumpsys window displays` at the start of each tap, swipe or touch sequence and keeps it until the sequence's last pointer goes up, so one gesture never spans two coordinate spaces. A failed read falls back to assuming that the display follows the frame [observed: `createScrcpyDisplayControls` in `src/scrcpy-display-input.ts`]. A `wm size` override still scales scrcpy touches by the panel size rather than the display's.
 
 ## Control socket packets
 

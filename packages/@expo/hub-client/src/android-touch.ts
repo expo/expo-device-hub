@@ -3,16 +3,14 @@
  * its own message with a stable id.
  */
 
-import { type MultiTouchSample, type TouchSample } from "./types";
+import { type TouchSample } from "./types";
 
-type UnitPoint = MultiTouchSample["a"];
+type UnitPoint = Pick<TouchSample, "x" | "y" | "coordinateSpace">;
 type TouchPhase = TouchSample["phase"];
 
-export type AndroidTouchMessage = {
+export type AndroidTouchMessage = UnitPoint & {
   type: "touch";
   action: "down" | "move" | "up";
-  x: number;
-  y: number;
   pointerId: number;
 };
 
@@ -27,5 +25,12 @@ export function androidTouchMessage(
   point: UnitPoint,
   pointerId: number,
 ): AndroidTouchMessage {
-  return { type: "touch", action: WIRE_ACTION[phase], x: point.x, y: point.y, pointerId };
+  return {
+    type: "touch",
+    action: WIRE_ACTION[phase],
+    x: point.x,
+    y: point.y,
+    pointerId,
+    ...(point.coordinateSpace && { coordinateSpace: point.coordinateSpace }),
+  };
 }

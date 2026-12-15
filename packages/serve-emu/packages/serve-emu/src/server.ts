@@ -1104,23 +1104,16 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       const node = findAccessibilityNode(snapshot.nodes, selector);
       const centerX = (node.bounds.left + node.bounds.right) / 2;
       const centerY = (node.bounds.top + node.bounds.bottom) / 2;
-      const accessibilityWidth = Math.max(
-        ...snapshot.nodes.map((n) => n.bounds.right),
-        context.screen.width,
-      );
-      const accessibilityHeight = Math.max(
-        ...snapshot.nodes.map((n) => n.bounds.bottom),
-        context.screen.height,
-      );
-      const x = centerX / accessibilityWidth;
-      const y = centerY / accessibilityHeight;
+      const x = centerX / snapshot.screen.width;
+      const y = centerY / snapshot.screen.height;
       if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
-        throw new Error("matched accessibility node is outside the current stream bounds");
+        throw new Error("matched accessibility node is outside the display bounds");
       }
       const accepted = enqueueGesture(
         context,
         {
           type: "tap",
+          coordinateSpace: "display",
           x,
           y,
         },

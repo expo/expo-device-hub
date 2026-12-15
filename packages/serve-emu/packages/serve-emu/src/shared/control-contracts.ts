@@ -1,8 +1,11 @@
+/** Frame coordinates by default. Accessibility bounds are already in Android display space. */
+type GesturePoint = { x: number; y: number; coordinateSpace?: "display" };
+
 /** Runtime-neutral control messages accepted by the REST and WebSocket APIs. */
 export type Gesture =
-  | { type: "tap"; x: number; y: number }
+  | ({ type: "tap" } & GesturePoint)
   | { type: "swipe"; x1: number; y1: number; x2: number; y2: number; durationMs?: number }
-  | { type: "touch"; action: "down" | "move" | "up"; x: number; y: number; pointerId?: number }
+  | ({ type: "touch"; action: "down" | "move" | "up"; pointerId?: number } & GesturePoint)
   | { type: "key"; keycode: number; action?: "down" | "up"; metaState?: number }
   | { type: "text"; text: string }
   | { type: "back" }
@@ -27,6 +30,13 @@ function unitNumber(value: unknown, name: string): number {
   const n = finiteNumber(value, name);
   if (n < 0 || n > 1) throw new Error(`${name} must be between 0 and 1`);
   return n;
+}
+
+function gesturePoint(value: Record<string, unknown>): GesturePoint {
+  const point = { x: unitNumber(value.x, "x"), y: unitNumber(value.y, "y") };
+  if (value.coordinateSpace === undefined) return point;
+  if (value.coordinateSpace !== "display") throw new Error("coordinateSpace must be display");
+  return { ...point, coordinateSpace: "display" };
 }
 
 function optionalDurationMs(value: unknown): number | undefined {
@@ -76,7 +86,7 @@ export function parseGesture(value: unknown): Gesture {
 
   switch (value.type) {
     case "tap":
-      return { type: "tap", x: unitNumber(value.x, "x"), y: unitNumber(value.y, "y") };
+      return { type: "tap", ...gesturePoint(value) };
     case "swipe":
       return {
         type: "swipe",
@@ -93,8 +103,7 @@ export function parseGesture(value: unknown): Gesture {
       return {
         type: "touch",
         action: value.action,
-        x: unitNumber(value.x, "x"),
-        y: unitNumber(value.y, "y"),
+        ...gesturePoint(value),
         pointerId: optionalPointerId(value.pointerId),
       };
     }

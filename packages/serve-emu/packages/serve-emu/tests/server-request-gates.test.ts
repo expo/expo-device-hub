@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { RecoveryWatchdogClock } from "../src/session-recovery-watchdog.ts";
 import { parseFramePacket } from "../src/shared/frame-meta.ts";
+import { snapshotFromDump } from "../src/accessibility.ts";
+import { createScrcpyDisplayControls } from "../src/scrcpy-display-input.ts";
 import { ScrcpyStreamError, type ScrcpySession, type VideoPacket } from "../src/scrcpy.ts";
 import { startServer, type ServerDependencies, type ServerOpts } from "../src/server.ts";
 import { readNoOrientation } from "./fixtures/orientation.ts";
@@ -304,6 +306,62 @@ async function waitFor(predicate: () => boolean | Promise<boolean>): Promise<voi
 }
 
 describe("server request gates", () => {
+  test("AIM rotates frame taps once and preserves landscape accessibility taps from Hub and REST", async () => {
+    const panel = { width: 1080, height: 2400 };
+    const harness = await createHarness(
+      {},
+      {
+        loadAccessibility: async () =>
+          snapshotFromDump(
+            '<hierarchy rotation="1"><node text="Continue" bounds="[440,284][520,364]"/></hierarchy>',
+            panel,
+            new Date().toISOString(),
+          ),
+        createInputQueue: (session) =>
+          createScrcpyDisplayControls(session, {
+            panelSize: () => panel,
+            frameRotation: () => 0,
+            displayRotation: async () => 1,
+            sleep: async () => {},
+            resetVideo: async () => {},
+          }),
+      },
+    );
+    const headers = { origin: "http://127.0.0.1:33040" };
+    const result = await response(
+      harness.request("/api/accessibility/tap", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "Continue" }),
+      }),
+    );
+    expect(result.status).toBe(200);
+    await harness.request("/ws", { headers });
+    const ws = harness.handlers.websocket;
+    const socket = fakeWebSocket(harness.server.upgrades[0]!);
+    ws.open(socket);
+    const point = { x: 0.2, y: 0.3 };
+    for (const action of ["down", "up"]) {
+      ws.message(
+        socket,
+        JSON.stringify({ type: "touch", action, ...point, coordinateSpace: "display" }),
+      );
+    }
+    ws.message(socket, JSON.stringify({ type: "tap", ...point }));
+    const { writes } = harness.session.fakeControlSocket;
+    await waitFor(() => writes.length === 6);
+    ws.close(socket);
+    const coordinates = writes.map((packet) => [
+      packet.readInt32BE(10),
+      packet.readInt32BE(14),
+      packet.readUInt16BE(18),
+      packet.readUInt16BE(20),
+    ]);
+    const display = [480, 324, 2400, 1080];
+    const frame = [720, 864, 2400, 1080];
+    expect(coordinates).toEqual([display, display, display, display, frame, frame]);
+  });
+
   test("accepts bearer, cookie, and query credentials with explicit precedence", async () => {
     const harness = await createHarness({ token: "test-secret" });
 
