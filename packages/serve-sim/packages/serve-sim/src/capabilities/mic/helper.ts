@@ -141,7 +141,9 @@ export async function sendMicHelperCommand(udid: string, command: object): Promi
       socket.end();
     });
     socket.on("error", settle);
-    socket.on("close", () => settle(new Error("socket closed")));
+    socket.on("close", () =>
+      settle(Object.assign(new Error("socket closed"), { code: MIC_HELPER_CLOSED_CODE })),
+    );
     timeout = setTimeout(() => {
       socket.destroy();
       settle(new Error("helper timeout"));
@@ -158,6 +160,20 @@ export async function sendMicHelperCommand(udid: string, command: object): Promi
 export function isMicHelperSocketDownError(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK";
+}
+
+// Not a system error code: Bun and Node give no error for this case, only a `close` event.
+const MIC_HELPER_CLOSED_CODE = "ERR_MIC_HELPER_CLOSED";
+
+/**
+ * True when the connection to the control socket closed before a reply arrived. A helper that
+ * exits does this to every request that it has not answered. A helper that lives does it too,
+ * for example when it has too many clients. So this error alone does not mean that the helper
+ * is gone: check its process before another helper starts.
+ */
+// @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: a closed connection alone is not a gone helper
+export function isMicHelperConnectionClosedError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === MIC_HELPER_CLOSED_CODE;
 }
 
 function liveMicHelperPid(udid: string): number | null {

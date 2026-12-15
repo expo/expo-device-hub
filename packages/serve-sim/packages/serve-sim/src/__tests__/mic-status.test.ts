@@ -7,6 +7,8 @@ import { dirname } from "path";
 
 import {
   isMicHelperAlive,
+  isMicHelperConnectionClosedError,
+  isMicHelperSocketDownError,
   micHelperPidFile,
   micHelperSocketFile,
   micShmNameForUdid,
@@ -196,6 +198,40 @@ describe("mic status", () => {
         unlinkSync(socketPath);
       } catch {}
     }
+  });
+
+  // A helper that exits closes the connections of the requests that it has not answered. That is
+  // not the error of a socket that nothing serves: the process that closed it can still live.
+  test("a connection that closes before a reply gives its own error, apart from a socket that is down", async () => {
+    const closedUdid = randomUUID().toUpperCase();
+    const socketPath = micHelperSocketFile(closedUdid);
+    const server = createNetServer((socket) => {
+      socket.once("data", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(socketPath, resolve);
+    });
+    try {
+      const closed = await sendMicHelperCommand(closedUdid, { action: "status" }).catch(
+        (error: unknown) => error,
+      );
+      expect(closed).toBeInstanceOf(Error);
+      expect((closed as Error).message).toBe("socket closed");
+      expect(isMicHelperConnectionClosedError(closed)).toBe(true);
+      expect(isMicHelperSocketDownError(closed)).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      rmSync(socketPath, { force: true });
+    }
+
+    const down = await sendMicHelperCommand(closedUdid, { action: "status" }).catch(
+      (error: unknown) => error,
+    );
+    expect(isMicHelperSocketDownError(down)).toBe(true);
+    expect(isMicHelperConnectionClosedError(down)).toBe(false);
+    expect(isMicHelperConnectionClosedError(new Error("helper timeout"))).toBe(false);
   });
 
   // The socket path can belong to a live helper that another serve-sim started. Only a helper

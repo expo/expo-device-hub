@@ -10,6 +10,7 @@ import { readLaunchState } from "../runtime/state";
 import { buildMicDylib, buildMicHelper, locateMicDylib, locateMicHelper } from "./assets";
 import {
   isMicHelperAlive,
+  isMicHelperConnectionClosedError,
   isMicHelperSocketDownError,
   micHelperPidFile,
   micHelperSocketFile,
@@ -51,6 +52,10 @@ const HELPER_START_TIMEOUT_MS = 5000;
 // that is starting has the ring before it has the socket, so it gets the time of a new helper.
 const OWNER_REPLY_TIMEOUT_MS = HELPER_START_TIMEOUT_MS;
 const OWNER_EXIT_TIMEOUT_MS = 3000;
+// The process of a helper that exits was gone 4 ms or less after its connections closed. So a
+// helper whose process still lives this long after a closed connection is not on its way out.
+// @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: the wait for the PID after a closed connection
+const CLOSED_HELPER_EXIT_TIMEOUT_MS = 1000;
 const POLL_MS = 50;
 
 const ALLOWED_MIC_SOURCES = new Set<string>(["silence", "file", "stream"]);
@@ -199,6 +204,8 @@ export interface EnsureMicHelperDeps {
   ownerReplyTimeoutMs?: number;
   /** How long that owner has to exit after it accepts a shutdown request. */
   ownerExitTimeoutMs?: number;
+  /** How long a helper that closed a connection with no reply has to exit before it counts as live. */
+  closedHelperExitTimeoutMs?: number;
 }
 
 function currentMicFeed(status: MicHelperReply): ResolvedMicSource | null {
@@ -243,7 +250,9 @@ type MicHelperStart = { status: MicHelperReply } | { exitStatus: number | null }
  * counts only when its `pid` is the PID of that helper. The socket path is the same for every
  * serve-sim on the Mac, so a live helper that another process started can answer there while
  * the new helper is about to exit with status 3. The socket refuses connections, or is absent
- * for a moment, while the new helper replaces an abandoned one; those errors are retried.
+ * for a moment, while the new helper replaces an abandoned one; those errors are retried. So is
+ * a connection that closed with no reply: a live owner that exits closes it, and then the new
+ * helper gets the socket or has exited. The wait ends at the deadline in every case.
  */
 // @ref LLP 0026#ios-host-side-helper-lifecycle — rule 1: ready means a reply with the spawned PID
 async function waitForStartedMicHelper(
@@ -266,7 +275,9 @@ async function waitForStartedMicHelper(
           : "the reply on the control socket has no helper pid",
       );
     } catch (error) {
-      if (!isMicHelperSocketDownError(error)) throw error;
+      if (!isMicHelperSocketDownError(error) && !isMicHelperConnectionClosedError(error)) {
+        throw error;
+      }
       failure = error instanceof Error ? error : new Error(String(error));
     }
     if (Date.now() >= deadline) throw failure;
@@ -319,6 +330,26 @@ export async function ensureMicHelperWithSource(
   const helperStartTimeoutMs = deps?.helperStartTimeoutMs ?? HELPER_START_TIMEOUT_MS;
   const ownerReplyTimeoutMs = deps?.ownerReplyTimeoutMs ?? OWNER_REPLY_TIMEOUT_MS;
   const ownerExitTimeoutMs = deps?.ownerExitTimeoutMs ?? OWNER_EXIT_TIMEOUT_MS;
+  const closedHelperExitTimeoutMs =
+    deps?.closedHelperExitTimeoutMs ?? CLOSED_HELPER_EXIT_TIMEOUT_MS;
+
+  /**
+   * True when `error` from a request means that the helper `pid` no longer serves the device:
+   * nothing serves the socket, or the connection closed with no reply and the process is gone.
+   * A live helper also closes a connection, for example when it has too many clients. Such a
+   * helper keeps the ring and the owner lock, so it must not be replaced or reported as gone.
+   */
+  // @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: a closed connection alone is not a gone helper
+  const isGoneHelperError = async (error: unknown, pid: number | null): Promise<boolean> => {
+    if (isMicHelperSocketDownError(error)) return true;
+    if (!isMicHelperConnectionClosedError(error) || pid === null) return false;
+    const deadline = Date.now() + closedHelperExitTimeoutMs;
+    while (!hasExited(pid)) {
+      if (Date.now() >= deadline) return false;
+      await delay(POLL_MS);
+    }
+    return true;
+  };
 
   const switchTo = async (source: ResolvedMicSource): Promise<MicHelperReply> => {
     const reply = await sendCommand(udid, switchCommand(source));
@@ -375,8 +406,9 @@ export async function ensureMicHelperWithSource(
     status: MicHelperReply,
   ): Promise<EnsureMicHelperResult | null> => {
     // The PID file names the helper that answers on the device's socket, and no other process.
-    const unrecordedPid =
-      isHelperPid(status.pid) && readPid(udid) !== status.pid ? status.pid : null;
+    const recordedPid = readPid(udid);
+    const helperPid = isHelperPid(status.pid) ? status.pid : recordedPid;
+    const unrecordedPid = isHelperPid(status.pid) && recordedPid !== status.pid ? status.pid : null;
     let result: EnsureMicHelperResult;
     try {
       result = await applyToRunningHelper(status);
@@ -388,7 +420,7 @@ export async function ensureMicHelperWithSource(
         if (confirmed.pid !== unrecordedPid) return null;
       }
     } catch (error) {
-      if (!isMicHelperSocketDownError(error)) throw error;
+      if (!(await isGoneHelperError(error, helperPid))) throw error;
       return null;
     }
     if (unrecordedPid !== null) recordPid(udid, unrecordedPid);
@@ -549,14 +581,22 @@ async function readLiveOwnerStatus(
     try {
       return await sendCommand(udid, { action: "status" });
     } catch (error) {
-      // An owner that is starting has the ring before it has the socket.
-      if (!isMicHelperSocketDownError(error) || Date.now() >= deadline) throw error;
+      // An owner that is starting has the ring before it has the socket. An owner that exits
+      // closes the connection with no reply; the next request then finds its socket down. A
+      // closed connection at the deadline is an owner that lives and does not answer.
+      const again = isMicHelperSocketDownError(error) || isMicHelperConnectionClosedError(error);
+      if (!again || Date.now() >= deadline) throw error;
       await delay(POLL_MS);
     }
   }
 }
 
-/** Asks the live owner to stop, and waits until it is gone. It never gets a signal from here. */
+/**
+ * Asks the live owner to stop, and waits until it is gone. It never gets a signal from here. An
+ * owner that exited by itself after its `status` reply is gone too: then nothing serves the
+ * socket, or the connection closes with no reply.
+ */
+// @ref LLP 0026#ios-host-side-helper-lifecycle — rule 3: an owner that is gone at the shutdown request is stopped
 async function shutDownLiveOwner(
   sendCommand: (udid: string, command: object) => Promise<MicHelperReply>,
   hasExited: (pid: number) => boolean,
@@ -564,13 +604,20 @@ async function shutDownLiveOwner(
   owner: MicHelperReply,
   exitTimeoutMs: number,
 ): Promise<void> {
-  let reply: MicHelperReply;
+  let reply: MicHelperReply | null = null;
+  // What the error says when the owner still lives at the end of the wait.
+  let stillLives = "it did not exit after the shutdown request";
   try {
     reply = await sendCommand(udid, { action: "shutdown" });
   } catch (error) {
-    throw liveOwnerError(udid, owner.pid, `shutdown failed (${errorText(error)})`);
+    stillLives = `shutdown failed (${errorText(error)})`;
+    // An owner that is on its way out gives these two errors. Wait for it as after an accepted
+    // request.
+    if (!isMicHelperSocketDownError(error) && !isMicHelperConnectionClosedError(error)) {
+      throw liveOwnerError(udid, owner.pid, stillLives);
+    }
   }
-  if (!reply.ok) {
+  if (reply && !reply.ok) {
     throw liveOwnerError(udid, owner.pid, reply.error || "it refused the shutdown request");
   }
   const deadline = Date.now() + exitTimeoutMs;
@@ -586,9 +633,7 @@ async function shutDownLiveOwner(
       );
     }
     if (gone) return;
-    if (Date.now() >= deadline) {
-      throw liveOwnerError(udid, owner.pid, "it did not exit after the shutdown request");
-    }
+    if (Date.now() >= deadline) throw liveOwnerError(udid, owner.pid, stillLives);
     await delay(POLL_MS);
   }
 }

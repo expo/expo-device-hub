@@ -2,11 +2,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { spawn, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { createServer } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 
 import { locateMicHelper } from "../capabilities/mic/assets";
 import {
+  isMicHelperConnectionClosedError,
   micHelperSocketFile,
   readMicHelperPid,
   sendMicHelperCommand,
@@ -18,6 +20,7 @@ import {
   spawnMicHelper,
   stopExistingMicHelper,
   type EnsureMicHelperDeps,
+  type ResolvedMicSource,
 } from "../capabilities/mic/runtime";
 import { writeLaunchState } from "../capabilities/runtime/state";
 import { hasProcessExited, sleepSync } from "../process-utils";
@@ -114,6 +117,51 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
     const result = await ensureMicHelperWithSource(opts, deps);
     if (result.spawnedPid !== null) started.add(result.spawnedPid);
     return result;
+  }
+
+  /** The test build of the helper (SIMMIC_HELPER_TEST_HOOKS=1), built once for this file. */
+  let hookHelper: string | undefined;
+  function buildHookHelper(): string {
+    if (hookHelper) return hookHelper;
+    const hookDir = join(dir, "hooks");
+    const built = spawnSync("bash", [HELPER_BUILD_SH, hookDir], {
+      encoding: "utf8",
+      timeout: 120_000,
+      env: { ...process.env, SIMMIC_HELPER_TEST_HOOKS: "1" },
+    });
+    expect(built.status, `${built.stdout}${built.stderr}`).toBe(0);
+    hookHelper = join(hookDir, "serve-sim-mic-helper");
+    return hookHelper;
+  }
+  /** Starts a helper as another serve-sim would, and waits until it answers. */
+  async function startOwner(
+    helper: string,
+    udid: string,
+    env: Record<string, string> = {},
+  ): Promise<number> {
+    const owner = spawn(
+      helper,
+      [
+        "--shm",
+        micShmNameForUdid(udid),
+        "--socket",
+        micHelperSocketFile(udid),
+        "--source",
+        "silence",
+      ],
+      { stdio: "ignore", env: { ...process.env, ...env } },
+    );
+    const pid = owner.pid!;
+    started.add(pid);
+    await waitFor(
+      () =>
+        sendMicHelperCommand(udid, { action: "status" }).then(
+          (status) => status.pid === pid,
+          () => false,
+        ),
+      { timeoutMs: 5_000, intervalMs: 20 },
+    );
+    return pid;
   }
 
   afterEach(async () => {
@@ -224,13 +272,7 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
   // The owner has the ring and the lock before it has the socket. A first file can take most of
   // the helper's 2000 ms switch deadline, so the owner must get more than that to answer.
   test("exit status 3: an owner that still prepares its first file is adopted when its socket opens", async () => {
-    const hookDir = join(dir, "hooks");
-    const built = spawnSync("bash", [HELPER_BUILD_SH, hookDir], {
-      encoding: "utf8",
-      timeout: 120_000,
-      env: { ...process.env, SIMMIC_HELPER_TEST_HOOKS: "1" },
-    });
-    expect(built.status, `${built.stdout}${built.stderr}`).toBe(0);
+    const hookHelperBin = buildHookHelper();
     // The test build waits 1500 ms before it opens this file (`prep-delay-<n>ms`).
     const slowFile = join(dir, "prep-delay-1500ms-startup.wav");
     writeSilentWav(slowFile);
@@ -238,7 +280,7 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
     const udid = newDevice();
     const shmName = micShmNameForUdid(udid);
     const owner = spawn(
-      join(hookDir, "serve-sim-mic-helper"),
+      hookHelperBin,
       [
         "--shm",
         shmName,
@@ -350,6 +392,203 @@ describeIfBuilt("mic helper lifecycle with the real SimMicHelper", () => {
     },
     30_000,
   );
+
+  // The owner's own serve-sim stops it (SIGTERM) while the owner has the `switch` of this enable.
+  // The owner exits with the request not answered, so the connection closes with no reply. The
+  // test build keeps the request open for longer than the 100 ms before the signal.
+  test.each([
+    ["while it prepares the file", "file", {}],
+    ["after the commit, before the reply", "stream", { SIMMIC_TEST_REPLY_DELAY_MS: "400" }],
+  ] as const)(
+    "exit status 3: an owner that exits during the switch closes the connection, and a new helper starts (%s)",
+    async (_name, kind, ownerEnv) => {
+      // The test build waits 500 ms before it opens this file (`prep-delay-<n>ms`).
+      const slowFile = join(dir, "prep-delay-500ms-switch.wav");
+      writeSilentWav(slowFile);
+      const source: ResolvedMicSource =
+        kind === "file" ? { kind, arg: slowFile, loop: false } : { kind };
+
+      const udid = newDevice();
+      const ownerPid = await startOwner(buildHookHelper(), udid, ownerEnv);
+
+      // Another serve-sim, with the release helper.
+      newStateDir();
+      let spawned = 0;
+      let signalled = false;
+      const switchFailures: unknown[] = [];
+      const result = await ensure(
+        { udid, source, forceBuild: false },
+        {
+          spawnHelper: (args) => {
+            spawned++;
+            return spawnMicHelper(args);
+          },
+          sendCommand: async (id, command) => {
+            const isSwitch = (command as { action?: string }).action === "switch";
+            if (isSwitch && !signalled) {
+              signalled = true;
+              setTimeout(() => process.kill(ownerPid, "SIGTERM"), 100);
+            }
+            try {
+              return await sendMicHelperCommand(id, command);
+            } catch (error) {
+              if (isSwitch) switchFailures.push(error);
+              throw error;
+            }
+          },
+        },
+      );
+      // The owner got the switch and closed the connection. That is not a failed enable.
+      expect(switchFailures).toHaveLength(1);
+      expect(isMicHelperConnectionClosedError(switchFailures[0])).toBe(true);
+      expect(hasProcessExited(ownerPid)).toBe(true);
+      // One helper that found the owner, and one after the owner was gone.
+      expect(spawned).toBe(2);
+      expect(result.spawnedPid).not.toBeNull();
+      expect(result.spawnedPid).not.toBe(ownerPid);
+      expect(readMicHelperPid(udid)).toBe(result.spawnedPid);
+      const status = await sendMicHelperCommand(udid, { action: "status" });
+      expect(status.pid).toBe(result.spawnedPid!);
+      expect(status.source).toBe(kind);
+      if (kind === "stream") expect(result.streamSelection).toBe(status.streamSelection!);
+    },
+    150_000,
+  );
+
+  // The owner gets SIGTERM while it has the first `status` request of the wait for the new
+  // helper. A file of the test build (`worker-stall-<n>ms`) keeps the owner from an answer for
+  // 450 ms. At its exit, the owner sends the reply or closes the connection with no reply: the
+  // second was 2 of 6 runs [observed: 2026-12-15, macOS, the test build of the helper]. So the
+  // test repeats the sequence until a connection closes. The enable must succeed each time.
+  test("exit status 3: an owner that exits with the status request of a new helper not answered does not fail the enable", async () => {
+    const stallFile = join(dir, "worker-stall-450ms.wav");
+    writeSilentWav(stallFile);
+    let closedProbes = 0;
+    for (let attempt = 0; attempt < 12 && closedProbes === 0; attempt++) {
+      const udid = newDevice();
+      const ownerPid = await startOwner(buildHookHelper(), udid);
+      // The owner cannot answer `status` while the worker of this file starts.
+      const stalled = sendMicHelperCommand(udid, {
+        action: "switch",
+        source: "file",
+        arg: stallFile,
+      }).catch(() => {});
+      await Bun.sleep(50);
+
+      newStateDir();
+      let signalled = false;
+      const result = await ensure(
+        { udid, source: { kind: "silence" }, forceBuild: false },
+        {
+          sendCommand: async (id, command) => {
+            if (!signalled) {
+              signalled = true;
+              setTimeout(() => process.kill(ownerPid, "SIGTERM"), 50);
+            }
+            try {
+              return await sendMicHelperCommand(id, command);
+            } catch (error) {
+              if (isMicHelperConnectionClosedError(error)) closedProbes++;
+              throw error;
+            }
+          },
+          ownerReplyTimeoutMs: 300,
+        },
+      );
+      await stalled;
+      expect(hasProcessExited(ownerPid)).toBe(true);
+      expect(result.spawnedPid).not.toBeNull();
+      expect(result.spawnedPid).not.toBe(ownerPid);
+      expect(readMicHelperPid(udid)).toBe(result.spawnedPid);
+      expect((await sendMicHelperCommand(udid, { action: "status" })).pid).toBe(result.spawnedPid!);
+    }
+  }, 150_000);
+
+  // A live helper also closes a connection with no reply, for example over its client limit. It
+  // has the ring and the owner lock, so a closed connection alone must not make serve-sim start
+  // another helper. Here a stand-in server closes the connection of the switch, and the owner is
+  // the real helper, which lives.
+  test("exit status 3: an owner that lives after a closed connection is not replaced, and its PID is not recorded", async () => {
+    const udid = newDevice();
+    newStateDir();
+    const ownerPid = (await ensure({ udid, source: { kind: "silence" }, forceBuild: false }))
+      .spawnedPid!;
+
+    const closingUdid = newDevice();
+    const closing = createServer((socket) => {
+      socket.once("data", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => {
+      closing.listen(micHelperSocketFile(closingUdid), resolve);
+    });
+    try {
+      newStateDir();
+      let spawned = 0;
+      const error = await ensure(
+        { udid, source: { kind: "stream" }, forceBuild: false },
+        {
+          spawnHelper: (args) => {
+            spawned++;
+            return spawnMicHelper(args);
+          },
+          sendCommand: (id, command) =>
+            sendMicHelperCommand(
+              (command as { action?: string }).action === "switch" ? closingUdid : id,
+              command,
+            ),
+          closedHelperExitTimeoutMs: 200,
+        },
+      ).catch((caught: unknown) => caught);
+      expect(isMicHelperConnectionClosedError(error)).toBe(true);
+      // Only the helper that exited with status 3.
+      expect(spawned).toBe(1);
+      expect(readMicHelperPid(udid)).toBeNull();
+      expect(hasProcessExited(ownerPid)).toBe(false);
+      expect(await sendMicHelperCommand(udid, { action: "status" })).toMatchObject({
+        pid: ownerPid,
+        source: "silence",
+      });
+    } finally {
+      await new Promise<void>((resolve) => {
+        closing.close(() => resolve());
+      });
+    }
+  }, 30_000);
+
+  // A forced build asks the owner to stop. The owner's own serve-sim can stop it first.
+  test("exit status 3: an owner that exits before the shutdown request counts as stopped, and a new helper starts", async () => {
+    const udid = newDevice();
+    newStateDir();
+    const ownerPid = (await ensure({ udid, source: { kind: "silence" }, forceBuild: false }))
+      .spawnedPid!;
+
+    newStateDir();
+    let shutdownFailure: unknown;
+    const result = await ensure(
+      { udid, source: { kind: "silence" }, forceBuild: true },
+      {
+        buildHelper: () => helperBin!,
+        sendCommand: async (id, command) => {
+          if ((command as { action?: string }).action !== "shutdown") {
+            return sendMicHelperCommand(id, command);
+          }
+          process.kill(ownerPid, "SIGTERM");
+          await waitFor(() => hasProcessExited(ownerPid), { timeoutMs: 5_000, intervalMs: 10 });
+          try {
+            return await sendMicHelperCommand(id, command);
+          } catch (error) {
+            shutdownFailure = error;
+            throw error;
+          }
+        },
+      },
+    );
+    expect((shutdownFailure as Error | undefined)?.message).toBe("mic helper socket not found");
+    expect(result.spawnedPid).not.toBeNull();
+    expect(result.spawnedPid).not.toBe(ownerPid);
+    expect(readMicHelperPid(udid)).toBe(result.spawnedPid);
+    expect((await sendMicHelperCommand(udid, { action: "status" })).pid).toBe(result.spawnedPid!);
+  }, 30_000);
 
   // The launch state is the real file of this state directory, launch-<UDID>.json, and
   // serve-sim reads it with no stand-in.
