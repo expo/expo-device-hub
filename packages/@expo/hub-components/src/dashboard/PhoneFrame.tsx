@@ -179,7 +179,10 @@ export function PhoneFrame({
   const live = client && client.status !== "idle";
   // The frame owns the device audio, not the screen inside it: the controls then sit outside
   // the clipped screen, work while the 3D model loads, and keep playing across 2D and 3D.
-  const audio = useDeviceAudio(live && client?.videoKind === "video" ? client.audioTrack : null);
+  // Another device starts muted; a restart of this one keeps the viewer's unmute.
+  const audio = useDeviceAudio(live && client?.videoKind === "video" ? client.audioTrack : null, {
+    previewKey: device.id,
+  });
   const audioControls = audio.available && (
     <FrameAudioControls audio={audio} preserveKeyboardFocus={preserveKeyboardFocus} />
   );

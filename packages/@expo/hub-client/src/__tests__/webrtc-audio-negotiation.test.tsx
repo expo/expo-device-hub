@@ -8,7 +8,7 @@ import {
 } from "../duo/useDuoPanelStreams";
 import { sessionTokenFetch } from "../session-token";
 import { useWebRtcStream } from "../useWebRtcStream";
-import { answerAcceptsAudio } from "../webrtc-audio";
+import { answerAcceptsAudio, offerStereoOpus } from "../webrtc-audio";
 import { createGlobalStubs } from "./test-globals";
 
 const SENDS_AUDIO_SDP = [
@@ -70,11 +70,31 @@ class FakeTrack {
   }
 }
 
+// Shaped like Chrome's offer: its Opus fmtp line has no stereo parameter.
+const CHROME_OFFER_SDP = [
+  "v=0",
+  "m=video 9 UDP/TLS/RTP/SAVPF 102",
+  "a=rtpmap:102 H264/90000",
+  "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111 63",
+  "a=rtpmap:111 opus/48000/2",
+  "a=rtcp-fb:111 transport-cc",
+  "a=fmtp:111 minptime=10;useinbandfec=1",
+  "a=rtpmap:63 red/48000/2",
+  "a=fmtp:63 111/111",
+  "",
+].join("\r\n");
+
 class AudioTestPeer {
   static instances: AudioTestPeer[] = [];
+  /** Set to make setLocalDescription refuse an offer that differs from createOffer's. */
+  static refuseChangedOffer = false;
+  /** While set, setLocalDescription waits for it. */
+  static gate: Promise<void> | null = null;
   iceGatheringState = "complete";
   connectionState = "connected";
-  localDescription = { type: "offer", sdp: "v=0\r\nm=video 9\r\nm=audio 9\r\n" };
+  localDescription: RTCSessionDescriptionInit | null = null;
+  setLocalCalls: RTCSessionDescriptionInit[] = [];
   transceivers: Array<{ kind: string; init?: RTCRtpTransceiverInit }> = [];
   closeCount = 0;
   ontrack?: (event: { streams: object[]; track: FakeTrack }) => void;
@@ -85,8 +105,21 @@ class AudioTestPeer {
     this.transceivers.push({ kind, init });
     return {};
   }
-  createOffer = async () => this.localDescription;
-  setLocalDescription = async () => {};
+  createOffer = async (): Promise<RTCSessionDescriptionInit> => ({
+    type: "offer",
+    sdp: CHROME_OFFER_SDP,
+  });
+  setLocalDescription = async (description: RTCSessionDescriptionInit) => {
+    this.setLocalCalls.push(description);
+    if (AudioTestPeer.gate) await AudioTestPeer.gate;
+    if (AudioTestPeer.refuseChangedOffer && description.sdp !== CHROME_OFFER_SDP) {
+      throw new DOMException(
+        "The SDP does not match the previously generated SDP.",
+        "InvalidModificationError",
+      );
+    }
+    this.localDescription = description;
+  };
   setRemoteDescription = async () => {};
   getStats = async () => new Map();
   close() {
@@ -98,6 +131,7 @@ class AudioTestPeer {
 }
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
+const postedOffers: string[] = [];
 let renderer: ReactTestRenderer | undefined;
 
 afterEach(async () => {
@@ -105,6 +139,9 @@ afterEach(async () => {
   renderer = undefined;
   restoreGlobals();
   AudioTestPeer.instances = [];
+  AudioTestPeer.refuseChangedOffer = false;
+  AudioTestPeer.gate = null;
+  postedOffers.length = 0;
 });
 
 function stubWebRtc(answerSdp: string) {
@@ -123,7 +160,10 @@ function stubWebRtc(answerSdp: string) {
   });
   stubGlobal("RTCPeerConnection", AudioTestPeer);
   stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
-  stubGlobal("fetch", async () => Response.json({ type: "answer", sdp: answerSdp }));
+  stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    postedOffers.push((JSON.parse(String(init?.body)) as { sdp: string }).sdp);
+    return Response.json({ type: "answer", sdp: answerSdp });
+  });
 }
 
 async function mountStream(answerSdp: string) {
@@ -188,6 +228,53 @@ describe("answerAcceptsAudio", () => {
   });
 });
 
+describe("offerStereoOpus", () => {
+  test("adds stereo=1 to the Opus fmtp line only", () => {
+    expect(offerStereoOpus(CHROME_OFFER_SDP)).toBe(
+      CHROME_OFFER_SDP.replace(
+        "a=fmtp:111 minptime=10;useinbandfec=1",
+        "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1",
+      ),
+    );
+  });
+
+  test("adds an fmtp line after the rtpmap when Opus has none, and keeps LF line ends", () => {
+    const sdp = "v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 109\na=rtpmap:109 OPUS/48000/2\na=sendrecv\n";
+    expect(offerStereoOpus(sdp)).toBe(
+      "v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 109\na=rtpmap:109 OPUS/48000/2\na=fmtp:109 stereo=1\na=sendrecv\n",
+    );
+  });
+
+  test("writes a well-formed line for empty or trailing-semicolon params and any case", () => {
+    const line = (params: string) =>
+      `v=0\r\nm=audio 9 X 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 ${params}\r\n`;
+    expect(offerStereoOpus(line(""))).toBe(line("stereo=1"));
+    expect(offerStereoOpus(line("minptime=10;"))).toBe(line("minptime=10;stereo=1"));
+    expect(offerStereoOpus(line("STEREO=0;useinbandfec=1"))).toBe(line("stereo=1;useinbandfec=1"));
+  });
+
+  test("turns stereo=0 into stereo=1 and leaves stereo=1 alone", () => {
+    const mono = CHROME_OFFER_SDP.replace("useinbandfec=1", "stereo=0;useinbandfec=1");
+    expect(offerStereoOpus(mono)).toBe(
+      CHROME_OFFER_SDP.replace("useinbandfec=1", "stereo=1;useinbandfec=1"),
+    );
+    const stereo = offerStereoOpus(CHROME_OFFER_SDP);
+    expect(offerStereoOpus(stereo)).toBe(stereo);
+  });
+
+  test("leaves an offer with no Opus in an audio section unchanged", () => {
+    for (const sdp of [
+      "",
+      "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n",
+      // An Opus rtpmap outside an audio section is not audio.
+      "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n",
+      "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n",
+    ]) {
+      expect(offerStereoOpus(sdp)).toBe(sdp);
+    }
+  });
+});
+
 describe("useWebRtcStream audio negotiation", () => {
   test("offers recvonly audio after video", async () => {
     const h = await mountStream(SENDS_AUDIO_SDP);
@@ -195,6 +282,37 @@ describe("useWebRtcStream audio negotiation", () => {
       { kind: "video", init: { direction: "recvonly" } },
       { kind: "audio", init: { direction: "recvonly" } },
     ]);
+  });
+
+  test("asks for stereo Opus in the local description and in the posted offer", async () => {
+    const h = await mountStream(SENDS_AUDIO_SDP);
+    const stereo = offerStereoOpus(CHROME_OFFER_SDP);
+    expect(stereo).not.toBe(CHROME_OFFER_SDP);
+    expect(h.peer.setLocalCalls.map((call) => call.sdp)).toEqual([stereo]);
+    expect(postedOffers).toEqual([stereo]);
+  });
+
+  test("a browser that refuses the changed offer gets the original offer", async () => {
+    AudioTestPeer.refuseChangedOffer = true;
+    const h = await mountStream(SENDS_AUDIO_SDP);
+    expect(h.peer.setLocalCalls.map((call) => call.sdp)).toEqual([
+      offerStereoOpus(CHROME_OFFER_SDP),
+      CHROME_OFFER_SDP,
+    ]);
+    expect(postedOffers).toEqual([CHROME_OFFER_SDP]);
+    expect(h.state.error).toBeFalsy();
+    expect(h.state.failure).toBeFalsy();
+  });
+
+  test("a stop during the changed offer does not try the original offer", async () => {
+    AudioTestPeer.refuseChangedOffer = true;
+    let open!: () => void;
+    AudioTestPeer.gate = new Promise<void>((done) => (open = done));
+    const h = await mountStream(SENDS_AUDIO_SDP);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    await act(async () => open());
+    expect(h.peer.setLocalCalls).toHaveLength(1);
   });
 
   test("shows audio only after the track's first unmute, and keeps it out of the video stream", async () => {
@@ -353,6 +471,10 @@ describe("useDuoPanelStreams audio", () => {
 
     await act(async () => void (renderer = create(<Harness active={1} />)));
     expect(AudioTestPeer.instances).toHaveLength(2);
+    // Both panels ask for stereo.
+    for (const peer of AudioTestPeer.instances) {
+      expect(peer.localDescription?.sdp).toBe(offerStereoOpus(CHROME_OFFER_SDP));
+    }
     const coverAudio = new FakeTrack("audio", true);
     const innerAudio = new FakeTrack("audio", true);
     await act(async () => {

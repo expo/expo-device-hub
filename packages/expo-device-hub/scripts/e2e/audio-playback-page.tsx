@@ -30,6 +30,8 @@ declare global {
       contexts: AudioContext[];
       answer: string;
       errors: string[];
+      /** Starts a new peer connection, as an ICE retry does. */
+      restart: () => void;
     };
   }
 }
@@ -45,6 +47,7 @@ const probe: Window["__audioE2E"] = {
   contexts: [],
   answer: "",
   errors: [],
+  restart: () => {},
 };
 window.__audioE2E = probe;
 window.addEventListener("error", (event) => probe.errors.push(event.message));
@@ -74,19 +77,27 @@ AudioNode.prototype.disconnect = function (this: AudioNode, ...args: unknown[]) 
   return nativeDisconnect.apply(this, args);
 } as AudioNode["disconnect"];
 
+/** The tone of each stereo channel: left, then right. audio-playback.ts checks the same values. */
+const CHANNEL_TONES_HZ = [440, 1000] as const;
+
 /**
- * The sender's media: a 440 Hz tone and a moving canvas. The sender opens Chrome's fake
- * microphone only because a page that captures media may run audio without a gesture.
+ * The sender's media: a stereo tone, a different one on each channel, and a moving canvas.
+ * The sender opens Chrome's fake microphone only because a page that captures media may run
+ * audio without a gesture.
  */
 async function senderTracks() {
   await navigator.mediaDevices.getUserMedia({ audio: true });
   const context = new NativeContext();
   await context.resume();
-  const oscillator = context.createOscillator();
-  oscillator.frequency.value = 440;
+  const merger = context.createChannelMerger(2);
+  CHANNEL_TONES_HZ.forEach((hz, channel) => {
+    const oscillator = context.createOscillator();
+    oscillator.frequency.value = hz;
+    oscillator.connect(merger, 0, channel);
+    oscillator.start();
+  });
   const output = context.createMediaStreamDestination();
-  oscillator.connect(output);
-  oscillator.start();
+  merger.connect(output);
   const canvas = document.createElement("canvas");
   canvas.width = 320;
   canvas.height = 640;
@@ -147,7 +158,7 @@ const relayFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
 };
 
 function Harness() {
-  const { stream, audioTrack, markFrameDecoded } = useWebRtcStream({
+  const { stream, audioTrack, markFrameDecoded, restart } = useWebRtcStream({
     offerUrl: "https://loopback.test/webrtc/offer",
     closeUrl: "https://loopback.test/webrtc/close",
     enabled: true,
@@ -156,6 +167,7 @@ function Harness() {
     sendIceServersInOffer: false,
     fetchImpl: relayFetch,
   });
+  probe.restart = restart;
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const attachVideo = useCallback(
     (element: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement | null) =>

@@ -15,6 +15,11 @@ const SOUND_HOLD_MS = 350;
 export interface UseDeviceAudioOptions {
   /** Where the volume is remembered. Default `localStorage`; null remembers nothing. */
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
+  /**
+   * Names the preview, for example the device id. A new track keeps the viewer's unmute
+   * only while the key stays the same; another key starts muted.
+   */
+  previewKey?: string;
   /** Test seams. Each defaults to the browser API; a null result means "not available". */
   createAudioContext?: () => AudioContextLike | null;
   createAudioElement?: () => AudioElementLike | null;
@@ -175,6 +180,10 @@ function createWebAudio(stream: MediaStream, options: UseDeviceAudioOptions): We
     analyser.fftSize = ANALYSER_FFT_SIZE;
     const gain = ctx.createGain();
     gain.gain.value = 0;
+    // @ref LLP 0032#negotiation — stereo from capture to playback: the speaker path keeps 2 channels
+    gain.channelCount = 2;
+    gain.channelCountMode = "explicit";
+    gain.channelInterpretation = "speakers";
     source.connect(analyser);
     source.connect(gain);
     // The gain node is connected to the speakers only while unmuted, so muted is silent
@@ -270,7 +279,8 @@ const ACTIVATION_EVENTS = ["pointerdown", "pointerup", "touchend", "click", "key
 
 // @ref LLP 0032#browser-playback — start muted, unmute in the click, remember volume only
 /**
- * Plays a WebRTC device audio track. Every new track starts muted. The volume uses a Web
+ * Plays a WebRTC device audio track. A new preview starts muted; a new track of the same
+ * preview (a restart) plays unmuted when the viewer had it unmuted. The volume uses a Web
  * Audio `GainNode`, because iOS Safari ignores `HTMLMediaElement.volume`. Without Web Audio,
  * it falls back to an `<audio>` element and reports whether its volume can change.
  *
@@ -303,6 +313,8 @@ export function useDeviceAudio(
   const playAttemptRef = useRef(0);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const holdsSessionRef = useRef(false);
+  /** The viewer's unmute and the preview it was for; a mute or a refusal clears it. */
+  const unmutedForRef = useRef<{ previewKey: string | undefined } | null>(null);
   /** The pipeline the level meter built for a closed context, until it runs. */
   const meterReplacementRef = useRef<Pipeline | null>(null);
   const setSessionHeld = useCallback((held: boolean) => {
@@ -344,6 +356,77 @@ export function useDeviceAudio(
     [patch],
   );
 
+  /**
+   * Connects `pipeline` to the speakers and starts it. If the browser refuses, shows muted
+   * again instead of a silent "unmuted"; only for this attempt, as a later one owns the state.
+   */
+  const startPlayback = useCallback(
+    (forTrack: MediaStreamTrack, pipeline: Pipeline) => {
+      const attemptId = ++playAttemptRef.current;
+      clearTimeout(resumeTimerRef.current);
+      const refused = () => {
+        if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
+        if (pipeline.webAudio && pageHidden()) return;
+        unmutedForRef.current = null;
+        silence(pipeline);
+        mutedRef.current = true;
+        setSessionHeld(false);
+        patch(forTrack, { muted: true, playingSound: false });
+      };
+      const { webAudio, sink } = pipeline;
+      if (webAudio) {
+        const { ctx, gain } = webAudio;
+        if (sink) ignoreErrors(() => sink.play?.());
+        gain.gain.value = volumeRef.current;
+        if (!webAudio.audible) {
+          attempt(() => {
+            gain.connect(ctx.destination);
+            webAudio.audible = true;
+          }, refused);
+        }
+        if (!mutedRef.current) {
+          let settled = false;
+          attempt(() => {
+            const resumed = ctx.resume?.();
+            const settle = () => void (settled = true);
+            void Promise.resolve(resumed).then(settle, settle);
+            return resumed;
+          }, refused);
+          // Chrome can leave a refused resume() pending (no timer if it threw at once). An
+          // interrupted context waits for its next state change instead.
+          if (!mutedRef.current)
+            resumeTimerRef.current = setTimeout(() => {
+              if (!settled && ctx.state === "suspended" && !pageHidden()) refused();
+            }, RESUME_TIMEOUT_MS);
+        }
+      } else if (sink) {
+        ignoreErrors(() => (sink.volume = volumeRef.current));
+        sink.muted = false;
+        attempt(() => sink.play?.(), refused);
+      } else {
+        refused();
+      }
+    },
+    [patch, setSessionHeld],
+  );
+
+  // Another preview starts muted: forget the unmute, even before its track arrives, and mute
+  // a track that is still playing. Before the track effect, which reads the unmute.
+  const previewKey = options.previewKey;
+  useEffect(() => {
+    const unmutedFor = unmutedForRef.current;
+    if (!unmutedFor || unmutedFor.previewKey === previewKey) return;
+    unmutedForRef.current = null;
+    const pipeline = pipelineRef.current;
+    if (!pipeline || mutedRef.current) return;
+    playAttemptRef.current++;
+    clearTimeout(resumeTimerRef.current);
+    silence(pipeline);
+    mutedRef.current = true;
+    setSessionHeld(false);
+    patch(pipeline.track, { muted: true, playingSound: false });
+  }, [previewKey, patch, setSessionHeld]);
+
   useEffect(() => {
     if (!liveTrack) {
       teardownPipeline(pipelineRef.current);
@@ -354,8 +437,17 @@ export function useDeviceAudio(
     liveTrack.addEventListener("ended", onEnded, { once: true });
     const pipeline = ensurePipeline(liveTrack);
     patch(liveTrack, { volumeSupported: pipeline.volumeSupported });
-    // Start the muted element at once, so Web Audio receives samples for the "playing" sign.
-    if (pipeline.webAudio && pipeline.sink) ignoreErrors(() => pipeline.sink?.play?.());
+    // @ref LLP 0032#browser-playback — keep unmute across a restart the viewer did not ask for
+    if (unmutedForRef.current && mutedRef.current) {
+      // Not in a gesture: if the browser refuses, the track shows muted.
+      mutedRef.current = false;
+      patch(liveTrack, { muted: false, playingSound: false });
+      setSessionHeld(true);
+      startPlayback(liveTrack, pipeline);
+    } else if (pipeline.webAudio && pipeline.sink) {
+      // Start the muted element at once, so Web Audio receives samples for the "playing" sign.
+      ignoreErrors(() => pipeline.sink?.play?.());
+    }
     return () => {
       liveTrack.removeEventListener("ended", onEnded);
       // A click on a newer track may already own the pipeline, its resume timer and the session.
@@ -369,12 +461,14 @@ export function useDeviceAudio(
       // The pipeline is gone, so this track must start muted if it comes back.
       setState((previous) => (previous.track === liveTrack ? INITIAL_TRACK_STATE : previous));
     };
-  }, [liveTrack, ensurePipeline, patch, setSessionHeld]);
+  }, [liveTrack, ensurePipeline, patch, setSessionHeld, startPlayback]);
 
   // While muted, sample the level for the "device is playing sound" sign.
   useEffect(() => {
     const pipeline = pipelineRef.current;
-    const webAudio = liveTrack && muted && pipeline?.track === liveTrack ? pipeline.webAudio : null;
+    // A restart that keeps the unmute renders muted once before its state says unmuted.
+    const meter = liveTrack && muted && mutedRef.current && pipeline?.track === liveTrack;
+    const webAudio = meter ? pipeline.webAudio : null;
     if (!liveTrack || !webAudio) return;
     const { ctx, analyser } = webAudio;
     const { sink } = pipeline!;
@@ -457,65 +551,13 @@ export function useDeviceAudio(
     };
   }, [liveTrack, muted, ensurePipeline, patch, pipelineVersion]);
 
-  /**
-   * Connects `pipeline` to the speakers and starts it. If the browser refuses, shows muted
-   * again instead of a silent "unmuted"; only for this attempt, as a later one owns the state.
-   */
-  const startPlayback = useCallback(
-    (forTrack: MediaStreamTrack, pipeline: Pipeline) => {
-      const attemptId = ++playAttemptRef.current;
-      clearTimeout(resumeTimerRef.current);
-      const refused = () => {
-        if (playAttemptRef.current !== attemptId || pipelineRef.current !== pipeline) return;
-        if (pipeline.webAudio && pageHidden()) return;
-        silence(pipeline);
-        mutedRef.current = true;
-        setSessionHeld(false);
-        patch(forTrack, { muted: true, playingSound: false });
-      };
-      const { webAudio, sink } = pipeline;
-      if (webAudio) {
-        const { ctx, gain } = webAudio;
-        if (sink) ignoreErrors(() => sink.play?.());
-        gain.gain.value = volumeRef.current;
-        if (!webAudio.audible) {
-          attempt(() => {
-            gain.connect(ctx.destination);
-            webAudio.audible = true;
-          }, refused);
-        }
-        if (!mutedRef.current) {
-          let settled = false;
-          attempt(() => {
-            const resumed = ctx.resume?.();
-            const settle = () => void (settled = true);
-            void Promise.resolve(resumed).then(settle, settle);
-            return resumed;
-          }, refused);
-          // Chrome can leave a refused resume() pending (no timer if it threw at once). An
-          // interrupted context waits for its next state change instead.
-          if (!mutedRef.current)
-            resumeTimerRef.current = setTimeout(() => {
-              if (!settled && ctx.state === "suspended" && !pageHidden()) refused();
-            }, RESUME_TIMEOUT_MS);
-        }
-      } else if (sink) {
-        ignoreErrors(() => (sink.volume = volumeRef.current));
-        sink.muted = false;
-        attempt(() => sink.play?.(), refused);
-      } else {
-        refused();
-      }
-    },
-    [patch, setSessionHeld],
-  );
-
   const toggleMute = useCallback(() => {
     if (!liveTrack) return;
     const nextMuted = !mutedRef.current;
     // Unmuting is a gesture: a context made now, or resumed now, may play.
     const pipeline = ensurePipeline(liveTrack, !nextMuted);
     mutedRef.current = nextMuted;
+    unmutedForRef.current = nextMuted ? null : { previewKey: optionsRef.current.previewKey };
     patch(liveTrack, {
       muted: nextMuted,
       playingSound: false,
