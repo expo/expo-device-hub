@@ -98,10 +98,11 @@ export type MicInjectorStatus = MicrophoneStatus;
  * - `replaced`: a new live stream or an audio file took the microphone.
  * - `stopped`: {@link MicInjector.stop} sent silence.
  * - `disposed`: the injector stopped, because its emulator or serve-emu stopped.
+ * - `busy`: another process already holds the emulator's sole `injectAudio` call (`grpc-status 9`).
  *
  * {@link MicInjector.endStream} does not tell the owner, because the owner called it.
  */
-export type MicStreamEndReason = "replaced" | "stopped" | "disposed";
+export type MicStreamEndReason = "replaced" | "stopped" | "disposed" | "busy";
 
 /** {@link MicInjector.replay} and {@link MicInjector.setLoop} need a loaded audio file. */
 export class NoAudioClipError extends Error {
@@ -628,7 +629,7 @@ export class MicInjector {
             this.#log(`${this.serial}: ${MIC_BUSY_ERROR}`);
           }
           this.#lastError = MIC_BUSY_ERROR;
-          this.#source = null;
+          this.#replaceSource(null, "busy");
           this.#state = "idle";
           this.#recording = false;
           this.#lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;

@@ -97,6 +97,9 @@ export const shutdownAndroid = (): Promise<void> => androidSession.shutdown();
 export const disposeAndroidMicrophone = (serial: string): Promise<void> =>
   router.disposeMicrophone(serial);
 
+/** Releases all Android microphone injectors and notifies live sockets before server shutdown. */
+export const disposeAndroidMicrophones = (): Promise<void> => router.disposeAllMicrophones();
+
 // Preserve embedded-host cleanup. The CLI awaits the same shutdown promise before exiting.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {

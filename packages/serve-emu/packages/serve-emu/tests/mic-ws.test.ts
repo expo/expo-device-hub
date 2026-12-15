@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import type { Device } from "../src/adb.ts";
 import { ControlInputQueue } from "../src/control-input-queue.ts";
 import type { AudioInjectionStream } from "../src/emulator-grpc.ts";
-import { MicInjector, MicInjectors } from "../src/mic-injector.ts";
+import { MIC_BUSY_ERROR, MicInjector, MicInjectors } from "../src/mic-injector.ts";
 import {
   decodeMicPcmFrame,
   encodeMicPcmFrame,
@@ -62,12 +62,12 @@ async function waitFor(condition: () => boolean, label: string, timeoutMs = 2_00
  * Injectors whose app always records, and whose `injectAudio` calls are recorded, so a test sees
  * the packets that reach the emulator.
  */
-function recordingInjectors() {
+function recordingInjectors(options?: { readBootId?: (serial: string) => string | null }) {
   const packets: Buffer[] = [];
   let opened = 0;
   let ended = 0;
-  const injectors = new MicInjectors(
-    (serial) =>
+  const injectors = new MicInjectors({
+    create: (serial) =>
       new MicInjector(serial, {
         isRecording: async () => true,
         openStream: async (): Promise<AudioInjectionStream> => {
@@ -84,7 +84,8 @@ function recordingInjectors() {
         },
         log: () => {},
       }),
-  );
+    readBootId: options?.readBootId ?? (() => null),
+  });
   return {
     injectors,
     packets,
@@ -491,7 +492,7 @@ describe("router.attachMicrophoneWebSocket", () => {
 
   test("handles disconnect, stopAll, and early stop messages while serial resolution is pending", async () => {
     let resolveDevices!: (list: Device[]) => void;
-    const injectors = new MicInjectors();
+    const injectors = new MicInjectors({ readBootId: () => null });
     const router = createRouter(
       {},
       {
@@ -520,7 +521,7 @@ describe("router.attachMicrophoneWebSocket", () => {
       const router2 = createRouter(
         {},
         {
-          micInjectors: new MicInjectors(),
+          micInjectors: new MicInjectors({ readBootId: () => null }),
           listDevices: () =>
             new Promise<Device[]>((resolve) => {
               resolveForEarly = resolve;
@@ -551,9 +552,10 @@ describe("router.attachMicrophoneWebSocket", () => {
     {
       let resolveForClip!: (list: Device[]) => void;
       let calls = 0;
-      const clipInjectors = new MicInjectors(
-        (serial) => new MicInjector(serial, { isRecording: async () => false }),
-      );
+      const clipInjectors = new MicInjectors({
+        create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+        readBootId: () => null,
+      });
       const routerClip = createRouter(
         {},
         {
@@ -592,9 +594,10 @@ describe("router.attachMicrophoneWebSocket", () => {
     //     when no injector existed yet.
     {
       let resolveForDispose!: (list: Device[]) => void;
-      const disposeInjectors = new MicInjectors(
-        (serial) => new MicInjector(serial, { isRecording: async () => false }),
-      );
+      const disposeInjectors = new MicInjectors({
+        create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+        readBootId: () => null,
+      });
       const routerDispose = createRouter(
         {},
         {
@@ -625,9 +628,10 @@ describe("router.attachMicrophoneWebSocket", () => {
     {
       let releaseFirst!: (list: Device[]) => void;
       let calls = 0;
-      const orderInjectors = new MicInjectors(
-        (serial) => new MicInjector(serial, { isRecording: async () => false }),
-      );
+      const orderInjectors = new MicInjectors({
+        create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+        readBootId: () => null,
+      });
       const routerOrder = createRouter(
         {},
         {
@@ -667,9 +671,10 @@ describe("router.attachMicrophoneWebSocket", () => {
       const prevCalls = calls;
       const slowThird = fakeMicSocket();
       // Next lookup (calls === prevCalls + 1) stalls, while DELETE runs immediately on explicit device.
-      const orderInjectors2 = new MicInjectors(
-        (serial) => new MicInjector(serial, { isRecording: async () => false }),
-      );
+      const orderInjectors2 = new MicInjectors({
+        create: (serial) => new MicInjector(serial, { isRecording: async () => false }),
+        readBootId: () => null,
+      });
       let lookupCount = 0;
       const routerDel = createRouter(
         {},
@@ -746,12 +751,113 @@ describe("router.attachMicrophoneWebSocket", () => {
         stream: "idle",
         source: { kind: "silence" },
       });
+
+      // A fresh socket on the new boot must succeed immediately (syncBoot must not cancel it).
+      const rebooted = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(rebooted.socket, {
+        request: upgrade("?label=boot2"),
+      });
+      expect(rebooted.closed).toBeNull();
+      expect(rebooted.sent[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "boot2" } },
+      });
       await routerBoot.stopAll();
+    }
+
+    // 2f. Live socket whose gRPC stream fails after an emulator reboot closes via verifyBoot
+    //     without deadlocking or waiting for /api/devices, and the next socket attaches cleanly.
+    {
+      let bootId: string | null = "pid_300.ini:3000:8554";
+      let failStream!: (error: Error) => void;
+      const bootInjectors: MicInjectors = new MicInjectors({
+        create: (serial) =>
+          new MicInjector(serial, {
+            isRecording: async () => true,
+            openStream: async (): Promise<AudioInjectionStream> => ({
+              done: new Promise<void>((_resolve, reject) => {
+                failStream = reject;
+              }),
+              write: async () => {},
+              end: async () => {},
+            }),
+            verifyBoot: () => bootInjectors.verifyBoot(serial),
+            log: () => {},
+          }),
+        readBootId: () => bootId,
+      });
+      const routerBoot = createRouter(
+        {},
+        {
+          micInjectors: bootInjectors,
+          listDevices: async () => singleEmulator,
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const live = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(live.socket, { request: upgrade("?label=bootA") });
+      await waitFor(() => typeof failStream === "function", "openStream to be called");
+
+      bootId = "pid_400.ini:4000:8554";
+      failStream(new Error("emulator crashed"));
+      await waitFor(() => live.closed !== null, "live socket to close on verifyBoot");
+      expect(live.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+      expect(live.closed).toEqual({ code: 1001, reason: "shutdown" });
+
+      // Next socket directly on the new boot (no intervening /api/devices call) must succeed.
+      const next = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(next.socket, { request: upgrade("?label=bootB") });
+      expect(next.closed).toBeNull();
+      expect(next.sent[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "bootB" } },
+      });
+      await routerBoot.stopAll();
+    }
+
+    // 2g. When injectAudio rejects with grpc-status 9 (another Hub holds the stream), the live
+    //     socket receives the busy error and mic-stopped and closes instead of staying open.
+    {
+      const busyInjectors = new MicInjectors({
+        create: (serial) =>
+          new MicInjector(serial, {
+            isRecording: async () => true,
+            openStream: async () => {
+              throw new Error("injectAudio failed with grpc-status 9");
+            },
+            log: () => {},
+          }),
+        readBootId: () => null,
+      });
+      const routerBusy = createRouter(
+        {},
+        {
+          micInjectors: busyInjectors,
+          listDevices: async () => singleEmulator,
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const live = fakeMicSocket();
+      await routerBusy.attachMicrophoneWebSocket(live.socket, { request: upgrade("?label=busy") });
+      await waitFor(() => live.closed !== null, "live socket to close on busy error");
+      expect(live.sent.slice(-2)).toEqual([
+        { type: "error", error: MIC_BUSY_ERROR },
+        { type: "mic-stopped", reason: "stopped" },
+      ]);
+      expect(live.closed).toEqual({ code: 1000, reason: "stopped" });
+      expect(busyInjectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
+        lastError: MIC_BUSY_ERROR,
+      });
+      await routerBusy.stopAll();
     }
 
     // 3. stopAll() while resolveSerial is pending refuses with 1001 and creates no injector.
     let resolveForStop!: (list: Device[]) => void;
-    const stopInjectors = new MicInjectors();
+    const stopInjectors = new MicInjectors({ readBootId: () => null });
     const router3 = createRouter(
       {},
       {
@@ -966,8 +1072,11 @@ function fakeSession(serial: string): {
   };
 }
 
-async function standalone(serial = SERIAL) {
-  const recorder = recordingInjectors();
+async function standalone(
+  serial = SERIAL,
+  options?: { readBootId?: (serial: string) => string | null },
+) {
+  const recorder = recordingInjectors(options);
   let failVideo: (message: string) => void = () => {};
   let online = true;
   const stoppedEmulators: string[] = [];
@@ -1196,6 +1305,46 @@ describe("standalone server /ws/microphone", () => {
       expect(recorder.injectors.status(SERIAL).source).toMatchObject({
         kind: "audio",
         label: "recovered",
+      });
+    } finally {
+      await started.stop();
+    }
+  });
+
+  test("allows a fresh /ws/microphone after an online boot change and DELETE after offline boot loss", async () => {
+    let bootId: string | null = "pid_500.ini:5000:8554";
+    const { started, recorder, base, setOnline, failVideo } = await standalone(SERIAL, {
+      readBootId: () => bootId,
+    });
+    try {
+      const first = await openBrowserClient(`ws://${base}/ws/microphone?token=${TOKEN}&label=b1`);
+      expect(first.messages[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "b1" } },
+      });
+
+      // Emulator reboots on the same serial; the very next /ws/microphone must succeed.
+      bootId = "pid_600.ini:6000:8554";
+      const second = await openBrowserClient(`ws://${base}/ws/microphone?token=${TOKEN}&label=b2`);
+      expect(await first.closed).toMatchObject({ reason: "shutdown" });
+      expect(first.messages.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+      expect(second.messages[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "b2" } },
+      });
+
+      // Emulator exits (bootId becomes null and ADB drops it); DELETE must return 200 silence.
+      bootId = null;
+      setOnline(false);
+      failVideo("emulator closed");
+      const cleared = await fetch(`http://${base}/api/microphone/audio?token=${TOKEN}`, {
+        method: "DELETE",
+      });
+      expect(cleared.status).toBe(200);
+      expect(await second.closed).toMatchObject({ reason: "shutdown" });
+      expect(recorder.injectors.status(SERIAL)).toMatchObject({
+        stream: "idle",
+        source: { kind: "silence" },
       });
     } finally {
       await started.stop();

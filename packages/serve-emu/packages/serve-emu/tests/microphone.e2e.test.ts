@@ -277,12 +277,13 @@ describe.skipIf(!SERIAL)(`microphone on a real emulator (${SERIAL ?? "unset"})`,
     async () => {
       // Proxy the shared injectors so `started.stop()` cleans up server resources without
       // ending the long-lived gRPC call outside a capture (LLP 0026 rule 3); `afterAll` ends it.
-      const borrowedInjectors = {
-        get: (serial: string) => injectors.get(serial),
-        status: (serial: string) => injectors.status(serial),
-        delete: async () => {},
-        disposeAll: async () => {},
-      } as unknown as MicInjectors;
+      const borrowedInjectors = new Proxy(injectors, {
+        get(target, prop) {
+          if (prop === "delete" || prop === "disposeAll") return async () => {};
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
       const started = await startServer(
         { serial: SERIAL!, host: "127.0.0.1", port: 0 },
         {

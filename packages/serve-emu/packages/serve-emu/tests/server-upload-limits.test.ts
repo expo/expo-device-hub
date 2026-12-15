@@ -22,8 +22,15 @@ type Deferred<T> = {
 
 type CapturedServeOptions = {
   maxRequestBodySize?: number;
-  fetch(request: Request, server: { upgrade(): boolean }): Response | Promise<Response> | undefined;
-  websocket?: { maxPayloadLength?: number };
+  fetch(
+    request: Request,
+    server: { upgrade(request: Request, options?: { data?: unknown }): boolean },
+  ): Response | Promise<Response> | undefined;
+  websocket?: {
+    maxPayloadLength?: number;
+    open?(ws: unknown): void;
+    message?(ws: unknown, raw: string | Uint8Array): void;
+  };
 };
 
 type FakeSession = {
@@ -685,6 +692,37 @@ describe("server request and upload limits", () => {
     // Bun's ceiling holds the largest microphone frame. Each socket kind closes a message over
     // its own limit with 1009: 16 KiB on the video `/ws`, 256 KiB on `/ws/microphone`.
     expect(harness.options.websocket?.maxPayloadLength).toBe(2 * MAX_MIC_WS_FRAME_BYTES);
+  });
+
+  test("closes video /ws clients with 1009 on >16 KiB binary or multi-byte UTF-8 frames", async () => {
+    const harness = await createHarness();
+    const upgradeData: unknown[] = [];
+    await harness.options.fetch(new Request("http://localhost/ws?video=0"), {
+      upgrade: (_req, opts) => {
+        upgradeData.push(opts?.data);
+        return true;
+      },
+    });
+    expect(upgradeData).toHaveLength(1);
+
+    const closed: Array<{ code: number; reason: string }> = [];
+    const fakeWs = {
+      data: upgradeData[0],
+      send() {},
+      close(code: number, reason: string) {
+        closed.push({ code, reason });
+      },
+    };
+    harness.options.websocket?.open?.(fakeWs);
+
+    // 16 KiB + 1 byte binary frame closes with 1009.
+    harness.options.websocket?.message?.(fakeWs, new Uint8Array(16 * 1024 + 1));
+    expect(closed).toEqual([{ code: 1009, reason: "message too large" }]);
+
+    // Multi-byte UTF-8 string under 16 KiB UTF-16 length (8_192 chars * 3 bytes = 24 KiB) also closes with 1009.
+    closed.length = 0;
+    harness.options.websocket?.message?.(fakeWs, "€".repeat(8 * 1024));
+    expect(closed).toEqual([{ code: 1009, reason: "message too large" }]);
   });
 
   test("keeps Bun's body ceiling above the file caps when they are larger", async () => {

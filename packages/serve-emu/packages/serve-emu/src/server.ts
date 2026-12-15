@@ -28,6 +28,7 @@ import {
   fromBunMicSocket,
   MAX_MIC_WS_FRAME_BYTES,
   parseMicSocketOptions,
+  refuseMicSocket,
 } from "./mic-ws.ts";
 import { getExecSnapshot } from "./exec.ts";
 import { permissionQueueErrorResponse } from "./permission-requests.ts";
@@ -2998,8 +2999,16 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         try {
           options = parseMicSocketOptions(url.searchParams);
           assertMicrophoneSupported(requestContext.serial);
-          await micInjectors.syncBoot(requestContext.serial);
+          await micInjectors.syncBoot(requestContext.serial, { beforeOperationId: operationId });
           await assertMicrophoneAvailable(requestContext);
+          if (!micInjectors.isOperationCurrent(requestContext.serial, operationId)) {
+            throw new MicrophoneInputError(
+              micInjectors.isOperationDisposed(requestContext.serial, operationId)
+                ? `emulator ${requestContext.serial} was disposed`
+                : "microphone connection was superseded",
+              409,
+            );
+          }
         } catch (err) {
           return errorResponse(err);
         }
@@ -3048,20 +3057,22 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
       maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
       open(ws) {
         if (ws.data.kind === "microphone") {
+          const micSocket = fromBunMicSocket(ws as ServerWebSocket<MicrophoneWsData>);
           // The injectors are already disposed, and a new one would outlive the server.
           if (stopRequested || stoppedEmulatorSerials.has(ws.data.serial)) {
-            ws.close(1001, "shutdown");
+            refuseMicSocket(micSocket, "serve-emu server is stopping", 1001, "shutdown");
             return;
           }
           const { serial, operationId, sampleRate, label } = ws.data;
           if (!micInjectors.commitOperation(serial, operationId)) {
-            ws.close(
-              micInjectors.isOperationDisposed(serial, operationId) ? 1001 : 1000,
-              micInjectors.isOperationDisposed(serial, operationId) ? "shutdown" : "replaced",
-            );
+            if (micInjectors.isOperationDisposed(serial, operationId)) {
+              refuseMicSocket(micSocket, `emulator ${serial} was disposed`, 1001, "shutdown");
+            } else {
+              refuseMicSocket(micSocket, "microphone connection was superseded", 1000, "replaced");
+            }
             return;
           }
-          attachMicSocket(fromBunMicSocket(ws as ServerWebSocket<MicrophoneWsData>), {
+          attachMicSocket(micSocket, {
             injectors: micInjectors,
             serial,
             sampleRate,

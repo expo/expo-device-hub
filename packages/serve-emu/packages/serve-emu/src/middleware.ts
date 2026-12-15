@@ -3873,7 +3873,7 @@ export function createRouter(
       refuseMicSocket(socket, "serve-emu router is stopping", 1001, "shutdown");
       return;
     }
-    await micInjectors.syncBoot(serial);
+    await micInjectors.syncBoot(serial, { beforeOperationId: operationId });
     if (closed || earlyStop) return;
     if (!micInjectors.commitOperation(serial, operationId)) {
       if (micInjectors.isOperationDisposed(serial, operationId)) {
@@ -3940,6 +3940,7 @@ export function createRouter(
     attachWebSocket,
     attachMicrophoneWebSocket,
     disposeMicrophone: (serial: string) => micInjectors.delete(serial),
+    disposeAllMicrophones: () => micInjectors.disposeAll(),
     stopAll,
   };
 }

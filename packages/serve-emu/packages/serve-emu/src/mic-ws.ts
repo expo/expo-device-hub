@@ -1,4 +1,4 @@
-import type { MicInjectors, MicStreamEndReason } from "./mic-injector.ts";
+import { MIC_BUSY_ERROR, type MicInjectors, type MicStreamEndReason } from "./mic-injector.ts";
 import { assertStreamSampleRate } from "./mic-jitter-buffer.ts";
 import { MicrophoneInputError } from "./microphone.ts";
 import type { MicrophoneStatus } from "./shared/api-contracts.ts";
@@ -225,6 +225,7 @@ const STOPPED_REASONS: Record<MicStreamEndReason, WsMicStoppedReason> = {
   replaced: "replaced",
   stopped: "stopped",
   disposed: "shutdown",
+  busy: "stopped",
 };
 
 /** A close reason must fit in a 125-byte control frame with its 2-byte code. */
@@ -281,9 +282,12 @@ export function attachMicSocket(
       sampleRate: options.sampleRate,
       label: options.label,
       onEnd: (endReason) => {
-        // Another source took the microphone, so this stream is already gone.
+        // Another source took the microphone, or the injector stopped, so this stream is gone.
         if (ended) return;
         ended = true;
+        if (endReason === "busy") {
+          sendMicMessage(socket, { type: "error", error: MIC_BUSY_ERROR });
+        }
         const reason = STOPPED_REASONS[endReason];
         sendMicMessage(socket, { type: "mic-stopped", reason });
         safely(() => socket.close(reason === "shutdown" ? 1001 : 1000, reason));
@@ -312,7 +316,11 @@ export function attachMicSocket(
     }
     try {
       const frame = decodeMicPcmFrame(data);
-      injector.pushStreamPcm(streamId, frame.pcm, frame.sampleRate);
+      if (!injector.pushStreamPcm(streamId, frame.pcm, frame.sampleRate)) {
+        ended = true;
+        sendMicMessage(socket, { type: "mic-stopped", reason: "stopped" });
+        safely(() => socket.close(1000, "stopped"));
+      }
     } catch (error) {
       sendMicMessage(socket, { type: "error", error: errorMessage(error) });
     }

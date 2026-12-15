@@ -26,7 +26,10 @@ const middleware = (await import(`${EMU_SRC}/middleware.ts`)) as Record<string, 
 };
 const { MicInjector, MicInjectors } = (await import(`${EMU_SRC}/mic-injector.ts`)) as {
   MicInjector: new (serial: string, dependencies: object) => Injector;
-  MicInjectors: new (create: (serial: string) => Injector) => {
+  MicInjectors: new (options: {
+    create: (serial: string) => Injector;
+    readBootId: (serial: string) => string | null;
+  }) => {
     get(serial: string): Injector;
     status(serial: string): { stream: string; source: { kind: string } };
     disposeAll(): Promise<void>;
@@ -35,8 +38,8 @@ const { MicInjector, MicInjectors } = (await import(`${EMU_SRC}/mic-injector.ts`
 
 /** Every packet that reached a fake `injectAudio` call. */
 const packets: Buffer[] = [];
-const injectors = new MicInjectors(
-  (serial) =>
+const injectors = new MicInjectors({
+  create: (serial) =>
     new MicInjector(serial, {
       isRecording: async () => true,
       openStream: async () => ({
@@ -48,7 +51,8 @@ const injectors = new MicInjectors(
       }),
       log: () => {},
     }),
-);
+  readBootId: () => null,
+});
 const devices = [
   { serial: SERIAL, state: "device" },
   { serial: OTHER, state: "device" },
@@ -102,6 +106,9 @@ if (openFleet) {
 if (singleDevice) {
   process.env.EXPO_DEVICE_HUB_PLATFORM = "android";
   process.env.EXPO_DEVICE_HUB_SINGLE_DEVICE = SERIAL;
+} else {
+  delete process.env.EXPO_DEVICE_HUB_PLATFORM;
+  delete process.env.EXPO_DEVICE_HUB_SINGLE_DEVICE;
 }
 const server = await import("../../index");
 
@@ -263,6 +270,20 @@ test("Hub Android shutdown closes a live microphone socket and resets the serial
     stream: "idle",
     source: { kind: "silence" },
   });
+});
+
+test("disposeAndroidMicrophones sends mic-stopped shutdown synchronously before generic WS close", async () => {
+  const client = connect(`?device=${SERIAL}`);
+  await waitFor(() => client.messages.length > 0, "live status before server stop");
+
+  // Mirrors cli.ts SIGINT/SIGTERM ordering: dispose microphones before closing remaining clients.
+  const disposing = server.disposeAndroidMicrophones();
+  for (const ws of wss.clients) ws.close(1001, "Server stopping");
+  await disposing;
+
+  const closed = await client.closed;
+  expect(closed.reason).toBe("shutdown");
+  expect(client.messages.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
 });
 
 if (singleDevice) {

@@ -260,9 +260,21 @@ notes do not call one out.
    and that every local link resolves inside the packed package. This document
    is not packed; it lives in the repository's `llp/` corpus.
 
+## Live microphone socket (`/ws/microphone`)
+
+`/ws/microphone` carries live mono PCM audio from a browser or agent into one Android emulator's microphone (`MicInjector` / `MicJitterBuffer`, [LLP 0026](0026-device-audio-input.decision.md)). It is separate from the video `/ws` and needs no stream session, so it never starts video capture.
+
+- **Paths:** `/ws/microphone` (standalone server), `<mount>/ws/microphone` (router), `<Hub base path>/vendor/serve-emu/ws/microphone` (Expo Device Hub, registered under `gatedSocket` with `scopeEmuRequest` and `router.authorizeUpgrade`).
+- **Query parameters:** optional `?device=<serial>`, `?sampleRate=<8000..192000>` (default `44100`), and `?label=<1..200 chars>` (default `"browser"`). On the router without `?device=`, if multiple devices are online and no online `selectedSerial` is set, the upgrade is refused (`1008`).
+- **Auth & origin:** Standalone checks the server token and same-host `Origin` before upgrading; the router checks session token and `isAllowedMutationOrigin` (both with and without a token) on attach.
+- **Binary frames (client → server):** bytes `0..3` are `uint32 LE` sample rate (`8,000..192,000 Hz`); the remaining bytes are mono signed 16-bit LE PCM resampled to 44.1 kHz and attenuated −6 dB inside the 240 ms `MicJitterBuffer`. Max binary frame is `MAX_MIC_WS_FRAME_BYTES` (256 KiB; Bun `maxPayloadLength` and Hub CLI `maxPayload` cap at 512 KiB). Oversized frames close with `1009`; malformed frames (< 4 bytes or invalid sample rate) receive `{"type":"error","error":"<text>"}` while keeping the socket open.
+- **Text frames (client → server):** `{"type":"stop"}` (max `MAX_MIC_WS_TEXT_BYTES` = 4 KiB UTF-8; larger closes `1009`). The server reverts the source to `silence` while keeping the long-lived gRPC `injectAudio` call open (LLP 0026 Android rule 3), replies with `mic-status`, and closes `1000` (`stopped`). Sending `stop` during async device lookup closes `1000` without taking ownership or clearing an existing clip.
+- **Text frames (server → client):** `{"type":"mic-status","microphone":<MicrophoneStatus>}` on attach and after client `stop`; `{"type":"mic-stopped","reason":"replaced"|"stopped"|"shutdown"}` before closing when another source replaces the stream (`1000`), HTTP `DELETE` or a busy `injectAudio` (`grpc-status 9`, preceded by `error`) stops it (`1000`), or emulator/server shutdown disposes it (`1001`); `{"type":"error","error":"<text>"}` on bad frames or post-upgrade refusal.
+- **Ownership & disposal:** Single-writer ownership ordered with HTTP mutations via `MicInjectors` operation IDs and emulator boot identity (`syncBoot` / `verifyBoot`). `router.disposeMicrophone(serial)` and `router.disposeAllMicrophones()` notify live sockets with `mic-stopped: shutdown` and close `1001` before teardown.
+
 ## Live camera socket (`/ws/camera`)
 
-> **Status of this section.** This contract is planned and not built yet. It follows [LLP 0030](0030-serve-emu-live-camera.decision.md), which is `Draft`. It is fixed enough that the serve-emu feed engine and the socket transport can be written in parallel. Points that are not decided are in [Camera contract open points](#camera-contract-open-points). The route, the authorization, and the message names copy the `/ws/microphone` socket of the unmerged Android microphone stack.
+> **Status of this section.** This contract is planned and not built yet. It follows [LLP 0030](0030-serve-emu-live-camera.decision.md), which is `Draft`. It is fixed enough that the serve-emu feed engine and the socket transport can be written in parallel. Points that are not decided are in [Camera contract open points](#camera-contract-open-points). The route, the authorization, and the message names follow [`/ws/microphone`](#live-microphone-socket-wsmicrophone).
 
 `/ws/camera` carries live browser frames to the cameras of one emulator. It also pushes camera status to the browser. It is separate from the video `/ws`. It needs no stream session, so it never starts video capture.
 
@@ -402,7 +414,7 @@ Three differences from `/ws/microphone` are deliberate:
 
 - A new camera socket does not claim the feed. `start` claims it. So the Hub can keep one socket open for status and not take the feed from another tab.
 - `stop`, `replaced`, and `stopped` do not close the camera socket, because the socket is also the status channel.
-- Every `error` has a `code`. The microphone `error` message has only `error` text (`WsMicErrorMessage` on the microphone branch).
+- Every `error` has a `code`. The microphone `error` message has only `error` text (`WsMicErrorMessage` in `src/shared/websocket-contracts.ts`).
 
 ### Reload queue
 
@@ -417,7 +429,7 @@ serve-emu sends every `reloadEnvironment` call for one emulator through one queu
 
 ### Disposal
 
-The router has `disposeCamera(serial)`, like `disposeMicrophone(serial)` on the microphone branch. serve-emu calls it from `POST /api/avds/stop` and from its stop of all devices. The Hub calls it from `shutdownHubDevice` and `removeHubDevice`.
+The router has `disposeCamera(serial)`, like `disposeMicrophone(serial)` for `/ws/microphone`. serve-emu calls it from `POST /api/avds/stop` and from its stop of all devices. The Hub calls it from `shutdownHubDevice` and `removeHubDevice`.
 
 - It sends `camera-stopped` with `shutdown` to the owner. Then it closes every camera socket of that emulator with 1001 (`shutdown`). Sockets that do not own the feed get only the close.
 - It removes the feed engine, the reload queue, the `CameraWatcher` process, the fallback poller, the restart backoff timer, the stored values (`liveSupported`, `mode`, `physicalRotation`), and the slot files of that serial. So a new emulator with the same serial starts clean.
