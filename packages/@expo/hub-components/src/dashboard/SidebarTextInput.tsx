@@ -16,6 +16,7 @@ export function SidebarTextInput({
   onChange,
   onSubmit,
   onPasteText,
+  onDropText,
 }: {
   ariaLabel: string;
   value: string;
@@ -32,6 +33,8 @@ export function SidebarTextInput({
   onSubmit: () => void;
   /** Offered the pasted text; return true to consume it instead of inserting it. */
   onPasteText?: (text: string) => boolean;
+  /** Offered the dropped text; return true to consume it instead of inserting it. */
+  onDropText?: (text: string) => boolean;
 }) {
   // A text field shows the focus ring for every focus, and its fill does not follow the pointer.
   const field = fieldControlProps({ disabled, interactive: false });
@@ -51,6 +54,9 @@ export function SidebarTextInput({
       onChange={(event) => onChange(event.currentTarget.value)}
       onPaste={(event) => {
         if (onPasteText?.(event.clipboardData.getData("text"))) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        if (onDropText?.(event.dataTransfer.getData("text"))) event.preventDefault();
       }}
       onKeyDown={(event) => {
         if (event.key === "Enter") onSubmit();
