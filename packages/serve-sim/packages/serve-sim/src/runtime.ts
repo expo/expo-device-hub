@@ -19,6 +19,17 @@ export function dirnameOf(metaUrl: string): string {
   return dirname(fileURLToPath(metaUrl));
 }
 
+// An aggregate such as CapabilityRollbackError names only the outcome; its causes say which
+// simctl calls failed, so print them too.
+export function errorWithCauses(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  if (!(error instanceof AggregateError)) return error.message;
+  const causes = [...new Set(error.errors.map((cause) => errorWithCauses(cause).trim()))].filter(
+    (cause) => cause && !error.message.includes(cause),
+  );
+  return causes.length > 0 ? `${error.message} Causes: ${causes.join("; ")}` : error.message;
+}
+
 /** Briefly bind to `port` to test whether it's available. */
 export async function isPortFree(port: number): Promise<boolean> {
   return new Promise((resolve) => {

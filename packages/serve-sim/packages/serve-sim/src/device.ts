@@ -68,14 +68,17 @@ export function resolveDeviceMatches(nameOrUDID: string): string[] {
 /** Canonical device identity for native capture, without exiting a middleware host. */
 export class DeviceResolutionError extends Error {}
 
-export async function resolveBootedDeviceAsync(nameOrUDID: string): Promise<string> {
-  return resolveDeviceAsync(nameOrUDID, { bootedOnly: true });
+export async function resolveBootedDeviceAsync(
+  nameOrUDID: string,
+  { iosOnly = false }: { iosOnly?: boolean } = {},
+): Promise<string> {
+  return resolveDeviceAsync(nameOrUDID, { bootedOnly: true, iosOnly });
 }
 
 /** Resolve aliases without exiting the host; prefer a booted match when names repeat. */
 export async function resolveDeviceAsync(
   nameOrUDID: string,
-  { bootedOnly = false, preferLiteralBootedName = false } = {},
+  { bootedOnly = false, preferLiteralBootedName = false, iosOnly = false } = {},
 ): Promise<string> {
   if (/^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(nameOrUDID))
     return nameOrUDID.toUpperCase();
@@ -87,7 +90,11 @@ export async function resolveDeviceAsync(
   ) as {
     devices: Record<string, Array<{ udid: string; name: string; state: string }>>;
   };
-  const all = Object.values(devices).flat();
+  const all = Object.entries(devices)
+    .filter(
+      ([runtime]) => !iosOnly || runtime.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-"),
+    )
+    .flatMap(([, devices]) => devices);
   const named =
     bootedAlias && !checkBootedName
       ? []
