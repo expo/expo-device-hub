@@ -6,7 +6,8 @@ export { startDeviceInProcess } from "./device-lifecycle";
 export { gridDeviceState } from "./state";
 import { SingleDevicePolicy } from "./single-device";
 import { captureScreenshotPngAsync } from "./http-screenshot";
-import { ScreenshotParams, sanitizeMicArgForPreview } from "./host-actions";
+import { ScreenshotParams } from "./host-actions";
+import { redactAbsolutePaths } from "./host-actions-utils";
 import { ScreenshotDisplay, SCREENSHOT_DISPLAY_CHANGED } from "./screenshot-store";
 import { createReadinessReporter } from "./startup-timing";
 import { isRunningOnEAS } from "./environment";
@@ -42,7 +43,7 @@ import {
   type ScreenshotOutcome,
 } from "./screenshot-artifacts";
 import { createAxStreamerCache } from "./ax";
-import { readMicStatus, type MicStatusReply } from "./capabilities/mic/helper";
+import { readMicStatusForPreview } from "./capabilities/mic/preview";
 import {
   applyCameraActionResult,
   cameraFrameStreamLost,
@@ -692,9 +693,8 @@ async function handleHelperStatus(
     res.end(JSON.stringify({ error: "method_not_allowed" }));
     return;
   }
-  const udid = device.toUpperCase();
   try {
-    const status = await readStatus(udid);
+    const status = await readStatus(device);
     res.writeHead(200, {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
@@ -707,21 +707,13 @@ async function handleHelperStatus(
     });
     res.end(
       JSON.stringify({
-        udid,
+        udid: device,
         alive: false,
-        error: error instanceof Error ? error.message : String(error),
+        // The route is open to every viewer of the preview, so the text has no path of the host.
+        error: redactAbsolutePaths(error instanceof Error ? error.message : String(error)),
       }),
     );
   }
-}
-
-async function readMicStatusForPreview(udid: string): Promise<MicStatusReply> {
-  const status = await readMicStatus(udid);
-  if (typeof status.arg === "string" && status.arg.length > 0) {
-    const sanitized = sanitizeMicArgForPreview(status.arg);
-    if (sanitized !== status.arg) return { ...status, arg: sanitized };
-  }
-  return status;
 }
 
 /**

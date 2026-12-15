@@ -118,6 +118,23 @@ export function redactHostPaths(text: string): string {
     .replace(/\/(?:private\/)?var\/folders\/\S+/g, "<tmp>");
 }
 
+const PATH_PART = "[^\\s/'\"`:;,()]";
+// `~/…` is what redactHostPaths leaves of a path in the home directory.
+const ABSOLUTE_PATH = new RegExp(
+  `(?<![\\w.~<>/])(?:~/(?:${PATH_PART}+/)*|/(?:${PATH_PART}+/)+)${PATH_PART}*`,
+  "g",
+);
+
+/**
+ * For text that a remote viewer reads. After redactHostPaths, each absolute path keeps only its
+ * last part, so a path outside the home directory does not show the directories of the host.
+ * A path with a space ends at the space: only the part before it is reduced.
+ */
+export function redactAbsolutePaths(text: string): string {
+  if (!text) return text;
+  return redactHostPaths(text).replace(ABSOLUTE_PATH, (path) => basename(path));
+}
+
 export function installAppInvocation(udid: string, path: string): Invocation {
   return { file: "xcrun", args: ["simctl", "install", udid, path] };
 }

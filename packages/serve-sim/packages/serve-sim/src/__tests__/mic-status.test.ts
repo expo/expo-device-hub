@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawn, type ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "fs";
@@ -7,6 +7,7 @@ import { homedir } from "os";
 import { dirname, join } from "path";
 
 import { UPLOAD_ROOT } from "../host-paths";
+import * as micHelper from "../capabilities/mic/helper";
 import {
   isMicHelperAlive,
   isMicHelperConnectionClosedError,
@@ -104,8 +105,12 @@ async function withHelperReply<T>(reply: object, fn: () => Promise<T>): Promise<
   }
 }
 
-async function requestStatus(path: string, init?: RequestInit): Promise<Response> {
-  const middleware = simMiddleware({ basePath: "/", proxyHelpers: true });
+async function requestStatus(
+  path: string,
+  init?: RequestInit,
+  options?: Parameters<typeof simMiddleware>[0],
+): Promise<Response> {
+  const middleware = simMiddleware({ basePath: "/", proxyHelpers: true, ...options });
   const response = await middleware(new Request(`http://localhost${path}`, init));
   if (!response) throw new Error(`Unhandled request: ${path}`);
   return response;
@@ -506,7 +511,6 @@ describe("GET /helper/<udid>/mic/status", () => {
         hookHealthError: MISSING_SYMBOL_ERROR,
         udid,
         alive: true,
-        helperPid: dummyHelper.pid,
       });
     });
   });
@@ -515,13 +519,132 @@ describe("GET /helper/<udid>/mic/status", () => {
     const reply = { ok: true, source: "silence", hookHealth: HEALTHY_HOOKS };
     await withHelperReply(reply, async () => {
       const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
-      expect(body).toEqual({ ...reply, udid, alive: true, helperPid: dummyHelper.pid });
-      // Lowercase UDIDs normalize to uppercase so they resolve the same helper socket.
-      const lowerBody = await (
-        await requestStatus(`/helper/${udid.toLowerCase()}/mic/status`)
-      ).json();
-      expect(lowerBody).toEqual({ ...reply, udid, alive: true, helperPid: dummyHelper.pid });
+      expect(body).toEqual({ ...reply, udid, alive: true });
+      // The helper's file names do not depend on the case of the UDID, so a lowercase UDID
+      // reads the same helper. The reply has the UDID as the client wrote it.
+      const lower = udid.toLowerCase();
+      const lowerBody = await (await requestStatus(`/helper/${lower}/mic/status`)).json();
+      expect(lowerBody).toEqual({ ...reply, udid: lower, alive: true });
     });
+  });
+
+  // The route is open to every viewer of the preview. `arg` is tested below.
+  test("serves only the fields that a remote viewer can read", async () => {
+    const shown = {
+      ok: true,
+      connected: false,
+      source: "stream",
+      playbackState: "idle",
+      loop: false,
+      writeFrame: 4800,
+      hookHealth: HEALTHY_HOOKS,
+      protocol: 2,
+      helperRevision: 2,
+    };
+    const reply = {
+      ...shown,
+      // A process of the host, and the secret part of the stream selection token.
+      pid: dummyHelper.pid,
+      helperInstance: "0123456789abcdef",
+      // Only the client whose action selected the stream gets the token.
+      streamSelection: "0123456789abcdef-3",
+      // Only serve-sim reads this, when it starts a helper.
+      initialError: "audio file not found: /Users/example/Music/private-clip.wav",
+      logPath: "/Users/example/.serve-sim/simmic/helper.log",
+    };
+    await withHelperReply(reply, async () => {
+      // The CLI on the host reads everything.
+      expect(await readMicStatus(udid)).toMatchObject({
+        pid: dummyHelper.pid,
+        helperPid: dummyHelper.pid,
+        helperInstance: reply.helperInstance,
+        streamSelection: reply.streamSelection,
+        initialError: reply.initialError,
+      });
+
+      const response = await requestStatus(`/helper/${udid}/mic/status`);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(JSON.parse(text)).toEqual({ ...shown, udid, alive: true });
+      expect(text).not.toContain("/Users/example");
+    });
+  });
+
+  test("takes host paths out of error and playbackError", async () => {
+    const reply = {
+      ok: true,
+      source: "file",
+      playbackState: "ended",
+      playbackError: `could not decode ${join(homedir(), "Music", "private-clip.wav")}: bad data`,
+      error: "audio file not found: /Volumes/Studio/voice-takes/take-1.wav",
+    };
+    await withHelperReply(reply, async () => {
+      const text = await (await requestStatus(`/helper/${udid}/mic/status`)).text();
+      expect(JSON.parse(text)).toEqual({
+        ...reply,
+        playbackError: "could not decode private-clip.wav: bad data",
+        error: "audio file not found: take-1.wav",
+        udid,
+        alive: true,
+      });
+      expect(text).not.toContain(homedir());
+      expect(text).not.toContain("/Volumes");
+    });
+  });
+
+  test("takes the socket path out of the error of a live helper that does not answer", async () => {
+    const socketPath = micHelperSocketFile(udid);
+    rmSync(socketPath, { force: true });
+    // A regular file at the socket path: the path exists, and the connection fails.
+    writeFileSync(socketPath, "");
+    writeFileSync(micHelperPidFile(udid), String(dummyHelper.pid));
+    try {
+      const raw = (await readMicStatus(udid)).error!;
+      const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
+      expect(body).toEqual({ udid, alive: true, error: expect.any(String) });
+      expect(body.error.length).toBeGreaterThan(0);
+      expect(body.error).not.toContain("/tmp/");
+      // Only the path changes.
+      expect(body.error).toBe(raw.replaceAll(dirname(socketPath) + "/", ""));
+    } finally {
+      rmSync(socketPath, { force: true });
+      rmSync(micHelperPidFile(udid), { force: true });
+    }
+  });
+
+  test("takes host paths out of the body of a 500 reply", async () => {
+    const read = spyOn(micHelper, "readMicStatus").mockRejectedValue(
+      new Error(`EACCES: permission denied, open '${homedir()}/.serve-sim/simmic/${udid}.pid'`),
+    );
+    try {
+      const response = await requestStatus(`/helper/${udid}/mic/status`);
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        udid,
+        alive: false,
+        error: `EACCES: permission denied, open '${udid}.pid'`,
+      });
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  test("refuses a request without the token when the preview requires one", async () => {
+    const gated = { execToken: "mic-status-token", requirePreviewToken: true };
+    const path = `/helper/${udid}/mic/status`;
+    expect((await requestStatus(path, undefined, gated)).status).toBe(401);
+    expect(
+      (await requestStatus(path, { headers: { Authorization: "Bearer wrong" } }, gated)).status,
+    ).toBe(401);
+
+    const allowed = await requestStatus(
+      path,
+      { headers: { Authorization: `Bearer ${gated.execToken}` } },
+      gated,
+    );
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ udid, alive: false });
   });
 
   test("reduces external and simulator-container file paths to their basename while preserving staged upload paths", async () => {
@@ -538,7 +661,6 @@ describe("GET /helper/<udid>/mic/status", () => {
           playbackState: "armed",
           udid,
           alive: true,
-          helperPid: dummyHelper.pid,
         });
       },
     );
@@ -566,7 +688,6 @@ describe("GET /helper/<udid>/mic/status", () => {
           playbackState: "armed",
           udid,
           alive: true,
-          helperPid: dummyHelper.pid,
         });
       },
     );
@@ -584,7 +705,6 @@ describe("GET /helper/<udid>/mic/status", () => {
           playbackState: "playing",
           udid,
           alive: true,
-          helperPid: dummyHelper.pid,
         });
       },
     );
