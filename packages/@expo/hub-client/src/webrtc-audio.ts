@@ -63,10 +63,12 @@ const OPUS_RTPMAP = /^a=rtpmap:(\d+) opus\/48000(?:\/\d+)?$/i;
 const FMTP_LINE = /^a=fmtp:(\d+) (.*)$/;
 
 function withStereo(params: string): string {
-  const list = params.split(";");
-  const index = list.findIndex((param) => param.split("=", 1)[0]!.trim() === "stereo");
-  if (index === -1) return `${params};stereo=1`;
-  list[index] = "stereo=1";
+  const list = params.split(";").filter((param) => param.trim() !== "");
+  const index = list.findIndex(
+    (param) => param.split("=", 1)[0]!.trim().toLowerCase() === "stereo",
+  );
+  if (index === -1) list.push("stereo=1");
+  else list[index] = "stereo=1";
   return list.join(";");
 }
 

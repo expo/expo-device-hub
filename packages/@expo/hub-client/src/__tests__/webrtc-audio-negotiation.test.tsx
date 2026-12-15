@@ -89,6 +89,8 @@ class AudioTestPeer {
   static instances: AudioTestPeer[] = [];
   /** Set to make setLocalDescription refuse an offer that differs from createOffer's. */
   static refuseChangedOffer = false;
+  /** While set, setLocalDescription waits for it. */
+  static gate: Promise<void> | null = null;
   iceGatheringState = "complete";
   connectionState = "connected";
   localDescription: RTCSessionDescriptionInit | null = null;
@@ -109,6 +111,7 @@ class AudioTestPeer {
   });
   setLocalDescription = async (description: RTCSessionDescriptionInit) => {
     this.setLocalCalls.push(description);
+    if (AudioTestPeer.gate) await AudioTestPeer.gate;
     if (AudioTestPeer.refuseChangedOffer && description.sdp !== CHROME_OFFER_SDP) {
       throw new DOMException(
         "The SDP does not match the previously generated SDP.",
@@ -137,6 +140,7 @@ afterEach(async () => {
   restoreGlobals();
   AudioTestPeer.instances = [];
   AudioTestPeer.refuseChangedOffer = false;
+  AudioTestPeer.gate = null;
   postedOffers.length = 0;
 });
 
@@ -241,6 +245,14 @@ describe("offerStereoOpus", () => {
     );
   });
 
+  test("writes a well-formed line for empty or trailing-semicolon params and any case", () => {
+    const line = (params: string) =>
+      `v=0\r\nm=audio 9 X 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 ${params}\r\n`;
+    expect(offerStereoOpus(line(""))).toBe(line("stereo=1"));
+    expect(offerStereoOpus(line("minptime=10;"))).toBe(line("minptime=10;stereo=1"));
+    expect(offerStereoOpus(line("STEREO=0;useinbandfec=1"))).toBe(line("stereo=1;useinbandfec=1"));
+  });
+
   test("turns stereo=0 into stereo=1 and leaves stereo=1 alone", () => {
     const mono = CHROME_OFFER_SDP.replace("useinbandfec=1", "stereo=0;useinbandfec=1");
     expect(offerStereoOpus(mono)).toBe(
@@ -290,6 +302,17 @@ describe("useWebRtcStream audio negotiation", () => {
     expect(postedOffers).toEqual([CHROME_OFFER_SDP]);
     expect(h.state.error).toBeFalsy();
     expect(h.state.failure).toBeFalsy();
+  });
+
+  test("a stop during the changed offer does not try the original offer", async () => {
+    AudioTestPeer.refuseChangedOffer = true;
+    let open!: () => void;
+    AudioTestPeer.gate = new Promise<void>((done) => (open = done));
+    const h = await mountStream(SENDS_AUDIO_SDP);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    await act(async () => open());
+    expect(h.peer.setLocalCalls).toHaveLength(1);
   });
 
   test("shows audio only after the track's first unmute, and keeps it out of the video stream", async () => {

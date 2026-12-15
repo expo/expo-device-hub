@@ -410,6 +410,23 @@ export function useDeviceAudio(
     [patch, setSessionHeld],
   );
 
+  // Another preview starts muted: forget the unmute, even before its track arrives, and mute
+  // a track that is still playing. Before the track effect, which reads the unmute.
+  const previewKey = options.previewKey;
+  useEffect(() => {
+    const unmutedFor = unmutedForRef.current;
+    if (!unmutedFor || unmutedFor.previewKey === previewKey) return;
+    unmutedForRef.current = null;
+    const pipeline = pipelineRef.current;
+    if (!pipeline || mutedRef.current) return;
+    playAttemptRef.current++;
+    clearTimeout(resumeTimerRef.current);
+    silence(pipeline);
+    mutedRef.current = true;
+    setSessionHeld(false);
+    patch(pipeline.track, { muted: true, playingSound: false });
+  }, [previewKey, patch, setSessionHeld]);
+
   useEffect(() => {
     if (!liveTrack) {
       teardownPipeline(pipelineRef.current);
@@ -420,10 +437,6 @@ export function useDeviceAudio(
     liveTrack.addEventListener("ended", onEnded, { once: true });
     const pipeline = ensurePipeline(liveTrack);
     patch(liveTrack, { volumeSupported: pipeline.volumeSupported });
-    const unmutedFor = unmutedForRef.current;
-    if (unmutedFor && unmutedFor.previewKey !== optionsRef.current.previewKey) {
-      unmutedForRef.current = null;
-    }
     // @ref LLP 0032#browser-playback — keep unmute across a restart the viewer did not ask for
     if (unmutedForRef.current && mutedRef.current) {
       // Not in a gesture: if the browser refuses, the track shows muted.
@@ -453,7 +466,9 @@ export function useDeviceAudio(
   // While muted, sample the level for the "device is playing sound" sign.
   useEffect(() => {
     const pipeline = pipelineRef.current;
-    const webAudio = liveTrack && muted && pipeline?.track === liveTrack ? pipeline.webAudio : null;
+    // A restart that keeps the unmute renders muted once before its state says unmuted.
+    const meter = liveTrack && muted && mutedRef.current && pipeline?.track === liveTrack;
+    const webAudio = meter ? pipeline.webAudio : null;
     if (!liveTrack || !webAudio) return;
     const { ctx, analyser } = webAudio;
     const { sink } = pipeline!;

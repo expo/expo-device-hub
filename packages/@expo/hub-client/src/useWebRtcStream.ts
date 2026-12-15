@@ -634,7 +634,7 @@ export function useWebRtcStream({
         try {
           await peer.setLocalDescription({ type: offer.type, sdp: stereoSdp });
         } catch (error) {
-          if (stereoSdp === offer.sdp) throw error;
+          if (stereoSdp === offer.sdp || stopped || peerClosed) throw error;
           // A browser that refuses a changed offer still gets video, with mono audio.
           await peer.setLocalDescription(offer);
         }

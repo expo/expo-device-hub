@@ -176,10 +176,13 @@ afterEach(async () => {
 
 function stubPage() {
   const listeners = new Map<string, Set<() => void>>();
+  const added = new Map<string, number>();
   stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   stubGlobal("window", {
-    addEventListener: (type: string, listener: () => void) =>
-      void listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)),
+    addEventListener: (type: string, listener: () => void) => {
+      added.set(type, (added.get(type) ?? 0) + 1);
+      listeners.set(type, (listeners.get(type) ?? new Set()).add(listener));
+    },
     removeEventListener: (type: string, listener: () => void) =>
       void listeners.get(type)?.delete(listener),
     setTimeout,
@@ -199,6 +202,8 @@ function stubPage() {
       for (const listener of [...(listeners.get(type) ?? [])]) listener();
     },
     count: (type: string) => listeners.get(type)?.size ?? 0,
+    /** How many times a window listener of this type was ever added. */
+    added: (type: string) => added.get(type) ?? 0,
   };
 }
 
@@ -496,6 +501,48 @@ describe("useDeviceAudio", () => {
     // The unmute belonged to device A: coming back to it starts muted too.
     await h.setTrack(newTrack(), "device-a");
     expect(h.state.muted).toBe(true);
+  });
+
+  test("another preview key with no track yet still forgets the unmute", async () => {
+    stubPage();
+    const fake = createFakeAudio();
+    const h = await mountAudio(fake, memoryStorage(), null);
+    await h.setTrack(newTrack(), "device-a");
+    await act(async () => h.state.toggleMute());
+    // Device B is still connecting, or has no audio.
+    await h.setTrack(null, "device-b");
+    await h.setTrack(newTrack(), "device-a");
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain.connectedToSpeakers).toBe(false);
+  });
+
+  test("another preview key on the same track mutes it at once", async () => {
+    stubPage();
+    const audioSession = { type: "ambient" };
+    stubGlobal("navigator", { audioSession });
+    const fake = createFakeAudio();
+    const track = newTrack();
+    const h = await mountAudio(fake, memoryStorage(), null);
+    await h.setTrack(track, "device-a");
+    await act(async () => h.state.toggleMute());
+    await h.setTrack(track, "device-b");
+    expect(h.state.muted).toBe(true);
+    expect(fake.audio.gain).toEqual({ value: 0, connectedToSpeakers: false });
+    expect(audioSession.type).toBe("ambient");
+  });
+
+  test("a restart that keeps the unmute never starts the muted level meter", async () => {
+    const page = stubPage();
+    const fake = createFakeAudio("suspended");
+    const h = await mountAudio(fake, memoryStorage(), newTrack());
+    await act(async () => h.state.toggleMute());
+    const before = page.added("pointerdown");
+    // The restart's context stays suspended while its resume is pending.
+    fake.audio.state = "suspended";
+    fake.audio.nextResume = new Promise<void>(() => {});
+    await h.setTrack(newTrack());
+    expect(h.state.muted).toBe(false);
+    expect(page.added("pointerdown")).toBe(before);
   });
 
   test.each(["rejects", "throws", "cannot connect"] as const)(

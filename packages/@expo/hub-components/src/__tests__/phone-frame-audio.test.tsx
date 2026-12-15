@@ -132,6 +132,16 @@ test("PhoneFrame keeps unmute across a restart, and another device starts muted"
     device: { ...device, id: "phone-2" },
   });
   expect(muted()).toBe("true");
+
+  // Unmute phone 1 again, show phone 2 while it connects (no audio), then go back.
+  await render({ ...client, audioTrack: newAudioTrack() }, "2d");
+  await act(async () => byId("device-audio-mute-button")[0]!.props.onClick());
+  expect(muted()).toBe("false");
+  await render({ ...client, status: "connecting", audioTrack: null } as DeviceClient, "2d", {
+    device: { ...device, id: "phone-2" },
+  });
+  await render({ ...client, audioTrack: newAudioTrack() }, "2d");
+  expect(muted()).toBe("true");
 });
 
 test("PhoneFrame puts the control in the screen corner on a phone-sized page", async () => {
