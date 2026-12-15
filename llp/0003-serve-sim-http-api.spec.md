@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-12-11 (React Native Keychain format), 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002, LLP 0003.000
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -812,10 +812,12 @@ including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.expla
 `{udid, bundleId, format?, service?, accessGroup?}`. Single-device mode supplies
 the pinned Simulator. The default format is `expo-secure-store`. Pass the app's
 `keychainService` if it uses a custom service. The `generic-password` format
-requires an explicit service.
+requires an explicit service. In `react-native-keychain`, each key names a
+service, so omit the separate service option.
 
 - `keychain.set` accepts `values` (1 to 200 string keys and values), `accessible?`,
-  and `relaunch?`. When the helper answers, it returns
+  and `relaunch?`. For `react-native-keychain`, it also accepts `username?`
+  and defaults to an empty username. When the helper answers, it returns
   `{applied: true, keys: [{key, status, ok, message}]}` in `stdout`.
 - `keychain.delete` accepts `keys` and `relaunch?` and returns the same shape.
   A missing key counts as deleted with `ok: true` and a "not found" message.
@@ -831,9 +833,11 @@ is available. Values stay in-process and out of the event log.
 Managed middleware waits for Keychain setup on the target. Setup failures refuse
 the action, including during backoff. `keychain: false` refuses all three even
 when another process enabled the helper. `keychain: "unmanaged"` leaves setup to
-its owner. Open the app or pass `relaunch: true` for a write. If the helper does
-not answer, Controls withdraw the unclaimed request and return an error. The
-local CLI can queue writes separately.
+its owner. Open the app or pass `relaunch: true` for a write. Controls require a
+helper reply for writes and deletes. If the helper does not answer, Controls
+withdraw any unclaimed request and return an error. If the helper claimed the
+request before losing its reply, verify the result in the app before retrying.
+The local CLI can queue writes separately.
 
 A failed key sets a nonzero `exitCode` and keeps per-key results in `stdout`.
 Other action failures return an explanatory `stderr` [observed: `prepare` in
