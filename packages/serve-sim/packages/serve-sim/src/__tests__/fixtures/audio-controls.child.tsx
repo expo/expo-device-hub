@@ -26,6 +26,10 @@ class FakeMediaStream extends EventTarget {
   getAudioTracks = () => this.tracks.filter((t) => t.kind === "audio");
 }
 class FakeAudioNode {
+  // A GainNode's defaults in browsers.
+  channelCount = 2;
+  channelCountMode: ChannelCountMode = "max";
+  channelInterpretation: ChannelInterpretation = "speakers";
   connections = new Set<unknown>();
   disconnectCalls = 0;
   connect(dest: unknown) {
@@ -124,6 +128,8 @@ const { DuoPanelStreams } = await import("../../client/components/duo-panel-stre
 const { setStreamAudioStatsActive, setStreamAudioTrack } =
   await import("../../client/webrtc-audio-stream");
 const { AUDIO_VOLUME_STORAGE_KEY } = await import("../../client/audio-volume");
+const { AudioControls, forgetUnmutedPreview } =
+  await import("../../client/components/audio-controls");
 const { RESUME_TIMEOUT_MS } = await import("../../client/simulator/audio-playback");
 
 let dom: Window;
@@ -184,6 +190,7 @@ const setSlider = (slider: HTMLInputElement, value: string) => {
 };
 
 beforeEach(() => {
+  forgetUnmutedPreview();
   audioContexts = [];
   initialCtxState = "suspended";
   resumeMode = "ok";
@@ -253,6 +260,13 @@ test("starts muted, unmutes synchronously on click, keeps video muted, and isola
   expect(syncResumeCalls).toBe(1);
   expect(pressed()).toBe("true");
   expect(connected(ctx)).toBe(true);
+  // Stereo stays stereo: a mono source plays on both sides, and nothing mixes 2 channels to 1.
+  const { channelCount, channelCountMode, channelInterpretation } = ctx.gains[0]!;
+  expect([channelCount, channelCountMode, channelInterpretation]).toEqual([
+    2,
+    "explicit",
+    "speakers",
+  ]);
   expect(video.muted).toBe(true);
   // Page-level handlers (focus, gestures) never see the control's events.
   for (const type of types) dom.document.removeEventListener(type, onBubble as never);
@@ -358,12 +372,117 @@ test("after an interruption while unmuted, resumes without a click; shows muted 
   await interrupt(audioContexts.at(-1)!, "closed", "hang");
   await interrupt(audioContexts.at(-1)!, "closed", "ok");
   expect([audioContexts.length, pressed()]).toEqual([6, "false"]);
-  // Closed with an ended track: released and muted, so a later track never plays unasked.
+  // Closed with an ended track: released; unmute stays for the track a restart brings.
   await click();
   const sink = audioElements.at(-1)!;
   (sink.srcObject as unknown as FakeMediaStream).getAudioTracks()[0]!.readyState = "ended";
   await interrupt(audioContexts.at(-1)!, "closed", "ok");
-  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([7, "false", null]);
+  expect([audioContexts.length, pressed(), sink.srcObject]).toEqual([7, "true", null]);
+  await renderSim(makeAudioStream());
+  await act(() => Bun.sleep(1));
+  expect([audioContexts.length, pressed(), connected(audioContexts.at(-1))]).toEqual([
+    8,
+    "true",
+    true,
+  ]);
+});
+
+test("keeps unmute across a restart the viewer did not ask for; a new preview starts muted", async () => {
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  const settle = () => act(() => Bun.sleep(1));
+  await renderSim(makeAudioStream());
+  await click();
+  // A peer restart (ICE retry, codec restart): the track goes, then a new one comes.
+  await renderSim(null);
+  await renderSim(makeAudioStream());
+  await settle();
+  expect([audioContexts.length, pressed(), connected()]).toEqual([1, "true", true]);
+  // An error or a transport change mounts a new control; the same preview stays unmuted.
+  await remount();
+  await renderSim(makeAudioStream());
+  await settle();
+  expect([audioContexts.length, pressed(), audioContexts[1]!.resumeCalls]).toEqual([2, "true", 1]);
+  expect(connected(audioContexts[1])).toBe(true);
+  // The browser refuses the new track's resume: muted, also after the next remount.
+  resumeMode = "reject";
+  await renderSim(makeAudioStream());
+  await settle();
+  expect(pressed()).toBe("false");
+  await remount();
+  await renderSim(makeAudioStream());
+  expect(pressed()).toBe("false");
+  // A different device starts muted, in the same control or in a new one.
+  resumeMode = "ok";
+  await click();
+  await renderSim(makeAudioStream(), "webrtc", "http://localhost:3200");
+  expect(pressed()).toBe("false");
+  await click();
+  await remount();
+  await renderSim(makeAudioStream());
+  expect([pressed(), connected(audioContexts.at(-1))]).toEqual(["false", false]);
+  // Back to the device unmuted before the switch: a new preview, so muted.
+  await remount();
+  await renderSim(makeAudioStream(), "webrtc", "http://localhost:3200");
+  expect(pressed()).toBe("false");
+});
+
+test("names a preview by its device, also when devices share a server URL", async () => {
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  // An embedded server gives every device the same `url`; `wsUrl` names the device.
+  const sim = (udid: string) =>
+    act(async () =>
+      root.render(
+        <SimulatorView
+          url="http://127.0.0.1:3100"
+          wsUrl={`ws://127.0.0.1:3100/helper/${udid}/ws`}
+          streamMode="webrtc"
+          webRtcStream={makeAudioStream()}
+          onStreamTouch={input}
+          hideControls
+        />,
+      ),
+    );
+  await sim("A");
+  await click();
+  await remount();
+  await sim("B");
+  expect(pressed()).toBe("false");
+  await click();
+  await sim("A");
+  expect(pressed()).toBe("false");
+  // With no key, nothing is remembered.
+  const track = new FakeTrack("audio") as unknown as MediaStreamTrack;
+  await remount();
+  await act(async () => root.render(<AudioControls audioTrack={track} />));
+  await click();
+  await remount();
+  await act(async () => root.render(<AudioControls audioTrack={track} />));
+  expect(pressed()).toBe("false");
+});
+
+test("while a restart has no track: a close waits for the next track; a device switch releases the context", async () => {
+  const click = () => act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  const close = (ctx: FakeAudioContext) =>
+    act(async () => {
+      ctx.state = "closed";
+      ctx.dispatchEvent(new Event("statechange"));
+      await Bun.sleep(1);
+    });
+  await renderSim(makeAudioStream());
+  await click();
+  await renderSim(null);
+  expect(audioContexts[0]!.closeCalls).toBe(0);
+  await close(audioContexts[0]!);
+  // The next track builds a context, and one replacement is still allowed for it.
+  resumeMode = "hang";
+  await renderSim(makeAudioStream());
+  resumeMode = "ok";
+  await close(audioContexts.at(-1)!);
+  expect([audioContexts.length, pressed()]).toEqual([3, "true"]);
+  await renderSim(null);
+  const kept = audioContexts.at(-1)!;
+  await renderSim(null, "webrtc", "http://localhost:3300");
+  expect(kept.closeCalls).toBe(1);
 });
 
 test("a refused replacement does not block the one replacement after the next click", async () => {
@@ -404,6 +523,7 @@ test("slider adjusts GainNode volume, distinguishes unmuted-0 icon, remembers vo
   await act(async () => setSlider(qSlider()!, "60"));
   expect(icon()).toBe("high");
 
+  forgetUnmutedPreview(); // as a page load does
   await remount();
   await renderSim(stream);
   expect(pressed()).toBe("false");
@@ -432,6 +552,21 @@ test("scoped placement portals to Simulator actions row, corner without one (ful
       await Promise.resolve();
     });
     expect(placement(actionsRow as unknown as ParentNode)).toBe("actions-row");
+
+    // The row goes while a peer restart has no track: the new control never goes into it.
+    await renderSim(null, "webrtc", "http://localhost:3100", scopedRoot);
+    actionsRow.remove();
+    const intoOldRow: unknown[] = [];
+    new dom.MutationObserver((records) => intoOldRow.push(...records)).observe(
+      actionsRow as never,
+      { childList: true },
+    );
+    await renderSim(makeAudioStream(), "webrtc", "http://localhost:3100", scopedRoot);
+    expect([intoOldRow.length, placement(dom.document.body as never)]).toEqual([0, "presentation"]);
+    await act(async () => {
+      column.append(actionsRow);
+      await Promise.resolve();
+    });
 
     await renderSim(makeAudioStream());
     expect(placement()).toBe("inline");
@@ -487,6 +622,7 @@ test("shows playing-sound indicator while muted via AnalyserNode or stats fallba
   await act(async () => qBtn()!.click());
   expect(qIndicator()).toBeNull();
 
+  forgetUnmutedPreview(); // as a page load does
   await remount();
   audioContexts = [];
   initialCtxState = "suspended";
@@ -520,6 +656,9 @@ test("cleans up nodes/sink/AudioContext on stream restart and unmount, and falls
   expect(audioElements.at(-1)!.muted).toBe(true);
   await act(async () => qBtn()!.click());
   expect(audioElements.at(-1)!.muted).toBe(false);
+  // A restart while unmuted: the new track's <audio> plays unmuted.
+  await renderSim(makeAudioStream());
+  expect([pressed(), audioElements.at(-1)!.muted]).toEqual(["true", false]);
   await act(async () => qBtn()!.click());
   expect(audioElements.at(-1)!.muted).toBe(true);
   // A refused play() goes back to muted; AbortError (a newer play() replaced it) does not.
@@ -544,7 +683,7 @@ test("DuoPanelStreams renders one visible audio control outside hidden sources a
         <DuoModelView onTouch={input} onScroll={input}>
           {(target) => (
             <DuoPanelStreams
-              streamUrl="http://localhost:3100/stream.avcc"
+              streamUrl="http://localhost:3100/helper/A/stream.avcc"
               mode="webrtc"
               activeScreenId={activeScreenId}
               playbackOverlayTarget={target}
@@ -558,17 +697,32 @@ test("DuoPanelStreams renders one visible audio control outside hidden sources a
         </DuoModelView>,
       ),
     );
+  // Unmuted in the single view of the same device (an embedded server's URLs): Duo stays unmuted.
+  await act(async () =>
+    root.render(
+      <SimulatorView
+        url="http://localhost:3100"
+        wsUrl="ws://localhost:3100/helper/A/ws"
+        streamMode="webrtc"
+        webRtcStream={makeAudioStream()}
+        onStreamTouch={input}
+        hideControls
+      />,
+    ),
+  );
+  await act(async () => (qBtn()!.click(), await Bun.sleep(1)));
+  await remount();
   await renderDuo(1);
+  await act(() => Bun.sleep(1));
   const buttons = container.querySelectorAll('[data-testid="audio-mute-button"]');
   expect(buttons).toHaveLength(1);
   expect(buttons[0]!.closest('[aria-hidden="true"], [data-duo-panel]')).toBeNull();
-  expect(audioContexts).toHaveLength(1);
+  expect([audioContexts.length, pressed(), connected(audioContexts[1])]).toEqual([2, "true", true]);
 
-  await act(async () => (buttons[0] as HTMLButtonElement).click());
   await renderDuo(3);
+  const ctx = audioContexts[1]!;
   expect(container.querySelectorAll('[data-testid="audio-mute-button"]')).toHaveLength(1);
-  expect(audioContexts).toHaveLength(1);
-  expect(audioContexts[0]!.sources).toHaveLength(2);
-  expect(audioContexts[0]!.sources[0]!.disconnectCalls).toBeGreaterThan(0);
-  expect(audioContexts[0]!.gains[1]!.connections.has(audioContexts[0]!.destination)).toBe(true);
+  expect([audioContexts.length, ctx.sources.length, pressed()]).toEqual([2, 2, "true"]);
+  expect(ctx.sources[0]!.disconnectCalls).toBeGreaterThan(0);
+  expect(ctx.gains[1]!.connections.has(ctx.destination)).toBe(true);
 });

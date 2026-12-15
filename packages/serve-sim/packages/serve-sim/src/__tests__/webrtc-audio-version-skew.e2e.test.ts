@@ -259,6 +259,13 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
       window.RTCPeerConnection = class extends Peer {
         constructor(...args) { super(...args); window.__PCS__.push(this); }
       };
+      const createGain = AudioContext.prototype.createGain;
+      window.__GAINS__ = [];
+      AudioContext.prototype.createGain = function (...args) {
+        const gain = createGain.apply(this, args);
+        window.__GAINS__.push(gain);
+        return gain;
+      };
       const orig = window.fetch.bind(window);
       window.fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
@@ -293,8 +300,14 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
             draw(); window.__TX_DRAW__ = setInterval(draw, 100);
             tx.addTrack(vStream.getVideoTracks()[0]);
             const ctx = (window.__TX_CTX__ = new AudioContext()); await ctx.resume();
-            const osc = ctx.createOscillator(); osc.frequency.value = 440;
-            const dest = ctx.createMediaStreamDestination(); osc.connect(dest); osc.start();
+            // 440 Hz on the left, 880 Hz on the right.
+            const dest = ctx.createMediaStreamDestination();
+            const merger = ctx.createChannelMerger(2);
+            [440, 880].forEach((hz, side) => {
+              const osc = ctx.createOscillator(); osc.frequency.value = hz;
+              osc.connect(merger, 0, side); osc.start();
+            });
+            merger.connect(dest);
             tx.addTrack(dest.stream.getAudioTracks()[0]);
             await tx.setLocalDescription(await tx.createAnswer());
             if (${JSON.stringify(answer === "no-rtp")}) {
@@ -308,7 +321,10 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
               const timer = setTimeout(r, 1500);
               tx.addEventListener("icegatheringstatechange", () => { if (tx.iceGatheringState === "complete") { clearTimeout(timer); r(); } });
             });
-            let sdp = tx.localDescription.sdp;
+            // Answer as a server that encodes stereo does (LLP 0032 Negotiation 7).
+            const lines = tx.localDescription.sdp.split("\\r\\n");
+            const opus = lines.find((l) => /^a=rtpmap:\\d+ opus\\/48000\\/2$/i.test(l))?.split(/[: ]/)[1];
+            let sdp = lines.map((l) => (opus && l.startsWith("a=fmtp:" + opus + " ") ? l + ";stereo=1;sprop-stereo=1" : l)).join("\\r\\n");
             if (${JSON.stringify(answer === "no-ssrc")}) {
               let inAudio = false;
               sdp = sdp.split(/\\r?\\n/).filter((l) => {
@@ -388,6 +404,41 @@ describe.skipIf(!ready)("WebRTC audio transceiver version skew", () => {
         `Boolean(document.querySelector('[data-testid="audio-mute-button"]')?.getAttribute("aria-pressed") === "true" && !document.querySelector('[data-testid="audio-playing-indicator"]') && localStorage.getItem("serve-sim:audio-volume") === "0.6")`,
         5_000,
       );
+      // Stereo: after the browser's decoder and the controller's gain, each tone stays on its side.
+      const stereoLevels = `(() => {
+        if (!window.__STEREO__) {
+          const gain = window.__GAINS__.at(-1), ctx = gain.context;
+          const split = ctx.createChannelSplitter(2);
+          const sides = [0, 1].map((i) => {
+            const a = ctx.createAnalyser(); a.fftSize = 4096; split.connect(a, i); return a;
+          });
+          gain.connect(split);
+          window.__STEREO__ = { sides, rate: ctx.sampleRate };
+        }
+        const { sides, rate } = window.__STEREO__;
+        return sides.map((a) => {
+          const bins = new Float32Array(a.frequencyBinCount); a.getFloatFrequencyData(bins);
+          const dB = (hz) => { const c = Math.round((hz * a.fftSize) / rate); return Math.max(-200, ...bins.slice(c - 2, c + 3)); };
+          return [dB(440), dB(880)].map(Math.round);
+        });
+      })()`;
+      let levels: number[][] = [];
+      const separated = await pollUntil(
+        async () => {
+          levels = await cdp.evaluate<number[][]>(stereoLevels);
+          const [[left440, left880], [right440, right880]] = levels as [number[], number[]];
+          // Each tone is clearly present on its side, and 20 dB above the other side's tone.
+          const heard = left440! > -60 && right880! > -60;
+          return heard && left440! - left880! > 20 && right880! - right440! > 20;
+        },
+        5_000,
+        200,
+      );
+      expect(
+        separated,
+        `[[left 440, left 880], [right 440, right 880]] dB: ${JSON.stringify(levels)}`,
+      ).toBe(true);
+
       // Mask both stats signals (sync sources and audio inbound-rtp levels), so after the re-mute
       // the indicator can only come from decoded Opus PCM: muted <audio> sink -> AnalyserNode.
       await cdp.evaluate<void>(`(() => {

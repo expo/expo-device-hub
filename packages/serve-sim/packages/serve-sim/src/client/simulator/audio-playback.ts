@@ -9,6 +9,8 @@ export const RESUME_TIMEOUT_MS = 1_500;
 
 export interface DeviceAudioControllerOptions {
   initialVolume: number;
+  /** False only when the viewer had this preview unmuted before a restart. */
+  startMuted?: boolean;
   onMutedChange: (muted: boolean) => void;
   onActivityChange: (active: boolean) => void;
 }
@@ -63,6 +65,8 @@ export class DeviceAudioController {
     this.stopAnalyserPoll();
     this.setActivity(false);
     if (this.audioContext.state === "closed") {
+      // No track yet (a restart): the next one builds a new context.
+      if (!this.currentTrack) return;
       // Unmuted: one replacement, resumed. Muted, or closed again before it ran: release the
       // pipeline and keep the closed context, so the next click builds a new one.
       if (!this.muted && !this.replacedNotRun) {
@@ -78,6 +82,7 @@ export class DeviceAudioController {
 
   constructor(options: DeviceAudioControllerOptions) {
     this.volume = clampAudioVolume(options.initialVolume);
+    this.muted = options.startMuted ?? true;
     this.onMutedChange = options.onMutedChange;
     this.onActivityChange = options.onActivityChange;
   }
@@ -92,9 +97,11 @@ export class DeviceAudioController {
     // A pending resume() or play() belongs to the old pipeline; its result must not touch this one.
     ++this.gestureAttempt;
     this.currentTrack = liveTrack;
+    // No track during a restart: unmute stays, and so does the context the viewer's click
+    // started, so the next track resumes it.
+    // @ref LLP 0032#browser-playback — keep unmute across a restart the viewer did not ask for
     if (!liveTrack) {
-      this.closeAudioContext();
-      this.setMutedState(true);
+      if (this.muted) this.closeAudioContext();
       return;
     }
 
@@ -119,6 +126,13 @@ export class DeviceAudioController {
         const analyser = ctx.createAnalyser();
         analyser.fftSize = ANALYSER_FFT_SIZE;
         const gain = ctx.createGain();
+        // A mono track plays on both sides; a stereo one is never mixed down.
+        // @ref LLP 0032#negotiation — stereo from capture to playback
+        Object.assign(gain, {
+          channelCount: 2,
+          channelCountMode: "explicit",
+          channelInterpretation: "speakers",
+        });
         // Analyser is never connected to destination, so level detection never plays sound.
         source.connect(analyser);
         source.connect(gain);
@@ -141,6 +155,7 @@ export class DeviceAudioController {
     }
 
     this.usingWebAudio = false;
+    if (!this.muted && this.playSink()) return;
     this.setMutedState(true);
     if (sink) sink.muted = true;
   }
@@ -151,7 +166,11 @@ export class DeviceAudioController {
     this.replacedNotRun = false; // a click is a fresh start: a context that closes may be replaced
     // The browser closed the context, with or without a statechange yet: build a new one.
     if (this.audioContext?.state === "closed") this.setTrack(this.currentTrack, true);
-    if (this.usingWebAudio) return this.playWebAudio();
+    return this.usingWebAudio ? this.playWebAudio() : this.playSink();
+  }
+
+  /** Unmutes the `<audio>` fallback; mutes again if the browser refuses. */
+  private playSink(): boolean {
     const attempt = ++this.gestureAttempt;
     if (!this.sink) return false;
     this.sink.muted = false;
@@ -230,6 +249,8 @@ export class DeviceAudioController {
   resetForNewPreview(): void {
     this.mute();
     this.setActivity(false);
+    // A context kept open for a restart's next track is not for the new preview.
+    if (!this.currentTrack) this.closeAudioContext();
   }
 
   dispose(): void {

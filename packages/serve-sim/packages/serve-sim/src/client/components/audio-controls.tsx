@@ -22,7 +22,10 @@ export interface AudioControlsProps {
   statsAudioActive?: boolean;
   /** Undefined renders outside the screen; HTMLElement portals into Duo overlay; null suppresses. */
   portalTarget?: HTMLElement | null;
-  /** Changing this (e.g. switching simulator URL) resets mute back to on for the new preview. */
+  /**
+   * The device's WebSocket or stream URL. A change resets mute back to on for the new preview;
+   * a remount for the same device keeps unmute.
+   */
   resetKey?: string;
 }
 
@@ -39,8 +42,37 @@ function stopSurfacePropagation(event: SyntheticEvent) {
 }
 
 /**
+ * The last preview the viewer unmuted, for this page only. An error, a transport change, or a
+ * Duo switch mounts a new control for the same preview, and it must stay unmuted. A control
+ * for any other preview forgets it, so a device the viewer comes back to starts muted.
+ * @ref LLP 0032#browser-playback — keep unmute across a restart the viewer did not ask for; a page load forgets
+ */
+let unmutedPreview: string | null = null;
+
+/**
+ * One device's helper base URL, from its WebSocket, stream, or page URL: `ws://h/helper/X/ws`,
+ * `http://h/helper/X/stream.avcc`, and `http://h/helper/X` give the same key. "" names nothing.
+ */
+export const previewKeyOf = (url = "") =>
+  url
+    .replace(/[?#].*$/, "")
+    .replace(/^ws(s?):/, "http$1:")
+    .replace(/\/(?:ws|stream\.[^/]+)$/, "")
+    .replace(/\/+$/, "");
+
+export function forgetUnmutedPreview(): void {
+  unmutedPreview = null;
+}
+
+const samePlacement = (a: AudioControlPlacement, b: AudioControlPlacement) =>
+  a.kind === b.kind && (a.kind === "inline" || b.kind === "inline" || a.target === b.target);
+
+const unplacedFor = (portalTarget: HTMLElement | null | undefined): AudioControlPlacement =>
+  portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" };
+
+/**
  * Mute button, volume slider, and muted-sound-playing indicator for WebRTC device audio.
- * Always starts muted; unmute runs synchronously inside the button's click gesture.
+ * A new preview starts muted; unmute runs synchronously inside the button's click gesture.
  */
 export function AudioControls({
   audioTrack,
@@ -48,7 +80,10 @@ export function AudioControls({
   portalTarget,
   resetKey,
 }: AudioControlsProps) {
-  const [muted, setMuted] = useState(true);
+  const previewKey = previewKeyOf(resetKey);
+  // The preview the controller plays; it changes only in the reset below.
+  const playingKeyRef = useRef(previewKey);
+  const [muted, setMuted] = useState(() => !previewKey || unmutedPreview !== previewKey);
   const [volume, setVolume] = useState(() => loadSavedAudioVolume());
   const [analyserActive, setAnalyserActive] = useState(false);
 
@@ -59,43 +94,48 @@ export function AudioControls({
   const lastSavedVolumeRef = useRef<number | null>(null);
 
   const activeTrack = portalTarget === null ? null : audioTrack;
-  const [placement, setPlacement] = useState<AudioControlPlacement>(() =>
-    portalTarget ? { kind: "duo-overlay", target: portalTarget } : { kind: "inline" },
-  );
+  const [placement, setPlacement] = useState(() => unplacedFor(portalTarget));
 
   useEffect(() => {
+    const key = playingKeyRef.current;
+    if (unmutedPreview !== key) unmutedPreview = null;
+    const startMuted = !key || unmutedPreview === null;
     const controller = new DeviceAudioController({
       initialVolume: volumeRef.current,
-      onMutedChange: setMuted,
+      startMuted,
+      onMutedChange: (nextMuted) => {
+        setMuted(nextMuted);
+        if (!nextMuted) unmutedPreview = playingKeyRef.current || null;
+        else if (unmutedPreview === playingKeyRef.current) unmutedPreview = null;
+      },
       onActivityChange: setAnalyserActive,
     });
     controllerRef.current = controller;
+    setMuted(startMuted);
     return () => {
       controller.dispose();
       if (controllerRef.current === controller) controllerRef.current = null;
     };
   }, []);
 
-  const prevResetKeyRef = useRef(resetKey);
   useEffect(() => {
-    if (prevResetKeyRef.current !== resetKey) {
-      prevResetKeyRef.current = resetKey;
-      controllerRef.current?.resetForNewPreview();
+    if (playingKeyRef.current !== previewKey) {
+      controllerRef.current?.resetForNewPreview(); // forgets the old preview's unmute
+      playingKeyRef.current = previewKey;
     }
     controllerRef.current?.setTrack(activeTrack);
-  }, [activeTrack, resetKey]);
+  }, [activeTrack, previewKey]);
 
   // Layout effect: place the control before paint, so it never flashes inline first.
   useLayoutEffect(() => {
-    if (!activeTrack) return;
+    // No track (a peer restart): drop the target, which may leave the page before the next one.
+    if (!activeTrack) {
+      const unplaced = unplacedFor(portalTarget);
+      return setPlacement((prev) => (samePlacement(prev, unplaced) ? prev : unplaced));
+    }
     const sync = () => {
       const next = resolveAudioControlPlacement(anchorRef.current, portalTarget);
-      setPlacement((prev) =>
-        prev.kind === next.kind &&
-        (prev.kind === "inline" || next.kind === "inline" || prev.target === next.target)
-          ? prev
-          : next,
-      );
+      setPlacement((prev) => (samePlacement(prev, next) ? prev : next));
     };
     sync();
     const previewRoot = anchorRef.current?.closest<HTMLElement>("[data-input-socket-open]") ?? null;
