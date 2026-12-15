@@ -58,7 +58,7 @@ The mailbox assumes the local host user and app sharing it are trusted. Its nonc
 
 Without a built dylib the capability declines, so the session still starts. A `com.apple.` bundle ID is refused at once because the loader never reaches a system app [observed: `runKeychainOperations` in `src/sim-keychain.ts`].
 
-A host that mounts `simMiddleware`, such as the local Hub, uses the same session setup as the Clipboard reader. The middleware enables `keychain` by default on loopback-only or token-gated previews, checks it again at most every 30 s, and releases it on `dispose()` or at exit ([LLP 0010](0010-serve-sim-clipboard.explainer.md)). `keychain: false` removes local setup and preserves a live owner in another process. Stream helpers use `"unmanaged"` to leave setup to its owner.
+A host that mounts `simMiddleware`, such as the local Hub, uses the same session setup as the Clipboard reader. The middleware enables `keychain` by default on loopback-only or token-gated previews, checks it again at most every 30 s, and releases it on `dispose()` or at exit ([LLP 0010](0010-serve-sim-clipboard.explainer.md)). `keychain: false` removes local setup and preserves a live owner in another process. The Hub passes `--disable keychain` as `keychain: false`. Stream helpers use `"unmanaged"` to leave setup to its owner.
 
 When another installation owns a working Keychain helper, middleware adds its PID to the owner list under the device lock and keeps the existing loader and helper. Either preview can exit first. If a reboot clears the loader, middleware verifies the selected loader exists before republishing the existing helper and saving the new owner. Resident enrollment still requires its pinned loader.
 
