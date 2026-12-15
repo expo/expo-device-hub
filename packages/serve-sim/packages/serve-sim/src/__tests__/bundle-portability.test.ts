@@ -202,6 +202,9 @@ describeIfBuilt("bundle portability", () => {
         state.restore();
       }
     },
+    // Three blocking subprocesses with limits of 20 s, 20 s and 15 s: Bun's 5 s default
+    // failed one run on a loaded machine.
+    60_000,
   );
 
   test("permission read failures report the service error without bundle source or host paths", () => {
@@ -231,7 +234,7 @@ describeIfBuilt("bundle portability", () => {
     } finally {
       shim.restore();
     }
-  });
+  }, 35_000); // the subprocess has a 30 s limit
 
   test.each([false, true])("notification writes handle the legacy lock (failure=%j)", (failure) => {
     const home = mkdtempSync(join(tmpdir(), "serve-sim-legacy-notifications-"));
