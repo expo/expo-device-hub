@@ -33,7 +33,7 @@ export function useStreamSettingsResource({
   const [streamSettings, setStreamSettings] = useState<DeviceStreamEncoderSettings | null>(
     initialSettings,
   );
-  const [streamSettingsPending, setStreamSettingsPending] = useState(false);
+  const [pending, setPending] = useState<"read" | "write" | null>(null);
   const requestRef = useRef(0);
   const settingsRef = useRef<DeviceStreamEncoderSettings | null>(initialSettings);
   const pendingRef = useRef(false);
@@ -73,7 +73,7 @@ export function useStreamSettingsResource({
         if (readControllerRef.current === controller) readControllerRef.current = null;
         if (clearPendingWhenDone && !controller.signal.aborted && requestRef.current === request) {
           pendingRef.current = false;
-          setStreamSettingsPending(false);
+          setPending(null);
         }
       }
     },
@@ -86,12 +86,12 @@ export function useStreamSettingsResource({
     setStreamSettings(initialSettings);
     if (!url) {
       pendingRef.current = false;
-      setStreamSettingsPending(false);
+      setPending(null);
       return;
     }
 
     pendingRef.current = true;
-    setStreamSettingsPending(true);
+    setPending("read");
     void requestStreamSettings(true);
     return abortRequests;
   }, [abortRequests, initialSettings, requestStreamSettings, url]);
@@ -111,7 +111,7 @@ export function useStreamSettingsResource({
       pendingRef.current = true;
       settingsRef.current = optimistic;
       setStreamSettings(optimistic);
-      setStreamSettingsPending(true);
+      setPending("write");
       // Let the device client wait for the write before replacing its transport.
       return fetchImpl(url, {
         method: "PATCH",
@@ -141,7 +141,7 @@ export function useStreamSettingsResource({
           if (writeControllerRef.current === controller) writeControllerRef.current = null;
           if (!controller.signal.aborted && requestRef.current === request) {
             pendingRef.current = false;
-            setStreamSettingsPending(false);
+            setPending(null);
           }
         });
     },
@@ -154,7 +154,8 @@ export function useStreamSettingsResource({
 
   return {
     streamSettings,
-    streamSettingsPending,
+    streamSettingsPending: pending !== null,
+    streamSettingsWriting: pending === "write",
     updateStreamSettings,
     refreshStreamSettings,
   };

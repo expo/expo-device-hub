@@ -106,12 +106,16 @@ test.each(["ios", "android"] as const)(
     stubGlobal("WebSocket", Socket);
 
     const video = new Video(true);
+    const statuses: string[] = [];
     let client!: DeviceClient;
     let screen!: ReturnType<typeof useDeviceScreenClient>;
     function Screen() {
       client = useDeviceClient();
       screen = useDeviceScreenClient();
-      const { attachVideo } = screen;
+      const { attachVideo, status } = screen;
+      useLayoutEffect(() => {
+        statuses.push(status);
+      }, [status]);
       useLayoutEffect(() => {
         attachVideo(video as unknown as HTMLVideoElement);
         return () => attachVideo(null);
@@ -189,6 +193,7 @@ test.each(["ios", "android"] as const)(
     expect(Peer.instances).toHaveLength(1);
     expect(video.srcObject).toBe(stream);
     expect(screen.status).toBe("streaming");
+    expect(statuses.slice(statuses.indexOf("streaming"))).toEqual(["streaming"]);
     expect(requests.filter((path) => path === "/api")).toHaveLength(1);
   },
 );

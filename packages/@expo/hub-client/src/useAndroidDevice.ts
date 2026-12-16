@@ -756,6 +756,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const {
     streamSettings,
     streamSettingsPending,
+    streamSettingsWriting,
     updateStreamSettings: writeStreamSettings,
     refreshStreamSettings,
   } = useStreamSettingsResource({
@@ -2332,12 +2333,11 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     displays: null,
     deviceModelUrl: null,
     displayCorners: null,
-    // The transport can stay live while the server stages new stream settings.
-    // Show the pending change immediately without feeding it back into the
-    // switch tracker, which must observe the actual interruption and recovery.
+    // The server can stage a write before the transport drops. Opening the
+    // inspector only reads settings and must keep a live screen streaming.
     status:
       presentation.status === "streaming" &&
-      (isStreamSwitchPending(streamSwitch) || streamSettingsPending)
+      (isStreamSwitchPending(streamSwitch) || streamSettingsWriting)
         ? "reconnecting"
         : presentation.status,
     error: presentation.error,
