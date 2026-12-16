@@ -21,6 +21,43 @@ export class WebRtcSignalingTimeoutError extends Error {
   }
 }
 
+// @ref LLP 0012#signaling-deadlines — post only after the answer has established this session
+export function sendLateIceCandidates(
+  peer: RTCPeerConnection,
+  offeredSdp: string,
+  url: string,
+  sessionId: string,
+  fetchImpl: FetchLike,
+  signal: AbortSignal,
+): void {
+  const sent = new Set(offeredSdp.split(/\r?\n/));
+  let pending = Promise.resolve();
+  const flush = () => {
+    // localDescription includes candidates gathered while the offer was in flight or busy.
+    for (const line of peer.localDescription?.sdp.split(/\r?\n/) ?? []) {
+      if (!line.startsWith("a=candidate:") || sent.has(line)) continue;
+      sent.add(line);
+      pending = pending.then(async () => {
+        if (signal.aborted) return;
+        try {
+          const response = await fetchImpl(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId, candidate: line.slice(2) }),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+          });
+          await response.body?.cancel();
+        } catch {
+          // A working pair can survive a lost update. Transport retries gather the full offer.
+        }
+      });
+    }
+  };
+  flush();
+  if (peer.iceGatheringState !== "complete")
+    peer.addEventListener("icecandidate", flush, { signal });
+}
+
 function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
 }

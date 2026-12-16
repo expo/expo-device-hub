@@ -40,6 +40,7 @@ export interface DuoPanelFeeds {
   mode: DuoPanelStreamMode;
   codec: WebRtcCodec;
   iceServers?: WebRtcIceServer[];
+  trickleIce?: boolean;
   /** serve-sim locks this session to WebRTC, as for the flat stream. */
   transportLocked?: boolean;
   /** Collect statistics, for the presented panel only. */
@@ -147,6 +148,7 @@ function useDuoPanelStream(
     restart: restartWebRtc,
   } = useWebRtcStream({
     offerUrl: `${url}/webrtc/offer`,
+    iceUrl: feeds?.trickleIce ? `${url}/webrtc/ice` : undefined,
     closeUrl: `${url}/webrtc/close`,
     closeBeaconUrl: withSessionTokenQuery(`${url}/webrtc/close`, token),
     statsUrl: `${url}/webrtc/stats`,

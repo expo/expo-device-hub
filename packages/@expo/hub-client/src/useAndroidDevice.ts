@@ -213,9 +213,11 @@ type ServeEmuStreamSettings =
       codec: "h264";
       iceServers: WebRtcIceServer[];
       iceTransportPolicy: RTCIceTransportPolicy;
+      trickleIce?: boolean;
     };
 
 type ServeEmuApiInfo = {
+  webRtcTrickleIce?: boolean;
   screenRecording?: unknown;
   size?: { width?: unknown; height?: unknown };
   /** The display's current pose. Absent on servers that cannot report it. */
@@ -1042,6 +1044,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
         const info = (await response.json()) as ServeEmuApiInfo;
         if (cancelled) return;
         const next = parseServeEmuStreamSettings(info.stream) ?? { transport: "websocket" };
+        if (next.transport === "webrtc" && info.webRtcTrickleIce === true) next.trickleIce = true;
         const nextViewerTransports = parseServeEmuViewerTransports(info.viewerTransports);
         const recordingStatus = parseScreenRecordingStatus(info.screenRecording);
         const followsFold = screenRecordingFollowsFold(info.screenRecording);
@@ -1167,6 +1170,10 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     setStreamStatsEnabled,
   } = useWebRtcStream({
     offerUrl: baseUrl ? deviceApiUrl(baseUrl, "/webrtc/offer", targetDevice) : "",
+    iceUrl:
+      baseUrl && serverStreamSettings?.transport === "webrtc" && serverStreamSettings.trickleIce
+        ? deviceApiUrl(baseUrl, "/webrtc/ice", targetDevice)
+        : undefined,
     closeUrl: baseUrl ? deviceApiUrl(baseUrl, "/webrtc/close", targetDevice) : "",
     closeBeaconUrl: baseUrl
       ? withSessionTokenQuery(deviceApiUrl(baseUrl, "/webrtc/close", targetDevice), token)
