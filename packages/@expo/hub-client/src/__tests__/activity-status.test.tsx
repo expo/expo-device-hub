@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { useLayoutEffect } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { DeviceClientProvider, useDeviceClientSelector } from "../DeviceClientProvider";
@@ -68,6 +69,7 @@ const { stubGlobal, restoreGlobals } = createGlobalStubs();
 let renderer: ReactTestRenderer | undefined;
 let discovery: "ready" | "unsupported" | "error";
 let client: DeviceClient;
+const committedStatuses: DeviceClient["activityStatus"][] = [];
 let trackedRenders: number;
 let selectedRenders: number;
 let controlRenders: number;
@@ -75,6 +77,7 @@ let controlRenders: number;
 beforeEach(() => {
   jest.useFakeTimers();
   discovery = "ready";
+  committedStatuses.length = 0;
   trackedRenders = selectedRenders = controlRenders = 0;
   Socket.instances = [];
   Socket.fail = false;
@@ -117,6 +120,7 @@ function iosConfig(unsupported = false) {
     execToken: "exec-token",
     basePath: "/ios",
     proxyHelpers: true,
+    logsEndpoint: "/ios/logs",
     ...(unsupported ? {} : { metricsEndpoint: "/ios/metrics" }),
   };
 }
@@ -127,6 +131,9 @@ function Observe() {
 }
 function TrackedStatus() {
   const { activityStatus } = useDeviceClient();
+  useLayoutEffect(() => {
+    committedStatuses.push(activityStatus);
+  }, [activityStatus]);
   trackedRenders++;
   return <span>{activityStatus}</span>;
 }
@@ -288,6 +295,24 @@ for (const platform of ["ios", "android"] as const) {
     expect(client.activityStatus).toBe("error");
   });
 }
+
+test("reopening iOS activity waits for new metrics without restarting attached logs", async () => {
+  await render("ios");
+  await act(async () => client.attachLogs());
+  const socket = Socket.instances.find((socket) => socket.metrics)!;
+  const logs = socket.streams.get("/ios/logs");
+  expect(logs).toBeDefined();
+  await act(async () => channel("ios").frame("meta", {}));
+  expect(client.activityStatus).toBe("ready");
+  await render("ios", { screenOnly: true });
+  expect(client.activityStatus).toBe("idle");
+  committedStatuses.length = 0;
+  await render("ios", { screenOnly: false });
+  expect(committedStatuses).toEqual(["loading"]);
+  expect(socket.streams.get("/ios/logs")).toBe(logs);
+  await act(async () => channel("ios").frame("message", sample));
+  expect(committedStatuses).toEqual(["loading", "ready"]);
+});
 
 test("iOS distinguishes discovery failures and unsupported activity", async () => {
   discovery = "error";

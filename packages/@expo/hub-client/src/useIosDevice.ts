@@ -557,7 +557,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         config?.execToken,
       ])
     : null;
-  const { activityStatus, setActivityStatus } = useActivityStatus(activityScope);
+  const { activityStatus, setActivityStatus } = useActivityStatus(activityScope, !screenOnly);
   const refreshConfigRef = useRef<(() => void) | null>(null);
   const applyPreviewConfigRef = useRef<((value: PreviewApi | null) => void) | null>(null);
   const configUpdatesReadyRef = useRef(false);

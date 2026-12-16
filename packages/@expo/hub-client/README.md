@@ -83,7 +83,10 @@ and the stream information it needs for playback and recovery.
 
 The default is `false`. For a viewer with a collapsible inspector, pass
 `screenOnly: !inspectorOpen` to the same provider. Opening the inspector starts
-fresh reads without restarting video or interrupting a gesture.
+fresh reads without restarting video or interrupting a gesture. Activity waits
+for fresh metrics before reporting `"ready"`. Changes already sent to the same
+device finish even if you close the inspector. An Android encoder change can
+still restart video when the server confirms it.
 
 ### Read state and controls
 
