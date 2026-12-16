@@ -95,3 +95,19 @@ Safari/iPad and Android remain separate acceptance work. A complete middleware
 restart can change its authentication identity; the restart case currently proves
 video/input recovery, while subscription recovery is checked on a dropped control
 connection and a silent OPEN channel with the same middleware identity.
+
+## Audio version skew (LLP 0032)
+
+`audio-skew.ts` runs the real `useWebRtcStream` in headless Chrome against a real
+serve-sim (`HUB_E2E_UDID`) and/or a real serve-emu (`HUB_E2E_EMULATOR_SERIAL`) from
+this checkout. The browser always offers a recvonly audio m-line. A server that sends
+no audio must still deliver video, and the browser must never report a device audio
+track. Set one or both variables to devices you booted; the suite never boots one.
+
+```sh
+HUB_E2E_UDID=<owned-booted-udid> HUB_E2E_EMULATOR_SERIAL=<owned-emulator-serial> \
+  bun run --filter expo-device-hub test:e2e:audio-skew
+```
+
+The iOS run needs the serve-sim build above. The Android run starts serve-emu from
+source with `bun`.

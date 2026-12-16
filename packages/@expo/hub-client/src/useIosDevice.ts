@@ -1733,6 +1733,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   // ── WebRTC with codec retries, confined to the advertised transport. ──
   const {
     stream: webRtcStream,
+    audioTrack: flatAudioTrack,
     failure: webRtcFailure,
     error: webRtcError,
     retrying: webRtcRetrying,
@@ -2523,8 +2524,10 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     error: panelError,
     stats: panelStats,
     playback: panelPlayback,
+    audioTrack: panelAudioTrack,
   } = useDuoPanelStreams(panelFeeds, panelElements, activeScreenId, currentPanelElements);
   const playback = displayStreaming ? panelPlayback : flatPlayback;
+  const audioTrack = useWebRtc ? (displayStreaming ? panelAudioTrack : flatAudioTrack) : null;
   usePlaybackRecoveryWarning(playback);
   // While the consumer streams the displays, the active display's health is the connection status.
   useEffect(() => {
@@ -3183,6 +3186,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     videoKind,
     attachVideo,
     playback,
+    audioTrack,
     sendTouch,
     sendMultiTouch,
     cancelInput,

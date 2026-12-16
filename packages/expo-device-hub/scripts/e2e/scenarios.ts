@@ -254,6 +254,12 @@ export async function runScenarios(mountDashboard: () => void, bootstrapKey = ""
       );
       const codec = inbound?.codecId ? report.get(inbound.codecId) : undefined;
       assert(codec?.mimeType?.toLowerCase() === "video/h264", "Actual inbound codec is H264");
+      // LLP 0032: the offer always has a recvonly audio m-line, after the video m-line.
+      const offer = peer.localDescription?.sdp ?? "";
+      const videoAt = offer.indexOf("m=video");
+      const audioAt = offer.indexOf("m=audio");
+      assert(videoAt >= 0 && audioAt > videoAt, "WebRTC offer places m=video before m=audio");
+      assert(video()?.muted === true, "Video element stays muted");
     });
     await check("Visibility handler resumes paused video on the same peer", async () => {
       const element = video();

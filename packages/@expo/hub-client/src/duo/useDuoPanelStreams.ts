@@ -9,7 +9,7 @@ import type { DevicePlayback } from "../types";
  * hooks instead of serve-sim's `SimulatorView`.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AVCC_FRAME_TIMEOUT_MS } from "../avcc-fallback";
 import { type SessionFetch, withSessionTokenQuery } from "../session-token";
@@ -68,6 +68,7 @@ export const DUO_PANEL_KIND: Record<DuoPanelStreamMode, VideoSurfaceKind> = {
 type DuoPanelStreamState = DuoPanelStatus & {
   stats: DeviceStreamStats | null;
   playback: DevicePlayback | undefined;
+  audioTrack: MediaStreamTrack | null;
 };
 
 /** Without feeds, no reader runs; a stable function keeps them stopped. */
@@ -138,6 +139,7 @@ function useDuoPanelStream(
 
   const {
     stream: webRtcStream,
+    audioTrack: webRtcAudioTrack,
     failure: webRtcFailure,
     error: webRtcError,
     retrying: webRtcRetrying,
@@ -269,6 +271,7 @@ function useDuoPanelStream(
   const playback = useVideoPlayback(video, webRtcStream, mode === "webrtc", isCurrent);
   return {
     playback,
+    audioTrack: video ? webRtcAudioTrack : null,
     streaming,
     // A transport retry reconnects by itself, as on the flat stream.
     error: video && !webRtcRetrying ? webRtcError : null,
@@ -291,6 +294,7 @@ export function useDuoPanelStreams(
   error: string | null;
   stats: DeviceStreamStats | null;
   playback: DevicePlayback | undefined;
+  audioTrack: MediaStreamTrack | null;
 } {
   const cover = useDuoPanelStream(
     1,
@@ -308,9 +312,10 @@ export function useDuoPanelStreams(
   );
   const status = duoPanelStatus(feeds?.mode ?? "mjpeg", activeScreenId, { 1: cover, 3: inner });
   const activePanel = activeScreenId === 1 ? cover : inner;
+  const inactivePanel = activeScreenId === 1 ? inner : cover;
   const activePlayback = activePanel.playback;
   const resumeActive = activePlayback?.resume;
-  const resumeInactive = (activeScreenId === 1 ? inner : cover).playback?.resume;
+  const resumeInactive = inactivePanel.playback?.resume;
   const resume = useCallback(() => {
     const activeAttempt = resumeActive?.();
     // Start both attached videos in the gesture. The hidden panel may wait for a frame.
@@ -321,5 +326,16 @@ export function useDuoPanelStreams(
     () => activePlayback && { ...activePlayback, resume },
     [activePlayback, resume],
   );
-  return { ...status, stats: activePanel.stats, playback };
+  // Both panels carry the same simulator's audio; keep one live track across folds so audio never doubles or glitches.
+  const audioOwnerRef = useRef<MediaStreamTrack | null>(null);
+  const retainedAudio =
+    audioOwnerRef.current !== null &&
+    (audioOwnerRef.current === cover.audioTrack || audioOwnerRef.current === inner.audioTrack)
+      ? audioOwnerRef.current
+      : null;
+  const audioTrack = retainedAudio ?? activePanel.audioTrack ?? inactivePanel.audioTrack;
+  useLayoutEffect(() => {
+    audioOwnerRef.current = audioTrack;
+  }, [audioTrack]);
+  return { ...status, stats: activePanel.stats, playback, audioTrack };
 }

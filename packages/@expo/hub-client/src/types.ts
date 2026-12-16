@@ -1155,6 +1155,8 @@ export interface DeviceClient {
 
   /** Element kind {@link DeviceScreen} should render for this client. */
   videoKind: VideoSurfaceKind;
+  /** The WebRTC device audio track, once the server sends audio and RTP arrived (LLP 0032). */
+  audioTrack?: MediaStreamTrack | null;
   /**
    * Ref callback for the paint target. The hook owns the element: `canvas`
    * receives decoded H.264 frames, `img` points at MJPEG, and `video` receives
@@ -1282,6 +1284,7 @@ export type DeviceClientHook = (options: DeviceConnectionOptions) => DeviceClien
 export type DeviceScreenClient = Pick<
   DeviceClient,
   | "playback"
+  | "audioTrack"
   | "videoKind"
   | "attachVideo"
   | "sendTouch"
