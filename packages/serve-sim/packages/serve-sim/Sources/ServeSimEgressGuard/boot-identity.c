@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 static int device_id(const char *text) {
@@ -22,6 +23,43 @@ static int device_id(const char *text) {
 static int same_process(const struct proc_bsdinfo *a, const struct proc_bsdinfo *b) {
   return a->pbi_pid == b->pbi_pid && a->pbi_start_tvsec == b->pbi_start_tvsec &&
          a->pbi_start_tvusec == b->pbi_start_tvusec;
+}
+
+static int is_exec_launchd_candidate(const struct proc_bsdinfo *info, uid_t uid) {
+  return info->pbi_uid == uid && strcmp(info->pbi_comm, "launchd_sim") == 0 &&
+         (info->pbi_flags & PROC_FLAG_EXEC) != 0;
+}
+
+static int is_launchd_path(const char *path) {
+  const char *name = strrchr(path, '/');
+  return name != NULL && strcmp(name + 1, "launchd_sim") == 0;
+}
+
+// Confirm a same-process, same-UID candidate that renamed away from launchd_sim
+// has also left the launchd_sim executable path (or exited).
+// Returns 1 when safe to skip, 0 if still on the launchd_sim path, -1 on path
+// lookup failure, or -2 when post-path identity confirmation fails.
+static int renamed_child_state(int pid, const struct proc_bsdinfo *before, uid_t uid,
+                               int *error_out) {
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  errno = 0;
+  if (proc_pidpath(pid, path, sizeof path) <= 0) {
+    int err = errno;
+    if (err == ESRCH) return 1;
+    if (error_out) *error_out = err;
+    return -1;
+  }
+  if (is_launchd_path(path)) return 0;
+  struct proc_bsdinfo confirm;
+  errno = 0;
+  int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &confirm, sizeof confirm);
+  if (count == 0 && errno == ESRCH) return 1;
+  if (count == (int)sizeof confirm && same_process(before, &confirm) &&
+      confirm.pbi_uid == uid && (confirm.pbi_flags & PROC_FLAG_EXEC) != 0 &&
+      strcmp(confirm.pbi_comm, "launchd_sim") != 0)
+    return 1;
+  if (error_out) *error_out = count != (int)sizeof confirm ? errno : 0;
+  return -2;
 }
 
 // Require the launchd bootstrap argument's complete device suffix, not a UDID substring.
@@ -107,14 +145,17 @@ int main(int argc, char **argv) {
   if (argc != 2 || !device_id(argv[1])) { fprintf(stderr, "usage: serve-sim-egress-boot-identity UDID\n"); return 2; }
   char suffix[128];
   snprintf(suffix, sizeof suffix, "/Devices/%s/data/var/run/launchd_bootstrap.plist", argv[1]);
-  int bytes = proc_listpids(PROC_UID_ONLY, getuid(), NULL, 0);
+  const uid_t uid = getuid();
+  int bytes = proc_listpids(PROC_UID_ONLY, uid, NULL, 0);
   if (bytes <= 0 || bytes > INT_MAX / 2) return scan_failure(NULL, 0, "cannot size process list", 0);
   int capacity = bytes * 2;
   int *pids = calloc(1, (size_t)capacity);
   if (!pids) return scan_failure(NULL, 0, "allocate process list", errno);
-  bytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, capacity);
+  bytes = proc_listpids(PROC_UID_ONLY, uid, pids, capacity);
   if (bytes <= 0 || bytes >= capacity) return scan_failure(pids, 0, "incomplete process list", 0);
   struct proc_bsdinfo selected = {0};
+  const int max_argument_attempts = 11;
+  const long retry_delay_ns = 5 * 1000 * 1000;
   for (size_t i = 0; i < (size_t)bytes / sizeof(int); i++) {
     if (pids[i] <= 1) continue;
     struct proc_bsdinfo before, after;
@@ -124,30 +165,84 @@ int main(int argc, char **argv) {
       if (errno == ESRCH) continue;
       return scan_failure(pids, pids[i], "read process identity", errno);
     }
-    if (before.pbi_uid != getuid()) continue;
-    // Unrelated processes can outlive their executable path. Only Simulator
-    // candidates need path/argument visibility; their failures still reject.
-    if (strcmp(before.pbi_comm, "launchd_sim") != 0) continue;
+    // @ref LLP 0007.000#resident-boot-reclamation — ignore unrelated and pre-exec children
+    // Unrelated processes can outlive their executable path, and launchd_sim's
+    // pre-exec fork/posix_spawn children inherit its name and text vnode while
+    // KERN_PROCARGS2 still rejects inactive posix_spawn tasks with EINVAL.
+    if (!is_exec_launchd_candidate(&before, uid)) continue;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     errno = 0;
     if (proc_pidpath(pids[i], path, sizeof path) <= 0) {
       if (errno == ESRCH) continue;
       return scan_failure(pids, pids[i], "read process path", errno);
     }
-    const char *name = strrchr(path, '/');
-    if (!name || strcmp(name + 1, "launchd_sim") != 0) continue;
-    int matches = device_argument(pids[i], suffix);
-    if (matches < 0) {
-      int error = errno;
-      // The process can exit between the path lookup and the argument read.
+    if (!is_launchd_path(path)) continue;
+    int matches = -1;
+    int error = 0;
+    int disappeared = 0;
+    int renamed_child = 0;
+    for (int attempt = 0; attempt < max_argument_attempts; attempt++) {
+      if (!renamed_child) {
+        errno = 0;
+        matches = device_argument(pids[i], suffix);
+        if (matches >= 0) break;
+        error = errno;
+      }
+      // The process can exit between the path lookup and the argument read,
+      // briefly return EINVAL while posix_spawn finishes enabling task IPC, or
+      // rename via exec after a torn proc_pidbsdinfo read of p_comm and P_EXEC.
       errno = 0;
       int count_after = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after);
-      if (count_after == 0 && errno == ESRCH) continue;
-      return scan_failure(pids, pids[i], "read Simulator boot arguments", error);
+      if (count_after == 0 && errno == ESRCH) {
+        disappeared = 1;
+        break;
+      }
+      if (error != EINVAL || count_after != (int)sizeof after ||
+          !same_process(&before, &after) || after.pbi_uid != uid ||
+          !(after.pbi_flags & PROC_FLAG_EXEC))
+        break;
+      if (strcmp(after.pbi_comm, "launchd_sim") != 0) {
+        renamed_child = 1;
+        int path_error = 0;
+        int state = renamed_child_state(pids[i], &before, uid, &path_error);
+        if (state == 1) {
+          disappeared = 1;
+          break;
+        }
+        if (state == -1) return scan_failure(pids, pids[i], "read process path", path_error);
+        if (state == -2)
+          return scan_failure(pids, pids[i], "cannot confirm Simulator boot candidate identity",
+                              path_error);
+      } else if (renamed_child) {
+        break;
+      }
+      if (attempt + 1 == max_argument_attempts) break;
+      const struct timespec delay = { .tv_sec = 0, .tv_nsec = retry_delay_ns };
+      nanosleep(&delay, NULL);
+    }
+    if (disappeared) continue;
+    if (matches < 0) return scan_failure(pids, pids[i], "read Simulator boot arguments", error);
+    errno = 0;
+    int count_after = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after);
+    if (count_after != (int)sizeof after || !same_process(&before, &after) ||
+        !is_exec_launchd_candidate(&after, uid)) {
+      int read_error = count_after != (int)sizeof after ? errno : 0;
+      if (!matches && count_after == 0 && read_error == ESRCH) continue;
+      if (!matches && count_after == (int)sizeof after && same_process(&before, &after) &&
+          after.pbi_uid == uid && (after.pbi_flags & PROC_FLAG_EXEC) != 0 &&
+          strcmp(after.pbi_comm, "launchd_sim") != 0) {
+        int path_error = 0;
+        int state = renamed_child_state(pids[i], &before, uid, &path_error);
+        if (state == 1) continue;
+        if (state == -1) return scan_failure(pids, pids[i], "read process path", path_error);
+        return scan_failure(pids, pids[i], "cannot confirm Simulator boot candidate identity",
+                            path_error);
+      }
+      return scan_failure(pids, pids[i], "cannot confirm Simulator boot candidate identity",
+                          read_error);
     }
     if (!matches) continue;
-    if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &after, sizeof after) != (int)sizeof after ||
-        !same_process(&before, &after) || selected.pbi_pid != 0)
+    if (selected.pbi_pid != 0)
       return scan_failure(pids, pids[i], "cannot confirm unique Simulator boot identity", 0);
     selected = after;
   }
