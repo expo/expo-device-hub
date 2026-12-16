@@ -591,6 +591,44 @@ for (const [device, paths] of [
   });
 }
 
+test("Android with the WebSocket transport never posts ICE updates", async () => {
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    location: { href: "https://hub.test/" },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  });
+  stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+  stubGlobal("WebSocket", ControlSocket);
+  stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+  stubGlobal("VideoDecoder", class {});
+  stubGlobal("EncodedVideoChunk", class {});
+  stubGlobal("RTCPeerConnection", Peer);
+  const posts: string[] = [];
+  stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const { pathname } = new URL(url);
+    if (init?.method === "POST") posts.push(pathname);
+    if (pathname === "/api") {
+      return Response.json({ webRtcTrickleIce: true, stream: { transport: "websocket" } });
+    }
+    return Response.json({}, { status: 404 });
+  });
+  function Harness() {
+    useAndroidDeviceClient({ baseUrl: "https://hub.test", device: "A", streamMode: "auto" });
+    return null;
+  }
+  await act(async () => {
+    renderer = create(<Harness />);
+  });
+  for (const peer of Peer.instances) await peer.gather("candidate:host");
+  expect(ControlSocket.instances.map((socket) => socket.url)).toContain(
+    "wss://hub.test/ws?frame-meta=1&device=A",
+  );
+  expect(posts.filter((path) => path.endsWith("/webrtc/ice"))).toEqual([]);
+});
+
 async function androidHarness({
   delaySource = false,
   captureThrows = false,
