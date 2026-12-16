@@ -64,12 +64,16 @@ const LEAVING_BROWSER_STATUS_RETRY_MS = 200;
 // The panel has one operation in flight at most. `enable` and `switch` apply the shown source,
 // `clear` takes an ended file from the helper, `disable` and `play` send their action. While
 // `prompt` is true, the operation waits for the browser's microphone prompt and has sent nothing.
+// After the prompt, its action can still wait for its turn in the queue of the page: `sent` is
+// false until the action goes out on the socket.
 // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: one operation at a time, and the states of the panel
 type OperationKind = "enable" | "switch" | "disable" | "play" | "clear";
 type Operation = {
   id: number;
   kind: OperationKind;
   prompt: boolean;
+  /** True from the moment that the action of this operation goes out on the socket. */
+  sent: boolean;
   /** The source that an `enable` or a `switch` applies. */
   key: string | null;
 };
@@ -219,9 +223,12 @@ export function MicTool({ udid }: { udid: string }) {
   const micAction = useCallback(
     (id: number, action: string, params: Record<string, string | boolean | undefined> = {}) =>
       queueMicCommand(udid, async () => {
-        if (action !== "mic.disable" && operationRef.current?.id !== id) {
+        const operation = operationRef.current;
+        if (action !== "mic.disable" && operation?.id !== id) {
           throw new Error("The microphone operation ended before this command.");
         }
+        // From here the helper can have the action, so a file no longer takes its place.
+        if (operation?.id === id) operation.sent = true;
         const limit = AbortSignal.timeout(MIC_COMMAND_TIMEOUT_MS);
         try {
           return await runHostAction(action, { ...params, udid }, { signal: limit });
@@ -292,7 +299,7 @@ export function MicTool({ udid }: { udid: string }) {
   const beginOperation = useCallback(
     (kind: OperationKind, prompt = false, key: string | null = null) => {
       const id = ++epochRef.current;
-      operationRef.current = { id, kind, prompt, key };
+      operationRef.current = { id, kind, prompt, sent: false, key };
       clearableRef.current = null;
       setOperation({ kind, prompt });
       return id;
@@ -804,6 +811,17 @@ export function MicTool({ udid }: { udid: string }) {
     dropOperation();
     stopBrowserMic();
   }, [dropOperation, stopBrowserMic]);
+  // Ends a change to the browser microphone that has sent nothing: its prompt is still open, or
+  // the viewer answered it and the selection of the stream still waits for its turn behind an
+  // earlier command of the page. The capture stops, and the selection is not sent when its turn
+  // comes. An action that went out is not taken back here: the helper can have it.
+  // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a file takes the place of a change to the browser microphone that has sent nothing
+  const cancelUnsentBrowserChange = useCallback(() => {
+    const operation = operationRef.current;
+    if (!operation || operation.sent || operation.key !== BROWSER_KEY) return;
+    dropOperation();
+    stopBrowserMic();
+  }, [dropOperation, stopBrowserMic]);
 
   // Every change that the user makes to the source, to Loop or with Enable comes here. Only this
   // starts or replaces a feed: a status poll never calls it. While an action is in flight, the
@@ -913,16 +931,19 @@ export function MicTool({ udid }: { udid: string }) {
       }
       const seq = ++uploadSeqRef.current;
       // The file is the last change of the user, so a change that has sent nothing takes no
-      // effect: a microphone prompt that is still open ends now, and a change that waits for an
+      // effect: a change to the browser microphone ends now, at its prompt or while its selection
+      // of the stream waits for its turn in the queue of the page, and a change that waits for an
       // operation is dropped. Otherwise that change could run during the upload with the source
-      // that the user left: an Enable for it, or a request for the browser microphone.
+      // that the user left: an Enable for it, a request for the browser microphone, or a
+      // selection of the stream that sends the audio of this tab.
       // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a file takes the place of a change that waits
-      cancelPrompt();
+      cancelUnsentBrowserChange();
       if (queuedRef.current) setQueued(null);
       // A file that the user picked while nothing was enabled waits for Enable, also when another
       // session enables a source before the upload ends. An Enable or a replay of this panel that
       // is in flight counts as enabled: the file is the source that it must end on. When that
-      // action enables nothing, the file waits for Enable too.
+      // action enables nothing, the file waits for Enable too. An Enable of the browser
+      // microphone that ended above sent nothing, so it does not count.
       const wasFeed = feedWanted();
       const takeBacks = takeBacksRef.current;
       showUploading(true);
@@ -949,7 +970,15 @@ export function MicTool({ udid }: { udid: string }) {
         }
       }
     },
-    [cancelPrompt, feedWanted, reconcile, requestChange, setQueued, showSource, showUploading],
+    [
+      cancelUnsentBrowserChange,
+      feedWanted,
+      reconcile,
+      requestChange,
+      setQueued,
+      showSource,
+      showUploading,
+    ],
   );
 
   const onDrop = useCallback(

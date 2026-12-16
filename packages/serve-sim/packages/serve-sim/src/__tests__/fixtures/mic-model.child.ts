@@ -460,6 +460,14 @@ mock.module("../../socket/client-control", () => ({
       if (tab.credits.commands < 0) {
         violate("I2", `${tab.name} sent ${action} with no action of the user in this tab`);
       }
+      // A file in upload is the last change of the user. The selection is for a change before it:
+      // it waited for its turn behind an earlier command when the viewer dropped the file.
+      if (params.source === "stream" && tab.uploads.some((upload) => !upload.replaced)) {
+        violate(
+          "I3",
+          `${tab.name} sent ${action} for the stream during the upload of a file that the viewer picked after Browser microphone`,
+        );
+      }
       const silence = action === "mic.switch" && params.source === "silence";
       if (silence) {
         if (!tab.clear) violate("I1", `${tab.name} sent mic.switch silence with no Clear`);
@@ -1444,6 +1452,36 @@ async function randomSequence(seed: number) {
 // The sequences of the reviews of this panel. Each one ends with every reply, the check of the
 // last change, and the convergence check.
 const FIXED: Record<string, { tabs?: 2; script: string[] }> = {
+  // PR #697, sixth review.
+  "a file dropped while a granted Enable of the browser microphone waits behind a command of an earlier tool":
+    {
+      script: [
+        ...BROWSER_ENABLING,
+        "A close",
+        "A reopen",
+        "A browser",
+        "A primary",
+        "A grant",
+        "A file",
+        "A ok",
+        "A upload",
+      ],
+    },
+  "a file dropped while a granted switch to the browser microphone waits behind a command of an earlier tool":
+    {
+      script: [
+        ...FILE_PLAYING,
+        "A loop",
+        "A close",
+        "A reopen",
+        "A status",
+        "A browser",
+        "A grant",
+        "A file",
+        "A ok",
+        "A upload",
+      ],
+    },
   // PR #697, fifth review.
   "a command with no reply, after the Tools panel closed: its stop of the audio does not go out on the same socket":
     {
