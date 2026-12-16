@@ -1,0 +1,185 @@
+import Darwin
+import Foundation
+
+/// Cuts a stream of 48 kHz stereo samples into whole 10 ms chunks.
+struct ChunkBuffer {
+  private(set) var samples: [Float] = []
+  private let chunkSamples = OutputFormat.framesPerChunk * OutputFormat.channels
+
+  mutating func append(_ more: [Float]) { samples.append(contentsOf: more) }
+
+  mutating func append(_ source: UnsafePointer<Float>, frames: Int) {
+    samples.append(contentsOf: UnsafeBufferPointer(start: source, count: frames * 2))
+  }
+
+  /// Removes and returns every whole chunk, in order.
+  mutating func takeChunks() -> [[Float]] {
+    var chunks: [[Float]] = []
+    var offset = 0
+    while samples.count - offset >= chunkSamples {
+      chunks.append(Array(samples[offset..<offset + chunkSamples]))
+      offset += chunkSamples
+    }
+    if offset > 0 { samples.removeFirst(offset) }
+    return chunks
+  }
+
+  /// Removes a partial chunk and returns it padded with silence, so it plays before a gap, not after.
+  mutating func takePadded() -> [Float]? {
+    guard !samples.isEmpty, samples.count < chunkSamples else { return nil }
+    defer { samples.removeAll(keepingCapacity: true) }
+    return samples + [Float](repeating: 0, count: chunkSamples - samples.count)
+  }
+}
+
+/// Drains the ring to stdout on its own thread, so a slow reader never reaches the
+/// producer. It writes whole 3,840-byte chunks only. If the producer stops (the
+/// IOProc stalls), it writes silence at real-time pace so the stream keeps its clock.
+final class FrameWriter {
+  /// More than this much waiting audio means the reader fell behind: drop the oldest.
+  static let maxBacklogSeconds = 0.2
+  /// What is left after a drop.
+  static let keepSeconds = 0.1
+  /// No producer data for this long counts as a stall, or for two of the producer's
+  /// largest writes if that is longer: a producer with 85 ms buffers has 85 ms gaps.
+  static let stallNanoseconds: UInt64 = 50_000_000
+  static let chunkNanoseconds: UInt64 = 10_000_000
+  /// How far the output may fall behind the clock and still catch up. Late audio is jitter: the
+  /// next silence repays it. Silence owed beyond this and the stall limit (stdout was blocked) is skipped.
+  static let maxSilenceDebtNanoseconds: UInt64 = 100_000_000
+
+  private let ring: AudioRing
+  private let inputRate: Double
+  /// Backlog limits in ring frames, which are at the producer's rate.
+  private let maxBacklog: Int
+  private let keep: Int
+  private let fd: Int32
+  private let onFirstAudio: () -> Void
+  private let onClosed: () -> Void
+  private let wake = DispatchSemaphore(value: 0)
+  /// 1 while a wake signal is outstanding, so many producer writes give one signal, not a backlog of them.
+  private let wakePending: UnsafeMutablePointer<UInt64> = {
+    let flag = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    flag.initialize(to: 0)
+    return flag
+  }()
+  private let finished = DispatchSemaphore(value: 0)
+  private let stopping: UnsafeMutablePointer<UInt64> = {
+    let flag = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    flag.initialize(to: 0)
+    return flag
+  }()
+  private var thread: Thread?
+
+  /// `inputRate` is the producer's rate. The tone source writes 48 kHz, the only rate
+  /// this layer accepts; the tap layer adds a resampler for other rates.
+  init?(
+    ring: AudioRing, inputRate: Double, fd: Int32 = 1,
+    onFirstAudio: @escaping () -> Void, onClosed: @escaping () -> Void
+  ) {
+    guard inputRate == OutputFormat.sampleRate else { return nil }
+    self.ring = ring
+    self.inputRate = inputRate
+    self.fd = fd
+    self.onFirstAudio = onFirstAudio
+    self.onClosed = onClosed
+    maxBacklog = min(Int(inputRate * FrameWriter.maxBacklogSeconds), ring.safeSpan)
+    keep = min(Int(inputRate * FrameWriter.keepSeconds), maxBacklog)
+  }
+
+  deinit {
+    stopping.deallocate()
+    wakePending.deallocate()
+  }
+
+  func start() {
+    let thread = Thread { [self] in run() }
+    thread.qualityOfService = .userInteractive
+    thread.name = "serve-sim-audio-tap writer"
+    self.thread = thread
+    thread.start()
+  }
+
+  /// Called by the producer after each write. Safe in the IOProc: it never waits.
+  func notify() {
+    if simaudio_exchange(wakePending, 1) == 0 { wake.signal() }
+  }
+
+  /// Finishes the chunk in progress and stops. Returns false if the thread did not end in time.
+  @discardableResult
+  func stop(timeout: DispatchTime = .now() + .seconds(1)) -> Bool {
+    guard thread != nil else { return true }
+    simaudio_store_release(stopping, 1)
+    wake.signal()
+    return finished.wait(timeout: timeout) == .success
+  }
+
+  private var running: Bool { simaudio_load_acquire(stopping) == 0 }
+
+  private func run() {
+    defer { finished.signal() }
+    let scratchFrames = OutputFormat.framesPerChunk  // A blocked write then holds at most one stale chunk.
+    let scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
+    defer { scratch.deallocate() }
+    var chunks = ChunkBuffer()
+    var ready = false
+    var lastAudio: UInt64 = 0
+    // Host time that the output so far covers at real-time pace. It can be ahead of now.
+    var paced: UInt64 = 0
+    let silence = [Float](repeating: 0, count: OutputFormat.framesPerChunk * 2)
+
+    func send(_ chunk: [Float]) -> Bool {
+      guard writeChunk(chunk) else { return false }
+      if !ready {
+        // "ready" means audio is on stdout, not only in the ring.
+        ready = true
+        paced = DispatchTime.now().uptimeNanoseconds - FrameWriter.chunkNanoseconds  // The clock starts here.
+        onFirstAudio()
+      }
+      return true
+    }
+
+    while running {
+      _ = wake.wait(timeout: .now() + .milliseconds(10))
+      // Cleared before the ring is read, so a write after this point signals again.
+      _ = simaudio_exchange(wakePending, 0)
+      var gotAudio = false
+      while running {
+        let result = ring.read(into: scratch, maxFrames: scratchFrames, maxBacklog: maxBacklog, keep: keep)
+        if result.frames == 0 && result.dropped == 0 { break }
+        gotAudio = true
+        guard result.frames > 0 else { continue }
+        chunks.append(scratch, frames: result.frames)
+        for chunk in chunks.takeChunks() {
+          guard running else { return }
+          if !send(chunk) { return }
+          paced = max(paced, DispatchTime.now().uptimeNanoseconds - FrameWriter.maxSilenceDebtNanoseconds) + FrameWriter.chunkNanoseconds
+        }
+      }
+      // Stamped after the writes: time blocked on a full stdout is not a producer stall.
+      if gotAudio { lastAudio = DispatchTime.now().uptimeNanoseconds }
+
+      // Before the first audio there is no clock to keep. After it, a stalled producer
+      // gets one silent chunk per 10 ms of host time.
+      guard ready, lastAudio > 0 else { continue }
+      let now = DispatchTime.now().uptimeNanoseconds
+      let stall = max(FrameWriter.stallNanoseconds, 2 * UInt64(Double(ring.largestWrite) / inputRate * 1e9))
+      if now - lastAudio <= stall { continue }
+      // Silence starts where the audio ends in real time. The first stalled pass owes up to
+      // `stall` plus late audio; more debt means stdout was blocked, so skip it.
+      if now > paced + FrameWriter.maxSilenceDebtNanoseconds + stall { paced = now - FrameWriter.chunkNanoseconds }
+      // Stop when audio is back: a silence write that blocked must not delay it further.
+      while running && now >= paced + FrameWriter.chunkNanoseconds && ring.isEmpty {
+        if !send(chunks.takePadded() ?? silence) { return }
+        paced += FrameWriter.chunkNanoseconds
+      }
+    }
+  }
+
+  /// Blocking write of one whole chunk. A closed stdout ends the writer.
+  private func writeChunk(_ chunk: [Float]) -> Bool {
+    let ok = chunk.withUnsafeBytes { writeAll(fd, $0) }
+    if !ok { onClosed() }
+    return ok
+  }
+}

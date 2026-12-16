@@ -79,7 +79,12 @@
     "Sources/SimPasteboardReader/build.sh",
     "dist/native/serve-sim-native.node",
     "dist/bin/LiveKitWebRTC.framework",
-    "dist/simperm/serve-sim-permissions"
+    "dist/simperm/serve-sim-permissions",
+    "dist/simaudio/serve-sim-audio-tap",
+    "Sources/SimAudioTap/*.swift",
+    "Sources/SimAudioTap/atomics.h",
+    "Sources/SimAudioTap/Info.plist",
+    "Sources/SimAudioTap/build.sh"
   ],
   "cpu": [
     "arm64"

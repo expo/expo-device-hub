@@ -342,6 +342,20 @@ if (permissionsBuild.status !== 0) {
 }
 console.log("dist/simperm/serve-sim-permissions");
 
+// ─── 7b. SimAudioTap host CLI (simulator audio output) ───────────────────
+// @ref LLP 0032#ios-capture-with-a-host-process-tap — host helper, ships in dist/simaudio/
+
+const audioTapBuild = spawnSync(
+  "bash",
+  [resolve(root, "Sources/SimAudioTap/build.sh"), resolve(distDir, "simaudio")],
+  { stdio: "inherit" },
+);
+if (audioTapBuild.status !== 0) {
+  console.error("SimAudioTap build failed.");
+  process.exit(audioTapBuild.status ?? 1);
+}
+console.log("dist/simaudio/serve-sim-audio-tap");
+
 // ─── 8. simulator pasteboard tools ────────────────────────────────────────
 
 for (const [name, script] of [
