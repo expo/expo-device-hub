@@ -77,3 +77,59 @@ test("dispose leaves a capability enabled while another session still owns it", 
   expect(configured).toEqual([{ udid: "shared", definition, enabled: true }]);
   expect(released).toEqual(["shared"]);
 });
+
+test("dispose without release waits for a pending setup, then releases nothing", async () => {
+  const states = new Map<string, FakeState>();
+  const { backend, released, configured } = fakeBackend(states);
+  let proceed!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    proceed = resolve;
+  });
+  let started!: () => void;
+  const configuring = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const configure = backend.configure;
+  backend.configure = async (...args) => {
+    started();
+    await blocked;
+    return configure(...args);
+  };
+  const session = createCapabilitySession(definition, true, backend);
+  const initialized = session.initialize("local");
+  await configuring;
+  let disposed = false;
+  const disposal = session.dispose({ release: false }).then(() => {
+    disposed = true;
+  });
+  await Bun.sleep(10);
+  expect(disposed).toBe(false);
+  proceed();
+  await Promise.all([initialized, disposal]);
+  // The owner of the session releases the device. A withdrawal here would publish the launch state first.
+  expect(released).toEqual([]);
+  expect(configured).toEqual([{ udid: "local", definition, enabled: true }]);
+  expect(states.get("local")?.capabilities[definition.name]?.ownerPids).toEqual([123]);
+  await session.initialize("later");
+  expect(configured).toHaveLength(1);
+});
+
+test("a setup still checking the device when dispose starts does not configure it", async () => {
+  const states = new Map<string, FakeState>();
+  const { backend, acquired, configured } = fakeBackend(states);
+  let answer!: (armed: boolean) => void;
+  backend.isArmed = () =>
+    new Promise<boolean>((resolve) => {
+      answer = resolve;
+    });
+  const session = createCapabilitySession(definition, true, backend);
+  const initialized = session.initialize("local");
+  await Bun.sleep(0);
+  const disposal = session.dispose({ release: false });
+  // The device lost its setup (for example after a reboot). Configuring it now would hold the
+  // device lock during shutdown, so the setup must stop instead.
+  answer(false);
+  await Promise.all([initialized, disposal]);
+  expect(configured).toEqual([]);
+  expect(acquired).toEqual([]);
+});

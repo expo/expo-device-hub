@@ -70,8 +70,9 @@ mock.module("../../simctl", () => ({
 mock.module("../../capabilities/clipboard/session", () => ({
   createClipboardSession: () => ({
     initialize: async () => {},
-    dispose: async () => {
-      event("clipboard-dispose");
+    // The CLI releases the session itself, so its disposal must not release the reader first.
+    dispose: async (options?: { release?: boolean }) => {
+      event(options?.release === false ? "clipboard-dispose" : "clipboard-release");
       if (process.env.RECORDING_SHUTDOWN_DISPOSE_FAIL === "1") {
         throw new Error("clipboard disposal failed");
       }

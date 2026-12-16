@@ -1538,7 +1538,8 @@ async function serve(
       disarm: async () => {
         let middlewareError: unknown;
         try {
-          await middleware.dispose();
+          // @ref LLP 0011#failure-and-teardown — the session release takes the clipboard reader too
+          await middleware.dispose({ releaseClipboard: false });
         } catch (error) {
           middlewareError = error;
           console.error(`Could not dispose preview capabilities: ${startupErrorMessage(error)}`);

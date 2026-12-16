@@ -57,8 +57,12 @@ export function createCapabilitySession(
         rebooted && previous && !previous.done ? previous.work.catch(() => {}) : undefined;
       const entry = { work: Promise.resolve(), done: false, checkedAt: 0 };
       entry.work = (async () => {
+        // dispose() can start while this setup waits. A setup that has not taken the device lock
+        // yet stops then, so it holds no lock while the session shuts down.
         await earlier;
+        if (disposed) return;
         if (enabled && !rebooted && (await backend.isArmed(udid, definition.name))) return;
+        if (disposed) return;
         await backend.configure(udid, definition, enabled);
         if (enabled) {
           initializedHere.add(udid);
@@ -88,9 +92,16 @@ export function createCapabilitySession(
       devices.set(udid, entry);
       return entry.work;
     },
-    async dispose(): Promise<void> {
+    /**
+     * Stops new setups and waits for the ones that run. Then it releases what this session set up,
+     * unless `release` is false. Pass false when the caller releases its whole session on these
+     * devices next: that release takes this capability too, and a withdrawal here first would
+     * publish the launch state once more under the device lock.
+     */
+    async dispose({ release = true }: { release?: boolean } = {}): Promise<void> {
       disposed = true;
       await Promise.allSettled([...devices.values()].map(({ work }) => work));
+      if (!release) return;
       const results = await Promise.allSettled(
         [...initializedHere].map(async (udid) => {
           await backend.releaseOwnership(udid, definition.name);

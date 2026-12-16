@@ -156,7 +156,12 @@ export type SimMiddleware = WebMiddleware & {
   handleUpgrade(req: SimReq, socket: Socket, head: Buffer): void;
   /** Stop admitting new HTTP/WebSocket work that can arm devices once shutdown begins. */
   stopAdmitting(): void;
-  dispose(): Promise<void>;
+  /**
+   * Waits for a clipboard setup that still runs, then releases what the `clipboard` option set up.
+   * `releaseClipboard: false` skips the release. The serve-sim CLI passes it, because it releases
+   * its whole capability session on each device next.
+   */
+  dispose(options?: { releaseClipboard?: boolean }): Promise<void>;
   /** In-process owner call only; never routed over HTTP or WebSockets. */
   configureSession(
     configuration: SessionConfiguration,
@@ -3769,9 +3774,9 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     finish();
   };
   fetchMiddleware.stopAdmitting = stopAdmitting;
-  fetchMiddleware.dispose = async () => {
+  fetchMiddleware.dispose = async ({ releaseClipboard = true } = {}) => {
     stopAdmitting();
-    await clipboard?.dispose();
+    await clipboard?.dispose({ release: releaseClipboard });
   };
   return fetchMiddleware;
 }
