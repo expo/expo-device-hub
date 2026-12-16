@@ -1,5 +1,12 @@
 # @expo/hub-client
 
+## 1.16.1
+
+### Patch Changes
+
+- d84ec69: Stream video from an Android in Mac compositor using the host H.264 encoder.
+  Keep accessibility taps aligned with the selected Android element after rotation.
+
 ## 1.16.0
 
 ### Minor Changes

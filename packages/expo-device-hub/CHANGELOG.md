@@ -1,5 +1,17 @@
 # expo-device-hub
 
+## 0.29.0
+
+### Minor Changes
+
+- a068460: Play an audio file into an Android emulator's microphone, so an app that records hears it. Use `POST /api/microphone/audio`. The audio flows while an app records.
+
+### Patch Changes
+
+- d84ec69: Stream video from an Android in Mac compositor using the host H.264 encoder.
+  Keep accessibility taps aligned with the selected Android element after rotation.
+- d84ec69: Save Android session recordings for the device bound to the AIM compositor even when discovery lists it as physical.
+
 ## 0.28.0
 
 ### Minor Changes

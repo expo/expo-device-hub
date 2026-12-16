@@ -1,5 +1,14 @@
 # @expo/serve-sim
 
+## 0.15.2
+
+### Patch Changes
+
+- 59ea06f: Fix an intermittent resident egress startup failure (`read Simulator boot arguments ... Invalid argument`) when a Simulator is spawning processes.
+- c5ef1e3: Center and pad the flat-device blocked-playback recovery overlay so its message stays clear of the screen edges.
+- 3f23103: Load the egress guard in pass-through mode when preparing a single fresh Simulator with `--orphan`, so a local-egress job can turn on blocking at adoption. An enrolled warm server adopts its prepared Simulator only. Shut that boot down through the Simulator host controls.
+- 0bc9512: Fix missing app logs in iOS Simulator crash reports when system logs fill the buffer or pre-crash messages arrive late.
+
 ## 0.15.1
 
 ### Patch Changes
