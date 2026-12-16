@@ -38,6 +38,20 @@ const STATE_FIELDS = [
   "protocol",
   "helperRevision",
 ] as const;
+// The fields of `hookHealth`. `lastHookPid` is not here: it is the process of an app on the host.
+const HOOK_HEALTH_FIELDS = [
+  "flags",
+  "initialized",
+  "hooksBound",
+  "fakePropRead",
+  "ioProcWrapped",
+  "inputStarted",
+  "missingSymbol",
+  "strategy",
+  "appCount",
+  "fakePropReadCount",
+  "ioProcWrapCount",
+] as const;
 // Free text that can contain a path of the host.
 const STATUS_TEXT_FIELDS = ["error", "playbackError"] as const;
 
@@ -55,6 +69,14 @@ function pickForPreview(
   const safe: Record<string, unknown> = {};
   for (const field of fields) {
     if (reply[field] !== undefined) safe[field] = reply[field];
+  }
+  if (isRecord(reply.hookHealth)) {
+    const health = reply.hookHealth;
+    const safeHealth: Record<string, unknown> = {};
+    for (const field of HOOK_HEALTH_FIELDS) {
+      if (health[field] !== undefined) safeHealth[field] = health[field];
+    }
+    safe.hookHealth = safeHealth;
   }
   // `mic enable --quiet` prints `arg: null` for a source that has no file.
   if (typeof reply.arg === "string") safe.arg = sanitizeMicArgForPreview(reply.arg);
@@ -90,6 +112,7 @@ function sanitizeMicActionStdout(
   action: string,
   stdout: string,
   knownPaths: readonly string[],
+  requestedUdid: string | undefined,
 ): string {
   if (!stdout) return stdout;
   let parsed: unknown;
@@ -103,7 +126,22 @@ function sanitizeMicActionStdout(
     action === "mic.status"
       ? micStatusForPreview(parsed)
       : pickForPreview(parsed, [...STATE_FIELDS, ...ACTION_FIELDS], ACTION_TEXT_FIELDS, knownPaths);
+  // The CLI prints the UDID in upper case. The status route keeps the client's spelling, so a
+  // reply for the same device does too. A device name stays the UDID that the CLI found.
+  if (
+    requestedUdid !== undefined &&
+    typeof safe.udid === "string" &&
+    safe.udid.toUpperCase() === requestedUdid.toUpperCase()
+  ) {
+    safe.udid = requestedUdid;
+  }
   return `${JSON.stringify(safe)}${stdout.endsWith("\n") ? "\n" : ""}`;
+}
+
+/** The device that the request named, as the client wrote it. */
+function requestedUdid(params: unknown): string | undefined {
+  const udid = isRecord(params) ? params.udid : undefined;
+  return typeof udid === "string" && udid !== "" ? udid : undefined;
 }
 
 /** The file that the request named, as the client wrote it and as serve-sim passed it on. */
@@ -151,7 +189,7 @@ export function micActionResultForPreview<
   const knownPaths = requestedFilePaths(params);
   const safe = {
     ...result,
-    stdout: sanitizeMicActionStdout(action, result.stdout, knownPaths),
+    stdout: sanitizeMicActionStdout(action, result.stdout, knownPaths, requestedUdid(params)),
     stderr: redactAbsolutePaths(result.stderr, knownPaths),
   };
   const selection =
