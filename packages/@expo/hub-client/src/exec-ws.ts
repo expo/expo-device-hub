@@ -133,6 +133,7 @@ export async function runHostAction(
   /** Subprotocols that carry the session token of a gated serve-sim (see `./session-token`). */
   protocols?: string[],
   channel?: ControlSocket,
+  signal?: AbortSignal,
 ): Promise<HostActionResult> {
   let reply: ExecReply;
   try {
@@ -143,8 +144,10 @@ export async function runHostAction(
       action.startsWith("permissions.") ? PERMISSIONS_TIMEOUT_MS : ACTION_TIMEOUT_MS,
       protocols,
       channel,
+      signal,
     );
   } catch (err) {
+    if (signal?.aborted) throw err;
     if (err instanceof Error && isActionRejection(err.message)) {
       return { stdout: "", stderr: err.message, exitCode: 1 };
     }

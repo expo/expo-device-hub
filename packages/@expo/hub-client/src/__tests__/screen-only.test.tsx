@@ -36,6 +36,7 @@ function stubDeviceEnvironment() {
   const sources: Source[] = [];
   class Source extends EventTarget {
     closed = false;
+    onmessage?: (event: { data: string }) => void;
     constructor() {
       super();
       sources.push(this);
@@ -137,7 +138,6 @@ test.each(["ios", "android"] as const)(
     await act(async () => {
       renderer = create(tree(true));
     });
-    // Count every request before discovery can trigger a size change or a WebRTC offer.
     const startup = platform === "ios" ? ["/api"] : ["/api", "/api/fold", "/api/stream-mode"];
     expect([...requests].sort()).toEqual(startup);
     expect(sources).toHaveLength(0);
@@ -230,6 +230,47 @@ async function mountInspector(platform: "ios" | "android") {
     render,
   };
 }
+
+test("iOS stops foreground lookups on close and retries the same app on reopen", async () => {
+  const { baseUrl, sockets, sources } = stubDeviceEnvironment();
+  stubGlobal("fetch", async (url: string) => {
+    if (new URL(url).pathname === "/api")
+      return Response.json({
+        device: "DEVICE-A",
+        url: baseUrl + "/helper/DEVICE-A",
+        execToken: "test-token",
+        appStateEndpoint: "/appstate",
+      });
+    return Response.json({}, { status: 404 });
+  });
+  const hub = await mountInspector("ios");
+  const control = sockets.find((socket) => socket.url.endsWith("/exec-ws"))!;
+  const actions = () =>
+    control.sent.map((data) => JSON.parse(String(data))).filter((message) => message.action);
+  const foreground = () =>
+    act(async () => sources.at(-1)!.onmessage?.({ data: '{"bundleId":"com.example.foreground"}' }));
+  const reply = (id: number, stdout: string) =>
+    act(async () => control.onmessage?.({ data: JSON.stringify({ id, exitCode: 0, stdout }) }));
+
+  await foreground();
+  expect(actions().map((message) => message.action)).toEqual(["app.container"]);
+  await hub.render(true);
+  expect(sources[0]!.closed).toBe(true);
+  await reply(actions()[0].id, "/path/MyApp.app");
+  expect(actions()).toHaveLength(1);
+
+  await hub.render(false);
+  await foreground();
+  expect(actions()[1].action).toBe("app.container");
+  await reply(actions()[1].id, "/path/MyApp.app");
+  expect(actions()[2].action).toBe("app.infoPlist");
+  await reply(actions()[2].id, '{"CFBundleIconFile":"Icon"}');
+  expect(actions()[3].action).toBe("app.iconPath");
+  await hub.render(true);
+  await reply(actions()[3].id, "/path/MyApp.app/Icon.png");
+  expect(actions()).toHaveLength(4);
+  expect(control.readyState).toBe(1);
+});
 
 test("iOS retains a confirmed location and serializes changes for the same simulator", async () => {
   const { baseUrl, sockets } = stubDeviceEnvironment();

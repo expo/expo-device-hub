@@ -85,6 +85,11 @@ Closing the iOS inspector removes unsent settings polls from the shared
 control channel, even while it is waiting for authentication. It leaves
 writes and the config subscription in place [observed: `exec-ws.ts`,
 `useIosDevice.ts` and `__tests__/device-settings-read-status.test.tsx`].
+It also cancels the foreground app lookup before the next host action.
+Viewers share completed bundle details only, so closing one inspector cannot
+cancel another viewer's lookup or prevent a retry [observed: `ios-app-details.ts`,
+`useIosDevice.ts` and `__tests__/screen-only.test.tsx`].
+
 Device settings keep their pending writes across inspector toggles. A fresh
 read skips keys whose writes are still pending or overlapped the read [observed:
 `useIosDevice.ts`, `useAndroidDevice.ts` and

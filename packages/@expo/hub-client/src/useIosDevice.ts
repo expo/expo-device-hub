@@ -514,7 +514,6 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   } | null>(null);
   const connection = resolvedConfig?.key === connectionScope ? resolvedConfig : null;
   const config = connection?.config ?? null;
-  // Keep discovery, the config subscription and input ownership independent of inspector reads.
   const inspectorConfig = screenOnly ? null : config;
   // @ref LLP 0015#temporary-drops — a helper restart keeps the stream mode and the device it showed
   // While a helper restarts, `/api` has no config for the same connection. The
@@ -2619,7 +2618,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const runAction = useMemo(
     () =>
       execWsUrl && execToken
-        ? (action: string, params?: Parameters<typeof runHostAction>[3]) =>
+        ? (action: string, params?: Parameters<typeof runHostAction>[3], signal?: AbortSignal) =>
             runHostAction(
               execWsUrl,
               execToken,
@@ -2627,6 +2626,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
               params,
               socketProtocols,
               controlSocket ?? undefined,
+              signal,
             )
         : null,
     [execWsUrl, execToken, socketProtocols, controlSocket],
@@ -3004,10 +3004,15 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const appIconUrl = inspectorConfig?.appIconUrl ?? null;
   useEffect(() => {
     if (!foregroundAppId || !runAction || !deviceUdid) return;
-    let cancelled = false;
-    getIosAppDetails(runAction, deviceUdid, foregroundAppId, { includeIcon: !appIconUrl })
+    const controller = new AbortController();
+    getIosAppDetails(
+      (action, params) => runAction(action, params, controller.signal),
+      deviceUdid,
+      foregroundAppId,
+      { includeIcon: !appIconUrl },
+    )
       .then((details) => {
-        if (cancelled || !details) return;
+        if (controller.signal.aborted || !details) return;
         setForegroundApp((prev) =>
           prev && prev.id === foregroundAppId ? mergeIosAppDetails(prev, details) : prev,
         );
@@ -3015,9 +3020,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       .catch(() => {
         /* exec channel unavailable — the id/pid line still renders */
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [foregroundAppId, runAction, deviceUdid, appIconUrl]);
 
   useEffect(() => {
