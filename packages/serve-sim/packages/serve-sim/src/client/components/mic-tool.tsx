@@ -212,7 +212,7 @@ export function MicTool({ udid }: { udid: string }) {
   // when the page hides or the panel closes before its turn.
   // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a hard stop gives up the operation
   //
-  // A command has a time limit, which starts when the command goes out. Without one, a reply that
+  // A command has a time limit, which starts when the command has its turn. Without one, a reply that
   // never comes (a connection that is open on this side only reports no close) held each later
   // command of the page for this simulator, also those of a tool that started later. At the limit
   // the page does not know if the server still runs the command. So it ends the socket: the
@@ -233,10 +233,12 @@ export function MicTool({ udid }: { udid: string }) {
         current();
         // The check runs again in the task that sends the command: while the page waits for the
         // socket, a dropped file can still end the operation.
+        let wentOut = false;
         const goOut = () => {
           const operation = current();
           // From here the helper can have the action, so a file no longer takes its place.
           if (operation?.id === id) operation.sent = true;
+          wentOut = true;
         };
         const limit = AbortSignal.timeout(MIC_COMMAND_TIMEOUT_MS);
         try {
@@ -246,7 +248,9 @@ export function MicTool({ udid }: { udid: string }) {
             { signal: limit, beforeSend: goOut },
           );
         } catch (error) {
-          if (!limit.aborted) throw error;
+          // A command that did not go out has nothing on the socket to end. The limit includes the
+          // wait for the socket (at most CONNECT_TIMEOUT_MS of client-control.ts).
+          if (!limit.aborted || !wentOut) throw error;
           // This can end the capture of this tab, and with it the operation of this panel.
           resetExecSocket();
           if (mountedRef.current) {

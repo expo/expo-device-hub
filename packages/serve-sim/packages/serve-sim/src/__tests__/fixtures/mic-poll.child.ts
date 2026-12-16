@@ -82,7 +82,9 @@ mock.module("../../socket/client-control", () => ({
     opts?: { signal?: AbortSignal; beforeSend?: () => void },
   ) => {
     await socketOpen;
-    // As the socket does: the hook runs in the task of the send, and a throw sends nothing.
+    // As the socket does: a request whose limit ended during the wait is not sent. The hook runs
+    // in the task of the send, and a throw sends nothing.
+    opts?.signal?.throwIfAborted();
     opts?.beforeSend?.();
     calls.push({ action, params });
     wire.push(action);
@@ -2647,6 +2649,46 @@ test("a file dropped while a granted Enable of the browser microphone waits for 
   await finishUpload();
   expect(streamSelections()).toEqual([]);
   expect(sessionLog).toEqual(["stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual([]);
+});
+
+test("a command whose time limit ends while the page waits for its socket is not sent, and the socket is not ended", async () => {
+  await mount(IDLE);
+  let openSocket!: () => void;
+  socketOpen = new Promise((resolve) => {
+    openSocket = resolve;
+  });
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  await settle();
+  expect(wire).toEqual([]);
+  expireLimit();
+  openSocket();
+  await settle();
+  expect(streamSelections()).toEqual([]);
+  expect(socketResets).toBe(0);
+  expect(sessionLog).not.toContain("start");
+});
+
+test("a file dropped while the page waits for its socket, with a time limit that ends in that wait, does not end the socket", async () => {
+  await mount(IDLE);
+  let openSocket!: () => void;
+  socketOpen = new Promise((resolve) => {
+    openSocket = resolve;
+  });
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  await settle();
+  const finishUpload = slowFile("next.wav");
+  await settle();
+  expireLimit();
+  openSocket();
+  await settle();
+  expect(streamSelections()).toEqual([]);
+  expect(socketResets).toBe(0);
+  await finishUpload();
   expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
   expect(primary()).toBe("Enable");
   expect(banners("error")).toEqual([]);
