@@ -669,6 +669,11 @@ export function useWebRtcStream({
             sessionId,
             fetchImpl,
             trickle.controller.signal,
+            () => {
+              // Once connected, the normal disconnect grace owns recovery.
+              if (!connectionReady && disconnectedTimer === undefined)
+                retryTransport("WebRTC ICE updates timed out.");
+            },
           );
         }
       } catch (caught) {

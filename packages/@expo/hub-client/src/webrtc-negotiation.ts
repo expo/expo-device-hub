@@ -1,6 +1,8 @@
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type SendBeaconLike = (url: string | URL, data?: BodyInit | null) => boolean;
 const CLOSE_TIMEOUT_MS = 2_000;
+const ICE_UPDATE_TIMEOUT_MS = 2_000;
+const ICE_QUEUE_TIMEOUT_MS = 4_000;
 const RETRYABLE_OFFER_CONFLICTS = new Set([
   "webrtc_session_busy",
   "webrtc_stream_changed",
@@ -29,14 +31,27 @@ export function sendLateIceCandidates(
   sessionId: string,
   fetchImpl: FetchLike,
   signal: AbortSignal,
+  onDeliveryTimeout: () => void,
 ): void {
+  if (signal.aborted) return;
   const sent = new Set(offeredSdp.split(/\r?\n/));
   let pending = Promise.resolve();
+  let unconfirmed = 0;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const clearDeadline = () => {
+    clearTimeout(deadline);
+    deadline = undefined;
+  };
+  signal.addEventListener("abort", clearDeadline, { once: true });
   const flush = () => {
     // localDescription includes candidates gathered while the offer was in flight or busy.
     for (const line of peer.localDescription?.sdp.split(/\r?\n/) ?? []) {
       if (!line.startsWith("a=candidate:") || sent.has(line)) continue;
       sent.add(line);
+      // Slow acknowledgements can strand a relay behind the publisher's 10 s deadline.
+      // Start the clock at enqueue time and keep it running across failed requests.
+      unconfirmed++;
+      deadline ??= setTimeout(onDeliveryTimeout, ICE_QUEUE_TIMEOUT_MS);
       pending = pending.then(async () => {
         if (signal.aborted) return;
         try {
@@ -44,11 +59,13 @@ export function sendLateIceCandidates(
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sessionId, candidate: line.slice(2) }),
-            signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(ICE_UPDATE_TIMEOUT_MS)]),
           });
+          if (response.ok) unconfirmed--;
+          if (unconfirmed === 0) clearDeadline();
           await response.body?.cancel();
         } catch {
-          // A working pair can survive a lost update. Transport retries gather the full offer.
+          // The queue deadline covers lost updates while the peer is still connecting.
         }
       });
     }

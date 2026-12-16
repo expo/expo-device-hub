@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { androidStreamSettingsPatch, parseAndroidStreamSettings } from "../android-stream-settings";
@@ -70,6 +70,7 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
   restoreGlobals();
+  jest.useRealTimers();
   Peer.instances = [];
   ControlSocket.instances = [];
 });
@@ -243,6 +244,130 @@ for (const trickle of [true, false]) {
     }
   });
 }
+
+async function startWithLateCandidates(reply: "slow" | "rejected" | "lost" | "accepted") {
+  jest.useFakeTimers();
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  });
+  stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+  stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+  const early = "offer\r\na=candidate:host";
+  const gathered = [
+    early,
+    ...Array.from({ length: 5 }, (_, i) => "a=candidate:host" + i),
+    "a=candidate:relay",
+  ].join("\r\n");
+  stubGlobal(
+    "RTCPeerConnection",
+    class extends Peer {
+      connectionState = "connecting";
+      iceGatheringState = "gathering";
+      localDescription = { type: "offer", sdp: early };
+      async setRemoteDescription() {
+        this.localDescription = { type: "offer", sdp: gathered };
+        this.iceGatheringState = "complete";
+      }
+    },
+  );
+  const offers: { sdp: string; sessionId: string; codec: string }[] = [];
+  const updates: AbortSignal[] = [];
+  stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (path === "/offer") {
+      offers.push(JSON.parse(String(init.body)));
+      return Response.json({ type: "answer", sdp: "answer" });
+    }
+    if (path === "/ice") {
+      updates.push(init.signal!);
+      if (reply === "slow") await new Promise((resolve) => setTimeout(resolve, 1_500));
+      if (reply === "rejected") return new Response(null, { status: 404 });
+      if (reply === "lost" && updates.length === 1) throw new TypeError("Network error");
+    }
+    return new Response(null, { status: 204 });
+  });
+  function Harness() {
+    useWebRtcStream({
+      enabled: true,
+      codec: "h264",
+      offerUrl: "/offer",
+      iceUrl: "/ice",
+      closeUrl: "/close",
+    });
+    return null;
+  }
+  await act(async () => {
+    renderer = create(<Harness />);
+  });
+  expect(offers[0]?.sdp).toBe(early);
+  const advance = async (ms: number) =>
+    act(async () => {
+      jest.advanceTimersByTime(ms);
+    });
+  return { peer: Peer.instances[0]!, offers, updates, gathered, advance };
+}
+
+for (const reply of ["slow", "rejected", "lost"] as const) {
+  test(`a connecting peer retries with a gathered offer after ${reply} ICE updates`, async () => {
+    const { peer, offers, updates, gathered, advance } = await startWithLateCandidates(reply);
+    // Acknowledgements can each beat the request timeout and still hold up the relay.
+    await advance(1_500);
+    await advance(1_500);
+    await advance(999);
+    expect(peer.closeCount).toBe(0);
+    await advance(1);
+    expect(peer.closeCount).toBe(1);
+    expect(updates.at(-1)?.aborted).toBe(true);
+    await advance(500);
+    const replacement = Peer.instances[1]!;
+    expect(offers).toHaveLength(1);
+    await act(async () => {
+      replacement.localDescription = { type: "offer", sdp: gathered };
+      replacement.iceGatheringState = "complete";
+      replacement.dispatchEvent(new Event("icegatheringstatechange"));
+    });
+    expect(offers[1]).toMatchObject({ sdp: gathered, codec: "h264" });
+    expect(offers[1]!.sessionId).not.toBe(offers[0]!.sessionId);
+    await advance(5_000);
+    expect(updates).toHaveLength(reply === "slow" ? 3 : 6);
+    expect(replacement.closeCount).toBe(0);
+  });
+}
+
+test("late ICE delivery cannot interrupt a connected stream", async () => {
+  const { peer, offers, advance } = await startWithLateCandidates("slow");
+  await act(async () => {
+    peer.connectionState = "connected";
+    peer.onconnectionstatechange!();
+  });
+  await advance(5_000);
+  expect(peer.closeCount).toBe(0);
+  expect(offers).toHaveLength(1);
+});
+
+test("late ICE delivery cannot shorten the disconnect grace during recovery", async () => {
+  const { peer, advance } = await startWithLateCandidates("slow");
+  await act(async () => {
+    for (const state of ["connected", "disconnected", "connecting"]) {
+      peer.connectionState = state;
+      peer.onconnectionstatechange!();
+    }
+  });
+  await advance(9_999);
+  expect(peer.closeCount).toBe(0);
+  await advance(1);
+  expect(peer.closeCount).toBe(1);
+});
+
+test("a connecting peer keeps its full connection window when all ICE updates arrived", async () => {
+  const { peer, updates, advance } = await startWithLateCandidates("accepted");
+  expect(updates).toHaveLength(6);
+  await advance(5_000);
+  expect(peer.closeCount).toBe(0);
+});
 
 test("a known server restart replaces a still-connected peer without waiting for ICE failure", async () => {
   stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

@@ -5,7 +5,7 @@
 **Systems:** HubClient, ServeEmu
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-12-15 (Codex, viewer trickle ICE); 2026-10-16 (Codex, directed by Gabe Debes); 2026-10-16 (Claude Code, directed by Krystof Woldrich: serve-emu locked transport); 2026-10-21 (Claude Code, directed by Krystof Woldrich: inactive iPhone Duo panels, from #248; the client streams the panels into elements that a consumer attaches; iOS keeps the last frame as a poster, see LLP 0015); 2026-11-03 (Claude Code, directed by Krystof Woldrich: Duo panel resume and helper replacement, from #248)
+**Revised:** 2026-12-15 (Codex, viewer trickle ICE and bounded retries); 2026-10-16 (Codex, directed by Gabe Debes); 2026-10-16 (Claude Code, directed by Krystof Woldrich: serve-emu locked transport); 2026-10-21 (Claude Code, directed by Krystof Woldrich: inactive iPhone Duo panels, from #248; the client streams the panels into elements that a consumer attaches; iOS keeps the last frame as a poster, see LLP 0015); 2026-11-03 (Claude Code, directed by Krystof Woldrich: Duo panel resume and helper replacement, from #248)
 **Related:** LLP 0000, LLP 0002
 
 ## Summary
@@ -37,9 +37,16 @@ HubClient must recover from WebRTC failures the same way as the serve-sim browse
   `/webrtc/ice` on the same device or panel, using the offer's session ID and
   authenticated fetch. This includes candidates gathered during a busy retry.
   Updates run in order with a two-second limit each and stop on peer teardown.
-  A missed update leaves an established connection alone. On transport failure
-  the next attempt gathers up to three seconds before posting, as it does with
-  older servers [observed: `useWebRtcStream.ts`, `sendLateIceCandidates` in
+  Five slow responses can hold a relay candidate past the publishers' ten-second
+  connection deadline. The first queued update starts a shared four-second timer.
+  Only a successful response counts as delivery. Once all updates arrive, the
+  client clears the timer. If it expires while the peer is still `new` or
+  `connecting`, the client retries the same codec with a fresh session. A missed
+  update leaves a connected peer and the normal disconnect grace alone.
+  Transport retries gather up to three seconds before posting, as they do with
+  older servers [observed: `webrtc-stream-restart.test.tsx`, the connection timers
+  in ServeSim `WebRTCPublisher.swift` and ServeEmu `webrtc-publisher.ts`,
+  `useWebRtcStream.ts`, `sendLateIceCandidates` in
   `webrtc-negotiation.ts`, `useAndroidDevice.ts`, `useIosDevice.ts` and
   `duo/useDuoPanelStreams.ts`]. The standalone preview clients still gather
   before sending an offer. Publishers return a single SDP answer
