@@ -382,6 +382,7 @@ The packages are tightly coupled, so one corpus at the repo root covers all of t
 | Android emulator live camera: decision                     | [LLP 0030](0030-serve-emu-live-camera.decision.md) (Draft)      |
 | Emulator capture on macOS (Apple silicon)                  | [LLP 0031](0031-emulator-capture-macos.explainer.md) (Draft)    |
 | serve-sim clipboard: pasteboard API, Paste, Copy           | [LLP 0010](0010-serve-sim-clipboard.explainer.md)               |
+| serve-sim keychain: writing items inside an app            | [LLP 0033](0033-serve-sim-keychain.explainer.md)                |
 | Hub UI rules and tokens                                    | `packages/expo-device-hub/AGENTS.md`                            |
 | serve-sim commands, tests, definition of done              | `packages/serve-sim/AGENTS.md`, `packages/serve-sim/REVIEW.md`  |
 | serve-emu layout and auth                                  | `packages/serve-emu/AGENTS.md`                                  |
