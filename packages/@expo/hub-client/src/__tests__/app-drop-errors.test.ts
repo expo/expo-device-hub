@@ -32,6 +32,13 @@ describe("describeUploadError", () => {
     },
   );
 
+  test("lists only app drops for any other file on an app drop target", () => {
+    expect(describeUploadError("Notes.txt", "app", UNSUPPORTED_DROP)).toEqual({
+      title: "Cannot add Notes.txt",
+      body: "Drop a Simulator .app folder or a .tar.gz archive.",
+    });
+  });
+
   test("names a folder that is not an app", () => {
     expect(describeUploadError("Photos", "app", APP_FOLDER_GUIDANCE)).toEqual({
       title: "Photos is not a Simulator app",

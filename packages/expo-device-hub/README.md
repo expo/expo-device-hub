@@ -58,6 +58,22 @@ terminal when the dev server starts:
 › Expo Device Hub: http://localhost:8081/_expo/plugins/expo-device-hub
 ```
 
+## Install a Simulator app
+
+Drop a Simulator `.app` folder or a `.tar.gz`/`.tgz` archive onto the live iOS
+device view. Uploads run in order and show progress in the dashboard. You cannot
+cancel a queued or running drop. Use an
+archive if your browser does not support folder drops. Use an
+archive for apps with symlinks or special permissions: a folder drop cannot
+keep them. Device `.ipa` builds, `.zip` archives and Android app drops
+are not supported.
+
+All drops wait in one queue for the whole dashboard, so a drop on one device
+starts after the drops on other devices finish. You can switch devices during
+an upload: each drop still installs on the device that received it, and its
+result shows when you select that device again. An install that the Simulator
+has started finishes even if the page closes.
+
 ## CLI
 
 The Hub also runs outside of `expo start` as a standalone server — useful when you want
