@@ -21,6 +21,7 @@ import { basename, join } from "node:path";
 import type { CaptureStore } from "./store";
 import { assertNotOwnProxy, OwnProxyPortError, type CaptureUpstream } from "./upstream";
 import { isRunningOnEAS } from "../../environment";
+import { addReaper, removeReaper } from "../../process-reapers";
 import { withStateLockSync } from "../../state-lock";
 import { locateAddon } from "./assets";
 import { DEFAULT_CAPTURE_FIELDS, type CaptureField } from "./fields";
@@ -306,43 +307,6 @@ export interface MitmProxyDeps {
   fields?: readonly CaptureField[];
   onUnexpectedExit?: (reason: string) => void;
   onOversizedControlBody?: (info: OversizedControlBodyInfo) => void;
-}
-
-const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-
-const reapers = new Set<() => void>();
-let listening = false;
-
-function reapAll(): void {
-  for (const reap of reapers) {
-    try {
-      reap();
-    } catch {
-      // Continue reaping the remaining proxies.
-    }
-  }
-}
-
-function onSignal(signal: NodeJS.Signals): void {
-  // Another handler, such as the CLI's, shuts capture down gracefully so the addon can flush its
-  // queue; killing mitmdump here would lose those records. The exit reaper stays as the fallback.
-  if (process.listenerCount(signal) > 1) return;
-  reapAll();
-  process.removeListener("exit", reapAll);
-  for (const other of SIGNALS) process.removeListener(other, onSignal);
-  process.kill(process.pid, signal);
-}
-
-function addReaper(reap: () => void): void {
-  reapers.add(reap);
-  if (listening) return;
-  listening = true;
-  process.once("exit", reapAll);
-  for (const signal of SIGNALS) process.on(signal, onSignal);
-}
-
-function removeReaper(reap: () => void): void {
-  reapers.delete(reap);
 }
 
 /** Reaper registration, exposed so a test can check what a signal does. */
