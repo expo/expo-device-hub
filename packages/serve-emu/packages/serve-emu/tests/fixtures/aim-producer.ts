@@ -1,11 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { createServer, type Socket } from "node:net";
-import { subscribeAimVideo, type AimVideoSession } from "../../src/aim-video.ts";
-import { ControlInputQueue } from "../../src/control-input-queue.ts";
 import type { CreateAppDependencies } from "../../src/middleware.ts";
-import { FramedReader } from "../../src/scrcpy.ts";
-import { prepareDecodableScrcpySession } from "../../src/stream-session.ts";
+import { FramedReader, type ScrcpyControlSession } from "../../src/scrcpy.ts";
+import { startEmuSession } from "../../src/stream-session.ts";
 
 export const AIM_FIXTURE_SIZE = { width: 128, height: 96 };
 const CONFIG_FLAG = 1n << 62n;
@@ -129,23 +127,27 @@ export const startAimSessionWithoutDevice: NonNullable<
   if (options.mode !== "aim" || options.aimVideo?.serial !== options.serial) {
     throw new Error(`no AIM video socket is bound to ${options.serial}`);
   }
-  const video = await subscribeAimVideo(options.aimVideo.socketPath, options);
   const controlSocket = Object.assign(new EventEmitter(), {
     writable: true,
     destroyed: false,
     write: () => true,
   });
-  const raw = {
-    transport: "aim",
-    serial: options.serial,
-    scid: "00000001",
-    localPort: 0,
-    proc: new EventEmitter(),
-    controlSocket,
-    meta: video.meta,
-    readFrame: video.readFrame,
-    controls: new ControlInputQueue({ socket: controlSocket as never }),
-    close: async () => video.close(),
-  } as unknown as AimVideoSession;
-  return prepareDecodableScrcpySession(raw, options.signal);
+  return startEmuSession(options, {
+    waitForBoot: async () => {},
+    aim: {
+      getDeviceSize: async () => AIM_FIXTURE_SIZE,
+      startScrcpyControl: async () => ({
+        transport: "scrcpy-control",
+        serial: options.serial,
+        scid: "00000001",
+        localPort: 0,
+        proc: Object.assign(new EventEmitter(), {
+          exitCode: null,
+          signalCode: null,
+        }) as unknown as ScrcpyControlSession["proc"],
+        controlSocket: controlSocket as unknown as Socket,
+        close: async () => {},
+      }),
+    },
+  });
 };

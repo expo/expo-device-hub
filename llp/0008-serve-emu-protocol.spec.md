@@ -67,6 +67,13 @@ single byte `17` on this same socket requests fresh SPS/PPS and an IDR,
 including when Android is idle. Closing the socket releases the subscription.
 The ordinary scrcpy control socket carries gestures [observed: `src/aim-video.ts`].
 
+The compositor can continue sending video after scrcpy exits or its control
+socket fails. Serve-emu watches the control transport from the time it opens.
+A process exit or control socket error or closure cancels the subscription
+handshake or the first-decodable-frame wait and closes both transports. The same
+watcher reports unexpected control loss after startup [observed:
+`src/aim-video.ts`, `src/stream-session.ts`, and `tests/aim-control-lifecycle.test.ts`].
+
 The AIM video frame follows the unrotated panel. By default, taps and touches
 use fractions of that frame, and `serve-emu` maps them to Android's
 rotated display. Accessibility node bounds already follow the display.

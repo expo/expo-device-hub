@@ -132,7 +132,6 @@ export async function startEmuSession(
     await waitForBoot({ serial: options.serial, signal: options.signal });
     return prepareDecodableScrcpySession(
       await openAimVideo(options, options.aimVideo.socketPath, dependencies.aim),
-      options.signal,
     );
   }
   if (options.mode !== "scrcpy") {
@@ -153,13 +152,17 @@ export async function startEmuSession(
  */
 export async function prepareDecodableScrcpySession(
   raw: ScrcpySession | AimVideoSession,
-  signal: AbortSignal = NEVER_ABORTED,
+  signal?: AbortSignal,
   timeoutMs = SCRCPY_READINESS_TIMEOUT_MS,
 ): Promise<EmuSession> {
   const gate = new H264StartupGate();
   const buffered: VideoPacket[] = [];
   let bufferedBytes = 0;
-  const readiness = gate.wait(signal, timeoutMs);
+  const readinessSignal =
+    raw.transport === "aim"
+      ? AbortSignal.any([raw.startupSignal, ...(signal ? [signal] : [])])
+      : (signal ?? NEVER_ABORTED);
+  const readiness = gate.wait(readinessSignal, timeoutMs);
 
   try {
     while (!gate.ready) {
@@ -180,6 +183,9 @@ export async function prepareDecodableScrcpySession(
       if (packet.type === "frame") gate.observe(packet);
     }
     await readiness;
+    // The gate can settle before it sees a terminal control failure. The watcher
+    // stays attached while the adapted AIM session takes over its notifications.
+    if (raw.transport === "aim") readinessSignal.throwIfAborted();
     return adaptScrcpySession(raw, undefined, buffered);
   } catch (error) {
     const cause = error instanceof Error ? error : new Error(String(error));
@@ -225,8 +231,13 @@ export function adaptScrcpySession(
       code: "control-socket-error",
     });
   };
-  raw.proc.on("exit", onExit);
-  raw.controlSocket.on("error", onControlError);
+  let stopWatchingControl: (() => void) | undefined;
+  if (raw.transport === "aim") {
+    stopWatchingControl = raw.onControlFailure(emitFatal);
+  } else {
+    raw.proc.on("exit", onExit);
+    raw.controlSocket.on("error", onControlError);
+  }
 
   return {
     mode: raw.transport,
@@ -247,9 +258,15 @@ export function adaptScrcpySession(
     close() {
       if (closeTask) return closeTask;
       closed = true;
-      raw.proc.off("exit", onExit);
-      raw.controlSocket.off("error", onControlError);
-      controls.close(new Error("stream session closed"));
+      if (stopWatchingControl) {
+        stopWatchingControl();
+      } else {
+        raw.proc.off("exit", onExit);
+        raw.controlSocket.off("error", onControlError);
+      }
+      if (raw.transport !== "aim" || controls !== raw.controls) {
+        controls.close(new Error("stream session closed"));
+      }
       buffered.length = 0;
       listeners.clear();
       closeTask = Promise.resolve(raw.close());
