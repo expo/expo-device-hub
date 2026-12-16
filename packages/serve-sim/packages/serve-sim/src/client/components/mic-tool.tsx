@@ -223,15 +223,28 @@ export function MicTool({ udid }: { udid: string }) {
   const micAction = useCallback(
     (id: number, action: string, params: Record<string, string | boolean | undefined> = {}) =>
       queueMicCommand(udid, async () => {
-        const operation = operationRef.current;
-        if (action !== "mic.disable" && operation?.id !== id) {
-          throw new Error("The microphone operation ended before this command.");
-        }
-        // From here the helper can have the action, so a file no longer takes its place.
-        if (operation?.id === id) operation.sent = true;
+        const current = () => {
+          const operation = operationRef.current;
+          if (action !== "mic.disable" && operation?.id !== id) {
+            throw new Error("The microphone operation ended before this command.");
+          }
+          return operation;
+        };
+        current();
+        // The check runs again in the task that sends the command: while the page waits for the
+        // socket, a dropped file can still end the operation.
+        const goOut = () => {
+          const operation = current();
+          // From here the helper can have the action, so a file no longer takes its place.
+          if (operation?.id === id) operation.sent = true;
+        };
         const limit = AbortSignal.timeout(MIC_COMMAND_TIMEOUT_MS);
         try {
-          return await runHostAction(action, { ...params, udid }, { signal: limit });
+          return await runHostAction(
+            action,
+            { ...params, udid },
+            { signal: limit, beforeSend: goOut },
+          );
         } catch (error) {
           if (!limit.aborted) throw error;
           // This can end the capture of this tab, and with it the operation of this panel.
