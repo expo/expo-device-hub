@@ -77,6 +77,9 @@ test.each([
       );
       const initial = read("server", first);
       if (resident) {
+        expect(commands().filter((args) => args[0] === "open-host")).toEqual([
+          ["open-host", first],
+        ]);
         expect(read("launch", first).capabilities.egressGuard.resident).toMatchObject({
           boot: { pid: 1234, startedAt: "1720000000:42" },
           warmupPolicy: "passthrough",
@@ -131,6 +134,9 @@ test.each([
       if (resident) {
         expect(config).toBe(selectedConfig!);
         expect(commands().filter((args) => args[0] === "boot")).toEqual([["boot", first]]);
+        expect(commands().filter((args) => args[0] === "open-host")).toEqual([
+          ["open-host", first],
+        ]);
       } else if (selected === extra) {
         expect(config).toBe(selectedConfig!);
         expect(mutations(selected)).toHaveLength(selectedMutations);

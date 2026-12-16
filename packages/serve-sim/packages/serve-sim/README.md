@@ -452,10 +452,10 @@ their warmup drains, using the same internal device lifecycle as the UI; the ses
 waits for them. A failed claim is consumed and requires stopping that server
 before a cold start.
 
-If a single-device orphan boots a stopped Simulator for warmup, it loads the
-egress guard in pass-through. An enrolled orphan can only adopt that same device.
-Use a cold start for a different device. If the package lacks the guard files,
-warmup uses the ordinary boot path.
+Without an egress flag, a single-device orphan booting a stopped iOS Simulator
+loads the guard in pass-through. An enrolled orphan can only adopt that same device.
+Use a cold start for a different device. Other runtimes and packages without the
+guard files use the ordinary boot path.
 
 ## Control egress for one Simulator
 
