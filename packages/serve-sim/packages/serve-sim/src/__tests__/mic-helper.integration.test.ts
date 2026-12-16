@@ -2004,11 +2004,19 @@ describeIf("SimMicHelper integration", () => {
       // About 0.75 s of the 1.5 s file is left. A helper that rewinds at the early end never
       // stops.
       expect(await waitFor(() => readHeader(handle.buffer).active === 0, 3000)).toBe(true);
+      const stopped = readHeader(handle.buffer).writeFrame;
       const status = await sendHelperCommand(SOCKET_PATH, { action: "status" });
       expect(status.playbackState).toBe("ended");
       expect(status.playbackError).toContain("cut-half.flac");
-      expect(status.playbackError).toContain("ends before its stated length");
+      // The decoder decides how a cut file fails. On macOS 27 it reports eofErr early, and the
+      // helper names the cut. On macOS 26.5 (the CI unit job) it fails the read with OSStatus -1,
+      // and the helper reports a decode error. Both stop the file.
+      expect(status.playbackError).toMatch(
+        /ends before its stated length|could not decode audio file cut-half\.flac/,
+      );
       expect(status.playbackError).not.toContain(tempDir);
+      await sleep(150);
+      expect(readHeader(handle.buffer).writeFrame).toBe(stopped);
     } finally {
       await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "silence" });
       await closeShm(handle);
