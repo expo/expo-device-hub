@@ -20,6 +20,11 @@ export type AimVideoSession = Omit<ScrcpyControlSession, "transport"> &
     controls: ControlInputQueue;
   };
 
+export type AimVideoDependencies = {
+  getDeviceSize?: typeof getDeviceSize;
+  startScrcpyControl?: typeof startScrcpyControl;
+};
+
 // @ref LLP 0008#aim-compositor-video — the subscription selects capture settings before v4 video
 export async function subscribeAimVideo(socketPath: string, options: StartOpts) {
   const video = new Socket();
@@ -67,9 +72,10 @@ export async function subscribeAimVideo(socketPath: string, options: StartOpts) 
 export async function openAimVideo(
   options: StartOpts,
   socketPath: string,
+  dependencies: AimVideoDependencies = {},
 ): Promise<AimVideoSession> {
-  const panel = await getDeviceSize(options.serial);
-  const control = await startScrcpyControl(options);
+  const panel = await (dependencies.getDeviceSize ?? getDeviceSize)(options.serial);
+  const control = await (dependencies.startScrcpyControl ?? startScrcpyControl)(options);
   try {
     const video = await subscribeAimVideo(socketPath, options);
     const controls = createScrcpyDisplayControls(control, {

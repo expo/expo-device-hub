@@ -1,5 +1,5 @@
 import type { DisplayRotation } from "./adb.ts";
-import { openAimVideo, type AimVideoSession } from "./aim-video.ts";
+import { openAimVideo, type AimVideoDependencies, type AimVideoSession } from "./aim-video.ts";
 import { ControlInputQueue } from "./control-input-queue.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import type { GrpcRecordingOutput } from "./grpc-recording-encoder.ts";
@@ -106,7 +106,7 @@ export type StartEmuSessionOptions = StartOpts & {
 
 export async function startEmuSession(
   options: StartEmuSessionOptions,
-  dependencies: { waitForBoot?: typeof waitForDeviceBoot } = {},
+  dependencies: { waitForBoot?: typeof waitForDeviceBoot; aim?: AimVideoDependencies } = {},
 ): Promise<EmuSession> {
   const waitForBoot = dependencies.waitForBoot ?? waitForDeviceBoot;
   // @ref LLP 0031#integration — only the middleware passes the socket; it closes a session before its replacement
@@ -131,7 +131,7 @@ export async function startEmuSession(
     }
     await waitForBoot({ serial: options.serial, signal: options.signal });
     return prepareDecodableScrcpySession(
-      await openAimVideo(options, options.aimVideo.socketPath),
+      await openAimVideo(options, options.aimVideo.socketPath, dependencies.aim),
       options.signal,
     );
   }
