@@ -205,6 +205,10 @@ class FakeWebRtcPublisher {
     return { type: "answer", sdp: "v=0\r\n" };
   }
 
+  addIceCandidate(sessionId: string): boolean {
+    return this.sessionId === sessionId;
+  }
+
   closeSession(): void {
     this.activePeerCount = 0;
     this.sessionId = null;
@@ -461,6 +465,32 @@ async function pushFrame(
 }
 
 describe("server recovery watchdog", () => {
+  test("ICE updates require the answered session on the same device", async () => {
+    const harness = await createHarness({ webRtcPublisher: new FakeWebRtcPublisher() });
+    const sessionId = crypto.randomUUID();
+    const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+    const ice = (device = "A", line = candidate) =>
+      harness.post(`/webrtc/ice?device=${device}`, { sessionId, candidate: line });
+    try {
+      expect((await ice()).status).toBe(404);
+      expect(harness.webRtcPublisherCreateCalls).toBe(0);
+      const offer = await harness.post("/webrtc/offer", {
+        type: "offer",
+        sdp: "v=0\r\n",
+        sessionId,
+      });
+      expect(offer.status).toBe(200);
+      expect((await ice("B")).status).toBe(409);
+      expect((await ice("A", candidate + "\r\na=inactive")).status).toBe(400);
+      expect((await ice("A", candidate.repeat(60))).status).toBe(400);
+      expect((await ice()).status).toBe(204);
+      await harness.post("/webrtc/close", { sessionId });
+      expect((await ice()).status).toBe(404);
+    } finally {
+      await harness.started.stop();
+    }
+  });
+
   test("a close racing lazy publisher startup cancels the pending viewer", async () => {
     const publisher = new FakeWebRtcPublisher();
     const publisherGate = deferred<void>();

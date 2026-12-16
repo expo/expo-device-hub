@@ -314,6 +314,11 @@ export class WebRtcPublisher {
     }
   }
 
+  addIceCandidate(sessionId: string, candidate: string): boolean {
+    if (this.pendingSessionId === sessionId) return false;
+    return this.peers.get(sessionId)?.addIceCandidate(candidate) ?? false;
+  }
+
   closeSession(sessionId: string): void {
     this.rememberCancelledSession(sessionId);
     this.peers.get(sessionId)?.close();
@@ -393,6 +398,7 @@ class WebRtcPeer {
   private readonly createdMs = performance.now();
   private lastRtpTicks = 0;
   private selectedMid: string | null = null;
+  private remoteCandidateCount = 0;
   private connectionTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -480,6 +486,17 @@ class WebRtcPeer {
       type: finalDescription.type,
       sdp: injectVideoSsrc(finalDescription.sdp, mid, ssrc),
     };
+  }
+
+  addIceCandidate(candidate: string): boolean {
+    if (this.closed || this.selectedMid === null || this.remoteCandidateCount >= 64) return false;
+    this.remoteCandidateCount++;
+    try {
+      this.pc.addRemoteCandidate(candidate, this.selectedMid);
+      return true;
+    } catch {
+      throw new WebRtcSignalingError("Invalid ICE candidate", 400, "invalid_candidate");
+    }
   }
 
   private attachTrack(track: Track): void {

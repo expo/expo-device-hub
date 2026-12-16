@@ -147,6 +147,7 @@ import {
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
+  parseWebRtcIceCandidate,
   parseWebRtcOffer,
 } from "./webrtc-signaling.ts";
 import {
@@ -297,6 +298,7 @@ type WebRtcPublisherLike = Pick<
   WebRtcPublisher,
   | "activePeerCount"
   | "handleOffer"
+  | "addIceCandidate"
   | "closeSession"
   | "sendFrame"
   | "resetVideoSource"
@@ -1875,6 +1877,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
             status: requestContext.status,
             clients: requestContext.clients.size,
             stream: streamSettings,
+            webRtcTrickleIce: true,
             viewerTransports: viewerTransportsFor(
               streamSettings,
               requestContext.stream.meta.codecId,
@@ -2001,7 +2004,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
       }
 
-      if (url.pathname === "/webrtc/offer") {
+      if (url.pathname === "/webrtc/offer" || url.pathname === "/webrtc/ice") {
         if (req.method !== "POST") {
           return new Response("method not allowed", { status: 405 });
         }
@@ -2013,6 +2016,15 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           );
         }
         try {
+          if (url.pathname === "/webrtc/ice") {
+            if (!isJsonRequest(req)) return new Response(null, { status: 415 });
+            const { sessionId, candidate } = parseWebRtcIceCandidate(
+              await readJsonLimited(req, 4 * 1024, requestContext.signal),
+            );
+            sessions.assertCurrent(requestContext);
+            const accepted = publishers.get(requestContext)?.addIceCandidate(sessionId, candidate);
+            return new Response(null, { status: accepted ? 204 : 404 });
+          }
           const offer = parseWebRtcOffer(
             await readJsonLimited(req, MAX_WEBRTC_SIGNALING_BODY_BYTES, requestContext.signal),
           );
