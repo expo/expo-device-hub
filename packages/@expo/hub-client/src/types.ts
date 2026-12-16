@@ -1257,10 +1257,9 @@ export interface DeviceClient {
   setAppearance: (mode: DeviceAppearance) => void;
 
   /**
-   * Whether Simulator currently treats the Mac keyboard as connected to the
-   * guest. iOS only; null while the helper is unavailable or on Android. The
-   * Hub preserves the selected mode on desktop admission; touch admission
-   * disconnects it so the on-screen keyboard can show.
+   * Whether a hardware keyboard is connected to the guest, or null while
+   * unknown. Android reports this alongside the on-screen keyboard setting.
+   * iOS disconnects the hardware keyboard when it admits the input socket.
    */
   hardwareKeyboardConnected: boolean | null;
   /**

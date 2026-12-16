@@ -41,7 +41,10 @@ const ANDROID_RESPONSES: Record<string, object> = {
   "/api/reduce-motion": { ok: true, reduceMotion: { enabled: false } },
   "/api/font-weight": { ok: true, fontWeight: { enabled: false } },
   "/api/high-text-contrast": { ok: true, highTextContrast: { enabled: false } },
-  "/api/software-keyboard": { ok: true, softwareKeyboard: { enabled: true } },
+  "/api/software-keyboard": {
+    ok: true,
+    softwareKeyboard: { enabled: true, hardwareKeyboard: false },
+  },
 };
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
@@ -195,10 +198,6 @@ function settingsServer() {
       if (url.pathname === "/android/api") return Response.json({ screenRecording: null });
       const settingPath = url.pathname.replace(/^\/android/, "");
       if (ANDROID_RESPONSES[settingPath]) {
-        // The bootstrap keyboard write is separate from the eight settings reads.
-        if (settingPath === "/api/software-keyboard" && request.method === "POST") {
-          return Response.json(ANDROID_RESPONSES[settingPath]);
-        }
         request.signal.addEventListener("abort", () => state.aborted++, { once: true });
         return new Promise<Response>((resolve) =>
           register({
@@ -584,6 +583,29 @@ for (const platform of ["ios", "android"] as const) {
     await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
   });
 }
+
+test("Android: one keyboard read supplies both settings on startup and on refresh", async () => {
+  const server = settingsServer();
+  const mounted = await mountClient("android", server.baseUrl("android"));
+  const keyboardReads = () => server.reads.filter((read) => read.path === "/api/software-keyboard");
+  await waitFor(() => server.hasAllReads("android"));
+  await act(async () => keyboardReads()[0]!.reply("ready"));
+  await waitFor(() => mounted.client().hardwareKeyboardConnected === false);
+  expect(mounted.client().deviceSettingsStatus).toBe("loading");
+
+  server.state.mode = "ready";
+  await act(async () => server.reply("DEVICE-1", "ready"));
+  await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+  await server.settleReads();
+  expect(keyboardReads()).toHaveLength(1);
+  expect(mounted.client().deviceSettings?.["onscreen-keyboard"]).toBe("on");
+  expect(mounted.client().hardwareKeyboardConnected).toBe(false);
+
+  await advanceTime(5000);
+  await waitFor(() => keyboardReads().length > 1);
+  await server.settleReads();
+  expect(keyboardReads()).toHaveLength(2);
+});
 
 test("Android: supported controls remain usable when other endpoints fail", async () => {
   const server = settingsServer();

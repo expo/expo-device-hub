@@ -47,6 +47,7 @@ import {
   androidDeviceSettingPathFor,
   androidDeviceSettingRequest,
   androidDisplayWidthDpFromPayload,
+  androidHardwareKeyboardFromPayload,
   createAndroidDeviceSettingVersions,
   parseAndroidDeviceSetting,
 } from "./android-device-settings";
@@ -2139,6 +2140,8 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     };
 
     const read = async (readRevision: number) => {
+      const isCurrent = () =>
+        !cancelled && deviceScopeRef.current === scope && readRevision === revision;
       const nextControllers: AbortController[] = [];
       controllers = nextControllers;
       const results = await Promise.all(
@@ -2168,6 +2171,12 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
             ) {
               return { key, version, pendingAtStart, handled: false as const };
             }
+            // Report hardware presence as soon as the keyboard replies, even if another
+            // setting stalls. It is independent of writes to the on-screen preference.
+            if (key === "onscreen-keyboard" && isCurrent()) {
+              const connected = androidHardwareKeyboardFromPayload(payload);
+              if (connected !== null) setHardwareKeyboardConnected(connected);
+            }
             return {
               key,
               version,
@@ -2181,7 +2190,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
           }
         }),
       );
-      if (cancelled || deviceScopeRef.current !== scope || readRevision !== revision) return;
+      if (!isCurrent()) return;
       if (!results.some((result) => result.handled)) {
         settleRead("error");
         return;
@@ -2259,21 +2268,6 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     };
     pageDocument?.addEventListener("visibilitychange", onVisibilityChange);
     void poll();
-    // Read once: an emulator's hardware keyboard does not come and go, and the
-    // settings poll already spawns one adb read per key every few seconds.
-    void sessionFetch(deviceApiUrl(baseUrl, "/api/software-keyboard", targetDevice), {
-      cache: "no-store",
-    })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((payload: unknown) => {
-        if (cancelled || deviceScopeRef.current !== deviceScope) return;
-        const status = (payload as { softwareKeyboard?: { hardwareKeyboard?: unknown } } | null)
-          ?.softwareKeyboard;
-        if (typeof status?.hardwareKeyboard === "boolean") {
-          setHardwareKeyboardConnected(status.hardwareKeyboard);
-        }
-      })
-      .catch(() => {});
     return () => {
       cancelled = true;
       clearTimer();
