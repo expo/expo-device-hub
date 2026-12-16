@@ -15,6 +15,7 @@ type StreamSettingsPatchBuilder = (
 
 interface UseStreamSettingsResourceOptions {
   url: string | null;
+  enabled?: boolean;
   initialSettings: DeviceStreamEncoderSettings | null;
   parse: StreamSettingsParser;
   toPatch: StreamSettingsPatchBuilder;
@@ -25,6 +26,7 @@ interface UseStreamSettingsResourceOptions {
 /** Shared GET/PATCH state machine for serve-sim and serve-emu encoder settings. */
 export function useStreamSettingsResource({
   url,
+  enabled = true,
   initialSettings,
   parse,
   toPatch,
@@ -39,13 +41,6 @@ export function useStreamSettingsResource({
   const pendingRef = useRef(false);
   const readControllerRef = useRef<AbortController | null>(null);
   const writeControllerRef = useRef<AbortController | null>(null);
-  const abortRequests = useCallback(() => {
-    ++requestRef.current;
-    readControllerRef.current?.abort();
-    readControllerRef.current = null;
-    writeControllerRef.current?.abort();
-    writeControllerRef.current = null;
-  }, []);
 
   const requestStreamSettings = useCallback(
     async (clearPendingWhenDone: boolean) => {
@@ -81,25 +76,33 @@ export function useStreamSettingsResource({
   );
 
   useEffect(() => {
-    abortRequests();
     settingsRef.current = initialSettings;
     setStreamSettings(initialSettings);
-    if (!url) {
-      pendingRef.current = false;
-      setPending(null);
-      return;
-    }
+    return () => {
+      writeControllerRef.current?.abort();
+      writeControllerRef.current = null;
+    };
+  }, [url, fetchImpl, initialSettings]);
 
-    pendingRef.current = true;
-    setPending("read");
-    void requestStreamSettings(true);
-    return abortRequests;
-  }, [abortRequests, initialSettings, requestStreamSettings, url]);
+  useEffect(() => {
+    // A PATCH can replace the encoder. Keep its result for the transport even
+    // if the inspector closes, and let its reply supply the current settings.
+    if (!writeControllerRef.current) {
+      pendingRef.current = enabled && !!url;
+      setPending(pendingRef.current ? "read" : null);
+      if (pendingRef.current) void requestStreamSettings(true);
+    }
+    return () => {
+      readControllerRef.current?.abort();
+      readControllerRef.current = null;
+    };
+  }, [enabled, initialSettings, requestStreamSettings, url]);
 
   const updateStreamSettings = useCallback(
     (patch: Partial<DeviceStreamEncoderSettings>) => {
       const requestPatch = toPatch(patch);
-      if (!url || !requestPatch || pendingRef.current || writeControllerRef.current) return;
+      if (!enabled || !url || !requestPatch || pendingRef.current || writeControllerRef.current)
+        return;
       const previous = settingsRef.current ?? DEFAULT_DEVICE_STREAM_SETTINGS;
       const optimistic = parse({ ...previous, ...requestPatch }, previous);
       if (!optimistic) return;
@@ -145,15 +148,15 @@ export function useStreamSettingsResource({
           }
         });
     },
-    [fetchImpl, parse, toPatch, url],
+    [enabled, fetchImpl, parse, toPatch, url],
   );
 
   const refreshStreamSettings = useCallback(() => {
-    void requestStreamSettings(false);
-  }, [requestStreamSettings]);
+    if (enabled) void requestStreamSettings(false);
+  }, [enabled, requestStreamSettings]);
 
   return {
-    streamSettings,
+    streamSettings: enabled ? streamSettings : null,
     streamSettingsPending: pending !== null,
     streamSettingsWriting: pending === "write",
     updateStreamSettings,

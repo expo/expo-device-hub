@@ -363,8 +363,19 @@ async function androidHarness({
     return Response.json({}, { status: 404 });
   });
   let client!: ReturnType<typeof useAndroidDeviceClient>;
-  function Harness({ device = "emulator-test" }: { device?: string }) {
-    client = useAndroidDeviceClient({ baseUrl: "https://hub.test", device, streamMode: "webrtc" });
+  function Harness({
+    device = "emulator-test",
+    screenOnly = false,
+  }: {
+    device?: string;
+    screenOnly?: boolean;
+  }) {
+    client = useAndroidDeviceClient({
+      baseUrl: "https://hub.test",
+      device,
+      streamMode: "webrtc",
+      screenOnly,
+    });
     return null;
   }
   await act(async () => {
@@ -399,6 +410,9 @@ async function androidHarness({
     },
     changeDevice: async () => {
       await act(async () => renderer!.update(<Harness device="another-emulator" />));
+    },
+    setScreenOnly: async (screenOnly: boolean) => {
+      await act(async () => renderer!.update(<Harness screenOnly={screenOnly} />));
     },
     stallPlayback: async (samples = PLAYBACK_STALL_POLLS + 1) => {
       for (let sample = 0; sample < samples; sample++) {
@@ -593,6 +607,32 @@ test("attaching and remounting the Android video keeps one control socket and us
   expect(hub.captures).toEqual([remounted]);
   expect(hub.client.status).toBe("reconnecting");
 });
+
+for (const reopen of [false, true]) {
+  test(`Android finishes the resolution change with the inspector ${reopen ? "reopened" : "closed"}`, async () => {
+    const hub = await androidHarness();
+    const original = Peer.instances[0]!;
+    await act(async () => hub.client.updateStreamSettings({ maxDimension: 720 }));
+    await hub.setScreenOnly(true);
+    expect(hub.client.capabilities.streamSettings).toBe(false);
+    if (reopen) await hub.setScreenOnly(false);
+    await act(async () => hub.client.updateStreamSettings({ maxDimension: 480 }));
+    expect(hub.writes).toHaveLength(1);
+    expect(original.closeCount).toBe(0);
+    await hub.finishWrite({ maxDimension: 720 });
+    expect(original.closeCount).toBe(1);
+    expect(Peer.instances).toHaveLength(2);
+    expect(hub.client.status).toBe("reconnecting");
+    await hub.paintReplacement();
+    expect(hub.client.status).toBe("streaming");
+    expect(hub.client.streamSettingsPending).toBe(false);
+    if (reopen) expect(hub.client.streamSettings?.maxDimension).toBe(720);
+    else {
+      await act(async () => hub.client.updateStreamSettings({ maxDimension: 480 }));
+      expect(hub.writes).toHaveLength(1);
+    }
+  });
+}
 
 test("Android settings wait for fresh video, preserve the poster past grace, and still time out", async () => {
   const hub = await androidHarness();

@@ -749,7 +749,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   });
 
   const streamSettingsUrl =
-    inspectorActive && baseUrl ? deviceApiUrl(baseUrl, "/api/stream-settings", targetDevice) : null;
+    active && baseUrl ? deviceApiUrl(baseUrl, "/api/stream-settings", targetDevice) : null;
   // @ref LLP 0012#playback-watchdog — the capture source determines whether silence is a stall
   const streamSourceUrl =
     active && baseUrl ? deviceApiUrl(baseUrl, "/api/stream-mode", targetDevice) : null;
@@ -761,6 +761,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     refreshStreamSettings,
   } = useStreamSettingsResource({
     url: streamSettingsUrl,
+    enabled: inspectorActive,
     initialSettings: null,
     parse: parseAndroidStreamSettings,
     toPatch: androidStreamSettingsPatch,

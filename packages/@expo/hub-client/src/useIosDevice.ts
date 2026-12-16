@@ -2937,7 +2937,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   }, [execWsUrl, execToken, inspectorDevice, controlSocket, requestHostUi, resetRead, settleRead]);
 
   // ── Runtime encoder settings (serve-sim helper GET/PATCH endpoint) ──
-  const streamSettingsUrl = inspectorConfig?.streamSettingsUrl ?? null;
+  const streamSettingsUrl = config?.streamSettingsUrl ?? null;
   const initialStreamSettings = config?.initialStreamSettings;
   const normalizedInitialStreamSettings = useMemo(
     () => (streamSettingsUrl ? normalizeDeviceStreamSettings(initialStreamSettings) : null),
@@ -2946,6 +2946,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const { streamSettings, streamSettingsPending, updateStreamSettings } = useStreamSettingsResource(
     {
       url: streamSettingsUrl,
+      enabled: !screenOnly,
       initialSettings: normalizedInitialStreamSettings,
       parse: parseIosStreamSettings,
       toPatch: iosStreamSettingsPatch,
@@ -3056,7 +3057,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const activityAvailable = !!metricsPath;
   const eventsAvailable = !!eventsPath;
   const accessibilityAvailable = accessibilityLoader !== null;
-  const streamSettingsAvailable = !!streamSettingsUrl;
+  const streamSettingsAvailable = !screenOnly && !!streamSettingsUrl;
   const clipboardPaste = config?.inputPaste ?? false;
   const clipboardCopy = config?.inputCopy ?? false;
   const capabilities = useMemo<DeviceCapabilities>(

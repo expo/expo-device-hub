@@ -77,10 +77,11 @@ Both adapters stop reading the device list, foreground app, activity metrics,
 device settings and encoder settings. Camera, location and app permissions are
 unavailable. Activity and settings report `idle`. Turning the option off starts
 fresh reads. Replies to old settings reads cannot populate the new state.
-On Android the initial encoder read keeps the screen live. Only a write or
-stream switch can signal a pending change to the transport [observed:
-`__tests__/device-settings-read-status.test.tsx`, `useStreamSettingsResource.ts`,
-`useAndroidDevice.ts` and `__tests__/screen-only.test.tsx`].
+Closing the inspector cancels encoder reads and lets a pending write finish for
+the same device. A successful Android encoder change still restarts WebRTC and
+waits for fresh video. Reading the settings leaves the peer alone [observed:
+`useStreamSettingsResource.ts`, `useAndroidDevice.ts`,
+`__tests__/webrtc-stream-restart.test.tsx` and `__tests__/screen-only.test.tsx`].
 
 iOS keeps the config subscription on the shared control channel so a replacement
 helper can still take over. Input admission still sends the keyboard setup frame.
