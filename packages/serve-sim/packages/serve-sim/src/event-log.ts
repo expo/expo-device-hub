@@ -377,7 +377,7 @@ export function eventLogEventForHidMessage(
 export function eventLogEventForAction(
   action: string,
   params: Record<string, unknown> | undefined,
-  result?: { exitCode?: number },
+  result?: { exitCode?: number; metadata?: { opened?: boolean } },
 ): EventLogDraft | null {
   const status = statusFromExitCode(result?.exitCode);
   const details = commandResultDetails(result);
@@ -413,14 +413,15 @@ export function eventLogEventForAction(
         details,
       };
     case "app.install":
+      // With `launch`, the status covers the install and the launch together.
       return {
         device,
         source: "exec",
         kind: "app",
         action: "install",
         status,
-        summary: "Install app",
-        details,
+        summary: params?.launch === true ? "Install and open app" : "Install app",
+        details: result?.metadata?.opened === true ? { ...details, opened: true } : details,
       };
     case "media.add":
       return {

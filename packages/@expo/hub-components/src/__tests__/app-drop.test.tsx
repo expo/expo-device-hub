@@ -25,12 +25,21 @@ function notices(renderer: ReactTestRenderer) {
     }));
 }
 
+// An install only, or an older Simulator server that installs without opening the app.
+const NOT_OPENED = { opened: false };
+
 test("queues valid apps and rejects invalid folders before the active install finishes", async () => {
   let finish!: () => void;
   const pending = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  const backend = { installFolder: mock(async () => pending), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => {
+      await pending;
+      return NOT_OPENED;
+    }),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
@@ -77,14 +86,15 @@ test("keeps queued installs and their notices with the device that received the 
     finish = resolve;
   });
   const firstBackend = {
-    installFolder: mock(async () => {}),
+    installFolder: mock(async () => NOT_OPENED),
     installFile: mock(async (file: File) => {
       if (file.name === "First.tgz") await pending;
+      return NOT_OPENED;
     }),
   };
   const secondBackend = {
-    installFolder: mock(async () => {}),
-    installFile: mock(async (_file: File) => {}),
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async (_file: File) => NOT_OPENED),
   };
   let renderer!: ReactTestRenderer;
   function Harness({ deviceId, backend }: { deviceId: string; backend: typeof firstBackend }) {
@@ -140,8 +150,8 @@ test("keeps queued installs and their notices with the device that received the 
 
 test("accepts archives and gives folder guidance without the directory entry API", async () => {
   const backend = {
-    installFolder: mock(async () => {}),
-    installFile: mock(async (_file: File) => {}),
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async (_file: File) => NOT_OPENED),
   };
   let renderer!: ReactTestRenderer;
   function Harness() {
@@ -185,7 +195,10 @@ test("queues an install on an insecure origin, where crypto.randomUUID is undefi
     configurable: true,
     value: { getRandomValues: real.getRandomValues.bind(real), subtle: real.subtle },
   });
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
@@ -214,8 +227,44 @@ test("queues an install on an insecure origin, where crypto.randomUUID is undefi
   }
 });
 
+test.each([
+  [{ opened: true }, "Installed and opened Opened.tgz"],
+  // An older Simulator server installs without opening the app.
+  [NOT_OPENED, "Installed Opened.tgz"],
+])("reports whether the dropped app opened: %p", async (result, text) => {
+  const backend = {
+    installFolder: mock(async () => result),
+    installFile: mock(async (_file: File) => result),
+  };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: { files: [new File([], "Opened.tgz")], items: [{ kind: "file" }] },
+      } as unknown as DragEvent);
+    });
+    const html = JSON.stringify(renderer.toJSON());
+    expect(html).toContain(text);
+    if (!result.opened) expect(html).not.toContain("opened");
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test("dismisses a notice through the shared button with an accessible name", async () => {
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
@@ -246,7 +295,10 @@ test("dismisses a notice through the shared button with an accessible name", asy
 });
 
 test("names device builds and .zip archives before any upload", async () => {
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
@@ -284,7 +336,7 @@ test("names device builds and .zip archives before any upload", async () => {
 
 test("shows the shared install error text for host failures", async () => {
   const backend = {
-    installFolder: mock(async () => {}),
+    installFolder: mock(async () => NOT_OPENED),
     installFile: mock(async (file: File) => {
       // The host rejects an archive without a gzip header with the format text.
       if (file.name === "Damaged.tgz") throw new Error(`${UNSUPPORTED_INSTALL_FORMAT}\n`);
@@ -333,9 +385,51 @@ test("shows the shared install error text for host failures", async () => {
   }
 });
 
+test("names an installed app that did not open without the raw host output", async () => {
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async (_file: File) => {
+      throw new Error(
+        "The app was installed but did not open.\nAn error was encountered processing the command (code=4)",
+      );
+    }),
+  };
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const drop = useAppDrop(backend, "device-a");
+    return createElement("section", drop.props, drop.notice);
+  }
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    await act(async () => {
+      renderer.root.findByType("section").props.onDrop({
+        preventDefault() {},
+        stopPropagation() {},
+        dataTransfer: { files: [new File([], "Closed.tgz")], items: [{ kind: "file" }] },
+      } as unknown as DragEvent);
+    });
+    const content = JSON.stringify(renderer.toJSON());
+    expect(content).toContain("Installed Closed.tgz");
+    expect(content).toContain("The app did not open. Open it from the Home Screen.");
+    // The title names the app, the body says what to do, and the cause stays in the details.
+    expect(notices(renderer)).toEqual([
+      {
+        title: "Installed Closed.tgz",
+        body: "The app did not open. Open it from the Home Screen.",
+        details: "An error was encountered processing the command (code=4)",
+      },
+    ]);
+    expect(content).not.toContain("The app was installed but did not open.");
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test("says an install may still finish when the connection closes after the install starts", async () => {
   const backend = {
-    installFolder: mock(async () => {}),
+    installFolder: mock(async () => NOT_OPENED),
     installFile: mock(async (file: File, progress: (value: number | null) => void) => {
       // The connection closes during the upload, before the install request.
       if (file.name === "Upload.tgz") throw new Error("exec-ws timeout");
@@ -384,7 +478,10 @@ test("says an install may still finish when the connection closes after the inst
 });
 
 test("names each rejected input with the serve-sim preview's text", async () => {
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");
@@ -426,7 +523,7 @@ test("names each rejected input with the serve-sim preview's text", async () => 
 test("maps every lost-connection message to one sentence for the install phase", async () => {
   const messages = ["exec-ws closed", "exec-ws timeout", "exec-ws error"];
   const backend = {
-    installFolder: mock(async () => {}),
+    installFolder: mock(async () => NOT_OPENED),
     installFile: mock(async (file: File, progress: (value: number | null) => void) => {
       const [phase, index] = file.name.split("-");
       if (phase === "install") progress(null);
@@ -482,7 +579,10 @@ test("cancels a file drop outside the panel, so the page does not open the file"
     browser.document.body.dispatchEvent(event);
     return { prevented: event.defaultPrevented, dropEffect: dataTransfer.dropEffect };
   };
-  const backend = { installFolder: mock(async () => {}), installFile: mock(async () => {}) };
+  const backend = {
+    installFolder: mock(async () => NOT_OPENED),
+    installFile: mock(async () => NOT_OPENED),
+  };
   let renderer!: ReactTestRenderer;
   function Harness() {
     const drop = useAppDrop(backend, "device-a");

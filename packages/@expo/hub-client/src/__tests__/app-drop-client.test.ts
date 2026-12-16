@@ -2,6 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { createAppInstallBackend } from "../app-drop/client";
 import { APP_FOLDER_GUIDANCE, type AppFolderEntry } from "../app-drop/folder";
 import { UNSUPPORTED_INSTALL_FORMAT } from "../app-drop/format";
+import type { DeviceClient } from "../types";
 import { createGlobalStubs } from "./test-globals";
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
@@ -10,7 +11,9 @@ afterEach(restoreGlobals);
 type Frame = { id?: number; token?: string; action?: string; params?: Record<string, unknown> };
 
 /** A serve-sim exec-ws that answers every frame on its own. */
-function fakeHost(installReply = { stdout: "", stderr: "", exitCode: 0 }) {
+function fakeHost(
+  installReply: object = { stdout: "", stderr: "", exitCode: 0, metadata: { opened: true } },
+) {
   const sockets: Array<{
     url: string;
     protocols?: string | string[];
@@ -124,6 +127,43 @@ test("installs on an insecure origin, where crypto.randomUUID is undefined", asy
   await wait(20);
 });
 
+test("asks the host to open an installed archive and reports that it opened", async () => {
+  const { sockets } = fakeHost();
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  expect(await backend.installFile(new File(["archive"], "App.tgz"), () => {})).toEqual({
+    opened: true,
+  });
+  const install = sockets[0]!.frames.find((frame) => frame.action === "app.install")!;
+  expect(install.params).toMatchObject({ udid: "U", launch: true });
+  await wait(30);
+});
+
+test("reports an app as not opened when the host does not say it opened", async () => {
+  // A host without the `launch` option strips it, installs only, and replies exit 0.
+  fakeHost({ stdout: "", stderr: "", exitCode: 0 });
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  expect(await backend.installFile(new File(["archive"], "App.tgz"), () => {})).toEqual({
+    opened: false,
+  });
+  await wait(30);
+});
+
+test("installs without opening the app when launch is false", async () => {
+  const { sockets } = fakeHost({ stdout: "", stderr: "", exitCode: 0 });
+  const client: Pick<DeviceClient, "appInstall"> = {
+    appInstall: createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 }),
+  };
+  const file = new File(["archive"], "App.tgz");
+  const onProgress = () => {};
+  // The README example: the result type gives `opened` without a narrowing step.
+  const { opened } = await client.appInstall!.installFile(file, onProgress, { launch: false });
+  const openedFlag: boolean = opened;
+  expect(openedFlag).toBe(false);
+  const install = sockets[0]!.frames.find((frame) => frame.action === "app.install")!;
+  expect(install.params).toMatchObject({ udid: "U", launch: false });
+  await wait(30);
+});
+
 test("a failed install removes the staged upload and still closes its connection", async () => {
   const { sockets, actions } = fakeHost({ stdout: "", stderr: "install failed", exitCode: 1 });
   const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
@@ -134,6 +174,26 @@ test("a failed install removes the staged upload and still closes its connection
   expect(actions()).toEqual(["upload.append", "app.install", "upload.remove"]);
   await wait(30);
   expect(sockets[0]!.closed).toBe(true);
+});
+
+test("an app that installs but does not open rejects, and the exported text says Installed", async () => {
+  // Imported from the package entry, as an outside consumer would.
+  const { APP_NOT_OPENED, describeUploadError } = await import("../index");
+  fakeHost({ stdout: "", stderr: `${APP_NOT_OPENED}\nsimctl launch failed`, exitCode: 1 });
+  const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", { idleMs: 10 });
+  const error = await backend
+    .installFile(new File(["x"], "App.tgz"), () => {})
+    .then(
+      () => null,
+      (reason: Error) => reason,
+    );
+  expect(error?.message).toStartWith(APP_NOT_OPENED);
+  expect(describeUploadError("App.tgz", "app", error!.message)).toEqual({
+    title: "Installed App.tgz",
+    body: "The app did not open. Open it from the Home Screen.",
+    details: "simctl launch failed",
+  });
+  await wait(30);
 });
 
 test("folder installs pack with the given Worker factory", async () => {
@@ -156,8 +216,9 @@ test("folder installs pack with the given Worker factory", async () => {
       this.terminated = true;
     }
   }
-  const worker = new PackingWorker();
-  const createWorker = mock(() => worker as unknown as Worker);
+  const workers = [new PackingWorker(), new PackingWorker()];
+  const worker = workers[0]!;
+  const createWorker = mock(() => workers.shift() as unknown as Worker);
   const backend = createAppInstallBackend("ws://hub.test/exec-ws", "secret", "U", {
     createWorker,
     idleMs: 10,
@@ -186,7 +247,10 @@ test("folder installs pack with the given Worker factory", async () => {
     ...folder,
     createReader: () => ({ readEntries: (ok: (e: []) => void) => ok([]) }),
   };
-  await backend.installFolder(empty as unknown as FileSystemEntry, () => {});
+  // The folder path also takes `opened` from the host reply.
+  expect(await backend.installFolder(empty as unknown as FileSystemEntry, () => {})).toEqual({
+    opened: true,
+  });
   expect(createWorker).toHaveBeenCalledTimes(1);
   expect(started).toEqual(["Test.app"]);
   expect(worker.terminated).toBe(true);
@@ -194,4 +258,12 @@ test("folder installs pack with the given Worker factory", async () => {
     .flatMap((socket) => socket.frames)
     .find((frame) => frame.action === "upload.append")!;
   expect(Buffer.from(String(append.params!.data), "base64")).toEqual(Buffer.from([1, 2, 3]));
+  const installs = () =>
+    sockets.flatMap((socket) => socket.frames).filter((frame) => frame.action === "app.install");
+  expect(installs().at(-1)!.params).toMatchObject({ udid: "U", launch: true });
+
+  // installFolder forwards an install-only request too.
+  await backend.installFolder(empty as unknown as FileSystemEntry, () => {}, { launch: false });
+  expect(createWorker).toHaveBeenCalledTimes(2);
+  expect(installs().at(-1)!.params).toMatchObject({ udid: "U", launch: false });
 });

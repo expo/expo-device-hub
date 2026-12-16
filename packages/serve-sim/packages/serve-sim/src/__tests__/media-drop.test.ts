@@ -11,25 +11,32 @@ import type { AppFolderEntry } from "../../../../../@expo/hub-client/src/app-dro
 import { packAppFolder } from "../../../../../@expo/hub-client/src/app-drop/archive";
 
 const actions: string[] = [];
+const sentParams = new Map<string, Record<string, unknown>>();
 let failure: string | undefined;
 let failureMessage = "host operation failed";
+// An older host strips `launch`, installs only, and replies without metadata.
+let olderHost = false;
 beforeEach(() => {
   actions.length = 0;
+  sentParams.clear();
   failure = undefined;
   failureMessage = "host operation failed";
+  olderHost = false;
 });
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 // This suite owns drop routing; the real worker is exercised by preview-drop.e2e.
 void mock.module("../client/utils/pack-app-in-worker", () => ({ packAppInWorker: packAppFolder }));
 
 void mock.module("../socket/client-control", () => ({
-  runHostAction: async (action: string) => {
+  runHostAction: async (action: string, params: Record<string, unknown> = {}) => {
     actions.push(action);
+    sentParams.set(action, params);
     if (failure === "disconnect" && action === "upload.append")
       throw new Error("channel disconnected");
-    return action === failure
-      ? { stdout: "", stderr: failureMessage, exitCode: 1 }
-      : { stdout: "/tmp/staged-media", stderr: "", exitCode: 0 };
+    if (action === failure) return { stdout: "", stderr: failureMessage, exitCode: 1 };
+    if (action === "app.install" && params.launch === true && !olderHost)
+      return { stdout: "", stderr: "", exitCode: 0, metadata: { opened: true } };
+    return { stdout: "/tmp/staged-media", stderr: "", exitCode: 0 };
   },
 }));
 
@@ -63,7 +70,14 @@ describe("startHostPathDrop", () => {
   });
 });
 
-type DropEvent = { type: string; name?: string; id?: string; ok?: boolean; message?: string };
+type DropEvent = {
+  type: string;
+  name?: string;
+  id?: string;
+  ok?: boolean;
+  message?: string;
+  opened?: boolean;
+};
 
 test("rejects a non-app folder without staging or cleanup requests", async () => {
   const events = await dropFiles([new File([], "Photos")], {
@@ -109,8 +123,8 @@ async function dropFiles(
       onUploadProgress: (id) => {
         events.push({ type: "progress", id });
       },
-      onUploadEnd: (id, ok, message) => {
-        events.push({ type: "end", id, ok, message });
+      onUploadEnd: (id, ok, message, opened) => {
+        events.push({ type: "end", id, ok, message, ...(opened === undefined ? {} : { opened }) });
         complete();
       },
       onUnsupported: (file) => {
@@ -276,6 +290,8 @@ test("a mixed drop reports rejected files while valid media completes and is cle
   expect(ends[0]).toMatchObject({ ok: false, message: UNSUPPORTED_INSTALL_FORMAT });
   expect(ends[1]).toMatchObject({ ok: true });
   expect(actions).toEqual(["upload.append", "media.add", "upload.remove"]);
+  // Only app installs ask the host to open what they added.
+  expect(sentParams.get("media.add")).not.toHaveProperty("launch");
 });
 
 test("a host screenshot takes precedence over files and reports host failure without uploading", async () => {
@@ -309,6 +325,7 @@ test.each(["build.tar.gz", "build.tgz", "BUILD.TAR.GZ"])(
       expect.objectContaining({ ok: true }),
     ]);
     expect(actions).toEqual(["upload.append", "app.install", "upload.remove"]);
+    expect(sentParams.get("app.install")).toMatchObject({ launch: true });
   },
 );
 
@@ -352,4 +369,37 @@ test("cancels a file drop outside the drop zone, so the page does not open the f
     if (original) Object.defineProperty(globalThis, "window", original);
     else Reflect.deleteProperty(globalThis, "window");
   }
+});
+
+const appFolder = (): AppFolderEntry => ({
+  name: "Build.app",
+  isDirectory: true,
+  isFile: false,
+  createReader: () => ({
+    readEntries(ok) {
+      ok([]);
+    },
+  }),
+});
+
+test.each([
+  { olderHost: false, opened: true },
+  { olderHost: true, opened: false },
+])("an app drop reports opened only when the host says so: %j", async (host) => {
+  olderHost = host.olderHost;
+  const archive = await dropFiles([new File(["app"], "build.tgz", { type: "application/gzip" })]);
+  expect(archive.filter((e) => e.type === "end")).toEqual([
+    expect.objectContaining({ ok: true, opened: host.opened }),
+  ]);
+  const folder = await dropFiles([new File([], "Build.app")], { entries: [appFolder()] });
+  expect(folder.filter((e) => e.type === "end")).toEqual([
+    expect.objectContaining({ ok: true, opened: host.opened }),
+  ]);
+});
+
+test("a media drop never reports an opened app", async () => {
+  const events = await dropFiles([photo()]);
+  expect(events.filter((e) => e.type === "end")).toEqual([
+    expect.objectContaining({ ok: true, opened: false }),
+  ]);
 });
