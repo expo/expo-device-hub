@@ -1,5 +1,5 @@
 /** Height of a floating corner button: the 40px box that wraps a 20px icon. */
-const CORNER_BUTTON_SIZE = 40;
+export const CORNER_BUTTON_SIZE = 40;
 /** Height of the toggle in an open sidebar's header. */
 const SIDEBAR_HEADER_TOGGLE_SIZE = 32;
 

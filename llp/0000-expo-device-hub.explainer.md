@@ -6,7 +6,7 @@
 **Role:** Root
 **Author:** Claude Code (Claude Opus 5.5), directed by Krystof Woldrich
 **Date:** 2026-10-02
-**Revised:** 2026-12-15 (Hub toolbar live microphone pill, Gemini 4 Neon); 2026-12-08 (planned Android live camera, Claude Code directed by Eric Dauenhauer); 2026-12-04 (Android Microphone section in the steady inspector, Claude Code); 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-11-06 (Linux for `EmulatorCapture`; Claude Code, directed by Krystof Woldrich); 2026-11-04 (added the `EmulatorCapture` package row; Claude Code, directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
+**Revised:** 2026-12-16 (mobile floating live-mic pill when toolbar is hidden, Gemini 4 Neon); 2026-12-15 (Hub toolbar live microphone pill, Gemini 4 Neon); 2026-12-08 (planned Android live camera, Claude Code directed by Eric Dauenhauer); 2026-12-04 (Android Microphone section in the steady inspector, Claude Code); 2026-11-27 (stable iOS permission inspector); 2026-11-23 (Android tablet profiles, Claude Code); 2026-11-20 (tablet page height, Claude Code); 2026-11-16 (sidebar support warning and Android phone profiles, Codex directed by Krystof Woldrich); 2026-11-06 (Linux for `EmulatorCapture`; Claude Code, directed by Krystof Woldrich); 2026-11-04 (added the `EmulatorCapture` package row; Claude Code, directed by Krystof Woldrich); 2026-10-03 (reviewed and made Active by Krystof Woldrich)
 
 ## Summary
 
@@ -110,7 +110,10 @@ keeps the sidebar reachable, and fits the device above a normal-flow action bar.
 Mobile fitting does not wait for an observer to measure that bar.
 The mobile viewer provides a keyboard toggle when the client supports HID text
 events. It sits in the action bar directly after the Clipboard menu. The action bar is hidden while the
-keyboard is up and in full screen. With the keyboard up, the sidebar toggle and the
+keyboard is up and in full screen; if this browser is actively requesting or streaming
+microphone audio, its compact live-mic status pill and Stop/Cancel button stay visible pinned
+at the top-left corner (clear of the top-right Exit full screen button, without duplicating
+the hidden toolbar pill). With the keyboard up, the sidebar toggle and the
 full-screen button hide too, and the device takes that room; the phone's own keyboard
 controls dismiss the keyboard. An in-page full-screen toggle is pinned to the top-right
 corner, opposite the sidebar toggle, and shows a close icon while active. On a phone the

@@ -21,7 +21,7 @@ import {
   textSize,
   tone,
 } from "../primitives";
-import { MOBILE_CORNER_BUTTON_TOP } from "./cornerButtons";
+import { CORNER_BUTTON_SIZE, MOBILE_CORNER_BUTTON_TOP } from "./cornerButtons";
 import { type Device } from "./data";
 import { DEVICE_TITLE_HEIGHT, DeviceTitle } from "./DeviceTitle";
 import { deviceScreenLoading } from "./DeviceScreenStatus";
@@ -30,7 +30,7 @@ import { PhoneFrame, type PhoneFrameFoldPreview } from "./PhoneFrame";
 import { useMicrophoneFrameGrantToast } from "./MicrophoneFrameGrantToast";
 import { useModelUnavailableToast } from "./ModelPreviewToast";
 import { ScreenshotToaster, useScreenshotToast } from "./ScreenshotToast";
-import { STREAM_CONTROLS_HEIGHT, StreamControls } from "./StreamControls";
+import { BrowserMicrophonePill, STREAM_CONTROLS_HEIGHT, StreamControls } from "./StreamControls";
 import { useElementHeight } from "./useElementHeight";
 import { useInertSiblings } from "./useInertSiblings";
 
@@ -38,6 +38,10 @@ import { useInertSiblings } from "./useInertSiblings";
 const TITLE_GAP = 32;
 /** Space between the bottom of the device frame and the toolbar. */
 const CONTROLS_GAP = 32;
+/** Horizontal edge inset of mobile corner controls, matching `FloatingSidebarToggle`. */
+const MOBILE_CORNER_INSET = 24;
+/** Minimum horizontal clearance between opposite mobile corner controls. */
+const MOBILE_CORNER_GAP = 12;
 
 /**
  * Center panel: the selected device's stream and its controls. Rendered as the
@@ -102,6 +106,7 @@ export function StreamPanel({
   const fullScreenRef = useRef<HTMLButtonElement | null>(null);
   const presenting = viewport.mobile && presentation;
   const typing = viewport.mobile && viewport.keyboardRaised;
+  const toolbarHidden = presenting || typing;
   useEffect(() => {
     if (wasTyping.current && !typing) {
       keyboardRef.current?.blur();
@@ -223,7 +228,7 @@ export function StreamPanel({
           ? { open: keyboardOpen, onToggle: toggleKeyboard }
           : undefined
       }
-      browserMicrophone={browserMicrophone}
+      browserMicrophone={toolbarHidden ? undefined : browserMicrophone}
     />
   );
   const foldError = client.fold?.error && (
@@ -256,7 +261,7 @@ export function StreamPanel({
         display: "flex",
         flexDirection: "column",
         padding: viewport.mobile
-          ? `calc(${presenting || typing ? 8 : 56}px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))`
+          ? `calc(${toolbarHidden ? 8 : 56}px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))`
           : 40,
         ...(presenting
           ? ({
@@ -284,6 +289,30 @@ export function StreamPanel({
               onKeys={client.sendKeyEvents}
             />
           )}
+          {toolbarHidden && browserMicrophone && (
+            <div
+              // Keep live microphone controls reachable while the mobile toolbar is hidden
+              // (full screen or raised keyboard), pinned at top-left clear of Exit full screen.
+              data-testid="mobile-microphone-controls"
+              onMouseDownCapture={(event) => {
+                if (typing || keyboardOpen) event.preventDefault();
+              }}
+              style={{
+                position: "absolute",
+                top: `calc(${MOBILE_CORNER_BUTTON_TOP}px + env(safe-area-inset-top, 0px))`,
+                left: MOBILE_CORNER_INSET,
+                maxWidth: typing
+                  ? `calc(100% - ${MOBILE_CORNER_INSET * 2}px)`
+                  : `calc(100% - ${MOBILE_CORNER_INSET * 2 + CORNER_BUTTON_SIZE + MOBILE_CORNER_GAP}px)`,
+                minHeight: CORNER_BUTTON_SIZE,
+                display: "flex",
+                alignItems: "center",
+                zIndex: layer.cornerButton,
+              }}
+            >
+              <BrowserMicrophonePill {...browserMicrophone} elevated />
+            </div>
+          )}
           {!typing && (
             <div
               // Pinned to the top-right corner, opposite the sidebar toggle. Its layer stays
@@ -294,7 +323,7 @@ export function StreamPanel({
               style={{
                 position: "absolute",
                 top: `calc(${MOBILE_CORNER_BUTTON_TOP}px + env(safe-area-inset-top, 0px))`,
-                right: 24,
+                right: MOBILE_CORNER_INSET,
                 zIndex: layer.cornerButton,
               }}
             >
@@ -410,7 +439,7 @@ export function StreamPanel({
             flexShrink: 0,
             // Full screen and a raised keyboard hide the bar to give the device room; the
             // phone's own keyboard controls dismiss the keyboard.
-            display: presenting || typing ? "none" : "flex",
+            display: toolbarHidden ? "none" : "flex",
             flexDirection: "column",
             alignItems: "center",
           }}
