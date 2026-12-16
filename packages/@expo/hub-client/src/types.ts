@@ -801,6 +801,12 @@ export interface DeviceConnectionOptions {
   /** Tear the connection down when false. Defaults to true. */
   enabled?: boolean;
   /**
+   * Skip background reads for device lists, foreground apps, activity, device and
+   * encoder settings, camera and location. Video, input, fold state and recovery
+   * stay connected when this changes. Defaults to false.
+   */
+  screenOnly?: boolean;
+  /**
    * Which running device (udid/serial) to stream. serve-sim selects the matching
    * helper via `/api?device=<udid>`; when omitted the first available is used.
    */

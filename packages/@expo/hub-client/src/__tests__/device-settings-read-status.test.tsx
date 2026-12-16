@@ -485,13 +485,13 @@ async function waitFor(check: () => boolean) {
   }
 }
 
-type ClientProps = { device?: string; enabled?: boolean; token?: string };
+type ClientProps = { device?: string; enabled?: boolean; token?: string; screenOnly?: boolean };
 async function mountClient(platform: DevicePlatform, baseUrl: string, props: ClientProps = {}) {
   const useClient = platform === "ios" ? useIosDeviceClient : useAndroidDeviceClient;
   let client!: DeviceClient;
   const committed: DeviceSettingsStatus[] = [];
-  function Harness({ device = "DEVICE-1", enabled = true, token }: ClientProps) {
-    client = useClient({ baseUrl, device, enabled, token, streamMode: "mjpeg" });
+  function Harness({ device = "DEVICE-1", enabled = true, token, screenOnly }: ClientProps) {
+    client = useClient({ baseUrl, device, enabled, token, screenOnly, streamMode: "mjpeg" });
     useLayoutEffect(() => {
       committed.push(client.deviceSettingsStatus);
     });
@@ -508,6 +508,34 @@ async function mountClient(platform: DevicePlatform, baseUrl: string, props: Cli
 }
 
 for (const platform of ["ios", "android"] as const) {
+  test(`${platform}: screenOnly stops polling, discards pending reads and resumes on demand`, async () => {
+    const server = settingsServer();
+    const mounted = await mountClient(platform, server.baseUrl(platform));
+    await waitFor(() => server.hasAllReads(platform));
+    const reads = server.reads.length;
+    await mounted.update({ screenOnly: true });
+    await act(async () => {
+      server.reply("DEVICE-1", "ready");
+      server.setHidden(true);
+      server.setHidden(false);
+      mounted.client().setAppearance("light");
+    });
+    await server.settleReads();
+    await advanceTime(5500);
+    expect(server.reads).toHaveLength(reads);
+    expect(server.writes).toHaveLength(0);
+    expect(mounted.client().deviceSettings).toBeNull();
+    expect(mounted.client().deviceSettingsStatus).toBe("idle");
+    expect(mounted.client().appearance).toBeNull();
+
+    server.state.mode = "ready";
+    server.state.night = "no";
+    await mounted.update({ screenOnly: false });
+    await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+    expect(mounted.client().appearance).toBe("light");
+    if (platform === "ios") expect(server.execConnections()).toBe(1);
+  });
+
   test(`${platform}: idle while disabled, loading until read completes, ready without an app`, async () => {
     const server = settingsServer();
     const mounted = await mountClient(platform, server.baseUrl(platform), { enabled: false });

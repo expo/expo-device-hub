@@ -474,6 +474,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const {
     baseUrl,
     enabled = true,
+    screenOnly = false,
     device: targetDevice = null,
     streamMode: requestedStreamMode,
     token = null,
@@ -514,6 +515,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   } | null>(null);
   const connection = resolvedConfig?.key === connectionScope ? resolvedConfig : null;
   const config = connection?.config ?? null;
+  // Keep discovery, the config subscription and input ownership independent of inspector reads.
+  const inspectorConfig = screenOnly ? null : config;
   // @ref LLP 0015#temporary-drops — a helper restart keeps the stream mode and the device it showed
   // While a helper restarts, `/api` has no config for the same connection. The
   // last one still names the device, its transport, and its 3D model, so the
@@ -1412,7 +1415,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   // value so it cannot roll back another optimistic write.
   const setDeviceSetting = useCallback(
     (key: DeviceSettingKey, value: string) => {
-      const c = config;
+      const c = inspectorConfig;
       if (!c?.execWsUrl || !c.execToken || !c.device) return;
       const { device, execToken, execWsUrl } = c;
       const tracker = deviceSettingWriteTrackerRef.current;
@@ -1461,7 +1464,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
           if (tracker.finish(request)) setDeviceSettingsPending(tracker.pending);
         });
     },
-    [config, requestHostUi],
+    [inspectorConfig, requestHostUi],
   );
 
   const setAppearance = useCallback(
@@ -2591,8 +2594,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const configEventsPath = connection?.middleware.configEventsPath ?? null;
   const logsPath = config?.logsPath ?? null;
   const eventsPath = config?.eventsPath ?? null;
-  const metricsPath = config?.metricsPath ?? null;
+  const metricsPath = inspectorConfig?.metricsPath ?? null;
   const deviceUdid = config?.device ?? null;
+  const inspectorDevice = inspectorConfig?.device ?? null;
   const axUrl = config?.axUrl ?? null;
 
   const accessibilityLoader = useMemo<AccessibilityLoader | null>(
@@ -2619,12 +2623,12 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   );
 
   const locationBackend = useMemo<DeviceLocationBackend | null>(() => {
-    if (!runAction || !deviceUdid) return null;
+    if (!runAction || !inspectorDevice) return null;
     return {
-      set: (fix) => setIosLocation(runAction, deviceUdid, fix),
-      clear: () => clearIosLocation(runAction, deviceUdid),
+      set: (fix) => setIosLocation(runAction, inspectorDevice, fix),
+      clear: () => clearIosLocation(runAction, inspectorDevice),
     };
-  }, [runAction, deviceUdid]);
+  }, [runAction, inspectorDevice]);
   const {
     location,
     locationPending,
@@ -2635,8 +2639,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   } = useDeviceLocation(locationBackend);
 
   const permissionsBackend = useMemo(
-    () => (runAction && deviceUdid ? iosPermissionsBackend(runAction, deviceUdid) : null),
-    [runAction, deviceUdid],
+    () => (runAction && inspectorDevice ? iosPermissionsBackend(runAction, inspectorDevice) : null),
+    [runAction, inspectorDevice],
   );
   const appPermissions = useAppPermissions({
     targetId: iosPermissionTargetId(baseUrl, deviceUdid),
@@ -2801,8 +2805,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     resetRead();
     setAppearanceState(null);
     setDeviceSettings(null);
-    if (!execWsUrl || !execToken || !deviceUdid) {
-      if (deviceUdid) settleRead("error");
+    if (!execWsUrl || !execToken || !inspectorDevice) {
+      if (inspectorDevice) settleRead("error");
       return;
     }
     let cancelled = false;
@@ -2843,7 +2847,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       const pendingAtStart = tracker.pending;
       const keyboardIntent = hardwareKeyboardIntentRef.current;
       try {
-        const res = await requestHostUi(execWsUrl, execToken, { device: deviceUdid });
+        const res = await requestHostUi(execWsUrl, execToken, { device: inspectorDevice });
         // A response from before an interruption cannot restore availability.
         if (cancelled || readRevision !== revision) return;
         if (!res.status || typeof res.status !== "object" || Array.isArray(res.status)) {
@@ -2930,10 +2934,10 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       stopWatchingControl?.();
       pageDocument?.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [execWsUrl, execToken, deviceUdid, controlSocket, requestHostUi, resetRead, settleRead]);
+  }, [execWsUrl, execToken, inspectorDevice, controlSocket, requestHostUi, resetRead, settleRead]);
 
   // ── Runtime encoder settings (serve-sim helper GET/PATCH endpoint) ──
-  const streamSettingsUrl = config?.streamSettingsUrl ?? null;
+  const streamSettingsUrl = inspectorConfig?.streamSettingsUrl ?? null;
   const initialStreamSettings = config?.initialStreamSettings;
   const normalizedInitialStreamSettings = useMemo(
     () => (streamSettingsUrl ? normalizeDeviceStreamSettings(initialStreamSettings) : null),
@@ -2952,7 +2956,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   // ── Foreground app (middleware /appstate SSE) — the middleware bootstraps a
   //    fresh subscriber with the current frontmost app, then pushes changes as
   //    SpringBoard changes visibility. EventSource reconnects on its own. ──
-  const appStateUrl = config?.appStateUrl ?? null;
+  const appStateUrl = inspectorConfig?.appStateUrl ?? null;
   useEffect(() => {
     setForegroundApp(null);
     if (!appStateUrl) return;
@@ -2979,8 +2983,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   //    with the icon route serves the icon over plain HTTP instead, fetched
   //    again on every foreground change. A current serve-sim already sends the
   //    name with the /appstate event; a read that finds no name keeps it. ──
-  const foregroundAppId = foregroundApp?.id ?? null;
-  const appIconUrl = config?.appIconUrl ?? null;
+  const foregroundAppId = screenOnly ? null : (foregroundApp?.id ?? null);
+  const appIconUrl = inspectorConfig?.appIconUrl ?? null;
   useEffect(() => {
     if (!foregroundAppId || !runAction || !deviceUdid) return;
     let cancelled = false;
@@ -3019,7 +3023,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   }, [foregroundAppId, appIconUrl, sessionFetch]);
 
   // ── Running simulators (middleware /grid/api) ──
-  const gridApiUrl = config?.gridApiUrl ?? null;
+  const gridApiUrl = inspectorConfig?.gridApiUrl ?? null;
   useEffect(() => {
     if (!gridApiUrl) {
       setDevices(PLACEHOLDER_DEVICES);
@@ -3048,7 +3052,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     };
   }, [gridApiUrl, sessionFetch]);
 
-  const deviceSettingsAvailable = !!execWsUrl && !!execToken && !!deviceUdid;
+  const deviceSettingsAvailable = !!execWsUrl && !!execToken && !!inspectorDevice;
   const activityAvailable = !!metricsPath;
   const eventsAvailable = !!eventsPath;
   const accessibilityAvailable = accessibilityLoader !== null;
@@ -3130,14 +3134,14 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     clearEvents,
     activity,
     activityStatus:
-      !active || (config && !metricsPath)
+      !active || screenOnly || (config && !metricsPath)
         ? "idle"
         : (!config && activityDiscoveryError === connectionScope) ||
             (metricsPath && (!execWsUrl || !execToken))
           ? "error"
           : activityStatus,
     deviceSettings,
-    deviceSettingsStatus,
+    deviceSettingsStatus: screenOnly ? "idle" : deviceSettingsStatus,
     deviceSettingsPending,
     setDeviceSetting,
     displayWidthDp: null,

@@ -63,6 +63,28 @@ Use one provider per session. When switching sessions, set its `key` to the sess
 so the old connection closes. Set `options.enabled` to `false` to disconnect, or use
 `platform={null}` while no device is selected.
 
+### Embed just the screen
+
+Set `options.screenOnly` to `true` when the viewer only needs video and input.
+`useDeviceScreenClient()` selects which changes render your component. This option
+also stops the provider from fetching data for controls you aren't showing.
+
+```tsx
+<DeviceClientProvider platform="ios" options={{ baseUrl, streamMode: "webrtc", screenOnly: true }}>
+  <Screen />
+</DeviceClientProvider>
+```
+
+Both platforms skip the device list, foreground app, activity metrics, device
+settings and encoder settings. Camera, location and app permission controls are
+unavailable. Check `client.capabilities` before showing controls. The activity and
+device settings statuses stay `"idle"`. The client still tracks orientation, folds
+and the stream information it needs for playback and recovery.
+
+The default is `false`. For a viewer with a collapsible inspector, pass
+`screenOnly: !inspectorOpen` to the same provider. Opening the inspector starts
+fresh reads without restarting video or interrupting a gesture.
+
 ### Read state and controls
 
 Destructure everything you need from one `useDeviceClient()` call:

@@ -298,11 +298,13 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const {
     baseUrl,
     enabled = true,
+    screenOnly = false,
     device: targetDevice = null,
     streamMode,
     token = null,
   } = options;
   const active = enabled && !!baseUrl;
+  const inspectorActive = active && !screenOnly;
   const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
   const socketProtocols = useMemo(() => sessionTokenProtocols("android", token), [token]);
 
@@ -331,8 +333,8 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   // The foreground app, polled from `/api/foreground`. null until the first read.
   const [foregroundApp, setForegroundApp] = useState<ForegroundApp | null>(null);
   const [activity, setActivity] = useState<DeviceActivity | null>(null);
-  const activityScope = active ? JSON.stringify([baseUrl, targetDevice, token]) : null;
-  const { activityStatus, setActivityStatus } = useActivityStatus(activityScope);
+  const inspectorScope = inspectorActive ? JSON.stringify([baseUrl, targetDevice, token]) : null;
+  const { activityStatus, setActivityStatus } = useActivityStatus(inspectorScope);
   const activityLastSampleAtRef = useRef(0);
   const [serverStreamSettings, setServerStreamSettings] = useState<ServeEmuStreamSettings | null>(
     null,
@@ -620,7 +622,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   // refreshes only that key so concurrent changes cannot roll each other back.
   const setDeviceSetting = useCallback(
     (key: DeviceSettingKey, value: string) => {
-      if (!baseUrl) return;
+      if (screenOnly || !baseUrl) return;
       const requestOptions = androidDeviceSettingRequest(key, value);
       if (!requestOptions) return;
       const settingKey = key as AndroidDeviceSettingKey;
@@ -679,7 +681,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
           if (tracker.finish(request)) setDeviceSettingsPending(tracker.pending);
         });
     },
-    [baseUrl, deviceScope, deviceSettings, targetDevice, sessionFetch],
+    [screenOnly, baseUrl, deviceScope, deviceSettings, targetDevice, sessionFetch],
   );
 
   const setAppearance = useCallback(
@@ -689,8 +691,8 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
 
   const { camera, cameraSupported, cameraPending, cameraError, setCameraImage, clearCameraImage } =
     useAndroidCamera({
-      active,
-      baseUrl: baseUrl ?? null,
+      active: inspectorActive,
+      baseUrl: inspectorActive ? baseUrl : null,
       device: targetDevice,
       scope: deviceScope,
       scopeRef: deviceScopeRef,
@@ -712,7 +714,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const accessibilityState = useAccessibility(accessibilityLoader);
 
   const locationUrl =
-    active && baseUrl ? deviceApiUrl(baseUrl, "/api/location", targetDevice) : null;
+    inspectorActive && baseUrl ? deviceApiUrl(baseUrl, "/api/location", targetDevice) : null;
   const locationBackend = useMemo<DeviceLocationBackend | null>(
     () =>
       locationUrl === null
@@ -734,8 +736,10 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
 
   const permissionsBackend = useMemo(
     () =>
-      active && baseUrl ? androidPermissionsBackend(baseUrl, targetDevice, sessionFetch) : null,
-    [active, baseUrl, targetDevice, sessionFetch],
+      inspectorActive && baseUrl
+        ? androidPermissionsBackend(baseUrl, targetDevice, sessionFetch)
+        : null,
+    [inspectorActive, baseUrl, targetDevice, sessionFetch],
   );
   const appPermissions = useAppPermissions({
     targetId: baseUrl ? JSON.stringify([baseUrl, targetDevice]) : null,
@@ -745,7 +749,8 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   });
 
   const streamSettingsUrl =
-    active && baseUrl ? deviceApiUrl(baseUrl, "/api/stream-settings", targetDevice) : null;
+    inspectorActive && baseUrl ? deviceApiUrl(baseUrl, "/api/stream-settings", targetDevice) : null;
+  // @ref LLP 0012#playback-watchdog — the capture source determines whether silence is a stall
   const streamSourceUrl =
     active && baseUrl ? deviceApiUrl(baseUrl, "/api/stream-mode", targetDevice) : null;
   const {
@@ -1848,7 +1853,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   // ── Activity metrics (SSE) ──
   useEffect(() => {
     activityLastSampleAtRef.current = 0;
-    if (!active || !baseUrl) {
+    if (!inspectorActive || !baseUrl) {
       setActivity(null);
       return;
     }
@@ -1915,7 +1920,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       clearInterval(watchdog);
       source.close();
     };
-  }, [active, baseUrl, targetDevice, token, setActivityStatus]);
+  }, [inspectorActive, baseUrl, targetDevice, token, setActivityStatus]);
 
   // ── Recorded input/session events (polling, best-effort) ──
   // serve-emu records Hub-originated touches, keyboard input, hardware buttons,
@@ -1975,7 +1980,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
 
   // ── Running devices (best-effort) ──
   useEffect(() => {
-    if (!active || !baseUrl) {
+    if (!inspectorActive || !baseUrl) {
       setDevices(PLACEHOLDER_DEVICES);
       return;
     }
@@ -2006,13 +2011,13 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     return () => {
       cancelled = true;
     };
-  }, [active, baseUrl, targetDevice, sessionFetch]);
+  }, [inspectorActive, baseUrl, targetDevice, sessionFetch]);
 
   // ── Foreground app (best-effort) — serve-emu has no push channel for app
   //    switches, so poll `/api/foreground` (dumpsys window) on an interval. ──
   useEffect(() => {
     setForegroundApp(null);
-    if (!active || !baseUrl) return;
+    if (!inspectorActive || !baseUrl) return;
     let cancelled = false;
     const url = `${apiUrl(baseUrl, "/api/foreground")}${
       targetDevice ? `?device=${encodeURIComponent(targetDevice)}` : ""
@@ -2059,7 +2064,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       cancelled = true;
       clearInterval(timer);
     };
-  }, [active, baseUrl, targetDevice, sessionFetch]);
+  }, [inspectorActive, baseUrl, targetDevice, sessionFetch]);
 
   // ── Foreground app details (icon and label) — serve-emu reads both from the
   //    installed APK with `aapt2`, once per installed build, so this is not
@@ -2068,7 +2073,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const foregroundAppId = foregroundApp?.id ?? null;
   const foregroundAppBuild = appBuildKey(foregroundApp);
   useEffect(() => {
-    if (!active || !baseUrl || !foregroundAppId) return;
+    if (!inspectorActive || !baseUrl || !foregroundAppId) return;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const read = (attempt: number) => {
@@ -2100,16 +2105,14 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       cancelled = true;
       clearTimeout(retryTimer);
     };
-  }, [active, baseUrl, targetDevice, foregroundAppId, foregroundAppBuild, sessionFetch]);
+  }, [inspectorActive, baseUrl, targetDevice, foregroundAppId, foregroundAppBuild, sessionFetch]);
 
   // ── Device options (best-effort) ──
   // Keep Hub in sync with changes made on-device or through serve-emu's own UI.
   // Polling also makes network's aggregate wifi/data state authoritative.
   // TODO: Replace per-client polling with server-pushed settings changes over WebSocket.
-  const deviceSettingsScope =
-    active && baseUrl ? JSON.stringify([baseUrl, targetDevice, token]) : null;
   const { deviceSettingsStatus, resetRead, settleRead } =
-    useDeviceSettingsReadStatus(deviceSettingsScope);
+    useDeviceSettingsReadStatus(inspectorScope);
 
   useEffect(() => {
     const tracker = deviceSettingWriteTrackerRef.current;
@@ -2121,7 +2124,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     setAppearanceState(null);
     setDisplayWidthDp(null);
     setHardwareKeyboardConnected(null);
-    if (!active || !baseUrl) {
+    if (!inspectorActive || !baseUrl) {
       return;
     }
 
@@ -2275,7 +2278,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       for (const controller of controllers) controller.abort();
       tracker.reset();
     };
-  }, [active, baseUrl, deviceScope, targetDevice, sessionFetch, resetRead, settleRead]);
+  }, [inspectorActive, baseUrl, deviceScope, targetDevice, sessionFetch, resetRead, settleRead]);
 
   const streamCapabilities = useMemo<DeviceStreamCapabilities>(
     () => ({
@@ -2295,20 +2298,21 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const permissionsAvailable = permissionsBackend !== null;
   const capabilities = useMemo<DeviceCapabilities>(
     () => ({
-      deviceSettings: true,
-      activity: true,
+      deviceSettings: !screenOnly,
+      activity: !screenOnly,
       events: true,
       camera: cameraSupported,
       accessibility: accessibilityAvailable,
       location: locationCapabilities,
       permissions: permissionsAvailable,
-      streamSettings: ANDROID_STREAM_SETTING_CAPABILITIES,
+      streamSettings: screenOnly ? false : ANDROID_STREAM_SETTING_CAPABILITIES,
       // serve-emu has no clipboard API.
       clipboard: false,
       orientation: orientationCapabilities,
       fold: foldCapabilities,
     }),
     [
+      screenOnly,
       cameraSupported,
       accessibilityAvailable,
       locationCapabilities,
