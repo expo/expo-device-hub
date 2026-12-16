@@ -93,6 +93,9 @@ waits for fresh video. Reading the settings leaves the peer alone [observed:
 
 iOS keeps the config subscription on the shared control channel so a replacement
 helper can still take over. Input admission still sends the keyboard setup frame.
+The current session keeps its last device list. When a Duo is known only by
+name, this keeps both panel streams attached while the inspector is closed
+[observed: `useIosDevice.ts` and `__tests__/ios-hinge.test.tsx`].
 Android keeps the device metadata, fold and stream source reads for orientation,
 recording locks, fold shortcuts and the [playback watchdog](0012-hub-client-webrtc-recovery.explainer.md#playback-watchdog)
 [observed: `useIosDevice.ts`, `useAndroidDevice.ts`, `useAndroidFold.ts` and

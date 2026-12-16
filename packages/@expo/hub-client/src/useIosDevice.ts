@@ -504,7 +504,6 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const [eventsEnabled, setEventsEnabled] = useState(false);
   const [activity, setActivity] = useState<DeviceActivity | null>(null);
   const [activityDiscoveryError, setActivityDiscoveryError] = useState<string | null>(null);
-  const [devices, setDevices] = useState<RunningDevice[]>(PLACEHOLDER_DEVICES);
   // The credentials above follow the options at once, but a new config waits for `/api`. Until
   // it arrives, the old config is not used, so its URLs never get another connection's token.
   // Effect cleanups still close the old connections with the credentials they opened them with.
@@ -697,6 +696,12 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const useWebRtc = streamMode === "webrtc";
   const wantsAvcc = streamMode === "h264";
   const useAvcc = wantsAvcc && isAvccSupported() && !avccFallback.fellBack;
+
+  // The device name can be the only signal that the attached displays belong
+  // to a Duo. Keep it while grid reads pause, but never reuse another session's list.
+  const [grid, setGrid] = useState<{ owner: string; devices: RunningDevice[] } | null>(null);
+  if (grid && grid.owner !== screenOwner) setGrid(null);
+  const devices = grid?.owner === screenOwner ? grid.devices : PLACEHOLDER_DEVICES;
 
   // ── iPhone Duo: hinge state, mirroring serve-sim's client ──
   // Before native capability metadata arrives, recognize the Duo by Xcode's
@@ -3031,32 +3036,30 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   // ── Running simulators (middleware /grid/api) ──
   const gridApiUrl = inspectorConfig?.gridApiUrl ?? null;
   useEffect(() => {
-    if (!gridApiUrl) {
-      setDevices(PLACEHOLDER_DEVICES);
-      return;
-    }
+    if (!gridApiUrl) return;
     let cancelled = false;
     sessionFetch(gridApiUrl, { signal: AbortSignal.timeout(3000) })
       .then((r) => r.json())
       .then((data: { devices?: Array<Record<string, unknown>> }) => {
         if (cancelled || !Array.isArray(data.devices) || data.devices.length === 0) return;
-        setDevices(
-          data.devices.map((d) => ({
+        setGrid({
+          owner: screenOwner,
+          devices: data.devices.map((d) => ({
             id: String(d.device ?? d.id ?? "ios"),
             name: String(d.name ?? d.device ?? "Simulator"),
             system: typeof d.runtime === "string" ? d.runtime : undefined,
             platform: "ios" as const,
             current: d.helper != null,
           })),
-        );
+        });
       })
       .catch(() => {
-        /* unreachable — keep the placeholder */
+        /* Keep this session's last list or the placeholder. */
       });
     return () => {
       cancelled = true;
     };
-  }, [gridApiUrl, sessionFetch]);
+  }, [gridApiUrl, screenOwner, sessionFetch]);
 
   const deviceSettingsAvailable = !!execWsUrl && !!execToken && !!inspectorDevice;
   const activityAvailable = !!metricsPath;

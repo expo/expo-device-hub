@@ -253,6 +253,25 @@ test("a device without a hinge exposes no fold, no displays, no model, and rotat
   expect(socket.frames().at(-1)).toEqual({ tag: 0x07, payload: { orientation: "landscape_left" } });
 });
 
+test("a Duo identified by name keeps both panel streams when the inspector closes", async () => {
+  installBrowser({ duo: true });
+  apiExtra = { chrome: null };
+  const { client, update } = await connect();
+  const displays = client().displays!;
+  expect(displays.map((display) => display.id)).toEqual(["cover", "inner"]);
+  await act(async () => {
+    for (const display of displays) display.attachVideo(fakeImage() as unknown as HTMLImageElement);
+  });
+  expect(requests).toHaveLength(2);
+  await update({ screenOnly: true });
+  expect(client().displays).toBe(displays);
+  await update({ screenOnly: false });
+  expect(client().displays).toBe(displays);
+  expect(requests).toHaveLength(2);
+  await update({ screenOnly: true, token: "new-session" });
+  expect(client().displays).toBeNull();
+});
+
 test("the flat view gets the active display's glass corners, turned with the device", async () => {
   installBrowser({ duo: true });
   const { socket, client } = await connect();
