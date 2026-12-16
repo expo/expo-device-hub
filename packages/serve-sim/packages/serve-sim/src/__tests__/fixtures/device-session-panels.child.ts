@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { MjpegFrame, NativeCaptureOptions, NativeDeviceStateSnapshot } from "../../native";
 
 const DEVICE = "404F2659-7202-4450-8465-912BD2AB744B";
@@ -269,10 +269,18 @@ test("late ICE candidates reach only the live peer on the requested display", as
     expect((await ice(path))?.status).toBe(404);
     const offer = json({ type: "offer", sdp: "v=0", sessionId });
     expect((await request(path + "webrtc/offer", offer))?.status).toBe(200);
-    expect((await ice(path, candidate + "\r\na=inactive"))?.status).toBe(400);
+    const invalid = (await ice(path, candidate + "\r\na=inactive"))!;
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
     expect((await ice(path, candidate.repeat(60)))?.status).toBe(400);
+    expect((await ice(path, candidate.repeat(100)))?.status).toBe(413);
     expect((await ice(path))?.status).toBe(204);
     expect((await ice("panel/1/"))?.status).toBe(404);
+    const capture = captures.find((capture) => capture.sessions.has(sessionId))!;
+    spyOn(capture, "addWebRTCIceCandidate").mockRejectedValueOnce(new Error("native peer closed"));
+    const failed = (await ice(path))!;
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({ error: "webrtc_ice_failed" });
     expect((await request(path + "webrtc/close", json({ sessionId })))?.status).toBe(204);
     expect((await ice(path))?.status).toBe(404);
   }

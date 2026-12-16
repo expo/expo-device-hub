@@ -158,6 +158,7 @@ import {
   parseWebRtcCloseRequest,
   parseWebRtcIceCandidate,
   parseWebRtcOffer,
+  webRtcIceFailure,
 } from "./webrtc-signaling.ts";
 import { createWebRtcPublisher, type WebRtcPublisher } from "./webrtc-publisher.ts";
 import { HttpBodyError, readBodyLimited, readJsonLimited } from "./request-body.ts";
@@ -1798,11 +1799,15 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
         }
         return Response.json(answer, { headers: webRtcJsonHeaders(req) });
       } catch (err) {
-        const status = err instanceof WebRtcSignalingError ? err.status : 500;
-        const code = err instanceof WebRtcSignalingError ? err.code : "webrtc_offer_failed";
+        const failure =
+          url.pathname === "/webrtc/ice"
+            ? webRtcIceFailure(err)
+            : err instanceof WebRtcSignalingError
+              ? err
+              : new WebRtcSignalingError(errMsg(err), 500, "webrtc_offer_failed");
         return Response.json(
-          { error: code, message: errMsg(err) },
-          { status, headers: webRtcJsonHeaders(req) },
+          { error: failure.code, message: failure.message },
+          { status: failure.status, headers: webRtcJsonHeaders(req) },
         );
       }
     }

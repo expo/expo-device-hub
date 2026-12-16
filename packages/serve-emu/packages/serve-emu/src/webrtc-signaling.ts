@@ -1,3 +1,5 @@
+import { HttpBodyError } from "./request-body.ts";
+
 export const MAX_WEBRTC_SIGNALING_BODY_BYTES = 256 * 1024;
 export const MAX_WEBRTC_ICE_BODY_BYTES = 4 * 1024;
 export const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
@@ -71,6 +73,12 @@ export function parseWebRtcOffer(value: unknown): WebRtcOffer {
     sessionId: requireSessionId(value.sessionId),
     ...(value.codec !== undefined ? { codec: "h264" as const } : {}),
   };
+}
+
+export function webRtcIceFailure(error: unknown): WebRtcSignalingError | HttpBodyError {
+  return error instanceof WebRtcSignalingError || error instanceof HttpBodyError
+    ? error
+    : new WebRtcSignalingError("Failed to apply ICE candidate", 500, "webrtc_ice_failed");
 }
 
 export function parseWebRtcIceCandidate(value: unknown) {

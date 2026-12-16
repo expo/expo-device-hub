@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { VideoPacket, ScrcpySession } from "../src/scrcpy.ts";
 import { startServer, type ServerDependencies } from "../src/server.ts";
 import type { RecoveryWatchdogClock } from "../src/session-recovery-watchdog.ts";
@@ -466,7 +466,8 @@ async function pushFrame(
 
 describe("server recovery watchdog", () => {
   test("ICE updates require the answered session on the same device", async () => {
-    const harness = await createHarness({ webRtcPublisher: new FakeWebRtcPublisher() });
+    const publisher = new FakeWebRtcPublisher();
+    const harness = await createHarness({ webRtcPublisher: publisher });
     const sessionId = crypto.randomUUID();
     const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
     const ice = (device = "A", line = candidate) =>
@@ -481,9 +482,21 @@ describe("server recovery watchdog", () => {
       });
       expect(offer.status).toBe(200);
       expect((await ice("B")).status).toBe(409);
-      expect((await ice("A", candidate + "\r\na=inactive")).status).toBe(400);
+      const invalid = await ice("A", candidate + "\r\na=inactive");
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ code: "invalid_candidate" });
       expect((await ice("A", candidate.repeat(60))).status).toBe(400);
+      expect((await ice("A", candidate.repeat(100))).status).toBe(413);
       expect((await ice()).status).toBe(204);
+      spyOn(publisher, "addIceCandidate").mockImplementationOnce(() => {
+        throw new Error("native peer closed");
+      });
+      const failed = await ice();
+      expect(failed.status).toBe(500);
+      expect(await failed.json()).toMatchObject({
+        code: "webrtc_ice_failed",
+        error: "Failed to apply ICE candidate",
+      });
       await harness.post("/webrtc/close", { sessionId });
       expect((await ice()).status).toBe(404);
     } finally {

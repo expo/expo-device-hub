@@ -354,12 +354,12 @@ test("the Hub routes ICE to an answered peer without starting or restarting capt
       },
     },
   );
-  const ice = (device = session.serial) =>
+  const ice = (device = session.serial, line = candidate) =>
     router.handleRequest(
       new Request(`http://middleware.test/webrtc/ice?device=${device}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: SESSION_ID, candidate }),
+        body: JSON.stringify({ sessionId: SESSION_ID, candidate: line }),
       }),
     );
 
@@ -371,7 +371,20 @@ test("the Hub routes ICE to an answered peer without starting or restarting capt
     expect(publisherCreates).toBe(0);
     await openWebRtcViewer(router);
     expect((await ice("other")).status).toBe(404);
+    const invalid = await ice(session.serial, "invalid");
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
+    expect((await ice(session.serial, candidate.repeat(100))).status).toBe(413);
     expect((await ice()).status).toBe(204);
+    publisher.addIceCandidate = () => {
+      throw new Error("native peer closed");
+    };
+    const failed = await ice();
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({
+      error: "webrtc_ice_failed",
+      message: "Failed to apply ICE candidate",
+    });
     await app.stop();
     expect((await ice()).status).toBe(404);
     expect(appCreates).toBe(1);

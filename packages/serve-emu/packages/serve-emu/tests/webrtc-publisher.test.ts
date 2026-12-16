@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import type nodeDataChannel from "node-datachannel";
 import { injectVideoSsrc, selectH264Media, WebRtcPublisher } from "../src/webrtc-publisher.ts";
 import { WebRtcSignalingError } from "../src/webrtc-signaling.ts";
@@ -300,13 +300,11 @@ describe("WebRTC publisher SDP helpers", () => {
 
 describe("WebRTC publisher signaling", () => {
   test("routes late candidates to the negotiated video mid only after the answer", async () => {
-    const received: string[][] = [];
+    const addRemoteCandidate = mock((_candidate: string, _mid: string) => {});
     const ndc = {
       ...fakeNodeDataChannel(),
       PeerConnection: class extends FakePeerConnection {
-        addRemoteCandidate(candidate: string, mid: string) {
-          received.push([candidate, mid]);
-        }
+        addRemoteCandidate = addRemoteCandidate;
       },
     } as unknown as typeof nodeDataChannel;
     const publisher = new WebRtcPublisher(ndc, {
@@ -319,9 +317,14 @@ describe("WebRTC publisher signaling", () => {
     expect(publisher.addIceCandidate(sessionId, candidate)).toBe(false);
     await offer;
     expect(publisher.addIceCandidate(sessionId, candidate)).toBe(true);
+    expect(addRemoteCandidate).toHaveBeenCalledWith(candidate, "video0");
+    addRemoteCandidate.mockImplementationOnce(() => {
+      throw new Error("native peer closed");
+    });
+    expect(() => publisher.addIceCandidate(sessionId, candidate)).toThrow("native peer closed");
     publisher.closeSession(sessionId);
     expect(publisher.addIceCandidate(sessionId, candidate)).toBe(false);
-    expect(received).toEqual([[candidate, "video0"]]);
+    expect(addRemoteCandidate).toHaveBeenCalledTimes(2);
   });
 
   test("rejects concurrent offers, including duplicate session IDs", async () => {

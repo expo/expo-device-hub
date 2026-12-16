@@ -151,6 +151,7 @@ import {
   parseWebRtcCloseRequest,
   parseWebRtcIceCandidate,
   parseWebRtcOffer,
+  webRtcIceFailure,
 } from "./webrtc-signaling.ts";
 import {
   createWebRtcPublisher,
@@ -2050,6 +2051,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           sessions.assertCurrent(requestContext);
           return Response.json(answer);
         } catch (error) {
+          if (url.pathname === "/webrtc/ice" && !(error instanceof SessionChangedError)) {
+            return errorResponse(webRtcIceFailure(error));
+          }
           return errorResponse(error);
         }
       }

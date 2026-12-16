@@ -1434,8 +1434,8 @@ export class DeviceSession {
       if (!res.writableEnded && !res.destroyed) res.writeHead(accepted ? 204 : 404).end();
     } catch (err) {
       if (res.writableEnded || res.destroyed) return;
-      const status = err instanceof WebRtcSignalingError ? err.status : 400;
-      const error = err instanceof WebRtcSignalingError ? err.code : "invalid_candidate";
+      const status = err instanceof WebRtcSignalingError ? err.status : 500;
+      const error = err instanceof WebRtcSignalingError ? err.code : "webrtc_ice_failed";
       this.sendJson(res, status, { error });
     }
   }

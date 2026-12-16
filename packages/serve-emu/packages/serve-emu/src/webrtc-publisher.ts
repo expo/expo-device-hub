@@ -497,12 +497,8 @@ class WebRtcPeer {
     )
       return false;
     this.remoteCandidateCount++;
-    try {
-      this.pc.addRemoteCandidate(candidate, this.selectedMid);
-      return true;
-    } catch {
-      throw new WebRtcSignalingError("Invalid ICE candidate", 400, "invalid_candidate");
-    }
+    this.pc.addRemoteCandidate(candidate, this.selectedMid);
+    return true;
   }
 
   private attachTrack(track: Track): void {
