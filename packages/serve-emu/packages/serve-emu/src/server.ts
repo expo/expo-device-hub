@@ -19,6 +19,7 @@ import { MicInjectors } from "./mic-injector.ts";
 import {
   assertMicrophoneSupported,
   handleMicrophoneRequest,
+  isMicrophonePath,
   MAX_MIC_AUDIO_UPLOAD_BYTES,
   MicrophoneInputError,
 } from "./microphone.ts";
@@ -2981,6 +2982,18 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           }
         }
       };
+
+      const requestedMicSerial = url.searchParams.get("device")?.trim();
+      if (
+        (isMicrophonePath(url.pathname) || url.pathname === "/ws/microphone") &&
+        requestedMicSerial &&
+        requestedMicSerial !== requestContext.serial
+      ) {
+        return Response.json(
+          { ok: false, code: "device_mismatch", error: "selected device is not active" },
+          { status: 409 },
+        );
+      }
 
       const microphoneResponse = await handleMicrophoneRequest(req, url, {
         serial: requestContext.serial,

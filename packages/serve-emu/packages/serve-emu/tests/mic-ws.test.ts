@@ -1067,6 +1067,180 @@ describe("router.attachMicrophoneWebSocket", () => {
     await waitFor(() => recorder.heard(300), "audio after the errors");
     await router.stopAll();
   });
+
+  test("discards early binary PCM received before socket attachment even if recording resumes before lookup finishes", async () => {
+    let recording = false;
+    const packets: Buffer[] = [];
+    const injectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          openAfterRecordingMs: 0,
+          isRecording: async () => recording,
+          openStream: async (): Promise<AudioInjectionStream> => ({
+            done: new Promise<void>(() => {}),
+            write: async (audio) => {
+              packets.push(Buffer.from(audio));
+            },
+            end: async () => {},
+          }),
+          log: () => {},
+        }),
+      readBootId: () => null,
+    });
+
+    // Open and pause the injector first so recording resumes immediately on poll.
+    const injector = injectors.get(SERIAL);
+    recording = true;
+    injector.play(constantPcm(40, 200), { label: "seed" });
+    await waitFor(() => injector.status().stream === "streaming", "initial stream to open");
+    recording = false;
+    await waitFor(() => injector.status().stream === "paused", "injector to pause");
+
+    let resolveDevices!: (list: Device[]) => void;
+    const router = createRouter(
+      {},
+      {
+        micInjectors: injectors,
+        listDevices: () =>
+          new Promise<Device[]>((resolve) => {
+            resolveDevices = resolve;
+          }),
+        listAllDevices: async () => singleEmulator,
+        createApp: async () => ({}) as EmuApp,
+      },
+    );
+
+    // Oversized early binary frames still close 1009 before lookup resolves.
+    const oversized = fakeMicSocket();
+    const pendingOversized = router.attachMicrophoneWebSocket(oversized.socket, {
+      request: upgrade(),
+    });
+    oversized.binary(new Uint8Array(MAX_MIC_WS_FRAME_BYTES + 1));
+    expect(oversized.closed).toEqual({ code: 1009, reason: "message too large" });
+    resolveDevices(singleEmulator);
+    await pendingOversized;
+
+    const client = fakeMicSocket();
+    const pending = router.attachMicrophoneWebSocket(client.socket, { request: upgrade() });
+
+    // Send 60 ms of non-zero PCM while nothing is recording and device lookup is pending.
+    const preAttachFrame = encodeMicPcmFrame(constantPcm(20, 1_000), 44_100);
+    client.binary(preAttachFrame);
+    client.binary(preAttachFrame);
+    client.binary(preAttachFrame);
+
+    // Recording resumes (and finishes draining any stop carryover) before device lookup completes.
+    packets.length = 0;
+    recording = true;
+    await waitFor(() => packets.length > 0, "new recording to actively consume packets");
+    packets.length = 0;
+    resolveDevices(singleEmulator);
+    await pending;
+
+    expect(client.closed).toBeNull();
+    expect(client.sent[0]).toMatchObject({
+      type: "mic-status",
+      microphone: { serial: SERIAL, source: { kind: "stream" } },
+    });
+
+    // Wait for packets to flow without sending any more audio; none of the pre-attach 1_000 (500)
+    // samples may reach the recording.
+    const countAtAttach = packets.length;
+    await waitFor(() => packets.length >= countAtAttach + 4, "post-attach packets");
+    const hasSample = (bufs: Buffer[], value: number) =>
+      bufs.some((packet) => {
+        for (let offset = 0; offset < packet.length; offset += 2) {
+          if (packet.readInt16LE(offset) === value) return true;
+        }
+        return false;
+      });
+    expect(hasSample(packets, 500)).toBe(false);
+
+    // Fresh PCM sent after mic-status is delivered normally.
+    const countBeforeFresh = packets.length;
+    client.binary(encodeMicPcmFrame(constantPcm(60, 1_200), 44_100));
+    await waitFor(() => hasSample(packets.slice(countBeforeFresh), 600), "fresh post-attach PCM");
+    await router.stopAll();
+  });
+
+  test("allows explicitly targeted DELETE during an ADB disconnect while keeping the gRPC call open", async () => {
+    const bootId = "pid_550.ini:5500:8554";
+    let onlineDevices: Device[] = singleEmulator;
+    const packets: Buffer[] = [];
+    let opened = 0;
+    let ended = 0;
+    const injectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          openStream: async (): Promise<AudioInjectionStream> => {
+            opened++;
+            return {
+              done: new Promise<void>(() => {}),
+              write: async (audio) => {
+                packets.push(Buffer.from(audio));
+              },
+              end: async () => {
+                ended++;
+              },
+            };
+          },
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+    const router = createRouter(
+      {},
+      {
+        micInjectors: injectors,
+        listDevices: async () => onlineDevices,
+        listAllDevices: async () => onlineDevices,
+        createApp: async () => ({}) as EmuApp,
+      },
+    );
+
+    const live = fakeMicSocket();
+    await router.attachMicrophoneWebSocket(live.socket, { request: upgrade("?label=live") });
+    await waitFor(() => injectors.status(SERIAL).stream === "streaming", "gRPC stream to open");
+
+    // Simulate an ADB disconnect with the emulator process/boot unchanged.
+    onlineDevices = [];
+    const offlineList = await router.handleRequest(new Request("http://router.test/api/devices"));
+    expect(offlineList!.status).toBe(200);
+    expect(ended).toBe(0);
+    expect(live.closed).toBeNull();
+
+    // Explicit DELETE clears the source and closes the live socket while keeping injectAudio open.
+    const cleared = await router.handleRequest(
+      new Request(`http://router.test/api/microphone/audio?device=${SERIAL}`, {
+        method: "DELETE",
+      }),
+    );
+    expect(cleared!.status).toBe(200);
+    expect(await cleared!.json()).toMatchObject({
+      ok: true,
+      microphone: {
+        serial: SERIAL,
+        stream: "streaming",
+        source: { kind: "silence" },
+      },
+    });
+    expect(live.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "stopped" });
+    expect(live.closed).toEqual({ code: 1000, reason: "stopped" });
+    expect(opened).toBe(1);
+    expect(ended).toBe(0);
+
+    // After ADB recovers, the closed socket cannot inject audio and the gRPC call is still open.
+    onlineDevices = singleEmulator;
+    packets.length = 0;
+    live.binary(encodeMicPcmFrame(constantPcm(40, 1_000), 44_100));
+    await waitFor(() => packets.length >= 3, "silence packets after recovery");
+    expect(packets.every((packet) => packet.every((byte) => byte === 0))).toBe(true);
+    expect(opened).toBe(1);
+    expect(ended).toBe(0);
+    await router.stopAll();
+  });
 });
 
 describe("microphone socket adapters", () => {
@@ -1452,6 +1626,59 @@ describe("standalone server /ws/microphone", () => {
       expect(recorder.injectors.status(SERIAL)).toMatchObject({
         stream: "idle",
         source: { kind: "silence" },
+      });
+    } finally {
+      await started.stop();
+    }
+  });
+
+  test("rejects mismatched ?device= before upgrading without displacing the active socket", async () => {
+    const { started, recorder, base } = await standalone(SERIAL);
+    try {
+      const active = await openBrowserClient(
+        `ws://${base}/ws/microphone?token=${TOKEN}&label=owner`,
+      );
+      const injector = recorder.injectors.get(SERIAL);
+      await waitFor(() => injector.status().stream === "streaming", "the call to open");
+
+      // Mismatched ?device= on /ws/microphone returns 409 device_mismatch before upgrading.
+      const mismatchedWs = await fetch(
+        `http://${base}/ws/microphone?token=${TOKEN}&device=emulator-5556`,
+      );
+      expect(mismatchedWs.status).toBe(409);
+      expect(await mismatchedWs.json()).toEqual({
+        ok: false,
+        code: "device_mismatch",
+        error: "selected device is not active",
+      });
+
+      // Mismatched ?device= on HTTP microphone routes also returns 409 device_mismatch.
+      const mismatchedDel = await fetch(
+        `http://${base}/api/microphone/audio?token=${TOKEN}&device=emulator-5556`,
+        { method: "DELETE" },
+      );
+      expect(mismatchedDel.status).toBe(409);
+      expect(await mismatchedDel.json()).toEqual({
+        ok: false,
+        code: "device_mismatch",
+        error: "selected device is not active",
+      });
+
+      // Original socket keeps ownership and continues delivering audio to emulator-5554.
+      expect(active.messages.some((m) => m.type === "mic-stopped")).toBe(false);
+      recorder.packets.length = 0;
+      active.socket.send(encodeMicPcmFrame(constantPcm(60, 1_400), 44_100));
+      await waitFor(() => recorder.heard(700), "owner PCM after mismatched target");
+      expect(injector.status().source).toMatchObject({ kind: "stream", label: "owner" });
+
+      // Matching ?device= still upgrades normally and replaces the prior socket.
+      const matching = await openBrowserClient(
+        `ws://${base}/ws/microphone?token=${TOKEN}&device=${SERIAL}&label=replacement`,
+      );
+      expect(await active.closed).toEqual({ code: 1000, reason: "replaced" });
+      expect(matching.messages[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "replacement" } },
       });
     } finally {
       await started.stop();
