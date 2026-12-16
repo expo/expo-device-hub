@@ -283,16 +283,16 @@ describe.skipIf(process.platform === "win32")("AIM control lifecycle", () => {
     expect(await session.readFrame()).toMatchObject({ type: "frame", isKey: true });
     const early: unknown[] = [];
     session.onFatal((failure) => early.push(failure));
-    harness.proc.emit("exit", 0, null);
+    harness.proc.emit("exit", 9, null);
     harness.socket.emit("error", new Error("later failure"));
     const late: unknown[] = [];
     session.onFatal((failure) => late.push(failure));
 
     expect(early).toEqual([
       {
-        message: "scrcpy exited with code 0 signal null",
+        message: "scrcpy exited with code 9 signal null",
         code: "process-exit",
-        meta: { exitCode: 0 },
+        meta: { exitCode: 9 },
       },
     ]);
     expect(late).toEqual(early);
@@ -301,6 +301,26 @@ describe.skipIf(process.platform === "win32")("AIM control lifecycle", () => {
     await peer.closed;
     expect(harness.controlCloses).toBe(1);
     expect(harness.proc.listenerCount("exit")).toBe(0);
+  });
+
+  test("a clean disconnect after startup rejects input without ending video", async () => {
+    await using harness = await aimHarness();
+    const startup = harness.start();
+    const peer = await harness.peer;
+    peer.socket.write(Buffer.concat([PREAMBLE, CONFIG, KEY]));
+    const session = await startup;
+    const failures: unknown[] = [];
+    session.onFatal((failure) => failures.push(failure));
+
+    expect(harness.socket.listenerCount("end")).toBe(0);
+    harness.proc.emit("exit", 0, null);
+    harness.socket.emit("end");
+    harness.socket.emit("close", false);
+    await expect(
+      session.controls.enqueue({ type: "key", keycode: 66 }, PANEL).completion,
+    ).rejects.toThrow("scrcpy control socket closed");
+    expect(failures).toEqual([]);
+    expect(harness.controlCloses).toBe(0);
   });
 
   test("explicit shutdown closes both sides without a fatal event", async () => {

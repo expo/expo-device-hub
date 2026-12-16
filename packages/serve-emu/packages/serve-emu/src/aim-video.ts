@@ -14,14 +14,13 @@ import {
   type StartOpts,
 } from "./scrcpy.ts";
 import { procExitDetail } from "./session-status.ts";
-import type { EmuSession, StreamFailure } from "./stream-session.ts";
 
 export type AimVideoSession = Omit<ScrcpyControlSession, "transport"> &
   Pick<ScrcpySession, "meta" | "readFrame"> & {
     transport: "aim";
     controls: ControlInputQueue;
     startupSignal: AbortSignal;
-    onControlFailure: EmuSession["onFatal"];
+    stopStartupWatch(): void;
   };
 
 export type AimVideoDependencies = {
@@ -74,26 +73,16 @@ export async function subscribeAimVideo(socketPath: string, options: StartOpts) 
 }
 
 // @ref LLP 0008#aim-compositor-video — the compositor can outlive the input transport
-function watchAimControl(control: ScrcpyControlSession, callerSignal: AbortSignal | undefined) {
+function watchAimStartup(control: ScrcpyControlSession) {
   const { proc, controlSocket } = control;
   const failed = new AbortController();
-  let failure: StreamFailure | undefined;
-  const fail = (detail: StreamFailure, cause?: Error) => {
-    if (failure || callerSignal?.aborted) return;
-    failure = detail;
-    failed.abort(new Error(detail.message, { cause }));
-  };
   const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-    const { reason, ...detail } = procExitDetail(code, signal, control.stderrTail?.());
-    fail({ message: reason, ...detail });
+    const { reason } = procExitDetail(code, signal, control.stderrTail?.());
+    failed.abort(new Error(reason));
   };
-  const onError = (error: Error) =>
-    fail(
-      { message: `scrcpy control socket error: ${error.message}`, code: "control-socket-error" },
-      error,
-    );
-  const onClose = () =>
-    fail({ message: "scrcpy control socket closed", code: "control-socket-closed" });
+  const onError = (cause: Error) =>
+    failed.abort(new Error(`scrcpy control socket error: ${cause.message}`, { cause }));
+  const onClose = () => failed.abort(new Error("scrcpy control socket closed"));
 
   proc.on("exit", onExit);
   controlSocket.on("error", onError);
@@ -108,17 +97,6 @@ function watchAimControl(control: ScrcpyControlSession, callerSignal: AbortSigna
   }
   return {
     signal: failed.signal,
-    onFailure(listener: (failure: StreamFailure) => void) {
-      if (failure) {
-        listener(failure);
-        return () => {};
-      }
-      const notify = () => {
-        if (failure) listener(failure);
-      };
-      failed.signal.addEventListener("abort", notify, { once: true });
-      return () => failed.signal.removeEventListener("abort", notify);
-    },
     stop() {
       proc.off("exit", onExit);
       controlSocket.off("error", onError);
@@ -135,7 +113,7 @@ export async function openAimVideo(
 ): Promise<AimVideoSession> {
   const panel = await (dependencies.getDeviceSize ?? getDeviceSize)(options.serial);
   const control = await (dependencies.startScrcpyControl ?? startScrcpyControl)(options);
-  const watcher = watchAimControl(control, options.signal);
+  const watcher = watchAimStartup(control);
   const startupSignal = options.signal
     ? AbortSignal.any([options.signal, watcher.signal])
     : watcher.signal;
@@ -169,7 +147,7 @@ export async function openAimVideo(
       meta: video.meta,
       controls,
       startupSignal,
-      onControlFailure: watcher.onFailure,
+      stopStartupWatch: watcher.stop,
       readFrame: video.readFrame,
       close() {
         controls.close(new Error("AIM video session closed"));
@@ -180,7 +158,10 @@ export async function openAimVideo(
   } catch (error) {
     // The video reader wraps cancellation as a socket error. Keep the control
     // failure that triggered it, before closing control can emit another event.
-    const cause = watcher.signal.aborted ? watcher.signal.reason : error;
+    const cause =
+      startupSignal.aborted && startupSignal.reason === watcher.signal.reason
+        ? watcher.signal.reason
+        : error;
     subscription?.close();
     try {
       await closeControl();

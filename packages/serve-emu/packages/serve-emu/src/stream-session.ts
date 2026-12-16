@@ -181,8 +181,7 @@ export async function prepareDecodableScrcpySession(
       if (packet.type === "frame") gate.observe(packet);
     }
     await readiness;
-    // The gate can settle before it sees a terminal control failure. The watcher
-    // stays attached while the adapted AIM session takes over its notifications.
+    // Control can fail after the gate settles but before the live listeners take over.
     if (raw.transport === "aim") readinessSignal.throwIfAborted();
     return adaptScrcpySession(raw, undefined, buffered);
   } catch (error) {
@@ -229,13 +228,11 @@ export function adaptScrcpySession(
       code: "control-socket-error",
     });
   };
-  let stopWatchingControl: (() => void) | undefined;
-  if (raw.transport === "aim") {
-    stopWatchingControl = raw.onControlFailure(emitFatal);
-  } else {
-    raw.proc.on("exit", onExit);
-    raw.controlSocket.on("error", onControlError);
-  }
+  raw.proc.on("exit", onExit);
+  raw.controlSocket.on("error", onControlError);
+  // A clean disconnect blocks startup. Once live, the compositor can keep
+  // supplying a recording without a viewer to restart it.
+  if (raw.transport === "aim") raw.stopStartupWatch();
 
   return {
     mode: raw.transport,
@@ -256,12 +253,8 @@ export function adaptScrcpySession(
     close() {
       if (closeTask) return closeTask;
       closed = true;
-      if (stopWatchingControl) {
-        stopWatchingControl();
-      } else {
-        raw.proc.off("exit", onExit);
-        raw.controlSocket.off("error", onControlError);
-      }
+      raw.proc.off("exit", onExit);
+      raw.controlSocket.off("error", onControlError);
       if (raw.transport !== "aim" || controls !== raw.controls) {
         controls.close(new Error("stream session closed"));
       }

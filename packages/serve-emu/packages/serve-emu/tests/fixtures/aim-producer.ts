@@ -1,9 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { createServer, type Socket } from "node:net";
-import type { CreateAppDependencies } from "../../src/middleware.ts";
 import { FramedReader, type ScrcpyControlSession } from "../../src/scrcpy.ts";
-import { startEmuSession } from "../../src/stream-session.ts";
+import { startEmuSession, type StartEmuSessionOptions } from "../../src/stream-session.ts";
 
 export const AIM_FIXTURE_SIZE = { width: 128, height: 96 };
 const CONFIG_FLAG = 1n << 62n;
@@ -82,7 +81,7 @@ export function encodeAimVideoPackets({
 
 /**
  * A producer on a Unix socket that answers each `AIMV` subscription with the preamble and
- * `video`, then sends nothing more, as a compositor does for a screen that stays the same.
+ * `video`, then stays idle until the test sends more packets.
  */
 export async function startAimProducer(socketPath: string, video: Buffer) {
   const subscriptions: Buffer[] = [];
@@ -110,6 +109,9 @@ export async function startAimProducer(socketPath: string, video: Buffer) {
   return {
     /** The 20 bytes of each subscription, in the order in which they arrived. */
     subscriptions,
+    send(packets: Buffer) {
+      for (const socket of sockets) socket.write(packets);
+    },
     async close() {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((done) => server.close(() => done()));
@@ -121,13 +123,14 @@ export async function startAimProducer(socketPath: string, video: Buffer) {
  * `startSession` for `createApp`: the AIM subscription of `openAimVideo`, with a control
  * transport that needs no device. So a test runs the app's capture reader on a producer socket.
  */
-export const startAimSessionWithoutDevice: NonNullable<
-  CreateAppDependencies["startSession"]
-> = async (options) => {
+export async function startAimSessionWithoutDevice(
+  options: StartEmuSessionOptions,
+  control: EventEmitter,
+) {
   if (options.mode !== "aim" || options.aimVideo?.serial !== options.serial) {
     throw new Error(`no AIM video socket is bound to ${options.serial}`);
   }
-  const controlSocket = Object.assign(new EventEmitter(), {
+  const controlSocket = Object.assign(control, {
     writable: true,
     destroyed: false,
     write: () => true,
@@ -150,4 +153,4 @@ export const startAimSessionWithoutDevice: NonNullable<
       }),
     },
   });
-};
+}

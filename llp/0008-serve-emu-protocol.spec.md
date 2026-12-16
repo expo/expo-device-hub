@@ -70,9 +70,12 @@ The ordinary scrcpy control socket carries gestures [observed: `src/aim-video.ts
 The compositor can continue sending video after scrcpy exits or its control
 socket fails. Serve-emu watches the control transport from the time it opens.
 A process exit or control socket error or closure cancels the subscription
-handshake or the first-decodable-frame wait and closes both transports. The same
-watcher reports unexpected control loss after startup [observed:
-`src/aim-video.ts`, `src/stream-session.ts`, and `tests/aim-control-lifecycle.test.ts`].
+handshake or the first-decodable-frame wait and closes both transports. Once
+the session is ready, a clean control disconnect leaves the compositor running
+so a recording without a viewer still receives frames. Abnormal process exits
+and socket errors retain the usual live scrcpy failure handling [observed:
+`src/aim-video.ts`, `src/stream-session.ts`, `tests/aim-control-lifecycle.test.ts`
+and `tests/router-aim-recording.test.ts`].
 
 The AIM video frame follows the unrotated panel. By default, taps and touches
 use fractions of that frame, and `serve-emu` maps them to Android's
