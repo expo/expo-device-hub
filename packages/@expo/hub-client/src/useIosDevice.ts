@@ -483,9 +483,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
   const socketProtocols = useMemo(() => sessionTokenProtocols("ios", token), [token]);
   const connectionScope = active ? JSON.stringify([baseUrl, targetDevice, token]) : null;
-  // @ref LLP 0013#screen-only-connections — changing settleRead would restart discovery on every toggle
-  const { deviceSettingsStatus, resetRead, settleRead } =
-    useDeviceSettingsReadStatus(connectionScope);
+  const { deviceSettingsStatus, resetRead, settleRead } = useDeviceSettingsReadStatus(
+    screenOnly ? null : connectionScope,
+  );
   const deviceSettingVersionsRef = useRef(new Map<DeviceSettingKey, number>());
 
   // A refusal stays visible until server admission confirms recovery.
@@ -504,7 +504,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const events = eventLogState.events;
   const [eventsEnabled, setEventsEnabled] = useState(false);
   const [activity, setActivity] = useState<DeviceActivity | null>(null);
-  const [activityDiscoveryError, setActivityDiscoveryError] = useState<string | null>(null);
+  const [discoveryErrorScope, setDiscoveryErrorScope] = useState<string | null>(null);
   // The credentials above follow the options at once, but a new config waits for `/api`. Until
   // it arrives, the old config is not used, so its URLs never get another connection's token.
   // Effect cleanups still close the old connections with the credentials they opened them with.
@@ -515,6 +515,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   } | null>(null);
   const connection = resolvedConfig?.key === connectionScope ? resolvedConfig : null;
   const config = connection?.config ?? null;
+  // @ref LLP 0013#screen-only-connections — helper discovery outlives individual inspector reads
+  const discoveryFailed = active && !config && discoveryErrorScope === connectionScope;
   const inspectorConfig = screenOnly ? null : config;
   // @ref LLP 0015#temporary-drops — a helper restart keeps the stream mode and the device it showed
   // While a helper restarts, `/api` has no config for the same connection. The
@@ -1508,6 +1510,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   useEffect(() => {
     if (!active || !baseUrl) {
       setResolvedConfig(null);
+      setDiscoveryErrorScope(null);
       setStatus("idle");
       return;
     }
@@ -1590,6 +1593,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     const applyConfig = (value: PreviewApi | null) => {
       if (cancelled) return;
       const next = value?.url && value.device ? toMiddleware(value) : null;
+      setDiscoveryErrorScope(null);
       revision++;
       if (pollTimer) clearTimeout(pollTimer);
       pollTimer = null;
@@ -1652,7 +1656,6 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         const value = (await res.json()) as PreviewApi | null;
         // A pushed update is newer than an HTTP request that was already in flight.
         if (cancelled || requestRevision !== revision) return;
-        setActivityDiscoveryError(null);
         applyConfig(value);
         if (!(value?.url && value.device) && targetDevice && !startRequested) {
           startRequested = true;
@@ -1662,8 +1665,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         // A failed background refresh must not tear down a working video stream.
         if (!cancelled && requestRevision === revision) {
           if (!current) {
-            settleRead("error");
-            setActivityDiscoveryError(connectionKey(baseUrl, targetDevice, token));
+            setDiscoveryErrorScope(connectionKey(baseUrl, targetDevice, token));
           }
           pollTimer = setTimeout(resolve, RECONNECT_MS);
         }
@@ -1691,7 +1693,6 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     setInitialWebRtcCodec,
     sessionFetch,
     token,
-    settleRead,
     setError,
     setStatus,
   ]);
@@ -3156,12 +3157,11 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     activityStatus:
       !active || screenOnly || (config && !metricsPath)
         ? "idle"
-        : (!config && activityDiscoveryError === connectionScope) ||
-            (metricsPath && (!execWsUrl || !execToken))
+        : discoveryFailed || (metricsPath && (!execWsUrl || !execToken))
           ? "error"
           : activityStatus,
     deviceSettings: screenOnly ? null : deviceSettings,
-    deviceSettingsStatus: screenOnly ? "idle" : deviceSettingsStatus,
+    deviceSettingsStatus: !screenOnly && discoveryFailed ? "error" : deviceSettingsStatus,
     deviceSettingsPending,
     setDeviceSetting,
     displayWidthDp: null,

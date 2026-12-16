@@ -70,6 +70,7 @@ let renderer: ReactTestRenderer | undefined;
 let discovery: "ready" | "unsupported" | "error";
 let client: DeviceClient;
 const committedStatuses: DeviceClient["activityStatus"][] = [];
+const settingsStatuses: DeviceClient["deviceSettingsStatus"][] = [];
 let trackedRenders: number;
 let selectedRenders: number;
 let controlRenders: number;
@@ -78,6 +79,7 @@ beforeEach(() => {
   jest.useFakeTimers();
   discovery = "ready";
   committedStatuses.length = 0;
+  settingsStatuses.length = 0;
   trackedRenders = selectedRenders = controlRenders = 0;
   Socket.instances = [];
   Socket.fail = false;
@@ -127,6 +129,10 @@ function iosConfig(unsupported = false) {
 
 function Observe() {
   client = useDeviceClientSelector((client) => client);
+  const { deviceSettingsStatus } = client;
+  useLayoutEffect(() => {
+    settingsStatuses.push(deviceSettingsStatus);
+  }, [deviceSettingsStatus]);
   return null;
 }
 function TrackedStatus() {
@@ -313,6 +319,38 @@ test("reopening iOS activity waits for new metrics without restarting attached l
   await act(async () => channel("ios").frame("message", sample));
   expect(committedStatuses).toEqual(["loading", "ready"]);
 });
+
+test.each([true, false])(
+  "iOS reports the current discovery state on reopen (recovered: %p)",
+  async (recovered) => {
+    await render("ios", { screenOnly: true });
+    const socket = Socket.instances.find((socket) => socket.streams.has("/ios/api/events"))!;
+    discovery = "error";
+    await act(async () =>
+      socket.onmessage?.({
+        data: JSON.stringify({
+          sub: socket.streams.get("/ios/api/events"),
+          data: "data: null\n\n",
+        }),
+      }),
+    );
+    await act(async () => {
+      jest.advanceTimersByTime(1500);
+    });
+    if (recovered) {
+      discovery = "ready";
+      await act(async () => {
+        jest.advanceTimersByTime(1500);
+      });
+    }
+    expect(client.deviceSettingsStatus).toBe("idle");
+    settingsStatuses.length = 0;
+    await render("ios");
+    expect(settingsStatuses).toEqual(recovered ? ["loading", "ready"] : ["error"]);
+    expect(client.activityStatus).toBe(recovered ? "loading" : "error");
+    expect(socket.closed).toBe(false);
+  },
+);
 
 test("iOS distinguishes discovery failures and unsupported activity", async () => {
   discovery = "error";

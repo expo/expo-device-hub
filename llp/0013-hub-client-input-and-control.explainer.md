@@ -77,11 +77,11 @@ Both adapters stop reading the foreground app, activity metrics, device
 settings and encoder settings. Camera, location and app permissions are
 unavailable. Activity and settings report `idle`. Turning the option off starts
 fresh reads. Replies to old settings reads cannot populate the new state.
-On iOS, discovery uses the settings callback `settleRead` to report failures.
-Changing its identity would restart discovery, so the adapter keeps it scoped
-to the connection and reports `idle` while the inspector is closed. The new
-metrics subscription starts at `loading` and leaves attached logs and events
-on their original subscriptions [observed: `useDeviceSettingsReadStatus.ts`,
+On iOS, discovery tracks its own failures for the connection. Opening the
+inspector leaves discovery running. Settings and activity report a current
+failure, or start at `loading` if the helper has recovered. The new metrics
+subscription leaves attached logs and events on their original subscriptions
+[observed: `useDeviceSettingsReadStatus.ts`,
 `useActivityStatus.ts`, `useIosDevice.ts`, `__tests__/screen-only.test.tsx`
 and `__tests__/activity-status.test.tsx`].
 
