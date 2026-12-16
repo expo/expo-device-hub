@@ -212,6 +212,25 @@ test("probe skips a renamed exec child once its path leaves launchd_sim", () => 
   }
 });
 
+test("probe rejects a renamed child when its path or identity cannot be confirmed", () => {
+  for (const [mode, diagnostic] of [
+    ["ARGS_RENAMED_PATH_EACCES", "read process path for process 424242: Permission denied"],
+    [
+      "ARGS_RENAMED_PATH_REUSED_PID",
+      "cannot confirm Simulator boot candidate identity for process 424242",
+    ],
+  ] as const) {
+    expect(() =>
+      run(visibilityProbe, [uid], {
+        ...process.env,
+        EG_TEST_PROBE_ERROR: mode,
+        EG_TEST_PROBE_UDID: uid,
+        LC_ALL: "C",
+      }),
+    ).toThrow(diagnostic);
+  }
+});
+
 test("probe enforces post-read identity checks on matching and nonmatching argument reads", () => {
   expect(
     run(visibilityProbe, [uid], {

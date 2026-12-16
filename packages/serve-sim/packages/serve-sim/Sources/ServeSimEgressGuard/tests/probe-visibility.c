@@ -13,6 +13,11 @@ static int is_mode(const char *mode) {
   return failure && strcmp(failure, mode) == 0;
 }
 
+static int is_renamed_nonmatch(void) {
+  return is_mode("ARGS_RENAMED_NONMATCH") || is_mode("ARGS_RENAMED_PATH_EACCES") ||
+         is_mode("ARGS_RENAMED_PATH_REUSED_PID");
+}
+
 static int write_procargs(void *out, size_t *out_size, const char *udid) {
   if (!out || !out_size || !udid) {
     errno = EINVAL;
@@ -56,7 +61,7 @@ int proc_listpids(uint32_t type, uint32_t uid, void *buffer, int bytes) {
     return -1;
   }
   if (is_mode("PRE_EXEC_CHILD") || is_mode("ARGS_RENAMED_EXEC_CHILD") ||
-      is_mode("ARGS_RENAMED_NONMATCH")) {
+      is_renamed_nonmatch()) {
     const int needed = (int)(2 * sizeof(int));
     if (!buffer) return needed;
     if (bytes < needed) return -1;
@@ -106,12 +111,15 @@ int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int bytes
       }
       return bytes;
     }
-    if (is_mode("ARGS_RENAMED_EXEC_CHILD") || is_mode("ARGS_RENAMED_NONMATCH")) {
+    if (is_mode("ARGS_RENAMED_EXEC_CHILD") || is_renamed_nonmatch()) {
       info->pbi_flags = PROC_FLAG_LP64 | PROC_FLAG_EXEC;
       if (pid == 424242) {
         info->pbi_ppid = 424243;
         info->pbi_start_tvusec = 200;
         strcpy(info->pbi_comm, call == 1 ? "launchd_sim" : "SpringBoard");
+        if (is_mode("ARGS_RENAMED_PATH_REUSED_PID") && call >= 3) {
+          info->pbi_start_tvusec = 999;
+        }
       } else {
         info->pbi_ppid = 1;
         strcpy(info->pbi_comm, "launchd_sim");
@@ -140,8 +148,12 @@ int proc_pidpath(int pid, void *buffer, uint32_t size) {
   const char *failure = getenv("EG_TEST_PROBE_ERROR");
   static int path_reads;
   const int call = pid == 424242 ? ++path_reads : 0;
+  if (is_mode("ARGS_RENAMED_PATH_EACCES") && call == 2) {
+    errno = EACCES;
+    return 0;
+  }
   if ((is_mode("ARGS_RENAMED_EXEC_CHILD") && pid == 424242 && call >= 3) ||
-      (is_mode("ARGS_RENAMED_NONMATCH") && pid == 424242 && call >= 2)) {
+      (is_renamed_nonmatch() && pid == 424242 && call >= 2)) {
     const char child_path[] = "/stub/SpringBoard";
     if (size >= sizeof child_path) {
       memcpy(buffer, child_path, sizeof child_path);
@@ -195,7 +207,7 @@ int sysctl(int *name, unsigned int length, void *out, size_t *out_size, void *in
     }
     return write_procargs(out, out_size, getenv("EG_TEST_PROBE_UDID"));
   }
-  if (is_mode("ARGS_RENAMED_NONMATCH")) {
+  if (is_renamed_nonmatch()) {
     if (name[2] == 424242) {
       return write_procargs(out, out_size, "00000000-0000-4000-8000-000000000000");
     }
