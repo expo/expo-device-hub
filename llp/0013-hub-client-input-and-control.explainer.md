@@ -81,6 +81,10 @@ Device settings keep their pending writes across inspector toggles. A fresh
 read skips keys whose writes are still pending or overlapped the read [observed:
 `useIosDevice.ts`, `useAndroidDevice.ts` and
 `__tests__/device-settings-read-status.test.tsx`].
+Location writes and Android camera updates also stay pending until they settle.
+iOS keeps the last confirmed fix for the same simulator because serve-sim has no
+location read [observed: `useDeviceLocation.ts`, `useAndroidCamera.ts`,
+`useIosDevice.ts` and `__tests__/screen-only.test.tsx`].
 Closing the inspector cancels encoder reads and lets a pending write finish for
 the same device. A successful Android encoder change still restarts WebRTC and
 waits for fresh video. Reading the settings leaves the peer alone [observed:

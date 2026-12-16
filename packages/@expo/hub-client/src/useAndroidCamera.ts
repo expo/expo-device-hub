@@ -57,7 +57,7 @@ export function useAndroidCamera({
 
   const writeCameraImage = useCallback(
     (facing: DeviceCameraFacing, init: RequestInit) => {
-      if (!baseUrl) return;
+      if (!active || !baseUrl) return;
       const tracker = writeTrackerRef.current;
       const request = tracker.start(facing);
       if (!request) return;
@@ -100,7 +100,7 @@ export function useAndroidCamera({
           if (tracker.finish(request)) setCameraPending(tracker.pending);
         });
     },
-    [baseUrl, device, scope, scopeRef, sessionFetch, token],
+    [active, baseUrl, device, scope, scopeRef, sessionFetch, token],
   );
 
   const setCameraImage = useCallback(
@@ -120,11 +120,15 @@ export function useAndroidCamera({
 
   useEffect(() => {
     const tracker = writeTrackerRef.current;
-    tracker.reset();
     for (const facing of CAMERA_FACINGS) writeVersionsRef.current[facing]++;
     setCameraPending(NO_PENDING_CAMERA_WRITES);
     setCamera(NO_ANDROID_CAMERA);
     setCameraError(null);
+    return () => tracker.reset();
+  }, [scope, token]);
+
+  useEffect(() => {
+    const tracker = writeTrackerRef.current;
     if (!active || !baseUrl) {
       return;
     }
@@ -165,15 +169,14 @@ export function useAndroidCamera({
       cancelled = true;
       clearInterval(timer);
       controller?.abort();
-      tracker.reset();
     };
   }, [active, baseUrl, device, scope, scopeRef, sessionFetch, token]);
 
   return {
-    camera: camera.status,
-    cameraSupported: camera.supported,
+    camera: active ? camera.status : null,
+    cameraSupported: active && camera.supported,
     cameraPending,
-    cameraError,
+    cameraError: active ? cameraError : null,
     setCameraImage,
     clearCameraImage,
   };

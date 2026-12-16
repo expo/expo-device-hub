@@ -692,7 +692,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const { camera, cameraSupported, cameraPending, cameraError, setCameraImage, clearCameraImage } =
     useAndroidCamera({
       active: inspectorActive,
-      baseUrl: inspectorActive ? baseUrl : null,
+      baseUrl: baseUrl ?? null,
       device: targetDevice,
       scope: deviceScope,
       scopeRef: deviceScopeRef,
@@ -714,7 +714,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const accessibilityState = useAccessibility(accessibilityLoader);
 
   const locationUrl =
-    inspectorActive && baseUrl ? deviceApiUrl(baseUrl, "/api/location", targetDevice) : null;
+    active && baseUrl ? deviceApiUrl(baseUrl, "/api/location", targetDevice) : null;
   const locationBackend = useMemo<DeviceLocationBackend | null>(
     () =>
       locationUrl === null
@@ -732,7 +732,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     setLocation,
     clearLocation,
     locationCapabilities,
-  } = useDeviceLocation(locationBackend);
+  } = useDeviceLocation(locationBackend, inspectorActive);
 
   const permissionsBackend = useMemo(
     () =>

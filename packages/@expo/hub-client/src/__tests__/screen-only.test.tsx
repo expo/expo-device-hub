@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { useLayoutEffect } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
-import { DeviceClientProvider } from "../DeviceClientProvider";
+import { DeviceClientProvider, useDeviceClientSelector } from "../DeviceClientProvider";
 import { WS_MSG_INPUT_ADMITTED } from "../input-protocol";
 import type { DeviceClient } from "../types";
 import { useDeviceClient } from "../useDeviceClient";
@@ -20,21 +20,60 @@ afterEach(async () => {
   restoreGlobals();
 });
 
+function stubDeviceEnvironment() {
+  const baseUrl = "https://hub.test";
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    location: new URL(baseUrl),
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  });
+  stubGlobal("document", Object.assign(new EventTarget(), { hidden: false }));
+  stubGlobal("RTCPeerConnection", Peer);
+  stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+  const sources: Source[] = [];
+  class Source extends EventTarget {
+    closed = false;
+    constructor() {
+      super();
+      sources.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  stubGlobal("EventSource", Source);
+  const sockets: Socket[] = [];
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    sent: (string | ArrayBuffer)[] = [];
+    onopen?: () => void;
+    onmessage?: (event: { data: string | ArrayBuffer }) => void;
+    constructor(readonly url: string) {
+      sockets.push(this);
+      queueMicrotask(() => {
+        this.onopen?.();
+        if (url.endsWith("/exec-ws")) this.onmessage?.({ data: '{"ready":true}' });
+      });
+    }
+    send(data: string | ArrayBuffer) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  stubGlobal("WebSocket", Socket);
+  return { baseUrl, sources, sockets };
+}
+
 test.each(["ios", "android"] as const)(
   "%s: screenOnly keeps video and input alive while inspector subscriptions change",
   async (platform) => {
-    const baseUrl = "https://hub.test";
-    stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    stubGlobal("window", {
-      location: new URL(baseUrl),
-      addEventListener() {},
-      removeEventListener() {},
-      setTimeout,
-      clearTimeout,
-    });
-    stubGlobal("document", Object.assign(new EventTarget(), { hidden: false }));
-    stubGlobal("RTCPeerConnection", Peer);
-    stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+    const { baseUrl, sources, sockets } = stubDeviceEnvironment();
     const requests: string[] = [];
     let releaseDiscovery!: () => void;
     const discovery = new Promise<void>((resolve) => {
@@ -69,41 +108,6 @@ test.each(["ios", "android"] as const)(
       if (path.endsWith("/webrtc/offer")) return Response.json({ type: "answer", sdp: "answer" });
       return Response.json({}, { status: 404 });
     });
-
-    const sources: Source[] = [];
-    class Source extends EventTarget {
-      closed = false;
-      constructor() {
-        super();
-        sources.push(this);
-      }
-      close() {
-        this.closed = true;
-      }
-    }
-    stubGlobal("EventSource", Source);
-    const sockets: Socket[] = [];
-    class Socket {
-      static OPEN = 1;
-      readyState = 1;
-      sent: (string | ArrayBuffer)[] = [];
-      onopen?: () => void;
-      onmessage?: (event: { data: string | ArrayBuffer }) => void;
-      constructor(readonly url: string) {
-        sockets.push(this);
-        queueMicrotask(() => {
-          this.onopen?.();
-          if (url.endsWith("/exec-ws")) this.onmessage?.({ data: '{"ready":true}' });
-        });
-      }
-      send(data: string | ArrayBuffer) {
-        this.sent.push(data);
-      }
-      close() {
-        this.readyState = 3;
-      }
-    }
-    stubGlobal("WebSocket", Socket);
 
     const video = new Video(true);
     const statuses: string[] = [];
@@ -197,3 +201,113 @@ test.each(["ios", "android"] as const)(
     expect(requests.filter((path) => path === "/api")).toHaveLength(1);
   },
 );
+
+async function mountInspector(platform: "ios" | "android") {
+  let client!: DeviceClient;
+  function Inspector() {
+    client = useDeviceClientSelector((value) => value);
+    return null;
+  }
+  const render = async (screenOnly: boolean, device = "DEVICE-A") => {
+    const tree = (
+      <DeviceClientProvider
+        platform={platform}
+        options={{ baseUrl: "https://hub.test", streamMode: "mjpeg", device, screenOnly }}
+      >
+        <Inspector />
+      </DeviceClientProvider>
+    );
+    await act(async () => {
+      if (renderer) renderer.update(tree);
+      else renderer = create(tree);
+    });
+  };
+  await render(false);
+  return {
+    get client() {
+      return client;
+    },
+    render,
+  };
+}
+
+test("iOS retains a confirmed location and serializes changes for the same simulator", async () => {
+  const { baseUrl, sockets } = stubDeviceEnvironment();
+  stubGlobal("fetch", async (url: string) => {
+    const { pathname, searchParams } = new URL(url);
+    const device = searchParams.get("device");
+    if (pathname === "/api")
+      return Response.json({ device, url: baseUrl + "/helper/" + device, execToken: "test-token" });
+    return Response.json({}, { status: 404 });
+  });
+  const hub = await mountInspector("ios");
+  const control = sockets.find((socket) => socket.url.endsWith("/exec-ws"))!;
+  const actions = () =>
+    control.sent.map((data) => JSON.parse(String(data))).filter((message) => message.action);
+  const fix = { latitude: 1, longitude: 2 };
+  await act(async () => hub.client.setLocation(fix));
+  expect(hub.client.locationPending).toBe(true);
+  await hub.render(true);
+  expect(hub.client.capabilities.location).toBe(false);
+  await hub.render(false);
+  await act(async () => hub.client.clearLocation());
+  expect(actions().map((message) => message.action)).toEqual(["location.set"]);
+  await act(async () =>
+    control.onmessage?.({ data: JSON.stringify({ id: actions()[0].id, exitCode: 0 }) }),
+  );
+  expect(hub.client.locationPending).toBe(false);
+  expect(hub.client.location).toEqual(fix);
+  await hub.render(true);
+  await act(async () => hub.client.clearLocation());
+  expect(actions()).toHaveLength(1);
+  await hub.render(false);
+  expect(hub.client.location).toEqual(fix);
+  await hub.render(false, "DEVICE-B");
+  expect(hub.client.location).toBeNull();
+});
+
+test("Android keeps pending location and camera writes through fresh inspector reads", async () => {
+  stubDeviceEnvironment();
+  const writes: { path: string; finish: (response: Response) => void }[] = [];
+  const camera = {
+    supported: true,
+    wiredAtLaunch: true,
+    feeds: [{ facing: "front", placeholder: true, present: false }],
+  };
+  stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (init?.method === "POST" || init?.method === "DELETE") {
+      return new Promise<Response>((finish) => writes.push({ path, finish }));
+    }
+    if (path === "/api/camera") return Response.json({ ok: true, camera });
+    if (path === "/api/location") return Response.json({ emulator: true, location: null });
+    return Response.json({}, { status: 404 });
+  });
+  const hub = await mountInspector("android");
+  const fix = { latitude: 1, longitude: 2 };
+  const write = () =>
+    act(async () => {
+      hub.client.setLocation(fix);
+      hub.client.clearCameraImage("front");
+    });
+  await write();
+  await hub.render(true);
+  expect(hub.client.capabilities.location).toBe(false);
+  expect(hub.client.capabilities.camera).toBe(false);
+  await write();
+  await hub.render(false);
+  expect(hub.client.locationPending).toBe(true);
+  expect(hub.client.cameraPending.has("front")).toBe(true);
+  await write();
+  expect(writes.map((write) => write.path)).toEqual(["/api/location", "/api/camera/image"]);
+  await act(async () => {
+    writes[0]!.finish(Response.json({ ok: true, location: fix }));
+    writes[1]!.finish(Response.json({ ok: true, camera }));
+  });
+  expect(hub.client.location).toEqual(fix);
+  expect(hub.client.locationPending).toBe(false);
+  expect(hub.client.cameraPending.size).toBe(0);
+  await hub.render(true);
+  await write();
+  expect(writes).toHaveLength(2);
+});

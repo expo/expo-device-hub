@@ -2623,12 +2623,12 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   );
 
   const locationBackend = useMemo<DeviceLocationBackend | null>(() => {
-    if (!runAction || !inspectorDevice) return null;
+    if (!runAction || !deviceUdid) return null;
     return {
-      set: (fix) => setIosLocation(runAction, inspectorDevice, fix),
-      clear: () => clearIosLocation(runAction, inspectorDevice),
+      set: (fix) => setIosLocation(runAction, deviceUdid, fix),
+      clear: () => clearIosLocation(runAction, deviceUdid),
     };
-  }, [runAction, inspectorDevice]);
+  }, [runAction, deviceUdid]);
   const {
     location,
     locationPending,
@@ -2636,7 +2636,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     setLocation,
     clearLocation,
     locationCapabilities,
-  } = useDeviceLocation(locationBackend);
+  } = useDeviceLocation(locationBackend, !screenOnly);
 
   const permissionsBackend = useMemo(
     () => (runAction && inspectorDevice ? iosPermissionsBackend(runAction, inspectorDevice) : null),
