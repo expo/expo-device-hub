@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { useLayoutEffect } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { androidStreamSettingsPatch, parseAndroidStreamSettings } from "../android-stream-settings";
@@ -232,6 +233,45 @@ for (const outcome of ["success", "failure", "superseded"] as const) {
     );
   });
 }
+
+test("the first reopened encoder snapshot blocks edits until the new read settles", async () => {
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let finishRead!: (response: Response) => void;
+  const fresh = new Promise<Response>((resolve) => {
+    finishRead = resolve;
+  });
+  const methods: string[] = [];
+  stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    methods.push(init?.method ?? "GET");
+    return methods.length === 1 ? Response.json({ maxDimension: 1080 }) : fresh;
+  });
+  const snapshots: [number | undefined, boolean][] = [];
+  function Harness({ enabled, reopen = false }: { enabled: boolean; reopen?: boolean }) {
+    const { streamSettings, streamSettingsPending, updateStreamSettings } =
+      useStreamSettingsResource({
+        enabled,
+        url: "https://hub.test/stream-settings",
+        initialSettings: null,
+        parse: parseAndroidStreamSettings,
+        toPatch: androidStreamSettingsPatch,
+      });
+    useLayoutEffect(() => {
+      if (!reopen) return;
+      snapshots.push([streamSettings?.maxDimension, streamSettingsPending]);
+      if (snapshots.length === 1) updateStreamSettings({ maxDimension: 480 });
+    }, [reopen, streamSettings, streamSettingsPending, updateStreamSettings]);
+    return null;
+  }
+  await act(async () => {
+    renderer = create(<Harness enabled />);
+  });
+  await act(async () => renderer!.update(<Harness enabled={false} />));
+  await act(async () => renderer!.update(<Harness enabled reopen />));
+  expect(snapshots).toEqual([[1080, true]]);
+  expect(methods).toEqual(["GET", "GET"]);
+  await act(async () => finishRead(Response.json({ maxDimension: 720 })));
+  expect(snapshots.at(-1)).toEqual([720, false]);
+});
 
 class ControlSocket {
   static OPEN = 1;
