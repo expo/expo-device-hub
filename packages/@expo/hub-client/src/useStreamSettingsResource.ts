@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { type SessionFetch } from "./session-token";
 import { DEFAULT_DEVICE_STREAM_SETTINGS, sameDeviceStreamSettings } from "./stream-settings";
@@ -38,11 +38,21 @@ export function useStreamSettingsResource({
   const [settled, setSettled] = useState<{ url: string; fetchImpl: SessionFetch } | null>(null);
   const [writing, setWriting] = useState(false);
   // @ref LLP 0013#screen-only-connections — the first snapshot precedes the effect that starts the GET
-  const reading = enabled && !!url && (settled?.url !== url || settled.fetchImpl !== fetchImpl);
+  const editable =
+    enabled && url && settled?.url === url && settled.fetchImpl === fetchImpl ? settled : null;
   const requestRef = useRef(0);
   const settingsRef = useRef<DeviceStreamEncoderSettings | null>(initialSettings);
   const readControllerRef = useRef<AbortController | null>(null);
   const writeControllerRef = useRef<AbortController | null>(null);
+  const editableRef = useRef<typeof editable>(null);
+
+  // A deferred edit must still belong to the inspector that scheduled it.
+  useLayoutEffect(() => {
+    editableRef.current = editable;
+    return () => {
+      editableRef.current = null;
+    };
+  }, [editable]);
 
   const requestStreamSettings = useCallback(
     async (clearPendingWhenDone: boolean) => {
@@ -104,7 +114,13 @@ export function useStreamSettingsResource({
   const updateStreamSettings = useCallback(
     (patch: Partial<DeviceStreamEncoderSettings>) => {
       const requestPatch = toPatch(patch);
-      if (!enabled || !url || !requestPatch || reading || writeControllerRef.current) return;
+      if (
+        !editable ||
+        editableRef.current !== editable ||
+        !requestPatch ||
+        writeControllerRef.current
+      )
+        return;
       const previous = settingsRef.current ?? DEFAULT_DEVICE_STREAM_SETTINGS;
       const optimistic = parse({ ...previous, ...requestPatch }, previous);
       if (!optimistic) return;
@@ -117,7 +133,7 @@ export function useStreamSettingsResource({
       setStreamSettings(optimistic);
       setWriting(true);
       // Let the device client wait for the write before replacing its transport.
-      return fetchImpl(url, {
+      return fetchImpl(editable.url, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(requestPatch),
@@ -148,7 +164,7 @@ export function useStreamSettingsResource({
           }
         });
     },
-    [enabled, fetchImpl, parse, reading, toPatch, url],
+    [editable, fetchImpl, parse, toPatch],
   );
 
   const refreshStreamSettings = useCallback(() => {
@@ -157,7 +173,7 @@ export function useStreamSettingsResource({
 
   return {
     streamSettings: enabled ? streamSettings : null,
-    streamSettingsPending: reading || writing,
+    streamSettingsPending: (enabled && !!url && !editable) || writing,
     streamSettingsWriting: writing,
     updateStreamSettings,
     refreshStreamSettings,

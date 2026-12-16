@@ -105,8 +105,9 @@ location read [observed: `useDeviceLocation.ts`, `useAndroidCamera.ts`,
 
 Closing the inspector cancels encoder reads and lets a pending write finish for
 the same device. On reopen, even the first snapshot locks edits until the fresh
-read settles or the pending write supplies the result. A successful Android
-encoder change still restarts WebRTC and waits for fresh video. Reading the
+read settles or the pending write supplies the result. Delayed edits from an
+earlier inspector cannot cancel that read or overwrite its result. A successful
+Android encoder change still restarts WebRTC and waits for fresh video. Reading the
 settings leaves the peer alone [observed:
 `useStreamSettingsResource.ts`, `useAndroidDevice.ts`,
 `__tests__/webrtc-stream-restart.test.tsx` and `__tests__/screen-only.test.tsx`].

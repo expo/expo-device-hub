@@ -246,6 +246,7 @@ test("the first reopened encoder snapshot blocks edits until the new read settle
     return methods.length === 1 ? Response.json({ maxDimension: 1080 }) : fresh;
   });
   const snapshots: [number | undefined, boolean][] = [];
+  let previousUpdate!: ReturnType<typeof useStreamSettingsResource>["updateStreamSettings"];
   function Harness({ enabled, reopen = false }: { enabled: boolean; reopen?: boolean }) {
     const { streamSettings, streamSettingsPending, updateStreamSettings } =
       useStreamSettingsResource({
@@ -256,21 +257,26 @@ test("the first reopened encoder snapshot blocks edits until the new read settle
         toPatch: androidStreamSettingsPatch,
       });
     useLayoutEffect(() => {
+      if (enabled && !reopen && !streamSettingsPending) previousUpdate = updateStreamSettings;
       if (!reopen) return;
       snapshots.push([streamSettings?.maxDimension, streamSettingsPending]);
       if (snapshots.length === 1) updateStreamSettings({ maxDimension: 480 });
-    }, [reopen, streamSettings, streamSettingsPending, updateStreamSettings]);
+    }, [enabled, reopen, streamSettings, streamSettingsPending, updateStreamSettings]);
     return null;
   }
   await act(async () => {
     renderer = create(<Harness enabled />);
   });
   await act(async () => renderer!.update(<Harness enabled={false} />));
+  expect(previousUpdate({ maxDimension: 480 })).toBeUndefined();
   await act(async () => renderer!.update(<Harness enabled reopen />));
+  expect(previousUpdate({ maxDimension: 480 })).toBeUndefined();
   expect(snapshots).toEqual([[1080, true]]);
   expect(methods).toEqual(["GET", "GET"]);
   await act(async () => finishRead(Response.json({ maxDimension: 720 })));
   expect(snapshots.at(-1)).toEqual([720, false]);
+  expect(previousUpdate({ maxDimension: 480 })).toBeUndefined();
+  expect(methods).toEqual(["GET", "GET"]);
 });
 
 class ControlSocket {
