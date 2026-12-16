@@ -2116,7 +2116,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const { deviceSettingsStatus, resetRead, settleRead } =
     useDeviceSettingsReadStatus(inspectorScope);
 
-  // The device owns pending writes. Closing the inspector only ends the poll.
+  // @ref LLP 0013#screen-only-connections — restarting a poll must not unlock an outstanding write
   useEffect(() => {
     const tracker = deviceSettingWriteTrackerRef.current;
     for (const key of ANDROID_DEVICE_SETTING_KEYS) deviceSettingVersionsRef.current[key]++;

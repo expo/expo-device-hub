@@ -483,6 +483,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
   const socketProtocols = useMemo(() => sessionTokenProtocols("ios", token), [token]);
   const connectionScope = active ? JSON.stringify([baseUrl, targetDevice, token]) : null;
+  // @ref LLP 0013#screen-only-connections — changing settleRead would restart discovery on every toggle
   const { deviceSettingsStatus, resetRead, settleRead } =
     useDeviceSettingsReadStatus(connectionScope);
   const deviceSettingVersionsRef = useRef(new Map<DeviceSettingKey, number>());
