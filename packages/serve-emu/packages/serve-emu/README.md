@@ -105,7 +105,7 @@ The download comes from the scrcpy GitHub release. To use a mirror, set `SERVE_E
 ## CLI
 
 ```text
-serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode scrcpy|grpc-screenshot] [--grpc-image-mode png|mmap|rgb888] [--input-source scrcpy|grpc] [--encoder software|hardware] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms] [--max-apk-upload-bytes N] [--max-media-upload-bytes N]
+serve-emu [-p <port>] [--host <addr>] [--token <secret>] [-s <serial>] [--stream-mode scrcpy|grpc-screenshot|aim] [--aim-video-socket PATH] [--grpc-image-mode png|mmap|rgb888] [--input-source scrcpy|grpc] [--encoder software|hardware] [--max-fps N] [--bit-rate N] [--max-size N] [--key-frame-interval sec] [--repeat-frame-ms ms] [--max-apk-upload-bytes N] [--max-media-upload-bytes N]
 serve-emu --transport webrtc [--stun-url url[,url...]] [--turn-url url[,url...] --turn-username user --turn-credential pass]
 serve-emu --avd <name> [--gpu <mode>] [--restart-avd] [--camera] [--camera-image <path.png>]
 serve-emu --avd-list
@@ -119,7 +119,8 @@ serve-emu --running-avds
 | `--token`                   | none                 | Shared secret required on every data-bearing request. Auto-generated for non-loopback binds if omitted. Must not be empty and can contain only letters, digits, and `-._~`                                                        |
 | `--unsafe-no-auth`          | false                | Allow a non-loopback bind with **no** authentication (dangerous)                                                                                                                                                                  |
 | `-s, --serial`              | auto                 | adb device serial; required when multiple devices are online                                                                                                                                                                      |
-| `--stream-mode`             | `scrcpy`             | Screen capture source: `scrcpy`, or emulator-only host capture through `grpc-screenshot`                                                                                                                                          |
+| `--stream-mode`             | `scrcpy`             | Screen capture source: `scrcpy`, emulator-only `grpc-screenshot`, or the configured AIM compositor                                                                                                                                |
+| `--aim-video-socket`        | none                 | Use an AIM compositor socket at an absolute path for the explicitly selected `--serial`.                                                                                                                                          |
 | `--encoder`                 | `software`           | Host H.264 encoder for gRPC streaming: `software` uses libx264; `hardware` requires VideoToolbox, NVENC, or VAAPI. No software fallback                                                                                           |
 | `--grpc-image-mode`         | `png`                | gRPC screenshot image delivery: compressed in-band `png`, raw pixels through shared-memory `mmap`, or raw pixels in each gRPC message with `rgb888`. The selected mode is strict; capture errors do not fall back to another mode |
 | `--input-source`            | `scrcpy`             | Input transport for gRPC streaming: a control-only `scrcpy` server, or the emulator's `grpc` endpoint                                                                                                                             |

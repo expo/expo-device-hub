@@ -395,11 +395,8 @@ export interface DeviceStreamEncoderSettings {
   h264Fps: number;
 }
 
-/**
- * Android capture implementations exposed by serve-emu. `emulator-capture` is the experimental
- * expo-emulator-capture agent inside an emulator.
- */
-export type DeviceStreamSource = "scrcpy" | "grpc-screenshot" | "emulator-capture";
+/** Capture sources offered for the selected Android device. */
+export type DeviceStreamSource = "scrcpy" | "grpc-screenshot" | "emulator-capture" | "aim";
 
 /** Pixel delivery selected for the emulator gRPC screenshot source. */
 export type DeviceGrpcImageMode = "png" | "mmap" | "rgb888";
@@ -589,7 +586,7 @@ export interface DeviceStreamStats {
   serverStale: boolean;
 }
 
-/** A rectangle in 0..1 screen fractions, so every platform taps through `sendTouch` unchanged. */
+/** A rectangle in fractions of the current logical display, which may be rotated relative to video. */
 export interface AccessibilityFrame {
   x: number;
   y: number;
@@ -700,6 +697,8 @@ export type DeviceAppearance = "light" | "dark";
 /** One normalized (0..1) touch sample. The hook maps it to the wire protocol. */
 export interface TouchSample {
   phase: "begin" | "move" | "end";
+  /** Android accessibility bounds use the rotated display. Ordinary touches use the video frame. */
+  coordinateSpace?: "display";
   /**
    * The {@link DeviceDisplay} whose coordinates `x` and `y` use. Without it, the
    * sample addresses the flat stream. A gesture that begins on a display other

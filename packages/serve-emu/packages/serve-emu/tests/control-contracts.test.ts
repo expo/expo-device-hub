@@ -50,6 +50,9 @@ describe("control contracts", () => {
 
   test("rejects unbounded and malformed fields", () => {
     expect(() => parseGesture({ type: "tap", x: -0.1, y: 0 })).toThrow("between 0 and 1");
+    expect(() => parseGesture({ type: "tap", x: 0, y: 0, coordinateSpace: "unknown" })).toThrow(
+      "coordinateSpace",
+    );
     expect(() => parseGesture({ type: "touch", action: "hold", x: 0, y: 0 })).toThrow(
       "down, move, or up",
     );
@@ -57,8 +60,16 @@ describe("control contracts", () => {
     expect(isGesture({ type: "unknown" })).toBe(false);
   });
 
-  test("input.ts preserves the shared parser API", () => {
-    const value = { type: "tap", x: 0.2, y: 0.3 };
-    expect(parseGestureFromInput(value)).toEqual(parseGesture(value));
+  test("input and replay keep display coordinates and leave ordinary frame points unmarked", () => {
+    const point = { x: 0.2, y: 0.3 };
+    const gestures: Gesture[] = [
+      { type: "tap", ...point },
+      { type: "tap", ...point, coordinateSpace: "display" },
+      { type: "touch", action: "down", ...point, pointerId: 0, coordinateSpace: "display" },
+    ];
+    for (const gesture of gestures) {
+      expect(parseGesture(gesture)).toStrictEqual(gesture);
+      expect(parseGestureFromInput(gesture)).toStrictEqual(gesture);
+    }
   });
 });

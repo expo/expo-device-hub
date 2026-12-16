@@ -1,4 +1,5 @@
 import type { DisplayRotation } from "./adb.ts";
+import { openAimVideo, type AimVideoSession } from "./aim-video.ts";
 import { ControlInputQueue } from "./control-input-queue.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import type { GrpcRecordingOutput } from "./grpc-recording-encoder.ts";
@@ -82,11 +83,12 @@ export type EmuSession = {
 export type StartEmuSessionOptions = StartOpts & {
   /** Exact source selection. This factory never silently falls back. */
   mode: StreamMode;
+  aimVideo?: { serial: string; socketPath: string };
   /** Exact emulator screenshot image mode. Capture never silently falls back. */
   grpcImageMode: GrpcImageMode;
   /** Host H.264 encoder used only for gRPC capture; defaults to software. */
   encoder?: GrpcEncoder;
-  /** Exact input source. scrcpy and emulator capture always require scrcpy input. */
+  /** Only the gRPC capture source can select an input source other than scrcpy. */
   inputSource: InputSource;
   /**
    * A foldable's recording on a fixed canvas. Only gRPC capture encodes it; scrcpy capture
@@ -123,6 +125,16 @@ export async function startEmuSession(
     await waitForBoot({ serial: options.serial, signal: options.signal });
     return startGrpcSession(options);
   }
+  if (options.mode === "aim") {
+    if (options.aimVideo?.serial !== options.serial || options.inputSource !== "scrcpy") {
+      throw new Error("AIM capture requires a video socket bound to this device and scrcpy input");
+    }
+    await waitForBoot({ serial: options.serial, signal: options.signal });
+    return prepareDecodableScrcpySession(
+      await openAimVideo(options, options.aimVideo.socketPath),
+      options.signal,
+    );
+  }
   if (options.mode !== "scrcpy") {
     const exhaustive: never = options.mode;
     throw new Error(`unsupported stream mode ${String(exhaustive)}`);
@@ -140,7 +152,7 @@ export async function startEmuSession(
  * This keeps a replacement private until a newly joined browser can decode it.
  */
 export async function prepareDecodableScrcpySession(
-  raw: ScrcpySession,
+  raw: ScrcpySession | AimVideoSession,
   signal: AbortSignal = NEVER_ABORTED,
   timeoutMs = SCRCPY_READINESS_TIMEOUT_MS,
 ): Promise<EmuSession> {
@@ -185,8 +197,10 @@ export async function prepareDecodableScrcpySession(
 }
 
 export function adaptScrcpySession(
-  raw: ScrcpySession,
-  controls = new ControlInputQueue({ socket: raw.controlSocket }),
+  raw: ScrcpySession | AimVideoSession,
+  controls = raw.transport === "aim"
+    ? raw.controls
+    : new ControlInputQueue({ socket: raw.controlSocket }),
   initialPackets: readonly VideoPacket[] = [],
 ): EmuSession {
   const listeners = new Set<(failure: StreamFailure) => void>();
@@ -215,12 +229,12 @@ export function adaptScrcpySession(
   raw.controlSocket.on("error", onControlError);
 
   return {
-    mode: "scrcpy",
+    mode: raw.transport,
     inputSource: "scrcpy",
     serial: raw.serial,
     meta: raw.meta,
     controls,
-    rawScrcpy: raw,
+    ...(raw.transport === "scrcpy" ? { rawScrcpy: raw } : {}),
     readFrame() {
       const packet = buffered.shift();
       return packet ? Promise.resolve(packet) : raw.readFrame();

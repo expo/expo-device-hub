@@ -27,10 +27,13 @@ function AccessibilityStatus({ client }: { client: DeviceClient }) {
 }
 
 function tapNode(client: DeviceClient, node: AccessibilityNode) {
-  const x = node.frame.x + node.frame.width / 2;
-  const y = node.frame.y + node.frame.height / 2;
-  client.sendTouch({ phase: "begin", x, y, edgeGestures: false });
-  client.sendTouch({ phase: "end", x, y });
+  const point = {
+    x: node.frame.x + node.frame.width / 2,
+    y: node.frame.y + node.frame.height / 2,
+    ...(client.platform === "android" ? { coordinateSpace: "display" as const } : {}),
+  };
+  client.sendTouch({ phase: "begin", ...point, edgeGestures: false });
+  client.sendTouch({ phase: "end", ...point });
 }
 
 /** The accessibility tree of the current screen: one row per element, click to tap it. */

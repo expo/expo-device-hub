@@ -126,6 +126,12 @@ Recording is opt-in and starts with the Hub, even when no browser viewer is conn
 It records one booted Android emulator without audio. There are no recording controls
 in the Hub UI.
 
+When AIM is the video source, the Hub records the booted device selected by
+`--single-device` and `--aim-video-socket` even if discovery lists it as physical.
+The recording shares the viewer stream's resolution, frame rate and bit rate. If the
+device is unavailable or AIM capture cannot start, the Hub logs a warning and continues
+without a recording.
+
 From a built checkout, with `adb`, `ffmpeg`, and `ffprobe` on your path, run this from
 the repository root. Choose a fresh output directory and boot exactly one emulator first.
 With zero or several booted emulators the Hub starts without recording and logs a warning.

@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { type AccessibilityNode, type DeviceClient } from "@expo/hub-client";
+import { Window } from "happy-dom";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { AccessibilitySection } from "../dashboard/AccessibilitySection";
+import { createGlobalStubs } from "./test-globals";
 
 const BASE_CLIENT: DeviceClient = {
   platform: "ios",
@@ -150,6 +154,36 @@ function rowTag(html: string, ariaLabel: string) {
 }
 
 describe("AccessibilitySection", () => {
+  test("marks both ends of an Android accessibility tap as display coordinates", async () => {
+    const { stubGlobal, restoreGlobals } = createGlobalStubs();
+    const browser = new Window();
+    stubGlobal("window", browser);
+    stubGlobal("document", browser.document);
+    stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const touches: unknown[] = [];
+    const client: DeviceClient = {
+      ...BASE_CLIENT,
+      platform: "android",
+      accessibility: { capturedAt: CAPTURED_AT, nodes: [node()] },
+      sendTouch: (sample) => touches.push(sample),
+    };
+    try {
+      await act(async () => root.render(<AccessibilitySection client={client} defaultOpen />));
+      container.querySelector<HTMLButtonElement>('[aria-label="Tap Sign in"]')!.click();
+      const point = { x: 0.1 + 0.2, y: 0.25, coordinateSpace: "display" };
+      expect(touches).toEqual([
+        { phase: "begin", ...point, edgeGestures: false },
+        { phase: "end", ...point },
+      ]);
+    } finally {
+      await act(async () => root.unmount());
+      await browser.happyDOM.close();
+      restoreGlobals();
+    }
+  });
+
   test("announces a read in flight and disables Refresh", () => {
     const html = render({ accessibilityPending: true });
     expect(html).toContain('role="status"');

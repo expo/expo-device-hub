@@ -1,6 +1,6 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { STREAM_MODES, type StreamMode } from "./shared/api-contracts.ts";
+import type { StreamMode } from "./shared/api-contracts.ts";
 
 const EMULATOR_SERIAL = /^emulator-(\d+)$/;
 
@@ -17,16 +17,28 @@ export function isEmulatorSerial(serial: string): boolean {
   return parseEmulatorSerial(serial) !== null;
 }
 
-/**
- * The stream modes a device can use. `emulator-capture` needs an emulator whose capture agent
- * serves a socket, which only the caller knows.
- */
+/** Capture sources available on this specific device. */
 export function availableStreamModesForSerial(
   serial: string,
-  { emulatorCapture = false }: { emulatorCapture?: boolean } = {},
+  { emulatorCapture = false, aimSerial }: { emulatorCapture?: boolean; aimSerial?: string } = {},
 ): StreamMode[] {
-  if (!isEmulatorSerial(serial)) return ["scrcpy"];
-  return STREAM_MODES.filter((mode) => mode !== "emulator-capture" || emulatorCapture);
+  const modes: StreamMode[] = ["scrcpy"];
+  if (isEmulatorSerial(serial)) {
+    modes.push("grpc-screenshot");
+    if (emulatorCapture) modes.push("emulator-capture");
+  }
+  if (serial === aimSerial) modes.push("aim");
+  return modes;
+}
+
+/** Default to the configured source only on devices that can serve it. */
+export function defaultStreamModeForSerial(
+  serial: string,
+  preferred?: StreamMode,
+  aimSerial?: string,
+): StreamMode {
+  const mode = preferred ?? (serial === aimSerial ? "aim" : "scrcpy");
+  return availableStreamModesForSerial(serial, { aimSerial }).includes(mode) ? mode : "scrcpy";
 }
 
 /** How the embedding app offers the `emulator-capture` stream mode. */
