@@ -482,9 +482,17 @@ describe("server recovery watchdog", () => {
       });
       expect(offer.status).toBe(200);
       expect((await ice("B")).status).toBe(409);
-      const invalid = await ice("A", candidate + "\r\na=inactive");
-      expect(invalid.status).toBe(400);
-      expect(await invalid.json()).toMatchObject({ code: "invalid_candidate" });
+      for (const line of [
+        "candidate:1 1",
+        "candidate:1 0 udp 123 192.0.2.1 4567 typ host",
+        "candidate:1 1 udp 2147483648 192.0.2.1 4567 typ host",
+        "candidate:1 1 udp 123 192.0.2.1 65536 typ host",
+        candidate + "\r\na=inactive",
+      ]) {
+        const invalid = await ice("A", line);
+        expect(invalid.status).toBe(400);
+        expect(await invalid.json()).toMatchObject({ code: "invalid_candidate" });
+      }
       expect((await ice("A", candidate.repeat(60))).status).toBe(400);
       expect((await ice("A", candidate.repeat(100))).status).toBe(413);
       expect((await ice()).status).toBe(204);

@@ -332,7 +332,8 @@ test("advertises viewer transports and lazily creates WebRTC for a websocket def
 
 test("the Hub routes ICE to an answered peer without starting or restarting capture", async () => {
   const { session } = fakeScrcpySession(0);
-  const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+  const candidate =
+    "candidate:1 1 TCP 1518280447 device.local 9 typ host tcptype active generation 0";
   const publisher = fakeWebRtcPublisher();
   publisher.addIceCandidate = (id, line) => id === SESSION_ID && line === candidate;
   let appCreates = 0;
@@ -371,9 +372,11 @@ test("the Hub routes ICE to an answered peer without starting or restarting capt
     expect(publisherCreates).toBe(0);
     await openWebRtcViewer(router);
     expect((await ice("other")).status).toBe(404);
-    const invalid = await ice(session.serial, "invalid");
-    expect(invalid.status).toBe(400);
-    expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
+    for (const line of ["invalid", "candidate:1 1", "candidate:1 1 udp 123 192.0.2.1 4567 typ"]) {
+      const invalid = await ice(session.serial, line);
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
+    }
     expect((await ice(session.serial, candidate.repeat(100))).status).toBe(413);
     expect((await ice()).status).toBe(204);
     publisher.addIceCandidate = () => {

@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-12-16 (Codex, late ICE responses and limits), 2026-12-15 (Codex, viewer trickle ICE); 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
+**Revised:** 2026-12-16 (Codex, late ICE validation, responses and limits), 2026-12-15 (Codex, viewer trickle ICE); 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
 **Related:** LLP 0001
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -237,9 +237,11 @@ request cannot start capture or create a peer [observed: `src/state.ts`,
 `src/middleware.ts`, `src/device-session.ts`, `WebRTCPublisher.addIceCandidate`].
 
 The route accepts up to 4 KiB per body and 2,048 characters per candidate.
-Each peer takes at most 64 late candidates. An accepted update returns 204.
-An invalid candidate returns 400, an oversized body returns 413, and a missing
-or closed peer returns 404. Unexpected publisher failures return 500 with
+The route checks the required candidate fields before calling the publisher.
+Malformed candidates return 400 with `invalid_candidate` and do not count
+toward the 64 late candidates per peer. An accepted update returns 204,
+an oversized body returns 413, and a missing or closed peer returns 404.
+Unexpected publisher failures return 500 with
 `webrtc_ice_failed` [observed: `src/webrtc-signaling.ts`,
 `DeviceSession.handleWebRTCIce`, `WebRTCPublisher.addIceCandidate`].
 

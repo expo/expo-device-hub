@@ -262,16 +262,23 @@ test("keeps WebRTC captures alive after SDP, shares sessions, and closes each pa
 
 test("late ICE candidates reach only the live peer on the requested display", async () => {
   const sessionId = crypto.randomUUID();
-  const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+  const candidate = "candidate:1 1 udp 123 2001:db8::1 4567 typ relay raddr :: rport 0";
   const ice = (path: string, line = candidate) =>
     request(path + "webrtc/ice", json({ sessionId, candidate: line }));
   for (const path of ["", "panel/3/"]) {
     expect((await ice(path))?.status).toBe(404);
     const offer = json({ type: "offer", sdp: "v=0", sessionId });
     expect((await request(path + "webrtc/offer", offer))?.status).toBe(200);
-    const invalid = (await ice(path, candidate + "\r\na=inactive"))!;
-    expect(invalid.status).toBe(400);
-    expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
+    for (const line of [
+      "candidate:1 1",
+      "candidate:1 1 udp 123 192.0.2.1 4567 host",
+      "candidate:1 1 udp 123 192.0.2.1 invalid typ host",
+      candidate + "\r\na=inactive",
+    ]) {
+      const invalid = (await ice(path, line))!;
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
+    }
     expect((await ice(path, candidate.repeat(60)))?.status).toBe(400);
     expect((await ice(path, candidate.repeat(100)))?.status).toBe(413);
     expect((await ice(path))?.status).toBe(204);

@@ -81,13 +81,35 @@ export function webRtcIceFailure(error: unknown): WebRtcSignalingError | HttpBod
     : new WebRtcSignalingError("Failed to apply ICE candidate", 500, "webrtc_ice_failed");
 }
 
-export function parseWebRtcIceCandidate(value: unknown) {
+function isIceNumber(value: string | undefined, max: number): boolean {
+  if (!value || !/^\d+$/.test(value)) return false;
+  const number = Number(value);
+  return number > 0 && number <= max;
+}
+
+function isIceCandidate(value: unknown): value is string {
   if (
-    !isRecord(value) ||
-    typeof value.candidate !== "string" ||
-    value.candidate.length > MAX_ICE_CANDIDATE_LENGTH ||
-    !/^candidate:[!-~]+ [ -~]+$/.test(value.candidate)
+    typeof value !== "string" ||
+    value.length > MAX_ICE_CANDIDATE_LENGTH ||
+    !/^candidate:[a-zA-Z0-9+/]{1,32}(?: [!-~]+)+$/.test(value)
   ) {
+    return false;
+  }
+
+  // RFC 8839 §5.1 defines the first eight fields. Leave extensions to the native ICE agent.
+  const [, component, transport, priority, , port, marker, type] = value.split(" ", 8);
+  return (
+    isIceNumber(component, 256) &&
+    /^(udp|tcp)$/i.test(transport ?? "") &&
+    isIceNumber(priority, 0x7fff_ffff) &&
+    isIceNumber(port, 65535) &&
+    marker === "typ" &&
+    /^(host|srflx|prflx|relay)$/.test(type ?? "")
+  );
+}
+
+export function parseWebRtcIceCandidate(value: unknown) {
+  if (!isRecord(value) || !isIceCandidate(value.candidate)) {
     throw new WebRtcSignalingError("Invalid ICE candidate", 400, "invalid_candidate");
   }
   return { sessionId: requireSessionId(value.sessionId), candidate: value.candidate };
