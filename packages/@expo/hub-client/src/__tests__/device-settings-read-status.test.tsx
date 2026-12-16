@@ -197,6 +197,19 @@ function settingsServer() {
       }
       if (url.pathname === "/android/api") return Response.json({ screenRecording: null });
       const settingPath = url.pathname.replace(/^\/android/, "");
+      if (settingPath === "/api/uimode" && request.method === "POST") {
+        return request.json().then(({ night }: { night: string }) => {
+          writes.push({ device, option: "appearance", value: night === "yes" ? "dark" : "light" });
+          return new Promise<Response>((resolve) => {
+            const finish = () => {
+              state.night = night;
+              resolve(Response.json({ ok: true, night }));
+            };
+            if (state.holdWrites) pendingWrites.push(finish);
+            else finish();
+          });
+        });
+      }
       if (ANDROID_RESPONSES[settingPath]) {
         request.signal.addEventListener("abort", () => state.aborted++, { once: true });
         return new Promise<Response>((resolve) =>
@@ -508,6 +521,29 @@ async function mountClient(platform: DevicePlatform, baseUrl: string, props: Cli
 }
 
 for (const platform of ["ios", "android"] as const) {
+  test(`${platform}: reopening the inspector keeps an outstanding setting locked until its reply`, async () => {
+    const server = settingsServer();
+    server.state.mode = "ready";
+    server.state.holdWrites = true;
+    const mounted = await mountClient(platform, server.baseUrl(platform));
+    await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+    expect(mounted.client().appearance).toBe("dark");
+    await act(async () => mounted.client().setAppearance("light"));
+    await waitFor(() => server.writes.length === 1);
+    await mounted.update({ screenOnly: true });
+    expect(mounted.client().deviceSettings).toBeNull();
+    expect(mounted.client().appearance).toBeNull();
+    await mounted.update({ screenOnly: false });
+    await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+    expect(mounted.client().deviceSettingsPending.has("appearance")).toBe(true);
+    expect(mounted.client().deviceSettings?.appearance).toBe("light");
+    await act(async () => mounted.client().setAppearance("dark"));
+    await act(async () => server.finishWrites());
+    await waitFor(() => !mounted.client().deviceSettingsPending.has("appearance"));
+    expect(server.writes).toHaveLength(1);
+    expect(mounted.client().appearance).toBe("light");
+  });
+
   test(`${platform}: screenOnly stops polling, discards pending reads and resumes on demand`, async () => {
     const server = settingsServer();
     const mounted = await mountClient(platform, server.baseUrl(platform));

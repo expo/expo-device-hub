@@ -2116,16 +2116,21 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
   const { deviceSettingsStatus, resetRead, settleRead } =
     useDeviceSettingsReadStatus(inspectorScope);
 
+  // The device owns pending writes. Closing the inspector only ends the poll.
   useEffect(() => {
     const tracker = deviceSettingWriteTrackerRef.current;
-    tracker.reset();
     for (const key of ANDROID_DEVICE_SETTING_KEYS) deviceSettingVersionsRef.current[key]++;
     setDeviceSettingsPending(new Set());
     setDeviceSettings(null);
-    resetRead();
     setAppearanceState(null);
     setDisplayWidthDp(null);
     setHardwareKeyboardConnected(null);
+    return () => tracker.reset();
+  }, [deviceScope, sessionFetch]);
+
+  useEffect(() => {
+    const tracker = deviceSettingWriteTrackerRef.current;
+    resetRead();
     if (!inspectorActive || !baseUrl) {
       return;
     }
@@ -2278,7 +2283,6 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       clearTimer();
       pageDocument?.removeEventListener("visibilitychange", onVisibilityChange);
       for (const controller of controllers) controller.abort();
-      tracker.reset();
     };
   }, [inspectorActive, baseUrl, deviceScope, targetDevice, sessionFetch, resetRead, settleRead]);
 
@@ -2360,11 +2364,11 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     clearEvents,
     activity,
     activityStatus,
-    deviceSettings,
+    deviceSettings: screenOnly ? null : deviceSettings,
     deviceSettingsStatus,
     deviceSettingsPending,
     setDeviceSetting,
-    displayWidthDp,
+    displayWidthDp: screenOnly ? null : displayWidthDp,
     camera,
     cameraPending,
     cameraError,
@@ -2414,9 +2418,9 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     orientationUnavailable: recordingOrientationUnavailable(recordingLock),
     setOrientation,
     screenshot,
-    appearance,
+    appearance: screenOnly ? null : appearance,
     setAppearance,
-    hardwareKeyboardConnected,
+    hardwareKeyboardConnected: screenOnly ? null : hardwareKeyboardConnected,
     setHardwareKeyboardConnected: noop,
     toggleSoftwareKeyboard: noop,
   };

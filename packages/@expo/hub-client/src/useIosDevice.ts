@@ -2794,17 +2794,22 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     };
   }, [controlSocket, configEventsPath]);
 
+  // Keep optimistic values and their write locks until this device or channel changes.
+  useEffect(() => {
+    const tracker = deviceSettingWriteTrackerRef.current;
+    deviceSettingVersionsRef.current.clear();
+    setDeviceSettingsPending(new Set());
+    setAppearanceState(null);
+    setDeviceSettings(null);
+    return () => tracker.reset();
+  }, [connectionScope, deviceUdid, execWsUrl, execToken]);
+
   // Bulk reads hydrate the controls and track changes made inside the simulator.
   // Wait between completed reads; hidden tabs and interrupted control sockets pause polling.
   // TODO: Replace per-client polling with server-pushed settings changes over WebSocket.
   useEffect(() => {
     const tracker = deviceSettingWriteTrackerRef.current;
-    tracker.reset();
-    deviceSettingVersionsRef.current.clear();
-    setDeviceSettingsPending(new Set());
     resetRead();
-    setAppearanceState(null);
-    setDeviceSettings(null);
     if (!execWsUrl || !execToken || !inspectorDevice) {
       if (inspectorDevice) settleRead("error");
       return;
@@ -3141,7 +3146,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
             (metricsPath && (!execWsUrl || !execToken))
           ? "error"
           : activityStatus,
-    deviceSettings,
+    deviceSettings: screenOnly ? null : deviceSettings,
     deviceSettingsStatus: screenOnly ? "idle" : deviceSettingsStatus,
     deviceSettingsPending,
     setDeviceSetting,
@@ -3204,7 +3209,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     orientationUnavailable: inputAdmitted && !inputUnavailable ? null : "input-unavailable",
     setOrientation,
     screenshot,
-    appearance,
+    appearance: screenOnly ? null : appearance,
     setAppearance,
     hardwareKeyboardConnected,
     setHardwareKeyboardConnected,
