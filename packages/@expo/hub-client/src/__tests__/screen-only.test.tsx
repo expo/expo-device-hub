@@ -36,10 +36,15 @@ test.each(["ios", "android"] as const)(
     stubGlobal("RTCPeerConnection", Peer);
     stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
     const requests: string[] = [];
+    let releaseDiscovery!: () => void;
+    const discovery = new Promise<void>((resolve) => {
+      releaseDiscovery = resolve;
+    });
     stubGlobal("fetch", async (url: string) => {
       const path = new URL(url).pathname;
       requests.push(path);
       if (path === "/api") {
+        await discovery;
         const stream = {
           transport: "webrtc",
           codec: "h264",
@@ -124,6 +129,11 @@ test.each(["ios", "android"] as const)(
     await act(async () => {
       renderer = create(tree(true));
     });
+    // Count every request before discovery can trigger a size change or a WebRTC offer.
+    const startup = platform === "ios" ? ["/api"] : ["/api", "/api/fold", "/api/stream-mode"];
+    expect([...requests].sort()).toEqual(startup);
+    expect(sources).toHaveLength(0);
+    await act(async () => releaseDiscovery());
     const stream = { id: "test-stream" };
     await act(async () => Peer.instances[0]!.ontrack?.({ streams: [stream], track: {} }));
     await act(async () => video.frame());
@@ -131,7 +141,7 @@ test.each(["ios", "android"] as const)(
     expect(screen.framePresented).toBe(true);
     // The initial Android size report can trigger another fold read.
     expect([...new Set(requests.filter((path) => !path.endsWith("/webrtc/offer")))].sort()).toEqual(
-      platform === "ios" ? ["/api"] : ["/api", "/api/fold", "/api/stream-mode"],
+      startup,
     );
     expect(sources).toHaveLength(0);
     expect(client.deviceSettingsStatus).toBe("idle");
