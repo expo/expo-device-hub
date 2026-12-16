@@ -87,6 +87,7 @@ import {
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
+  parseWebRtcIceCandidate,
   parseWebRtcOffer,
   parseWebRtcStatsSessionId,
 } from "./webrtc-signaling";
@@ -1018,7 +1019,7 @@ export class DeviceSession {
     const body =
       createsCapture && !isStream
         ? readRequestBody(req, MAX_WEBRTC_SIGNALING_BODY_BYTES)
-        : endpoint === "webrtc/close"
+        : endpoint === "webrtc/close" || endpoint === "webrtc/ice"
           ? readRequestBody(req, 4 * 1024)
           : undefined;
     void body?.catch(() => {});
@@ -1078,6 +1079,7 @@ export class DeviceSession {
       if (endpoint === "stream.mjpeg") this.handleMjpeg(req, res, panel);
       else if (endpoint === "stream.avcc") this.handleAvcc(req, res, panel);
       else if (endpoint === "webrtc/offer") await this.handleWebRTCOffer(req, res, panel, body);
+      else if (endpoint === "webrtc/ice") await this.handleWebRTCIce(req, res, panel, body);
       else if (endpoint === "webrtc/close") await this.handleWebRTCClose(req, res, panel, body);
       else await this.handleWebRTCStats(req, res, panel);
     } catch {
@@ -1409,6 +1411,32 @@ export class DeviceSession {
       });
     } finally {
       if (res.writableFinished) res.off("close", handleResponseClose);
+    }
+  }
+
+  async handleWebRTCIce(
+    req: IncomingMessage,
+    res: ServerResponse,
+    panel?: PanelCapture,
+    pendingBody?: Promise<Buffer>,
+  ): Promise<void> {
+    if (req.method !== "POST") return this.sendJson(res, 405, { error: "method_not_allowed" });
+    if (!isJsonRequest(req)) return this.sendJson(res, 415, { error: "unsupported_media_type" });
+    try {
+      const body = await (pendingBody ?? readRequestBody(req, 4 * 1024));
+      const { sessionId, candidate } = parseWebRtcIceCandidate(
+        parseJsonBody(body, "invalid_candidate"),
+      );
+      const accepted = await (panel?.capture ?? this.capture).addWebRTCIceCandidate(
+        sessionId,
+        candidate,
+      );
+      if (!res.writableEnded && !res.destroyed) res.writeHead(accepted ? 204 : 404).end();
+    } catch (err) {
+      if (res.writableEnded || res.destroyed) return;
+      const status = err instanceof WebRtcSignalingError ? err.status : 400;
+      const error = err instanceof WebRtcSignalingError ? err.code : "invalid_candidate";
+      this.sendJson(res, status, { error });
     }
   }
 

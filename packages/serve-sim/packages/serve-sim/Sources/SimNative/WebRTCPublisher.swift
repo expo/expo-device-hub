@@ -428,6 +428,24 @@ final class WebRTCPublisher: @unchecked Sendable {
         }
     }
 
+    // @ref LLP 0002#signaling-lifecycle — only an answered, still-owned peer can receive late ICE
+    func addIceCandidate(_ sessionId: String, _ candidate: String) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard let session = self.sessions[sessionId], session.remoteCandidateCount < 64 else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                session.remoteCandidateCount += 1
+                let ice = LKRTCIceCandidate(sdp: candidate, sdpMLineIndex: 0, sdpMid: nil)
+                session.peerConnection.add(ice) { error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: true) }
+                }
+            }
+        }
+    }
+
     func closeSession(_ sessionId: String) async {
         await withCheckedContinuation { continuation in
             queue.async {
@@ -2236,6 +2254,7 @@ private struct WebRTCSessionSnapshot {
 }
 
 private final class WebRTCSession {
+    var remoteCandidateCount = 0
     let id: String
     let peerConnection: LKRTCPeerConnection
     let delegate: WebRTCSessionDelegate

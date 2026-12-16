@@ -80,6 +80,7 @@ interface SimCaptureHandle {
     h264Bitrate: number,
   ): Promise<void>;
   handleWebRTCOffer(offerJson: string): Promise<string>;
+  addWebRTCIceCandidate(sessionId: string, candidate: string): Promise<boolean>;
   closeWebRTCSession(sessionId: string): Promise<void>;
   webRTCSenderStats(sessionId: string): Promise<string>;
   screenSize(): Promise<NativeScreenInfo>;
@@ -496,6 +497,10 @@ export class NativeCapture {
 
   async handleWebRTCOffer(offer: unknown): Promise<unknown> {
     return JSON.parse(await this.handle.handleWebRTCOffer(JSON.stringify(offer)));
+  }
+
+  addWebRTCIceCandidate(sessionId: string, candidate: string): Promise<boolean> {
+    return this.handle.addWebRTCIceCandidate(sessionId, candidate);
   }
 
   closeWebRTCSession(sessionId: string): Promise<void> {

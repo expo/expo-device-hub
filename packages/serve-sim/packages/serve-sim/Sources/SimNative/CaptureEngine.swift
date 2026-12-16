@@ -412,6 +412,10 @@ actor CaptureEngine {
         return String(decoding: data, as: UTF8.self)
     }
 
+    func addWebRTCIceCandidate(_ sessionId: String, _ candidate: String) async throws -> Bool {
+        try await webRTCPublisher?.addIceCandidate(sessionId, candidate) ?? false
+    }
+
     func closeWebRTCSession(_ sessionId: String) async {
         rememberCancelledWebRTCSession(sessionId)
         if let webRTCPublisher {

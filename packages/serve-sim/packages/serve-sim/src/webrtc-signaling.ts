@@ -107,6 +107,18 @@ export function parseWebRtcOffer(value: unknown): WebRtcOffer {
   };
 }
 
+export function parseWebRtcIceCandidate(value: unknown) {
+  if (
+    !isRecord(value) ||
+    typeof value.candidate !== "string" ||
+    value.candidate.length > 2048 ||
+    !/^candidate:[!-~]+ [ -~]+$/.test(value.candidate)
+  ) {
+    throw new WebRtcSignalingError("Invalid ICE candidate", 400, "invalid_candidate");
+  }
+  return { sessionId: requireSessionId(value.sessionId), candidate: value.candidate };
+}
+
 export function parseWebRtcCloseRequest(value: unknown): WebRtcCloseRequest {
   if (!isRecord(value)) {
     throw new WebRtcSignalingError("Invalid WebRTC close request", 400, "invalid_close_request");

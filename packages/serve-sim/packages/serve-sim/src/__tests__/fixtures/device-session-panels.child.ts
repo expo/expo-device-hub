@@ -16,6 +16,7 @@ class Capture {
     (frame: MjpegFrame & { isDescription: boolean; isKeyframe: boolean }) => Promise<void>
   >();
   sessions = new Set<string>();
+  ice: string[] = [];
   pendingOffers = 0;
   constructor(
     _udid: string,
@@ -70,6 +71,11 @@ class Capture {
   }
   async closeWebRTCSession(id: string) {
     this.sessions.delete(id);
+  }
+  async addWebRTCIceCandidate(id: string, candidate: string) {
+    if (!this.sessions.has(id)) return false;
+    this.ice.push(candidate);
+    return true;
   }
   async webRTCSenderStats() {
     return { sessions: this.sessions.size };
@@ -252,6 +258,25 @@ test("keeps WebRTC captures alive after SDP, shares sessions, and closes each pa
   closeDeviceSession(DEVICE);
   await waitUntil(() => cover.stopped);
   expect(cover.sessions.size).toBe(0);
+});
+
+test("late ICE candidates reach only the live peer on the requested display", async () => {
+  const sessionId = crypto.randomUUID();
+  const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+  const ice = (path: string, line = candidate) =>
+    request(path + "webrtc/ice", json({ sessionId, candidate: line }));
+  for (const path of ["", "panel/3/"]) {
+    expect((await ice(path))?.status).toBe(404);
+    const offer = json({ type: "offer", sdp: "v=0", sessionId });
+    expect((await request(path + "webrtc/offer", offer))?.status).toBe(200);
+    expect((await ice(path, candidate + "\r\na=inactive"))?.status).toBe(400);
+    expect((await ice(path, candidate.repeat(60)))?.status).toBe(400);
+    expect((await ice(path))?.status).toBe(204);
+    expect((await ice("panel/1/"))?.status).toBe(404);
+    expect((await request(path + "webrtc/close", json({ sessionId })))?.status).toBe(204);
+    expect((await ice(path))?.status).toBe(404);
+  }
+  expect(captures.map((capture) => capture.ice)).toEqual([[candidate], [candidate]]);
 });
 
 test("does not start capture for stats, close, preflight, or direct-helper invalid IDs", async () => {

@@ -745,6 +745,12 @@ function serveHelperInProcess(
     void live.handleWebRTCStats(req, res);
     return true;
   }
+  if (endpoint === "/webrtc/ice") {
+    const live = peekDeviceSession(device);
+    if (live) void live.handleWebRTCIce(req, res);
+    else res.writeHead(404).end();
+    return true;
+  }
   if (endpoint === "/recording/video" && req.method === "GET") {
     const live = peekDeviceSession(device);
     if (live) {
@@ -756,7 +762,7 @@ function serveHelperInProcess(
     return true;
   }
   let session;
-  if (panelRoute && (panelRoute[2] === "webrtc/stats" || panelRoute[2] === "webrtc/close")) {
+  if (panelRoute && ["webrtc/stats", "webrtc/close", "webrtc/ice"].includes(panelRoute[2]!)) {
     const live = peekDeviceSession(device);
     if (!live) {
       res.writeHead(panelRoute[2] === "webrtc/close" ? 204 : 404);
