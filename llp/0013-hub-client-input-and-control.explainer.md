@@ -73,8 +73,8 @@ socket. The option controls requests at the provider. Selecting fewer values wit
 `DeviceClientProvider.tsx`, `useDeviceScreenClient.ts`, `useIosDevice.ts`,
 `useAndroidDevice.ts` and `__tests__/screen-only.test.tsx`].
 
-Both adapters stop reading the device list, foreground app, activity metrics,
-device settings and encoder settings. Camera, location and app permissions are
+Both adapters stop reading the foreground app, activity metrics, device
+settings and encoder settings. Camera, location and app permissions are
 unavailable. Activity and settings report `idle`. Turning the option off starts
 fresh reads. Replies to old settings reads cannot populate the new state.
 On iOS the new metrics subscription starts at `loading` and leaves attached
@@ -107,12 +107,15 @@ waits for fresh video. Reading the settings leaves the peer alone [observed:
 
 iOS keeps the config subscription on the shared control channel so a replacement
 helper can still take over. Input admission still sends the keyboard setup frame.
-The current session keeps its last device list. When a Duo is known only by
-name, this keeps both panel streams attached while the inspector is closed
+Both adapters skip the device list except when iOS lacks a DeviceKit identifier
+and a positive hinge report. In that case the name can be the only way to
+identify a Duo. iOS looks it up even on a screen-only start and keeps it across
+helper restarts for the same device and credentials. Both panel streams stay
+attached across inspector toggles
 [observed: `useIosDevice.ts` and `__tests__/ios-hinge.test.tsx`].
 Android keeps the device metadata, fold and stream source reads for orientation,
 recording locks, fold shortcuts and the [playback watchdog](0012-hub-client-webrtc-recovery.explainer.md#playback-watchdog)
-[observed: `useIosDevice.ts`, `useAndroidDevice.ts`, `useAndroidFold.ts` and
+[observed: `useAndroidDevice.ts`, `useAndroidFold.ts` and
 `useDeviceKeyboard.ts`].
 
 ## Keyboard input

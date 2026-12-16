@@ -96,6 +96,7 @@ test.each(["ios", "android"] as const)(
             ? {
                 device: "DEVICE-A",
                 url: baseUrl + "/helper/DEVICE-A",
+                chrome: { identifier: "phone17pro", screen: { width: 402, height: 874 } },
                 execToken: "test-token",
                 inputAdmission: true,
                 streamSettings: stream,

@@ -75,8 +75,9 @@ also stops the provider from fetching data for controls you aren't showing.
 </DeviceClientProvider>
 ```
 
-Both platforms skip the device list, foreground app, activity metrics, device
-settings and encoder settings. Camera, location and app permission controls are
+Both platforms skip the foreground app, activity metrics, device settings and
+encoder settings. They also skip the device list unless iOS needs the device
+name to identify an iPhone Duo. Camera, location and app permission controls are
 unavailable. Check `client.capabilities` before showing controls. The activity and
 device settings statuses stay `"idle"`. The client still tracks orientation, folds
 and the stream information it needs for playback and recovery.

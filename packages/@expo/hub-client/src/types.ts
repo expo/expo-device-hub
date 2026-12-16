@@ -801,9 +801,9 @@ export interface DeviceConnectionOptions {
   /** Tear the connection down when false. Defaults to true. */
   enabled?: boolean;
   /**
-   * Skip background reads for device lists, foreground apps, activity, device and
-   * encoder settings, camera and location. Video, input, fold state and recovery
-   * stay connected when this changes. Defaults to false.
+   * Skip inspector reads for foreground apps, activity, settings, camera, location
+   * and device lists. iOS can still look up the device name to identify a Duo.
+   * Video, input, fold state and recovery stay connected. Defaults to false.
    */
   screenOnly?: boolean;
   /**

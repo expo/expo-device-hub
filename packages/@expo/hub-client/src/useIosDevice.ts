@@ -701,8 +701,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const wantsAvcc = streamMode === "h264";
   const useAvcc = wantsAvcc && isAvccSupported() && !avccFallback.fellBack;
 
-  // The device name can be the only signal that the attached displays belong
-  // to a Duo. Keep it while grid reads pause, but never reuse another session's list.
+  // A helper restart can temporarily remove the only name identifying a Duo.
+  // Keep it for this screen, never across a device or credential change.
   const [grid, setGrid] = useState<{ owner: string; devices: RunningDevice[] } | null>(null);
   if (grid && grid.owner !== screenOwner) setGrid(null);
   const devices = grid?.owner === screenOwner ? grid.devices : PLACEHOLDER_DEVICES;
@@ -3043,14 +3043,17 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   }, [foregroundAppId, appIconUrl, sessionFetch]);
 
   // ── Running simulators (middleware /grid/api) ──
-  const gridApiUrl = inspectorConfig?.gridApiUrl ?? null;
+  const needsDeviceName =
+    currentDeviceId && !chromeIdentifier && viewScreen?.supportsHingeAngle !== true;
+  const gridApiUrl = !screenOnly || needsDeviceName ? config?.gridApiUrl : null;
   useEffect(() => {
     if (!gridApiUrl) return;
-    let cancelled = false;
-    sessionFetch(gridApiUrl, { signal: AbortSignal.timeout(3000) })
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]);
+    sessionFetch(gridApiUrl, { signal })
       .then((r) => r.json())
       .then((data: { devices?: Array<Record<string, unknown>> }) => {
-        if (cancelled || !Array.isArray(data.devices) || data.devices.length === 0) return;
+        if (signal.aborted || !Array.isArray(data.devices) || data.devices.length === 0) return;
         setGrid({
           owner: screenOwner,
           devices: data.devices.map((d) => ({
@@ -3065,9 +3068,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       .catch(() => {
         /* Keep this session's last list or the placeholder. */
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [gridApiUrl, screenOwner, sessionFetch]);
 
   const deviceSettingsAvailable = !!execWsUrl && !!execToken && !!inspectorDevice;
