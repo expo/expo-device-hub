@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 
 import { createElement, type DragEvent } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "../client/utils/app-drop-folder";
 import { UNSUPPORTED_INSTALL_FORMAT } from "../app-install-format";
 import type { AppFolderEntry } from "../client/utils/app-drop-folder";
 
@@ -57,6 +58,14 @@ describe("startHostPathDrop", () => {
 });
 
 type DropEvent = { type: string; name?: string; id?: string; ok?: boolean; message?: string };
+
+test("rejects a non-app folder without staging or cleanup requests", async () => {
+  const events = await dropFiles([new File([], "Photos")], {
+    entries: [{ name: "Photos", isDirectory: true, isFile: false }],
+  });
+  expect(events.at(-1)).toMatchObject({ type: "end", ok: false, message: APP_FOLDER_GUIDANCE });
+  expect(actions).toEqual([]);
+});
 
 // Mount the real hook and wait for each file's completion callback, not a timer.
 async function dropFiles(
@@ -202,30 +211,19 @@ test.each(["upload.append", "app.install"])(
   },
 );
 
-test.each(["OtherFolder", "Build.app"])(
-  "unreadable or unsupported %s gives archive guidance",
-  async (name) => {
-    const result = await dropFiles([new File([], name)], {
-      entries: [{ name, isDirectory: true, isFile: false }],
-    });
-    expect(result.at(-1)).toMatchObject({
-      type: "end",
-      ok: false,
-      message: expect.stringContaining(".tar.gz/.tgz"),
-    });
-    expect(actions.some((action) => action === "upload.append" || action === "app.install")).toBe(
-      false,
-    );
-  },
-);
+test("an unreadable Build.app folder gives archive advice", async () => {
+  const result = await dropFiles([new File([], "Build.app")], {
+    entries: [{ name: "Build.app", isDirectory: true, isFile: false }],
+  });
+  expect(result.at(-1)).toMatchObject({ type: "end", ok: false, message: APP_FOLDER_UNREADABLE });
+  expect(actions.some((action) => action === "upload.append" || action === "app.install")).toBe(
+    false,
+  );
+});
 
 test("a browser without folder entries gives an archive alternative", async () => {
   const result = await dropFiles([new File([], "Build.app")]);
-  expect(result.at(-1)).toMatchObject({
-    type: "end",
-    ok: false,
-    message: expect.stringContaining(".tar.gz/.tgz"),
-  });
+  expect(result.at(-1)).toMatchObject({ type: "end", ok: false, message: APP_FOLDER_UNREADABLE });
   expect(actions).toEqual([]);
 });
 
@@ -307,3 +305,45 @@ test.each(["build.tar.gz", "build.tgz", "BUILD.TAR.GZ"])(
     expect(actions).toEqual(["upload.append", "app.install", "upload.remove"]);
   },
 );
+
+test("cancels a file drop outside the drop zone, so the page does not open the file", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const page = new EventTarget();
+  Object.defineProperty(globalThis, "window", { value: page, configurable: true, writable: true });
+  // Released over an error toast or the page padding: no drop target cancels it.
+  const drag = (type: "dragover" | "drop", types: string[]) => {
+    const event = new Event(type, { cancelable: true });
+    const dataTransfer = { types, dropEffect: "copy" };
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    page.dispatchEvent(event);
+    return { prevented: event.defaultPrevented, dropEffect: dataTransfer.dropEffect };
+  };
+  function Harness() {
+    useMediaDrop({
+      enabled: true,
+      udid: "UDID",
+      onUploadStart: () => "id",
+      onUploadProgress: () => {},
+      onUploadEnd: () => {},
+      onUnsupported: () => {},
+    });
+    return null;
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(Harness));
+    });
+    expect(drag("dragover", ["Files"])).toEqual({ prevented: true, dropEffect: "none" });
+    expect(drag("drop", ["Files"]).prevented).toBe(true);
+    // Text and links keep the browser default.
+    expect(drag("drop", ["text/plain"]).prevented).toBe(false);
+    await act(async () => {
+      renderer?.unmount();
+    });
+    expect(drag("drop", ["Files"]).prevented).toBe(false);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
