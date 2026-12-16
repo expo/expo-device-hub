@@ -256,8 +256,10 @@ Consuming the claim synchronously cancels future warmup before parsing or awaiti
 configuration. The owner retires prior native input before changing the selection. It uses the normal serve-sim boot/dylib
 and capability setup for a new target, then awaits native capture, requested
 network capture and recording before confirming adoption. `--single-device`
-restricts the job to its selected device; it does not require the warm device to
-match. An explicit startup restriction remains immutable. Failed configuration
+restricts the adopted session to its selected device. An orphan with resident
+egress enrollment accepts only its prepared device and checks the match before
+claiming. Other orphans can adopt a different device within their startup
+restriction. An explicit startup restriction remains immutable. Failed configuration
 remains consumed and unavailable. Shutdown and preview-startup failure both join
 in-flight owner configuration before listener and resource teardown [observed: `src/index.ts`, `src/middleware.ts`, `src/session-owner.ts`].
 
@@ -336,11 +338,12 @@ startup logs leave `--quiet` stdout JSON unchanged
 
 An explicit `--enable egressGuard` or `--disable egressGuard` takes a strict path
 before boot, app actions or preview readiness. It does not use the ordinary
-best-effort capability preparation path. The initial choice supplies the required
-warmup policy: block for enable, pass-through for disable; neither is a default.
-Either flag requires an explicit Simulator UDID before device resolution.
-Conflicting choices fail before device operations [observed: `src/index.ts`,
-`src/egress.ts`].
+best-effort capability preparation path. Enable selects block mode and disable
+selects pass-through. Either flag requires an explicit Simulator UDID before
+device resolution. Conflicting choices fail before device operations.
+Eligible single-device orphans with neither flag automatically enroll a fresh
+Simulator boot in pass-through mode. See [LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)
+for automated enrollment requirements [observed: `src/index.ts`, `src/egress.ts`].
 
 Preboot preparation creates a private set of pinned artifacts and one policy page,
 then records enrollment and its startup config before the selected device boots.
