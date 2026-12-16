@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
-import type { AppFolderEntry } from "../../client/utils/app-drop-folder";
+import type { AppFolderEntry } from "../../../../../../@expo/hub-client/src/app-drop/folder";
 import { packAppInWorker } from "../../client/utils/pack-app-in-worker";
 
 // Keep the shipped worker client and upload pipeline. Control only browser

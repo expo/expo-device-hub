@@ -83,7 +83,10 @@ async function bundleBrowserClient(entry: string): Promise<string> {
 
 const tailwindCss = await buildTailwindCss();
 const clientJs = await bundleBrowserClient("src/client/client.tsx");
-const appDropWorkerJs = await bundleBrowserClient("src/client/utils/app-drop-worker.ts");
+// The packing Worker is shared with HubClient, which ships its own copy.
+const appDropWorkerJs = await bundleBrowserClient(
+  "../../../@expo/hub-client/src/app-drop/worker.ts",
+);
 console.log(`client bundle     ${kb(clientJs.length)}`);
 
 // ─── 2. Inline client into preview HTML, base64-encode for the define ────

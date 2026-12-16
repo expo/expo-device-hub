@@ -2,10 +2,13 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 
 import { createElement, type DragEvent } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import { APP_FOLDER_GUIDANCE, APP_FOLDER_UNREADABLE } from "../client/utils/app-drop-folder";
-import { UNSUPPORTED_INSTALL_FORMAT } from "../app-install-format";
-import type { AppFolderEntry } from "../client/utils/app-drop-folder";
-import { packAppFolder } from "../client/utils/app-drop-folder";
+import {
+  APP_FOLDER_GUIDANCE,
+  APP_FOLDER_UNREADABLE,
+} from "../../../../../@expo/hub-client/src/app-drop/folder";
+import { UNSUPPORTED_INSTALL_FORMAT } from "../../../../../@expo/hub-client/src/app-drop/format";
+import type { AppFolderEntry } from "../../../../../@expo/hub-client/src/app-drop/folder";
+import { packAppFolder } from "../../../../../@expo/hub-client/src/app-drop/archive";
 
 const actions: string[] = [];
 let failure: string | undefined;

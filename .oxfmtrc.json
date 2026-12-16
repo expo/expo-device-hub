@@ -1,6 +1,11 @@
 {
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
-  "ignorePatterns": [".agents/**", ".claude/**", ".llp/**"],
+  "ignorePatterns": [
+    ".agents/**",
+    ".claude/**",
+    ".llp/**",
+    "packages/@expo/hub-client/src/app-drop/worker-source.ts"
+  ],
   "singleQuote": false,
   "jsxSingleQuote": false
 }
