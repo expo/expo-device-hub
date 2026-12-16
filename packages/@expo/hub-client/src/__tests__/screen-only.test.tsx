@@ -232,7 +232,7 @@ async function mountInspector(platform: "ios" | "android") {
   };
 }
 
-test("iOS stops foreground lookups on close and retries the same app on reopen", async () => {
+async function mountIosApp() {
   const { baseUrl, sockets, sources } = stubDeviceEnvironment();
   stubGlobal("fetch", async (url: string) => {
     if (new URL(url).pathname === "/api")
@@ -252,7 +252,11 @@ test("iOS stops foreground lookups on close and retries the same app on reopen",
     act(async () => sources.at(-1)!.onmessage?.({ data: '{"bundleId":"com.example.foreground"}' }));
   const reply = (id: number, stdout: string) =>
     act(async () => control.onmessage?.({ data: JSON.stringify({ id, exitCode: 0, stdout }) }));
+  return { hub, control, sources, actions, foreground, reply };
+}
 
+test("iOS stops foreground lookups on close and retries the same app on reopen", async () => {
+  const { hub, control, sources, actions, foreground, reply } = await mountIosApp();
   await foreground();
   expect(actions().map((message) => message.action)).toEqual(["app.container"]);
   await hub.render(true);
@@ -272,6 +276,77 @@ test("iOS stops foreground lookups on close and retries the same app on reopen",
   expect(actions()).toHaveLength(4);
   expect(control.readyState).toBe(1);
 });
+
+test("iOS accepts the pending grant's own readback after reopening the inspector", async () => {
+  const { hub, actions, foreground, reply } = await mountIosApp();
+  const lists = () => actions().filter((message) => message.action === "permissions.list");
+  const rows = (state: string) =>
+    JSON.stringify({ permissions: [{ id: "camera", label: "Camera", state }] });
+  await foreground();
+  await act(async () => hub.client.refreshPermissions());
+  await reply(lists()[0].id, rows("denied"));
+  await act(async () => hub.client.setPermission("camera", "grant"));
+  const grant = actions().find((message) => message.action === "permissions.set");
+  await hub.render(true);
+  expect(hub.client.capabilities.permissions).toBe(false);
+  await hub.render(false);
+  await foreground();
+  expect(hub.client.permissionsPending.has("camera")).toBe(true);
+  await reply(grant.id, "");
+  await reply(lists()[1].id, rows("granted"));
+  expect(lists()).toHaveLength(2);
+  expect(hub.client.permissionsPending.size).toBe(0);
+  expect(hub.client.permissions?.[0]?.state).toBe("granted");
+});
+
+for (const success of [true, false]) {
+  test(`Android ${success ? "keeps the grant readback" : "defers failed grant recovery"} across inspector toggles`, async () => {
+    stubDeviceEnvironment();
+    let finish!: (response: Response) => void;
+    let lists = 0;
+    stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/api/foreground")
+        return Response.json({ ok: true, app: { packageName: "com.example.app" } });
+      if (path === "/api/apps/grant")
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      if (path === "/api/apps/permissions") {
+        lists++;
+        return Response.json({
+          ok: true,
+          permissions: [{ name: "camera", granted: lists > 1 && success }],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    });
+    const hub = await mountInspector("android");
+    await act(async () => hub.client.refreshPermissions());
+    expect(hub.client.permissions?.[0]?.state).toBe("denied");
+    await act(async () => hub.client.setPermission("camera", "grant"));
+    await hub.render(true);
+    expect(hub.client.capabilities.permissions).toBe(false);
+    expect(hub.client.permissions).toBeNull();
+    if (success) {
+      await hub.render(false);
+      expect(hub.client.permissionsPending.has("camera")).toBe(true);
+      await act(async () => finish(Response.json({ ok: true })));
+    } else {
+      await act(async () => finish(Response.json({ error: "grant failed" }, { status: 502 })));
+      expect(lists).toBe(1);
+      await hub.render(false);
+    }
+    expect(lists).toBe(2);
+    expect(hub.client.permissions?.[0]?.state).toBe(success ? "granted" : "denied");
+    expect(hub.client.permissionsPending.size).toBe(0);
+    expect(hub.client.permissionsError).toBe(success ? null : "grant failed");
+    await hub.render(true);
+    await hub.render(false);
+    expect(hub.client.permissions).toBeNull();
+    expect(lists).toBe(2);
+  });
+}
 
 test("iOS retains a confirmed location and serializes changes for the same simulator", async () => {
   const { baseUrl, sockets } = stubDeviceEnvironment();

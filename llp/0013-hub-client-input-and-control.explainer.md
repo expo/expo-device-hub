@@ -332,9 +332,17 @@ The iOS inspector keeps the Permissions section and its expanded state while
 the connection starts. The Hub and standalone preview clear the app target on a
 serve-sim `foreground-clear` event ([LLP 0003](0003-serve-sim-http-api.spec.md#routes)). The Hub
 refreshes after reconnect when the foreground app has loaded rows or pending
-writes, even with the inspector closed. [observed: `useIosDevice.ts`;
+writes, even with the Permissions section collapsed. [observed: `useIosDevice.ts`;
 `packages/@expo/hub-components/src/dashboard/InspectorSections.tsx`; serve-sim
 `src/client/client.tsx`]
+
+In screen-only mode both adapters keep the same permission backend for the
+same device and credentials. Closing the inspector drops idle rows. A pending
+write keeps its own ordered readback, so reopening does not invalidate that
+reply or duplicate the request. If a write fails while hidden, recovery waits
+until the same app is active again. Other permission lists stay lazy [observed:
+`useAppPermissions.ts`, `useIosDevice.ts`, `useAndroidDevice.ts` and
+`__tests__/screen-only.test.tsx`].
 
 The Hub allows 125 seconds for permission replies, covering serve-sim's default
 120-second execution budget. Queue waits or a raised `SERVE_SIM_ACTION_TIMEOUT_MS`

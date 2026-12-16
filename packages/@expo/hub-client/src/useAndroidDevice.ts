@@ -736,14 +736,12 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
 
   const permissionsBackend = useMemo(
     () =>
-      inspectorActive && baseUrl
-        ? androidPermissionsBackend(baseUrl, targetDevice, sessionFetch)
-        : null,
-    [inspectorActive, baseUrl, targetDevice, sessionFetch],
+      active && baseUrl ? androidPermissionsBackend(baseUrl, targetDevice, sessionFetch) : null,
+    [active, baseUrl, targetDevice, sessionFetch],
   );
   const appPermissions = useAppPermissions({
     targetId: baseUrl ? JSON.stringify([baseUrl, targetDevice]) : null,
-    active,
+    active: inspectorActive,
     appId: foregroundApp?.id ?? null,
     backend: permissionsBackend,
   });
@@ -2301,7 +2299,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     screen ? `${screen.width}x${screen.height}` : null,
   );
   const accessibilityAvailable = accessibilityLoader !== null;
-  const permissionsAvailable = permissionsBackend !== null;
+  const permissionsAvailable = inspectorActive && permissionsBackend !== null;
   const capabilities = useMemo<DeviceCapabilities>(
     () => ({
       deviceSettings: !screenOnly,

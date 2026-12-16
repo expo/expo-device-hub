@@ -2651,19 +2651,20 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   } = useDeviceLocation(locationBackend, !screenOnly);
 
   const permissionsBackend = useMemo(
-    () => (runAction && inspectorDevice ? iosPermissionsBackend(runAction, inspectorDevice) : null),
-    [runAction, inspectorDevice],
+    () => (runAction && deviceUdid ? iosPermissionsBackend(runAction, deviceUdid) : null),
+    [runAction, deviceUdid],
   );
+  const permissionsAvailable = active && !screenOnly && permissionsBackend !== null;
   const appPermissions = useAppPermissions({
     targetId: iosPermissionTargetId(baseUrl, deviceUdid),
-    active,
+    active: permissionsAvailable,
     appId: foregroundApp?.id ?? null,
     backend: permissionsBackend,
   });
   const refreshAppPermissions = appPermissions.refreshPermissions;
   const shouldRefreshPermissions =
     appPermissions.permissions !== null || appPermissions.permissionsPending.size > 0;
-  // @ref LLP 0013#app-permissions — recover pending writes on reconnect even with the inspector closed
+  // @ref LLP 0013#app-permissions — reconnect recovery also covers collapsed permission sections
   useEffect(() => {
     if (!shouldRefreshPermissions) return;
     const stop = controlSocket?.onConnectionChange((ready) => {
@@ -3089,7 +3090,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       accessibility: accessibilityAvailable,
       streamSettings: streamSettingsAvailable ? IOS_STREAM_SETTING_CAPABILITIES : false,
       location: locationCapabilities,
-      permissions: active && permissionsBackend !== null,
+      permissions: permissionsAvailable,
       clipboard:
         clipboardPaste || clipboardCopy ? { paste: clipboardPaste, copy: clipboardCopy } : false,
       orientation: orientationCapabilities,
@@ -3106,8 +3107,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       clipboardCopy,
       orientationCapabilities,
       foldCapabilities,
-      active,
-      permissionsBackend,
+      permissionsAvailable,
     ],
   );
 
