@@ -128,14 +128,18 @@ export async function shutdownDevice(udid: string): Promise<void> {
 
 export async function getDeviceState(
   udid: string,
-  { availableOnly = false } = {},
+  { availableOnly = false, iosOnly = false } = {},
 ): Promise<string | null> {
-  const data = JSON.parse(await simctl(["list", "devices", "-j"]));
-  const device = Object.values(data.devices)
-    .flat()
-    .find((item: any) => item.udid.toUpperCase() === udid.toUpperCase()) as
-    | { state: string; isAvailable?: boolean }
-    | undefined;
+  const { devices } = JSON.parse(await simctl(["list", "devices", "-j"])) as {
+    devices: Record<string, { udid: string; state: string; isAvailable?: boolean }[]>;
+  };
+  const target = udid.toUpperCase();
+  const device = Object.entries(devices)
+    .filter(
+      ([runtime]) => !iosOnly || runtime.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-"),
+    )
+    .flatMap(([, runtimeDevices]) => runtimeDevices)
+    .find((item) => item.udid.toUpperCase() === target);
   if (availableOnly && device?.isAvailable === false) return null;
   return device?.state ?? null;
 }

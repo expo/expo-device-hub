@@ -1037,6 +1037,33 @@ test("automatic warmup leaves a stopped Simulator with an unavailable runtime un
   );
 });
 
+test.each(["watchOS", "visionOS"])(
+  "automatic warmup skips a stopped %s Simulator",
+  async (platform) => {
+    const { requiredEgressStartup } = await import("../../egress");
+    const log = join(state.dir, "orphan-non-ios-runtime");
+    await withShimsAsync(
+      {
+        xcrun: bootShim(log, "own", undefined, {
+          runtime: `com.apple.CoreSimulator.SimRuntime.${platform}-26-4`,
+        }),
+      },
+      async () => {
+        expect(
+          await requiredEgressStartup(udid, undefined, () => {}, { defaultWarmup: true }),
+        ).toBeNull();
+      },
+    );
+    expect(readLaunchState(udid)).toBeNull();
+    expect(
+      readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).args),
+    ).toEqual([["simctl", "list", "devices", "-j"]]);
+  },
+);
+
 test("a stale Shutdown listing cannot turn a live enrollment into an automatic warmup", async () => {
   const { requiredEgressStartup } = await import("../../egress");
   const log = join(state.dir, "orphan-stale-shutdown");
@@ -1226,14 +1253,14 @@ function bootShim(
   log: string,
   mode: "own" | "already-booted" | "replace" = "own",
   started = { pid: 5678, startedAt: "1720000000:42" },
-  listing: { state?: "Shutdown"; isAvailable?: boolean } = {},
+  listing: { state?: "Shutdown"; isAvailable?: boolean; runtime?: string } = {},
 ) {
   return `#!/usr/bin/env node
 const fs=require('fs'),args=process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args,insert:process.env.SIMCTL_CHILD_DYLD_INSERT_LIBRARIES,config:process.env.SIMCTL_CHILD_SERVE_SIM_CAPABILITIES_CONFIG})+'\\n');
 if(args[1]==='list' && args[2]==='devices' && args[3]==='-j') {
  const state = ${JSON.stringify(listing.state ?? null)} ?? (JSON.parse(fs.readFileSync(${JSON.stringify(bootFile)})) ? "Booted" : "Shutdown");
- console.log(JSON.stringify({devices:{fixture:[{udid:${JSON.stringify(udid)},state,isAvailable:${JSON.stringify(listing.isAvailable)} }]}}));
+ console.log(JSON.stringify({devices:{[${JSON.stringify(listing.runtime ?? "com.apple.CoreSimulator.SimRuntime.iOS-26-4")}]:[{udid:${JSON.stringify(udid)},state,isAvailable:${JSON.stringify(listing.isAvailable)} }]}}));
 } else if(args[1]==='boot') {
  if(${JSON.stringify(mode)}==='already-booted') {console.error('Unable to boot device in current state: Booted');process.exit(1);}
  fs.writeFileSync(${JSON.stringify(bootFile)},JSON.stringify(${JSON.stringify(started)}));

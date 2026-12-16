@@ -434,13 +434,15 @@ async function findAvailablePort(start: number): Promise<number> {
   throw new Error(`No available port found in range ${start}-${start + 99}`);
 }
 
-async function ensureBooted(udid: string, openHost = true): Promise<void> {
+function openSimulatorHostBestEffort(udid: string): void {
+  try {
+    openSimulatorHost(udid);
+  } catch {}
+}
+
+async function ensureBooted(udid: string): Promise<void> {
   await bootDevice(udid);
-  if (openHost) {
-    try {
-      openSimulatorHost(udid);
-    } catch {}
-  }
+  openSimulatorHostBestEffort(udid);
   // Only clean up a capability loader an earlier session left behind. Arming belongs to
   // launchApp and enableCapabilities: this runs in the stream helper too, and a
   // helper arming after its parent disarmed would leave the insert set.
@@ -2486,9 +2488,13 @@ Examples:
           }
           if (handled) {
             residentBoots[udid] = handled;
-            if (defaultWarmup) defaultEgressBoot = handled;
+            if (defaultWarmup) {
+              defaultEgressBoot = handled;
+              openSimulatorHostBestEffort(udid);
+            }
+          } else {
+            await ensureBooted(udid);
           }
-          if (!handled) await ensureBooted(udid);
           if (sessionStopping) return;
         }
         if (!isStreamHelper) {

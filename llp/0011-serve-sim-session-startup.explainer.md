@@ -342,7 +342,8 @@ best-effort capability preparation path. Enable selects block mode and disable
 selects pass-through. Either flag requires an explicit Simulator UDID before
 device resolution. Conflicting choices fail before device operations.
 Eligible single-device orphans with neither flag automatically enroll a fresh
-Simulator boot in pass-through mode. See [LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)
+iOS Simulator boot in pass-through mode and open the native host on a
+best-effort basis after the boot. See [LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)
 for automated enrollment requirements [observed: `src/index.ts`, `src/egress.ts`].
 
 Preboot preparation creates a private set of pinned artifacts and one policy page,

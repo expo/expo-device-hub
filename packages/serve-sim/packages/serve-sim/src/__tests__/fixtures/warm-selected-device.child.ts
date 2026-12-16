@@ -43,7 +43,11 @@ if (resident) {
 const listing = () =>
   JSON.stringify({
     devices: {
-      iOS: [...devices].map(([udid, state]) => ({ udid, state, name: udid })),
+      "com.apple.CoreSimulator.SimRuntime.iOS-26-4": [...devices].map(([udid, state]) => ({
+        udid,
+        state,
+        name: udid,
+      })),
     },
   });
 
@@ -130,7 +134,13 @@ mock.module("../../capabilities/runtime/assets", () => ({
   capabilityLoaderDir: () => assets,
 }));
 const simulatorHost = await import("../../simulator-host");
-mock.module("../../simulator-host", () => ({ ...simulatorHost, openSimulatorHost: () => {} }));
+mock.module("../../simulator-host", () => ({
+  ...simulatorHost,
+  openSimulatorHost: (udid: string) => {
+    appendFileSync(callsFile, JSON.stringify(["open-host", udid]) + "\n");
+    throw new Error("Simulator host unavailable");
+  },
+}));
 const native = await import("../../native");
 mock.module("../../native", () => ({
   ...native,
