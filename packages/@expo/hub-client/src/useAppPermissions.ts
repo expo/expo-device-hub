@@ -63,8 +63,10 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
   const targetRef = useRef<CommittedTarget | null>(null);
   const key = active && backend && appId && targetId ? JSON.stringify([targetId, appId]) : null;
   useLayoutEffect(() => {
-    for (const [otherKey, other] of states.current)
-      if (otherKey !== key && other.writes.size === 0) states.current.delete(otherKey);
+    // @ref LLP 0013#app-permissions — a cleared foreground app keeps cached rows; closing drops idle ones
+    if (key || !active)
+      for (const [otherKey, other] of states.current)
+        if (otherKey !== key && other.writes.size === 0) states.current.delete(otherKey);
     if (!key || !backend || !appId) {
       setCommittedTarget(null);
       return;
@@ -87,7 +89,7 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
     return () => {
       targetRef.current = null;
     };
-  }, [appId, backend, key]);
+  }, [active, appId, backend, key]);
   const target =
     committedTarget?.key === key && committedTarget.backend === backend ? committedTarget : null;
   const publish = useCallback((state: TargetState) => {

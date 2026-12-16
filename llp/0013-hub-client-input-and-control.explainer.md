@@ -338,12 +338,14 @@ writes, even with the Permissions section collapsed. [observed: `useIosDevice.ts
 `src/client/client.tsx`]
 
 In screen-only mode both adapters keep the same permission backend for the
-same device and credentials. Closing the inspector drops idle rows. A pending
+same device and credentials. Closing the inspector drops idle rows. In the
+default mode, a cleared foreground app keeps them, so the same app shows its
+cached rows when it comes back to the foreground. A pending
 write keeps its own ordered readback, so reopening does not invalidate that
 reply or duplicate the request. If a write fails while hidden, recovery waits
 until the same app is active again. Other permission lists stay lazy [observed:
-`useAppPermissions.ts`, `useIosDevice.ts`, `useAndroidDevice.ts` and
-`__tests__/screen-only.test.tsx`].
+`useAppPermissions.ts`, `useIosDevice.ts`, `useAndroidDevice.ts`,
+`__tests__/screen-only.test.tsx` and `__tests__/use-app-permissions.test.tsx`].
 
 The Hub allows 125 seconds for permission replies, covering serve-sim's default
 120-second execution budget. Queue waits or a raised `SERVE_SIM_ACTION_TIMEOUT_MS`
