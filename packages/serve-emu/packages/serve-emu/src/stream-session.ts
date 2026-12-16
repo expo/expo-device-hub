@@ -152,16 +152,14 @@ export async function startEmuSession(
  */
 export async function prepareDecodableScrcpySession(
   raw: ScrcpySession | AimVideoSession,
-  signal?: AbortSignal,
+  signal: AbortSignal = NEVER_ABORTED,
   timeoutMs = SCRCPY_READINESS_TIMEOUT_MS,
 ): Promise<EmuSession> {
   const gate = new H264StartupGate();
   const buffered: VideoPacket[] = [];
   let bufferedBytes = 0;
   const readinessSignal =
-    raw.transport === "aim"
-      ? AbortSignal.any([raw.startupSignal, ...(signal ? [signal] : [])])
-      : (signal ?? NEVER_ABORTED);
+    raw.transport === "aim" ? AbortSignal.any([raw.startupSignal, signal]) : signal;
   const readiness = gate.wait(readinessSignal, timeoutMs);
 
   try {

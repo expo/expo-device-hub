@@ -33,18 +33,15 @@ export type AimVideoDependencies = {
 export async function subscribeAimVideo(socketPath: string, options: StartOpts) {
   const video = new Socket();
   const reader = new FramedReader(video);
-  const deadline = AbortSignal.timeout(10_000);
-  const handshake = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
-  const cancelled = Promise.withResolvers<never>();
+  const handshake = AbortSignal.any([
+    ...(options.signal ? [options.signal] : []),
+    AbortSignal.timeout(10_000),
+  ]);
   const cancel = () =>
-    cancelled.reject(
-      handshake.reason === deadline.reason
-        ? new Error("Timed out waiting for the AIM video preamble", { cause: deadline.reason })
-        : handshake.reason,
-    );
+    video.destroy(new Error("AIM video handshake cancelled", { cause: handshake.reason }));
+  handshake.addEventListener("abort", cancel, { once: true });
   try {
     handshake.throwIfAborted();
-    handshake.addEventListener("abort", cancel, { once: true });
     video.connect(socketPath);
     const subscription = Buffer.alloc(20);
     subscription.write("AIMV");
@@ -53,7 +50,7 @@ export async function subscribeAimVideo(socketPath: string, options: StartOpts) 
     subscription.writeUInt32BE(options.maxFps ?? 0, 12);
     subscription.writeUInt32BE(options.bitRate ?? 0, 16);
     video.write(subscription);
-    const header = await Promise.race([reader.read(81, "header"), cancelled.promise]);
+    const header = await reader.read(81, "header");
     const { deviceName, codecName, width, height, protocol, extra } = parseVideoPreamble(header);
     if (header[0] !== 0 || codecName !== "h264" || protocol !== 4 || extra.length !== 0) {
       throw new Error("Invalid AIM video preamble, expected scrcpy v4 H.264");
@@ -100,6 +97,7 @@ function watchAimControl(control: ScrcpyControlSession, callerSignal: AbortSigna
 
   proc.on("exit", onExit);
   controlSocket.on("error", onError);
+  controlSocket.on("end", onClose);
   controlSocket.on("close", onClose);
   if (proc.exitCode !== null || proc.signalCode !== null) {
     onExit(proc.exitCode, proc.signalCode);
@@ -124,6 +122,7 @@ function watchAimControl(control: ScrcpyControlSession, callerSignal: AbortSigna
     stop() {
       proc.off("exit", onExit);
       controlSocket.off("error", onError);
+      controlSocket.off("end", onClose);
       controlSocket.off("close", onClose);
     },
   };
@@ -179,13 +178,16 @@ export async function openAimVideo(
       },
     };
   } catch (error) {
+    // The video reader wraps cancellation as a socket error. Keep the control
+    // failure that triggered it, before closing control can emit another event.
+    const cause = watcher.signal.aborted ? watcher.signal.reason : error;
     subscription?.close();
     try {
       await closeControl();
     } catch (cleanupError) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new AggregateError([error, cleanupError], message, { cause: error });
+      const message = cause instanceof Error ? cause.message : String(cause);
+      throw new AggregateError([cause, cleanupError], message, { cause });
     }
-    throw error;
+    throw cause;
   }
 }

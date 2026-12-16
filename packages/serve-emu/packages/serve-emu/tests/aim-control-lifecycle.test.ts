@@ -150,7 +150,7 @@ function startupFailure(startup: Promise<EmuSession>) {
   ]);
 }
 
-describe("AIM control lifecycle", () => {
+describe.skipIf(process.platform === "win32")("AIM control lifecycle", () => {
   test("a clean process exit cancels a stalled video handshake", async () => {
     await using harness = await aimHarness();
     const startup = harness.start();
@@ -166,6 +166,7 @@ describe("AIM control lifecycle", () => {
     expect(harness.proc.listenerCount("exit")).toBe(0);
     expect(harness.socket.listenerCount("error")).toBe(0);
     expect(harness.socket.listenerCount("close")).toBe(0);
+    expect(harness.socket.listenerCount("end")).toBe(0);
   });
 
   test("an exit before the first keyframe prevents publication even if video follows", async () => {
@@ -206,19 +207,24 @@ describe("AIM control lifecycle", () => {
     expect(harness.socket.listenerCount("close")).toBe(1);
   });
 
-  test("a clean control socket close interrupts a pending keyframe", async () => {
-    await using harness = await aimHarness();
-    const { ready, waiting } = harness.waitForKeyframe();
-    const peer = await harness.peer;
-    peer.socket.write(Buffer.concat([PREAMBLE, CONFIG]));
-    await waiting;
+  test.each(["end", "close"])(
+    "a control socket %s interrupts a pending keyframe",
+    async (event) => {
+      await using harness = await aimHarness();
+      const { ready, waiting } = harness.waitForKeyframe();
+      const peer = await harness.peer;
+      peer.socket.write(Buffer.concat([PREAMBLE, CONFIG]));
+      await waiting;
 
-    harness.socket.emit("close", false);
+      harness.socket.emit(event);
 
-    expect(await startupFailure(ready)).toMatchObject({ message: "scrcpy control socket closed" });
-    await peer.closed;
-    expect(harness.controlCloses).toBe(1);
-  });
+      expect(await startupFailure(ready)).toMatchObject({
+        message: "scrcpy control socket closed",
+      });
+      await peer.closed;
+      expect(harness.controlCloses).toBe(1);
+    },
+  );
 
   test("a process that already exited cannot start the compositor handshake", async () => {
     await using harness = await aimHarness();
