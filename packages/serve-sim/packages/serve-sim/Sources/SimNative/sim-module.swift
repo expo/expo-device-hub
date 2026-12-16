@@ -299,6 +299,40 @@ private func u32(_ v: Int) -> UInt32 {
         try await engine.webRTCSenderStats(sessionId: sessionId.isEmpty ? nil : sessionId)
     }
 
+    /// New WebRTC offers accept audio only while this is on.
+    @NodeMethod func setAudioOutputEnabled(_ enabled: Bool) {
+        engine.audioFeed.setEnabled(enabled)
+    }
+
+    /// Interleaved float32 48 kHz stereo. Synchronous: the copy into libwebrtc is short, and
+    /// JS bounds the queue in front of it. False when no audio sender is live.
+    @NodeMethod func pushAudio(_ pcm: NodeTypedArray<UInt8>) throws -> Bool {
+        try pcm.withUnsafeMutableRawBytes { engine.audioFeed.push(UnsafeRawBufferPointer($0)) }
+    }
+
+    /// Calls `onChange(count)` now and whenever the number of connected peers that accepted
+    /// audio changes.
+    @NodeMethod func subscribeAudioPeers(_ onChange: NodeFunction) async throws -> NodeFunction {
+        // Its own unbounded queue: a full frame queue must not drop a count. One delivery runs at
+        // a time with the latest count, so a stale count never lands last.
+        let peersQueue = try NodeAsyncQueue(label: "simCapture.audioPeers")
+        let delivery = LatestValueDelivery<Int> { count, delivery in
+            try? await peersQueue.run { () async throws -> Void in
+                guard delivery.isActive, !Task.isCancelled else { return }
+                _ = try? onChange.call([count])
+            }
+        }
+        let feed = engine.audioFeed
+        let observer = feed.addPeerObserver({ delivery.submit($0) }, onDetach: {
+            await delivery.cancel()?.value
+        })
+        let unsubscribe: @Sendable () async -> Void = {
+            if let observer { feed.removePeerObserver(observer) }
+            await delivery.cancel()?.value
+        }
+        return try NodeFunction { await unsubscribe() }
+    }
+
     @NodeMethod func activeScreenId() async throws -> Int {
         Int(try await engine.activeScreenID())
     }

@@ -40,11 +40,20 @@ let package = Package(
             name: "CoreDeviceShim",
             linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("IOKit")]
         ),
+        // Declares libwebrtc's RTCAudioDevice protocol, which LiveKitWebRTC compiles but
+        // does not ship a header for, and the push-only audio device that implements it.
+        .target(
+            name: "WebRTCAudioShim",
+            dependencies: [
+                .product(name: "LiveKitWebRTC", package: "webrtc-xcframework"),
+            ]
+        ),
         .target(
             name: "SimNative",
             dependencies: [
                 "StreamingPolicy",
                 "CoreDeviceShim",
+                "WebRTCAudioShim",
                 .product(name: "NodeAPI", package: "node-swift"),
                 .product(name: "NodeModuleSupport", package: "node-swift"),
                 .product(name: "LiveKitWebRTC", package: "webrtc-xcframework"),
@@ -73,7 +82,11 @@ let package = Package(
         ),
         .testTarget(
             name: "SimNativeTests",
-            dependencies: ["SimNative", .product(name: "LiveKitWebRTC", package: "webrtc-xcframework")]
+            dependencies: [
+                "SimNative",
+                "WebRTCAudioShim",
+                .product(name: "LiveKitWebRTC", package: "webrtc-xcframework"),
+            ]
         ),
     ],
     // The reused SimStreamHelper logic was written against the standalone helper

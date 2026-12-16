@@ -82,6 +82,9 @@ interface SimCaptureHandle {
   handleWebRTCOffer(offerJson: string): Promise<string>;
   closeWebRTCSession(sessionId: string): Promise<void>;
   webRTCSenderStats(sessionId: string): Promise<string>;
+  setAudioOutputEnabled(enabled: boolean): void;
+  pushAudio(pcm: Uint8Array): boolean;
+  subscribeAudioPeers(onChange: (count: number) => void): Promise<NativeUnsubscribe>;
   screenSize(): Promise<NativeScreenInfo>;
   activeScreenId(): Promise<number>;
   subscribeScreenChanges(onChange: () => Promise<void>): Promise<NativeUnsubscribe>;
@@ -509,6 +512,28 @@ export class NativeCapture {
    */
   async webRTCSenderStats(sessionId?: string): Promise<SenderStats> {
     return readSenderStats(JSON.parse(await this.handle.webRTCSenderStats(sessionId ?? "")));
+  }
+
+  /** New WebRTC offers accept audio only while this is on. */
+  setAudioOutputEnabled(enabled: boolean): void {
+    this.handle.setAudioOutputEnabled(enabled);
+  }
+
+  /** One or more 10 ms chunks of interleaved float32 48 kHz stereo. False when no peer records. */
+  pushAudio(pcm: Uint8Array): boolean {
+    return this.handle.pushAudio(pcm);
+  }
+
+  /** Calls `onChange` with the number of connected peers that accepted audio, now and on change. */
+  async subscribeAudioPeers(onChange: (count: number) => void): Promise<NativeUnsubscribe> {
+    // Synchronous, so a throwing callback cannot become an unhandled rejection.
+    return this.handle.subscribeAudioPeers((count) => {
+      try {
+        onChange(count);
+      } catch (error) {
+        console.error(`[serve-sim] audio peer callback failed: ${String(error)}`);
+      }
+    });
   }
 
   screenSize(): Promise<NativeScreenInfo> {
