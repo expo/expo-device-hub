@@ -76,6 +76,8 @@ function isMicBusyError(error: unknown): boolean {
 const PACKET_BYTES = (MIC_BYTES_PER_SECOND * PACKET_MS) / 1_000;
 const SILENCE = Buffer.alloc(PACKET_BYTES);
 const END_TIMEOUT_MS = 1_000;
+/** Module-private flag recording that an injector experienced a stream/setup failure. */
+const HAD_DISCONNECT = Symbol("MicInjector.hadDisconnect");
 
 /**
  * Halve each mono 16-bit sample (−6 dB) before sending it to QEMU's `injectAudio`.
@@ -132,8 +134,12 @@ export type MicInjectorDependencies = {
     | null;
   /** Called when a call fails, so the next open can find the emulator again. */
   resetStream?(): void;
-  /** Returns false if the emulator behind `serial` stopped or restarted on a new boot. */
-  verifyBoot?(signal: AbortSignal): Promise<boolean>;
+  /**
+   * Returns false if the emulator behind `serial` stopped or restarted on a new boot.
+   * When `requireKnownBoot` is true (after a disconnect/failure), returns false if boot
+   * continuity cannot be established.
+   */
+  verifyBoot?(signal: AbortSignal, options?: { requireKnownBoot?: boolean }): Promise<boolean>;
   now?(): number;
   wait?(ms: number, signal: AbortSignal): Promise<void>;
   log?(message: string): void;
@@ -176,7 +182,9 @@ export class MicInjector {
     | ((onReady: (leaseSignal: AbortSignal) => Promise<void>, signal: AbortSignal) => Promise<void>)
     | null;
   readonly #resetStream: () => void;
-  readonly #verifyBoot: ((signal: AbortSignal) => Promise<boolean>) | null;
+  readonly #verifyBoot:
+    | ((signal: AbortSignal, options?: { requireKnownBoot?: boolean }) => Promise<boolean>)
+    | null;
   readonly #now: () => number;
   readonly #wait: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly #log: (message: string) => void;
@@ -195,6 +203,7 @@ export class MicInjector {
   #drainingCarryover = false;
   /** True while `#loop()` is awaiting `#verifyBoot`, so re-entrant `dispose()` does not self-deadlock. */
   #verifyingBoot = false;
+  [HAD_DISCONNECT] = false;
   #state: MicrophoneStreamState = "idle";
   #lastError: string | null = null;
   #stream: AudioInjectionStream | null = null;
@@ -564,6 +573,41 @@ export class MicInjector {
     return opened;
   }
 
+  /**
+   * Verifies the emulator boot while guarding `#verifyingBoot` so a re-entrant `dispose()` from
+   * `MicInjectors.verifyBoot` does not deadlock awaiting `#run`.
+   */
+  async #checkBoot(
+    signal: AbortSignal,
+    options?: { requireKnownBoot?: boolean },
+  ): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (!this.#verifyBoot) return true;
+    let sameBoot = true;
+    this.#verifyingBoot = true;
+    try {
+      sameBoot = await this.#verifyBoot(signal, options);
+    } catch {
+      sameBoot = !options?.requireKnownBoot;
+    } finally {
+      this.#verifyingBoot = false;
+    }
+    if (!sameBoot) {
+      if (!signal.aborted) {
+        this.#abort.abort(new Error("emulator boot changed"));
+        this.#streamAbort.abort(new Error("emulator boot changed"));
+        this.#replaceSource(null, "disposed");
+        this.#resetStream();
+        this.#recording = false;
+        this.#lastConfirmedRecordingAt = Number.NEGATIVE_INFINITY;
+        this.#drainingCarryover = false;
+        this.#state = "idle";
+      }
+      return false;
+    }
+    return !signal.aborted;
+  }
+
   async #loop(): Promise<void> {
     const signal = this.#abort.signal;
     let primeGrpcFailures = 0;
@@ -574,6 +618,7 @@ export class MicInjector {
       try {
         this.#state = "waiting";
         await this.#prepareStream(signal);
+        if (!(await this.#checkBoot(signal, { requireKnownBoot: this[HAD_DISCONNECT] }))) return;
         if (this.#primeStream && !this.#primingDisabled) {
           let primed: AudioInjectionStream | null = null;
           let helperReady = false;
@@ -597,11 +642,14 @@ export class MicInjector {
               this.#log(
                 `${this.serial}: mic priming failed after ${primeGrpcFailures} attempts (${message}); falling back to recording wait`,
               );
+              this[HAD_DISCONNECT] = true;
               this.#lastError = message;
               this.#primingDisabled = true;
               this.#state = "waiting";
               this.#stream = null;
               this.#resetStream();
+              if (!(await this.#checkBoot(signal, { requireKnownBoot: true }))) return;
+              continue;
             } else {
               const message = primeError instanceof Error ? primeError.message : String(primeError);
               this.#log(
@@ -621,6 +669,7 @@ export class MicInjector {
           }
         }
         await this.#waitForRecording(signal);
+        if (!(await this.#checkBoot(signal, { requireKnownBoot: this[HAD_DISCONNECT] }))) return;
         await this.#sendAudio(signal);
       } catch (error) {
         if (signal.aborted) return;
@@ -653,6 +702,7 @@ export class MicInjector {
         }
         // A broken emulator fails every attempt. Log each new error once.
         if (message !== this.#lastError) this.#log(`${this.serial}: ${message}`);
+        this[HAD_DISCONNECT] = true;
         this.#lastError = message;
         this.#state = "waiting";
         this.#recording = false;
@@ -661,27 +711,7 @@ export class MicInjector {
         if (this.#source?.kind === "stream") this.#source.buffer.clear();
         this.#stream = null;
         this.#resetStream();
-        if (this.#verifyBoot) {
-          let sameBoot = true;
-          this.#verifyingBoot = true;
-          try {
-            sameBoot = await this.#verifyBoot(signal);
-          } catch {
-            sameBoot = true;
-          } finally {
-            this.#verifyingBoot = false;
-          }
-          if (!sameBoot) {
-            if (!signal.aborted) {
-              this.#abort.abort(new Error("emulator boot changed"));
-              this.#streamAbort.abort(new Error("emulator boot changed"));
-              this.#replaceSource(null, "disposed");
-              this.#recording = false;
-              this.#state = "idle";
-            }
-            return;
-          }
-        }
+        if (!(await this.#checkBoot(signal, { requireKnownBoot: true }))) return;
         // Wait a little before the next attempt, so a broken emulator does not spin.
         await this.#wait(retryDelayMs, signal).catch(() => {});
       }
@@ -1003,7 +1033,9 @@ export class MicInjectors {
 
   constructor(
     createOrOptions: ((serial: string) => MicInjector) | MicInjectorsOptions = (serial) =>
-      new MicInjector(serial, { verifyBoot: () => this.verifyBoot(serial) }),
+      new MicInjector(serial, {
+        verifyBoot: (_signal, options) => this.verifyBoot(serial, options),
+      }),
   ) {
     if (typeof createOrOptions === "function") {
       this.#create = createOrOptions;
@@ -1011,7 +1043,10 @@ export class MicInjectors {
     } else {
       this.#create =
         createOrOptions.create ??
-        ((serial) => new MicInjector(serial, { verifyBoot: () => this.verifyBoot(serial) }));
+        ((serial) =>
+          new MicInjector(serial, {
+            verifyBoot: (_signal, options) => this.verifyBoot(serial, options),
+          }));
       this.#readBootId = createOrOptions.readBootId ?? findEmulatorBootIdentity;
     }
   }
@@ -1053,19 +1088,27 @@ export class MicInjectors {
    * changes (or disappears), disposes the stale injector so a new emulator on the same serial
    * starts clean. Pass `beforeOperationId` when checking on entry to a request that already
    * captured an `operationId`, so older operations are invalidated without self-invalidating
-   * the caller. Returns the current boot identity, or null if unavailable.
+   * a caller that starts on a confirmed new boot (or on boot loss when `preserveOnBootLoss` is
+   * set, e.g. `DELETE`). Returns the current boot identity, or null if unavailable.
    */
-  async syncBoot(serial: string, options?: { beforeOperationId?: number }): Promise<string | null> {
+  async syncBoot(
+    serial: string,
+    options?: { beforeOperationId?: number; preserveOnBootLoss?: boolean },
+  ): Promise<string | null> {
     let bootId: string | null;
     try {
       bootId = await this.#readBootId(serial);
     } catch {
       return this.#bootIds.get(serial) ?? this.#pendingBootIds.get(serial) ?? null;
     }
-    const ceilingSeq = options?.beforeOperationId;
-    if (this.#injectors.has(serial)) {
+    const ceilingSeq =
+      bootId !== null || options?.preserveOnBootLoss ? options?.beforeOperationId : undefined;
+    const injector = this.#injectors.get(serial);
+    if (injector) {
       const recorded = this.#bootIds.get(serial);
-      if (recorded !== undefined && recorded !== null && bootId !== recorded) {
+      const continuityLost =
+        injector[HAD_DISCONNECT] && (recorded === undefined || recorded === null);
+      if (continuityLost || (recorded !== undefined && recorded !== null && bootId !== recorded)) {
         await this.#deleteWithSeq(serial, { ceilingSeq, nextBootId: bootId });
         return bootId;
       }
@@ -1083,11 +1126,41 @@ export class MicInjectors {
     return bootId;
   }
 
-  /** Returns false when `serial`'s boot changed or disappeared, disposing its stale injector. */
-  async verifyBoot(serial: string): Promise<boolean> {
-    if (!this.#injectors.has(serial)) return false;
-    await this.syncBoot(serial);
-    return this.#injectors.has(serial);
+  /**
+   * Returns false when `serial`'s boot changed or disappeared, disposing its stale injector.
+   * When `requireKnownBoot` is true (default after a stream disconnect), also disposes the
+   * injector if no boot identity was recorded so retained audio cannot carry across boots when
+   * continuity cannot be established.
+   */
+  async verifyBoot(serial: string, options?: { requireKnownBoot?: boolean }): Promise<boolean> {
+    const injector = this.#injectors.get(serial);
+    if (!injector) return false;
+    const requireKnownBoot = options?.requireKnownBoot ?? injector[HAD_DISCONNECT];
+    let bootId: string | null;
+    try {
+      bootId = await this.#readBootId(serial);
+    } catch {
+      if (this.#injectors.get(serial) !== injector) return false;
+      if (requireKnownBoot) {
+        await this.#deleteWithSeq(serial, { nextBootId: null });
+        return false;
+      }
+      return true;
+    }
+    if (this.#injectors.get(serial) !== injector) return false;
+    const recorded = this.#bootIds.get(serial);
+    if (requireKnownBoot && (recorded === undefined || recorded === null)) {
+      await this.#deleteWithSeq(serial, { nextBootId: bootId });
+      return false;
+    }
+    if (recorded !== undefined && recorded !== null && bootId !== recorded) {
+      await this.#deleteWithSeq(serial, { nextBootId: bootId });
+      return false;
+    }
+    if ((recorded === undefined || recorded === null) && bootId !== null) {
+      this.#bootIds.set(serial, bootId);
+    }
+    return this.#injectors.get(serial) === injector;
   }
 
   /**

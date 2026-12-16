@@ -831,6 +831,98 @@ describe("router.attachMicrophoneWebSocket", () => {
       await routerBoot.stopAll();
     }
 
+    // 2f-ii. Live socket closes with mic-stopped: shutdown when boot switches during reconnect
+    //        prepareStream, and the new boot receives no samples from the old socket.
+    {
+      let bootId: string | null = "pid_310.ini:3100:8554";
+      let prepareCalls = 0;
+      let notifySecondPrepare!: () => void;
+      const secondPrepareStarted = new Promise<void>((resolve) => {
+        notifySecondPrepare = resolve;
+      });
+      let releaseSecondPrepare!: () => void;
+      let failStream!: (error: Error) => void;
+      const openedBoots: Array<string | null> = [];
+      const packetsByBoot = new Map<string, Buffer[]>();
+      const bootInjectors: MicInjectors = new MicInjectors({
+        create: (serial) =>
+          new MicInjector(serial, {
+            openAfterRecordingMs: 0,
+            isRecording: async () => true,
+            prepareStream: async () => {
+              prepareCalls++;
+              if (prepareCalls === 2) {
+                notifySecondPrepare();
+                await new Promise<void>((resolve) => {
+                  releaseSecondPrepare = resolve;
+                });
+              }
+            },
+            openStream: async (): Promise<AudioInjectionStream> => {
+              const ownerBoot = bootId;
+              openedBoots.push(ownerBoot);
+              const packets = packetsByBoot.get(ownerBoot ?? "unknown") ?? [];
+              packetsByBoot.set(ownerBoot ?? "unknown", packets);
+              return {
+                done: new Promise<void>((_resolve, reject) => {
+                  failStream = reject;
+                }),
+                write: async (audio) => {
+                  packets.push(Buffer.from(audio));
+                },
+                end: async () => {},
+              };
+            },
+            verifyBoot: () => bootInjectors.verifyBoot(serial),
+            log: () => {},
+          }),
+        readBootId: () => bootId,
+      });
+      const routerBoot = createRouter(
+        {},
+        {
+          micInjectors: bootInjectors,
+          listDevices: async () => singleEmulator,
+          listAllDevices: async () => singleEmulator,
+          createApp: async () => ({}) as EmuApp,
+        },
+      );
+      const live = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(live.socket, { request: upgrade("?label=bootA") });
+      await waitFor(() => openedBoots.length === 1, "initial stream to open on boot A");
+
+      // Fail stream while boot A is still current so catch passes verifyBoot and reconnects.
+      failStream(new Error("transient grpc failure"));
+      await secondPrepareStarted;
+      expect(live.closed).toBeNull();
+
+      // Switch to boot B during reconnect prepareStream, then let prepareStream finish.
+      bootId = "pid_410.ini:4100:8554";
+      releaseSecondPrepare();
+      await waitFor(
+        () => live.closed !== null,
+        "live socket to close after prepareStream verifyBoot",
+      );
+      expect(live.sent.at(-1)).toEqual({ type: "mic-stopped", reason: "shutdown" });
+      expect(live.closed).toEqual({ code: 1001, reason: "shutdown" });
+
+      // Sending more PCM on the old socket must not reach boot B.
+      live.binary(encodeMicPcmFrame(constantPcm(40, 1_000), 44_100));
+      await Bun.sleep(30);
+      expect(openedBoots).toEqual(["pid_310.ini:3100:8554"]);
+      expect(packetsByBoot.get("pid_410.ini:4100:8554") ?? []).toEqual([]);
+
+      // A new socket on boot B attaches cleanly.
+      const next = fakeMicSocket();
+      await routerBoot.attachMicrophoneWebSocket(next.socket, { request: upgrade("?label=bootB") });
+      expect(next.closed).toBeNull();
+      expect(next.sent[0]).toMatchObject({
+        type: "mic-status",
+        microphone: { serial: SERIAL, source: { kind: "stream", label: "bootB" } },
+      });
+      await routerBoot.stopAll();
+    }
+
     // 2g. When injectAudio rejects with grpc-status 9 (another Hub holds the stream), the live
     //     socket receives the busy error and mic-stopped and closes instead of staying open.
     {

@@ -212,7 +212,10 @@ export async function handleMicrophoneRequest(
   const operationId = context.operationId ?? injectors.beginOperation();
   try {
     if (request.method === "DELETE") {
-      await injectors.syncBoot(serial, { beforeOperationId: operationId });
+      await injectors.syncBoot(serial, {
+        beforeOperationId: operationId,
+        preserveOnBootLoss: true,
+      });
       await context.beforeMutation?.();
       if (!injectors.commitOperation(serial, operationId)) {
         throw new MicrophoneInputError("microphone request was superseded", 409);
@@ -240,7 +243,7 @@ export async function handleMicrophoneRequest(
     const decode = context.decode ?? ((audio, signal) => decodeMicAudio(audio, signal));
     const pcm = await decode(bytes, request.signal);
     const currentBootId = await injectors.syncBoot(serial);
-    if (initialBootId !== null && currentBootId !== initialBootId) {
+    if (currentBootId !== initialBootId) {
       throw new MicrophoneInputError("emulator restarted during audio upload", 409);
     }
     await context.beforeMutation?.();

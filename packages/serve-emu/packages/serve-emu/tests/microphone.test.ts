@@ -417,6 +417,204 @@ describe("microphone replay and loop routes", () => {
     });
     await injectors.disposeAll();
   });
+
+  test("rejects uploads that span a disappearing boot (A -> null -> B) while preserving confirmed new boots", async () => {
+    let bootId: string | null = "pid_100.ini:1000:8554";
+    const packetsByBoot = new Map<string, Buffer[]>();
+    const injectors: MicInjectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          openStream: async () => {
+            const ownerBoot = bootId ?? "unknown";
+            const packets = packetsByBoot.get(ownerBoot) ?? [];
+            packetsByBoot.set(ownerBoot, packets);
+            return {
+              done: new Promise<void>(() => {}),
+              write: async (audio) => {
+                packets.push(Buffer.from(audio));
+              },
+              end: async () => {},
+            };
+          },
+          verifyBoot: () => injectors.verifyBoot(serial),
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+
+    const nonZeroPcm = Buffer.alloc(1_764 * 2);
+    for (let offset = 0; offset < nonZeroPcm.length; offset += 2) {
+      nonZeroPcm.writeInt16LE(200, offset);
+    }
+
+    // Seed an active injector on boot A.
+    const onA = await call(injectors, "POST", "/api/microphone/audio?label=bootA", {
+      body: new Uint8Array([1, 2]),
+      decode: async () => nonZeroPcm,
+    });
+    expect(onA.status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "bootA" });
+
+    // Case 1: Boot A disappears (readBootId -> null) and boot B appears during a delayed decode.
+    bootId = null;
+    let notifyDecodeStart!: () => void;
+    const decodeStarted = new Promise<void>((resolve) => {
+      notifyDecodeStart = resolve;
+    });
+    let releaseDecode!: (pcm: Buffer) => void;
+    const delayedDecode = () => {
+      notifyDecodeStart();
+      return new Promise<Buffer>((resolve) => {
+        releaseDecode = resolve;
+      });
+    };
+
+    const spanningUpload = call(injectors, "POST", "/api/microphone/audio?label=spanning", {
+      body: new Uint8Array([3, 4]),
+      decode: delayedDecode,
+    });
+    // If the upload enters decode while bootId is null, switch to boot B and release decode;
+    // if it rejects immediately on boot loss, the upload settles first.
+    const outcome = await Promise.race([
+      decodeStarted.then(() => "decoding" as const),
+      spanningUpload.then(() => "settled" as const),
+    ]);
+    bootId = "pid_200.ini:2000:8554";
+    if (outcome === "decoding") releaseDecode(nonZeroPcm);
+    const spanRes = await spanningUpload;
+    expect(spanRes.status).toBe(409);
+    expect(injectors.status(SERIAL)).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    expect(packetsByBoot.get("pid_200.ini:2000:8554") ?? []).toEqual([]);
+
+    // Case 2: No injector exists and initial lookup sees null, then boot B appears during decode.
+    bootId = null;
+    await call(injectors, "GET", "/api/microphone");
+    let notifyNullDecodeStart!: () => void;
+    const nullDecodeStarted = new Promise<void>((resolve) => {
+      notifyNullDecodeStart = resolve;
+    });
+    let releaseNullDecode!: (pcm: Buffer) => void;
+    const nullToBUpload = call(injectors, "POST", "/api/microphone/audio?label=null-to-b", {
+      body: new Uint8Array([5, 6]),
+      decode: () => {
+        notifyNullDecodeStart();
+        return new Promise<Buffer>((resolve) => {
+          releaseNullDecode = resolve;
+        });
+      },
+    });
+    await nullDecodeStarted;
+    bootId = "pid_200.ini:2000:8554";
+    releaseNullDecode(nonZeroPcm);
+    const nullToBRes = await nullToBUpload;
+    expect(nullToBRes.status).toBe(409);
+    expect(injectors.status(SERIAL)).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    expect(packetsByBoot.get("pid_200.ini:2000:8554") ?? []).toEqual([]);
+
+    // Case 3: A fresh upload starting directly on a confirmed new boot (B -> C) still succeeds.
+    const onB = await call(injectors, "POST", "/api/microphone/audio?label=bootB", {
+      body: new Uint8Array([7, 8]),
+      decode: async () => nonZeroPcm,
+    });
+    expect(onB.status).toBe(200);
+    bootId = "pid_300.ini:3000:8554";
+    const onC = await call(injectors, "POST", "/api/microphone/audio?label=bootC", {
+      body: new Uint8Array([9, 10]),
+      decode: async () => nonZeroPcm,
+    });
+    expect(onC.status).toBe(200);
+    expect(injectors.status(SERIAL).source).toMatchObject({ kind: "audio", label: "bootC" });
+    await injectors.disposeAll();
+  });
+
+  test("invalidates a finished one-shot clip after a disconnect when boot discovery was unavailable", async () => {
+    let bootId: string | null = null;
+    const streams: Array<{
+      boot: string | null;
+      packets: Buffer[];
+      fail: (error: Error) => void;
+    }> = [];
+    const injectors: MicInjectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          openStream: async () => {
+            let rejectDone!: (error: Error) => void;
+            const done = new Promise<void>((_resolve, reject) => {
+              rejectDone = reject;
+            });
+            done.catch(() => {});
+            const packets: Buffer[] = [];
+            const record = { boot: bootId, packets, fail: rejectDone };
+            streams.push(record);
+            return {
+              done,
+              write: async (audio) => {
+                packets.push(Buffer.from(audio));
+              },
+              end: async () => {},
+            };
+          },
+          verifyBoot: () => injectors.verifyBoot(serial),
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+
+    // 40 ms of non-zero PCM (2 packets) so the one-shot clip finishes quickly.
+    const clipPcm = Buffer.alloc(1_764 * 2);
+    for (let offset = 0; offset < clipPcm.length; offset += 2) {
+      clipPcm.writeInt16LE(400, offset);
+    }
+
+    const uploaded = await call(injectors, "POST", "/api/microphone/audio?label=once&loop=false", {
+      body: new Uint8Array([1, 2]),
+      decode: async () => clipPcm,
+    });
+    expect(uploaded.status).toBe(200);
+
+    const deadline = Date.now() + 2_000;
+    while (true) {
+      const source = injectors.status(SERIAL).source;
+      if (source.kind === "audio" && source.finished) break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for clip to finish");
+      await Bun.sleep(10);
+    }
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.packets.some((p) => p.readInt16LE(0) === 200)).toBe(true);
+
+    // Fail the gRPC call while discovery is still unavailable (bootId === null).
+    streams[0]!.fail(new Error("injectAudio: grpc-status 14"));
+    const disposeDeadline = Date.now() + 2_000;
+    while (injectors.status(SERIAL).stream !== "idle") {
+      if (Date.now() > disposeDeadline) break;
+      await Bun.sleep(10);
+    }
+
+    // A known boot now appears on the same serial; the finished clip must NOT carry over.
+    bootId = "pid_200.ini:2000:8554";
+    const statusRes = await call(injectors, "GET", "/api/microphone");
+    expect(statusRes.status).toBe(200);
+    expect(parseMicrophoneStatusResponse(await statusRes.json()).microphone).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+
+    const replayRes = await call(injectors, "POST", "/api/microphone/replay");
+    expect(replayRes.status).toBe(409);
+    expect(await replayRes.json()).toEqual({ ok: false, error: "no audio clip loaded" });
+    expect(streams.length).toBe(1);
+    await injectors.disposeAll();
+  });
 });
 
 function pcmWav(pcm: Buffer): Buffer {
