@@ -230,9 +230,13 @@ function openExecSocket(): Promise<WebSocket> {
 async function socketRequest(
   body: Record<string, unknown>,
   signal?: AbortSignal,
+  beforeSend?: () => void,
 ): Promise<SocketReply> {
   const ws = await openExecSocket();
   if (ws.readyState !== WebSocket.OPEN) throw new Error("control socket not open");
+  // Runs in the same task as `ws.send` below, after the wait for the socket. If it throws, the
+  // request is not sent.
+  beforeSend?.();
   return new Promise<SocketReply>((resolve, reject) => {
     const id = nextRequestId++;
     const onAbort = () => {
@@ -384,9 +388,9 @@ export function stopMicAudio(udid: string): void {
 export async function runHostAction(
   action: string,
   params?: Record<string, string | number | boolean | string[] | undefined>,
-  opts?: { signal?: AbortSignal },
+  opts?: { signal?: AbortSignal; beforeSend?: () => void },
 ): Promise<ExecResult> {
-  const reply = await socketRequest({ action, params }, opts?.signal);
+  const reply = await socketRequest({ action, params }, opts?.signal, opts?.beforeSend);
   if (reply.error) {
     return { stdout: "", stderr: reply.error, exitCode: 1 };
   }

@@ -150,6 +150,39 @@ describe("client runHostAction", () => {
     expect(result).toEqual({ stdout: "", stderr: "", exitCode: 1 });
   });
 
+  // The Microphone tool checks its operation in this hook, after the wait for the socket.
+  it("runs beforeSend just before the frame goes out, and sends nothing when it throws", async () => {
+    const baseline = sentFrames.length;
+    const refused = runHostAction(
+      "mic.enable",
+      { udid: "U", source: "stream" },
+      {
+        beforeSend: () => {
+          throw new Error("operation ended");
+        },
+      },
+    );
+    await expect(refused).rejects.toThrow("operation ended");
+    expect(sentFrames.length).toBe(baseline);
+
+    let framesAtHook = -1;
+    await request(
+      () =>
+        runHostAction(
+          "appearance.get",
+          { udid: "U" },
+          {
+            beforeSend: () => {
+              framesAtHook = sentFrames.length;
+            },
+          },
+        ),
+      { exitCode: 0 },
+    );
+    expect(framesAtHook).toBe(baseline);
+    expect(sentFrames.length).toBe(baseline + 1);
+  });
+
   it("sends the action and params the caller asked for", async () => {
     await request(() => runHostAction("button", { value: "home", udid: "U" }), { exitCode: 0 });
     expect(sentFrames.at(-1)).toMatchObject({

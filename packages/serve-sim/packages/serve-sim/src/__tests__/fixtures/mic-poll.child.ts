@@ -71,14 +71,19 @@ function expireLimit(index = limits.length - 1) {
   limits[index]!.controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
 }
 let socketResets = 0;
+// While set, the page waits for its socket to open, as `openExecSocket` does before a send.
+let socketOpen: Promise<void> | null = null;
 // What the listeners of a closed connection do when the page ends its socket.
 let onSocketReset: (() => void) | null = null;
 mock.module("../../socket/client-control", () => ({
   runHostAction: async (
     action: string,
     params: Record<string, unknown> = {},
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; beforeSend?: () => void },
   ) => {
+    await socketOpen;
+    // As the socket does: the hook runs in the task of the send, and a throw sends nothing.
+    opts?.beforeSend?.();
     calls.push({ action, params });
     wire.push(action);
     const gate = actionGates.get(action);
@@ -362,6 +367,7 @@ afterEach(async () => {
   failingActions.length = 0;
   failureStderr = "could not open audio file";
   actionGates.clear();
+  socketOpen = null;
   actionStdouts.clear();
   audioStops.length = 0;
   wire.length = 0;
@@ -2610,6 +2616,40 @@ test("a file dropped while a granted Enable of the browser microphone waits for 
   await click("aria-label", "Enable");
   expect(sentFiles().at(-1)).toEqual(["mic.enable", "/tmp/next.wav"]);
   expect(primary()).toBe("Disable");
+});
+
+test("a file dropped while a granted Enable of the browser microphone waits for the socket takes its place: no selection of the stream goes out", async () => {
+  await mount(IDLE);
+  let openSocket!: () => void;
+  socketOpen = new Promise((resolve) => {
+    openSocket = resolve;
+  });
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  await settle();
+  // The command has its turn, and the page waits for its socket.
+  expect(primaryText()).toEqual(["Enabling…"]);
+  expect(opens).toHaveLength(1);
+  expect(wire).toEqual([]);
+
+  const finishUpload = slowFile("next.wav");
+  await settle();
+  expect(opens[0]!.signal.aborted).toBe(true);
+  expect(sessionLog).toEqual(["stop"]);
+
+  openSocket();
+  await settle();
+  // The command found its operation ended when it was to go out.
+  expect(streamSelections()).toEqual([]);
+  expect(sessionLog).toEqual(["stop"]);
+  expect(heldMic).toBeNull();
+
+  await finishUpload();
+  expect(streamSelections()).toEqual([]);
+  expect(sessionLog).toEqual(["stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual([]);
 });
 
 test("a file dropped while a granted switch to the browser microphone waits for its turn becomes the feed, and no selection of the stream goes out", async () => {

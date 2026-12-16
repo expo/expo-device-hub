@@ -411,9 +411,11 @@ mock.module("../../socket/client-control", () => ({
   runHostAction: (
     action: string,
     params: Record<string, unknown> = {},
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; beforeSend?: () => void },
   ) => {
     const tab = here();
+    // The socket of the model is always open, so the hook runs at once. A throw sends nothing.
+    opts?.beforeSend?.();
     return new Promise<Result>((resolve, reject) => {
       checkOrder(tab, action, als.getStore()!.step);
       const signal = opts?.signal;
