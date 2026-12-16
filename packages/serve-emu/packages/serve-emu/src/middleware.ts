@@ -151,6 +151,8 @@ import {
   type BrowserOriginPolicy,
 } from "./origin-policy.ts";
 import {
+  MAX_WEBRTC_CLOSE_BODY_BYTES,
+  MAX_WEBRTC_ICE_BODY_BYTES,
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
@@ -319,7 +321,6 @@ const FRAME_FLAG_KEY = 1 << 0;
 const VIDEO_RESET_COOLDOWN_MS = 1500;
 const MAX_JSON_BODY_BYTES = 8 * 1024;
 const MAX_ROUTE_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
 const MAX_LOGCAT_QUERY_BYTES = 200;
 const FRAME_STAT_WINDOW = 240;
 // After a device's scrcpy start fails, wait this long before retrying so a
@@ -1778,7 +1779,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
         }
         if (url.pathname === "/webrtc/ice") {
           const { sessionId, candidate } = parseWebRtcIceCandidate(
-            parseJsonBody(await readBodyText(req, 4 * 1024), "invalid_candidate"),
+            parseJsonBody(await readBodyText(req, MAX_WEBRTC_ICE_BODY_BYTES), "invalid_candidate"),
           );
           const accepted = webRtcPublisher?.addIceCandidate(sessionId, candidate);
           return new Response(null, {

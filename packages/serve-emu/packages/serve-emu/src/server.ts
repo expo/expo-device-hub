@@ -144,6 +144,8 @@ import {
   type WebRtcStreamSettings,
 } from "./stream-settings.ts";
 import {
+  MAX_WEBRTC_CLOSE_BODY_BYTES,
+  MAX_WEBRTC_ICE_BODY_BYTES,
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
@@ -317,7 +319,6 @@ const AWAITING_KEYFRAME_RESET_MS = 2500;
 const MAX_JSON_BODY_BYTES = 8 * 1024;
 const MAX_ROUTE_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LOGCAT_QUERY_BYTES = 200;
-const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
 
 export type ServerDependencies = {
   getHardwareEncoderError?: typeof getHardwareEncoderError;
@@ -2019,7 +2020,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           if (url.pathname === "/webrtc/ice") {
             if (!isJsonRequest(req)) return new Response(null, { status: 415 });
             const { sessionId, candidate } = parseWebRtcIceCandidate(
-              await readJsonLimited(req, 4 * 1024, requestContext.signal),
+              await readJsonLimited(req, MAX_WEBRTC_ICE_BODY_BYTES, requestContext.signal),
             );
             sessions.assertCurrent(requestContext);
             const accepted = publishers.get(requestContext)?.addIceCandidate(sessionId, candidate);

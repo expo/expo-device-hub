@@ -53,6 +53,7 @@ const ICE_GATHERING_TIMEOUT_MS = 3_000;
 const CONNECTION_TIMEOUT_MS = 10_000;
 const DISCONNECTED_GRACE_MS = 10_000;
 const MAX_CANCELLED_SESSION_IDS = 64;
+const MAX_REMOTE_ICE_CANDIDATES = 64;
 
 let loggerInitialized = false;
 
@@ -489,7 +490,12 @@ class WebRtcPeer {
   }
 
   addIceCandidate(candidate: string): boolean {
-    if (this.closed || this.selectedMid === null || this.remoteCandidateCount >= 64) return false;
+    if (
+      this.closed ||
+      this.selectedMid === null ||
+      this.remoteCandidateCount >= MAX_REMOTE_ICE_CANDIDATES
+    )
+      return false;
     this.remoteCandidateCount++;
     try {
       this.pc.addRemoteCandidate(candidate, this.selectedMid);

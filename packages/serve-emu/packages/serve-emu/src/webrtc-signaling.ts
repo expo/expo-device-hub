@@ -1,4 +1,7 @@
 export const MAX_WEBRTC_SIGNALING_BODY_BYTES = 256 * 1024;
+export const MAX_WEBRTC_ICE_BODY_BYTES = 4 * 1024;
+export const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
+const MAX_ICE_CANDIDATE_LENGTH = 2_048;
 
 export type WebRtcOffer = {
   type: "offer";
@@ -74,7 +77,7 @@ export function parseWebRtcIceCandidate(value: unknown) {
   if (
     !isRecord(value) ||
     typeof value.candidate !== "string" ||
-    value.candidate.length > 2048 ||
+    value.candidate.length > MAX_ICE_CANDIDATE_LENGTH ||
     !/^candidate:[!-~]+ [ -~]+$/.test(value.candidate)
   ) {
     throw new WebRtcSignalingError("Invalid ICE candidate", 400, "invalid_candidate");

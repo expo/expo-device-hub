@@ -187,6 +187,7 @@ private struct PendingWebRTCOffer {
 final class WebRTCPublisher: @unchecked Sendable {
     private static let signalingTimeoutMs = 10_000
     private static let connectionTimeoutMs = 10_000
+    private static let maxRemoteIceCandidates = 64
     /// Fresh frames may go out this much faster than the configured rate; repeats keep the rate.
     /// A capture copy that waits behind the simulator's GPU work releases frames in bursts, and at
     /// the rate itself the pacer held each fresh frame 2 to 14 ms (median, EAS) for a token.
@@ -432,7 +433,8 @@ final class WebRTCPublisher: @unchecked Sendable {
     func addIceCandidate(_ sessionId: String, _ candidate: String) async throws -> Bool {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                guard let session = self.sessions[sessionId], session.remoteCandidateCount < 64 else {
+                guard let session = self.sessions[sessionId],
+                      session.remoteCandidateCount < Self.maxRemoteIceCandidates else {
                     continuation.resume(returning: false)
                     return
                 }
