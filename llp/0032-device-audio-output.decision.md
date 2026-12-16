@@ -151,9 +151,12 @@ Each layer adds unit tests and at least one end-to-end test:
 - **iOS and Android audio tracks.** A real server and a test WebRTC peer that receives the Opus RTP, decodes it, and checks the tone frequency, and that video still arrives. serve-emu uses a node-datachannel peer and decodes with ffmpeg [observed: PR #758]. serve-sim uses a werift peer, decodes with AudioToolbox, and feeds a fake helper that speaks the helper contract, so it runs on CI without the macOS permission [observed: PR #756, PR #757].
 - **Browser controls.** Component tests cover muted start, the volume slider, unmute from a click, the hidden control without WebRTC, and the negotiation with servers that do not send audio. Each PR documents a manual test in Chrome, Safari, and Firefox.
 
+## Planned follow-up
+
+- Audio in recordings and session artifacts (https://linear.app/expo/issue/ENG-30557). This will build off the same capabilities added in this LLP, but it requires some additional changes which would bloat the scope of this change. Immediate need for customers is to hear audio during live simulator use, so we are prioritizing customer-impacting behaviors first.
+
 ## Out of scope
 
-- Audio in recordings and session artifacts.
 - Audio in the serve-emu standalone preview.
 - Audio for MJPEG and H.264 previews.
 
