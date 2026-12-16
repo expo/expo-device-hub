@@ -27,6 +27,8 @@ import {
 import { ensureStateDir } from "./state-paths";
 import { isLoopbackHost } from "./middleware-utils";
 import { checkResidentEgressBoot, preflightEgressAdoption, requiredEgressAdoption } from "./egress";
+import type { SimulatorBootIdentity } from "./capabilities/runtime/state";
+import { simulatorBootIdentitySchema } from "./resident-egress-state";
 
 const MAX_MESSAGE_BYTES = 64 * 1024;
 // Adoption may drain a background boot and then boot the selected device.
@@ -115,6 +117,7 @@ export async function startSessionOwner(
     verifyBoot?: () => Promise<void>,
   ) => Promise<void | (() => void)>,
   onClaim?: () => void,
+  defaultEgressBoot?: SimulatorBootIdentity,
 ): Promise<{ close(): Promise<void> }> {
   const directory = mkdtempSync(join(OWNER_ROOT, "serve-sim-owner-"));
   // mkdtemp uses 0700; do not use a directory under the configurable upload/state roots.
@@ -176,7 +179,7 @@ export async function startSessionOwner(
           return;
         }
         if (request.method === "identity") {
-          respond({ ok: true, identity: identity() });
+          respond({ ok: true, identity: identity(), defaultEgressBoot });
           return;
         }
         if (request.method !== "configure" || !identityMatches(request.identity, identity())) {
@@ -197,6 +200,7 @@ export async function startSessionOwner(
           request.configuration?.egressPolicy,
           process.pid,
           device,
+          defaultEgressBoot,
         );
         // Preflight may await native identity reads. A competing claim or disconnect must win.
         if (claimed || closed || socket.destroyed) return;
@@ -218,6 +222,7 @@ export async function startSessionOwner(
               selectedDevice,
               configuration.egressPolicy,
               cancellation.signal,
+              defaultEgressBoot,
             );
             cancellation.signal.throwIfAborted();
             const verifyBoot =
@@ -411,7 +416,16 @@ export async function adoptSession(
       "Prepared serve-sim identity or startup environment is incompatible; use a cold start",
     );
   }
-  await preflightEgressAdoption(device, configuration.egressPolicy, state.pid, expected.device);
+  const defaultEgressBoot = simulatorBootIdentitySchema
+    .optional()
+    .parse(identity.defaultEgressBoot);
+  await preflightEgressAdoption(
+    device,
+    configuration.egressPolicy,
+    state.pid,
+    expected.device,
+    defaultEgressBoot,
+  );
   const result = await localOwnerRequest(socketPath, secret, {
     method: "configure",
     identity: expected,
