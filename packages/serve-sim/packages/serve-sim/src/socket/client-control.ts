@@ -234,6 +234,9 @@ async function socketRequest(
 ): Promise<SocketReply> {
   const ws = await openExecSocket();
   if (ws.readyState !== WebSocket.OPEN) throw new Error("control socket not open");
+  // A request whose signal ended during the wait for the socket is not sent, and its hook does
+  // not run.
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
   // Runs in the same task as `ws.send` below, after the wait for the socket. If it throws, the
   // request is not sent.
   beforeSend?.();

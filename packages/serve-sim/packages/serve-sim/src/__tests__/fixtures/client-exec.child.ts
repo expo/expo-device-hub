@@ -181,6 +181,22 @@ describe("client runHostAction", () => {
     );
     expect(framesAtHook).toBe(baseline);
     expect(sentFrames.length).toBe(baseline + 1);
+
+    // A signal that ended before the send: no hook, no frame.
+    let hooked = false;
+    const aborted = runHostAction(
+      "mic.enable",
+      { udid: "U", source: "stream" },
+      {
+        signal: AbortSignal.abort(new DOMException("The operation timed out.", "TimeoutError")),
+        beforeSend: () => {
+          hooked = true;
+        },
+      },
+    );
+    await expect(aborted).rejects.toThrow("timed out");
+    expect(hooked).toBe(false);
+    expect(sentFrames.length).toBe(baseline + 1);
   });
 
   it("sends the action and params the caller asked for", async () => {
