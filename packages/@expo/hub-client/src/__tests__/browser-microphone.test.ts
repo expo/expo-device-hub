@@ -26,7 +26,10 @@ import {
 const BASE_URL = "http://localhost:8081/vendor/serve-emu";
 const DEVICE = "emulator-5554";
 
-function start(browser: FakeBrowser, options: { token?: string; label?: string } = {}) {
+function start(
+  browser: FakeBrowser,
+  options: { device?: string | null; token?: string; label?: string } = {},
+) {
   const events = {
     streaming: 0,
     statuses: [] as AndroidMicrophoneRead[],
@@ -35,8 +38,9 @@ function start(browser: FakeBrowser, options: { token?: string; label?: string }
   };
   const session = startBrowserMicrophoneSession({
     baseUrl: BASE_URL,
-    device: DEVICE,
-    ...options,
+    device: options.device === undefined ? DEVICE : options.device,
+    token: options.token,
+    label: options.label,
     environment: browser.environment,
     onStreaming: () => events.streaming++,
     onStatus: (read) => events.statuses.push(read),
@@ -47,11 +51,11 @@ function start(browser: FakeBrowser, options: { token?: string; label?: string }
 }
 
 /** Emits the server's initial `mic-status` that accepts a live stream socket. */
-function acceptSocket(browser: FakeBrowser, label = "browser") {
+function acceptSocket(browser: FakeBrowser, label = "browser", serial: string | null = DEVICE) {
   browser.socket.message({
     type: "mic-status",
     microphone: {
-      serial: DEVICE,
+      ...(serial === null ? {} : { serial }),
       supported: true,
       stream: "waiting",
       source: {
@@ -1161,5 +1165,78 @@ describe("messages from the backend", () => {
     expect(events.statuses).toHaveLength(initialStatuses);
     expect(events.errors).toEqual([]);
     expect(events.ends).toEqual([]);
+  });
+
+  test("fails and releases capture before streaming when mic-status acknowledges a different device", async () => {
+    const browser = createFakeBrowser();
+    const { events } = start(browser, { device: "emulator-5556" });
+    await waitFor(() => browser.sockets.length === 1, "the socket");
+    browser.socket.open();
+    acceptSocket(browser, "browser", "emulator-5554");
+    await settle();
+
+    expect(events.streaming).toBe(0);
+    expect(events.statuses).toEqual([]);
+    expect(browser.context.sources).toHaveLength(0);
+    expect(browser.socket.binaryFrames).toHaveLength(0);
+    expect(browser.socket.textFrames).toEqual(['{"type":"stop"}']);
+    expect(browser.socket.closeCalls).toEqual([{ code: 1000, reason: "stopped" }]);
+    expect(events.ends).toEqual([
+      {
+        reason: "failed",
+        error: "The browser microphone connected to emulator-5554 instead of emulator-5556.",
+      },
+    ]);
+    expectReleased(browser);
+  });
+
+  test("fails and releases capture when an explicit device is requested but mic-status omits serial", async () => {
+    const browser = createFakeBrowser();
+    const { events } = start(browser, { device: "emulator-5556" });
+    await waitFor(() => browser.sockets.length === 1, "the socket");
+    browser.socket.open();
+    acceptSocket(browser, "browser", null);
+    await settle();
+
+    expect(events.streaming).toBe(0);
+    expect(events.statuses).toEqual([]);
+    expect(browser.context.sources).toHaveLength(0);
+    expect(browser.socket.binaryFrames).toHaveLength(0);
+    expect(events.ends).toEqual([
+      {
+        reason: "failed",
+        error: "The browser microphone could not confirm connection to emulator-5556.",
+      },
+    ]);
+    expectReleased(browser);
+  });
+
+  test("accepts any acknowledged serial when no explicit device was requested", async () => {
+    const browser = createFakeBrowser();
+    const { events } = start(browser, { device: null });
+    await waitFor(() => browser.sockets.length === 1, "the socket");
+    browser.socket.open();
+    acceptSocket(browser, "browser", "emulator-5554");
+    await waitFor(() => events.streaming === 1, "the stream");
+
+    expect(events.statuses).toHaveLength(1);
+    expect(events.ends).toEqual([]);
+    expect(browser.context.sources).toHaveLength(1);
+  });
+
+  test("fails and releases capture if a subsequent mic-status reports a different device", async () => {
+    const browser = createFakeBrowser();
+    const { events } = await startStreaming(browser);
+    const statusesBefore = events.statuses.length;
+    acceptSocket(browser, "browser", "emulator-5556");
+
+    expect(events.statuses).toHaveLength(statusesBefore);
+    expect(events.ends).toEqual([
+      {
+        reason: "failed",
+        error: "The browser microphone connected to emulator-5556 instead of emulator-5554.",
+      },
+    ]);
+    expectReleased(browser);
   });
 });

@@ -137,16 +137,43 @@ describe("Android microphone status contract", () => {
 });
 
 describe("Android microphone socket messages", () => {
-  test("parses a status message", () => {
+  test("parses a status message and preserves the acknowledged serial", () => {
     expect(
       parseAndroidMicrophoneWsMessage(JSON.stringify({ type: "mic-status", microphone: silence })),
     ).toEqual({
       type: "mic-status",
+      serial: "emulator-5554",
       microphone: {
         supported: true,
         status: { supported: true, stream: "idle", source: { kind: "silence" }, lastError: null },
       },
     });
+  });
+
+  test("parses a status message with a missing or blank serial as null", () => {
+    const { serial: _dropped, ...withoutSerial } = silence;
+    expect(
+      parseAndroidMicrophoneWsMessage(
+        JSON.stringify({ type: "mic-status", microphone: withoutSerial }),
+      ),
+    ).toEqual({
+      type: "mic-status",
+      serial: null,
+      microphone: {
+        supported: true,
+        status: { supported: true, stream: "idle", source: { kind: "silence" }, lastError: null },
+      },
+    });
+    expect(
+      parseAndroidMicrophoneWsMessage(
+        JSON.stringify({ type: "mic-status", microphone: { ...silence, serial: "   " } }),
+      ),
+    ).toMatchObject({ type: "mic-status", serial: null });
+    expect(
+      parseAndroidMicrophoneWsMessage(
+        JSON.stringify({ type: "mic-status", microphone: { ...silence, serial: 5554 } }),
+      ),
+    ).toMatchObject({ type: "mic-status", serial: null });
   });
 
   test("parses each stop reason", () => {
