@@ -107,6 +107,7 @@ interface NativeAddon {
   axKeyboardVisible(udid: string): Promise<boolean>;
   axTypeKeyboardCharacter(udid: string, character: string): Promise<boolean>;
   setHardwareKeyboard(udid: string, enabled: boolean): Promise<boolean>;
+  readSimulatorUiSetting(udid: string, setting: string): Promise<number>;
 }
 
 // (codec, data, width, height, flags) — codec 0=MJPEG 1=AVCC; flags bit0=desc bit1=keyframe.
@@ -573,6 +574,17 @@ export function axTypeKeyboardCharacterAsync(udid: string, character: string): P
  */
 export function setHardwareKeyboard(udid: string, enabled: boolean): Promise<boolean> {
   return load().setHardwareKeyboard(udid, enabled);
+}
+
+/**
+ * CoreSimulator's raw value of a `simctl ui` setting. Rejects when the device is not found or this
+ * CoreSimulator has no getter for the setting.
+ */
+export async function readSimulatorUiSetting(
+  udid: string,
+  setting: "appearance" | "increase_contrast" | "content_size",
+): Promise<number> {
+  return load().readSimulatorUiSetting(udid, setting);
 }
 
 /** Resize an encoded fallback PNG or encode a JPEG response using Core Image / ImageIO. */

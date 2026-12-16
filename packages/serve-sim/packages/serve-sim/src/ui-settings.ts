@@ -4,7 +4,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 import { findBootedDevice, resolveDevice } from "./device";
 import { debugUi } from "./debug";
-import { setHardwareKeyboard } from "./native";
+import { readSimulatorUiSetting, setHardwareKeyboard } from "./native";
 import { dirnameOf } from "./runtime";
 import { ensureStateDir, stateDir } from "./state-paths";
 import { withStateLock } from "./state-lock";
@@ -336,6 +336,45 @@ async function axRun(udid: string, ...args: string[]): Promise<string> {
   return run("xcrun", ["simctl", "spawn", udid, tool, ...args], SIMCTL_TIMEOUT_MS);
 }
 
+type SimctlUiSetting = "appearance" | "increase_contrast" | "content_size";
+
+/** What simctl prints for each raw CoreSimulator value, in lowercase. */
+const CORE_SIMULATOR_VALUES: Record<SimctlUiSetting, Record<number, string>> = {
+  appearance: { 1: "light", 2: "dark" },
+  increase_contrast: { 1: "disabled", 2: "enabled" },
+  content_size: Object.fromEntries(CONTENT_SIZE_CATEGORIES.map((size, i) => [i + 1, size])),
+};
+
+// A native call cannot be cancelled. After one timed out, its setting is unsupported until that call
+// ends, so that polling a stuck simulator does not block one more native thread for each read.
+const stuckGetters = new Set<string>();
+
+const TIMED_OUT = Symbol("timed out");
+
+/** The setting as `simctl ui` prints it, read without a process where CoreSimulator allows it. */
+async function readSimctlUiSetting(udid: string, setting: SimctlUiSetting): Promise<string> {
+  const getter = `${udid} ${setting}`;
+  if (stuckGetters.has(getter))
+    throw new Error(`CoreSimulator still does not answer for ${setting}`);
+  const read = readSimulatorUiSetting(udid, setting).catch(() => null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const raw = await Promise.race([
+    read,
+    new Promise<typeof TIMED_OUT>((resolve) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), SIMCTL_TIMEOUT_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
+  if (raw === TIMED_OUT) {
+    stuckGetters.add(getter);
+    void read.then(() => stuckGetters.delete(getter));
+    throw new Error(`CoreSimulator did not answer for ${setting}`);
+  }
+  const value = raw === null ? undefined : CORE_SIMULATOR_VALUES[setting][raw];
+  // simctl's casing is inconsistent (`content_size` prints "Small" but
+  // "large") — values are canonically lowercase everywhere here.
+  return value ?? (await simctlUi(udid, setting)).toLowerCase();
+}
+
 function toToggle(simctlValue: string): string {
   return simctlValue === "enabled" ? "on" : "off";
 }
@@ -351,9 +390,7 @@ export async function getUiOption(udid: string, option: string): Promise<string>
     return (await currentDeviceOptionState(udid))?.values[option] ?? spec.default ?? "off";
   }
   if (spec.via === "ax") return axRun(udid, "get", option);
-  // simctl's casing is inconsistent (`content_size` prints "Small" but
-  // "large") — values are canonically lowercase everywhere here.
-  const raw = (await simctlUi(udid, spec.via)).toLowerCase();
+  const raw = await readSimctlUiSetting(udid, spec.via);
   return spec.toggle ? toToggle(raw) : raw;
 }
 
@@ -439,28 +476,56 @@ export async function setUiOptionIfRevision(
   });
 }
 
-export async function getUiStatus(udid: string): Promise<Record<string, string>> {
-  // One ax-tool spawn covers all its settings; the non-ax reads (simctl- and
-  // device-backed) fan out in parallel alongside it. The ax helper is an
+const runningReads = new Map<string, Promise<Record<string, string>>>();
+const waitingReads = new Map<string, Promise<Record<string, string>>>();
+
+/**
+ * All options of a device. One read runs and at most one waits: whoever asks while a read runs gets
+ * the next one, which starts after everyone who shares it asked.
+ */
+export function getUiStatus(udid: string): Promise<Record<string, string>> {
+  const waiting = waitingReads.get(udid);
+  if (waiting) return waiting;
+  const running = runningReads.get(udid);
+  if (!running) return startStatusRead(udid);
+  const startNext = () => {
+    waitingReads.delete(udid);
+    return startStatusRead(udid);
+  };
+  const next = running.then(startNext, startNext);
+  waitingReads.set(udid, next);
+  return next;
+}
+
+function startStatusRead(udid: string): Promise<Record<string, string>> {
+  const read = readUiStatus(udid).finally(() => runningReads.delete(udid));
+  runningReads.set(udid, read);
+  return read;
+}
+
+// Viewers ask for this every few seconds, so it starts as few processes as it can and never two at
+// the same moment.
+// @ref LLP 0003#simulator-ui-settings — processes started together stop the video
+async function readUiStatus(udid: string): Promise<Record<string, string>> {
+  const nonAxStatus: Record<string, string> = {};
+  for (const [option, spec] of Object.entries(UI_OPTIONS)) {
+    if (spec.via !== "ax") {
+      nonAxStatus[option] = await getUiOption(udid, option).catch(() => "unsupported");
+    }
+  }
+  // One ax-tool spawn covers all its settings. The ax helper is an
   // iOS-simulator Mach-O, so on watchOS / tvOS / visionOS the spawn aborts in
   // dyld — degrade those options to "unsupported" instead of failing the whole
   // panel. (The web UI also gates the panel on the device runtime, so this is
   // the backstop for direct callers.)
-  const nonAxOptions = Object.entries(UI_OPTIONS).filter(([, spec]) => spec.via !== "ax");
-  const [axStatus, ...nonAxValues] = await Promise.all([
-    axRun(udid, "status")
-      .then((out) => JSON.parse(out) as Record<string, string>)
-      .catch(() => ({}) as Record<string, string>),
-    ...nonAxOptions.map(([option]) => getUiOption(udid, option).catch(() => "unsupported")),
-  ]);
+  const axStatus = await axRun(udid, "status")
+    .then((out) => JSON.parse(out) as Record<string, string>)
+    .catch(() => ({}) as Record<string, string>);
   const status: Record<string, string> = {};
   for (const [option, spec] of Object.entries(UI_OPTIONS)) {
     if (spec.via === "ax") status[option] = axStatus[option] ?? "unsupported";
   }
-  nonAxOptions.forEach(([option], i) => {
-    status[option] = nonAxValues[i]!;
-  });
-  return status;
+  return { ...status, ...nonAxStatus };
 }
 
 // ─── CLI entry (`serve-sim ui …`) ───

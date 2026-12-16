@@ -26,6 +26,7 @@ mock.module("../../native", () => ({
     hardwareKeyboardUpdates.push(enabled);
     return hardwareKeyboardResult;
   },
+  readSimulatorUiSetting: () => Promise.reject(new Error("not available")),
 }));
 
 const { getUiOption, refreshDeviceOptionState, setUiOption, setUiOptionIfRevision } =

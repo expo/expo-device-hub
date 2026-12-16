@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-12-13 (how a read of the Simulator UI settings runs; Claude Code, human review pending); 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002, LLP 0003.000
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -775,6 +775,33 @@ admission flag stay unchanged, including for legacy helpers [observed:
 The CLI tap, gesture, button, rotate, CA debug and memory-warning senders reuse
 this live-name selection and input admission path [observed: `sendHelperMessage`
 and its callers in `src/index.ts`].
+
+### Simulator UI settings
+
+A viewer asks for all settings every few seconds (`{ui: {device}}` on `/exec-ws`),
+so the read must not disturb the video. Several processes that start at the same
+moment do: on a virtual machine with 5 cores the pictures stopped for more than
+100 ms when four `simctl` processes started together, also when they were
+`simctl help`, which asks the Simulator for nothing [observed: a page that timed
+its pictures, 2026-12-13].
+
+- Appearance, increased contrast and text size come from the `SimDevice` getters
+  of CoreSimulator, inside the serve-sim process. Where a getter is missing, or
+  returns a value that serve-sim does not know, `simctl ui` answers.
+- What still needs a process runs one at a time. In the steady state a read starts
+  one, the settings helper [observed: the processes that serve-sim started on a
+  virtual machine, 2026-12-14]. `launchctl managerpid` runs too on a hardware
+  keyboard write, and, once serve-sim has stored a keyboard state, on an explicit
+  refresh and when the boot session is not cached.
+- The native module reads the developer directory once per process.
+- For one device in one serve-sim process, one read runs and at most one waits.
+  Whoever asks while a read runs gets the next one, with all others who ask before
+  it starts. So a shared read starts after everyone who shares it asked, and
+  viewers that gave up on a stuck simulator do not leave a line of reads behind.
+  The hardware keyboard is not read from the simulator: its value comes from the
+  stored state and the cached boot session.
+- A getter that does not answer in 30 s reads as `unsupported`, and is not called
+  again before that call ends.
 
 ### Clipboard actions
 
