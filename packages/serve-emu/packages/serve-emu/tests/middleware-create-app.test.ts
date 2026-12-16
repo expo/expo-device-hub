@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { DeviceSessionState } from "../src/device-session-state.ts";
-import { createApp, type AppClock, type CreateAppDependencies } from "../src/middleware.ts";
+import {
+  createApp,
+  createRouter,
+  type AppClock,
+  type CreateAppDependencies,
+} from "../src/middleware.ts";
 import { runPermissionRequest } from "../src/permission-requests.ts";
 import { ScreenRecording } from "../src/screen-recording.ts";
 import { type ScrcpySession, type VideoFrame, type VideoPacket } from "../src/scrcpy.ts";
@@ -322,6 +327,57 @@ test("advertises viewer transports and lazily creates WebRTC for a websocket def
     });
   } finally {
     await app.stop();
+  }
+});
+
+test("the Hub routes ICE to an answered peer without starting or restarting capture", async () => {
+  const { session } = fakeScrcpySession(0);
+  const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+  const publisher = fakeWebRtcPublisher();
+  publisher.addIceCandidate = (id, line) => id === SESSION_ID && line === candidate;
+  let appCreates = 0;
+  let publisherCreates = 0;
+  const router = createRouter(
+    { serial: session.serial },
+    {
+      listDevices: async () => [{ serial: session.serial, state: "device" }],
+      createApp: (options) => {
+        appCreates++;
+        return createApp(options, {
+          readOrientation: readNoOrientation,
+          startSession: async () => adaptScrcpySession(session),
+          createWebRtcPublisher: async () => {
+            publisherCreates++;
+            return publisher;
+          },
+        });
+      },
+    },
+  );
+  const ice = (device = session.serial) =>
+    router.handleRequest(
+      new Request(`http://middleware.test/webrtc/ice?device=${device}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: SESSION_ID, candidate }),
+      }),
+    );
+
+  try {
+    expect((await ice()).status).toBe(404);
+    expect(appCreates).toBe(0);
+    const app = await router.getApp(session.serial);
+    expect((await ice()).status).toBe(404);
+    expect(publisherCreates).toBe(0);
+    await openWebRtcViewer(router);
+    expect((await ice("other")).status).toBe(404);
+    expect((await ice()).status).toBe(204);
+    await app.stop();
+    expect((await ice()).status).toBe(404);
+    expect(appCreates).toBe(1);
+    expect(publisherCreates).toBe(1);
+  } finally {
+    await router.stopAll();
   }
 });
 
