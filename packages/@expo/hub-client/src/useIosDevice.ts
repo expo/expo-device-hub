@@ -588,8 +588,13 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     return () => controlSocket?.dispose();
   }, [controlSocket]);
   const requestHostUi = useCallback(
-    (url: string, execToken: string, payload: Parameters<typeof hostUiRequest>[2]) =>
-      hostUiRequest(url, execToken, payload, socketProtocols, controlSocket ?? undefined),
+    (
+      url: string,
+      execToken: string,
+      payload: Parameters<typeof hostUiRequest>[2],
+      signal?: AbortSignal,
+    ) =>
+      hostUiRequest(url, execToken, payload, socketProtocols, controlSocket ?? undefined, signal),
     [controlSocket, socketProtocols],
   );
   // The simulator's system dark/light setting. null until read.
@@ -2819,7 +2824,8 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       if (inspectorDevice) settleRead("error");
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     let interrupted = false;
     let reading = false;
     let revision = 0;
@@ -2834,7 +2840,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     };
     const scheduleRefresh = (delay: number) => {
       clearTimer();
-      if (cancelled || interrupted || isHidden()) return;
+      if (signal.aborted || interrupted || isHidden()) return;
       refreshTimer = setTimeout(() => void refresh(), delay);
     };
     const invalidate = () => {
@@ -2844,7 +2850,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       clearTimer();
     };
     const refresh = async () => {
-      if (cancelled || interrupted || isHidden()) return;
+      if (signal.aborted || interrupted || isHidden()) return;
       const readRevision = ++revision;
       if (reading) {
         refreshQueued = true;
@@ -2857,9 +2863,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       const pendingAtStart = tracker.pending;
       const keyboardIntent = hardwareKeyboardIntentRef.current;
       try {
-        const res = await requestHostUi(execWsUrl, execToken, { device: inspectorDevice });
+        const res = await requestHostUi(execWsUrl, execToken, { device: inspectorDevice }, signal);
         // A response from before an interruption cannot restore availability.
-        if (cancelled || readRevision !== revision) return;
+        if (signal.aborted || readRevision !== revision) return;
         if (!res.status || typeof res.status !== "object" || Array.isArray(res.status)) {
           throw new Error("Simulator settings request returned an invalid status");
         }
@@ -2899,7 +2905,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         retryDelay = RECONNECT_MS;
         scheduleRefresh(DEVICE_SETTINGS_POLL_MS);
       } catch {
-        if (!cancelled && readRevision === revision) {
+        if (!signal.aborted && readRevision === revision) {
           settleRead("error");
           scheduleRefresh(retryDelay);
           retryDelay = Math.min(retryDelay * 2, DEVICE_SETTINGS_RETRY_MAX_MS);
@@ -2907,7 +2913,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       } finally {
         reading = false;
         // Coalesce reconnects during a read into one fresh follow-up request.
-        if (!cancelled && refreshQueued) void refresh();
+        if (!signal.aborted && refreshQueued) void refresh();
       }
     };
     const onVisibilityChange = () => {
@@ -2929,7 +2935,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     // Pause reads while the shared control channel is down and read again once
     // it authenticates. Stream ends do not interrupt the channel.
     const stopWatchingControl = controlSocket?.onConnectionChange((ready) => {
-      if (cancelled) return;
+      if (signal.aborted) return;
       if (ready) {
         resume();
         return;
@@ -2939,7 +2945,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     });
     void refresh();
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimer();
       stopWatchingControl?.();
       pageDocument?.removeEventListener("visibilitychange", onVisibilityChange);

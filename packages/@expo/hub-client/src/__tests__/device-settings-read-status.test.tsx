@@ -1193,6 +1193,31 @@ test("iOS: repeated settings failures back off and visibility restores a prompt 
   expect(server.reads).toHaveLength(3);
 });
 
+test("iOS: closing before authentication drops queued polls but keeps the write", async () => {
+  const server = settingsServer();
+  server.state.authReady = false;
+  server.state.mode = "ready";
+  const mounted = await mountClient("ios", server.baseUrl("ios"));
+  await waitFor(() => server.state.authRequests === 1);
+  await act(async () => mounted.client().setAppearance("light"));
+  await mounted.update({ screenOnly: true });
+  await mounted.update({ screenOnly: false });
+  await mounted.update({ screenOnly: true });
+  expect(mounted.client().deviceSettingsStatus).toBe("idle");
+
+  await act(async () => server.authenticate());
+  await waitFor(() => server.subscriptions.includes(4));
+  await server.settleReads();
+  expect(server.reads).toHaveLength(0);
+  expect(server.writes).toEqual([{ device: "DEVICE-1", option: "appearance", value: "light" }]);
+
+  await mounted.update({ screenOnly: false });
+  await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+  expect(server.reads).toHaveLength(1);
+  expect(server.execConnections()).toBe(1);
+  expect(mounted.client().appearance).toBe("light");
+});
+
 test("iOS: settings polls and visibility refreshes pause until the control socket authenticates again", async () => {
   const server = settingsServer();
   server.state.mode = "ready";
