@@ -275,6 +275,8 @@ describeIf("SimCameraHelper shm probe", () => {
   const SOCKET_PATH = `/tmp/sscam-tst-${TAG}.sock`;
   let helper: ChildProcessByStdio<null, null, null> | null = null;
   let helperStderr = "";
+  // DEBUG (do not merge): timestamped helper stderr for the frame-stall diagnosis.
+  const diagStderr: string[] = [];
 
   beforeAll(async () => {
     helper = spawn(
@@ -285,6 +287,7 @@ describeIf("SimCameraHelper shm probe", () => {
     const stderr = (helper as unknown as { stderr: NodeJS.ReadableStream | null }).stderr;
     stderr?.on("data", (chunk: Buffer) => {
       helperStderr += chunk.toString();
+      diagStderr.push(`${performance.now().toFixed(1)} ${chunk.toString().trimEnd()}`);
     });
 
     const ok = await waitFor(() => existsSync(SOCKET_PATH), 5000);
@@ -600,19 +603,59 @@ describeIf("SimCameraHelper shm probe", () => {
   }
 
   test("a failed video switch never stops the current source", async () => {
+    // DEBUG (do not merge): record frame timing, event-loop lag and host load around the switch.
+    const t0 = performance.now();
+    const marks: string[] = [];
+    const mark = (label: string) => marks.push(`${(performance.now() - t0).toFixed(1)} ${label}`);
+    const stderrFrom = diagStderr.length;
+    mark("placeholder switch sent");
     await sendHelperCommand(SOCKET_PATH, { action: "switch", source: "placeholder" });
+    mark("placeholder switch replied");
     const handle = await openExistingShm(SHM_NAME);
     expect(handle).not.toBeNull();
     if (!handle) return;
+    const fine: string[] = [];
+    let lastTick = performance.now();
+    const ticker = setInterval(() => {
+      const now = performance.now();
+      fine.push(`${(now - t0).toFixed(1)} seq=${readHeader(handle.buffer).frameSeq} lag=${(now - lastTick - 5).toFixed(1)}`);
+      lastTick = now;
+    }, 5);
+    const snapshot = (label: string) => {
+      const run = (cmd: string, args: string[]) => {
+        try {
+          return execFileSync(cmd, args, { encoding: "utf8", timeout: 5000 }).trim();
+        } catch (error) {
+          return `(${cmd} failed: ${String(error).slice(0, 120)})`;
+        }
+      };
+      return [
+        `--- ${label}`,
+        `loadavg ${run("sysctl", ["-n", "vm.loadavg"])}`,
+        run("ps", ["-A", "-o", "pid,ppid,pcpu,rss,etime,comm", "-r"]).split("\n").slice(0, 12).join("\n"),
+        run("vm_stat", []).split("\n").slice(0, 10).join("\n"),
+        helper?.pid
+          ? `helper ${run("ps", ["-o", "pid,pcpu,rss,etime,state", "-p", String(helper.pid)])}`
+          : "helper (no pid)",
+      ].join("\n");
+    };
     const wav = join(dirname(SOCKET_PATH), `sscam-tst-${TAG}-audio-only.wav`);
     const starts = () => helperStderr.split("placeholder source running").length;
+    let failedOnce = true;
     try {
       writeFileSync(wav, silentWav());
       const startsBefore = starts();
+      mark("video switch sent");
       const { result: failed, seqs } = await frameSeqsDuring(
         handle.buffer,
-        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: wav }),
+        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: wav }).then(
+          (reply) => {
+            mark(`video switch replied ok=${String(reply.ok)}`);
+            return reply;
+          },
+        ),
       );
+      mark(`sampler seqs=${seqs.join(",")}`);
       expect(failed.ok).toBe(false);
       expect(String(failed.error)).toContain("no video track");
       // A restarted placeholder logs again; the kept one does not.
@@ -622,7 +665,22 @@ describeIf("SimCameraHelper shm probe", () => {
       await new Promise((r) => setTimeout(r, 300));
       expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
       expect(seqs.at(-1)!).toBeGreaterThan(seqs[0]!);
+      failedOnce = false;
     } finally {
+      clearInterval(ticker);
+      mark("end");
+      console.log(
+        [
+          `SHMDIAG begin (${failedOnce ? "FAILED" : "passed"})`,
+          ...marks,
+          "--- frames every 5 ms (ms since start, frameSeq, timer lag)",
+          ...fine,
+          "--- helper stderr during the test (performance.now)",
+          ...diagStderr.slice(stderrFrom),
+          snapshot("host at end of test"),
+          "SHMDIAG end",
+        ].join("\n"),
+      );
       rmSync(wav, { force: true });
       await closeShm(handle);
     }
