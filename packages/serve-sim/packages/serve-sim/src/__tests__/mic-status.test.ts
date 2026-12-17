@@ -73,6 +73,10 @@ const IDLE_HOOKS: MicHookHealth = {
 };
 const MISSING_SYMBOL_HOOKS: MicHookHealth = { ...HEALTHY_HOOKS, flags: 0x21, missingSymbol: true };
 const UNBOUND_HOOKS: MicHookHealth = { ...HEALTHY_HOOKS, flags: 0x01, hooksBound: false };
+/** What a remote viewer gets of `hookHealth`: `lastHookPid` is the process of an app on the host. */
+function viewerHookHealth({ lastHookPid: _pid, ...health }: MicHookHealth) {
+  return health;
+}
 const MISSING_SYMBOL_ERROR =
   "Microphone HAL hooks could not bind all CoreAudio symbols on this simulator runtime.";
 const UNBOUND_ERROR =
@@ -508,6 +512,7 @@ describe("GET /helper/<udid>/mic/status", () => {
       expect(response.headers.get("cache-control")).toBe("no-store");
       expect(await response.json()).toEqual({
         ...reply,
+        hookHealth: viewerHookHealth(MISSING_SYMBOL_HOOKS),
         hookHealthError: MISSING_SYMBOL_ERROR,
         udid,
         alive: true,
@@ -519,12 +524,13 @@ describe("GET /helper/<udid>/mic/status", () => {
     const reply = { ok: true, source: "silence", hookHealth: HEALTHY_HOOKS };
     await withHelperReply(reply, async () => {
       const body = await (await requestStatus(`/helper/${udid}/mic/status`)).json();
-      expect(body).toEqual({ ...reply, udid, alive: true });
+      const shown = { ...reply, hookHealth: viewerHookHealth(HEALTHY_HOOKS) };
+      expect(body).toEqual({ ...shown, udid, alive: true });
       // The helper's file names do not depend on the case of the UDID, so a lowercase UDID
       // reads the same helper. The reply has the UDID as the client wrote it.
       const lower = udid.toLowerCase();
       const lowerBody = await (await requestStatus(`/helper/${lower}/mic/status`)).json();
-      expect(lowerBody).toEqual({ ...reply, udid: lower, alive: true });
+      expect(lowerBody).toEqual({ ...shown, udid: lower, alive: true });
     });
   });
 
@@ -537,12 +543,14 @@ describe("GET /helper/<udid>/mic/status", () => {
       playbackState: "idle",
       loop: false,
       writeFrame: 4800,
-      hookHealth: HEALTHY_HOOKS,
+      // `lastHookPid` is the process of an app on the host.
+      hookHealth: viewerHookHealth(HEALTHY_HOOKS),
       protocol: 2,
       helperRevision: 2,
     };
     const reply = {
       ...shown,
+      hookHealth: HEALTHY_HOOKS,
       // A process of the host, and the secret part of the stream selection token.
       pid: dummyHelper.pid,
       helperInstance: "0123456789abcdef",

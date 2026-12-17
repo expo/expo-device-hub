@@ -458,6 +458,45 @@ describe("mic action output for a remote viewer", () => {
     }
   });
 
+  test("removes the process of an app from hookHealth", async () => {
+    const health = {
+      flags: 0x4f,
+      initialized: true,
+      hooksBound: true,
+      fakePropRead: true,
+      ioProcWrapped: true,
+      inputStarted: false,
+      missingSymbol: false,
+      strategy: "fake",
+      appCount: 1,
+      fakePropReadCount: 12,
+      ioProcWrapCount: 2,
+    };
+    for (const action of MIC_ACTIONS) {
+      const result = await run(action, {
+        stdout: { ok: true, udid: UDID, hookHealth: { ...health, lastHookPid: 4321, extra: 1 } },
+      });
+      expect(JSON.parse(result.stdout)).toEqual({ ok: true, udid: UDID, hookHealth: health });
+    }
+  });
+
+  // The CLI prints the UDID in upper case, and the status route keeps the client's spelling.
+  test("keeps the client's spelling of the UDID", async () => {
+    const lower = UDID.toLowerCase();
+    const previous = PARAMS["mic.status"]!;
+    try {
+      PARAMS["mic.status"] = { udid: lower };
+      const result = await run("mic.status", { stdout: { ok: true, udid: UDID } });
+      expect(JSON.parse(result.stdout)).toEqual({ ok: true, udid: lower });
+      // A device name is not a spelling of the UDID: the reply has the UDID that the CLI found.
+      PARAMS["mic.status"] = { udid: "iPhone 17" };
+      const named = await run("mic.status", { stdout: { ok: true, udid: UDID } });
+      expect(JSON.parse(named.stdout)).toEqual({ ok: true, udid: UDID });
+    } finally {
+      PARAMS["mic.status"] = previous;
+    }
+  });
+
   test("keeps the token of a stream selection for serve-sim, and out of every reply", async () => {
     const streamSelection = "0123456789abcdef-3";
     const reply = { ok: true, source: "stream", udid: UDID, streamSelection };
