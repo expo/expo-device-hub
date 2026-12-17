@@ -1,6 +1,8 @@
-import { MAX_MIC_PCM_BYTES, MAX_MIC_SAMPLE_RATE, MIN_MIC_SAMPLE_RATE } from "../mic-frames";
 import {
   MAX_CAMERA_WS_FRAME_BYTES,
+  MAX_MIC_PCM_BYTES,
+  MAX_MIC_SAMPLE_RATE,
+  MIN_MIC_SAMPLE_RATE,
   messageToString,
   requestHost,
   type SseRequestHandler,
@@ -108,10 +110,13 @@ async function resolveStreamTarget(
   const device = await import("../device");
   try {
     // Disabling a mic stops a host helper and cleans up launch state even after the simulator
-    // shuts down, so it resolves by name without requiring a booted simulator.
+    // shuts down, so it resolves by name without requiring a booted simulator. A shut-down
+    // simulator can have the name "Booted": without the literal-name option, that name gives the
+    // one running simulator, and the disable stops the mic of the wrong device.
+    // @ref LLP 0026#ios-browser-microphone-transport — rule 7: `mic.disable` takes "Booted" as a device name first
     const udid =
       action === "mic.disable"
-        ? await device.resolveDeviceAsync(params.udid)
+        ? await device.resolveDeviceAsync(params.udid, { preferLiteralBootedName: true })
         : await device.resolveBootedDeviceAsync(params.udid);
     return { ...params, udid };
   } catch (error) {
@@ -581,13 +586,21 @@ function isAllowedExecOrigin(
   return corsOrigins.some((allowed) => originMatches(allowed, parsed));
 }
 
+// The mic queue and the mic name lookups are for the whole process, not for one handler. The
+// claims in `capabilities/mic/frames.ts` are for the whole process too, because a device has one
+// mic helper. With a queue for each handler, two mounted middlewares could select the stream of
+// one device at the same time and apply their results in the other order: the claim then had the
+// token of the older selection, and the helper refused its audio.
+// @ref LLP 0026#ios-browser-microphone-transport — rule 5: one mic action at a time for a device
+const micActions = new Map<string, Promise<void>>();
+let micAdmission: Promise<unknown> = Promise.resolve();
+
 /**
  * Websocket handler for `<basePath>/exec-ws`. Returns true when the request was
  * for the exec channel, false when the caller should close or route it.
  */
 export function createExecWebSocketHandler(opts: ExecChannelOptions) {
   const cameraActions = new Map<string, Promise<void>>();
-  const micActions = new Map<string, Promise<void>>();
   const serializeDeviceAction = (
     queue: Map<string, Promise<void>>,
     key: string,
@@ -639,7 +652,6 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
   // A name lookup runs simctl, so a later action by UDID could otherwise join a device's queue first.
   // Lookups run one at a time, in arrival order; each action joins its queue before the next lookup starts.
   let cameraAdmission: Promise<unknown> = Promise.resolve();
-  let micAdmission: Promise<unknown> = Promise.resolve();
   const resolveTarget: typeof resolveStreamTarget = (action, params) => {
     if (typeof params?.udid !== "string") return Promise.resolve(params);
     if (QUEUED_CAMERA_ACTIONS.has(action)) {

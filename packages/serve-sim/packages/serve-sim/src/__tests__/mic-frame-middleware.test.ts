@@ -5,15 +5,23 @@ import { mkdirSync, rmSync } from "fs";
 import net from "net";
 import { dirname, join } from "path";
 
+import {
+  applyMicActionResult,
+  closeMicAudioStreams,
+  writeMicAudio,
+} from "../capabilities/mic/frames";
 import * as device from "../device";
 import { clearEventLogForTests, readEventLog } from "../event-log";
 import * as hostActions from "../host-actions";
-import { micHelperSocketFile } from "../mic-helper";
+import { micHelperSocketFile } from "../capabilities/mic/helper";
 import { simMiddleware } from "../middleware";
 import { createExecWebSocketHandler } from "../socket/server-control";
 import { installShims, useTempStateDir } from "./helpers";
 
 const TOKEN = "mic-frame-middleware-test";
+// A stand-in helper process, and the token of its first stream selection.
+const INSTANCE = "0123456789abcdef";
+const SELECTION = `${INSTANCE}-1`;
 const PCM = Buffer.from([0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00]);
 
 class Socket extends EventEmitter {
@@ -54,11 +62,15 @@ const paths: string[] = [];
 beforeEach(() => {
   state = useTempStateDir();
   clearEventLogForTests();
-  action = spyOn(hostActions, "runHostActionAsync").mockResolvedValue({
-    stdout: "",
+  // As `mic enable --stream --quiet`: the reply to a stream selection has its token.
+  action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => ({
+    stdout:
+      (msg.params as { source?: unknown } | undefined)?.source === "stream"
+        ? JSON.stringify({ ok: true, source: "stream", streamSelection: SELECTION })
+        : "",
     stderr: "",
     exitCode: 0,
-  });
+  }));
 });
 
 afterEach(async () => {
@@ -91,7 +103,7 @@ async function helper(udid: string): Promise<Helper> {
     peers.push(socket);
     socket.once("data", (line) => {
       parsedHandshake = JSON.parse(line.toString()) as Record<string, unknown>;
-      socket.write('{"ok":true,"audio":true}\n');
+      socket.write(`{"ok":true,"audio":true,"helperInstance":"${INSTANCE}"}\n`);
       socket.on("data", (data: Buffer) => chunks.push(data));
     });
   });
@@ -170,7 +182,12 @@ test("mic.enable stream claims feed, logs mic event, and routes binary PCM to he
   socket.emit("message", audioMessage(udid, 48_000, PCM), true);
   await until(() => mic.received().length >= 4 + PCM.length);
 
-  expect(mic.handshake()).toEqual({ action: "audio", sampleRate: 48_000, channels: 1 });
+  expect(mic.handshake()).toEqual({
+    action: "audio",
+    sampleRate: 48_000,
+    channels: 1,
+    selection: SELECTION,
+  });
   const bytes = mic.received();
   expect(bytes.readUInt32BE(0)).toBe(PCM.length);
   expect(bytes.subarray(4, 4 + PCM.length)).toEqual(PCM);
@@ -232,6 +249,23 @@ test("audio after the helper socket is removed triggers micStopped for the owner
 
   socket.emit("message", packet, true);
   expect(socket.replies.filter((reply) => "micStopped" in reply)).toEqual([{ micStopped: udid }]);
+});
+
+test("a stream enable whose reply has no token gets micStopped and reaches no helper", async () => {
+  const udid = randomUUID().toUpperCase();
+  const mic = await helper(udid);
+  action.mockResolvedValue({
+    stdout: JSON.stringify({ ok: true, source: "stream" }),
+    stderr: "",
+    exitCode: 0,
+  });
+  const socket = await connect(middleware());
+  await enableMicStream(socket, udid, 1);
+
+  socket.emit("message", audioMessage(udid, 48_000, PCM), true);
+  expect(socket.replies.filter((reply) => "micStopped" in reply)).toEqual([{ micStopped: udid }]);
+  await Bun.sleep(50);
+  expect(mic.connections).toBe(0);
 });
 
 test("audio addressed to a 36-char non-UUID never reaches a helper", async () => {
@@ -308,8 +342,8 @@ test("a mic action by UDID waits for an earlier action's name lookup", async () 
 
 test("a mic stream switch still queued when its socket closes never runs", async () => {
   const udid = randomUUID().toUpperCase();
-  // Models the helper: each stream selection gets a new ID, drops the audio connections of the
-  // older one, and refuses a handshake that names an older ID.
+  // Models the helper: each stream selection gets a new token, drops the audio connections of
+  // the older one, and refuses a handshake that names an older token.
   let selection = 0;
   const connections = new Set<net.Socket>();
   const chunks: Buffer[] = [];
@@ -320,16 +354,16 @@ test("a mic stream switch still queued when its socket closes never runs", async
   const server = net.createServer((socket) => {
     peers.push(socket);
     socket.once("data", (data: Buffer) => {
-      const named = (JSON.parse(data.toString("utf8").split("\n")[0]!) as { selection?: number })
+      const named = (JSON.parse(data.toString("utf8").split("\n")[0]!) as { selection?: string })
         .selection;
-      if (named !== selection) {
+      if (named !== `${INSTANCE}-${selection}`) {
         socket.end(
           '{"ok":false,"error":"The stream source was selected again after this claim."}\n',
         );
         return;
       }
       connections.add(socket);
-      socket.write('{"ok":true,"audio":true}\n');
+      socket.write(`{"ok":true,"audio":true,"helperInstance":"${INSTANCE}"}\n`);
       socket.on("data", (pcm: Buffer) => chunks.push(pcm));
     });
   });
@@ -350,7 +384,11 @@ test("a mic stream switch still queued when its socket closes never runs", async
     selection++;
     for (const socket of connections) socket.destroy();
     connections.clear();
-    return { stdout: JSON.stringify({ streamSelection: selection }), stderr: "", exitCode: 0 };
+    return {
+      stdout: JSON.stringify({ streamSelection: `${INSTANCE}-${selection}` }),
+      stderr: "",
+      exitCode: 0,
+    };
   });
 
   const sim = middleware();
@@ -417,6 +455,67 @@ printf '{"ok":true,"source":"file","playbackState":"playing","arg":"/Users/examp
       arg: "secret.wav",
       udid,
     });
+  } finally {
+    shim.restore();
+  }
+});
+
+test("mic.enable over exec-ws gives the viewer the token and no process of the host", async () => {
+  const udid = randomUUID().toUpperCase();
+  const mic = await helper(udid);
+  // What `mic enable --stream --quiet` prints on the host, with fields that are not for a viewer.
+  const shim = installShims({
+    "serve-sim": `#!/bin/sh
+printf '{"ok":true,"enabled":true,"source":"stream","arg":null,"streamSelection":"${SELECTION}","helperInstance":"${INSTANCE}","pid":4242,"helperPid":4242,"initialError":"could not open /Users/example/Music/secret.wav"}\\n'
+`,
+  });
+  action.mockRestore();
+  let owner: symbol | null = null;
+  try {
+    const handler = createExecWebSocketHandler({
+      path: "/exec-ws",
+      execToken: TOKEN,
+      serveSimBinPath: join(shim.dir, "serve-sim"),
+      onActionResult: (name, params, result, socketOwner) => {
+        owner = socketOwner;
+        applyMicActionResult(name, params, result, socketOwner);
+      },
+      onMicClose: closeMicAudioStreams,
+    });
+    const socket = new Socket();
+    sockets.push(socket);
+    expect(
+      handler(
+        new Request("http://localhost/exec-ws", {
+          headers: { host: "localhost", "sec-websocket-protocol": `serve-sim.token.${TOKEN}` },
+        }),
+        socket,
+      ),
+    ).toBe(true);
+    await socket.reply((reply) => reply.ready === true);
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({ id: 1, action: "mic.enable", params: { udid, source: "stream" } }),
+      ),
+      false,
+    );
+    const reply = await socket.reply((r) => r.id === 1);
+    expect(reply.exitCode).toBe(0);
+    expect(JSON.parse(String(reply.stdout))).toEqual({
+      ok: true,
+      enabled: true,
+      source: "stream",
+      arg: null,
+      streamSelection: SELECTION,
+      initialError: "could not open secret.wav",
+    });
+
+    // The relay made its claim from that reply: the helper gets the same token.
+    expect(owner).not.toBeNull();
+    expect(writeMicAudio(udid, 48_000, PCM, owner!)).toBe(true);
+    await until(() => mic.received().length >= 4 + PCM.length);
+    expect(mic.handshake()).toMatchObject({ action: "audio", selection: SELECTION });
   } finally {
     shim.restore();
   }

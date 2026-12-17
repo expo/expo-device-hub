@@ -255,16 +255,31 @@ export function stopCameraFrames(udid: string): void {
   } catch {}
 }
 
+// Camera frames and mic audio share this socket, and both are dropped when the browser's send
+// queue is too long. The check uses the queue as it will be after the send. A camera frame must
+// leave the last part of the queue for mic audio. Before, both checked the queue as it was
+// before the send, against the same limit: on a slow link, each camera frame took the queue past
+// the limit again, and most of the 20 ms mic chunks in between were dropped.
+// @ref LLP 0026#ios-browser-microphone-transport — rule 6: camera frames leave room for mic audio
+const MAX_SEND_QUEUE_BYTES = 512 * 1024;
+const MIC_SEND_QUEUE_HEADROOM_BYTES = 128 * 1024;
+const MAX_CAMERA_SEND_QUEUE_BYTES = MAX_SEND_QUEUE_BYTES - MIC_SEND_QUEUE_HEADROOM_BYTES;
+
 export type CameraFrameSendResult = "sent" | "dropped" | "disconnected";
 
 export function sendCameraFrame(udid: string, frame: Uint8Array): CameraFrameSendResult {
   const ws = openSocket;
   if (!ws || ws.readyState !== WebSocket.OPEN) return "disconnected";
-  if (ws.bufferedAmount > 512 * 1024) return "dropped";
   if (!frame.length || frame.length > MAX_CAMERA_WS_FRAME_BYTES) return "dropped";
   const device = encodedDevice(udid);
   if (!device) return "dropped";
-  const message = new Uint8Array(2 + device.length + frame.length);
+  const messageBytes = 2 + device.length + frame.length;
+  // An empty queue takes a frame of any valid size: a frame larger than the camera's part of the
+  // queue would never go otherwise.
+  if (ws.bufferedAmount > 0 && ws.bufferedAmount + messageBytes > MAX_CAMERA_SEND_QUEUE_BYTES) {
+    return "dropped";
+  }
+  const message = new Uint8Array(messageBytes);
   message[0] = 1;
   message[1] = device.length;
   message.set(device, 2);
@@ -277,10 +292,6 @@ export function sendCameraFrame(udid: string, frame: Uint8Array): CameraFrameSen
   }
 }
 
-// Match camera's 512 KiB ceiling so concurrent camera frames cannot hold bufferedAmount above
-// the mic threshold and starve audio chunks on the shared control socket.
-const MAX_MIC_BUFFERED_BYTES = 512 * 1024;
-
 export type MicAudioSendResult = "sent" | "dropped" | "disconnected";
 
 export function sendMicAudio(
@@ -290,7 +301,6 @@ export function sendMicAudio(
 ): MicAudioSendResult {
   const ws = openSocket;
   if (!ws || ws.readyState !== WebSocket.OPEN) return "disconnected";
-  if (ws.bufferedAmount > MAX_MIC_BUFFERED_BYTES) return "dropped";
   if (!pcm.length || pcm.length > MAX_MIC_PCM_BYTES || pcm.length % 2 !== 0) return "dropped";
   if (
     !Number.isInteger(sampleRate) ||
@@ -301,7 +311,9 @@ export function sendMicAudio(
   }
   const device = encodedDevice(udid);
   if (!device) return "dropped";
-  const message = new Uint8Array(2 + device.length + 4 + pcm.length);
+  const messageBytes = 2 + device.length + 4 + pcm.length;
+  if (ws.bufferedAmount + messageBytes > MAX_SEND_QUEUE_BYTES) return "dropped";
+  const message = new Uint8Array(messageBytes);
   message[0] = 3;
   message[1] = device.length;
   message.set(device, 2);

@@ -4,19 +4,28 @@ import { spawn } from "child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import net from "net";
 import { dirname } from "path";
-import { micHelperSocketFile } from "../mic-helper";
 import {
   applyMicActionResult,
   claimMicAudioStream,
   closeMicAudioStream,
   closeMicAudioStreams,
-  MAX_MIC_PCM_BYTES,
-  MAX_MIC_SAMPLE_RATE,
   micAudioStreamLost,
-  MIN_MIC_SAMPLE_RATE,
   ownsMicAudioStream,
   writeMicAudio,
-} from "../mic-frames";
+} from "../capabilities/mic/frames";
+import { micHelperSocketFile } from "../capabilities/mic/helper";
+import {
+  MAX_MIC_PCM_BYTES,
+  MAX_MIC_SAMPLE_RATE,
+  MIN_MIC_SAMPLE_RATE,
+} from "../socket/control-utils";
+
+// A stand-in helper process: 16 hex digits, and the tokens of its stream selections.
+const INSTANCE = "0123456789abcdef";
+const OTHER_INSTANCE = "fedcba9876543210";
+const TOKEN = `${INSTANCE}-1`;
+// What the helper replies to an `audio` handshake that it accepts.
+const ACCEPT = `{"ok":true,"audio":true,"helperInstance":"${INSTANCE}"}\n`;
 
 const owners: symbol[] = [];
 const servers: net.Server[] = [];
@@ -94,22 +103,27 @@ test("accepts a split handshake, queues PCM during handshake, and flushes length
     peer = socket;
     socket.once("data", (chunk) => {
       handshake = chunk.toString();
-      socket.write('{"ok":');
+      socket.write(ACCEPT.slice(0, 6));
       socket.on("data", (data: Buffer) => received.push(data));
     });
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   const first = pcmChunk(8, 100);
   const second = pcmChunk(8, 200);
   expect(writeMicAudio(udid, 48_000, first, sender)).toBe(true);
   await until(() => handshake.length > 0);
-  expect(JSON.parse(handshake)).toEqual({ action: "audio", sampleRate: 48_000, channels: 1 });
+  expect(JSON.parse(handshake)).toEqual({
+    action: "audio",
+    sampleRate: 48_000,
+    channels: 1,
+    selection: TOKEN,
+  });
   expect(writeMicAudio(udid, 48_000, second, sender)).toBe(true);
   expect(received).toHaveLength(0);
 
-  peer!.write('true,"audio":true}\n');
+  peer!.write(ACCEPT.slice(6));
   await until(() => Buffer.concat(received).length >= 2 * (4 + first.length));
   const chunks = parseFramedChunks(Buffer.concat(received));
   expect(chunks).toHaveLength(2);
@@ -128,18 +142,23 @@ test("changing sampleRate closes the old socket and reopens with a fresh handsha
     receivedByConn.push(bucket);
     socket.once("data", (chunk) => {
       handshakes.push(JSON.parse(chunk.toString()) as Record<string, unknown>);
-      socket.write('{"ok":true,"audio":true}\n');
+      socket.write(ACCEPT);
       socket.on("data", (data: Buffer) => bucket.push(data));
     });
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
 
   const chunk44k = pcmChunk(16, 441);
   expect(writeMicAudio(udid, 44_100, chunk44k, sender)).toBe(true);
   await until(() => Buffer.concat(receivedByConn[0] ?? []).length >= 4 + chunk44k.length);
-  expect(handshakes[0]).toEqual({ action: "audio", sampleRate: 44_100, channels: 1 });
+  expect(handshakes[0]).toEqual({
+    action: "audio",
+    sampleRate: 44_100,
+    channels: 1,
+    selection: TOKEN,
+  });
 
   const chunk48k = pcmChunk(16, 480);
   expect(writeMicAudio(udid, 48_000, chunk48k, sender)).toBe(true);
@@ -156,7 +175,12 @@ test("changing sampleRate closes the old socket and reopens with a fresh handsha
   );
 
   expect(sockets).toHaveLength(2);
-  expect(handshakes[1]).toEqual({ action: "audio", sampleRate: 48_000, channels: 1 });
+  expect(handshakes[1]).toEqual({
+    action: "audio",
+    sampleRate: 48_000,
+    channels: 1,
+    selection: TOKEN,
+  });
   const received48k = parseFramedChunks(Buffer.concat(receivedByConn[1]!));
   expect(received48k).toHaveLength(2);
   expect(received48k[0]!.equals(chunk48k)).toBe(true);
@@ -167,11 +191,11 @@ test("rejects empty, odd-byte, oversized, and invalid-sampleRate chunks without 
   let connections = 0;
   const udid = await helper((socket) => {
     connections++;
-    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+    socket.once("data", () => socket.write(ACCEPT));
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
 
   expect(writeMicAudio(udid, 48_000, Buffer.alloc(0), sender)).toBe(false);
   expect(writeMicAudio(udid, 48_000, Buffer.alloc(3), sender)).toBe(false);
@@ -196,7 +220,7 @@ test("queues normal chunks during backpressure and flushes in FIFO order on drai
   const udid = await helper((socket) => {
     peer = socket;
     socket.once("data", () => {
-      socket.write('{"ok":true,"audio":true}\n');
+      socket.write(ACCEPT);
       handshakeDone = true;
       socket.on("data", (data: Buffer) => received.push(data));
       socket.pause();
@@ -204,7 +228,7 @@ test("queues normal chunks during backpressure and flushes in FIFO order on drai
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
 
   // Fill kernel + stream write buffer so socket enters draining mode.
   const filler = pcmChunk(128 * 1024, 1); // 256 KiB (MAX_MIC_PCM_BYTES)
@@ -249,7 +273,7 @@ test("drops oldest queued chunks when pending buffer overflows during handshake"
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
 
   // Each chunk is 16 KiB (8192 samples). Queueing 6 chunks = 96 KiB > 64 KiB cap,
   // so the oldest 2 chunks (values 1 and 2) must be dropped and 3, 4, 5, 6 preserved.
@@ -257,7 +281,7 @@ test("drops oldest queued chunks when pending buffer overflows during handshake"
     expect(writeMicAudio(udid, 48_000, pcmChunk(8192, i), sender)).toBe(true);
   }
   await until(() => handshakeSeen);
-  peer!.write('{"ok":true,"audio":true}\n');
+  peer!.write(ACCEPT);
 
   await until(() => parseFramedChunks(Buffer.concat(received)).length >= 4, 3000);
   await Bun.sleep(30);
@@ -279,7 +303,7 @@ test("keeps a single chunk larger than MAX_PENDING_BYTES by dropping older queue
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
 
   const older = pcmChunk(1024, 1);
   const oversizedPending = pcmChunk(40 * 1024, 9); // 80 KiB > 64 KiB pending cap, <= 256 KiB max chunk
@@ -287,7 +311,7 @@ test("keeps a single chunk larger than MAX_PENDING_BYTES by dropping older queue
   expect(writeMicAudio(udid, 48_000, oversizedPending, sender)).toBe(true);
 
   await until(() => handshakeSeen);
-  peer!.write('{"ok":true,"audio":true}\n');
+  peer!.write(ACCEPT);
 
   await until(() => Buffer.concat(received).length >= 4 + oversizedPending.length, 3000);
   await Bun.sleep(30);
@@ -302,13 +326,13 @@ test("a helper that stops reading is dropped at the idle deadline while audio ch
   const udid = await helper((socket) => {
     connections++;
     socket.once("data", () => {
-      socket.write('{"ok":true,"audio":true}\n');
+      socket.write(ACCEPT);
       socket.pause();
     });
   });
 
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   const large = Buffer.alloc(MAX_MIC_PCM_BYTES, 1);
   // Queue a full 256 KiB chunk that flushes once the paused peer answers the handshake, putting
   // the socket into draining=true so subsequent chunks queue instead of refreshing idle.
@@ -330,18 +354,18 @@ test("old owner teardown cannot disconnect a replacement stream", async () => {
   const udid = await helper((socket) => {
     connections++;
     latest = socket;
-    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+    socket.once("data", () => socket.write(ACCEPT));
   });
 
   const first = owner();
   const second = owner();
   const chunk = pcmChunk(32, 5);
 
-  claimMicAudioStream(udid, first);
+  claimMicAudioStream(udid, first, TOKEN);
   expect(writeMicAudio(udid, 48_000, chunk, first)).toBe(true);
   await until(() => connections === 1);
 
-  claimMicAudioStream(udid, second);
+  claimMicAudioStream(udid, second, TOKEN);
   expect(writeMicAudio(udid, 48_000, chunk, second)).toBe(true);
   await until(() => connections === 2);
 
@@ -365,7 +389,7 @@ test("normalizes mixed-case UDIDs across claim, ownership, write, lost, and clos
   const upper = await helper((socket) => {
     connections++;
     socket.once("data", () => {
-      socket.write('{"ok":true,"audio":true}\n');
+      socket.write(ACCEPT);
       socket.on("data", (data: Buffer) => received.push(data));
     });
   });
@@ -373,7 +397,7 @@ test("normalizes mixed-case UDIDs across claim, ownership, write, lost, and clos
   const sender = owner();
   const chunk = pcmChunk(16, 99);
 
-  claimMicAudioStream(lower, sender);
+  claimMicAudioStream(lower, sender, TOKEN);
   expect(ownsMicAudioStream(upper, sender)).toBe(true);
   expect(ownsMicAudioStream(lower, sender)).toBe(true);
   expect(micAudioStreamLost(lower)).toBe(false);
@@ -388,16 +412,24 @@ test("normalizes mixed-case UDIDs across claim, ownership, write, lost, and clos
   expect(ownsMicAudioStream(lower, sender)).toBe(false);
 });
 
-test("rejects a handshake that exceeds its bound", async () => {
+test("a handshake reply past its bound ends the claim instead of a reconnect for every chunk", async () => {
+  let connections = 0;
   let peer: net.Socket | undefined;
   const udid = await helper((socket) => {
+    connections++;
     peer = socket;
     socket.once("data", () => socket.write(Buffer.alloc(4097, 32)));
   });
   const sender = owner();
-  claimMicAudioStream(udid, sender);
-  expect(writeMicAudio(udid, 48_000, pcmChunk(8), sender)).toBe(true);
+  const chunk = pcmChunk(8);
+  claimMicAudioStream(udid, sender, TOKEN);
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(true);
   await until(() => !!peer?.destroyed);
+  await until(() => micAudioStreamLost(udid));
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
+  for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
+  await Bun.sleep(50);
+  expect(connections).toBe(1);
 });
 
 test("closes an incomplete handshake at its deadline", async () => {
@@ -407,7 +439,7 @@ test("closes an incomplete handshake at its deadline", async () => {
     socket.once("data", () => socket.write('{"ok":'));
   });
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   expect(writeMicAudio(udid, 48_000, pcmChunk(8), sender)).toBe(true);
   await until(() => !!peer?.destroyed, 4000);
 }, 5000);
@@ -418,7 +450,7 @@ test("unclaimed senders cannot open a stream, and a mid-stream socket close pres
   const udid = await helper((socket) => {
     connections++;
     latest = socket;
-    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+    socket.once("data", () => socket.write(ACCEPT));
   });
   const sender = owner();
   const stranger = owner();
@@ -428,7 +460,7 @@ test("unclaimed senders cannot open a stream, and a mid-stream socket close pres
   await Bun.sleep(20);
   expect(connections).toBe(0);
 
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(true);
   await until(() => connections === 1);
 
@@ -449,7 +481,7 @@ test("a helper that refuses the stream marks it lost instead of retrying every c
   });
   const sender = owner();
   const chunk = pcmChunk(8, 3);
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   expect(micAudioStreamLost(udid)).toBe(false);
 
   writeMicAudio(udid, 48_000, chunk, sender);
@@ -459,7 +491,7 @@ test("a helper that refuses the stream marks it lost instead of retrying every c
   await Bun.sleep(50);
   expect(handshakes).toBe(1);
 
-  claimMicAudioStream(udid, owner());
+  claimMicAudioStream(udid, owner(), TOKEN);
   expect(micAudioStreamLost(udid)).toBe(false);
 });
 
@@ -471,15 +503,105 @@ test("the handshake names the stream selection of the claim", async () => {
     });
   });
   const sender = owner();
-  claimMicAudioStream(udid, sender, 42);
+  expect(claimMicAudioStream(udid, sender, `${INSTANCE}-42`)).toBe(true);
   writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender);
   await until(() => handshake.length > 0);
   expect(JSON.parse(handshake)).toEqual({
     action: "audio",
     sampleRate: 48_000,
     channels: 1,
-    selection: 42,
+    selection: `${INSTANCE}-42`,
   });
+});
+
+test("a claim without a stream selection token is not made, and ends an earlier claim", async () => {
+  let connections = 0;
+  const udid = await helper(() => {
+    connections++;
+  });
+  const first = owner();
+  const second = owner();
+  expect(claimMicAudioStream(udid, first, TOKEN)).toBe(true);
+
+  // Not a token: no helper instance, a counter of an earlier helper revision, an uppercase
+  // instance, and a count of 0.
+  for (const selection of ["", "1", "0123456789abcde-1", "0123456789ABCDEF-1", `${INSTANCE}-0`]) {
+    expect(claimMicAudioStream(udid, second, selection)).toBe(false);
+    expect(ownsMicAudioStream(udid, second)).toBe(false);
+  }
+  expect(ownsMicAudioStream(udid, first)).toBe(false);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8, 1), first)).toBe(false);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8, 1), second)).toBe(false);
+  await Bun.sleep(30);
+  expect(connections).toBe(0);
+});
+
+test("a handshake that another helper process accepts ends the claim", async () => {
+  // A process that does not check the token replies ok. Its reply has its own instance, not the
+  // instance that made the token of this claim.
+  let handshakes = 0;
+  const udid = await helper((socket) => {
+    socket.once("data", () => {
+      handshakes++;
+      socket.write(`{"ok":true,"audio":true,"helperInstance":"${OTHER_INSTANCE}"}\n`);
+    });
+  });
+  const sender = owner();
+  const chunk = pcmChunk(8, 6);
+  claimMicAudioStream(udid, sender, TOKEN);
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(true);
+  await until(() => micAudioStreamLost(udid));
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
+  for (let i = 0; i < 5; i++) expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
+  await Bun.sleep(50);
+  expect(handshakes).toBe(1);
+});
+
+test("a handshake reply with no helper instance ends the claim", async () => {
+  const udid = await helper((socket) => {
+    socket.once("data", () => socket.write('{"ok":true,"audio":true}\n'));
+  });
+  const sender = owner();
+  claimMicAudioStream(udid, sender, TOKEN);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8, 6), sender)).toBe(true);
+  await until(() => micAudioStreamLost(udid));
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
+});
+
+test("a claim ends when its helper is gone and another helper process has the socket", async () => {
+  // Models the helper: it accepts only its own current token.
+  let instance = INSTANCE;
+  const handshakes: unknown[] = [];
+  const sockets: net.Socket[] = [];
+  const udid = await helper((socket) => {
+    sockets.push(socket);
+    socket.once("data", (chunk) => {
+      const named = (JSON.parse(chunk.toString()) as { selection?: unknown }).selection;
+      handshakes.push(named);
+      socket.write(
+        named === `${instance}-1`
+          ? `{"ok":true,"audio":true,"helperInstance":"${instance}"}\n`
+          : `{"ok":false,"error":"This stream selection is from another mic helper process.","helperInstance":"${instance}"}\n`,
+      );
+    });
+  });
+  const sender = owner();
+  const chunk = pcmChunk(8, 7);
+  claimMicAudioStream(udid, sender, TOKEN);
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(true);
+  await until(() => handshakes.length === 1);
+  expect(ownsMicAudioStream(udid, sender)).toBe(true);
+
+  // The helper restarts. The first selection of the new process has the count 1 again.
+  instance = OTHER_INSTANCE;
+  sockets[0]!.destroy();
+  await Bun.sleep(20);
+  expect(ownsMicAudioStream(udid, sender)).toBe(true);
+  writeMicAudio(udid, 48_000, chunk, sender);
+  await until(() => micAudioStreamLost(udid));
+  expect(handshakes).toEqual([TOKEN, TOKEN]);
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
+  expect(writeMicAudio(udid, 48_000, chunk, sender)).toBe(false);
 });
 
 test("stale dropped stream socket events do not poison a replacement stream", async () => {
@@ -492,7 +614,7 @@ test("stale dropped stream socket events do not poison a replacement stream", as
     socket.once("data", (chunk) => {
       handshakes.push(JSON.parse(chunk.toString()) as Record<string, unknown>);
       if (connIndex === 2) {
-        socket.write('{"ok":true,"audio":true}\n');
+        socket.write(ACCEPT);
         socket.on("data", (data: Buffer) => received.push(data));
       }
     });
@@ -500,12 +622,12 @@ test("stale dropped stream socket events do not poison a replacement stream", as
 
   const first = owner();
   const second = owner();
-  claimMicAudioStream(udid, first, 1);
+  claimMicAudioStream(udid, first, `${INSTANCE}-1`);
   expect(writeMicAudio(udid, 48_000, pcmChunk(8, 1), first)).toBe(true);
   await until(() => handshakes.length === 1);
 
   // Replace the claim while the first socket's handshake is still pending.
-  claimMicAudioStream(udid, second, 2);
+  claimMicAudioStream(udid, second, `${INSTANCE}-2`);
   const secondChunk = pcmChunk(8, 22);
   expect(writeMicAudio(udid, 48_000, secondChunk, second)).toBe(true);
   await until(() => handshakes.length === 2);
@@ -524,8 +646,8 @@ test("stale dropped stream socket events do not poison a replacement stream", as
   expect(writeMicAudio(udid, 48_000, thirdChunk, second)).toBe(true);
   await until(() => parseFramedChunks(Buffer.concat(received)).length >= 2);
   expect(handshakes).toEqual([
-    { action: "audio", sampleRate: 48_000, channels: 1, selection: 1 },
-    { action: "audio", sampleRate: 48_000, channels: 1, selection: 2 },
+    { action: "audio", sampleRate: 48_000, channels: 1, selection: `${INSTANCE}-1` },
+    { action: "audio", sampleRate: 48_000, channels: 1, selection: `${INSTANCE}-2` },
   ]);
 });
 
@@ -539,7 +661,7 @@ test("a non-JSON handshake reply marks the stream lost instead of retrying every
   });
   const sender = owner();
   const chunk = pcmChunk(8, 4);
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   expect(micAudioStreamLost(udid)).toBe(false);
 
   writeMicAudio(udid, 48_000, chunk, sender);
@@ -549,7 +671,7 @@ test("a non-JSON handshake reply marks the stream lost instead of retrying every
   await Bun.sleep(50);
   expect(handshakes).toBe(1);
 
-  claimMicAudioStream(udid, owner());
+  claimMicAudioStream(udid, owner(), TOKEN);
   expect(micAudioStreamLost(udid)).toBe(false);
 });
 
@@ -572,11 +694,13 @@ test("a socket file left by a crashed helper marks the stream lost", async () =>
   await new Promise((resolve) => crashed.once("exit", resolve));
   expect(existsSync(path)).toBe(true);
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   expect(micAudioStreamLost(udid)).toBe(false);
   try {
     writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender);
     await until(() => micAudioStreamLost(udid));
+    // The claim ends with the stream: a later helper at this path is another process.
+    expect(ownsMicAudioStream(udid, sender)).toBe(false);
   } finally {
     rmSync(path, { force: true });
   }
@@ -588,11 +712,12 @@ test("a non-socket file at the helper socket path marks the stream lost", async 
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, "");
   const sender = owner();
-  claimMicAudioStream(udid, sender);
+  claimMicAudioStream(udid, sender, TOKEN);
   expect(micAudioStreamLost(udid)).toBe(false);
   try {
     writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender);
     await until(() => micAudioStreamLost(udid));
+    expect(ownsMicAudioStream(udid, sender)).toBe(false);
   } finally {
     rmSync(path, { force: true });
   }
@@ -602,24 +727,43 @@ test("a device with no helper socket has lost its stream", () => {
   expect(micAudioStreamLost(randomUUID())).toBe(true);
 });
 
+test("audio for a device with no helper socket ends the claim", () => {
+  const udid = randomUUID();
+  const sender = owner();
+  claimMicAudioStream(udid, sender, TOKEN);
+  expect(ownsMicAudioStream(udid, sender)).toBe(true);
+  expect(writeMicAudio(udid, 48_000, pcmChunk(8, 1), sender)).toBe(false);
+  expect(micAudioStreamLost(udid)).toBe(true);
+  expect(ownsMicAudioStream(udid, sender)).toBe(false);
+});
+
 test("applyMicActionResult claims on stream enable/switch and closes on disable or non-stream source", () => {
   const udid = randomUUID();
   const first = owner();
   const second = owner();
+  const stream = (count: number) => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ ok: true, source: "stream", streamSelection: `${INSTANCE}-${count}` }),
+  });
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 1 }, first);
+  applyMicActionResult(
+    "mic.enable",
+    { udid, source: "stream" },
+    { ...stream(1), exitCode: 1 },
+    first,
+  );
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, null);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(1), null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(1), first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
   applyMicActionResult(
     "mic.switch",
     { udid: udid.toUpperCase(), source: "stream" },
-    { exitCode: 0 },
+    stream(2),
     second,
   );
   expect(ownsMicAudioStream(udid, first)).toBe(false);
@@ -628,18 +772,44 @@ test("applyMicActionResult claims on stream enable/switch and closes on disable 
   applyMicActionResult("mic.switch", { udid, source: "silence" }, { exitCode: 0 }, first);
   expect(ownsMicAudioStream(udid, second)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(3), first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
   // A successful stream switch whose sending socket closed (owner === null) clears the old claim.
-  applyMicActionResult("mic.switch", { udid, source: "stream" }, { exitCode: 0 }, null);
+  applyMicActionResult("mic.switch", { udid, source: "stream" }, stream(4), null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
 
-  applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0 }, first);
+  applyMicActionResult("mic.enable", { udid, source: "stream" }, stream(5), first);
   expect(ownsMicAudioStream(udid, first)).toBe(true);
 
   applyMicActionResult("mic.disable", { udid }, { exitCode: 0 }, null);
   expect(ownsMicAudioStream(udid, first)).toBe(false);
+});
+
+test("a stream selection whose reply has no token makes no claim and ends the earlier claim", () => {
+  const udid = randomUUID();
+  const first = owner();
+  const second = owner();
+  const enable = (stdout: string | undefined, sender: symbol) =>
+    applyMicActionResult("mic.enable", { udid, source: "stream" }, { exitCode: 0, stdout }, sender);
+
+  for (const stdout of [
+    undefined,
+    "",
+    "null",
+    "not json",
+    JSON.stringify({ ok: true, source: "stream" }),
+    // The counter of helper revision 1: the same number in every helper process.
+    JSON.stringify({ ok: true, source: "stream", streamSelection: 1 }),
+    JSON.stringify({ ok: true, source: "stream", streamSelection: "1" }),
+  ]) {
+    enable(JSON.stringify({ streamSelection: TOKEN }), first);
+    expect(ownsMicAudioStream(udid, first)).toBe(true);
+    // The helper made a new selection for `second`, so the token of `first` is not valid.
+    enable(stdout, second);
+    expect(ownsMicAudioStream(udid, second)).toBe(false);
+    expect(ownsMicAudioStream(udid, first)).toBe(false);
+  }
 });
 
 test("applyMicActionResult forwards streamSelection from stdout to the helper handshake", async () => {
@@ -653,7 +823,10 @@ test("applyMicActionResult forwards streamSelection from stdout to the helper ha
   applyMicActionResult(
     "mic.switch",
     { udid, source: "stream" },
-    { exitCode: 0, stdout: JSON.stringify({ ok: true, source: "stream", streamSelection: 9 }) },
+    {
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true, source: "stream", streamSelection: `${INSTANCE}-9` }),
+    },
     sender,
   );
   writeMicAudio(udid, 48_000, pcmChunk(8, 5), sender);
@@ -662,6 +835,6 @@ test("applyMicActionResult forwards streamSelection from stdout to the helper ha
     action: "audio",
     sampleRate: 48_000,
     channels: 1,
-    selection: 9,
+    selection: `${INSTANCE}-9`,
   });
 });

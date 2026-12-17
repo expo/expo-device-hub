@@ -60,7 +60,7 @@ import {
   micAudioStreamLost,
   ownsMicAudioStream,
   writeMicAudio,
-} from "./mic-frames";
+} from "./capabilities/mic/frames";
 import {
   captureRuntime,
   rebootedWithCaptureSince,

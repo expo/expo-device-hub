@@ -122,9 +122,11 @@ and startup policy follow [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.exp
 
 The microphone's capability runtime, helper control and native asset lookup live
 in `capabilities/mic/`, with the same files as the camera: `assets.ts`,
-`helper.ts`, `runtime.ts` and `index.ts`. The CLI entry and the device lifecycle
-use the module entry point. `helper.ts` reads state paths directly, and is in the
-published source list, like the camera's helper. How serve-sim starts, adopts and
+`helper.ts`, `runtime.ts`, `frames.ts` and `index.ts`. The CLI entry and the device
+lifecycle use the module entry point. `helper.ts` reads state paths directly, and is
+in the published source list, like the camera's helper. `frames.ts` sends the audio
+of a viewer's browser microphone to the helper, and is in that list too
+([LLP 0026](0026-device-audio-input.decision.md#ios-browser-microphone-transport)). How serve-sim starts, adopts and
 stops the helper, and what a grid stop and a grid start do, is in
 [LLP 0026](0026-device-audio-input.decision.md#ios-host-side-helper-lifecycle)
 [observed: `src/capabilities/mic/`, `src/index.ts`, `src/device-lifecycle.ts`, `package.json` `files`].

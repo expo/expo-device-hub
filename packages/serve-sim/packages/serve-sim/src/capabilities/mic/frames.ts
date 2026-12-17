@@ -1,14 +1,15 @@
 import { existsSync } from "fs";
 import net from "net";
 
-import { micHelperSocketFile } from "./mic-helper";
 import {
   MAX_MIC_PCM_BYTES,
   MAX_MIC_SAMPLE_RATE,
   MIN_MIC_SAMPLE_RATE,
-} from "./socket/control-utils";
+} from "../../socket/control-utils";
+import { isMicHelperSocketDownError, micHelperSocketFile } from "./helper";
 
-export { MAX_MIC_PCM_BYTES, MAX_MIC_SAMPLE_RATE, MIN_MIC_SAMPLE_RATE };
+// Sends the PCM of a viewer's browser microphone from `/exec-ws` to the mic helper of a device.
+// @ref LLP 0026#ios-browser-microphone-transport — the relay and its claim
 
 const HANDSHAKE_TIMEOUT_MS = 3_000;
 const IDLE_TIMEOUT_MS = 10_000;
@@ -29,10 +30,14 @@ interface AudioStream {
 
 interface Claim {
   owner: symbol;
-  // The helper's ID for the stream selection that made this claim. Other processes can select
-  // the stream again, so the helper refuses a reconnect that names an older selection.
-  selection?: number;
+  // The helper's token for the stream selection that made this claim: `<helperInstance>-<count>`.
+  // Another process can select the stream again, and another helper process can take the socket
+  // path. The helper refuses a handshake that names a token other than its current one.
+  selection: string;
 }
+
+// 16 hex digits of the helper process, a dash, and the count of the selection.
+const STREAM_SELECTION = /^([0-9a-f]{16})-[1-9][0-9]*$/;
 
 const streams = new Map<string, AudioStream>();
 const claims = new Map<string, Claim>();
@@ -114,9 +119,14 @@ function flushPending(stream: AudioStream): void {
   }
 }
 
-function openStream(key: string, sampleRate: number): AudioStream | null {
+function openStream(key: string, sampleRate: number, claim: Claim): AudioStream | null {
   const socketPath = micHelperSocketFile(key);
-  if (!existsSync(socketPath)) return null;
+  if (!existsSync(socketPath)) {
+    // No helper has the socket path, so the helper that made the token is gone. A helper that
+    // starts later is another process and refuses this token.
+    if (claims.get(key) === claim) claims.delete(key);
+    return null;
+  }
 
   const socket = net.createConnection(socketPath);
   const stream: AudioStream = {
@@ -134,7 +144,9 @@ function openStream(key: string, sampleRate: number): AudioStream | null {
   stream.handshake.unref();
   streams.set(key, stream);
 
-  const claim = claims.get(key);
+  // The helper refused the claim, or no helper that can accept it serves the socket. The claim
+  // ends with the stream, so `ownsMicAudioStream` and `micAudioStreamLost` agree, and the next
+  // chunk does not connect again.
   const refuse = () => {
     if (streams.get(key) !== stream) return;
     refused.add(key);
@@ -144,14 +156,13 @@ function openStream(key: string, sampleRate: number): AudioStream | null {
 
   socket.once("connect", () => {
     if (streams.get(key) !== stream || stream.socket.destroyed) return;
-    const selection = claim?.selection;
     try {
       socket.write(
         `${JSON.stringify({
           action: "audio",
           sampleRate,
           channels: 1,
-          ...(selection !== undefined ? { selection } : {}),
+          selection: claim.selection,
         })}\n`,
       );
     } catch {
@@ -163,7 +174,9 @@ function openStream(key: string, sampleRate: number): AudioStream | null {
   socket.on("data", (chunk: Buffer) => {
     if (streams.get(key) !== stream || stream.ready) return;
     if (handshake.length + chunk.length > MAX_HANDSHAKE_BYTES) {
-      drop(stream);
+      // A peer that sends this is not the mic helper. A plain drop would connect again on the
+      // next chunk, 50 times a second.
+      refuse();
       return;
     }
     handshake = Buffer.concat([handshake, chunk]);
@@ -177,7 +190,16 @@ function openStream(key: string, sampleRate: number): AudioStream | null {
       refuse();
       return;
     }
-    if (reply && typeof reply === "object" && "ok" in reply && reply.ok === true) {
+    // The helper compares the token itself. This second check is for a process that accepts a
+    // handshake without one: its reply does not have the instance that made the token.
+    if (
+      reply &&
+      typeof reply === "object" &&
+      "ok" in reply &&
+      reply.ok === true &&
+      "helperInstance" in reply &&
+      reply.helperInstance === helperInstanceOf(claim.selection)
+    ) {
       clearTimeout(stream.handshake);
       handshake = Buffer.alloc(0);
       stream.ready = true;
@@ -195,12 +217,11 @@ function openStream(key: string, sampleRate: number): AudioStream | null {
 
   socket.on("error", (error: NodeJS.ErrnoException) => {
     if (streams.get(key) !== stream) return;
-    // A helper that crashed leaves its socket file behind with nobody listening.
-    if (
-      !stream.ready &&
-      (error.code === "ECONNREFUSED" || error.code === "ENOENT" || error.code === "ENOTSOCK")
-    ) {
-      refused.add(key);
+    // A helper that crashed leaves its socket file behind with nobody listening. The helper that
+    // made the token is gone, so the claim ends too.
+    if (!stream.ready && isMicHelperSocketDownError(error)) {
+      refuse();
+      return;
     }
     drop(stream);
   });
@@ -212,17 +233,29 @@ function openStream(key: string, sampleRate: number): AudioStream | null {
   return stream;
 }
 
-export function claimMicAudioStream(udid: string, owner: symbol, selection?: number): void {
+function helperInstanceOf(selection: string): string | undefined {
+  return STREAM_SELECTION.exec(selection)?.[1];
+}
+
+/**
+ * Gives the feed of a device to `owner`. `selection` is the `streamSelection` token from the
+ * reply to the switch that selected the stream for this owner. Returns false, and leaves the
+ * device with no claim, when `selection` is not a token: the helper accepts no audio without one.
+ */
+export function claimMicAudioStream(udid: string, owner: symbol, selection: string): boolean {
   const key = normalizeUdid(udid);
   closeMicAudioStream(key);
   refused.delete(key);
+  if (!helperInstanceOf(selection)) return false;
   claims.set(key, { owner, selection });
+  return true;
 }
 
-function parseStreamSelection(stdout: string | undefined): number | undefined {
+function parseStreamSelection(stdout: string | undefined): string | undefined {
   try {
-    const value = (JSON.parse(stdout ?? "") as { streamSelection?: unknown }).streamSelection;
-    return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+    const value = (JSON.parse(stdout ?? "") as { streamSelection?: unknown } | null)
+      ?.streamSelection;
+    return typeof value === "string" && helperInstanceOf(value) ? value : undefined;
   } catch {
     return undefined;
   }
@@ -237,13 +270,17 @@ export function applyMicActionResult(
 ): void {
   if (result.exitCode !== 0 || typeof params?.udid !== "string") return;
   if (action !== "mic.enable" && action !== "mic.switch" && action !== "mic.disable") return;
-  if (action === "mic.disable" || params.source !== "stream") {
-    closeMicAudioStream(params.udid);
-  } else if (owner) {
-    claimMicAudioStream(params.udid, owner, parseStreamSelection(result.stdout));
+  const selection =
+    action !== "mic.disable" && params.source === "stream"
+      ? parseStreamSelection(result.stdout)
+      : undefined;
+  if (owner && selection) {
+    claimMicAudioStream(params.udid, owner, selection);
   } else {
-    // The action succeeded in selecting a new stream after its socket closed; clear any prior
-    // viewer's stale claim so it cannot keep pushing into the newly selected stream.
+    // Every other result ends the claim of an earlier viewer: a disable, a source that is not
+    // the stream, a stream selection whose socket closed before the action finished, and a
+    // stream selection whose reply has no token. In the last two, the helper made a new
+    // selection, so the token of the earlier claim is not valid.
     closeMicAudioStream(params.udid);
   }
 }
@@ -279,8 +316,10 @@ export function writeMicAudio(
   owner: symbol,
 ): boolean {
   const key = normalizeUdid(udid);
+  const claim = claims.get(key);
   if (
-    !ownsMicAudioStream(key, owner) ||
+    !claim ||
+    claim.owner !== owner ||
     pcm.length === 0 ||
     pcm.length > MAX_MIC_PCM_BYTES ||
     pcm.length % 2 !== 0 ||
@@ -297,7 +336,7 @@ export function writeMicAudio(
     drop(stream);
     stream = undefined;
   }
-  stream ??= openStream(key, sampleRate) ?? undefined;
+  stream ??= openStream(key, sampleRate, claim) ?? undefined;
   if (!stream) return false;
 
   if (!stream.ready || stream.draining || stream.pending.length > 0) {

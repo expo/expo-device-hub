@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
-import { dirname, join, resolve } from "path";
+import { dirname, join, relative, resolve } from "path";
 
 // The published bundles must locate sibling artifacts (dist/simax,
 // dist/simcam) relative to wherever npm installed them. Bun's bundler
@@ -63,6 +63,29 @@ describe("package attribution", () => {
   });
 });
 
+describe("published sources", () => {
+  // `./middleware` gives its types from `src/`. A published source that imports a source that
+  // is not published has no types for that import in an installed package.
+  test("the published microphone sources import only published sources", () => {
+    const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")) as {
+      files: string[];
+    };
+    const published = pkg.files.filter((file) => file.startsWith("src/capabilities/mic/"));
+    expect(published).toEqual(["src/capabilities/mic/frames.ts", "src/capabilities/mic/helper.ts"]);
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
+    const missing: string[] = [];
+    for (const file of published) {
+      const source = readFileSync(join(PKG_DIR, file), "utf8");
+      for (const { path } of transpiler.scanImports(source)) {
+        if (!path.startsWith(".")) continue;
+        const target = relative(PKG_DIR, resolve(PKG_DIR, dirname(file), `${path}.ts`));
+        if (!pkg.files.includes(target)) missing.push(`${file} imports ${target}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+});
+
 describeIfBuilt("bundle portability", () => {
   test.each([...BUNDLES])("%s has no build-machine path baked in", (bundle) => {
     const js = readFileSync(join(PKG_DIR, bundle), "utf-8");
@@ -91,7 +114,7 @@ describeIfBuilt("bundle portability", () => {
     );
     expect(pkg.files).toContain("dist/simmic/libSimMicInjector.dylib");
     expect(pkg.files).toContain("dist/simmic/serve-sim-mic-helper");
-    expect(pkg.files).toContain("src/mic-frames.ts");
+    expect(pkg.files).toContain("src/capabilities/mic/frames.ts");
     expect(hub.files).toContain("vendor/serve-sim/dist/simmic");
   });
 
