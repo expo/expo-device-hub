@@ -1145,7 +1145,7 @@ export function MicTool({ udid }: { udid: string }) {
   const pendingDisable = operation?.kind === "disable";
   const canCancelEnable = pendingEnable && awaitingPermission;
   const primaryDisabled =
-    uploading || pendingPlay || pendingDisable || (pendingEnable && !canCancelEnable);
+    (uploading && !enabled) || pendingPlay || pendingDisable || (pendingEnable && !canCancelEnable);
 
   const isSilence = source === "silence";
   const showBrowser = source === "browser";

@@ -1864,6 +1864,42 @@ test("Disable during a switch from the browser microphone stops the capture at o
   expect(find("aria-label", "Choose microphone source")?.disabled).toBe(false);
 });
 
+test("Disable during the upload of a replacement file stops the live feed, and the upload does not start it again", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  let resolveUpload!: (path: string) => void;
+  uploadImpl = (file, prefix, ext) => {
+    uploads.push({ name: file.name, prefix, ext });
+    return new Promise<string>((resolve) => {
+      resolveUpload = resolve;
+    });
+  };
+  const input = find("type", "file")!;
+  const file = new File([new Uint8Array([1, 2])], "replacement.wav", { type: "audio/wav" });
+  const upload = (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [file], value: "replacement.wav" },
+  });
+  await settle();
+  expect(preview()?.mode).toBe("uploading");
+  // The live feed goes on during the upload, and the viewer can still stop it.
+  expect(primary()).toBe("Disable");
+  await click("aria-label", "Disable");
+  expect(sessionLog).toEqual(["start", "stop"]);
+  expect(heldMic).toBeNull();
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.disable"]);
+
+  resolveUpload("/tmp/replacement.wav");
+  await upload;
+  await settle();
+  // The file waits in the panel for Enable: no switch, and no capture.
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.disable"]);
+  expect(sessionLog).toEqual(["start", "stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "replacement.wav" });
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual([]);
+});
+
 const ENDED_ELSEWHERE = { ...ENDED, arg: "/tmp/other.wav" };
 
 test("Clear on an ended file that this panel did not apply changes only the panel, and polls keep it cleared", async () => {
