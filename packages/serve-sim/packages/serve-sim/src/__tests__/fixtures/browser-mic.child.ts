@@ -29,6 +29,7 @@ mock.module("../../socket/client-control", () => ({
   },
 }));
 const {
+  BROWSER_MIC_CLAIM_ENDED,
   BROWSER_MIC_FRAME_BLOCKED,
   BROWSER_MIC_REFUSED_IN_FRAME,
   BROWSER_MIC_UNSUPPORTED,
@@ -167,6 +168,7 @@ class FakeAudioContext extends EventTarget {
 
 let track: Track;
 let errors: string[];
+let reasons: string[];
 let media: (constraints?: unknown) => Promise<unknown>;
 let controller: AbortController;
 let contexts: FakeAudioContext[];
@@ -192,6 +194,7 @@ const stream = () => ({ getTracks: () => [track], getAudioTracks: () => [track] 
 beforeEach(() => {
   track = new Track();
   errors = [];
+  reasons = [];
   sentChunks = [];
   audioStops = [];
   sendResult = "sent";
@@ -250,7 +253,10 @@ const begin = () =>
   startBrowserMic({
     udid: UDID,
     signal: controller.signal,
-    onError: (message) => errors.push(message),
+    onError: (message, reason) => {
+      errors.push(message);
+      reasons.push(reason);
+    },
   });
 const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
 /** One 20 ms chunk as the worklet posts it: mono SInt16 LE in a transferred buffer. */
@@ -384,6 +390,36 @@ test("a framed browser whose policy allows the microphone does not ask the embed
   });
   await expect(begin()).rejects.toThrow("Permission denied");
   expect(posted).toEqual([]);
+});
+
+test("a request cancelled while the prompt is open does not ask the embedding page when it is refused", async () => {
+  const posted: unknown[] = [];
+  const stored: string[] = [];
+  const pending = deferred<never>();
+  let refuse!: (error: unknown) => void;
+  media = () =>
+    Promise.race([
+      pending.promise,
+      new Promise<never>((_resolve, reject) => {
+        refuse = reject;
+      }),
+    ]);
+  Object.assign(globals.window as object, {
+    parent: { postMessage: (message: unknown) => posted.push(message) },
+    sessionStorage: {
+      getItem: () => null,
+      setItem: (key: string) => stored.push(key),
+      removeItem() {},
+    },
+  });
+  const opening = begin();
+  // Cancel, a closed Tools panel, or a page hide aborts the request. Then the prompt is refused.
+  controller.abort();
+  refuse(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+  const error = await opening.catch((reason: unknown) => reason);
+  expect((error as Error).name).toBe("AbortError");
+  expect(posted).toEqual([]);
+  expect(stored).toEqual([]);
 });
 
 test("asks the browser for echo-cancelled audio only", async () => {
@@ -636,27 +672,19 @@ test("stopping a session that never started sends no audio stop", async () => {
   expect(disconnected).toBeUndefined();
 });
 
-test("pause stops forwarding and resume restarts it without stopping tracks or helper stream", async () => {
+test("a started session forwards every chunk until it stops, with no pause", async () => {
   const session = await begin();
+  expect(Object.keys(session).sort()).toEqual(["label", "start", "stop"]);
   session.start();
   const node = workletNodes[0]!;
   node.port.onmessage?.(workletChunk([1]));
-  session.pause();
   node.port.onmessage?.(workletChunk([2]));
   node.port.onmessage?.(workletChunk([3]));
-  expect(sentChunks.length).toBe(1);
-  expect(track.stops).toBe(0);
+  expect(sentChunks.length).toBe(3);
   expect(audioStops).toEqual([]);
-  expect(contexts[0]!.closes).toBe(0);
-  expect(errors).toEqual([]);
-  session.resume();
-  node.port.onmessage?.(workletChunk([4]));
-  expect(sentChunks.length).toBe(2);
   session.stop();
-  // Calling resume after stop must not re-enable forwarding.
-  session.resume();
-  node.port.onmessage?.(workletChunk([5]));
-  expect(sentChunks.length).toBe(2);
+  node.port.onmessage?.(workletChunk([4]));
+  expect(sentChunks.length).toBe(3);
   expect(track.stops).toBe(1);
   expect(audioStops).toEqual([UDID]);
 });
@@ -684,6 +712,7 @@ test("a chunk the preview connection refuses stops the session and says how to r
   expect(errors).toEqual([
     "The preview connection closed. Reconnect, then pick Browser microphone again.",
   ]);
+  expect(reasons).toEqual(["disconnected"]);
   session.stop();
   expect(track.stops).toBe(1);
 });
@@ -694,6 +723,7 @@ test("transport loss releases the microphone immediately", async () => {
   disconnected?.();
   expect(track.stops).toBe(1);
   expect(errors[0]).toContain("connection closed");
+  expect(reasons).toEqual(["disconnected"]);
   session.stop();
   expect(track.stops).toBe(1);
   expect(errors.length).toBe(1);
@@ -704,7 +734,12 @@ test("ownership loss releases tracks and explains how to reconnect", async () =>
   session.start();
   micStopped?.();
   expect(track.stops).toBe(1);
+  // The server ends the claim for more than one cause, so the text names them and the way back.
+  expect(errors).toEqual([BROWSER_MIC_CLAIM_ENDED]);
   expect(errors[0]).toContain("another session");
+  expect(errors[0]).toContain("helper restarted");
+  expect(errors[0]).toContain("Pick Browser microphone");
+  expect(reasons).toEqual(["claim-ended"]);
   expect(micStopped).toBeUndefined();
   session.stop();
   expect(track.stops).toBe(1);
@@ -717,6 +752,7 @@ test("an ended track stops the session and reports a reconnect action", async ()
   expect(track.stops).toBe(1);
   expect(contexts[0]!.closes).toBe(1);
   expect(errors[0]).toContain("reconnect");
+  expect(reasons).toEqual(["track-ended"]);
   session.stop();
 });
 
@@ -724,8 +760,6 @@ function fakeSession(counter: { stops: number }) {
   return {
     label: "Held microphone",
     start() {},
-    pause() {},
-    resume() {},
     stop() {
       counter.stops++;
     },
@@ -767,12 +801,12 @@ test("a failure drops the held feed so no later mount adopts a stopped session",
   const abort = new AbortController();
   holdBrowserMic({ udid: "DEVICE-A", session: fakeSession(counter), abort });
   const seen: string[] = [];
-  const off = onBrowserMicFailure((udid, failed, message) => {
-    if (failed === abort) seen.push(`${udid}:${message}`);
+  const off = onBrowserMicFailure((udid, failed, message, reason) => {
+    if (failed === abort) seen.push(`${udid}:${message}:${reason}`);
   });
-  reportBrowserMicFailure("DEVICE-A", abort, "The microphone stopped.");
+  reportBrowserMicFailure("DEVICE-A", abort, "The microphone stopped.", "track-ended");
   off();
-  expect(seen).toEqual(["DEVICE-A:The microphone stopped."]);
+  expect(seen).toEqual(["DEVICE-A:The microphone stopped.:track-ended"]);
   expect(heldBrowserMic("DEVICE-A")).toBeNull();
   expect(counter.stops).toBe(0);
 });
@@ -780,7 +814,7 @@ test("a failure drops the held feed so no later mount adopts a stopped session",
 test("a failed held feed keeps its reason for the next panel once", () => {
   const abort = new AbortController();
   holdBrowserMic({ udid: "DEVICE-A", session: fakeSession({ stops: 0 }), abort });
-  reportBrowserMicFailure("DEVICE-A", abort, "The microphone stopped.");
+  reportBrowserMicFailure("DEVICE-A", abort, "The microphone stopped.", "track-ended");
   expect(takeBrowserMicFailure("DEVICE-B")).toBeNull();
   expect(takeBrowserMicFailure("DEVICE-A")).toBe("The microphone stopped.");
   expect(takeBrowserMicFailure("DEVICE-A")).toBeNull();
@@ -790,7 +824,7 @@ test("a failure shown by an open panel is not kept", () => {
   const abort = new AbortController();
   holdBrowserMic({ udid: "DEVICE-A", session: fakeSession({ stops: 0 }), abort });
   const off = onBrowserMicFailure(() => {});
-  reportBrowserMicFailure("DEVICE-A", abort, "The microphone stopped.");
+  reportBrowserMicFailure("DEVICE-A", abort, "The microphone stopped.", "track-ended");
   off();
   expect(takeBrowserMicFailure("DEVICE-A")).toBeNull();
 });
@@ -904,7 +938,7 @@ test("held session and failure lookups match simulator UDIDs case-insensitively"
 
   const abort = new AbortController();
   holdBrowserMic({ udid: UDID.toUpperCase(), session: fakeSession({ stops: 0 }), abort });
-  reportBrowserMicFailure(UDID.toUpperCase(), abort, "The microphone stopped.");
+  reportBrowserMicFailure(UDID.toUpperCase(), abort, "The microphone stopped.", "track-ended");
   expect(takeBrowserMicFailure(UDID.toLowerCase())).toBe("The microphone stopped.");
   expect(takeBrowserMicFailure(UDID.toUpperCase())).toBeNull();
 });

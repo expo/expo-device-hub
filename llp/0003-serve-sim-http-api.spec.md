@@ -848,6 +848,11 @@ simulator that is shut down, and takes the name `Booted` as a device name before
 it takes it as the alias. [LLP 0026](0026-device-audio-input.decision.md#ios-browser-microphone-transport)
 has the frame layout and the rules.
 
+The preview's Microphone tool sends these actions. It sends `mic.enable` and
+`mic.switch` only after a change that the viewer made in the panel, never after a
+status read. [LLP 0026](0026-device-audio-input.decision.md#ios-browser-microphone-capture-and-microphone-tool)
+has the rules of the tool and of the browser's capture.
+
 ### Action catalog
 
 `actions.describe` with `{}` returns a JSON object that maps each action name to

@@ -22,16 +22,20 @@ export const BROWSER_MIC_UNSUPPORTED =
   "This browser has no microphone API. Open the preview over HTTPS or localhost, then pick Browser microphone again.";
 export const BROWSER_MIC_FRAME_BLOCKED =
   "The page showing this preview blocks the microphone. Allow the microphone when that page asks, then pick Browser microphone again.";
+export const BROWSER_MIC_CLAIM_ENDED =
+  "This tab no longer sends microphone audio: another session took the source, or the microphone helper restarted. Pick Browser microphone to reconnect this tab.";
 export const BROWSER_MIC_REFUSED_IN_FRAME =
   "Microphone access was refused. Allow the microphone when the page showing this preview asks, or in this page's site settings, then pick Browser microphone again.";
+
+/**
+ * Why a running capture stopped: the preview connection closed, the server ended this tab's claim
+ * on the stream, or the browser ended the microphone track.
+ */
+export type BrowserMicFailureReason = "disconnected" | "claim-ended" | "track-ended";
 
 export interface BrowserMicSession {
   label: string;
   start(): void;
-  // Stops sending audio but keeps the helper's stream, so a switch away replaces it without a gap.
-  pause(): void;
-  // Sends audio again after a pause, for a switch that left the helper's stream in place.
-  resume(): void;
   stop(): void;
 }
 
@@ -44,7 +48,13 @@ export interface HeldBrowserMic {
 // Closing the tools panel unmounts the tool, so a running feed is held here for the page.
 let heldMic: HeldBrowserMic | null = null;
 let failedMic: { udid: string; message: string } | null = null;
-const failureListeners = new Set<(udid: string, abort: AbortController, message: string) => void>();
+type FailureListener = (
+  udid: string,
+  abort: AbortController,
+  message: string,
+  reason: BrowserMicFailureReason,
+) => void;
+const failureListeners = new Set<FailureListener>();
 
 function clearHeld(stop: boolean): void {
   if (!heldMic) return;
@@ -88,18 +98,17 @@ export function reportBrowserMicFailure(
   udid: string,
   abort: AbortController,
   message: string,
+  reason: BrowserMicFailureReason,
 ): void {
   if (heldMic && heldMic.abort === abort) {
     // With no tool mounted to show it, keep the reason for the next one.
     if (failureListeners.size === 0) failedMic = { udid, message };
     clearHeld(false);
   }
-  for (const listener of Array.from(failureListeners)) listener(udid, abort, message);
+  for (const listener of Array.from(failureListeners)) listener(udid, abort, message, reason);
 }
 
-export function onBrowserMicFailure(
-  listener: (udid: string, abort: AbortController, message: string) => void,
-): () => void {
+export function onBrowserMicFailure(listener: FailureListener): () => void {
   failureListeners.add(listener);
   return () => {
     failureListeners.delete(listener);
@@ -272,7 +281,7 @@ export async function startBrowserMic({
 }: {
   udid: string;
   signal: AbortSignal;
-  onError: (message: string) => void;
+  onError: (message: string, reason: BrowserMicFailureReason) => void;
 }): Promise<BrowserMicSession> {
   signal.throwIfAborted();
   if (!browserMicSupported()) throw new Error(BROWSER_MIC_UNSUPPORTED);
@@ -288,6 +297,8 @@ export async function startBrowserMic({
       video: false,
     });
   } catch (error) {
+    // A request that was cancelled while the prompt was open asks the embedding page for nothing.
+    signal.throwIfAborted();
     // Without a policy API, a frame policy refusal looks like a site settings refusal.
     const name = error instanceof Error ? error.name : "";
     if ((name === "NotAllowedError" || name === "SecurityError") && shouldAskFrameForMicrophone()) {
@@ -298,7 +309,6 @@ export async function startBrowserMic({
   }
   let stopped = false;
   let started = false;
-  let paused = false;
   let ready = false;
   let context: AudioContext | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
@@ -330,12 +340,18 @@ export async function startBrowserMic({
       track.stop();
     }
   };
-  const fail = (message: string) => {
+  const fail = (reason: BrowserMicFailureReason, message: string) => {
     if (stopped) return;
     stop();
-    if (ready) onError(message);
+    if (ready) onError(message, reason);
   };
-  const ended = () => fail("The microphone stopped. Pick Browser microphone again to reconnect.");
+  const ended = () =>
+    fail("track-ended", "The microphone stopped. Pick Browser microphone again to reconnect.");
+  const disconnected = () =>
+    fail(
+      "disconnected",
+      "The preview connection closed. Reconnect, then pick Browser microphone again.",
+    );
   signal.addEventListener("abort", stop, { once: true });
 
   try {
@@ -383,10 +399,8 @@ export async function startBrowserMic({
     }
     const chunkFrames = Math.max(128, Math.round(sampleRate * CHUNK_SECONDS));
     const forward = (pcm: Uint8Array) => {
-      if (stopped || !started || paused) return;
-      if (sendMicAudio(udid, pcm, sampleRate) === "disconnected") {
-        fail("The preview connection closed. Reconnect, then pick Browser microphone again.");
-      }
+      if (stopped || !started) return;
+      if (sendMicAudio(udid, pcm, sampleRate) === "disconnected") disconnected();
     };
     const worklet = await workletCapture(context, chunkFrames, forward);
     if (stopped) {
@@ -414,24 +428,14 @@ export async function startBrowserMic({
       start() {
         if (stopped || started) return;
         started = true;
-        const offDisconnect = onExecDisconnect(() =>
-          fail("The preview connection closed. Reconnect, then pick Browser microphone again."),
-        );
-        const offStopped = onMicStopped(udid, () =>
-          fail(
-            "The microphone source changed in another session. Pick Browser microphone to reconnect this tab.",
-          ),
-        );
+        const offDisconnect = onExecDisconnect(disconnected);
+        // The server ended the claim of this socket: another session took the source, or the
+        // helper stopped or was replaced. The stream must be selected again before more audio.
+        const offStopped = onMicStopped(udid, () => fail("claim-ended", BROWSER_MIC_CLAIM_ENDED));
         unsubscribe = () => {
           offDisconnect();
           offStopped();
         };
-      },
-      pause() {
-        paused = true;
-      },
-      resume() {
-        if (!stopped) paused = false;
       },
       stop,
     };
