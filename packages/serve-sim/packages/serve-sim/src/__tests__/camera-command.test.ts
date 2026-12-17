@@ -12,6 +12,7 @@ import {
   NO_BOOTED_SIM_SHIM,
   UDID,
   installShims,
+  simctlListShim,
   useTempStateDir,
 } from "./helpers";
 
@@ -216,6 +217,51 @@ describe("camera CLI argument validation", () => {
     for (const args of [["disable"], ["mirror", "auto"], ["switch", "placeholder"], ["enable"]]) {
       expect(await runCamera(args)).toBe(1);
       expect(stderr.join("\n")).toContain("No booted simulator");
+    }
+  });
+});
+
+describe("camera -d <name>", () => {
+  // simctl lists the shut-down simulator first, so a first-match lookup picks the wrong one.
+  const SHUT_DOWN = "AAAAAAAA-1111-2222-3333-444444444444";
+  const BOOTED = "BBBBBBBB-1111-2222-3333-444444444444";
+  beforeEach(() => {
+    installDeviceShim(
+      simctlListShim({
+        devices: {
+          "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+            { udid: SHUT_DOWN, name: "Twin phone", state: "Shutdown" },
+            { udid: BOOTED, name: "Twin phone", state: "Booted" },
+          ],
+        },
+      }),
+    );
+  });
+
+  test("disable picks the booted simulator when two share the name", async () => {
+    const stop = spyOn(launchManager, "stopCapabilityFeed").mockResolvedValue(true);
+    try {
+      expect(await runCamera(["disable", "-d", "twin phone"], true)).toBe(0);
+      expect(stop.mock.calls).toEqual([[BOOTED, expect.anything()]]);
+      expect(JSON.parse(stdout.at(-1)!)).toMatchObject({ udid: BOOTED });
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  test("enable and mirror target the booted simulator", async () => {
+    const enable = spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined);
+    const send = spyOn(cameraHelper, "sendCameraHelperCommand").mockResolvedValue({ ok: true });
+    const alive = spyOn(cameraHelper, "isCameraHelperAlive").mockReturnValue(true);
+    try {
+      expect(await runCamera(["enable", "--stream", "-d", "Twin phone"], true)).toBe(0);
+      expect(enable.mock.calls[0]![0]).toBe(BOOTED);
+      expect(await runCamera(["mirror", "on", "-d", "Twin phone"], true)).toBe(0);
+      expect(send.mock.calls.at(-1)![0]).toBe(BOOTED);
+    } finally {
+      enable.mockRestore();
+      send.mockRestore();
+      alive.mockRestore();
     }
   });
 });

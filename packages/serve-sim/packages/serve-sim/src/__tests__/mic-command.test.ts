@@ -10,7 +10,7 @@ import * as micHelper from "../capabilities/mic/helper";
 import * as micRuntime from "../capabilities/mic/runtime";
 import { micCapability, micShmNameForUdid } from "../capabilities/mic/runtime";
 import * as statePaths from "../state-paths";
-import { UDID, useTempStateDir } from "./helpers";
+import { UDID, installShims, simctlListShim, useTempStateDir } from "./helpers";
 
 class ExitError extends Error {
   constructor(readonly code: number) {
@@ -568,6 +568,65 @@ describe("mic play", () => {
     send.mockRejectedValue(new Error("helper timeout"));
     expect(await runMic(["play"], true)).toBe(1);
     expect(stderr).toEqual(["play failed: helper timeout"]);
+  });
+});
+
+describe("mic -d <name>", () => {
+  // simctl lists the shut-down simulator first, so a first-match lookup picks the wrong one.
+  const SHUT_DOWN = "AAAAAAAA-1111-2222-3333-444444444444";
+  const BOOTED = "BBBBBBBB-1111-2222-3333-444444444444";
+  function twinSimulators(states: [string, string] = ["Shutdown", "Booted"]) {
+    const shims = installShims({
+      xcrun: simctlListShim({
+        devices: {
+          "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+            { udid: SHUT_DOWN, name: "Twin phone", state: states[0] },
+            { udid: BOOTED, name: "Twin phone", state: states[1] },
+          ],
+        },
+      }),
+    });
+    restores.push(() => shims.restore());
+  }
+
+  test("disable picks the booted simulator when two share the name", async () => {
+    twinSimulators();
+    const stop = stub(spyOn(launchManager, "stopCapabilityFeed").mockResolvedValue(true));
+    expect(await runMic(["disable", "-d", "twin phone"], true)).toBe(0);
+    expect(stop.mock.calls).toEqual([[BOOTED, micCapability]]);
+    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({ udid: BOOTED });
+  });
+
+  test("switch and play target the booted simulator", async () => {
+    twinSimulators();
+    const send = helperRunning({ ok: true, source: "silence" });
+    expect(await runMic(["switch", "silence", "-d", "Twin phone"], true)).toBe(0);
+    expect(await runMic(["play", "-d", "Twin phone"], true)).toBe(0);
+    expect(send.mock.calls.map(([udid]) => udid)).toEqual([BOOTED, BOOTED]);
+  });
+
+  test("disable still works by name on a simulator that is shut down", async () => {
+    const shims = installShims({
+      xcrun: simctlListShim({
+        devices: {
+          "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+            { udid: SHUT_DOWN, name: "Off phone", state: "Shutdown" },
+          ],
+        },
+      }),
+    });
+    restores.push(() => shims.restore());
+    const stop = stub(spyOn(launchManager, "stopCapabilityFeed").mockResolvedValue(false));
+    expect(await runMic(["disable", "-d", "Off phone"], true)).toBe(0);
+    expect(stop.mock.calls).toEqual([[SHUT_DOWN, micCapability]]);
+  });
+
+  test("refuses a name that two shut-down simulators share", async () => {
+    twinSimulators(["Shutdown", "Shutdown"]);
+    const stop = stub(spyOn(launchManager, "stopCapabilityFeed").mockResolvedValue(true));
+    expect(await runMic(["disable", "-d", "Twin phone"], true)).toBe(1);
+    expect(stop).not.toHaveBeenCalled();
+    expect(stderr.join("\n")).toContain("specify a simulator UDID");
   });
 });
 

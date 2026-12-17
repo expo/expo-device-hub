@@ -108,6 +108,24 @@ export async function resolveDeviceAsync(
   return matches[0]!.udid.toUpperCase();
 }
 
+/**
+ * The `-d <udid|name>` lookup of a CLI command that works on one simulator. A UDID is used as it
+ * is, so a command such as `disable` still reaches a simulator that is shut down. A name picks
+ * the booted simulator when several have that name, and a shut-down one only when it is the only
+ * match. A simulator with the name "Booted" comes before the alias. Exits on no match, and on a
+ * name that several booted (or several shut-down) simulators share.
+ */
+// @ref LLP 0026#ios-cli-host-actions-and-status — rule 8: a CLI name lookup prefers the booted simulator
+export async function resolveCliDeviceAsync(nameOrUDID: string): Promise<string> {
+  try {
+    return await resolveDeviceAsync(nameOrUDID, { preferLiteralBootedName: true });
+  } catch (error) {
+    const detail = error instanceof DeviceResolutionError ? error.message : String(error);
+    console.error(`Could not resolve device: ${nameOrUDID}. ${detail}`);
+    process.exit(1);
+  }
+}
+
 // Match simctl output, not the command echoed in every execution error.
 export function isAlreadyShutDown(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);

@@ -1,7 +1,7 @@
 import { statSync } from "fs";
 import { resolve } from "path";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
-import { findBootedDevice, resolveDevice } from "./device";
+import { findBootedDevice, resolveCliDeviceAsync } from "./device";
 import { stopCapabilityFeed } from "./capabilities/runtime/manager";
 import {
   isMicHelperAlive,
@@ -134,13 +134,14 @@ export async function mic(args: string[], globalQuiet = false) {
     filtered.push(a);
   }
 
-  const targetDevice = () => (deviceArg ? resolveDevice(deviceArg) : findBootedDevice());
+  const targetDevice = async () =>
+    deviceArg ? await resolveCliDeviceAsync(deviceArg) : findBootedDevice();
 
   if (filtered[0] === "disable") {
     if (filtered.length > 1 || fileFlag || stream || loop || forceBuild) {
       fail("Usage: serve-sim mic disable [-d udid] [--quiet]");
     }
-    const udid = targetDevice() ?? fail("No booted simulator.");
+    const udid = (await targetDevice()) ?? fail("No booted simulator.");
     let kept: boolean;
     try {
       kept = await stopCapabilityFeed(udid, micCapability);
@@ -178,7 +179,7 @@ export async function mic(args: string[], globalQuiet = false) {
       if (arg !== undefined) fail(`Mic source '${wanted}' does not take an argument.`);
       if (loop) fail("--loop requires the file source.");
     }
-    const udid = targetDevice() ?? fail("No booted simulator.");
+    const udid = (await targetDevice()) ?? fail("No booted simulator.");
     if (!isMicHelperAlive(udid)) {
       fail("mic helper not running for this device — run `serve-sim mic enable` first.");
     }
@@ -207,7 +208,7 @@ export async function mic(args: string[], globalQuiet = false) {
     if (filtered.length > 1 || fileFlag || stream || loop || forceBuild) {
       fail("Usage: serve-sim mic play [-d udid] [--quiet]");
     }
-    const udid = targetDevice() ?? fail("No booted simulator.");
+    const udid = (await targetDevice()) ?? fail("No booted simulator.");
     if (!isMicHelperAlive(udid)) {
       fail("mic helper not running for this device — run `serve-sim mic enable` first.");
     }
@@ -232,7 +233,7 @@ export async function mic(args: string[], globalQuiet = false) {
     if (filtered.length > 1 || fileFlag || stream || loop || forceBuild) {
       fail("Usage: serve-sim mic status [-d udid]");
     }
-    const udid = targetDevice();
+    const udid = await targetDevice();
     if (!udid) {
       console.log(JSON.stringify({ alive: false, error: "no booted simulator" }));
       return;
@@ -267,7 +268,8 @@ export async function mic(args: string[], globalQuiet = false) {
     fail(errorMessage(error));
   }
 
-  const udid = targetDevice() ?? fail("No booted simulator. Boot one or pass -d <udid|name>.");
+  const udid =
+    (await targetDevice()) ?? fail("No booted simulator. Boot one or pass -d <udid|name>.");
 
   const source: ResolvedMicSource = filePath
     ? { kind: "file", arg: filePath, loop }

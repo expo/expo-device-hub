@@ -1,7 +1,7 @@
 import { execFileSync } from "child_process";
 import { existsSync } from "fs";
 import { resolve } from "path";
-import { findBootedDevice, resolveDevice } from "./device";
+import { findBootedDevice, resolveCliDeviceAsync } from "./device";
 import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime/manager";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { ensureStateDir } from "./state-paths";
@@ -149,7 +149,7 @@ Examples:
   }
 
   if (stopWebcam || filtered[0] === "disable") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
+    const udid = deviceArg ? await resolveCliDeviceAsync(deviceArg) : findBootedDevice();
     if (!udid) {
       console.error("No booted simulator.");
       process.exit(1);
@@ -164,7 +164,7 @@ Examples:
   // `serve-sim camera mirror <auto|on|off> [-d udid]`
   // Hot-swap the preview-layer mirror mode without touching the app.
   if (filtered[0] === "mirror") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
+    const udid = deviceArg ? await resolveCliDeviceAsync(deviceArg) : findBootedDevice();
     if (!udid) {
       console.error("No booted simulator.");
       process.exit(1);
@@ -198,7 +198,7 @@ Examples:
   // `serve-sim camera switch <source> [arg] [-d udid]`
   // Hot-swap the helper's source without touching the simulator app.
   if (filtered[0] === "switch") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
+    const udid = deviceArg ? await resolveCliDeviceAsync(deviceArg) : findBootedDevice();
     if (!udid) {
       console.error("No booted simulator.");
       process.exit(1);
@@ -273,7 +273,7 @@ Examples:
   // `serve-sim camera status [-d udid]` — JSON probe for scripts and humans.
   // The preview UI reads the same shared implementation through middleware.
   if (filtered[0] === "status") {
-    const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
+    const udid = deviceArg ? await resolveCliDeviceAsync(deviceArg) : findBootedDevice();
     if (!udid) {
       console.log(JSON.stringify({ alive: false, error: "no booted simulator" }));
       return;
@@ -319,7 +319,7 @@ Examples:
     process.exit(1);
   }
 
-  const udid = deviceArg ? resolveDevice(deviceArg) : findBootedDevice();
+  const udid = deviceArg ? await resolveCliDeviceAsync(deviceArg) : findBootedDevice();
   if (!udid) {
     console.error("No booted simulator. Boot one or pass -d <udid|name>.");
     process.exit(1);

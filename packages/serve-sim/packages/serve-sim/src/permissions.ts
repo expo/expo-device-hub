@@ -6,7 +6,7 @@ import { dirnameOf } from "./runtime";
 import { sleepSync } from "./process-utils";
 
 const __dirname = dirnameOf(import.meta.url);
-import { findBootedDevice, resolveDevice } from "./device";
+import { findBootedDevice, resolveCliDeviceAsync } from "./device";
 
 // ─── Permission catalogue ───
 
@@ -386,7 +386,7 @@ export async function permissions(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const udid = parsed.device ? resolveDevice(parsed.device) : findBootedDevice();
+  const udid = parsed.device ? await resolveCliDeviceAsync(parsed.device) : findBootedDevice();
   if (!udid) {
     console.error("No booted simulator. Boot one or pass -d <udid|name>.");
     process.exit(1);

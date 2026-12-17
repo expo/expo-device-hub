@@ -2,7 +2,7 @@ import { execFile } from "child_process";
 import { randomUUID } from "crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
-import { findBootedDevice, resolveDevice } from "./device";
+import { findBootedDevice, resolveCliDeviceAsync } from "./device";
 import { debugUi } from "./debug";
 import { setHardwareKeyboard } from "./native";
 import { dirnameOf } from "./runtime";
@@ -495,7 +495,7 @@ export async function uiSettings(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const udid = parsed.device ? resolveDevice(parsed.device) : findBootedDevice();
+  const udid = parsed.device ? await resolveCliDeviceAsync(parsed.device) : findBootedDevice();
   if (!udid) {
     console.error("No booted simulator found. Boot one or pass -d <udid>.");
     process.exit(1);
