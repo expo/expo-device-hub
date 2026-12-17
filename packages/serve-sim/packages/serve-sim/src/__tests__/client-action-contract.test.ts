@@ -46,6 +46,15 @@ const CALLS: Array<[string, string, Record<string, unknown> | undefined]> = [
   ["camera-tool", "camera.mirror", { udid: UDID, value: "on" }],
   ["camera-tool", "camera.stopWebcam", { udid: UDID }],
 
+  // mic-tool.tsx — the schemas are strict: only a file takes a target and a loop value
+  ["mic-tool", "mic.enable", { source: "file", target: STAGED, loop: true, udid: UDID }],
+  ["mic-tool", "mic.enable", { source: "stream", udid: UDID }],
+  ["mic-tool", "mic.switch", { source: "file", target: STAGED, loop: false, udid: UDID }],
+  ["mic-tool", "mic.switch", { source: "stream", udid: UDID }],
+  ["mic-tool", "mic.switch", { source: "silence", udid: UDID }],
+  ["mic-tool", "mic.play", { udid: UDID }],
+  ["mic-tool", "mic.disable", { udid: UDID }],
+
   // location-emulation-tool.tsx — negative coordinates are the one value that starts with "-"
   ["location-tool", "location.set", { udid: UDID, lat: 37.3349, lng: -122.009 }],
   ["location-tool", "location.set", { udid: UDID, lat: -33.8688, lng: 151.2093 }],

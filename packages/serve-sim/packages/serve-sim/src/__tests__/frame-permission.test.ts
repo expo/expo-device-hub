@@ -4,6 +4,7 @@ import {
   requestFramePermission,
   shouldAskFrameForCamera,
   shouldAskFrameForClipboardRead,
+  shouldAskFrameForMicrophone,
   takeFramePermissionGrant,
 } from "../client/utils/frame-permission";
 
@@ -99,6 +100,15 @@ describe("framePolicyBlocks", () => {
       expect(framePolicyBlocks("camera")).toBe(false);
     });
   });
+
+  test("checks the microphone separately from the camera", () => {
+    withFrame("permissionsPolicy", ["camera"], (frame) => {
+      expect(framePolicyBlocks("microphone")).toBe(true);
+      expect(framePolicyBlocks("camera")).toBe(false);
+      frame.allow(["camera", "microphone"]);
+      expect(framePolicyBlocks("microphone")).toBe(false);
+    });
+  });
 });
 
 describe("shouldAskFrameForClipboardRead", () => {
@@ -174,6 +184,34 @@ describe("shouldAskFrameForCamera", () => {
   });
 });
 
+describe("shouldAskFrameForMicrophone", () => {
+  test("asks after a refusal when the embedding page did not grant the microphone", () => {
+    withFrame("permissionsPolicy", ["camera"], () => {
+      expect(shouldAskFrameForMicrophone()).toBe(true);
+    });
+  });
+
+  test("asks after a refusal when a frame has no policy API", () => {
+    withFrame(null, [], () => {
+      expect(shouldAskFrameForMicrophone()).toBe(true);
+    });
+  });
+
+  test("does not ask when the frame policy allows the microphone", () => {
+    withFrame("featurePolicy", ["microphone"], () => {
+      expect(shouldAskFrameForMicrophone()).toBe(false);
+    });
+  });
+
+  test("does not ask when the page is not framed", () => {
+    const self: { parent?: unknown } = {};
+    self.parent = self;
+    withGlobals({ window: self, document: {} }, () => {
+      expect(shouldAskFrameForMicrophone()).toBe(false);
+    });
+  });
+});
+
 describe("frame permission requests", () => {
   test("asks the embedding page each time, so a closed prompt can come back", () => {
     withFrame("permissionsPolicy", [], (frame) => {
@@ -198,6 +236,25 @@ describe("frame permission requests", () => {
       expect(takeFramePermissionGrant("camera")).toBeNull();
       expect(takeFramePermissionGrant("clipboard-read")).toBe("allowed");
       expect(takeFramePermissionGrant("clipboard-read")).toBeNull();
+    });
+  });
+
+  test("asks for the microphone by its policy name and reports its grant once", () => {
+    withFrame("permissionsPolicy", ["camera"], (frame) => {
+      requestFramePermission("microphone");
+      expect(frame.posted).toEqual([
+        {
+          message: { type: "serve-sim:permission-request", permission: "microphone" },
+          targetOrigin: "*",
+        },
+      ]);
+      // A camera grant is not a microphone grant.
+      expect(takeFramePermissionGrant("microphone")).toBeNull();
+      expect(takeFramePermissionGrant("camera")).toBeNull();
+
+      frame.allow(["camera", "microphone"]);
+      expect(takeFramePermissionGrant("microphone")).toBe("allowed");
+      expect(takeFramePermissionGrant("microphone")).toBeNull();
     });
   });
 

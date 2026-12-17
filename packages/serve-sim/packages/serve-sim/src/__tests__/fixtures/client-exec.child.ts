@@ -58,6 +58,8 @@ let sendCameraFrame: typeof import("../../socket/client-control").sendCameraFram
 let stopCameraFrames: typeof import("../../socket/client-control").stopCameraFrames;
 let onCameraStopped: typeof import("../../socket/client-control").onCameraStopped;
 let onExecDisconnect: typeof import("../../socket/client-control").onExecDisconnect;
+let onMicStopped: typeof import("../../socket/client-control").onMicStopped;
+let resetExecSocket: typeof import("../../socket/client-control").resetExecSocket;
 let runHostAction: typeof import("../../socket/client-control").runHostAction;
 let fetchCapturedBody: typeof import("../../client/hooks/use-capture-stream").fetchCapturedBody;
 let offeredProtocols: string[] = [];
@@ -79,8 +81,15 @@ beforeAll(async () => {
       pathname: "/",
     },
   };
-  ({ runHostAction, sendCameraFrame, stopCameraFrames, onExecDisconnect, onCameraStopped } =
-    await import("../../socket/client-control"));
+  ({
+    runHostAction,
+    sendCameraFrame,
+    stopCameraFrames,
+    onExecDisconnect,
+    onCameraStopped,
+    onMicStopped,
+    resetExecSocket,
+  } = await import("../../socket/client-control"));
   ({ fetchCapturedBody } = await import("../../client/hooks/use-capture-stream"));
 });
 
@@ -139,6 +148,55 @@ describe("client runHostAction", () => {
       stdout: "",
     });
     expect(result).toEqual({ stdout: "", stderr: "", exitCode: 1 });
+  });
+
+  // The Microphone tool checks its operation in this hook, after the wait for the socket.
+  it("runs beforeSend just before the frame goes out, and sends nothing when it throws", async () => {
+    const baseline = sentFrames.length;
+    const refused = runHostAction(
+      "mic.enable",
+      { udid: "U", source: "stream" },
+      {
+        beforeSend: () => {
+          throw new Error("operation ended");
+        },
+      },
+    );
+    await expect(refused).rejects.toThrow("operation ended");
+    expect(sentFrames.length).toBe(baseline);
+
+    let framesAtHook = -1;
+    await request(
+      () =>
+        runHostAction(
+          "appearance.get",
+          { udid: "U" },
+          {
+            beforeSend: () => {
+              framesAtHook = sentFrames.length;
+            },
+          },
+        ),
+      { exitCode: 0 },
+    );
+    expect(framesAtHook).toBe(baseline);
+    expect(sentFrames.length).toBe(baseline + 1);
+
+    // A signal that ended before the send: no hook, no frame.
+    let hooked = false;
+    const aborted = runHostAction(
+      "mic.enable",
+      { udid: "U", source: "stream" },
+      {
+        signal: AbortSignal.abort(new DOMException("The operation timed out.", "TimeoutError")),
+        beforeSend: () => {
+          hooked = true;
+        },
+      },
+    );
+    await expect(aborted).rejects.toThrow("timed out");
+    expect(hooked).toBe(false);
+    expect(sentFrames.length).toBe(baseline + 1);
   });
 
   it("sends the action and params the caller asked for", async () => {
@@ -250,6 +308,67 @@ describe("client runHostAction", () => {
     socket.reply({ cameraStopped: "DEVICE-A" });
     expect(stopped).toBe(1);
   });
+
+  // A connection that is open on the side of the page only reports no close, so the reset must
+  // not wait for one.
+  // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a command with no reply ends the socket
+  it("ends the socket at a reset with no close event, and opens a new one for the next request", async () => {
+    const baseline = sentFrames.length;
+    const call = runHostAction("mic.enable", { udid: "U", source: "stream" });
+    while (sentFrames.length <= baseline) await new Promise((r) => setTimeout(r, 2));
+    const lostId = sentFrames.at(-1)!.id;
+    const old = socket;
+    let closes = 0;
+    old.close = () => {
+      closes++;
+    };
+    let disconnected = 0;
+    const offDisconnect = onExecDisconnect(() => {
+      disconnected++;
+    });
+    let micStopped = 0;
+    const offStopped = onMicStopped("AABBCCDD-2222-3333-4444-555555555555", () => {
+      micStopped++;
+    });
+
+    resetExecSocket();
+    expect(closes).toBe(1);
+    expect(disconnected).toBe(1);
+    expect(sendCameraFrame("DEVICE-A", new Uint8Array([7]))).toBe("disconnected");
+    const outcome = await Promise.race([
+      call.then(
+        () => "resolved",
+        (e: Error) => e.message,
+      ),
+      new Promise<string>((r) => setTimeout(() => r("still pending"), 500)),
+    ]);
+    expect(outcome).toContain("control socket closed");
+
+    // A second reset, and a late close event of the old socket, do nothing more.
+    resetExecSocket();
+    old.onclose?.();
+    expect(closes).toBe(1);
+    expect(disconnected).toBe(1);
+
+    const result = await request(() => runHostAction("mic.disable", { udid: "U" }), {
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(socket).not.toBe(old);
+    // The old socket is no source of events for the page now.
+    old.reply({ id: lostId, stdout: "late", exitCode: 0 });
+    old.reply({ micStopped: "AABBCCDD-2222-3333-4444-555555555555" });
+    expect(micStopped).toBe(0);
+    old.onclose?.();
+    expect(disconnected).toBe(1);
+    expect(sendCameraFrame("AABBCCDD-2222-3333-4444-555555555555", new Uint8Array([7]))).toBe(
+      "sent",
+    );
+    offDisconnect();
+    offStopped();
+  }, 5_000);
 
   // Left last: closing the socket tears down the module's cached connection.
   it("rejects an in-flight request when the socket drops", async () => {
