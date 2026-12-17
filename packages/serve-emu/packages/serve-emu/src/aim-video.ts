@@ -13,12 +13,20 @@ import {
   type ScrcpySession,
   type StartOpts,
 } from "./scrcpy.ts";
+import { procExitDetail } from "./session-status.ts";
 
 export type AimVideoSession = Omit<ScrcpyControlSession, "transport"> &
   Pick<ScrcpySession, "meta" | "readFrame"> & {
     transport: "aim";
     controls: ControlInputQueue;
+    startupSignal: AbortSignal;
+    stopStartupWatch(): void;
   };
+
+export type AimVideoDependencies = {
+  getDeviceSize?: typeof getDeviceSize;
+  startScrcpyControl?: typeof startScrcpyControl;
+};
 
 // @ref LLP 0008#aim-compositor-video — the subscription selects capture settings before v4 video
 export async function subscribeAimVideo(socketPath: string, options: StartOpts) {
@@ -64,14 +72,67 @@ export async function subscribeAimVideo(socketPath: string, options: StartOpts) 
   }
 }
 
+// @ref LLP 0008#aim-compositor-video — the compositor can outlive the input transport
+function watchAimStartup(control: ScrcpyControlSession) {
+  const { proc, controlSocket } = control;
+  const failed = new AbortController();
+  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    const { reason } = procExitDetail(code, signal, control.stderrTail?.());
+    failed.abort(new Error(reason));
+  };
+  const onError = (cause: Error) =>
+    failed.abort(new Error(`scrcpy control socket error: ${cause.message}`, { cause }));
+  const onClose = () => failed.abort(new Error("scrcpy control socket closed"));
+
+  proc.on("exit", onExit);
+  controlSocket.on("error", onError);
+  controlSocket.on("end", onClose);
+  controlSocket.on("close", onClose);
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    onExit(proc.exitCode, proc.signalCode);
+  } else if (controlSocket.errored instanceof Error) {
+    onError(controlSocket.errored);
+  } else if (controlSocket.destroyed || controlSocket.readableEnded || !controlSocket.writable) {
+    onClose();
+  }
+  return {
+    signal: failed.signal,
+    stop() {
+      proc.off("exit", onExit);
+      controlSocket.off("error", onError);
+      controlSocket.off("end", onClose);
+      controlSocket.off("close", onClose);
+    },
+  };
+}
+
 export async function openAimVideo(
   options: StartOpts,
   socketPath: string,
+  dependencies: AimVideoDependencies = {},
 ): Promise<AimVideoSession> {
-  const panel = await getDeviceSize(options.serial);
-  const control = await startScrcpyControl(options);
+  const panel = await (dependencies.getDeviceSize ?? getDeviceSize)(options.serial);
+  const control = await (dependencies.startScrcpyControl ?? startScrcpyControl)(options);
+  const watcher = watchAimStartup(control);
+  const startupSignal = options.signal
+    ? AbortSignal.any([options.signal, watcher.signal])
+    : watcher.signal;
+  const closeControl = async () => {
+    try {
+      await control.close();
+    } finally {
+      watcher.stop();
+    }
+  };
+  let subscription: Awaited<ReturnType<typeof subscribeAimVideo>> | undefined;
   try {
-    const video = await subscribeAimVideo(socketPath, options);
+    startupSignal.throwIfAborted();
+    subscription = await subscribeAimVideo(socketPath, {
+      ...options,
+      signal: startupSignal,
+    });
+    startupSignal.throwIfAborted();
+    const video = subscription;
     const controls = createScrcpyDisplayControls(control, {
       panelSize: () => panel,
       frameRotation: () => 0,
@@ -85,15 +146,29 @@ export async function openAimVideo(
       transport: "aim",
       meta: video.meta,
       controls,
+      startupSignal,
+      stopStartupWatch: watcher.stop,
       readFrame: video.readFrame,
       close() {
         controls.close(new Error("AIM video session closed"));
         video.close();
-        return control.close();
+        return closeControl();
       },
     };
   } catch (error) {
-    await control.close();
-    throw error;
+    // The video reader wraps cancellation as a socket error. Keep the control
+    // failure that triggered it, before closing control can emit another event.
+    const cause =
+      startupSignal.aborted && startupSignal.reason === watcher.signal.reason
+        ? watcher.signal.reason
+        : error;
+    subscription?.close();
+    try {
+      await closeControl();
+    } catch (cleanupError) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      throw new AggregateError([cause, cleanupError], message, { cause });
+    }
+    throw cause;
   }
 }

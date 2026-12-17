@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,7 @@ async function setup() {
   const producer = await startAimProducer(socketPath, encodeAimVideoPackets());
   cleanups.push(() => producer.close());
   const created: AppOptions[] = [];
+  const control = new EventEmitter();
   let time = 0n;
   const router = createRouter(
     {
@@ -44,7 +46,7 @@ async function setup() {
         created.push(options);
         return createApp(options, {
           readOrientation: readNoOrientation,
-          startSession: startAimSessionWithoutDevice,
+          startSession: (options) => startAimSessionWithoutDevice(options, control),
         });
       },
     },
@@ -52,6 +54,7 @@ async function setup() {
   cleanups.push(() => router.stopAll());
   return {
     root,
+    control,
     producer,
     created,
     router,
@@ -66,6 +69,15 @@ async function setup() {
       time += us;
     },
   };
+}
+
+async function waitForFrames(recorder: NonNullable<AppOptions["screenRecording"]>, frames: number) {
+  for (let tries = 0; tries < 200; tries++) {
+    const status = recorder.snapshot();
+    if (status.status === "recording" && status.frames === frames) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(recorder.snapshot()).toMatchObject({ status: "recording", frames });
 }
 
 const probe = (entries: string, file: string) =>
@@ -89,12 +101,7 @@ describe.skipIf(process.platform === "win32" || !Bun.which("ffmpeg") || !Bun.whi
       const recorder = created[0]!.screenRecording!;
       expect(recorder.independent).toBe(false);
       // The producer sent two seconds of video and then nothing, as for a screen that stays the same.
-      for (let tries = 0; tries < 200; tries++) {
-        const status = recorder.snapshot();
-        if (status.status === "recording" && status.frames === 20) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      expect(recorder.snapshot()).toMatchObject({ status: "recording", frames: 20 });
+      await waitForFrames(recorder, 20);
 
       advance(6_000_000n);
       const result = await router.finishScreenRecording();
@@ -123,6 +130,27 @@ describe.skipIf(process.platform === "win32" || !Bun.which("ffmpeg") || !Bun.whi
           .split("\n")
           .filter((line) => /^0,/.test(line)),
       ).toHaveLength(20);
+    });
+
+    test("a clean control EOF after startup keeps recording moving video without a viewer", async () => {
+      const { root, control, producer, created, router, recording, advance } = await setup();
+      await router.startScreenRecording(recording(AIM_SERIAL));
+      const recorder = created[0]!.screenRecording!;
+      await waitForFrames(recorder, 20);
+      advance(2_000_000n);
+
+      control.emit("end");
+      control.emit("close", false);
+      producer.send(encodeAimVideoPackets({ firstPtsUs: 86_402_000_000n }));
+      await waitForFrames(recorder, 40);
+      advance(2_000_000n);
+      await router.finishScreenRecording();
+
+      expect(producer.subscriptions).toHaveLength(1);
+      const mp4 = join(root, "session", "recording.mp4");
+      const times = probe("packet=pts_time", mp4).split("\n").map(Number);
+      expect(times).toHaveLength(40);
+      expect(times[39]).toBeCloseTo(3.9, 3);
     });
 
     test("never takes the AIM socket for another serial", async () => {

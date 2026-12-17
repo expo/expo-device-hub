@@ -1,5 +1,5 @@
 import type { DisplayRotation } from "./adb.ts";
-import { openAimVideo, type AimVideoSession } from "./aim-video.ts";
+import { openAimVideo, type AimVideoDependencies, type AimVideoSession } from "./aim-video.ts";
 import { ControlInputQueue } from "./control-input-queue.ts";
 import { isEmulatorSerial } from "./device-capabilities.ts";
 import type { GrpcRecordingOutput } from "./grpc-recording-encoder.ts";
@@ -106,7 +106,7 @@ export type StartEmuSessionOptions = StartOpts & {
 
 export async function startEmuSession(
   options: StartEmuSessionOptions,
-  dependencies: { waitForBoot?: typeof waitForDeviceBoot } = {},
+  dependencies: { waitForBoot?: typeof waitForDeviceBoot; aim?: AimVideoDependencies } = {},
 ): Promise<EmuSession> {
   const waitForBoot = dependencies.waitForBoot ?? waitForDeviceBoot;
   // @ref LLP 0031#integration — only the middleware passes the socket; it closes a session before its replacement
@@ -131,8 +131,7 @@ export async function startEmuSession(
     }
     await waitForBoot({ serial: options.serial, signal: options.signal });
     return prepareDecodableScrcpySession(
-      await openAimVideo(options, options.aimVideo.socketPath),
-      options.signal,
+      await openAimVideo(options, options.aimVideo.socketPath, dependencies.aim),
     );
   }
   if (options.mode !== "scrcpy") {
@@ -159,7 +158,9 @@ export async function prepareDecodableScrcpySession(
   const gate = new H264StartupGate();
   const buffered: VideoPacket[] = [];
   let bufferedBytes = 0;
-  const readiness = gate.wait(signal, timeoutMs);
+  const readinessSignal =
+    raw.transport === "aim" ? AbortSignal.any([raw.startupSignal, signal]) : signal;
+  const readiness = gate.wait(readinessSignal, timeoutMs);
 
   try {
     while (!gate.ready) {
@@ -180,6 +181,8 @@ export async function prepareDecodableScrcpySession(
       if (packet.type === "frame") gate.observe(packet);
     }
     await readiness;
+    // Control can fail after the gate settles but before the live listeners take over.
+    if (raw.transport === "aim") readinessSignal.throwIfAborted();
     return adaptScrcpySession(raw, undefined, buffered);
   } catch (error) {
     const cause = error instanceof Error ? error : new Error(String(error));
@@ -227,6 +230,9 @@ export function adaptScrcpySession(
   };
   raw.proc.on("exit", onExit);
   raw.controlSocket.on("error", onControlError);
+  // A clean disconnect blocks startup. Once live, the compositor can keep
+  // supplying a recording without a viewer to restart it.
+  if (raw.transport === "aim") raw.stopStartupWatch();
 
   return {
     mode: raw.transport,
@@ -249,7 +255,9 @@ export function adaptScrcpySession(
       closed = true;
       raw.proc.off("exit", onExit);
       raw.controlSocket.off("error", onControlError);
-      controls.close(new Error("stream session closed"));
+      if (raw.transport !== "aim" || controls !== raw.controls) {
+        controls.close(new Error("stream session closed"));
+      }
       buffered.length = 0;
       listeners.clear();
       closeTask = Promise.resolve(raw.close());
