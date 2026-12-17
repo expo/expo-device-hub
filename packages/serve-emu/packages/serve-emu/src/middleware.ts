@@ -3673,9 +3673,16 @@ export function createRouter(
       const operationId = micInjectors.beginOperation();
       const requestedDevice = url.searchParams.get("device")?.trim() || null;
       let serial: string;
-      if (req.method === "DELETE" && url.pathname === "/api/microphone/audio" && requestedDevice) {
-        // Allow explicitly targeted stops to clear the source and notify a live socket even
-        // during an ADB disconnect while the underlying emulator process and gRPC call stay alive.
+      if (
+        req.method === "DELETE" &&
+        url.pathname === "/api/microphone/audio" &&
+        requestedDevice &&
+        micInjectors.has(requestedDevice)
+      ) {
+        // Allow explicitly targeted stops for an existing injector to clear the source and notify
+        // a live socket even during an ADB disconnect while the underlying emulator process and
+        // gRPC call stay alive. Untracked serials still go through `resolveSerial` so arbitrary
+        // `?device=` values cannot create unbounded operation bookkeeping entries.
         serial = requestedDevice;
       } else {
         try {

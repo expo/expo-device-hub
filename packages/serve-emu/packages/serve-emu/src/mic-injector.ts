@@ -1215,6 +1215,11 @@ export class MicInjectors {
     return injector;
   }
 
+  /** True when `serial` currently has an active injector. */
+  has(serial: string): boolean {
+    return this.#injectors.has(serial);
+  }
+
   /** The status of a serial's injector, without creating one. */
   status(serial: string): MicInjectorStatus {
     return (

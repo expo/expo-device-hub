@@ -1211,6 +1211,16 @@ describe("router.attachMicrophoneWebSocket", () => {
     expect(ended).toBe(0);
     expect(live.closed).toBeNull();
 
+    // Unknown/offline serials without an existing injector are still rejected without recording
+    // per-serial operation bookkeeping.
+    const unknownDel = await router.handleRequest(
+      new Request("http://router.test/api/microphone/audio?device=emulator-9999", {
+        method: "DELETE",
+      }),
+    );
+    expect(unknownDel!.status).toBe(503);
+    expect(injectors.isOperationCurrent("emulator-9999", 0)).toBe(true);
+
     // Explicit DELETE clears the source and closes the live socket while keeping injectAudio open.
     const cleared = await router.handleRequest(
       new Request(`http://router.test/api/microphone/audio?device=${SERIAL}`, {
