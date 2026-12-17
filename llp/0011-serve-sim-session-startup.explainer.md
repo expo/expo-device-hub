@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-12-17 (await capability teardown and reject preview work during shutdown); 2026-12-16 (the preview shutdown leaves the clipboard release to the session release; the loader release empties the config before its `launchctl` spawns); 2026-12-14 (the microphone image in the boot insert); 2026-12-10 (orphan egress warmup); 2026-11-10 (direct capability-module imports and host launch boundary)
+**Revised:** 2026-12-17 (await capability teardown and reject preview work during shutdown; a config that cannot be emptied does not skip the `launchctl` spawns); 2026-12-16 (the preview shutdown leaves the clipboard release to the session release; the loader release empties the config before its `launchctl` spawns); 2026-12-14 (the microphone image in the boot insert); 2026-12-10 (orphan egress warmup); 2026-11-10 (direct capability-module imports and host launch boundary)
 **Related:** [LLP 0007](0007-serve-sim-capability-loader.explainer.md), [LLP 0005](0005-serve-sim-network-capture.explainer.md)
 
 ## Scope
@@ -359,7 +359,11 @@ and `withdrawCapabilityConfig`; `src/__tests__/capability-loader-cleanup.test.ts
 reads only the lines of the config in
 `Sources/ServeSimCapabilityLoader/serve-sim-capability-loader.c`]. A resident egress
 enrollment keeps its config and its insert, as before
-([LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)).
+([LLP 0007.000](0007.000-runtime-egress-guard.explainer.md)). If the empty config cannot be
+written, the release logs the error and still runs the `launchctl` spawns, so a full disk or
+a blocked state directory does not keep the loader inserted [observed:
+`withdrawCapabilityConfig` in `src/capabilities/runtime/manager.ts`; the test "a capability
+config that cannot be emptied still gets the launchctl cleanup"].
 
 A signal that arrives after the preview server starts to listen, but before the preview
 installs its own shutdown, goes to the early signal handler of the CLI. That handler does not

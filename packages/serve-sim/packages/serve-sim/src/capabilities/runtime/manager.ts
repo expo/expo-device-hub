@@ -586,7 +586,15 @@ function retainResidentEnrollment(udid: string): boolean {
 
 // @ref LLP 0011#failure-and-teardown — withdraw the config first, so a failed launchctl cleanup leaves the loader nothing to load
 function withdrawCapabilityConfig(udid: string): void {
-  if (existsSync(capabilityConfigPath(udid))) commitCapabilityConfig(udid, "");
+  try {
+    if (existsSync(capabilityConfigPath(udid))) commitCapabilityConfig(udid, "");
+  } catch (error) {
+    // The launchctl cleanup still runs: it removes the loader whether or not the config is empty.
+    console.error(
+      `Could not empty the capability config of ${udid} before removing the loader ` +
+        `(${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
 }
 
 export function removeCapabilityLoaderSync(udid: string): void {

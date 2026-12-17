@@ -1,13 +1,17 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "child_process";
-import { existsSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import {
   capabilityConfigPath,
   commitCapabilityConfig,
   formatCapabilityConfig,
 } from "../capabilities/runtime/config";
-import { removeCapabilityLoader } from "../capabilities/runtime/manager";
+import {
+  removeCapabilityLoader,
+  removeCapabilityLoaderSync,
+} from "../capabilities/runtime/manager";
 import { readLaunchState, writeLaunchState } from "../capabilities/runtime/state";
 import type { RecordedCapability } from "../capabilities/runtime/state";
 import { installShims, useTempStateDir, withShimsAsync } from "./helpers";
@@ -103,5 +107,50 @@ exit 1
     expect(config).not.toContain(clipboard.dylib);
   } finally {
     state.restore();
+  }
+});
+
+test("a capability config that cannot be emptied still gets the launchctl cleanup", async () => {
+  const state = useTempStateDir();
+  const udid = "TEST-DEVICE";
+  const logDir = mkdtempSync(join(tmpdir(), "loader-cleanup-log-"));
+  const log = join(logDir, "commands");
+  const previousLog = process.env.LOADER_TEST_LOG;
+  process.env.LOADER_TEST_LOG = log;
+  const config = capabilityConfigPath(udid);
+  // commitCapabilityConfig writes this temp file, then renames it over the config.
+  const blockedTemp = `${config}.${process.pid}.tmp`;
+  try {
+    commitCapabilityConfig(udid, "startup allApps /example/libServeSimClipboard.dylib\n");
+    // A folder at the temp path makes the write of the empty config fail.
+    mkdirSync(blockedTemp);
+    await withShimsAsync(
+      {
+        xcrun: `#!/bin/sh
+echo "$*" >> "$LOADER_TEST_LOG"
+if [ "$5" = "getenv" ]; then echo '/example/libServeSimCapabilityLoader.dylib'; fi
+`,
+      },
+      async () => {
+        await removeCapabilityLoader(udid);
+        // Put the config back for the sync release; the temp path stays blocked.
+        writeFileSync(config, "startup allApps /example/libServeSimClipboard.dylib\n");
+        removeCapabilityLoaderSync(udid);
+      },
+    );
+    const commands = readFileSync(log, "utf8").trim().split("\n");
+    // Both the async and the sync release still clear the loader from launchd.
+    expect(
+      commands.filter((line) => line.endsWith("launchctl unsetenv SERVE_SIM_CAPABILITIES_CONFIG")),
+    ).toHaveLength(2);
+    expect(
+      commands.filter((line) => line.endsWith("launchctl unsetenv DYLD_INSERT_LIBRARIES")),
+    ).toHaveLength(2);
+  } finally {
+    rmSync(blockedTemp, { recursive: true, force: true });
+    if (previousLog === undefined) delete process.env.LOADER_TEST_LOG;
+    else process.env.LOADER_TEST_LOG = previousLog;
+    state.restore();
+    rmSync(logDir, { recursive: true, force: true });
   }
 });
