@@ -92,7 +92,7 @@ import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./capabilities/clipboard";
 import { camera } from "./camera-command";
 import { cameraCapability, stopCameraHelperDuringShutdown } from "./capabilities/camera";
-import { micCapability, stopMicHelperDuringShutdown } from "./mic-runtime";
+import { micCapability, stopMicHelperDuringShutdown } from "./capabilities/mic";
 import { permissions } from "./permissions";
 import { uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
@@ -1294,6 +1294,8 @@ async function serve(
     networkCapture?: boolean;
     networkCaptureProxy?: string;
     clipboard?: boolean | "unmanaged";
+    /** Set for a session, so a device that the grid starts gets the default `mic` again. */
+    startupCapabilities?: { enable: string[]; disable: string[] };
   } = {},
 ) {
   const quiet = !!options.quiet;
@@ -1464,6 +1466,7 @@ async function serve(
         networkCapture: !!options.networkCapture,
         networkCaptureProxy: options.networkCaptureProxy,
         clipboard: options.clipboard,
+        startupCapabilities: options.startupCapabilities,
         loopbackOnly: isLoopbackHost(host),
         execToken: previewToken,
         requirePreviewToken,
@@ -2630,6 +2633,8 @@ Examples:
         residentBoots,
         defaultEgressBoot,
         clipboard: isStreamHelper ? "unmanaged" : !capabilities.disable.includes("clipboard"),
+        // A stream helper can outlive the session that owns the capability loader, so it arms nothing.
+        startupCapabilities: isStreamHelper ? undefined : capabilities,
         networkCaptureFields: opts.networkCaptureField,
       });
     }

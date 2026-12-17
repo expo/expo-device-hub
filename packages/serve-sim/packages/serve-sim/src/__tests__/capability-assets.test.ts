@@ -20,6 +20,8 @@ const proxy = "libSimNetProxy.dylib";
 const addon = "servesim_capture.py";
 const cameraDylib = "libSimCameraInjector.dylib";
 const cameraHelper = "serve-sim-camera-helper";
+const micDylib = "libSimMicInjector.dylib";
+const micHelper = "serve-sim-mic-helper";
 const source = resolve(import.meta.dir, "..");
 const version = JSON.parse(readFileSync(resolve(source, "../package.json"), "utf8")).version;
 
@@ -41,6 +43,7 @@ test("capability assets resolve in source, relocated ESM/CJS and a compiled exec
   mkdirSync(join(dist, "simpb"));
   mkdirSync(join(dist, "simnet"));
   mkdirSync(join(dist, "simcam"));
+  mkdirSync(join(dist, "simmic"));
   mkdirSync(join(dist, "capture", "mitm-addon"), { recursive: true });
   mkdirSync(work);
   writeFileSync(join(dist, "capability-loader", loader), "probe asset");
@@ -49,6 +52,8 @@ test("capability assets resolve in source, relocated ESM/CJS and a compiled exec
   writeFileSync(join(dist, "simnet", proxy), "probe proxy");
   writeFileSync(join(dist, "simcam", cameraDylib), "probe camera dylib");
   writeFileSync(join(dist, "simcam", cameraHelper), "probe camera helper");
+  writeFileSync(join(dist, "simmic", micDylib), "probe mic dylib");
+  writeFileSync(join(dist, "simmic", micHelper), "probe mic helper");
   writeFileSync(join(dist, "capture", "mitm-addon", addon), "probe addon");
   writeFileSync(resolve(dist, "../package.json"), JSON.stringify({ version }));
   const run = (command: string, args: string[], base: string, override?: string) => {
@@ -73,6 +78,8 @@ test("capability assets resolve in source, relocated ESM/CJS and a compiled exec
           : join(base, "capture", "mitm-addon", addon),
       cameraDylib: resolve(base, "..", "dist", "simcam", cameraDylib),
       cameraHelper: resolve(base, "..", "dist", "simcam", cameraHelper),
+      micDylib: resolve(base, "..", "dist", "simmic", micDylib),
+      micHelper: resolve(base, "..", "dist", "simmic", micHelper),
       version,
     });
   };

@@ -163,9 +163,12 @@ process.argv = [
   "--require-token",
   "--transport",
   "webrtc",
-  // This Clipboard fixture uses fake devices and must not start a host Camera helper.
+  // This Clipboard fixture uses fake devices and must not start a host Camera or Mic helper.
+  // The UDIDs are fixed, so a real mic helper would also take a ring that other runs use.
   "--disable",
   "camera",
+  "--disable",
+  "mic",
   "--orphan",
 ];
 await import("../../index");

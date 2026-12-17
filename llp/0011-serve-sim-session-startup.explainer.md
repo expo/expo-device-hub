@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-12-10 (orphan egress warmup); 2026-11-10 (direct capability-module imports and host launch boundary)
+**Revised:** 2026-12-14 (the microphone image in the boot insert); 2026-12-10 (orphan egress warmup); 2026-11-10 (direct capability-module imports and host launch boundary)
 **Related:** [LLP 0007](0007-serve-sim-capability-loader.explainer.md), [LLP 0005](0005-serve-sim-network-capture.explainer.md)
 
 ## Scope
@@ -110,7 +110,7 @@ they overlap a managed startup image or share the capability loader's filename
 
 The host passes these paths through `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` for boot
 and `bootstatus -b`, preserving any existing child insert and including the capability
-loader, its config path, and the built network-capture startup image. This applies
+loader, its config path, and the built network-capture and microphone startup images. This applies
 to foreground startup, sidebar startup, and capture reboot. After boot, loader
 arming and explicit capability/camera launches retain the additional paths
 [observed: `src/capabilities/runtime/additional-dylibs.ts`, `src/simctl.ts`, `src/index.ts`,
@@ -123,6 +123,16 @@ not enable capture by itself. Supplying the image at boot preserves capture of p
 requests when capture is enabled before app launch [observed: `src/capabilities/runtime/additional-dylibs.ts`,
 `Sources/ServeSimCapabilityLoader/startup-capability.h`, local Simulator app image and
 startup-request readback, 2026-10-07].
+
+The microphone injector is in the boot insert for the same reason. Without it, an
+app of such a boot that keeps the boot insert never loads the injector, and a
+later enable does not reach it. Like the capture image, it starts through the
+capability loader: it does nothing in a process until the capability config
+enables `mic` [observed: `src/capabilities/runtime/additional-dylibs.ts`,
+`Sources/SimMicInjector/simmic-main.c` `serve_sim_startup`,
+`src/__tests__/additional-dylibs.test.ts`]. That apps of this boot keep the boot
+insert was observed for the capture image only; for the microphone image it is
+[inferred] from the same launchd behavior, and no Simulator run checked it.
 
 Capability liveness reads the runtime `launchctl getenv` values first, then uses
 `simctl getenv <udid> <variable>` when they are empty. A cold boot with

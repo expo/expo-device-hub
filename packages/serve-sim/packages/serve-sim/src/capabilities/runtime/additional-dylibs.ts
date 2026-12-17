@@ -51,6 +51,11 @@ export function simulatorBootEnv(
   }
   if (!additional.length && !resident?.resident) return { ...process.env };
   const capture = join(capabilityLoaderDir(), "..", "simnet", "libSimNetProxy.dylib");
+  // Apps of this boot can keep the boot insert and not get the later launchctl value, so a mic
+  // image that is only armed after boot would never load. It does nothing until the capability
+  // config enables `mic`.
+  // @ref LLP 0011#additional-boot-dylibs — the boot insert has the built mic image too
+  const mic = join(capabilityLoaderDir(), "..", "simmic", "libSimMicInjector.dylib");
   return {
     ...process.env,
     SIMCTL_CHILD_DYLD_INSERT_LIBRARIES: [
@@ -59,6 +64,7 @@ export function simulatorBootEnv(
         capabilityLoaderPath(resident?.resident ? canonical : udid),
         ...(resident?.resident ? [resident.dylib] : []),
         ...(existsSync(capture) ? [capture] : []),
+        ...(existsSync(mic) ? [mic] : []),
         ...additional,
       ]),
     ].join(":"),

@@ -14,6 +14,8 @@ import { openSseStream } from "./sse-stream";
 import { parseCaptureProxy } from "./capabilities/network-capture";
 import { execFile, execSync } from "child_process";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
+import type { CapabilityOverrides } from "./capabilities/runtime/capability";
+import { applyDefaultCapabilities, CapabilityRollbackError } from "./capabilities/runtime/manager";
 import { assertNoResidentEgress } from "./egress-resources";
 import {
   createReadStream,
@@ -1484,6 +1486,10 @@ function buildMemoryReport(): MemoryReport {
   };
 }
 
+// The default capabilities that a grid start arms. The others arm once per session, or need a
+// boot that the grid does not make.
+const GRID_START_CAPABILITIES = ["mic"] as const;
+
 export interface SimMiddlewareOptions {
   /** Standalone process handoff; omitted by embedded servers. */
   configureResources?: (
@@ -1539,6 +1545,14 @@ export interface SimMiddlewareOptions {
    * stream helpers pass it, because they can outlive the session that owns the capability loader.
    */
   clipboard?: boolean | "unmanaged";
+  /**
+   * The capability overrides of the session that owns this middleware. When set, a device that
+   * the grid starts gets the default `mic` capability, as at session start: a restart ended
+   * launchd's environment, and an app must load the mic image when it starts. Only the serve-sim
+   * CLI registers the `mic` capability, so an embedded server omits this. serve-sim's stream
+   * helpers omit it too: they can outlive the session that owns the capability loader.
+   */
+  startupCapabilities?: CapabilityOverrides;
   /**
    * The server listens on loopback only. Without the token gate, network capture is refused unless
    * this is set: anyone who can load the preview could otherwise read captured traffic. An embedder
@@ -2017,6 +2031,21 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       await clipboard?.initialize(udid, rebooted);
     } catch (error) {
       console.error(`[serve-sim] Could not initialize the simulator clipboard on ${udid}:`, error);
+    }
+  };
+  // @ref LLP 0026#ios-host-side-helper-lifecycle — rule 7: a grid start arms the default mic again
+  const armStartupCapabilities = async (udid: string): Promise<void> => {
+    const overrides = options?.startupCapabilities;
+    if (!overrides) return;
+    try {
+      await applyDefaultCapabilities(udid, null, overrides, { only: GRID_START_CAPABILITIES });
+    } catch (error) {
+      // A failed rollback leaves the launch environment unknown, so the start must fail.
+      if (error instanceof CapabilityRollbackError) throw error;
+      console.error(
+        `[serve-sim] Could not arm the default capabilities on ${udid}: ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
     }
   };
   // Every host that mounts this middleware gets the same rule, so capture never runs on an ungated
@@ -2548,6 +2577,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           gridStateToken(execToken, { requirePreviewToken, loopbackOnly: options?.loopbackOnly }),
           async () => {
             await initializeClipboard(udid, true);
+            await armStartupCapabilities(udid);
             await enableNetworkCaptureForStartedDevice(udid, networkCapture);
           },
         )

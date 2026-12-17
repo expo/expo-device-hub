@@ -31,7 +31,7 @@ mock.module("../../capabilities/runtime/manager", () => ({
     if (udid === failStop) throw new Error("shutdown failed");
     calls.push(`shutdown ${udid}`);
   },
-  releaseCapabilitiesAfterShutdown: async (udid: string) => {
+  retainCapabilitiesAfterShutdown: async (udid: string) => {
     calls.push(`release-after-shutdown ${udid}`);
   },
 }));
@@ -40,7 +40,7 @@ mock.module("../../capabilities/camera", () => ({
   ...cameraModule,
   stopCameraHelperDuringShutdown: () => {},
 }));
-mock.module("../../mic-runtime", () => ({ stopMicHelperDuringShutdown: () => {} }));
+mock.module("../../capabilities/mic", () => ({ stopMicHelperDuringShutdown: () => {} }));
 mock.module("../../state", () => ({
   clearServeSimState: (udid: string) => calls.push(`unpublish ${udid}`),
   gridDeviceState: () => ({}),

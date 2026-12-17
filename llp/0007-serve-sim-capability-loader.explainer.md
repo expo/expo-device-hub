@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020); 2026-12-14 (the microphone module, and capability records at a grid stop)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -119,6 +119,15 @@ the preview UI. The helper reads state paths directly. Assets use the shared
 source, bundle and compiled executable anchor. Camera's session ownership, feed
 and startup policy follow [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.explainer.md)
 [observed: `src/capabilities/camera/`, `src/camera-command.ts`, `src/middleware.ts`].
+
+The microphone's capability runtime, helper control and native asset lookup live
+in `capabilities/mic/`, with the same files as the camera: `assets.ts`,
+`helper.ts`, `runtime.ts` and `index.ts`. The CLI entry and the device lifecycle
+use the module entry point. `helper.ts` reads state paths directly, and is in the
+published source list, like the camera's helper. How serve-sim starts, adopts and
+stops the helper, and what a grid stop and a grid start do, is in
+[LLP 0026](0026-device-audio-input.decision.md#ios-host-side-helper-lifecycle)
+[observed: `src/capabilities/mic/`, `src/index.ts`, `src/device-lifecycle.ts`, `package.json` `files`].
 
 Keychain stays outside this foundation. Do not add runtime controls or lifecycle
 features solely for a future consumer. If either existing consumer needs new lifecycle
@@ -288,6 +297,16 @@ something that reliably removes it:
   enabled. Stopping the camera leaves it armed until session teardown.
 - A one-shot enable of a capability that sessions own keeps those owners, so the
   capability still ends with its sessions.
+- A stop from the preview grid shuts the Simulator down and releases no capability
+  record. launchd's environment ended with the device, so only the list of managed
+  startup images and the config file are cleared. The records of a live session and
+  the standalone records apply again at the next publication, and their host helpers
+  keep running until the last owner releases the record. In a session, a grid start
+  applies the default `mic` capability again, so the injector is in launchd's
+  environment before an app starts
+  ([LLP 0026](0026-device-audio-input.decision.md#ios-host-side-helper-lifecycle))
+  [observed: `src/capabilities/runtime/manager.ts` `retainCapabilitiesAfterShutdown`,
+  `src/middleware.ts` grid start route, `src/__tests__/fixtures/grid-mic-lifecycle.child.ts`].
 - Re-executed stream helpers carry `SERVE_SIM_STREAM_HELPER=1` and skip arming,
   because they can outlive the session that owns the insert.
 - The process that arms it registers the teardown first, on `exit` and on

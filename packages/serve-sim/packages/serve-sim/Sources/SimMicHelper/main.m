@@ -36,7 +36,7 @@
 #pragma mark - Constants
 
 // The control protocol and set of sources, separate from SIMMIC_RING_VERSION, the shm header
-// layout. Increase it with MIC_HELPER_REVISION in src/mic-runtime.ts when either changes.
+// layout. Increase it with MIC_HELPER_REVISION in src/capabilities/mic/runtime.ts when either changes.
 #define SIMMIC_HELPER_REVISION         2
 #define SIMMIC_MAX_SHM_NAME_LEN        31u
 // SIMMIC_CHUNK_FRAMES, SIMMIC_PLAY_BURST_FRAMES and SIMMIC_EOF_PAD_FRAMES are in
