@@ -2,7 +2,7 @@ import { ScreenshotImageOptions } from "./screenshot-options";
 import { screenshotMetadata } from "./screenshot-metadata";
 import { timeStartup } from "./startup-timing";
 import { rm, stat } from "fs/promises";
-import { basename, join, parse, resolve, sep } from "path";
+import { join, parse, resolve } from "path";
 import { z } from "zod";
 import { installAppAsync } from "./app-install";
 import { AppRelativePath, runAppFileAction } from "./app-files";
@@ -16,10 +16,12 @@ import {
   ok,
   runInvocation,
   serveSimInvocation,
+  redactAbsolutePaths,
   redactHostPaths,
   actionTimeoutMs,
 } from "./host-actions-utils";
-import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR, UPLOAD_ROOT } from "./host-paths";
+import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
+import { sanitizeMicActionStdout } from "./capabilities/mic/preview";
 import {
   ScreenshotDisplay,
   ScreenshotName,
@@ -352,6 +354,9 @@ const ACTION_SCHEMAS = {
   }),
   "mic.play": z.object({ udid: Device }).meta({
     description: "Start or replay the loaded simulator microphone audio file from the beginning.",
+  }),
+  "mic.status": z.object({ udid: Device }).meta({
+    description: "Read the state of the simulated microphone feed for the device.",
   }),
   "mic.disable": z.object({ udid: Device }).meta({
     description: "Stop the simulated microphone feed for the device.",
@@ -811,6 +816,10 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       const p = parseParams(action, raw);
       return serveSim(["mic", "play", "-d", p.udid, "--quiet"]);
     }
+    case "mic.status": {
+      const p = parseParams(action, raw);
+      return serveSim(["mic", "status", "-d", p.udid]);
+    }
     case "mic.disable": {
       const p = parseParams(action, raw);
       return serveSim(["mic", "disable", "-d", p.udid, "--quiet"]);
@@ -1181,49 +1190,6 @@ async function runProcedureAsync(
   }
 }
 
-/**
- * Keep full paths only for preview-staged files under UPLOAD_ROOT; external CLI paths and other
- * host roots (such as simulator containers) are reduced to their basename so host directory
- * structure and usernames never leak over the preview HTTP or exec-ws APIs.
- */
-export function sanitizeMicArgForPreview(arg: string): string {
-  if (!arg) return arg;
-  const parsed = ConfinedPath.safeParse(arg);
-  if (parsed.success && parsed.data.startsWith(UPLOAD_ROOT + sep)) {
-    return parsed.data;
-  }
-  return basename(arg);
-}
-
-const MIC_ACTIONS_WITH_ARG_OUTPUT = new Set<HostActionName>([
-  "mic.play",
-  "mic.enable",
-  "mic.switch",
-]);
-
-function sanitizeMicActionStdout(stdout: string): string {
-  const trimmed = stdout.trim();
-  if (!trimmed.startsWith("{")) return stdout;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      Array.isArray(parsed) ||
-      typeof parsed.arg !== "string" ||
-      parsed.arg.length === 0
-    ) {
-      return stdout;
-    }
-    const sanitized = sanitizeMicArgForPreview(parsed.arg);
-    if (sanitized === parsed.arg) return stdout;
-    const trailingNewline = stdout.endsWith("\n") ? "\n" : "";
-    return `${JSON.stringify({ ...parsed, arg: sanitized })}${trailingNewline}`;
-  } catch {
-    return stdout;
-  }
-}
-
 async function runHostActionUnqueuedAsync(
   action: UnqueuedAction,
   params: unknown,
@@ -1243,8 +1209,15 @@ async function runHostActionUnqueuedAsync(
   const result = isProcedureAction(action)
     ? await runProcedureAsync(action, params, streamSettings, binPath, deviceName)
     : await runInvocation(buildInvocation(action, params, binPath));
-  if (MIC_ACTIONS_WITH_ARG_OUTPUT.has(action) && result.stdout) {
-    return { ...result, stdout: sanitizeMicActionStdout(result.stdout) };
+  if (action.startsWith("mic.")) {
+    // The CLI prints the helper's reply and its own errors for the host. A viewer gets neither a
+    // path nor a process of the host.
+    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a remote viewer gets the listed fields only
+    return {
+      ...result,
+      stdout: sanitizeMicActionStdout(action, result.stdout),
+      stderr: redactAbsolutePaths(result.stderr),
+    };
   }
   return result;
 }

@@ -105,6 +105,7 @@ describeIfSim("serve-sim --require-token (built CLI)", () => {
       "/crashes",
       "/crashes/INC-1",
       `/helper/${udid}/camera/status`,
+      `/helper/${udid}/mic/status`,
     ]) {
       const response = await fetch(`${baseUrl}${path}`, { redirect: "manual" });
       expect(response.status).toBe(401);

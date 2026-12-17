@@ -7,7 +7,9 @@ import * as device from "../device";
 import * as launchManager from "../capabilities/runtime/manager";
 import { mic } from "../mic-command";
 import * as micHelper from "../capabilities/mic/helper";
+import * as micRuntime from "../capabilities/mic/runtime";
 import { micCapability, micShmNameForUdid } from "../capabilities/mic/runtime";
+import * as statePaths from "../state-paths";
 import { UDID, useTempStateDir } from "./helpers";
 
 class ExitError extends Error {
@@ -43,6 +45,17 @@ function audioFile(name = "tone.wav"): string {
   const path = join(scratch, name);
   writeFileSync(path, "RIFF");
   return path;
+}
+
+/** The enable commits and reports `result`. No helper starts. */
+function enableCommits(result: Partial<micRuntime.EnsureMicHelperResult> = {}) {
+  return stub(
+    spyOn(micRuntime, "enableMic").mockResolvedValue({
+      shmName: micShmNameForUdid(UDID),
+      spawnedPid: 4321,
+      ...result,
+    }),
+  );
 }
 
 /** The helper is running and accepts every command. */
@@ -93,6 +106,9 @@ describe("mic CLI usage", () => {
       expect(help).toContain("serve-sim mic status");
       expect(help).toContain("serve-sim mic disable");
       expect(help).not.toMatch(/webcam|--host/i);
+      // The capability has the scope `userApps`: Safari and system apps do not get the feed.
+      expect(help).toContain("for user apps on the simulator");
+      expect(help).not.toContain("all apps");
     }
   });
 
@@ -154,20 +170,12 @@ describe("mic status", () => {
 
 describe("mic enable", () => {
   test("defaults to silence and reports the helper", async () => {
-    const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+    const enable = enableCommits({ spawnedPid: 4321 });
+    const send = stub(spyOn(micHelper, "sendMicHelperCommand"));
 
     expect(await runMic(["enable"], true)).toBe(0);
-    expect(enable).toHaveBeenCalledTimes(1);
-    expect(enable.mock.calls[0]).toEqual([
-      UDID,
-      "mic",
-      {
-        bundleId: null,
-        ownerPid: null,
-        relaunch: false,
-        options: { kind: "silence" },
-        enabled: true,
-      },
+    expect(enable.mock.calls).toEqual([
+      [UDID, { source: { kind: "silence" }, forceBuild: false, ownerPid: null }],
     ]);
     expect(JSON.parse(stdout.at(-1)!)).toEqual({
       udid: UDID,
@@ -176,76 +184,142 @@ describe("mic enable", () => {
       arg: null,
       loop: false,
       shm: micShmNameForUdid(UDID),
-      helperPid: null,
+      helperPid: 4321,
       helperRelaunched: true,
     });
+    expect(send).not.toHaveBeenCalled();
   });
 
   test("--file resolves the path and passes loop and build options", async () => {
-    const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
-    stub(spyOn(micHelper, "isMicHelperAlive").mockReturnValue(true));
+    const enable = enableCommits({ spawnedPid: 4321 });
+    stub(spyOn(micHelper, "sendMicHelperCommand").mockRejectedValue(new Error("helper timeout")));
     const file = audioFile();
 
     expect(await runMic(["enable", "--file", file, "--loop", "--build", "-q"])).toBe(0);
-    expect(enable.mock.calls[0]![2]).toEqual({
-      bundleId: null,
-      ownerPid: null,
-      relaunch: false,
-      options: { kind: "file", arg: file, loop: "1", forceBuild: "1" },
-      enabled: true,
-    });
-    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({
+    expect(enable.mock.calls[0]).toEqual([
+      UDID,
+      { source: { kind: "file", arg: file, loop: true }, forceBuild: true, ownerPid: null },
+    ]);
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({
       udid: UDID,
       enabled: true,
       source: "file",
       arg: file,
       loop: true,
+      shm: micShmNameForUdid(UDID),
+      helperPid: 4321,
       helperRelaunched: true,
     });
 
-    // Without --build, reusing a live helper reports helperRelaunched: false.
+    // An enable that used the helper that already ran started no helper.
+    enable.mockResolvedValue({ shmName: micShmNameForUdid(UDID), spawnedPid: null });
+    stub(spyOn(micHelper, "readMicHelperPid").mockReturnValue(8765));
     expect(await runMic(["enable", "--file", file, "-q"])).toBe(0);
+    expect(enable.mock.calls[1]![1]).toEqual({
+      source: { kind: "file", arg: file, loop: false },
+      forceBuild: false,
+      ownerPid: null,
+    });
     expect(JSON.parse(stdout.at(-1)!)).toMatchObject({
-      udid: UDID,
-      enabled: true,
       source: "file",
       arg: file,
       loop: false,
+      helperPid: 8765,
       helperRelaunched: false,
     });
   });
 
-  test("--stream configures the stream source and reports streamSelection when available", async () => {
-    const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+  // The preview panel reads these two fields to show an armed or a playing file.
+  test("--file --quiet reports how the file plays", async () => {
+    enableCommits();
+    const file = audioFile();
+    const send = stub(
+      spyOn(micHelper, "sendMicHelperCommand").mockResolvedValue({
+        ok: true,
+        source: "file",
+        arg: file,
+        playbackState: "playing",
+        connected: true,
+        streamSelection: "0123456789abcdef-9",
+      }),
+    );
+
+    expect(await runMic(["enable", "--file", file], true)).toBe(0);
+    expect(send.mock.calls).toEqual([[UDID, { action: "status" }]]);
+    const printed = JSON.parse(stdout.at(-1)!);
+    expect(printed).toMatchObject({ source: "file", playbackState: "playing", connected: true });
+    expect(printed).not.toHaveProperty("streamSelection");
+
+    send.mockResolvedValue({ ok: true, source: "file", arg: file, playbackState: "armed" });
+    expect(await runMic(["enable", "--file", file], true)).toBe(0);
+    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({ playbackState: "armed" });
+    expect(JSON.parse(stdout.at(-1)!)).not.toHaveProperty("connected");
+
+    // Another client changed the source after this enable: its state is not this file's state.
+    for (const other of [
+      { ok: true, source: "silence", playbackState: "idle", connected: false },
+      { ok: true, source: "file", arg: audioFile("other.wav"), playbackState: "playing" },
+    ] as const) {
+      send.mockResolvedValue(other);
+      expect(await runMic(["enable", "--file", file], true)).toBe(0);
+      expect(JSON.parse(stdout.at(-1)!)).not.toHaveProperty("playbackState");
+      expect(JSON.parse(stdout.at(-1)!)).not.toHaveProperty("connected");
+    }
+
+    // A failed read does not fail an enable that committed.
+    send.mockRejectedValue(new Error("helper timeout"));
+    expect(await runMic(["enable", "--file", file], true)).toBe(0);
+    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({ enabled: true, source: "file" });
+    expect(JSON.parse(stdout.at(-1)!)).not.toHaveProperty("playbackState");
+  });
+
+  // A status read after the enable can give the token of a selection that another client made.
+  test("--stream reports the selection token that its own enable committed", async () => {
+    const enable = enableCommits({ streamSelection: "0123456789abcdef-3" });
     const send = stub(
       spyOn(micHelper, "sendMicHelperCommand").mockResolvedValue({
         ok: true,
         source: "stream",
-        streamSelection: 7,
+        streamSelection: "0123456789abcdef-4",
       }),
     );
 
     expect(await runMic(["enable", "--stream"], true)).toBe(0);
-    expect(enable.mock.calls[0]![2].options).toEqual({ kind: "stream" });
-    expect(send.mock.calls).toEqual([[UDID, { action: "status" }]]);
-    expect(JSON.parse(stdout.at(-1)!)).toMatchObject({
+    expect(enable.mock.calls[0]![1]).toEqual({
+      source: { kind: "stream" },
+      forceBuild: false,
+      ownerPid: null,
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({
+      udid: UDID,
+      enabled: true,
       source: "stream",
       arg: null,
       loop: false,
-      streamSelection: 7,
+      shm: micShmNameForUdid(UDID),
+      helperPid: 4321,
+      helperRelaunched: true,
+      streamSelection: "0123456789abcdef-3",
     });
   });
 
   test("prints a readable summary without --quiet", async () => {
-    stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+    enableCommits();
+    const send = stub(spyOn(micHelper, "sendMicHelperCommand"));
 
     expect(await runMic(["enable"])).toBe(0);
-    expect(stdout.join("\n")).toContain(`Microphone enabled for all apps on ${UDID}`);
+    expect(stdout.join("\n")).toContain(`Microphone enabled for user apps on ${UDID}`);
     expect(stdout.join("\n")).toContain("source: silence");
+    expect(stdout.join("\n")).toContain(`helper pid: 4321  (shm ${micShmNameForUdid(UDID)})`);
+
+    expect(await runMic(["enable", "--file", audioFile(), "--loop"])).toBe(0);
+    expect(stdout.join("\n")).toContain(`source: file (${audioFile()}, loop)`);
+    expect(send).not.toHaveBeenCalled();
   });
 
   test("rejects --file with --stream", async () => {
-    const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+    const enable = enableCommits();
     const file = audioFile();
     for (const args of [
       ["enable", "--file", file, "--stream"],
@@ -258,7 +332,7 @@ describe("mic enable", () => {
   });
 
   test("rejects --loop without --file", async () => {
-    const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+    const enable = enableCommits();
     for (const args of [
       ["enable", "--loop"],
       ["enable", "--stream", "--loop"],
@@ -270,7 +344,8 @@ describe("mic enable", () => {
   });
 
   test("rejects a missing file, directory, and flags with missing values", async () => {
-    const enable = stub(spyOn(launchManager, "setCapabilityEnabled").mockResolvedValue(undefined));
+    const enable = enableCommits();
+    stub(spyOn(micHelper, "sendMicHelperCommand").mockRejectedValue(new Error("helper timeout")));
 
     expect(await runMic(["enable", "--file", join(scratch, "missing.wav")])).toBe(1);
     expect(stderr.join("\n")).toContain(`File not found: ${join(scratch, "missing.wav")}`);
@@ -283,25 +358,54 @@ describe("mic enable", () => {
 
     expect(await runMic(["enable", "-d", "--quiet"])).toBe(1);
     expect(stderr.join("\n")).toContain("-d requires a simulator udid or name");
+    expect(enable).not.toHaveBeenCalled();
 
     expect(await runMic(["enable", "--file", audioFile()], true)).toBe(0);
-    expect(enable.mock.calls[0]![2].options).toEqual({
+    expect(enable.mock.calls[0]![1].source).toEqual({
       kind: "file",
       arg: audioFile(),
-      loop: "0",
+      loop: false,
     });
   });
 
   test("reports an enable failure and exits 1", async () => {
-    stub(
-      spyOn(launchManager, "setCapabilityEnabled").mockRejectedValue(
-        new Error("mic helper exited early"),
-      ),
-    );
+    stub(spyOn(micRuntime, "enableMic").mockRejectedValue(new Error("mic helper exited early")));
 
     expect(await runMic(["enable"], true)).toBe(1);
     expect(stderr).toEqual(["mic helper exited early"]);
     expect(stdout).toEqual([]);
+  });
+
+  // A host action shows stdout to a remote viewer and takes host paths out of stderr only, and
+  // these two messages name paths of the host.
+  test("--quiet sends a preflight error to stderr and prints nothing on stdout", async () => {
+    const enable = enableCommits();
+    const dylib = join(scratch, "missing", "libExtra.dylib");
+    const previous = process.env.SERVE_SIM_ADDITIONAL_DYLIBS;
+    process.env.SERVE_SIM_ADDITIONAL_DYLIBS = dylib;
+    try {
+      for (const quiet of [true, false]) {
+        expect(await runMic(["enable"], quiet)).toBe(1);
+        expect(stderr).toEqual([
+          `SERVE_SIM_ADDITIONAL_DYLIBS needs absolute paths to existing dylibs: ${dylib}`,
+        ]);
+        expect(stdout).toEqual([]);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.SERVE_SIM_ADDITIONAL_DYLIBS;
+      else process.env.SERVE_SIM_ADDITIONAL_DYLIBS = previous;
+    }
+
+    const stateError = `The default serve-sim state directory must be owned by this user: ${scratch}`;
+    stub(
+      spyOn(statePaths, "ensureStateDir").mockImplementation(() => {
+        throw new Error(stateError);
+      }),
+    );
+    expect(await runMic(["enable", "-q"])).toBe(1);
+    expect(stderr).toEqual([stateError]);
+    expect(stdout).toEqual([]);
+    expect(enable).not.toHaveBeenCalled();
   });
 });
 
@@ -363,16 +467,20 @@ describe("mic switch", () => {
     expect(send.mock.calls).toEqual([[UDID, { action: "switch", source: "silence" }]]);
     expect(JSON.parse(stdout.at(-1)!)).toEqual({ ok: true, source: "silence", udid: UDID });
 
+    // The CLI on the host prints the helper's reply as it is. The host action removes what a
+    // remote viewer must not get (mic-host-actions.test.ts).
     send.mockClear();
-    send.mockResolvedValue({ ok: true, source: "stream", streamSelection: 12 });
-    expect(await runMic(["switch", "stream", "-d", UDID], true)).toBe(0);
-    expect(send.mock.calls).toEqual([[UDID, { action: "switch", source: "stream" }]]);
-    expect(JSON.parse(stdout.at(-1)!)).toEqual({
+    const reply: micHelper.MicHelperReply = {
       ok: true,
       source: "stream",
-      streamSelection: 12,
-      udid: UDID,
-    });
+      streamSelection: "0123456789abcdef-12",
+      helperInstance: "0123456789abcdef",
+      pid: 4321,
+    };
+    send.mockResolvedValue(reply);
+    expect(await runMic(["switch", "stream", "-d", UDID], true)).toBe(0);
+    expect(send.mock.calls).toEqual([[UDID, { action: "switch", source: "stream" }]]);
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({ ...reply, udid: UDID });
   });
 
   test("sends a file with its resolved path and loop flag", async () => {
@@ -432,26 +540,21 @@ describe("mic play", () => {
 
   test("sends action=play and prints readable or quiet JSON output", async () => {
     const file = audioFile();
-    const send = helperRunning({
+    const reply: micHelper.MicHelperReply = {
       ok: true,
       source: "file",
       playbackState: "playing",
       connected: true,
       arg: file,
       loop: false,
-    });
+      helperInstance: "0123456789abcdef",
+      pid: 4321,
+    };
+    const send = helperRunning(reply);
 
     expect(await runMic(["play", "-d", UDID], true)).toBe(0);
     expect(send.mock.calls).toEqual([[UDID, { action: "play" }]]);
-    expect(JSON.parse(stdout.at(-1)!)).toEqual({
-      ok: true,
-      source: "file",
-      playbackState: "playing",
-      connected: true,
-      arg: file,
-      loop: false,
-      udid: UDID,
-    });
+    expect(JSON.parse(stdout.at(-1)!)).toEqual({ ...reply, udid: UDID });
 
     expect(await runMic(["play"])).toBe(0);
     expect(stdout).toEqual([`Playing ${file} on ${UDID}`]);

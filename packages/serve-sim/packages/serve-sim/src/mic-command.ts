@@ -2,7 +2,7 @@ import { statSync } from "fs";
 import { resolve } from "path";
 import { validatedAdditionalDylibs } from "./capabilities/runtime/additional-dylibs";
 import { findBootedDevice, resolveDevice } from "./device";
-import { setCapabilityEnabled, stopCapabilityFeed } from "./capabilities/runtime/manager";
+import { stopCapabilityFeed } from "./capabilities/runtime/manager";
 import {
   isMicHelperAlive,
   readMicHelperPid,
@@ -10,7 +10,13 @@ import {
   sendMicHelperCommand,
   type MicHelperReply,
 } from "./capabilities/mic/helper";
-import { micCapability, micShmNameForUdid, type MicSourceKind } from "./capabilities/mic/runtime";
+import {
+  enableMic,
+  micCapability,
+  type EnsureMicHelperResult,
+  type MicSourceKind,
+  type ResolvedMicSource,
+} from "./capabilities/mic/runtime";
 import { ensureStateDir } from "./state-paths";
 
 // The host microphone is never a source: the feed is silence, a file, or client-sent audio.
@@ -24,11 +30,12 @@ const HELP = `Usage: serve-sim mic enable [-d udid] [--file <path> [--loop] | --
        serve-sim mic status [-d udid]
        serve-sim mic disable [-d udid]
 
-Sets the simulated microphone feed for all apps on the simulator. A serve-sim
-session arms the microphone before apps start. Start the session before opening
-apps so they carry the capability loader. Enable, disable, and source changes
-never restart apps or change microphone permissions. Disable stops the feed:
-apps that carry the microphone record silence until the next enable.
+Sets the simulated microphone feed for user apps on the simulator. Safari and
+system apps do not get it. A serve-sim session arms the microphone before apps
+start. Start the session before opening apps so they carry the capability
+loader. Enable, disable, and source changes never restart apps or change
+microphone permissions. Disable stops the feed: apps that carry the microphone
+record silence until the next enable.
 
 File sources arm at frame 0 and begin playing automatically when an app starts
 recording (pausing when recording stops and resuming where they left off). Use
@@ -239,7 +246,7 @@ export async function mic(args: string[], globalQuiet = false) {
     const what = filtered.length === 1 ? ` '${filtered[0]}'` : "";
     fail(
       `Unknown mic command${what}. Use enable, disable, switch, play, or status. ` +
-        "`mic enable [-d udid] [--file path]` enables the device-wide microphone.",
+        "`mic enable [-d udid] [--file path]` enables the microphone for user apps.",
     );
   }
 
@@ -252,49 +259,44 @@ export async function mic(args: string[], globalQuiet = false) {
 
   try {
     validatedAdditionalDylibs();
-    // Check the state directory before any notice, so --quiet prints only the JSON error.
     ensureStateDir();
   } catch (error) {
-    if (quiet) console.log(JSON.stringify({ error: errorMessage(error) }));
-    else console.error(errorMessage(error));
-    process.exit(1);
+    // These messages name paths of the host. A host action shows stdout to a remote viewer as it
+    // is, and takes paths out of stderr only. So with --quiet too, an error goes to stderr.
+    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 1: an error goes to stderr, also with --quiet
+    fail(errorMessage(error));
   }
 
   const udid = targetDevice() ?? fail("No booted simulator. Boot one or pass -d <udid|name>.");
 
-  const source: MicSourceKind = filePath ? "file" : stream ? "stream" : "silence";
-  const wasAlive = isMicHelperAlive(udid);
-  const prevHelperPid = wasAlive ? readMicHelperPid(udid) : null;
+  const source: ResolvedMicSource = filePath
+    ? { kind: "file", arg: filePath, loop }
+    : { kind: stream ? "stream" : "silence" };
+  let committed: EnsureMicHelperResult;
   try {
-    await setCapabilityEnabled(udid, "mic", {
-      bundleId: null,
-      ownerPid: null,
-      relaunch: false,
-      options: {
-        kind: source,
-        ...(filePath ? { arg: filePath, loop: loop ? "1" : "0" } : {}),
-        ...(forceBuild ? { forceBuild: "1" } : {}),
-      },
-      enabled: true,
-    });
+    // `ownerPid: null` records an enable that outlives this command.
+    committed = await enableMic(udid, { source, forceBuild, ownerPid: null });
   } catch (error) {
     fail(errorMessage(error));
   }
-  const shm = micShmNameForUdid(udid);
-  const helperPid = readMicHelperPid(udid);
-  const helperRelaunched =
-    !wasAlive || forceBuild || (helperPid !== null && helperPid !== prevHelperPid);
+  const shm = committed.shmName;
+  const helperPid = committed.spawnedPid ?? readMicHelperPid(udid);
+  // The token of a stream selection comes from the switch that this enable committed. A status
+  // read after the enable can give the token of another client's selection.
+  // @ref LLP 0026#ios-cli-host-actions-and-status — rule 3: the token comes from the enable, not from a status read
+  const { streamSelection } = committed;
 
-  // Read the active stream selection so the preview relay can send it with its audio handshake.
-  let streamSelection: number | undefined;
-  if (source === "stream") {
+  // How a file plays is not part of the selection: it is `armed` until an app records. This read
+  // is only a hint for the client that shows the state, so a reply for another source is dropped.
+  let playback: Pick<MicHelperReply, "playbackState" | "connected"> = {};
+  if (quiet && source.kind === "file") {
     try {
       const status = await sendMicHelperCommand(udid, { action: "status" });
-      if (
-        typeof status.streamSelection === "number" &&
-        Number.isSafeInteger(status.streamSelection)
-      ) {
-        streamSelection = status.streamSelection;
+      if (status.source === "file" && status.arg === source.arg) {
+        playback = {
+          ...(status.playbackState !== undefined ? { playbackState: status.playbackState } : {}),
+          ...(typeof status.connected === "boolean" ? { connected: status.connected } : {}),
+        };
       }
     } catch {}
   }
@@ -304,18 +306,21 @@ export async function mic(args: string[], globalQuiet = false) {
       JSON.stringify({
         udid,
         enabled: true,
-        source,
+        source: source.kind,
         arg: filePath ?? null,
         loop,
         shm,
         helperPid,
-        helperRelaunched,
+        helperRelaunched: committed.spawnedPid !== null,
         ...(streamSelection !== undefined ? { streamSelection } : {}),
+        ...playback,
       }),
     );
   } else {
-    console.log(`Microphone enabled for all apps on ${udid}`);
-    console.log(`   source: ${source}${filePath ? ` (${filePath}${loop ? ", loop" : ""})` : ""}`);
+    console.log(`Microphone enabled for user apps on ${udid}`);
+    console.log(
+      `   source: ${source.kind}${filePath ? ` (${filePath}${loop ? ", loop" : ""})` : ""}`,
+    );
     if (helperPid) console.log(`   helper pid: ${helperPid}  (shm ${shm})`);
   }
 }
