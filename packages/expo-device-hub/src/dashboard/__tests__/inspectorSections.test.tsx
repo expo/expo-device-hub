@@ -501,6 +501,60 @@ test("shows the Camera section only when the client reports camera feeds", () =>
   expect(iosHtml).not.toContain('<section aria-label="Camera"');
 });
 
+test("shows the Microphone section on Android, right after Camera and before Accessibility", () => {
+  const android = inspectorClient("android");
+  const emulator = {
+    ...android,
+    camera: { wiredAtLaunch: true, feeds: [] },
+    microphone: {
+      supported: true,
+      stream: "waiting",
+      source: { kind: "silence" },
+      lastError: null,
+    },
+    capabilities: { ...android.capabilities, camera: true, microphone: true },
+  } satisfies DeviceClient;
+  const titles = (html: string) =>
+    [...html.matchAll(/<section aria-label="([^"]+)"/g)].map((match) => match[1]);
+  const around = (html: string) => {
+    const all = titles(html);
+    return all.slice(all.indexOf("Microphone") - 1, all.indexOf("Microphone") + 2);
+  };
+
+  const html = renderToStaticMarkup(
+    <InspectorSections client={emulator} device={device("android")} />,
+  );
+  expect(html.match(/<section aria-label="Microphone"/g)).toHaveLength(1);
+  expect(around(html)).toEqual(["Camera", "Microphone", "Accessibility"]);
+  const microphone = sectionMarkup(html, "Microphone");
+  expect(microphone).toContain(">Microphone</span>");
+  expect(microphone).toContain('aria-expanded="false"');
+
+  // A physical device reports no microphone injection. The section keeps its place.
+  const physical = renderToStaticMarkup(
+    <InspectorSections client={android} device={{ ...device("android"), physical: true }} />,
+  );
+  expect(around(physical)).toEqual(["Camera", "Microphone", "Accessibility"]);
+  expect(titles(physical)).toEqual(titles(html));
+
+  // Without a selected device, only a reported capability shows the section.
+  expect(titles(renderToStaticMarkup(<InspectorSections client={emulator} />))).toContain(
+    "Microphone",
+  );
+  expect(titles(renderToStaticMarkup(<InspectorSections client={android} />))).not.toContain(
+    "Microphone",
+  );
+
+  for (const iosHtml of [
+    renderToStaticMarkup(<InspectorSections client={inspectorClient("ios")} />),
+    renderToStaticMarkup(
+      <InspectorSections client={inspectorClient("ios")} device={device("ios")} />,
+    ),
+  ]) {
+    expect(iosHtml).not.toContain('<section aria-label="Microphone"');
+  }
+});
+
 test("shows the Location section between Camera and Events, with Clear only where supported", () => {
   const android = inspectorClient("android");
   const client = {
