@@ -3,14 +3,20 @@ import { checkResidentEgressBoot } from "./egress";
 import { bootDevice, confirmDeviceBooted, shutdownDevice } from "./device";
 import { retireDeviceSession } from "./device-session";
 import { captureRuntime } from "./capabilities/network-capture";
-import { releaseSession } from "./capabilities/runtime/manager";
+import { retainCapabilitiesAfterShutdown, releaseSession } from "./capabilities/runtime/manager";
 import { stopCameraHelperDuringShutdown } from "./capabilities/camera";
+import { stopMicHelperDuringShutdown } from "./capabilities/mic";
 import {
   clearServeSimState,
   gridDeviceState,
   writeServeSimState,
   type StreamSettings,
 } from "./state";
+
+function stopCapabilityHelperDuringShutdown(udid: string, capability: { name: string }): void {
+  if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
+  if (capability.name === "mic") stopMicHelperDuringShutdown(udid);
+}
 
 /** Shared by UI device selection and private adoption; callbacks supply session-specific setup. */
 export async function startDeviceInProcess(
@@ -43,15 +49,17 @@ export async function stopDeviceInProcess(udid: string, ownerPid?: number): Prom
   assertNoResidentEgress(udid, "Simulator shutdown");
   await retireDeviceSession(udid);
   // The grid keeps its existing capture-cleanup retry; private adoption must drain before shutdown.
-  if (ownerPid === undefined) await shutdownDevice(udid);
-  else {
+  if (ownerPid === undefined) {
+    await shutdownDevice(udid);
+    // A grid stop releases no capability record and stops no helper: the session and standalone
+    // feeds of the camera and the mic apply again at the next grid start.
+    await retainCapabilitiesAfterShutdown(udid);
+  } else {
     await captureRuntime.disableForDevice(udid);
     await releaseSession(
       udid,
       ownerPid,
-      (capability) => {
-        if (capability.name === "camera") stopCameraHelperDuringShutdown(udid);
-      },
+      (capability) => stopCapabilityHelperDuringShutdown(udid, capability),
       { shutdown: true },
     );
   }

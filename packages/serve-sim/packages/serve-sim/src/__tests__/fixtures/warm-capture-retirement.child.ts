@@ -41,12 +41,14 @@ mock.module("../../capabilities/runtime/manager", () => ({
     expect(options).toEqual({ shutdown: true });
     events.push("owner-released");
   },
+  retainCapabilitiesAfterShutdown: async () => {},
 }));
 const cameraModule = await import("../../capabilities/camera");
 mock.module("../../capabilities/camera", () => ({
   ...cameraModule,
   stopCameraHelperDuringShutdown: () => {},
 }));
+mock.module("../../capabilities/mic", () => ({ stopMicHelperDuringShutdown: () => {} }));
 mock.module("../../state", () => ({
   clearServeSimState: (_udid: string, owner: number) => {
     expect(owner).toBe(4242);

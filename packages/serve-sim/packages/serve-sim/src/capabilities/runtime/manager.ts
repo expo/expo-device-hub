@@ -175,8 +175,52 @@ export async function releaseSession(
       writeManagedStartupDylibs(udid, []);
       rmSync(capabilityConfigPath(udid), { force: true });
     } else if (!othersRemain) removeCapabilityLoaderSync(udid);
-    else removeReleasedStartupSync(udid, previousStartup);
+    else await removeReleasedStartup(udid, previousStartup);
     armedHere.delete(udid);
+  });
+}
+
+/**
+ * Clears the launch environment files of a Simulator after an ownerless shutdown, such as a stop
+ * from the preview grid. launchd's environment died with the device. Every capability record
+ * stays: a standalone feed and the capabilities of a live session must apply again when the
+ * device starts, and their host helpers keep running for that. Re-checks under the device lock
+ * that the Simulator is still shut down and that no other exclusive session claimed it.
+ */
+// @ref LLP 0026#ios-host-side-helper-lifecycle — rule 7: a grid stop keeps the mic record and its helper
+export async function retainCapabilitiesAfterShutdown(udid: string): Promise<void> {
+  await waitForLaunchUpdates();
+  await withLaunchStateLock(udid, async () => {
+    if ((await getDeviceState(udid)) !== "Shutdown") return;
+    const previous = readLaunchState(udid);
+    if (
+      previous?.exclusivePid !== undefined &&
+      previous.exclusivePid !== process.pid &&
+      !ownerIsGone(previous.exclusivePid)
+    ) {
+      return;
+    }
+    let ownedByCurrentProcess = false;
+    if (previous) {
+      const records = Object.values(previous.capabilities);
+      if (
+        records.length === 0 &&
+        !previous.sessionPids?.length &&
+        previous.exclusivePid === undefined
+      ) {
+        clearLaunchState(udid);
+      } else {
+        ownedByCurrentProcess =
+          previous.exclusivePid === process.pid ||
+          (previous.sessionPids?.includes(process.pid) ?? false) ||
+          records.some((record) => record.ownerPids.includes(process.pid));
+      }
+    }
+    writeManagedStartupDylibs(udid, []);
+    rmSync(capabilityConfigPath(udid), { force: true });
+    // Keep the device in armedHere while this process owns a session or a record on it, so
+    // session teardown still releases them and stops their detached helpers.
+    if (!ownedByCurrentProcess) armedHere.delete(udid);
   });
 }
 
@@ -425,23 +469,59 @@ async function publishLaunchState(
   }
 }
 
+function nextStartupInsert(current: string, removed: string[]): string {
+  const caller = new Set(additionalDylibs());
+  return current
+    .split(":")
+    .filter((path) => path !== "" && (caller.has(path) || !removed.includes(path)))
+    .join(":");
+}
+
 function removeReleasedStartupSync(udid: string, previousStartup: string[]): void {
   const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
   const removed = previousStartup.filter((path) => !desired.includes(path));
   if (removed.length === 0) return;
-  const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
-  const caller = new Set(additionalDylibs());
-  const next = current
-    .split(":")
-    .filter((path) => caller.has(path) || !removed.includes(path))
-    .join(":");
-  simctlSync(
-    next
-      ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
-      : ["spawn", udid, "launchctl", "unsetenv", INSERT],
-    15_000,
-  );
-  writeManagedStartupDylibs(udid, desired);
+  try {
+    const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
+    const next = nextStartupInsert(current, removed);
+    simctlSync(
+      next
+        ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
+        : ["spawn", udid, "launchctl", "unsetenv", INSERT],
+      15_000,
+    );
+    writeManagedStartupDylibs(udid, desired);
+  } catch (error) {
+    if (isDeviceNotBooted(error)) {
+      // launchd's environment died with the device; only the tracked startup list remains.
+      writeManagedStartupDylibs(udid, desired);
+      return;
+    }
+    throw error;
+  }
+}
+
+async function removeReleasedStartup(udid: string, previousStartup: string[]): Promise<void> {
+  const desired = startupDylibs(readLaunchState(udid)?.capabilities ?? {});
+  const removed = previousStartup.filter((path) => !desired.includes(path));
+  if (removed.length === 0) return;
+  try {
+    const current = await readInsert(udid);
+    const next = nextStartupInsert(current, removed);
+    await simctl(
+      next
+        ? ["spawn", udid, "launchctl", "setenv", INSERT, next]
+        : ["spawn", udid, "launchctl", "unsetenv", INSERT],
+      15_000,
+    );
+    writeManagedStartupDylibs(udid, desired);
+  } catch (error) {
+    if (isDeviceNotBooted(error)) {
+      writeManagedStartupDylibs(udid, desired);
+      return;
+    }
+    throw error;
+  }
 }
 
 /** Arm the loader and republish the recorded capabilities; rejects if publication fails. */
@@ -799,11 +879,16 @@ export async function applyDefaultCapabilities(
   udid: string,
   bundleId: string | null,
   overrides: CapabilityOverrides = {},
-  { armSession = false }: { armSession?: boolean } = {},
+  // `only` limits the defaults to the named capabilities. A device that this session starts
+  // again uses it to arm what a restart needs, without the capabilities that arm once per session.
+  { armSession = false, only }: { armSession?: boolean; only?: readonly string[] } = {},
 ): Promise<string[]> {
   return withLaunchStateLock(udid, async () => {
     const preparations: CapabilityPreparation[] = [];
-    for (const definition of capabilitiesToApply(overrides)) {
+    const definitions = capabilitiesToApply(overrides).filter(
+      (definition) => !only || only.includes(definition.name),
+    );
+    for (const definition of definitions) {
       try {
         assertCapabilityOwner(udid, definition, process.pid);
         const prepared = await prepareCapability(definition, {
@@ -822,6 +907,7 @@ export async function applyDefaultCapabilities(
     await publishPreparations(udid, bundleId, preparations, process.pid, armSession);
     const applied = preparations.map(({ capability }) => capability.name);
     for (const name of overrides.enable ?? []) {
+      if (only && !only.includes(name)) continue;
       if (!applied.includes(name))
         console.error(`Capability ${name} was requested but did not apply on ${udid}.`);
     }
