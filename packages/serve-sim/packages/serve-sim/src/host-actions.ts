@@ -16,12 +16,11 @@ import {
   ok,
   runInvocation,
   serveSimInvocation,
-  redactAbsolutePaths,
   redactHostPaths,
   actionTimeoutMs,
 } from "./host-actions-utils";
 import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
-import { sanitizeMicActionStdout } from "./capabilities/mic/preview";
+import { micActionResultForPreview } from "./capabilities/mic/preview";
 import {
   ScreenshotDisplay,
   ScreenshotName,
@@ -1206,20 +1205,9 @@ async function runHostActionUnqueuedAsync(
       { deviceName: deviceName?.(p.udid), isSuccessful: (value) => value.exitCode === 0 },
     );
   }
-  const result = isProcedureAction(action)
-    ? await runProcedureAsync(action, params, streamSettings, binPath, deviceName)
-    : await runInvocation(buildInvocation(action, params, binPath));
-  if (action.startsWith("mic.")) {
-    // The CLI prints the helper's reply and its own errors for the host. A viewer gets neither a
-    // path nor a process of the host.
-    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a remote viewer gets the listed fields only
-    return {
-      ...result,
-      stdout: sanitizeMicActionStdout(action, result.stdout),
-      stderr: redactAbsolutePaths(result.stderr),
-    };
-  }
-  return result;
+  return isProcedureAction(action)
+    ? runProcedureAsync(action, params, streamSettings, binPath, deviceName)
+    : runInvocation(buildInvocation(action, params, binPath));
 }
 
 function publicActionResult(result: HostActionResult): HostActionResult {
@@ -1247,10 +1235,16 @@ export async function runHostActionAsync(
     action !== "permissions.set" &&
     action !== "permissions.resetAll" &&
     action !== "permissions.list"
-  )
-    return publicActionResult(
+  ) {
+    const result = publicActionResult(
       await runHostActionUnqueuedAsync(action, params, binPath, streamSettings, deviceName),
     );
+    // The CLI prints the helper's reply and its own errors for the host. A viewer gets neither a
+    // path nor a process of the host, and not the token of a stream selection. This is the last
+    // step: serve-sim reads the token by the object that this function returns.
+    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a remote viewer gets the listed fields only
+    return action.startsWith("mic.") ? micActionResultForPreview(action, params, result) : result;
+  }
   const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);
   let expired = false;
   let waitingTimer: ReturnType<typeof setTimeout> | undefined;

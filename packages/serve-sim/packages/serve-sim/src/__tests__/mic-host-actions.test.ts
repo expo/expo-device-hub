@@ -1,12 +1,17 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, realpathSync } from "fs";
+import { randomUUID } from "crypto";
+import { EventEmitter } from "events";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 
+import { micActionStreamSelection } from "../capabilities/mic/preview";
 import { InvalidHostActionError, describeHostActions, runHostActionAsync } from "../host-actions";
 import { redactAbsolutePaths } from "../host-actions-utils";
+import { UPLOAD_ROOT } from "../host-paths";
 import { SingleDevicePolicy } from "../single-device";
-import { UDID, installShims } from "./helpers";
+import { createExecWebSocketHandler } from "../socket/server-control";
+import { UDID, installShims, pollUntil } from "./helpers";
 
 // The shim records the argv it was handed, so the vector itself is asserted. It writes a file:
 // the stdout of a mic action is made safe for a remote viewer, which removes the staged path.
@@ -315,6 +320,20 @@ const MIC_ACTIONS = Object.keys(PARAMS);
 const HOST_DIR = "/Volumes/Studio/voice-takes";
 const HOME_FILE = join(homedir(), "Music", "private-clip.wav");
 
+/** The server side of an exec socket: it keeps each frame that the server sends. */
+class TestSocket extends EventEmitter {
+  readonly OPEN = 1;
+  readyState = 1;
+  sent: string[] = [];
+  send(data: string | Buffer): void {
+    this.sent.push(data.toString());
+  }
+  close(): void {
+    this.readyState = 3;
+    this.emit("close");
+  }
+}
+
 describe("mic action output for a remote viewer", () => {
   let outputShims: ReturnType<typeof installShims>;
   let bin: string;
@@ -433,11 +452,88 @@ describe("mic action output for a remote viewer", () => {
     for (const action of MIC_ACTIONS) {
       const result = await run(action, { stdout: { ...reply, ...hidden, streamSelection } });
       expect(result.exitCode).toBe(0);
-      // Only the client whose action selected the stream gets the token of that selection. A
-      // status is for every viewer.
-      expect(JSON.parse(result.stdout)).toEqual(
-        action === "mic.status" ? reply : { ...reply, streamSelection },
+      // The token has helperInstance in it, so no reply has the token either.
+      expect(JSON.parse(result.stdout)).toEqual(reply);
+      expect(JSON.stringify(result)).not.toContain(hidden.helperInstance);
+    }
+  });
+
+  test("keeps the token of a stream selection for serve-sim, and out of every reply", async () => {
+    const streamSelection = "0123456789abcdef-3";
+    const reply = { ok: true, source: "stream", udid: UDID, streamSelection };
+    for (const action of MIC_ACTIONS) {
+      const result = await run(action, { stdout: reply });
+      expect(result.exitCode).toBe(0);
+      // Only an action that selects a source commits a selection. A status shows the selection
+      // of another client, so serve-sim takes no token from it.
+      expect(micActionStreamSelection(result)).toBe(
+        action === "mic.enable" || action === "mic.switch" ? streamSelection : undefined,
       );
+      // What the exec channel sends: it spreads the result into the reply.
+      expect(JSON.stringify({ id: 1, ...result })).not.toContain("0123456789abcdef");
+      expect(micActionStreamSelection({ ...result })).toBeUndefined();
+    }
+    // A failed action committed nothing.
+    const failed = await run("mic.enable", { stdout: reply, exit: 1 });
+    expect(micActionStreamSelection(failed)).toBeUndefined();
+    for (const stdout of [
+      { ...reply, streamSelection: 3 },
+      { ...reply, streamSelection: "" },
+    ]) {
+      expect(micActionStreamSelection(await run("mic.enable", { stdout }))).toBeUndefined();
+    }
+  });
+
+  test("the exec channel gives the token to the action hook and not to the client", async () => {
+    const streamSelection = "0123456789abcdef-7";
+    const printed = {
+      udid: UDID,
+      enabled: true,
+      source: "stream",
+      arg: null,
+      loop: false,
+      shm: "/serve-sim-mic-0123abcd",
+      helperPid: 4321,
+      helperRelaunched: true,
+      streamSelection,
+    };
+    const { shm: _shm, helperPid: _helperPid, streamSelection: _token, ...shown } = printed;
+    const seen: (string | undefined)[] = [];
+    const handler = createExecWebSocketHandler({
+      path: "/exec-ws",
+      execToken: "mic-test",
+      serveSimBinPath: bin,
+      onActionResult: (_action, _params, result) => seen.push(micActionStreamSelection(result)),
+    });
+    const socket = new TestSocket();
+    handler(new Request("http://localhost/exec-ws"), socket);
+    socket.emit("message", Buffer.from('{"token":"mic-test"}'), false);
+    process.env.TEST_MIC_JSON = JSON.stringify(printed);
+    try {
+      for (const [id, action] of [
+        [1, "mic.enable"],
+        [2, "mic.switch"],
+      ] as const) {
+        socket.emit(
+          "message",
+          Buffer.from(JSON.stringify({ id, action, params: { udid: UDID, source: "stream" } })),
+          false,
+        );
+        const replied = () => socket.sent.some((frame) => frame.includes(`"id":${id}`));
+        expect(await pollUntil(replied, 10_000, 10)).toBe(true);
+      }
+    } finally {
+      delete process.env.TEST_MIC_JSON;
+      socket.close();
+    }
+    expect(seen).toEqual([streamSelection, streamSelection]);
+    const replies = socket.sent.filter((frame) => frame.includes('"id":'));
+    expect(replies).toHaveLength(2);
+    for (const frame of replies) {
+      expect(frame).not.toContain("0123456789abcdef");
+      const reply = JSON.parse(frame);
+      expect(reply.exitCode).toBe(0);
+      expect(JSON.parse(reply.stdout)).toEqual(shown);
     }
   });
 
@@ -464,9 +560,13 @@ describe("mic action output for a remote viewer", () => {
       arg: null,
       loop: false,
       helperRelaunched: true,
-      streamSelection: "0123456789abcdef-3",
     };
-    expect(JSON.parse((await run("mic.enable", { stdout: stream })).stdout)).toEqual(stream);
+    expect(
+      JSON.parse(
+        (await run("mic.enable", { stdout: { ...stream, streamSelection: "0123456789abcdef-3" } }))
+          .stdout,
+      ),
+    ).toEqual(stream);
 
     const disabled = { udid: UDID, stopped: true, enabled: false, present: true };
     expect(JSON.parse((await run("mic.disable", { stdout: disabled })).stdout)).toEqual(disabled);
@@ -494,6 +594,70 @@ describe("mic action output for a remote viewer", () => {
     }
   });
 
+  test("takes a host path with a space out of stderr and out of the error texts", async () => {
+    const spaced = "/Volumes/Acme Studio/private takes";
+    for (const action of MIC_ACTIONS) {
+      const failed = await run(action, {
+        stderr: `SERVE_SIM_ADDITIONAL_DYLIBS needs absolute paths to existing dylibs: ${spaced}/libExtra.dylib`,
+        exit: 1,
+      });
+      expect(failed.stderr.trim()).toBe(
+        "SERVE_SIM_ADDITIONAL_DYLIBS needs absolute paths to existing dylibs: libExtra.dylib",
+      );
+      const result = await run(action, {
+        stdout: {
+          error: `File not found: ${homedir()}/Library/Application Support/Client Secret/clip.wav`,
+          playbackError: `could not decode file://${encodeURI(spaced)}/take%201.wav: bad data`,
+        },
+      });
+      expect(JSON.parse(result.stdout)).toEqual({
+        error: "File not found: clip.wav",
+        playbackError: "could not decode take%201.wav: bad data",
+      });
+    }
+    const text = await run("mic.switch", { stdout: `Not a regular file: ${spaced}/take 1.wav` });
+    expect(text.stdout.trim()).toBe("Not a regular file: take 1.wav");
+  });
+
+  test("finds the file of the request in a text by its exact path", async () => {
+    // Apple's runtime root is an allowed root outside the home directory.
+    const target = "/Library/Developer/CoreSimulator/Volumes/iOS Test/voice takes/take 1.wav";
+    process.env.TEST_MIC_STDERR = `source=x${target}: not a WAVE file`;
+    process.env.TEST_MIC_EXIT = "1";
+    try {
+      for (const action of ["mic.enable", "mic.switch"]) {
+        const result = await runHostActionAsync(
+          { action, params: { udid: UDID, source: "file", target } },
+          bin,
+        );
+        expect(result.exitCode).toBe(1);
+        // `x/Library/…` has the form of a relative path, so no rule finds where it starts.
+        expect(result.stderr.trim()).toBe("source=xtake 1.wav: not a WAVE file");
+      }
+    } finally {
+      delete process.env.TEST_MIC_STDERR;
+      delete process.env.TEST_MIC_EXIT;
+    }
+  });
+
+  test("keeps the whole path only for a file inside the upload root", async () => {
+    for (const [arg, shown] of [
+      [STAGED, STAGED],
+      // These paths only start with the same characters as the upload root.
+      [`${UPLOAD_ROOT}-evil/secret/clip.wav`, "clip.wav"],
+      [`${UPLOAD_ROOT} copy/secret/clip.wav`, "clip.wav"],
+      [join(UPLOAD_ROOT, "..", "serve-sim-screenshots", "shot.png"), "shot.png"],
+      [UPLOAD_ROOT, "serve-sim-uploads"],
+    ]) {
+      const result = await run("mic.status", { stdout: { ok: true, source: "file", arg } });
+      expect(JSON.parse(result.stdout).arg).toBe(shown);
+      // The same path in a text keeps no directory, inside the upload root or not.
+      const failed = await run("mic.enable", { stderr: `File not found: ${arg}`, exit: 1 });
+      expect(failed.stderr).not.toContain("serve-sim-uploads/");
+      expect(failed.stderr).not.toContain("secret/");
+    }
+  });
+
   test("leaves the output of other actions as it is", async () => {
     const stdout = JSON.stringify({ arg: `${HOST_DIR}/take-1.wav`, pid: 4321 });
     process.env.TEST_MIC_JSON = stdout;
@@ -510,19 +674,50 @@ describe("mic action output for a remote viewer", () => {
   });
 });
 
+// The real enable, with a helper that exits at once: the error has the path of the helper's log,
+// which is under the state directory. Here that directory has a space in its name.
+describe("a failed enable of the real mic runtime", () => {
+  const FAILING_CLI = join(import.meta.dir, "fixtures/mic-enable-failure.child.ts");
+  let root: string;
+  let previousStateDir: string | undefined;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "mic host action "));
+    previousStateDir = process.env.SERVE_SIM_STATE_DIR;
+    process.env.SERVE_SIM_STATE_DIR = join(root, "private state");
+  });
+
+  afterAll(() => {
+    if (previousStateDir === undefined) delete process.env.SERVE_SIM_STATE_DIR;
+    else process.env.SERVE_SIM_STATE_DIR = previousStateDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("names the helper's log on stderr without its directory", async () => {
+    const udid = randomUUID().toUpperCase();
+    const result = await runHostActionAsync(
+      { action: "mic.enable", params: { udid, source: "silence" } },
+      FAILING_CLI,
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.trim()).toBe(
+      `mic helper exited early (status 1) — see log at ${udid}.log`,
+    );
+    // The enable did run: the log of the helper is where the message of the host says.
+    expect(readFileSync(join(root, "private state", "simmic", `${udid}.log`), "utf8")).toBe("");
+  }, 30_000);
+});
+
 describe("redactAbsolutePaths", () => {
+  const home = homedir();
+
   test("keeps only the last part of an absolute path", () => {
     expect(redactAbsolutePaths(`audio file not found: ${HOST_DIR}/take-1.wav`)).toBe(
       "audio file not found: take-1.wav",
     );
-    expect(redactAbsolutePaths(`see log at ${homedir()}/.serve-sim/simmic/${UDID}.log`)).toBe(
+    expect(redactAbsolutePaths(`see log at ${home}/.serve-sim/simmic/${UDID}.log`)).toBe(
       `see log at ${UDID}.log`,
-    );
-    expect(redactAbsolutePaths(`${homedir()}/notes.txt and "/opt/audio/a.wav", (/etc/hosts)`)).toBe(
-      'notes.txt and "a.wav", (hosts)',
-    );
-    expect(redactAbsolutePaths("--file=/opt/audio/a.wav and x-/opt/audio/b.wav")).toBe(
-      "--file=a.wav and x-b.wav",
     );
     expect(redactAbsolutePaths("connect ENOENT /tmp/serve-sim-mic-0123456789ab.sock")).toBe(
       "connect ENOENT serve-sim-mic-0123456789ab.sock",
@@ -530,6 +725,164 @@ describe("redactAbsolutePaths", () => {
     expect(
       redactAbsolutePaths("/var/folders/ab/cdef/T/serve-sim-uploads/clip.wav is missing"),
     ).toBe("<tmp> is missing");
+    expect(redactAbsolutePaths(`the home directory is ${home}`)).toBe("the home directory is ~");
+    expect(redactAbsolutePaths("/Volumes/Studio/secret/My Clip (1).wav")).toBe("My Clip (1).wav");
+    expect(redactAbsolutePaths(`    at enable (${HOST_DIR}/src/mic.ts:12:3)`)).toBe(
+      "    at enable (mic.ts:12:3)",
+    );
+  });
+
+  // Each row is a text that showed a directory of the host before, or that lost a part of a
+  // relative path. [what, text, result]
+  const rows: [string, string, string][] = [
+    [
+      "a space in a directory name",
+      "needs absolute paths to existing dylibs: /Volumes/Acme Studio/private/libExtra.dylib",
+      "needs absolute paths to existing dylibs: libExtra.dylib",
+    ],
+    [
+      "a space in a state directory under the home directory",
+      `see log at ${home}/My Project/state/simmic/${UDID}.log`,
+      `see log at ${UDID}.log`,
+    ],
+    [
+      "a space in a Simulator container",
+      `File not found: ${home}/Library/Developer/CoreSimulator/Devices/${UDID}/data/Documents/Client Secret/clip.wav`,
+      "File not found: clip.wav",
+    ],
+    ["Application Support", `${home}/Library/Application Support/SomeApp/secret.wav`, "secret.wav"],
+    ["an apostrophe", "/Volumes/Alice's Mac/secret/clip.wav", "clip.wav"],
+    [
+      "brackets",
+      "Not a regular file: /Volumes/Takes (old)/secret/clip.wav",
+      "Not a regular file: clip.wav",
+    ],
+    ["a comma", "/Volumes/Acme, Inc/secret/clip.wav", "clip.wav"],
+    ["a colon", "/Volumes/a:b/secret/clip.wav", "clip.wav"],
+    ["a semicolon", "/Volumes/a;b/secret/clip.wav", "clip.wav"],
+    ["a quote and a backtick", '/Volumes/a"b`c/secret/clip.wav', "clip.wav"],
+    [
+      "a space under the temporary directory",
+      "/var/folders/xx/yy/T/My Folder/clip.wav",
+      "clip.wav",
+    ],
+    [
+      "a temporary path that redactHostPaths cut at a space",
+      "File not found: <tmp> Folder/secret/clip.wav",
+      "File not found: clip.wav",
+    ],
+    ["a file URL", "file:///Volumes/Studio/secret/clip.wav", "clip.wav"],
+    ["a file URL with a host", "file://localhost/Volumes/Studio/secret/clip.wav", "clip.wav"],
+    ["a file URL in the home directory", `file://${home}/Music/secret/clip.wav`, "clip.wav"],
+    [
+      "a file URL in the home directory, after redactHostPaths",
+      "file://~/Music/secret/clip.wav",
+      "clip.wav",
+    ],
+    [
+      "a file URL with an encoded space",
+      "could not open (file:///Volumes/Acme%20Studio/secret/clip.wav)",
+      "could not open (clip.wav)",
+    ],
+    ["angle brackets", "</Volumes/Studio/secret/clip.wav>", "<clip.wav>"],
+    ["the home directory of another user", "~otheruser/secret/clip.wav", "clip.wav"],
+    ["a directory next to the home directory", `${home} (old)/secret/clip.wav`, "clip.wav"],
+    [
+      "a directory next to the home directory, after redactHostPaths",
+      "File not found: ~ (old)/secret/clip.wav",
+      "File not found: clip.wav",
+    ],
+    [
+      "the home directory after a name character",
+      `--log=x${home}/secret dir/helper.log`,
+      "--log=xhelper.log",
+    ],
+    [
+      "a temporary path after other directories",
+      "/System/Volumes/Data/var/folders/xx/yy/T/clip.wav",
+      "<tmp>",
+    ],
+    ["the home directory after other directories", `/System/Volumes/Data${home}`, "~"],
+    [
+      "the home directory after other directories, after redactHostPaths",
+      "open /System/Volumes/Data~ failed",
+      "open ~ failed",
+    ],
+    [
+      "a Node error with a quoted path",
+      `ENOENT: no such file or directory, open '${home}/My Files/a.wav'`,
+      "ENOENT: no such file or directory, open 'a.wav'",
+    ],
+    [
+      "an absolute path with letters that are not ASCII",
+      "/Volumes/zażółć gęślą/jaźń/clip.wav",
+      "clip.wav",
+    ],
+    [
+      "a relative path that starts with a letter that is not ASCII",
+      "zażółć/secret/clip.wav",
+      "zażółć/secret/clip.wav",
+    ],
+    [
+      "one path for each line",
+      "a /Volumes/x y/1.wav\nb keep/this\r\n/Volumes/q r/s/2.wav",
+      "a 1.wav\nb keep/this\r\n2.wav",
+    ],
+    [
+      "more than one path in a line: only the last file name stays",
+      `${home}/notes.txt and "/opt/audio/a.wav", (/etc/hosts)`,
+      "hosts)",
+    ],
+    [
+      "a path after a hyphen, and a second path",
+      "--file=/opt/audio/a.wav and x-/opt/my audio/b.wav",
+      "--file=b.wav",
+    ],
+  ];
+  test.each(rows)("shows no directory: %s", (_what, text, result) => {
+    expect(redactAbsolutePaths(text)).toBe(result);
+  });
+
+  test("finds a path that the caller knows, where no rule finds its start", () => {
+    const file = "/opt/my takes/clip 1.wav";
+    // `x/opt/…` has the form of a relative path.
+    expect(redactAbsolutePaths(`source=x${file}: not a WAVE file`, [file])).toBe(
+      "source=xclip 1.wav: not a WAVE file",
+    );
+    expect(redactAbsolutePaths(`x${file}.bak and x${file}/part 2/a.wav`, [file])).toBe("xa.wav");
+    expect(redactAbsolutePaths("xfile:///opt/my%20takes/clip%201.wav", [file])).toBe(
+      "xfile://clip 1.wav",
+    );
+    // A known path that is the end of a longer path: the directories before it do not stay.
+    expect(redactAbsolutePaths("open /Volumes/Acme Studio/b/clip.wav", ["/b/clip.wav"])).toBe(
+      "open clip.wav",
+    );
+    expect(redactAbsolutePaths(`${home} and /Volumes/Acme Studio${file}`, [file])).toBe(
+      "clip 1.wav",
+    );
+    // A path that only starts with the same characters is not that file.
+    expect(redactAbsolutePaths(`x${file}-evil/secret/b.wav`, [file])).toBe("xb.wav");
+  });
+
+  test("finds the state directory and the caller's dylibs by their exact paths", () => {
+    const names = ["SERVE_SIM_STATE_DIR", "SERVE_SIM_ADDITIONAL_DYLIBS"] as const;
+    const previous = names.map((name) => process.env[name]);
+    process.env.SERVE_SIM_STATE_DIR = "/srv/My State";
+    process.env.SERVE_SIM_ADDITIONAL_DYLIBS = "/opt/Acme Tools/libOne.dylib:/opt/b/libTwo.dylib";
+    try {
+      expect(redactAbsolutePaths(`log=x/srv/My State/simmic/${UDID}.log`)).toBe(`log=x${UDID}.log`);
+      expect(redactAbsolutePaths("state=x/srv/My State is not a directory")).toBe(
+        "state=xMy State is not a directory",
+      );
+      expect(redactAbsolutePaths("dylib=x/opt/Acme Tools/libOne.dylib is not signed")).toBe(
+        "dylib=xlibOne.dylib is not signed",
+      );
+    } finally {
+      names.forEach((name, index) => {
+        if (previous[index] === undefined) delete process.env[name];
+        else process.env[name] = previous[index];
+      });
+    }
   });
 
   test("leaves text that is not an absolute path", () => {
@@ -541,6 +894,10 @@ describe("redactAbsolutePaths", () => {
       "ring /serve-sim-mic-0123abcd",
       "see http://127.0.0.1:3100/helper/status",
       "relative/path/clip.wav",
+      "my takes/old (1)/clip.wav",
+      "./takes/clip.wav and ../takes/clip.wav",
+      "about ~3 s of audio",
+      "backup~/clip.wav",
     ]) {
       expect(redactAbsolutePaths(text)).toBe(text);
     }

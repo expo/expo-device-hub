@@ -41,15 +41,16 @@ const STATE_FIELDS = [
 // Free text that can contain a path of the host.
 const STATUS_TEXT_FIELDS = ["error", "playbackError"] as const;
 
-// What the `--quiet` output of `mic enable`, `switch`, `play` and `disable` adds. Only the
-// client whose action selected the stream gets the token of that selection.
-const ACTION_FIELDS = ["enabled", "stopped", "present", "helperRelaunched", "streamSelection"];
+// What the `--quiet` output of `mic enable`, `switch`, `play` and `disable` adds. The token of a
+// stream selection (`streamSelection`) is not here: see micActionStreamSelection.
+const ACTION_FIELDS = ["enabled", "stopped", "present", "helperRelaunched"];
 const ACTION_TEXT_FIELDS = [...STATUS_TEXT_FIELDS, "initialError"];
 
 function pickForPreview(
   reply: Record<string, unknown>,
   fields: readonly string[],
   textFields: readonly string[],
+  knownPaths: readonly string[] = [],
 ): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
   for (const field of fields) {
@@ -60,7 +61,7 @@ function pickForPreview(
   else if (reply.arg === null) safe.arg = null;
   for (const field of textFields) {
     const text = reply[field];
-    if (typeof text === "string") safe[field] = redactAbsolutePaths(text);
+    if (typeof text === "string") safe[field] = redactAbsolutePaths(text, knownPaths);
   }
   return safe;
 }
@@ -85,18 +86,76 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Makes the stdout of a `mic.*` host action safe for a remote viewer. `--quiet` output is one
  * JSON object. Output of another shape is text, and its paths are reduced.
  */
-export function sanitizeMicActionStdout(action: string, stdout: string): string {
+function sanitizeMicActionStdout(
+  action: string,
+  stdout: string,
+  knownPaths: readonly string[],
+): string {
   if (!stdout) return stdout;
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return redactAbsolutePaths(stdout);
+    return redactAbsolutePaths(stdout, knownPaths);
   }
-  if (!isRecord(parsed)) return redactAbsolutePaths(stdout);
+  if (!isRecord(parsed)) return redactAbsolutePaths(stdout, knownPaths);
   const safe =
     action === "mic.status"
       ? micStatusForPreview(parsed)
-      : pickForPreview(parsed, [...STATE_FIELDS, ...ACTION_FIELDS], ACTION_TEXT_FIELDS);
+      : pickForPreview(parsed, [...STATE_FIELDS, ...ACTION_FIELDS], ACTION_TEXT_FIELDS, knownPaths);
   return `${JSON.stringify(safe)}${stdout.endsWith("\n") ? "\n" : ""}`;
+}
+
+/** The file that the request named, as the client wrote it and as serve-sim passed it on. */
+function requestedFilePaths(params: unknown): string[] {
+  const target = isRecord(params) ? params.target : undefined;
+  if (typeof target !== "string" || !target) return [];
+  const parsed = ConfinedPath.safeParse(target);
+  return parsed.success ? [target, parsed.data] : [target];
+}
+
+// The token of a stream selection contains `helperInstance`, and `<helperInstance>-<count + 1>`
+// is the next token. So no reply has it. serve-sim itself needs it for the helper's `audio`
+// handshake, and reads it here by the result object of the action that made the selection.
+// @ref LLP 0026#ios-cli-host-actions-and-status — rule 7: the token of a stream selection stays in serve-sim
+const streamSelections = new WeakMap<object, string>();
+
+function committedStreamSelection(action: string, stdout: string): string | undefined {
+  // A status shows the selection of another client, so it is never a source of the token.
+  if (action !== "mic.enable" && action !== "mic.switch") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    const token = isRecord(parsed) ? parsed.streamSelection : undefined;
+    return typeof token === "string" && token !== "" ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The token of the stream selection that a `mic.enable` or `mic.switch` action committed.
+ * `result` must be the object that `runHostActionAsync` returned for that action. A copy of it,
+ * and what a client gets of it, has no token.
+ */
+export function micActionStreamSelection(result: object): string | undefined {
+  return streamSelections.get(result);
+}
+
+/**
+ * Makes the result of a `mic.*` host action safe for a remote viewer: the listed fields of its
+ * stdout, and no path of the host in its text or in its stderr.
+ */
+export function micActionResultForPreview<
+  T extends { stdout: string; stderr: string; exitCode: number },
+>(action: string, params: unknown, result: T): T {
+  const knownPaths = requestedFilePaths(params);
+  const safe = {
+    ...result,
+    stdout: sanitizeMicActionStdout(action, result.stdout, knownPaths),
+    stderr: redactAbsolutePaths(result.stderr, knownPaths),
+  };
+  const selection =
+    result.exitCode === 0 ? committedStreamSelection(action, result.stdout) : undefined;
+  if (selection !== undefined) streamSelections.set(safe, selection);
+  return safe;
 }
