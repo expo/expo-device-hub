@@ -1,8 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EMULATOR_PORT_MAX, EMULATOR_PORT_MIN, freeEmulatorPort } from "../free-emulator-port";
+import {
+  EMULATOR_PORT_MAX,
+  EMULATOR_PORT_MIN,
+  freeEmulatorPort,
+  freeGrpcPort,
+} from "../free-emulator-port";
 import { clearSdkRootsCache } from "../sdk-paths";
 
 const lister =
@@ -99,3 +105,24 @@ describe.skipIf(process.platform === "win32")(
     });
   },
 );
+
+describe("freeGrpcPort", () => {
+  const listen = (port: number) =>
+    new Promise<Server>((resolve) => {
+      const server = createServer().listen({ port, host: "127.0.0.1" }, () => resolve(server));
+    });
+
+  test("keeps a free port, and replaces a taken one with another free port", async () => {
+    const held = await listen(0);
+    const taken = (held.address() as AddressInfo).port;
+    try {
+      const other = await freeGrpcPort(taken);
+      expect(other).not.toBe(taken);
+      const check = await listen(other);
+      check.close();
+      expect(await freeGrpcPort(other)).toBe(other);
+    } finally {
+      held.close();
+    }
+  });
+});

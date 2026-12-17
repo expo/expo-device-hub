@@ -1,7 +1,8 @@
 import { homedir } from "node:os";
 import { defaultAvdGpu } from "./avd-gpu";
-import { emulatorSerial, formatEmulatorCommand, spawnEmulator } from "./emulator";
+import { emulatorGrpcPort, emulatorSerial, formatEmulatorCommand, spawnEmulator } from "./emulator";
 import { type AndroidUtilsResult, reportError, result } from "./errors";
+import { freeGrpcPort } from "./free-emulator-port";
 import { resolveEmulatorPath } from "./sdk-paths";
 import type { BootDeviceOptions, BootedDevice, EmulatorExit } from "./types";
 
@@ -17,6 +18,7 @@ import type { BootDeviceOptions, BootedDevice, EmulatorExit } from "./types";
  * from the Android SDK (see `resolveSdkRoot`). Without `options.gpu`, the GPU
  * mode is selected for the host only when the AVD has no saved GPU settings.
  * Saved or unreadable settings omit the flag so the emulator keeps control.
+ * gRPC starts with a token on the console port + 3000, or on a free port when that one is taken.
  * The result's `value` is `null`
  * if the process could not be spawned, with the invocation-specific failure in
  * `error`.
@@ -33,6 +35,7 @@ export async function bootDevice(
           : await defaultAvdGpu(bootOptions.name, {
               env: { ...process.env, ...bootOptions.env },
             }),
+      grpcPort: bootOptions.grpcPort ?? (await freeGrpcPort(emulatorGrpcPort(bootOptions.port))),
     };
     const emulator = resolveEmulatorPath(process.env, homedir());
     const spawned = await spawnEmulator(emulator, options);

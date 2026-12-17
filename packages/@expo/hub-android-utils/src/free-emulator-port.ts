@@ -1,3 +1,4 @@
+import { type AddressInfo, createServer } from "node:net";
 import { type AndroidUtilsResult, result } from "./errors";
 import { type ListAdbSerialsFn, listAdbSerials } from "./wait-for-adb-offline";
 
@@ -40,4 +41,31 @@ export async function freeEmulatorPort(
     if (!used.has(port) && !reservedPorts.has(port)) return result(port);
   }
   throw new Error("No free emulator console port available");
+}
+
+/** Listens on 127.0.0.1 at `port` (0: the OS picks one), closes, and resolves with the port. */
+function listenOnce(port: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen({ port, host: "127.0.0.1", exclusive: true }, () => {
+      const bound = (server.address() as AddressInfo).port;
+      server.close(() => resolve(bound));
+    });
+  });
+}
+
+/**
+ * The emulator's gRPC port: `preferred` when 127.0.0.1 can listen on it, otherwise a free port
+ * that the OS picks. Another program can hold the paired port (8554 is also an RTSP port). With
+ * 127.0.0.1 taken, emulator 37.3.10 (macOS) still named the port and a token, but listened only
+ * on [::1], so calls to 127.0.0.1 reached the other program. Readers take the port from the
+ * discovery file, not from the pairing.
+ */
+export async function freeGrpcPort(preferred: number): Promise<number> {
+  try {
+    return await listenOnce(preferred);
+  } catch {
+    return listenOnce(0);
+  }
 }

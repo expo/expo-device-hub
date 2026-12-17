@@ -81,19 +81,22 @@ if (created) {
   operational failure.
 - `bootDevice(options)` launches the AVD headlessly via the `emulator` binary
   (`-no-window -no-audio -no-metrics -gpu <mode> -no-boot-anim`), with usage metrics
-  collection disabled to avoid the consent warning or prompt. `options.gpu` sets
+  collection disabled to avoid the consent warning or prompt. It starts gRPC at boot with
+  a token (`-grpc <console port + 3000> -grpc-use-token`, or a free port when that one is
+  taken; `options.grpcPort` sets it), so the emulator's discovery file names the gRPC port
+  and the token. `options.gpu` sets
   the mode; `null` omits the flag. Without an explicit mode, saved AVD GPU
   settings (including Auto) are preserved. A readable AVD without GPU settings
   gets `host` on a physical Apple-silicon Mac, `auto` elsewhere. The emulator is
   detached so it keeps running after the parent exits. Returns as soon as the
   process is spawned — not once Android has finished booting — so wait for boot
   with adb using the returned `value.serial` (`emulator-<port>`).
-  `extraArgs` appends emulator flags after `-port`, verbatim.
+  `extraArgs` appends emulator flags after `-grpc-use-token`, verbatim.
   `EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS` appends more, with quotes or backslashes
   preserving spaces within one argument (for example, `-data "/tmp/my data.img"`).
   A `-gpu` there overrides the built-in one, for example `-gpu auto` to keep
-  software rendering on an Apple silicon Mac. Don't pass `-avd` or
-  `-port`; `bootDevice` sets those.
+  software rendering on an Apple silicon Mac. Don't pass `-avd`,
+  `-port`, `-grpc`, or `-grpc-use-jwt`; `bootDevice` sets the gRPC port and its token.
 
 All four resolve their binaries the same way as `listDevices()` and return
 `{ value, error }`: the listers use `[]`, `createDevice` uses `false`, and
