@@ -516,6 +516,9 @@ function wireExecSocket(
       })
       .then((result) => {
         try {
+          // The hook gets the object that `runHostActionAsync` returned, and the client gets a
+          // copy of its fields: serve-sim reads the token of a mic stream selection by the object.
+          // @ref LLP 0026#ios-cli-host-actions-and-status — rule 7: the token of a stream selection stays in serve-sim
           opts.onActionResult?.(action, params, result, closed ? null : socketOwner);
           if (
             result.exitCode === 0 &&

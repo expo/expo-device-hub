@@ -5,6 +5,7 @@ import net from "net";
 import WebSocket from "ws";
 
 import { micHelperSocketFile } from "../../capabilities/mic/helper";
+import { micActionResultForPreview } from "../../capabilities/mic/preview";
 import * as hostActions from "../../host-actions";
 import { simMiddleware } from "../../middleware";
 import { servePreview, type PreviewServer } from "../../runtime";
@@ -52,14 +53,17 @@ function framedChunks(bytes: Buffer): Buffer[] {
 
 beforeAll(async () => {
   state = useTempStateDir();
-  action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => ({
-    stdout:
-      (msg.params as { source?: unknown } | undefined)?.source === "stream"
-        ? JSON.stringify({ ok: true, source: "stream", streamSelection: SELECTION })
-        : "",
-    stderr: "",
-    exitCode: 0,
-  }));
+  // As `runHostActionAsync`: stdout has no token, and serve-sim reads it by the result object.
+  action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) =>
+    micActionResultForPreview(String(msg.action), msg.params, {
+      stdout:
+        (msg.params as { source?: unknown } | undefined)?.source === "stream"
+          ? JSON.stringify({ ok: true, source: "stream", streamSelection: SELECTION })
+          : "",
+      stderr: "",
+      exitCode: 0,
+    }),
+  );
 
   rmSync(helperPath, { force: true });
   helper = net.createServer((socket) => {

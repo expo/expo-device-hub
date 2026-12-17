@@ -56,6 +56,7 @@
     "src/capabilities/runtime/assets.ts",
     "src/capabilities/mic/frames.ts",
     "src/capabilities/mic/helper.ts",
+    "src/capabilities/mic/stream-selection.ts",
     "src/process-utils.ts",
     "src/connect-to-fetch.ts",
     "src/middleware.ts",

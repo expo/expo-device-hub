@@ -14,6 +14,7 @@ import {
   writeMicAudio,
 } from "../capabilities/mic/frames";
 import { micHelperSocketFile, sendMicHelperCommand } from "../capabilities/mic/helper";
+import { micActionResultForPreview } from "../capabilities/mic/preview";
 
 const HELPER_PATH = join(import.meta.dir, "../../dist/simmic/serve-sim-mic-helper");
 
@@ -177,6 +178,14 @@ describeIf("mic-frames pushed audio integration with SimMicHelper", () => {
     }
   }
 
+  /** The result of a `mic.switch` to the stream as `runHostActionAsync` returns it. */
+  const switchResult = (stdout: string) =>
+    micActionResultForPreview(
+      "mic.switch",
+      { udid, source: "stream" },
+      { stdout, stderr: "", exitCode: 0 },
+    );
+
   /** Selects the stream as a client does, and returns the token of that selection. */
   async function selectStream(): Promise<string> {
     const reply = await sendMicHelperCommand(udid, { action: "switch", source: "stream" });
@@ -241,12 +250,12 @@ describeIf("mic-frames pushed audio integration with SimMicHelper", () => {
     expect(shm).not.toBeNull();
     if (!shm) return;
 
-    // The claim comes from the reply to the switch, as on `/exec-ws`.
+    // The claim comes from the token that serve-sim kept for the switch, as on `/exec-ws`.
     const selected = await sendMicHelperCommand(udid, { action: "switch", source: "stream" });
     applyMicActionResult(
       "mic.switch",
       { udid, source: "stream" },
-      { exitCode: 0, stdout: JSON.stringify(selected) },
+      switchResult(JSON.stringify(selected)),
       owner,
     );
     expect(ownsMicAudioStream(udid, owner)).toBe(true);
@@ -415,7 +424,7 @@ describeIf("mic-frames pushed audio integration with SimMicHelper", () => {
     applyMicActionResult(
       "mic.switch",
       { udid, source: "stream" },
-      { exitCode: 0, stdout: JSON.stringify({ ok: true, streamSelection: Number(count) }) },
+      switchResult(JSON.stringify({ ok: true, streamSelection: Number(count) })),
       numeric,
     );
     expect(ownsMicAudioStream(udid, numeric)).toBe(false);

@@ -8,8 +8,10 @@ import { dirname, join } from "path";
 import {
   applyMicActionResult,
   closeMicAudioStreams,
+  ownsMicAudioStream,
   writeMicAudio,
 } from "../capabilities/mic/frames";
+import { micActionResultForPreview } from "../capabilities/mic/preview";
 import * as device from "../device";
 import { clearEventLogForTests, readEventLog } from "../event-log";
 import * as hostActions from "../host-actions";
@@ -52,6 +54,15 @@ interface Helper {
   received: () => Buffer;
 }
 
+/** The result of a mic action as `runHostActionAsync` returns it, from the output of the CLI. */
+function actionResult(msg: { action?: unknown; params?: unknown }, stdout: string) {
+  return micActionResultForPreview(String(msg.action), msg.params, {
+    stdout,
+    stderr: "",
+    exitCode: 0,
+  });
+}
+
 let state: ReturnType<typeof useTempStateDir>;
 let action: ReturnType<typeof spyOn>;
 const sockets: Socket[] = [];
@@ -62,15 +73,16 @@ const paths: string[] = [];
 beforeEach(() => {
   state = useTempStateDir();
   clearEventLogForTests();
-  // As `mic enable --stream --quiet`: the reply to a stream selection has its token.
-  action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => ({
-    stdout:
+  // As `runHostActionAsync` for `mic enable --stream --quiet`: stdout has no token, and serve-sim
+  // reads the token of the stream selection by the result object.
+  action = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) =>
+    actionResult(
+      msg,
       (msg.params as { source?: unknown } | undefined)?.source === "stream"
         ? JSON.stringify({ ok: true, source: "stream", streamSelection: SELECTION })
         : "",
-    stderr: "",
-    exitCode: 0,
-  }));
+    ),
+  );
 });
 
 afterEach(async () => {
@@ -251,14 +263,12 @@ test("audio after the helper socket is removed triggers micStopped for the owner
   expect(socket.replies.filter((reply) => "micStopped" in reply)).toEqual([{ micStopped: udid }]);
 });
 
-test("a stream enable whose reply has no token gets micStopped and reaches no helper", async () => {
+test("a stream enable for which serve-sim has no token gets micStopped and reaches no helper", async () => {
   const udid = randomUUID().toUpperCase();
   const mic = await helper(udid);
-  action.mockResolvedValue({
-    stdout: JSON.stringify({ ok: true, source: "stream" }),
-    stderr: "",
-    exitCode: 0,
-  });
+  action.mockImplementation(async (msg: { action?: unknown; params?: unknown }) =>
+    actionResult(msg, JSON.stringify({ ok: true, source: "stream" })),
+  );
   const socket = await connect(middleware());
   await enableMicStream(socket, udid, 1);
 
@@ -378,17 +388,13 @@ test("a mic stream switch still queued when its socket closes never runs", async
     release = resolve;
   });
   let calls = 0;
-  action.mockImplementation(async (msg: { params?: { source?: string } }) => {
+  action.mockImplementation(async (msg: { action?: unknown; params?: { source?: string } }) => {
     if (++calls === 2) await slow;
     if (msg.params?.source !== "stream") return { stdout: "", stderr: "", exitCode: 0 };
     selection++;
     for (const socket of connections) socket.destroy();
     connections.clear();
-    return {
-      stdout: JSON.stringify({ streamSelection: `${INSTANCE}-${selection}` }),
-      stderr: "",
-      exitCode: 0,
-    };
+    return actionResult(msg, JSON.stringify({ streamSelection: `${INSTANCE}-${selection}` }));
   });
 
   const sim = middleware();
@@ -460,7 +466,7 @@ printf '{"ok":true,"source":"file","playbackState":"playing","arg":"/Users/examp
   }
 });
 
-test("mic.enable over exec-ws gives the viewer the token and no process of the host", async () => {
+test("mic.enable over exec-ws gives the viewer no token and no process of the host, and the relay the token", async () => {
   const udid = randomUUID().toUpperCase();
   const mic = await helper(udid);
   // What `mic enable --stream --quiet` prints on the host, with fields that are not for a viewer.
@@ -507,12 +513,19 @@ printf '{"ok":true,"enabled":true,"source":"stream","arg":null,"streamSelection"
       enabled: true,
       source: "stream",
       arg: null,
-      streamSelection: SELECTION,
       initialError: "could not open secret.wav",
     });
+    // No part of the message has the token, or the helper process that is its secret part.
+    const message = JSON.stringify(reply);
+    expect(message).not.toContain("streamSelection");
+    expect(message).not.toContain("helperInstance");
+    expect(message).not.toContain(SELECTION);
+    expect(message).not.toContain(INSTANCE);
 
-    // The relay made its claim from that reply: the helper gets the same token.
+    // The relay made its claim with the token that serve-sim kept for that action: the helper
+    // gets the token that the CLI printed.
     expect(owner).not.toBeNull();
+    expect(ownsMicAudioStream(udid, owner!)).toBe(true);
     expect(writeMicAudio(udid, 48_000, PCM, owner!)).toBe(true);
     await until(() => mic.received().length >= 4 + PCM.length);
     expect(mic.handshake()).toMatchObject({ action: "audio", selection: SELECTION });
