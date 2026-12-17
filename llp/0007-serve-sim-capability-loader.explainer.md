@@ -122,7 +122,9 @@ and startup policy follow [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.exp
 
 The microphone's capability runtime, helper control and native asset lookup live
 in `capabilities/mic/`, with the same files as the camera: `assets.ts`,
-`helper.ts`, `runtime.ts`, `frames.ts` and `index.ts`. The CLI entry and the device
+`helper.ts`, `runtime.ts`, `frames.ts` and `index.ts`, and two more:
+`preview.ts` reduces what a client sees, and `stream-selection.ts` keeps the
+stream token of an action result. The CLI entry and the device
 lifecycle use the module entry point. `helper.ts` reads state paths directly, and is
 in the published source list, like the camera's helper. `frames.ts` sends the audio
 of a viewer's browser microphone to the helper, and is in that list too, with
