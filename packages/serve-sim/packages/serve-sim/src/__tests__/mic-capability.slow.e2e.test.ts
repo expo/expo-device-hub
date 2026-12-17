@@ -66,6 +66,12 @@ const REPLAY_SPEC: TwoToneSpec = {
 // limit) and `readInsert` (30 s) where the test calls them, and 10 s. The slowest calls in 3
 // runs on iOS 27.2 (one Mac) were `mic enable` at 1.5 s and `simctl launch` at 0.2 s.
 const BLOCKING_CALL_TIMEOUT_MS = 20_000;
+// `mic enable` and `mic disable` arm or remove the capability loader: their `simctl spawn
+// launchctl` steps have limits of 15 s to 30 s each, up to about 150 s in all (`publishLaunchState`
+// and `removeCapabilityLoader` in src/capabilities/runtime/manager.ts). A 20 s limit could stop
+// the CLI inside its own budget, so these two subcommands get 180 s. Each test timeout below
+// is the sum in its comment plus 160 s for each `mic enable` and `mic disable` call.
+const MIC_LOADER_CALL_TIMEOUT_MS = 180_000;
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(SERVE_SIM_CLI) && existsSync(FIXTURE);
 let scratch = "";
@@ -75,7 +81,10 @@ requireE2E("mic lifecycle", ready);
 
 function cli(args: string[]): string {
   return runServeSimCli(["mic", ...args, "-d", udid!, "--quiet"], {
-    timeoutMs: BLOCKING_CALL_TIMEOUT_MS,
+    timeoutMs:
+      args[0] === "enable" || args[0] === "disable"
+        ? MIC_LOADER_CALL_TIMEOUT_MS
+        : BLOCKING_CALL_TIMEOUT_MS,
   });
 }
 
@@ -404,7 +413,7 @@ beforeAll(async () => {
   }
   await armCapabilityLoader(udid!);
   springboard = springboardPid(udid!);
-}, 120_000);
+}, 280_000);
 
 afterAll(async () => {
   try {
@@ -433,7 +442,7 @@ afterAll(async () => {
     if (scratch) rmSync(scratch, { recursive: true, force: true });
     stateDir?.restore();
   }
-}, 120_000);
+}, 280_000);
 
 describe.skipIf(!ready)("device-wide mic lifecycle", () => {
   // Awaited: 30 s (applyDefaultCapabilities) + 1 s + 30 s (record) = 61 s. Blocking: 1 launch (2)
@@ -470,7 +479,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         }
       }
     }
-  }, 241_000);
+  }, 401_000);
 
   // Awaited: 2 records of 30 s = 60 s. Blocking: enable (1), 2 launches (4), and the `finally`
   // (2) = 140 s. With 10 s: 210 s.
@@ -489,7 +498,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 210_000);
+  }, 530_000);
 
   // Awaited: 3 records of 30 s = 90 s. Blocking: enable (1), 3 launches (6), and the `finally`
   // (2) = 180 s. With 10 s: 280 s.
@@ -509,7 +518,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 280_000);
+  }, 600_000);
 
   // Awaited: 30 s (applyDefaultCapabilities) + 25 s + 30 s + 30 s + 5 s + 45 s = 165 s. Blocking:
   // enable (1), 1 launch (2), 3 changes (3), and the `finally` (2) = 160 s. With 10 s: 335 s.
@@ -580,7 +589,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         }
       }
     }
-  }, 335_000);
+  }, 655_000);
 
   // Awaited: 60 s (the two launches, at the same time) + 30 s (the two waits, at the same time)
   // = 90 s. Blocking: enable (1), 2 prepareLaunch (2), and the `finally` (3) = 120 s,
@@ -636,7 +645,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(SECOND_APP);
       }
     }
-  }, 280_000);
+  }, 600_000);
 
   // Awaited: 2 s + 25 s + 5 s + 1.2 s + 25 s + 25 s + 5 s + 15 s + 0.2 s + 3 s + 30 s = 136.4 s.
   // Blocking: enable (1), 4 launches (8), play (1), and the `finally` (2) = 240 s. With 10 s:
@@ -743,7 +752,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 387_000);
+  }, 707_000);
 
   // Awaited: 2 records of 30 s = 60 s. Blocking: enable (1), 3 refused calls (3), 2 launches (4),
   // switch (1), and the `finally` (2) = 220 s. With 10 s: 290 s.
@@ -770,5 +779,5 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 290_000);
+  }, 610_000);
 });

@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, AndroidUtils, CI
 **Author:** Eric Dauenhauer (with Claude Code)
 **Date:** 2026-11-24
-**Revised:** 2026-12-17 (a restarted reader joins the same stream at the newest frame; a paused file resumes at the writer's position, not at a reader's; a viewer gets no process ID in error text); 2026-12-16 (a cut FLAC on macOS 26.5 fails as a decode error; host actions: no `lastHookPid` in `hookHealth`, the client's spelling of the UDID); 2026-12-15 (host-side helper lifecycle; host actions: path redaction by line, the stream selection token stays in serve-sim; CI gate: 6.0 s overlap clips and continuous RemoteIO replay check; CI gate: 6.0 s overlap clips and continuous RemoteIO replay check, with tone checks in 20 ms windows and local numbers marked as local); 2026-12-14 (host-side helper lifecycle; CLI, host actions and status); 2026-12-10
+**Revised:** 2026-12-17 (a restarted reader joins the same stream at the newest frame; a paused file resumes at the writer's position, not at a reader's; a viewer gets no process ID in error text); 2026-12-16 (a cut FLAC on macOS 26.5 fails as a decode error; host actions: no `lastHookPid` in `hookHealth`, the client's spelling of the UDID); 2026-12-15 (host-side helper lifecycle; host actions: path redaction by line, the stream selection token stays in serve-sim; CI gate: 6.0 s overlap clips and continuous RemoteIO replay check, with tone checks in 20 ms windows and local numbers marked as local); 2026-12-14 (host-side helper lifecycle; CLI, host actions and status); 2026-12-10
 **Related:** LLP 0002, LLP 0003, LLP 0007, LLP 0011, LLP 0014
 
 > File paths such as `src/…` are relative to the package that the text names. Paths from the repository root start with `packages/`.
