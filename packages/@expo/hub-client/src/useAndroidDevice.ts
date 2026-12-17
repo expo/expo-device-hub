@@ -88,6 +88,7 @@ import {
 } from "./stream-switch";
 import { useAccessibility } from "./useAccessibility";
 import { useAndroidCamera } from "./useAndroidCamera";
+import { useAndroidMicrophone } from "./useAndroidMicrophone";
 import { type DeviceLocationBackend, useDeviceLocation } from "./useDeviceLocation";
 import { useAppPermissions } from "./useAppPermissions";
 import { useStreamSettingsResource } from "./useStreamSettingsResource";
@@ -695,6 +696,15 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       scopeRef: deviceScopeRef,
       token,
     });
+
+  const { microphoneSupported, ...microphoneState } = useAndroidMicrophone({
+    active,
+    baseUrl: baseUrl ?? null,
+    device: targetDevice,
+    scope: deviceScope,
+    scopeRef: deviceScopeRef,
+    token,
+  });
 
   const accessibilityLoader = useMemo<AccessibilityLoader | null>(
     () =>
@@ -2305,6 +2315,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
       activity: true,
       events: true,
       camera: cameraSupported,
+      microphone: microphoneSupported,
       accessibility: accessibilityAvailable,
       location: locationCapabilities,
       permissions: permissionsAvailable,
@@ -2316,6 +2327,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     }),
     [
       cameraSupported,
+      microphoneSupported,
       accessibilityAvailable,
       locationCapabilities,
       permissionsAvailable,
@@ -2371,6 +2383,7 @@ export function useAndroidDeviceClient(options: DeviceConnectionOptions): Device
     cameraError,
     setCameraImage,
     clearCameraImage,
+    ...microphoneState,
     ...accessibilityState,
     location,
     locationPending,
