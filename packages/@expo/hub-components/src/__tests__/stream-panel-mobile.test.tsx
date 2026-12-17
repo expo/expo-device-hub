@@ -167,6 +167,9 @@ describe("mobile browser microphone controls", () => {
       expect(toolbarWrapper(html)).toContain("display:none");
       expect(html).not.toContain('aria-label="Full screen"');
       expect(html).toContain('data-testid="mobile-microphone-controls"');
+      // Reserves the 56px top row above the device frame so the floating pill (12px + 40px)
+      // never overlaps or intercepts taps on the emulator screen.
+      expect(html).toContain("padding:calc(56px + env(safe-area-inset-top, 0px)) 8px");
       expect(html).toContain(statusText);
       // Rendered once in the floating container and omitted from the hidden toolbar.
       expect(html.match(new RegExp(`aria-label="${buttonLabel}"`, "g"))).toHaveLength(1);
@@ -291,6 +294,13 @@ describe("mobile browser microphone controls", () => {
       expect(floatingStyle.maxWidth).toBe("calc(100% - 100px)");
       expect(floatingStyle.zIndex).toBe(3);
 
+      // Reserves the 56px top row while the floating pill is visible so it stays clear of the
+      // device frame (12px top + 40px height = 52px <= 56px).
+      const section = renderer!.root.findByType("section");
+      expect(section.props.style.padding).toBe(
+        "calc(56px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))",
+      );
+
       // Only one Stop button and one status region exist (no duplicate in the hidden toolbar).
       const stopButtons = renderer!.root.findAll(
         (node) =>
@@ -312,13 +322,16 @@ describe("mobile browser microphone controls", () => {
       await act(async () => cancelButtons[0]!.props.onClick());
       expect(stopBrowserMicrophone).toHaveBeenCalledTimes(2);
 
-      // Idle hides the floating pill even while still in full screen.
+      // Idle hides the floating pill even while still in full screen and returns top padding to 8px.
       await act(async () => renderer!.update(renderPanel("idle")));
       expect(
         renderer!.root.findAll(
           (node) => node.props?.["data-testid"] === "mobile-microphone-controls",
         ),
       ).toHaveLength(0);
+      expect(section.props.style.padding).toBe(
+        "calc(8px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))",
+      );
 
       // Returning to streaming and exiting full screen moves the pill back into the toolbar only.
       await act(async () => renderer!.update(renderPanel("streaming")));

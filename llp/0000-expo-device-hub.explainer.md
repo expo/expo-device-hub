@@ -112,8 +112,8 @@ The mobile viewer provides a keyboard toggle when the client supports HID text
 events. It sits in the action bar directly after the Clipboard menu. The action bar is hidden while the
 keyboard is up and in full screen; if this browser is actively requesting or streaming
 microphone audio, its compact live-mic status pill and Stop/Cancel button stay visible pinned
-at the top-left corner (clear of the top-right Exit full screen button, without duplicating
-the hidden toolbar pill). With the keyboard up, the sidebar toggle and the
+in the reserved 56px top row at the top-left corner (clear of both the top-right Exit full
+screen button and the device screen below, without duplicating the hidden toolbar pill). With the keyboard up, the sidebar toggle and the
 full-screen button hide too, and the device takes that room; the phone's own keyboard
 controls dismiss the keyboard. An in-page full-screen toggle is pinned to the top-right
 corner, opposite the sidebar toggle, and shows a close icon while active. On a phone the

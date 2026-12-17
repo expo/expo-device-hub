@@ -202,6 +202,8 @@ export function StreamPanel({
           onStop: () => client.stopBrowserMicrophone(),
         }
       : undefined;
+  const showFloatingMicrophone =
+    viewport.mobile && toolbarHidden && browserMicrophone !== undefined;
   // If a host frame reloaded the dashboard after granting `allow="microphone"`,
   // prompt the user to click "Use browser mic" again. Dismiss once capture starts.
   useMicrophoneFrameGrantToast(Boolean(client.capabilities.microphone), {
@@ -261,7 +263,7 @@ export function StreamPanel({
         display: "flex",
         flexDirection: "column",
         padding: viewport.mobile
-          ? `calc(${toolbarHidden ? 8 : 56}px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))`
+          ? `calc(${toolbarHidden && !showFloatingMicrophone ? 8 : 56}px + env(safe-area-inset-top, 0px)) 8px calc(8px + env(safe-area-inset-bottom, 0px))`
           : 40,
         ...(presenting
           ? ({
@@ -289,10 +291,11 @@ export function StreamPanel({
               onKeys={client.sendKeyEvents}
             />
           )}
-          {toolbarHidden && browserMicrophone && (
+          {showFloatingMicrophone && (
             <div
               // Keep live microphone controls reachable while the mobile toolbar is hidden
-              // (full screen or raised keyboard), pinned at top-left clear of Exit full screen.
+              // (full screen or raised keyboard), pinned in the reserved top row clear of Exit full screen
+              // and above the device frame so it never intercepts emulator taps.
               data-testid="mobile-microphone-controls"
               onMouseDownCapture={(event) => {
                 if (typing || keyboardOpen) event.preventDefault();
