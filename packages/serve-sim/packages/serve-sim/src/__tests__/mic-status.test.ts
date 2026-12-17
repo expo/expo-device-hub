@@ -638,6 +638,21 @@ describe("GET /helper/<udid>/mic/status", () => {
     }
   });
 
+  test("takes host process IDs out of the body of a 500 reply", async () => {
+    const read = spyOn(micHelper, "readMicStatus").mockRejectedValue(
+      new Error("Could not check whether pid 4242 is the mic helper. Check it with `ps -p 4242`."),
+    );
+    try {
+      const response = await requestStatus(`/helper/${udid}/mic/status`);
+      expect(response.status).toBe(500);
+      expect((await response.json()).error).toBe(
+        "Could not check whether pid <pid> is the mic helper. Check it with `ps -p <pid>`.",
+      );
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   test("refuses a request without the token when the preview requires one", async () => {
     const gated = { execToken: "mic-status-token", requirePreviewToken: true };
     const path = `/helper/${udid}/mic/status`;

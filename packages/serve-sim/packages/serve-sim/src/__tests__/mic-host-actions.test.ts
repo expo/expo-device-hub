@@ -625,6 +625,31 @@ describe("mic action output for a remote viewer", () => {
     }
   });
 
+  test("takes host process IDs out of stderr and out of the error texts", async () => {
+    const messages = [
+      "The mic helper (pid 4242) on X did not exit, so apps may still be receiving its audio. Stop it with `kill -9 4242`, then retry.",
+      "Another mic helper (pid 4242) owns the microphone of X. Stop it with `kill 4242`, then retry.",
+      "Could not check whether pid 4242 on X is the mic helper, so it was not stopped. Check it with `ps -p 4242`, stop it if it is the helper, then retry.",
+      "another mic helper (pid 4242) answered on the control socket",
+    ];
+    for (const action of MIC_ACTIONS) {
+      for (const message of messages) {
+        const failed = await run(action, { stderr: message, exit: 1 });
+        expect(failed.stderr).not.toContain("4242");
+        expect(failed.stderr).toContain("<pid>");
+      }
+    }
+    const reply = await run("mic.enable", {
+      stdout: JSON.stringify({ ok: false, error: messages[1], initialError: messages[0] }),
+    });
+    expect(reply.stdout).not.toContain("4242");
+    expect(JSON.parse(reply.stdout).error).toBe(
+      "Another mic helper (pid <pid>) owns the microphone of X. Stop it with `kill <pid>`, then retry.",
+    );
+    const text = await run("mic.status", { stdout: "   helper pid: 4242  (shm /simmic-x)\n" });
+    expect(text.stdout).not.toContain("4242");
+  });
+
   test("takes host paths out of stdout that is not one JSON object", async () => {
     for (const stdout of [`File not found: ${HOST_DIR}/take-1.wav`, `["${HOST_DIR}/take-1.wav"]`]) {
       const result = await run("mic.switch", { stdout });

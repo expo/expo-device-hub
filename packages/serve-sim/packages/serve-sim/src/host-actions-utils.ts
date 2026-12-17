@@ -198,6 +198,20 @@ function fileUrlPath(path: string): string {
   }
 }
 
+// A process ID of the host in the text of an error: `pid 123`, `pid: 123`, `kill 123`,
+// `kill -9 123` and `ps -p 123`.
+const HOST_PID = /\b(pid:?\s+|kill\s+(?:-\w+\s+)?|ps\s+-p\s+)\d+\b/giu;
+
+/**
+ * For text that a remote viewer reads: no process ID of the host stays in it. The words around
+ * it stay, so the message still says what to do on the host.
+ */
+// @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a viewer needs no process ID of the host
+export function redactHostProcessIds(text: string): string {
+  if (!text) return text;
+  return text.replace(HOST_PID, "$1<pid>");
+}
+
 /**
  * For text that a remote viewer reads: no directory of an absolute path stays in it.
  *

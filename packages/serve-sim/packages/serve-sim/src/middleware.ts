@@ -7,7 +7,7 @@ export { gridDeviceState } from "./state";
 import { SingleDevicePolicy } from "./single-device";
 import { captureScreenshotPngAsync } from "./http-screenshot";
 import { ScreenshotParams } from "./host-actions";
-import { redactAbsolutePaths } from "./host-actions-utils";
+import { redactAbsolutePaths, redactHostProcessIds } from "./host-actions-utils";
 import { ScreenshotDisplay, SCREENSHOT_DISPLAY_CHANGED } from "./screenshot-store";
 import { createReadinessReporter } from "./startup-timing";
 import { isRunningOnEAS } from "./environment";
@@ -709,8 +709,11 @@ async function handleHelperStatus(
       JSON.stringify({
         udid: device,
         alive: false,
-        // The route is open to every viewer of the preview, so the text has no path of the host.
-        error: redactAbsolutePaths(error instanceof Error ? error.message : String(error)),
+        // The route is open to every viewer of the preview, so the text has no path and no
+        // process ID of the host.
+        error: redactHostProcessIds(
+          redactAbsolutePaths(error instanceof Error ? error.message : String(error)),
+        ),
       }),
     );
   }

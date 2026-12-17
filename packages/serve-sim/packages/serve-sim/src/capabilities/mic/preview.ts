@@ -1,5 +1,5 @@
 import { basename, sep } from "path";
-import { redactAbsolutePaths } from "../../host-actions-utils";
+import { redactAbsolutePaths, redactHostProcessIds } from "../../host-actions-utils";
 import { ConfinedPath, UPLOAD_ROOT } from "../../host-paths";
 import { readMicStatus } from "./helper";
 
@@ -83,7 +83,7 @@ function pickForPreview(
   else if (reply.arg === null) safe.arg = null;
   for (const field of textFields) {
     const text = reply[field];
-    if (typeof text === "string") safe[field] = redactAbsolutePaths(text, knownPaths);
+    if (typeof text === "string") safe[field] = redactForViewer(text, knownPaths);
   }
   return safe;
 }
@@ -98,6 +98,11 @@ export async function readMicStatusForPreview(
 ): Promise<{ udid: string; alive: boolean }> {
   const status = await readMicStatus(udid);
   return { ...micStatusForPreview(status), udid: status.udid, alive: status.alive };
+}
+
+/** Text for a remote viewer: no directory and no process ID of the host. */
+function redactForViewer(text: string, knownPaths: readonly string[] = []): string {
+  return redactHostProcessIds(redactAbsolutePaths(text, knownPaths));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -119,9 +124,9 @@ function sanitizeMicActionStdout(
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return redactAbsolutePaths(stdout, knownPaths);
+    return redactForViewer(stdout, knownPaths);
   }
-  if (!isRecord(parsed)) return redactAbsolutePaths(stdout, knownPaths);
+  if (!isRecord(parsed)) return redactForViewer(stdout, knownPaths);
   const safe =
     action === "mic.status"
       ? micStatusForPreview(parsed)
@@ -181,7 +186,7 @@ export function micActionStreamSelection(result: object): string | undefined {
 
 /**
  * Makes the result of a `mic.*` host action safe for a remote viewer: the listed fields of its
- * stdout, and no path of the host in its text or in its stderr.
+ * stdout, and no path or process ID of the host in its text or in its stderr.
  */
 export function micActionResultForPreview<
   T extends { stdout: string; stderr: string; exitCode: number },
@@ -190,7 +195,7 @@ export function micActionResultForPreview<
   const safe = {
     ...result,
     stdout: sanitizeMicActionStdout(action, result.stdout, knownPaths, requestedUdid(params)),
-    stderr: redactAbsolutePaths(result.stderr, knownPaths),
+    stderr: redactForViewer(result.stderr, knownPaths),
   };
   const selection =
     result.exitCode === 0 ? committedStreamSelection(action, result.stdout) : undefined;
