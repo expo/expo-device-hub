@@ -5,7 +5,7 @@ import * as React from "react";
 // A model-based test of MicTool. It runs seeded random sequences of user events, late replies and
 // capture failures on one or two tabs that share one stand-in helper, and checks the invariants of
 // the panel after every step.
-// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: the invariants I1 to I5
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: the invariants I1 to I6
 //
 // Run one sequence with its trace: MIC_MODEL_SEED=<seed> bun test ./src/__tests__/fixtures/mic-model.child.ts
 // MIC_MODEL_RUNS sets the number of sequences. MIC_MODEL_REPORT=1 prints each violation and does
@@ -21,6 +21,7 @@ const UDID = "AABBCCDD-2222-3333-4444-555555555555";
 const TRACK_ENDED = "The microphone stopped.";
 const CLAIM_ENDED = "This tab no longer sends audio.";
 const DISCONNECTED = "The preview connection closed.";
+const HOOK_ERROR = "The microphone hooks could not bind on this runtime.";
 
 type FailureReason = "disconnected" | "claim-ended" | "track-ended";
 type FailureListener = (
@@ -52,12 +53,24 @@ type Open = {
   reject(error: unknown): void;
 };
 type Result = { exitCode: number; stdout: string; stderr: string };
+// What the tile of the panel shows.
+type Shown = { mode: unknown; fileName: unknown; loop: unknown };
 type Action = {
   tab: Tab;
   action: string;
   params: Record<string, unknown>;
   result: Result | null;
   settled: boolean;
+  // The step of the event that caused this command.
+  origin: number;
+  // What the panel showed when the command went out.
+  shown: Shown | null;
+  // For `mic.play`: the helper had the file that the panel showed.
+  playedShown: boolean;
+  // The step in which the tab took the reply.
+  replyStep: number;
+  // For a selection of the stream: the capture that it is for.
+  capture: Capture | null;
   // The tab gave up the operation of this command: Disable, a failure of its feed, a closed panel.
   abandoned: boolean;
   resolve(result: Result): void;
@@ -71,6 +84,7 @@ type Status = {
   loop?: boolean;
   connected?: boolean;
   error?: string;
+  hookHealthError?: string;
 };
 type Fetch = { tab: Tab; snapshot: Status; sendsAtFetch: number; resolve(r: Response): void };
 type Upload = { tab: Tab; name: string; resolve(path: string): void; reject(e: unknown): void };
@@ -95,7 +109,16 @@ type Tab = {
   mounted: boolean;
   poll: (() => void) | undefined;
   pagehide: (() => void) | undefined;
+  visibility: (() => void) | undefined;
+  // The listener that closes the source menu at a press outside it.
+  mousedown: ((event: unknown) => void) | undefined;
+  // The page is not visible. The viewer can do nothing in it.
+  hidden: boolean;
   held: Held | null;
+  // The commands of the page for the simulator. It outlives the panel, as the socket does.
+  commands: Promise<unknown>;
+  // The step of the event that caused the last thing that this tab sent on its socket.
+  lastOrigin: number;
   failedMessage: string | null;
   listeners: Set<FailureListener>;
   opens: Open[];
@@ -111,10 +134,10 @@ type Tab = {
   appliedFiles: Set<string>;
   clear: { legit: boolean; why: string } | null;
   outgoing: Outgoing | null;
-  // The last command whose reply this tab took, when that reply accepted a source.
   // The step of the last hard stop of this tab.
   hardStep: number;
-  lastApplied: Action | null;
+  // The last command whose reply this tab took, when that reply accepted a source or a replay.
+  lastTaken: Action | null;
   // The user changed something here after that reply.
   changed: boolean;
 };
@@ -128,6 +151,12 @@ type Helper = {
   claim: Tab | null;
   // The command that set the source. Null after a change from outside the tabs.
   setBy: Action | null;
+  // The `mic.play` that started the file last. Null after each other change.
+  playedBy: Action | null;
+  // The step of the last change of the helper: a command that it ran, or an event from outside.
+  touchedStep: number;
+  // The hooks of the helper report a failure in each status.
+  hookError: boolean;
 };
 
 class Violation extends Error {
@@ -211,6 +240,39 @@ mock.module("react", () => ({
   },
 }));
 
+// I6: the commands of a tab, and its stop of the audio after a selection of the stream that it
+// gave up, go out in the order of the events that caused them. A stop of the audio that goes out
+// after a later selection of the stream ends the claim of that selection.
+function checkOrder(tab: Tab, what: string, origin: number) {
+  if (origin < tab.lastOrigin) {
+    const selection = helper.claim === tab && helper.setBy?.tab === tab ? helper.setBy : null;
+    const claim =
+      what.startsWith("the stop") && selection && selection.origin > origin
+        ? `, and it ended the claim of the later ${selection.action} of step ${selection.origin}`
+        : "";
+    violate(
+      "I6",
+      `${tab.name} sent ${what} for step ${origin} after it sent for step ${tab.lastOrigin}${claim}`,
+    );
+  }
+  tab.lastOrigin = Math.max(tab.lastOrigin, origin);
+}
+
+// A capture that sent audio tells the server when it stops, at once. The server ends the claim of
+// the socket. That claim must be the one of this capture, not of a later selection of the stream.
+function captureStop(capture: Capture) {
+  const { tab } = capture;
+  if (helper.claim !== tab) return;
+  const selected = helper.setBy?.tab === tab ? helper.setBy.capture : null;
+  if (selected && selected !== capture) {
+    violate(
+      "I6",
+      `the stop of capture ${capture.id} of ${tab.name} ended the claim of capture ${selected.id}`,
+    );
+  }
+  helper.claim = null;
+}
+
 function live(capture: Capture) {
   return capture.stops === 0 && capture.failed === null;
 }
@@ -230,8 +292,16 @@ function fileKey(arg: string | undefined, loop: boolean | undefined) {
 }
 function helperStatus(): Status {
   if (!helper.alive) return { alive: false };
+  const hooks = helper.hookError ? { hookHealthError: HOOK_ERROR } : {};
   if (helper.source === "silence") {
-    return { alive: true, source: "silence", playbackState: "idle", connected: false, loop: false };
+    return {
+      alive: true,
+      source: "silence",
+      playbackState: "idle",
+      connected: false,
+      loop: false,
+      ...hooks,
+    };
   }
   if (helper.source === "file") {
     return {
@@ -241,11 +311,12 @@ function helperStatus(): Status {
       loop: helper.loop,
       playbackState: helper.playback,
       connected: helper.playback === "playing",
+      ...hooks,
     };
   }
   const tab = helper.claim;
   const connected = !!tab && tab.captures.some((capture) => capture.started && live(capture));
-  return { alive: true, source: "stream", connected };
+  return { alive: true, source: "stream", connected, ...hooks };
 }
 function statusEnabled(status: Status) {
   if (!status.alive) return false;
@@ -261,9 +332,11 @@ function commit(action: Action, refuse: boolean): Result {
   const { tab, params } = action;
   const fail = (stderr: string): Result => ({ exitCode: 1, stdout: "", stderr });
   const ok: Result = { exitCode: 0, stdout: "", stderr: "" };
+  helper.touchedStep = refuse ? helper.touchedStep : stepNumber;
   const setSource = () => {
     endClaim();
     helper.setBy = action;
+    helper.playedBy = null;
     helper.source = params.source === "stream" ? "stream" : (params.source as Helper["source"]);
     helper.arg = helper.source === "file" ? String(params.target) : "";
     helper.loop = helper.source === "file" && params.loop === true;
@@ -277,17 +350,25 @@ function commit(action: Action, refuse: boolean): Result {
     helper.source = "silence";
     helper.playback = "idle";
     helper.setBy = action;
+    helper.playedBy = null;
     return ok;
   }
   if (action.action === "mic.play") {
     if (!helper.alive || helper.source !== "file") return fail("Select an audio file first.");
+    if (refuse) return fail("could not play the audio file");
     helper.playback = "playing";
+    helper.playedBy = action;
+    action.playedShown = showsHelperSource(action.shown);
     return ok;
   }
   if (action.action === "mic.switch" && !helper.alive) {
     return fail("mic helper not running for this device");
   }
-  if (refuse && params.source === "file") return fail("could not open audio file");
+  // The helper can refuse each source: a file that it cannot open, a stream or silence that it
+  // cannot select before its deadline.
+  if (refuse) {
+    return fail(params.source === "file" ? "could not open audio file" : "mic helper timed out");
+  }
   helper.alive = true;
   setSource();
   return ok;
@@ -303,6 +384,11 @@ mock.module("../../socket/client-control", () => ({
         params,
         result: null,
         settled: false,
+        origin: als.getStore()!.step,
+        shown: shownBy(tab),
+        playedShown: false,
+        replyStep: -1,
+        capture: params.source === "stream" ? (tab.captures.filter(live).at(-1) ?? null) : null,
         // A command that waited behind another one can go out after its operation was given up.
         abandoned: als.getStore()!.step < tab.hardStep,
         resolve,
@@ -310,6 +396,7 @@ mock.module("../../socket/client-control", () => ({
       };
       tab.actions.push(record);
       tab.sends++;
+      checkOrder(tab, action, record.origin);
       if (record.abandoned && action !== "mic.disable") {
         violate("I2", `${tab.name} sent ${action} for an operation that it gave up`);
       }
@@ -341,8 +428,10 @@ mock.module("../../socket/client-control", () => ({
       }
     });
   },
+  // The tool's own stop of the audio, after a selection of the stream that it gave up.
   stopMicAudio(_udid: string) {
     const tab = here();
+    checkOrder(tab, "the stop of its audio", als.getStore()!.step);
     if (helper.claim === tab) helper.claim = null;
   },
 }));
@@ -378,6 +467,15 @@ mock.module("../../client/utils/browser-mic", () => ({
     here().held = null;
   },
   stopBrowserMicExcept: (_udid: string) => {},
+  queueMicCommand: <T>(_udid: string, send: () => T | Promise<T>) => {
+    const tab = here();
+    const command = tab.commands.then(send);
+    tab.commands = command.then(
+      () => {},
+      () => {},
+    );
+    return command;
+  },
   reportBrowserMicFailure: (
     udid: string,
     abort: AbortController,
@@ -414,14 +512,28 @@ mock.module("../../client/utils/frame-permission", () => ({
 
 const globals = globalThis as Record<string, unknown>;
 const realSetTimeout = globalThis.setTimeout;
+// A press outside the source menu has a target that is no element of the menu.
+globals.Element = class {};
 globals.window = {
   __SIM_PREVIEW__: { micStatusEndpoint: "/mic-status" },
-  addEventListener(name: string, callback: () => void) {
+  addEventListener(name: string, callback: (event?: unknown) => void) {
     if (name === "pagehide") here().pagehide = callback;
+    if (name === "mousedown") here().mousedown = callback;
+  },
+  removeEventListener(name: string, callback: unknown) {
+    const tab = als.getStore()?.tab;
+    if (tab && name === "mousedown" && tab.mousedown === callback) tab.mousedown = undefined;
+  },
+};
+globals.document = {
+  get visibilityState() {
+    return als.getStore()?.tab.hidden ? "hidden" : "visible";
+  },
+  addEventListener(name: string, callback: () => void) {
+    if (name === "visibilitychange") here().visibility = callback;
   },
   removeEventListener() {},
 };
-globals.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
 globals.fetch = () => {
   const tab = here();
   return new Promise<Response>((resolve) => {
@@ -457,7 +569,12 @@ function newTab(name: string): Tab {
     mounted: false,
     poll: undefined,
     pagehide: undefined,
+    visibility: undefined,
+    mousedown: undefined,
+    hidden: false,
     held: null,
+    commands: Promise.resolve(),
+    lastOrigin: -1,
     failedMessage: null,
     listeners: new Set(),
     opens: [],
@@ -473,7 +590,7 @@ function newTab(name: string): Tab {
     clear: null,
     outgoing: null,
     hardStep: -1,
-    lastApplied: null,
+    lastTaken: null,
     changed: false,
   };
 }
@@ -497,6 +614,8 @@ function unmount(tab: Tab) {
   tab.tree = null;
   tab.mounted = false;
   tab.pagehide = undefined;
+  tab.visibility = undefined;
+  tab.mousedown = undefined;
 }
 function findAll(node: unknown, match: (props: Props) => boolean, found: Props[] = []): Props[] {
   if (Array.isArray(node)) {
@@ -541,6 +660,23 @@ const errors = (tab: Tab) =>
     (props) => props.message as string,
   );
 const enabled = (props: Props | undefined) => !!props && props.disabled !== true;
+function shownBy(tab: Tab): Shown | null {
+  const tile = tab.mounted ? preview(tab) : undefined;
+  if (!tile) return null;
+  return { mode: tile.mode, fileName: tile.fileName, loop: loopButton(tab)?.["aria-pressed"] };
+}
+// The helper knows a file by its path. The panel shows the name that the viewer dropped, or the
+// last part of the path.
+function showsHelperSource(shown: Shown | null) {
+  if (!shown) return false;
+  if (helper.source === "stream") return shown.mode === "browser";
+  if (helper.source !== "file") return shown.mode === "silence";
+  const name = helper.arg.split("/").pop()!;
+  const names = [name, name.replace(/^serve-sim-micsrc-/, "")];
+  return (
+    shown.mode === "file" && names.includes(String(shown.fileName)) && shown.loop === helper.loop
+  );
+}
 function press(tab: Tab, props: Props) {
   enter(tab, () =>
     (props.onClick as (event: unknown) => void)({ stopPropagation() {}, target: {} }),
@@ -578,6 +714,8 @@ function hardStop(tab: Tab) {
 function failCapture(capture: Capture, reason: FailureReason, message: string) {
   if (!live(capture)) return;
   capture.failed = reason;
+  // A capture that sent audio stops itself and tells the server, when its socket is open.
+  if (capture.started && reason !== "disconnected") captureStop(capture);
   const outgoing = capture.tab.outgoing;
   if (outgoing?.capture === capture && !outgoing.settled && reason !== "disconnected") {
     outgoing.failure = message;
@@ -606,6 +744,9 @@ function grant(tab: Tab, open: Open): Capture {
       stop() {
         capture.stops++;
         if (capture.stops > 1) violate("I4", `${tab.name} stopped capture ${capture.id} twice`);
+        // A capture that sent audio tells the server that it stopped. One that failed did so
+        // at its failure, and one that never started has no claim to end.
+        else if (capture.started && capture.failed === null) captureStop(capture);
       },
     },
   };
@@ -621,8 +762,14 @@ function possibleEvents(): Event[] {
   for (const tab of tabs) {
     const add = (name: string, weight: number, run: () => void) =>
       events.push({ tab, name, weight, run });
-    if (!tab.mounted) {
-      add("reopen", 2, () => {
+    if (tab.hidden) {
+      // The viewer comes back to the page. The tool reads the status at once.
+      add("show", 3, () => {
+        tab.hidden = false;
+        if (tab.visibility) enter(tab, () => tab.visibility!());
+      });
+    } else if (!tab.mounted) {
+      add("reopen", 3, () => {
         tab.mounted = true;
         render(tab);
       });
@@ -681,6 +828,8 @@ function possibleEvents(): Event[] {
           userAction(tab);
           press(tab, item);
         });
+        // A press outside the menu closes it. It is no change of the source.
+        if (tab.mousedown) add("away", 0.5, () => enter(tab, () => tab.mousedown!({ target: {} })));
       } else if (enabled(sourceButton(tab))) {
         add("menu", 2, () => press(tab, sourceButton(tab)!));
         add("browser", 4, () => {
@@ -702,7 +851,9 @@ function possibleEvents(): Event[] {
           });
         });
       });
-      add("close", 0.4, () => {
+      // The viewer closes the Tools panel. The page and its socket stay.
+      const busy = unsettled(tab).length > 0 || liveOpens(tab).length > 0;
+      add("close", busy ? 1 : 0.4, () => {
         hardStop(tab);
         unmount(tab);
       });
@@ -712,8 +863,13 @@ function possibleEvents(): Event[] {
           enter(tab, () => tab.pagehide!());
         });
       }
-      if (tab.poll) add("poll", 3, () => enter(tab, () => tab.poll!()));
+      // The viewer goes to another browser tab. Nothing stops, and the polls wait.
+      add("hide", 0.4, () => {
+        tab.hidden = true;
+        if (tab.visibility) enter(tab, () => tab.visibility!());
+      });
     }
+    if (tab.mounted && tab.poll) add("poll", 3, () => enter(tab, () => tab.poll!()));
     if (tab.fetches.length > 0) {
       const deliver = (mode: "ok" | "503" | "timeout") => {
         const fetch = tab.fetches.shift()!;
@@ -744,8 +900,10 @@ function possibleEvents(): Event[] {
         committed.settled = true;
         const apply = committed.action === "mic.enable" || committed.action === "mic.switch";
         if (!committed.abandoned) {
-          tab.lastApplied = apply && result.exitCode === 0 ? committed : null;
-          if (tab.lastApplied) tab.changed = false;
+          const feeds = apply || committed.action === "mic.play";
+          tab.lastTaken = feeds && result.exitCode === 0 ? committed : null;
+          committed.replyStep = stepNumber;
+          if (tab.lastTaken) tab.changed = false;
         }
         if (apply && result.exitCode === 0 && committed.params.source === "file") {
           tab.appliedFiles.add(
@@ -778,6 +936,8 @@ function possibleEvents(): Event[] {
       }
       add("deny", 1, () => {
         open.done = true;
+        // The operation of this request has no source to show for it.
+        if (!aborted) tab.lastTaken = null;
         open.reject(
           aborted
             ? new DOMException("Aborted", "AbortError")
@@ -828,11 +988,20 @@ function possibleEvents(): Event[] {
           failFeed();
           rejectAll();
         }
+        // A selection of the stream that lands after its socket closed gives no claim.
+        if (helper.claim === tab) helper.claim = null;
       });
     }
   }
   const world = (name: string, weight: number, run: () => void) =>
-    events.push({ name, weight, run });
+    events.push({
+      name,
+      weight,
+      run() {
+        helper.touchedStep = stepNumber;
+        run();
+      },
+    });
   if (helper.alive && helper.source === "file") {
     if (helper.playback === "armed") world("fileStarts", 1.5, () => (helper.playback = "playing"));
     if (helper.playback === "playing" && !helper.loop) {
@@ -842,9 +1011,30 @@ function possibleEvents(): Event[] {
     if (helper.playback === "ended") {
       world("externalPlay", 1, () => {
         helper.playback = "playing";
+        helper.playedBy = null;
       });
     }
   }
+  // `serve-sim mic enable --file` in a terminal. The status gives only the name of such a file,
+  // so the panel cannot apply it: its primary button sends `mic.play` for it.
+  world("externalFile", 0.5, () => {
+    endClaim();
+    helper.alive = true;
+    helper.source = "file";
+    helper.arg = `cli-${++counter}.wav`;
+    helper.loop = false;
+    helper.playback = "armed";
+    helper.setBy = null;
+    helper.playedBy = null;
+  });
+  // The hooks of the helper fail, or work again. The status says so, and nothing else changes.
+  events.push({
+    name: "hooks",
+    weight: 0.2,
+    run() {
+      helper.hookError = !helper.hookError;
+    },
+  });
   if (helper.alive) {
     world("helperDies", 0.3, () => {
       endClaim();
@@ -852,6 +1042,7 @@ function possibleEvents(): Event[] {
       helper.source = "silence";
       helper.playback = "idle";
       helper.setBy = null;
+      helper.playedBy = null;
     });
   }
   return events;
@@ -940,6 +1131,7 @@ async function drain(refuse: boolean | null) {
 async function checkConvergence() {
   await drain(null);
   for (const tab of tabs) {
+    if (tab.hidden) await step(tab, "show");
     if (!tab.mounted || !tab.poll) continue;
     for (let read = 0; read < 2; read++) {
       const sendsBefore = tab.sends;
@@ -955,12 +1147,14 @@ async function checkConvergence() {
         violate("I5", `${where}: the primary button is ${label}, expected ${wanted}`);
       }
       const mode = preview(tab)?.mode;
-      if (statusEnabled(status)) {
-        const shown = status.source === "stream" ? "browser" : "file";
-        if (mode !== shown) violate("I5", `${where}: the panel shows ${String(mode)}`);
+      if (statusEnabled(status) && !showsHelperSource(shownBy(tab))) {
+        violate("I5", `${where}: the panel shows ${JSON.stringify(shownBy(tab))}`);
       }
       if (enabled(clearButton(tab)) !== (mode !== "silence")) {
         violate("I5", `${where}: Clear is not available for ${String(mode)}`);
+      }
+      if (errors(tab).includes(HOOK_ERROR) !== (status.hookHealthError !== undefined)) {
+        violate("I5", `${where}: the error of the hooks is ${JSON.stringify(errors(tab))}`);
       }
       for (const capture of tab.captures) {
         if (!live(capture)) continue;
@@ -973,26 +1167,35 @@ async function checkConvergence() {
   }
 }
 
-// The last change of the user wins. When the reply that this tab took last accepted the source
-// that the helper has now, and the user changed nothing after that reply, the panel shows that
-// source: a change that the user made during the action was applied after it, or not at all.
+// The last change of the user wins. This check runs when every reply came and before the next
+// poll, for a tab whose last reply accepted a source or a replay, with no change of the user after
+// that reply. When the helper still has what that command gave it, a panel that shows Disable
+// shows the helper's source: a change that the user made during the action was applied after it.
+// And the panel shows Disable when nothing changed the helper since. A tab with a hard stop after
+// that reply is not checked.
 function checkLatestWins() {
   for (const tab of tabs) {
     if (!tab.mounted || !quiet(tab) || tab.changed) continue;
-    if (!tab.lastApplied || helper.setBy !== tab.lastApplied) continue;
-    if (primaryLabel(tab) !== "Disable" || !statusEnabled(helperStatus())) continue;
-    const shown = preview(tab);
-    const mode = shown?.mode;
-    const matches =
-      helper.source === "stream"
-        ? mode === "browser"
-        : mode === "file" &&
-          helper.arg.endsWith(String(shown?.fileName)) &&
-          loopButton(tab)?.["aria-pressed"] === helper.loop;
-    if (!matches) {
+    const last = tab.lastTaken;
+    if (!last || !statusEnabled(helperStatus())) continue;
+    // A replay of a file that the panel did not show says nothing about the shown source.
+    const play = last.action === "mic.play";
+    if (play ? helper.playedBy !== last || !last.playedShown : helper.setBy !== last) continue;
+    // A hard stop after that reply took back each change that the tab had not sent. A file whose
+    // upload was in progress stays in the panel, so the panel can show it until the next poll.
+    if (tab.hardStep > last.replyStep) continue;
+    const label = primaryLabel(tab);
+    const shown = shownBy(tab);
+    if (label === "Disable" && !showsHelperSource(shown)) {
       violate(
         "I3",
-        `${tab.name} shows ${String(mode)} ${String(shown?.fileName)} and the helper has ${helper.source} ${helper.arg}: the last change of the user did not win`,
+        `${tab.name} shows ${JSON.stringify(shown)} and the helper has ${helper.source} ${helper.arg} loop ${helper.loop}: the last change of the user did not win`,
+      );
+    }
+    if (label !== "Disable" && helper.touchedStep <= last.replyStep) {
+      violate(
+        "I3",
+        `${tab.name} shows ${String(label)} after the helper accepted ${last.action} of this tab, and nothing changed since`,
       );
     }
   }
@@ -1022,6 +1225,9 @@ async function start(twoTabs: boolean, alive = true) {
     playback: "idle",
     claim: null,
     setBy: null,
+    playedBy: null,
+    touchedStep: 0,
+    hookError: false,
   };
   pendingClaimEnds = [];
   violations = [];
@@ -1067,8 +1273,13 @@ const FILE_ARMED = ["A file", "A upload", "A primary", "A ok"];
 const FILE_PLAYING = [...FILE_ARMED, "fileStarts", "A poll", "A status"];
 const FILE_ENDED = [...FILE_PLAYING, "fileEnds", "A poll", "A status"];
 const BROWSER = ["A browser", "A primary", "A grant", "A ok"];
-// The states that a random sequence starts from. The source menu is open in two of them, so a
-// pick of Browser microphone can come while an action is in flight.
+// `mic.enable` for the stream is in flight.
+const BROWSER_ENABLING = ["A browser", "A primary", "A grant"];
+// A file that the CLI enabled played to its end. Its primary button sends `mic.play`.
+const CLI_FILE_ENDED = ["externalFile", "fileStarts", "fileEnds", "A poll", "A status"];
+// The states that a random sequence starts from. The source menu is open in some of them, so a
+// pick of Browser microphone can come while an action is in flight. In the last six, an action
+// is in flight at the start.
 const STARTS: string[][] = [
   [],
   FILE_ARMED,
@@ -1078,6 +1289,13 @@ const STARTS: string[][] = [
   [...BROWSER, "A menu"],
   [...FILE_PLAYING, "A menu"],
   [...FILE_ENDED, "A browser"],
+  CLI_FILE_ENDED,
+  [...FILE_ENDED, "A menu", "A play"],
+  [...CLI_FILE_ENDED, "A menu", "A primary"],
+  BROWSER_ENABLING,
+  [...BROWSER_ENABLING, "A close", "A reopen"],
+  [...FILE_PLAYING, "A file", "A upload"],
+  [...FILE_PLAYING, "A file", "A upload", "A primary", "A close", "A reopen"],
 ];
 
 async function randomSequence(seed: number) {
@@ -1099,8 +1317,63 @@ async function randomSequence(seed: number) {
   await checkConvergence();
 }
 
-// The sequences of the reviews of this panel. Each one ends with the convergence check.
+// The sequences of the reviews of this panel. Each one ends with every reply, the check of the
+// last change, and the convergence check.
 const FIXED: Record<string, { tabs?: 2; script: string[] }> = {
+  // PR #697, fourth review.
+  "a file dropped during Replay of an ended file becomes the feed": {
+    script: [...FILE_ENDED, "A play", "A file", "A upload", "A ok"],
+  },
+  "a file whose upload ends after the reply to Replay becomes the feed": {
+    script: [...FILE_ENDED, "A play", "A file", "A ok", "A upload"],
+  },
+  "a pick of Browser microphone during Enable of an ended file of the CLI": {
+    script: [...CLI_FILE_ENDED, "A menu", "A primary", "A browser", "A ok"],
+  },
+  "a file dropped during a refused Replay waits for Enable": {
+    script: [...FILE_ENDED, "A play", "A file", "A upload", "A refused"],
+  },
+  "the Tools panel closes and opens during Enable of the browser microphone": {
+    script: [
+      ...BROWSER_ENABLING,
+      "A close",
+      "A reopen",
+      "A browser",
+      "A primary",
+      "A grant",
+      "A commit",
+      "A commit?",
+      "A reply",
+    ],
+  },
+  "a Disable from before the Tools panel closed goes to the helper before the next change": {
+    script: [
+      ...FILE_PLAYING,
+      "A file",
+      "A upload",
+      "A primary",
+      "A close",
+      "A reopen",
+      "A status",
+      "A browser",
+      "A grant",
+      "A commit",
+      "A commit?",
+      "A reply",
+    ],
+  },
+  "a hidden page reads no status, and reads it at once when the viewer comes back": {
+    script: [...FILE_PLAYING, "A hide", "fileEnds", "A poll", "A show", "A status"],
+  },
+  "a press outside the source menu closes it and changes no source": {
+    script: [...FILE_PLAYING, "A menu", "A away", "A poll", "A status"],
+  },
+  "the error of the hooks shows beside each source, and goes when the hooks work again": {
+    script: ["hooks", "A poll", "A status", ...FILE_ARMED, "A poll", "A status", "hooks"],
+  },
+  "Enable with no source during a refused Clear, after another session enabled a file": {
+    script: [...FILE_ENDED, "A clear", "A primary", "externalFile", "A refused", "A status"],
+  },
   // PR #697, third review: the two defects that this machine removes.
   "a track that ends during a switch from a file to the browser microphone, then Clear": {
     script: [
@@ -1260,6 +1533,8 @@ if (ONLY_SEED === null) {
         random = () => 0.99;
         await start(fixed.tabs === 2);
         await play(fixed.script);
+        await drain(false);
+        checkLatestWins();
         await checkConvergence();
       });
       if (failure && REPORT) console.log(`FIXED ${describeFailure(failure)}`);

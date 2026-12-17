@@ -58,9 +58,12 @@ let failureStderr = "could not open audio file";
 const actionGates = new Map<string, Promise<void>>();
 const actionStdouts = new Map<string, string>();
 const audioStops: string[] = [];
+// Each thing that the tool sent on the socket, in the order of the sends.
+const wire: string[] = [];
 mock.module("../../socket/client-control", () => ({
   runHostAction: async (action: string, params: Record<string, unknown> = {}) => {
     calls.push({ action, params });
+    wire.push(action);
     await actionGates.get(action);
     if (failingActions[0] === action) {
       failingActions.shift();
@@ -70,6 +73,7 @@ mock.module("../../socket/client-control", () => ({
   },
   stopMicAudio(udid: string) {
     audioStops.push(udid);
+    wire.push("stop of the audio");
   },
 }));
 
@@ -107,7 +111,18 @@ type FailureListener = (
   reason: FailureReason,
 ) => void;
 const failureListeners = new Set<FailureListener>();
+// The page's queue of microphone commands, as `queueMicCommand` in browser-mic.ts keeps it. It
+// outlives the tool: a test unmounts and mounts the tool, and the queue stays.
+let micCommands: Promise<unknown> = Promise.resolve();
 mock.module("../../client/utils/browser-mic", () => ({
+  queueMicCommand: <T>(_udid: string, send: () => T | Promise<T>) => {
+    const command = micCommands.then(send);
+    micCommands = command.then(
+      () => {},
+      () => {},
+    );
+    return command;
+  },
   BROWSER_MIC_FRAME_BLOCKED: "frame blocked",
   BROWSER_MIC_UNSUPPORTED: "unsupported",
   browserMicSupported: () => micSupported,
@@ -317,6 +332,8 @@ afterEach(async () => {
   actionGates.clear();
   actionStdouts.clear();
   audioStops.length = 0;
+  wire.length = 0;
+  micCommands = Promise.resolve();
   sessionLog.length = 0;
   opens = [];
   openMic = defaultOpenMic;
@@ -1971,4 +1988,305 @@ test("the panel says that the feed is for user apps, not for all apps", async ()
   await click("aria-label", "Enable");
   expect(find("aria-label", "Disable")!.title).toBe("Stop the microphone feed in user apps");
   expect(texts().filter((text) => text.includes("all apps"))).toEqual([]);
+});
+
+// PR #697, fourth review.
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a change during an action that enables a feed waits for it
+async function endedOwnFile() {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await pollStatus(ENDED);
+  expect(primary()).toBe("Enable");
+}
+const sentFiles = () => calls.map((call) => [call.action, call.params.target]);
+const waitingText = () => findAll(tree, (props) => "data-mic-change-waits" in props);
+// The text of the primary button.
+const primaryText = () =>
+  findAll(
+    tree,
+    (props) =>
+      typeof props.children === "string" &&
+      ["Enable", "Enabling…", "Disable", "Disabling…", "Cancel"].includes(props.children),
+  ).map((props) => props.children);
+// A file whose upload ends when the test says so.
+function slowFile(name: string) {
+  let finish!: (path: string) => void;
+  uploadImpl = () =>
+    new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+  const input = find("type", "file")!;
+  const file = new File([new Uint8Array([1, 2])], name, { type: "audio/wav" });
+  const upload = (input.onChange as (event: unknown) => Promise<void>)({
+    currentTarget: { files: [file], value: name },
+  });
+  return async () => {
+    finish(`/tmp/${name}`);
+    await upload;
+    await settle();
+  };
+}
+// The viewer closes the Tools panel and opens it again. The page, its socket and its commands stay.
+async function reopenPanel(next: unknown) {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  await flush();
+  slots.length = 0;
+  await mount(next);
+}
+
+test("a file dropped during Replay of an ended file becomes the feed when the replay lands", async () => {
+  await endedOwnFile();
+  const release = gate("mic.play");
+  await click("aria-label", "Replay");
+  expect(primaryText()).toEqual(["Enabling…"]);
+  await pickFile("next.wav");
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(waitingText()).toHaveLength(1);
+  expect(sentFiles()).toEqual([
+    ["mic.enable", "/tmp/speech.wav"],
+    ["mic.play", undefined],
+  ]);
+
+  release();
+  await settle();
+  // The replay enabled the feed, and the file that the user dropped meanwhile replaces it.
+  expect(sentFiles()).toEqual([
+    ["mic.enable", "/tmp/speech.wav"],
+    ["mic.play", undefined],
+    ["mic.switch", "/tmp/next.wav"],
+  ]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(primary()).toBe("Disable");
+  expect(waitingText()).toHaveLength(0);
+});
+
+test("a file whose upload ends after the reply to Replay becomes the feed", async () => {
+  await endedOwnFile();
+  const release = gate("mic.play");
+  await click("aria-label", "Replay");
+  const finishUpload = slowFile("next.wav");
+  await settle();
+  release();
+  await settle();
+  expect(primary()).toBe("Disable");
+  await finishUpload();
+  expect(sentFiles().at(-1)).toEqual(["mic.switch", "/tmp/next.wav"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+});
+
+test("a file dropped during a refused Replay waits for Enable", async () => {
+  await endedOwnFile();
+  failingActions.push("mic.play");
+  failureStderr = "could not play the audio file";
+  const release = gate("mic.play");
+  await click("aria-label", "Replay");
+  await pickFile("next.wav");
+  release();
+  await settle();
+  // The replay enabled nothing, so no file replaces a feed.
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual(["could not play the audio file"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.play"]);
+});
+
+test("a file whose upload ends after a refused Replay does not replace the feed of another session", async () => {
+  await endedOwnFile();
+  failingActions.push("mic.play");
+  const release = gate("mic.play");
+  await click("aria-label", "Replay");
+  const finishUpload = slowFile("slow.wav");
+  await settle();
+  release();
+  await settle();
+  expect(primary()).toBe("Enable");
+
+  // Another session plays the ended file again before the upload ends.
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(primary()).toBe("Disable");
+  await finishUpload();
+  // The replay of this panel enabled nothing, so its file waits for Enable.
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.play"]);
+});
+
+test("a pick of Browser microphone during Enable of an ended file of the CLI replaces the feed when it lands", async () => {
+  await mount({
+    alive: true,
+    source: "file",
+    playbackState: "ended",
+    arg: "external-clip.wav",
+    loop: false,
+    connected: false,
+  });
+  await click("aria-label", "Choose microphone source");
+  const release = gate("mic.play");
+  await click("aria-label", "Enable");
+  expect(calls.map((call) => call.action)).toEqual(["mic.play"]);
+  // Enable for a file of the CLI plays it again. The button says that the feed is on its way.
+  expect(primaryText()).toEqual(["Enabling…"]);
+  await click("children", "Browser microphone");
+  expect(preview()?.mode).toBe("browser");
+  expect(opens).toEqual([]);
+
+  release();
+  await settle();
+  expect(opens).toHaveLength(1);
+  expect(sentSources()).toEqual([
+    ["mic.play", undefined],
+    ["mic.switch", "stream"],
+  ]);
+  expect(sessionLog).toEqual(["start"]);
+  expect(preview()?.mode).toBe("browser");
+  expect(primary()).toBe("Disable");
+});
+
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: the commands go out in the order of the events (I6)
+test("the Tools panel closes and opens during Enable of the browser microphone: the stop of the audio goes out before the next Enable", async () => {
+  await mount(IDLE);
+  await pickBrowser();
+  const release = gate("mic.enable");
+  await click("aria-label", "Enable");
+  expect(wire).toEqual(["mic.enable"]);
+
+  await reopenPanel(IDLE);
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  expect(opens).toHaveLength(2);
+  // The first Enable can still land, and its claim has no capture. The stop of the audio ends
+  // that claim. The second Enable waits for both: a stop after it would end its claim.
+  expect(wire).toEqual(["mic.enable"]);
+
+  release();
+  await settle();
+  expect(wire).toEqual(["mic.enable", "stop of the audio", "mic.enable"]);
+  expect(sessionLog).toEqual(["stop", "start"]);
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual([]);
+});
+
+test("a Disable that waits when the Tools panel closes goes out before the commands of the panel that opens", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  const release = gate("mic.switch");
+  await pickFile("next.wav");
+  await click("aria-label", "Disable");
+  expect(wire).toEqual(["mic.enable", "mic.switch"]);
+
+  await reopenPanel({ ...PLAYING, loop: false });
+  await click("aria-label", "Replay");
+  expect(wire).toEqual(["mic.enable", "mic.switch"]);
+
+  release();
+  await settle();
+  expect(wire).toEqual(["mic.enable", "mic.switch", "mic.disable", "mic.play"]);
+});
+
+test("a file whose upload ends after a refused Enable does not replace the feed of another session", async () => {
+  await endedOwnFile();
+  failingActions.push("mic.enable");
+  const release = gate("mic.enable");
+  await click("aria-label", "Enable");
+  const finishUpload = slowFile("slow.wav");
+  await settle();
+  release();
+  await settle();
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual(["could not open audio file"]);
+
+  // Another session plays the ended file again before the upload ends.
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(primary()).toBe("Disable");
+  await finishUpload();
+  // The Enable of this panel enabled nothing, so its file waits for Enable.
+  expect(calls.map((call) => call.action)).toEqual(["mic.enable", "mic.enable"]);
+  await pollStatus({ ...PLAYING, loop: false });
+  expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
+});
+
+test("after a refused switch with no status read, the tool does not know the helper's source", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  failingActions.push("mic.switch");
+  status = null;
+  const toggleLoop = async () => {
+    render();
+    (loopButton().onClick as () => void)();
+    await settle();
+  };
+  await toggleLoop();
+  expect(banners("error")).toEqual(["could not open audio file"]);
+  // The earlier setting is not a source that the helper confirmed, so the tool applies it.
+  await toggleLoop();
+  expect(calls.map((call) => [call.action, call.params.loop])).toEqual([
+    ["mic.enable", false],
+    ["mic.switch", true],
+    ["mic.switch", false],
+  ]);
+});
+
+test("the error of a refused switch stays while the change that waited asks for the microphone", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  await click("aria-label", "Choose microphone source");
+  failingActions.push("mic.switch");
+  const release = gate("mic.switch");
+  await pickFile("broken.wav");
+  expect(waitingText()).toHaveLength(0);
+  await click("children", "Browser microphone");
+  // The pick waits for the switch in flight, and the panel says so.
+  expect(preview()?.mode).toBe("browser");
+  expect(waitingText()).toHaveLength(1);
+  expect(opens).toEqual([]);
+
+  let complete!: (session: TestSession) => void;
+  openMic = () =>
+    new Promise((resolve) => {
+      complete = resolve;
+    });
+  status = { ...PLAYING, loop: false };
+  release();
+  await settle();
+  expect(opens).toHaveLength(1);
+  expect(waitingText()).toHaveLength(0);
+  expect(banners("error")).toEqual(["could not open audio file"]);
+
+  complete({ label: "Test microphone", start() {}, stop() {} });
+  await settle();
+  expect(sentSources().at(-1)).toEqual(["mic.switch", "stream"]);
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual([]);
+});
+
+test("Enable with no source during a Clear asks for a source and does not wait", async () => {
+  await endedOwnFile();
+  failingActions.push("mic.switch");
+  failureStderr = "mic helper timed out";
+  const release = gate("mic.switch");
+  await click("aria-label", "Clear source");
+  expect(sentSources().at(-1)).toEqual(["mic.switch", "silence"]);
+  await click("aria-label", "Enable");
+  expect(waitingText()).toHaveLength(0);
+  expect(banners("warning")).toEqual([
+    "Choose an audio file or Browser microphone, then click Enable.",
+  ]);
+
+  // The Clear is refused, and another session enabled a file meanwhile.
+  status = { ...ARMED, arg: "/tmp/other.wav" };
+  release();
+  await settle();
+  // A waiting Enable for no source would be a switch to silence here, with no Clear.
+  expect(sentSources()).toEqual([
+    ["mic.enable", "file"],
+    ["mic.switch", "silence"],
+  ]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "other.wav" });
+  expect(primary()).toBe("Disable");
 });
