@@ -22,6 +22,7 @@ declare global {
       captureEndpoint?: string;
       axEndpoint?: string;
       cameraStatusEndpoint?: string;
+      micStatusEndpoint?: string;
       appStateEndpoint?: string;
       eventLogEndpoint?: string;
       eventLogEventsEndpoint?: string;

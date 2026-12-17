@@ -5,8 +5,8 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
-**Related:** LLP 0001, LLP 0002, LLP 0003.000
+**Revised:** 2026-12-16 (no app process in a microphone `hookHealth`; a microphone action reply keeps the client's spelling of the UDID; Claude Code, directed by Eric Dauenhauer); 2026-12-15 (no `streamSelection` in a microphone action reply; Claude Code, directed by Eric Dauenhauer); 2026-12-14 (microphone actions and `/helper/<udid>/mic/status`; Claude Code, directed by Eric Dauenhauer); 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Related:** LLP 0001, LLP 0002, LLP 0003.000, LLP 0026
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -27,6 +27,7 @@ server's selected device.
 | `/api/apps/icon?bundleId=<id>`                                                                      | An installed app's icon, `{ok, bundleId, icon: {mimeType, data} \| null}`: serve-emu's shape, with `bundleId` for `packageName` and no `label` (iOS sends it via `/appstate`). `icon` is null when the icon is only in `Assets.car`. 404 when not installed, 503 when `simctl` cannot answer (retry). |
 | `/api/pasteboard`                                                                                   | `POST` reads the simulator pasteboard as `{ok, text}`; `?copy=1` presses Command+C first; `PUT` with `{"text": …}` writes it. See [Pasteboard](#pasteboard).                                                                                                                                          |
 | `/helper/<udid>/recording/video`                                                                    | `GET` reports whether a recording is active; `POST` starts, `PUT` renews, and `DELETE` finalizes a native-size H.264 recording. Mutations require a recording ID; when `--require-token` is set, they also require its bearer token.                                                                  |
+| `/helper/<udid>/mic/status`                                                                         | The state of the simulated microphone feed, in the form for a remote viewer. See [Microphone actions](#microphone-actions).                                                                                                                                                                           |
 | `/api/events`, `/api/event-log`, `/api/event-log/events`                                            | Device events and the recorded log.                                                                                                                                                                                                                                                                   |
 | `/metrics`                                                                                          | CPU, memory and network samples, one per second.                                                                                                                                                                                                                                                      |
 | `/logs`, `/ax`, `/appstate`                                                                         | Device log, accessibility tree, foreground app.                                                                                                                                                                                                                                                       |
@@ -795,6 +796,49 @@ configured transport and encoder settings; action parameters cannot supply those
 settings [observed: `src/middleware.ts`, `src/socket/server-control.ts`,
 `src/host-actions.ts`]. Errors return a nonzero `exitCode` and explanatory `stderr`,
 including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.explainer.md).
+
+### Microphone actions
+
+`mic.enable` and `mic.switch` take `{udid, source}`. `source` is `silence`, `file`
+or `stream`. A `file` source also takes `target`, the path of a staged upload, and an
+optional boolean `loop`. The microphone of the host is not a source. `mic.play`,
+`mic.status` and `mic.disable` take `{udid}`. `mic.play` starts the selected file
+from its first frame.
+
+Each action runs the matching `serve-sim mic` command and returns one JSON object
+in `stdout`:
+
+- `mic.enable`: `{udid, enabled: true, source, arg, loop, helperRelaunched}`. A
+  `file` source adds `playbackState` and `connected` when the helper reports them
+  for that file.
+- `mic.switch` and `mic.play`: the state of the helper after the change, as in
+  `mic.status`, with `ok: true`.
+- `mic.status`: `{udid, alive}`. For a live helper it also has `source`,
+  `playbackState` (`idle`, `armed`, `playing` or `ended`), `connected`, `arg`,
+  `loop`, `writeFrame`, `hookHealth` (without `lastHookPid`), `protocol` and
+  `helperRevision`. It has `hookHealthError` when the hooks in the apps did not
+  bind, `playbackError` when the file stopped before its end, and `error` when the
+  helper did not answer.
+- `mic.disable`: `{udid, stopped: true, enabled: false, present}`. `present` is
+  true while a session keeps the microphone armed.
+
+`GET /helper/<udid>/mic/status` returns the object of `mic.status` with status 200
+and `Cache-Control: no-store`. It starts no capture session. The UDID must have the
+form of a simulator UDID, in upper or lower case; the reply has it as the client
+wrote it. The `udid` of an action reply also has the client's spelling when the
+request named the UDID, and the UDID that serve-sim found for a device name.
+Another form gives 400 `{error: "invalid_device"}`, another method gives 405, and a
+failed read gives 500 `{udid, alive: false, error}`. The route has the same token
+gate, CORS policy and single-device policy as the other `/helper/<udid>` routes.
+
+These replies are for a remote viewer, so they are not the output of the CLI on
+the host. `arg` is the whole path only for a staged upload, and the file name for
+every other file. No reply has a process ID of the host or a directory of the host
+in its text, and a failed action returns `stderr` without directories of the host.
+No reply has `streamSelection`, the token of a stream selection: it stays in
+serve-sim.
+[LLP 0026](0026-device-audio-input.decision.md#ios-cli-host-actions-and-status)
+has the list of fields and the reason for each rule.
 
 ### Action catalog
 

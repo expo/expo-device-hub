@@ -1,8 +1,10 @@
 import type { ScreenshotMetadata } from "./screenshot-metadata";
 import { execFile } from "child_process";
 import { chmod, lstat, mkdir, readdir, rm } from "fs/promises";
-import { homedir } from "os";
-import { basename, join } from "path";
+import { homedir, tmpdir } from "os";
+import { basename, dirname, join } from "path";
+import { UPLOAD_ROOT } from "./host-paths";
+import { stateDir } from "./state-paths";
 
 export interface HostActionResult {
   stdout: string;
@@ -116,6 +118,139 @@ export function redactHostPaths(text: string): string {
     .split(homedir())
     .join("~")
     .replace(/\/(?:private\/)?var\/folders\/\S+/g, "<tmp>");
+}
+
+// Two characters of the private use area: no path and no message of the host has them. A known
+// path becomes `MARK_OPEN <index> MARK_CLOSE` while a text is reduced.
+const MARK_OPEN = String.fromCharCode(0xe000);
+const MARK_CLOSE = String.fromCharCode(0xe001);
+const MARK = new RegExp(`${MARK_OPEN}(\\d+)${MARK_CLOSE}`, "g");
+// What stands for a whole path that is already reduced. No directory can be before it.
+const REDUCED_PATH = new RegExp(`${MARK_OPEN}\\d+${MARK_CLOSE}|<tmp>|~`, "g");
+// A character that can be part of a file name in a relative path, such as `takes/clip.wav`.
+const NAME = "\\p{L}\\p{N}\\p{M}_";
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Where an absolute path starts in a line. A `/` after a name character is a part of a relative
+// path, and `//` is a part of a URL. `~` alone is a start too: `redactHostPaths` makes it from the
+// home directory, also when a longer name follows (`~ (old)/…`).
+const PATH_START = new RegExp(
+  [
+    `${MARK_OPEN}\\d+${MARK_CLOSE}`,
+    "<tmp>",
+    `(?<![${NAME}])file:(?=/)`,
+    `(?<![${NAME}./~])~`,
+    `(?<![${NAME}.~/])/(?=[^\\s/])`,
+  ].join("|"),
+  "iu",
+);
+
+/** The directories under which the user's temporary files are, as the caller and the system spell them. */
+function tempRoots(): string[] {
+  return [...new Set([tmpdir(), dirname(UPLOAD_ROOT)])].filter((root) => root.length > 1);
+}
+
+// As redactHostPaths: a temporary path is `<tmp>`, up to the next space.
+function redactTempPaths(text: string): string {
+  const roots = tempRoots().map((root) => `${escapeRegExp(root)}(?![${NAME}.-])\\S*`);
+  return text.replace(
+    new RegExp(["(?:/private)?/var/folders/\\S+", ...roots].join("|"), "giu"),
+    "<tmp>",
+  );
+}
+
+interface KnownPath {
+  /** How the path can be written in a text: as it is, and as in a `file:` URL. */
+  forms: string[];
+  /** What stays of the path when nothing of a longer path follows it. */
+  shown: string;
+}
+
+// Paths that serve-sim knows before it reads the text. A regular expression cannot find where
+// such a path starts in every text (`x/Users/name`, `--log=/Users/name`), and the user's name is in
+// the home directory, so these are found as exact strings.
+function knownPaths(extra: readonly string[]): KnownPath[] {
+  const home = homedir();
+  const paths = [
+    home,
+    stateDir(),
+    ...(process.env.SERVE_SIM_ADDITIONAL_DYLIBS ?? "").split(":"),
+    ...extra,
+  ].map((path) => path.replace(/\/+$/, ""));
+  return [...new Set(paths)]
+    .filter((path) => path.startsWith("/") && path.length > 1)
+    .sort((a, b) => b.length - a.length)
+    .map((path) => ({
+      forms: [...new Set([path, fileUrlPath(path)])],
+      shown: path === home ? "~" : basename(path),
+    }));
+}
+
+function fileUrlPath(path: string): string {
+  try {
+    return encodeURI(path);
+  } catch {
+    // A name with half of a surrogate pair has no URL form.
+    return path;
+  }
+}
+
+// A process ID of the host in the text of an error: `pid 123`, `pid: 123`, `kill 123`,
+// `kill -9 123` and `ps -p 123`.
+const HOST_PID = /\b(pid:?\s+|kill\s+(?:-\w+\s+)?|ps\s+-p\s+)\d+\b/giu;
+
+/**
+ * For text that a remote viewer reads: no process ID of the host stays in it. The words around
+ * it stay, so the message still says what to do on the host.
+ */
+// @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a viewer needs no process ID of the host
+export function redactHostProcessIds(text: string): string {
+  if (!text) return text;
+  return text.replace(HOST_PID, "$1<pid>");
+}
+
+/**
+ * For text that a remote viewer reads: no directory of an absolute path stays in it.
+ *
+ * A path can have a space, a quote, a bracket or a comma in it, so no character says where a path
+ * ends, and a rule that stops at one of them shows every directory after it. So each line loses
+ * the text from the start of its first absolute path to its last `/`. What stays is the last
+ * part of the last path: a file name. A line with two paths, or with a `/` after its path, loses
+ * the text between them too. That is the price of a rule that cannot show a directory.
+ *
+ * A path starts at a `/` that no name character precedes, at `~`, at `file:`, at `<tmp>`, and at
+ * each known path: the home directory, the state directory, the files of
+ * `SERVE_SIM_ADDITIONAL_DYLIBS`, and `known` (for example the file that the request named).
+ */
+// @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a text loses everything from the start of a path to the last `/` of its line
+export function redactAbsolutePaths(text: string, known: readonly string[] = []): string {
+  if (!text) return text;
+  const paths = knownPaths(known);
+  let marked = redactTempPaths(text.replaceAll(MARK_OPEN, "?").replaceAll(MARK_CLOSE, "?"));
+  paths.forEach(({ forms }, index) => {
+    for (const form of forms) {
+      marked = marked.replace(
+        new RegExp(escapeRegExp(form), "giu"),
+        `${MARK_OPEN}${index}${MARK_CLOSE}`,
+      );
+    }
+  });
+  return marked
+    .replace(/[^\r\n]+/g, (line) => {
+      const start = PATH_START.exec(line);
+      if (!start) return line;
+      // `/name` with no later `/` names no directory.
+      const lastSlash = line.lastIndexOf("/");
+      let end = lastSlash > start.index ? lastSlash + 1 : start.index;
+      // A reduced path has no `/` in it, and the directories of a longer path can be before it:
+      // `/Volumes/Data` and the home directory give `/Volumes/Data~`.
+      for (const reduced of line.matchAll(REDUCED_PATH)) end = Math.max(end, reduced.index);
+      return line.slice(0, start.index) + line.slice(end);
+    })
+    .replace(MARK, (_, index: string) => paths[Number(index)]?.shown ?? "");
 }
 
 export function installAppInvocation(udid: string, path: string): Invocation {

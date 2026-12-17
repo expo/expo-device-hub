@@ -20,6 +20,7 @@ import {
   actionTimeoutMs,
 } from "./host-actions-utils";
 import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
+import { micActionResultForPreview } from "./capabilities/mic/preview";
 import {
   ScreenshotDisplay,
   ScreenshotName,
@@ -140,6 +141,17 @@ const CaptureFieldList = z
   .array(z.enum(CAPTURE_FIELDS))
   .max(CAPTURE_FIELDS.length)
   .refine((fields) => new Set(fields).size === fields.length, "list each capture field once");
+
+const MicSource = z.discriminatedUnion("source", [
+  z.object({
+    udid: Device,
+    source: z.literal("file"),
+    target: ConfinedPath,
+    loop: z.boolean().optional(),
+  }),
+  z.object({ udid: Device, source: z.literal("silence") }),
+  z.object({ udid: Device, source: z.literal("stream") }),
+]);
 
 const ACTION_SCHEMAS = {
   // @ref LLP 0003#egress-policy-controls — policy actions cannot enroll or claim a session
@@ -324,6 +336,30 @@ const ACTION_SCHEMAS = {
     .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
+  // The host microphone is never a source, so neither action accepts one.
+  "mic.enable": MicSource.meta({
+    description: "Enable the simulated microphone feed for the device.",
+    args: ["source", "target"],
+    upload: "target",
+    uploadWhen: { source: "file" },
+    keepUpload: true,
+  }),
+  "mic.switch": MicSource.meta({
+    description: "Change the simulated microphone feed for the device.",
+    args: ["source", "target"],
+    upload: "target",
+    uploadWhen: { source: "file" },
+    keepUpload: true,
+  }),
+  "mic.play": z.object({ udid: Device }).meta({
+    description: "Start or replay the loaded simulator microphone audio file from the beginning.",
+  }),
+  "mic.status": z.object({ udid: Device }).meta({
+    description: "Read the state of the simulated microphone feed for the device.",
+  }),
+  "mic.disable": z.object({ udid: Device }).meta({
+    description: "Stop the simulated microphone feed for the device.",
+  }),
   "permissions.set": z
     .object({
       udid: Device,
@@ -756,6 +792,37 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
       const p = parseParams(action, raw);
       return serveSim(["camera", "--stop-webcam", "-d", p.udid]);
     }
+    case "mic.enable": {
+      const p = parseParams(action, raw);
+      const args = ["mic", "enable", "-d", p.udid, "--quiet"];
+      if (p.source === "file") args.push("--file", p.target, ...(p.loop ? ["--loop"] : []));
+      else if (p.source === "stream") args.push("--stream");
+      return serveSim(args);
+    }
+    case "mic.switch": {
+      const p = parseParams(action, raw);
+      return serveSim([
+        "mic",
+        "switch",
+        p.source,
+        ...(p.source === "file" ? [p.target, ...(p.loop ? ["--loop"] : [])] : []),
+        "-d",
+        p.udid,
+        "--quiet",
+      ]);
+    }
+    case "mic.play": {
+      const p = parseParams(action, raw);
+      return serveSim(["mic", "play", "-d", p.udid, "--quiet"]);
+    }
+    case "mic.status": {
+      const p = parseParams(action, raw);
+      return serveSim(["mic", "status", "-d", p.udid]);
+    }
+    case "mic.disable": {
+      const p = parseParams(action, raw);
+      return serveSim(["mic", "disable", "-d", p.udid, "--quiet"]);
+    }
     case "app.container": {
       const p = parseParams(action, raw);
       return simctl(["get_app_container", p.udid, p.bundleId, p.type]);
@@ -1168,10 +1235,16 @@ export async function runHostActionAsync(
     action !== "permissions.set" &&
     action !== "permissions.resetAll" &&
     action !== "permissions.list"
-  )
-    return publicActionResult(
+  ) {
+    const result = publicActionResult(
       await runHostActionUnqueuedAsync(action, params, binPath, streamSettings, deviceName),
     );
+    // The CLI prints the helper's reply and its own errors for the host. A viewer gets neither a
+    // path nor a process of the host, and not the token of a stream selection. This is the last
+    // step: serve-sim reads the token by the object that this function returns.
+    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a remote viewer gets the listed fields only
+    return action.startsWith("mic.") ? micActionResultForPreview(action, params, result) : result;
+  }
   const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);
   let expired = false;
   let waitingTimer: ReturnType<typeof setTimeout> | undefined;

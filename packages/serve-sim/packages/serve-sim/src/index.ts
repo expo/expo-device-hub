@@ -91,6 +91,7 @@ import { prepareAppInstall } from "./app-install-worker";
 import { runStreamDebugLog, startStreamDebugLog } from "./stream-debug-log";
 import { clipboardCapability } from "./capabilities/clipboard";
 import { camera } from "./camera-command";
+import { mic } from "./mic-command";
 import { cameraCapability, stopCameraHelperDuringShutdown } from "./capabilities/camera";
 import { micCapability, stopMicHelperDuringShutdown } from "./capabilities/mic";
 import { permissions } from "./permissions";
@@ -2954,8 +2955,8 @@ program
   .option("-n, --limit <count>", "Maximum number of events")
   .action((opts) => eventLog(opts.device, { json: opts.json, limit: opts.limit }));
 
-// `camera` and `permissions` keep their own dedicated argument parsers (the
-// camera verb has nested sub-verbs and source flags; permissions has a
+// `camera`, `mic`, and `permissions` keep their own dedicated argument parsers (the
+// camera and mic verbs have nested sub-verbs and source flags; permissions has a
 // unit-tested parser module). Register them as passthrough commands so they
 // still appear in `--help` and route to those parsers verbatim.
 program
@@ -2965,6 +2966,14 @@ program
   .helpOption(false)
   .argument("[args...]")
   .action((args: string[]) => camera(args, !!program.opts().quiet));
+
+program
+  .command("mic")
+  .description("Set a device-wide microphone feed without restarting apps (see `mic --help`)")
+  .allowUnknownOption(true)
+  .helpOption(false)
+  .argument("[args...]")
+  .action((args: string[]) => mic(args, !!program.opts().quiet));
 
 program
   .command("permissions")
