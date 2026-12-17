@@ -506,6 +506,18 @@ interface FakeHelper {
 type SwitchCommand = { action: "switch"; source: string; arg?: string; loop?: boolean };
 
 /**
+ * What a request gets in place of a reply:
+ * - `exits`: the helper is gone, and nothing serves the socket.
+ * - `exits-and-closes`: the helper took the request, and exited before it sent a reply.
+ * - `closes`: the helper closed the connection with no reply, and lives.
+ */
+type NoReply = "exits" | "exits-and-closes" | "closes";
+
+/** The error of sendMicHelperCommand for a connection that closed before a reply. */
+const closedConnection = () =>
+  Object.assign(new Error("socket closed"), { code: "ERR_MIC_HELPER_CLOSED" });
+
+/**
  * One device's helper state, as serve-sim sees it: the helper that answers on the control socket
  * (`serving`) and the PID in this state directory's pid file (`pidFile`). A helper of another
  * serve-sim is `serving` with no pid file here.
@@ -541,11 +553,16 @@ function fakeMicHost(
      * helper of a third serve-sim takes its place.
      */
     ownerAtFirstRead?: "gone" | "exits-after-reply" | "replaced-after-reply";
+    /** Decides, for each request to the helper `pid` that serves the socket, if it gets no reply. */
+    noReply?: (request: { action: string }, pid: number) => NoReply | undefined;
+    /** Helpers of other serve-sim processes. Each takes the ring when `noReply` ends the one before. */
+    nextOwners?: number[];
   } = {},
 ) {
   let nextPid = 5000;
   let refused = init.refusedStatusReads ?? 0;
   let ownerAtFirstRead = init.ownerAtFirstRead;
+  const nextOwners = [...(init.nextOwners ?? [])];
   const exited = new Set<number>();
   const newHelper = (pid: number, feed: ResolvedMicSource): FakeHelper => ({
     pid,
@@ -638,6 +655,15 @@ function fakeMicHost(
         }
       }
       let serving = host.serving;
+      const noReply = serving ? init.noReply?.(request, serving.pid) : undefined;
+      if (serving && noReply) {
+        if (noReply !== "closes") {
+          exited.add(serving.pid);
+          const next = nextOwners.shift();
+          host.serving = next === undefined ? null : newHelper(next, { kind: "silence" });
+        }
+        throw noReply === "exits" ? socketDown("ENOENT") : closedConnection();
+      }
       if (serving && ownerAtFirstRead && request.action === "status" && calls.spawned.length > 0) {
         const reply = statusOf(serving);
         exited.add(serving.pid);
@@ -730,6 +756,7 @@ function fakeMicHost(
     helperStartTimeoutMs: 250,
     ownerReplyTimeoutMs: 150,
     ownerExitTimeoutMs: 150,
+    closedHelperExitTimeoutMs: 100,
   };
   return { capability: createMicCapability(deps), deps, host, calls };
 }
@@ -861,6 +888,30 @@ describe("mic helper lifecycle, protocol replacement, and startup probing", () =
       expect(host.pidFile).toBe(5000);
     },
   );
+
+  // A live owner that exits closes the connection of a request that it has not answered. The new
+  // helper then gets the socket, so the closed connection must not end the wait.
+  test("enable waits for a new helper when a connection closes with no reply at first", async () => {
+    let closed = 0;
+    const { capability, calls, host } = fakeMicHost({
+      noReply: () => (closed++ < 2 ? "closes" : undefined),
+    });
+    const prepared = await capability.setEnabled(enableFile);
+    expect(prepared).not.toBeNull();
+    expect(actionsOf(calls.commands)).toEqual(["status", "status", "status"]);
+    expect(calls.spawned).toHaveLength(1);
+    expect(host.pidFile).toBe(5000);
+  });
+
+  test("enable fails and stops a new helper that closes every connection with no reply", async () => {
+    const { capability, calls, host } = fakeMicHost({ noReply: () => "closes" });
+    await expect(capability.setEnabled(enableFile)).rejects.toThrow(
+      "mic helper did not report its source: socket closed — see log at /stub/mic.log",
+    );
+    expect(calls.spawned).toHaveLength(1);
+    expect(calls.killed).toEqual([5000]);
+    expect(host.pidFile).toBeNull();
+  });
 
   test("enable fails and stops a new helper that never opens its socket, and records no PID", async () => {
     const { capability, calls, host } = fakeMicHost({ neverServes: true });
@@ -1178,6 +1229,156 @@ describe("a new mic helper that exits with status 3", () => {
     expect(host.serving?.pid).toBe(5001);
   });
 
+  // The owner takes the `status` request and exits before it sends a reply. The next request
+  // finds its socket down, so the owner is gone and not only silent.
+  test("an owner that closes the connection and exits before its reply is not an owner: serve-sim starts once more", async () => {
+    let asked = 0;
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      noReply: (_request, pid) => (pid === 7000 && asked++ === 0 ? "exits-and-closes" : undefined),
+    });
+    expect(
+      await ensureMicHelperWithSource(
+        { udid, source: { kind: "silence" }, forceBuild: false },
+        deps,
+      ),
+    ).toEqual({ shmName, spawnedPid: 5001 });
+    expect(calls.spawned.map((s) => s.pid)).toEqual([5000, 5001]);
+    expect(calls.recorded).toEqual([5001]);
+    expect(host.serving?.pid).toBe(5001);
+  });
+
+  // The request after the owner's first reply: the second `status` of default arming, or the
+  // `switch` of an explicit source. The owner exits while it has that request.
+  test.each([
+    ["default arming", null, { shmName, spawnedPid: 5001 }],
+    [
+      "an explicit source",
+      { kind: "stream" } as ResolvedMicSource,
+      { shmName, spawnedPid: 5001, streamSelection: `${(5001).toString(16).padStart(16, "0")}-2` },
+    ],
+  ])(
+    "an owner that exits during a request closes the connection: it is not adopted, and a new helper starts (%s)",
+    async (_name, source, expected) => {
+      let asked = 0;
+      const { deps, calls, host } = fakeMicHost({
+        running: { pid: 7000, recorded: false },
+        noReply: (_request, pid) =>
+          pid === 7000 && asked++ === 1 ? "exits-and-closes" : undefined,
+      });
+      expect(await ensureMicHelperWithSource({ udid, source, forceBuild: false }, deps)).toEqual(
+        expected,
+      );
+      expect(actionsOf(calls.commands).slice(0, 2)).toEqual([
+        "status",
+        source ? "switch" : "status",
+      ]);
+      expect(calls.spawned.map((s) => s.pid)).toEqual([5000, 5001]);
+      expect(calls.recorded).toEqual([5001]);
+      expect(host.pidFile).toBe(5001);
+      expect(host.serving?.pid).toBe(5001);
+    },
+  );
+
+  // A live helper also closes a connection with no reply, for example when it has too many
+  // clients. It keeps the ring, so serve-sim must not start a helper in its place.
+  test("an owner that closes the connection and lives is not replaced, and its PID is not recorded", async () => {
+    let asked = 0;
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      noReply: () => (asked++ === 1 ? "closes" : undefined),
+    });
+    await expect(
+      ensureMicHelperWithSource({ udid, source: { kind: "stream" }, forceBuild: false }, deps),
+    ).rejects.toThrow("socket closed");
+    expect(actionsOf(calls.commands)).toEqual(["status", "switch"]);
+    // Only the helper that exited with status 3.
+    expect(calls.spawned.map((s) => s.pid)).toEqual([5000]);
+    expect(calls.recorded).toEqual([]);
+    expect(host.pidFile).toBeNull();
+    expect(host.serving?.pid).toBe(7000);
+  });
+
+  test("an owner that closes every connection and lives fails the enable, and no second helper starts", async () => {
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      noReply: () => "closes",
+    });
+    await expect(
+      ensureMicHelperWithSource({ udid, source: { kind: "silence" }, forceBuild: false }, deps),
+    ).rejects.toThrow(
+      `Another mic helper owns the microphone of ${udid} and could not be replaced: ` +
+        "it does not answer (socket closed).",
+    );
+    expect(calls.spawned.map((s) => s.pid)).toEqual([5000]);
+    expect(calls.recorded).toEqual([]);
+    expect(host.serving?.pid).toBe(7000);
+  });
+
+  // Each owner answers the first `status` and exits before the second one.
+  test("a second owner that also exits while serve-sim adopts it fails the enable", async () => {
+    const asked = new Map<number, number>();
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      nextOwners: [7001],
+      noReply: (_request, pid) => {
+        asked.set(pid, (asked.get(pid) ?? 0) + 1);
+        return asked.get(pid) === 2 ? "exits" : undefined;
+      },
+    });
+    await expect(
+      ensureMicHelperWithSource({ udid, source: null, forceBuild: false }, deps),
+    ).rejects.toThrow(
+      `The mic helper (pid 7001) of ${udid} exited while serve-sim adopted it. Retry.`,
+    );
+    // One start for each owner, and no third one.
+    expect(calls.spawned.map((s) => s.pid)).toEqual([5000, 5001]);
+    expect(actionsOf(calls.commands)).toEqual(["status", "status", "status", "status"]);
+    expect(calls.recorded).toEqual([]);
+    expect(host.pidFile).toBeNull();
+    expect(calls.killed).toEqual([]);
+  });
+
+  // The owner can exit by itself between its `status` reply and the `shutdown` request.
+  test.each([
+    ["its socket is down", "exits"],
+    ["it closes the connection with no reply", "exits-and-closes"],
+  ] as const)(
+    "an owner that is gone at the shutdown request counts as stopped (%s)",
+    async (_name, noReply) => {
+      const { deps, calls, host } = fakeMicHost({
+        running: { pid: 7000, recorded: false },
+        noReply: (request) => (request.action === "shutdown" ? noReply : undefined),
+      });
+      expect(
+        await ensureMicHelperWithSource(
+          { udid, source: { kind: "silence" }, forceBuild: true },
+          deps,
+        ),
+      ).toEqual({ shmName, spawnedPid: 5001 });
+      expect(actionsOf(calls.commands)).toEqual(["status", "shutdown", "status"]);
+      expect(calls.spawned.map((s) => s.pid)).toEqual([5000, 5001]);
+      expect(calls.recorded).toEqual([5001]);
+      expect(host.serving?.pid).toBe(5001);
+    },
+  );
+
+  test("an owner that closes the connection of the shutdown request and lives fails the enable", async () => {
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, recorded: false },
+      noReply: (request) => (request.action === "shutdown" ? "closes" : undefined),
+    });
+    await expect(
+      ensureMicHelperWithSource({ udid, source: { kind: "silence" }, forceBuild: true }, deps),
+    ).rejects.toThrow(
+      `Another mic helper (pid 7000) owns the microphone of ${udid} and could not be ` +
+        "replaced: shutdown failed (socket closed). Stop it with `kill 7000`, then retry.",
+    );
+    expect(calls.spawned.map((s) => s.pid)).toEqual([5000]);
+    expect(calls.recorded).toEqual([]);
+    expect(host.serving?.pid).toBe(7000);
+  });
+
   test.each([
     ["default arming", null, { shmName, spawnedPid: 5001 }],
     [
@@ -1245,6 +1446,41 @@ describe("a new mic helper that exits with status 3", () => {
     expect(calls.stopped).toEqual([7000]);
     expect(host.pidFile).toBe(5000);
     expect(host.serving?.feed).toEqual({ kind: "silence" });
+  });
+
+  test("a helper of this state directory that exits during the switch closes the connection and is replaced, with its owned feed", async () => {
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, feed: other },
+      feedOwned: true,
+      noReply: (request, pid) =>
+        pid === 7000 && request.action === "switch" ? "exits-and-closes" : undefined,
+    });
+    const result = await ensureMicHelperWithSource(
+      { udid, source: { kind: "silence" }, forceBuild: false },
+      deps,
+    );
+    expect(result).toEqual({ shmName, spawnedPid: 5000 });
+    expect(calls.spawned.map(({ pid, source, arg }) => ({ pid, source, arg }))).toEqual([
+      { pid: 5000, source: "file", arg: other.arg },
+    ]);
+    expect(calls.stopped).toEqual([7000]);
+    expect(host.pidFile).toBe(5000);
+    expect(host.serving?.feed).toEqual({ kind: "silence" });
+  });
+
+  test("a helper of this state directory that closes the connection and lives is not stopped or replaced", async () => {
+    const { deps, calls, host } = fakeMicHost({
+      running: { pid: 7000, feed: other },
+      feedOwned: true,
+      noReply: (request) => (request.action === "switch" ? "closes" : undefined),
+    });
+    await expect(
+      ensureMicHelperWithSource({ udid, source: { kind: "silence" }, forceBuild: false }, deps),
+    ).rejects.toThrow("socket closed");
+    expect(calls.stopped).toEqual([]);
+    expect(calls.spawned).toEqual([]);
+    expect(host.pidFile).toBe(7000);
+    expect(host.serving).toMatchObject({ pid: 7000, feed: other });
   });
 
   test("an owner that does not answer fails the enable", async () => {
