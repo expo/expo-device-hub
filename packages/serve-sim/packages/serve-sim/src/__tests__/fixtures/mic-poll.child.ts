@@ -2549,3 +2549,106 @@ test("a failed upload of a file that took the place of a waiting pick: the pick 
   expect(primary()).toBe("Disable");
   expect(preview()).toMatchObject({ mode: "file", fileName: "speech.wav" });
 });
+
+// PR #697, sixth review. The viewer answered the microphone prompt, and the selection of the
+// stream still waits in the queue of the page behind a command of an earlier tool.
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a file takes the place of a change that waits
+const streamSelections = () => sentSources().filter(([, source]) => source === "stream");
+
+test("a file dropped while a granted Enable of the browser microphone waits for its turn takes its place: no selection of the stream goes out", async () => {
+  // The earlier tool: its Enable of the browser microphone has no reply yet.
+  await mount(IDLE);
+  await pickBrowser();
+  const release = gate("mic.enable");
+  await click("aria-label", "Enable");
+  expect(wire).toEqual(["mic.enable"]);
+
+  await reopenPanel(IDLE);
+  let grant!: (session: TestSession) => void;
+  openMic = () =>
+    new Promise((resolve) => {
+      grant = resolve;
+    });
+  await pickBrowser();
+  await click("aria-label", "Enable");
+  expect(primary()).toBe("Cancel");
+  sessionLog.length = 0;
+  grant({
+    label: "Test microphone",
+    start: () => sessionLog.push("start"),
+    stop: () => sessionLog.push("stop"),
+  });
+  await settle();
+  // The viewer gave the microphone. The selection waits for the command of the earlier tool.
+  expect(primaryText()).toEqual(["Enabling…"]);
+  expect(opens).toHaveLength(2);
+  expect(wire).toEqual(["mic.enable"]);
+
+  const finishUpload = slowFile("next.wav");
+  await settle();
+  // The capture ends at the drop, not at the end of the upload.
+  expect(opens[1]!.signal.aborted).toBe(true);
+  expect(sessionLog).toEqual(["stop"]);
+  expect(preview()?.mode).toBe("uploading");
+
+  // The reply to the earlier command comes during the upload.
+  release();
+  await settle();
+  expect(wire).toEqual(["mic.enable", "stop of the audio"]);
+  expect(sessionLog).toEqual(["stop"]);
+  expect(heldMic).toBeNull();
+
+  await finishUpload();
+  // That Enable sent nothing and enabled nothing, so the file waits for Enable.
+  expect(streamSelections()).toEqual([["mic.enable", "stream"]]);
+  expect(wire).toEqual(["mic.enable", "stop of the audio"]);
+  expect(sessionLog).toEqual(["stop"]);
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(primary()).toBe("Enable");
+  expect(banners("error")).toEqual([]);
+
+  await click("aria-label", "Enable");
+  expect(sentFiles().at(-1)).toEqual(["mic.enable", "/tmp/next.wav"]);
+  expect(primary()).toBe("Disable");
+});
+
+test("a file dropped while a granted switch to the browser microphone waits for its turn becomes the feed, and no selection of the stream goes out", async () => {
+  await mount(IDLE);
+  await pickFile("speech.wav");
+  await click("aria-label", "Enable");
+  await pollStatus({ ...PLAYING, loop: false });
+  // The earlier tool: its switch has no reply yet.
+  const release = gate("mic.switch");
+  await click("aria-label", "Loop: off — tap to toggle");
+  expect(wire).toEqual(["mic.enable", "mic.switch"]);
+
+  await reopenPanel({ ...PLAYING, loop: false });
+  expect(primary()).toBe("Disable");
+  await pickBrowser();
+  // The viewer gave the microphone. The switch to it waits for the command of the earlier tool.
+  expect(opens).toHaveLength(1);
+  expect(opens[0]!.signal.aborted).toBe(false);
+  expect(wire).toEqual(["mic.enable", "mic.switch"]);
+
+  const finishUpload = slowFile("next.wav");
+  await settle();
+  expect(opens[0]!.signal.aborted).toBe(true);
+  expect(sessionLog).toEqual(["stop"]);
+
+  // The reply to the earlier command comes during the upload.
+  release();
+  await settle();
+  expect(wire).toEqual(["mic.enable", "mic.switch"]);
+  expect(preview()?.mode).toBe("uploading");
+
+  await finishUpload();
+  // A feed was enabled at the drop, so the file replaces it.
+  expect(streamSelections()).toEqual([]);
+  expect(sentFiles().at(-1)).toEqual(["mic.switch", "/tmp/next.wav"]);
+  expect(wire).toEqual(["mic.enable", "mic.switch", "mic.switch"]);
+  expect(sessionLog).toEqual(["stop"]);
+  expect(heldMic).toBeNull();
+  expect(preview()).toMatchObject({ mode: "file", fileName: "next.wav" });
+  expect(primary()).toBe("Disable");
+  expect(banners("error")).toEqual([]);
+});
