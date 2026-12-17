@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile, execFileSync } from "child_process";
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { promisify } from "util";
@@ -39,9 +39,16 @@ const MISSING_SYMBOL = 0x20;
 const TONE_DB = -9.0;
 const RECORDER = ["-mode", "recorder", "-format", "aac", "-rate", "44100"];
 const SECOND_NS = 1_000_000_000n;
-// The replay check records this many 0.4 s runs, about 8.5 s. The 1.8 s opening of the replay
-// must be over before the last run ends, so `mic play` has about 6 s to take effect.
-const REPLAY_RUNS = 20;
+// Long enough that a 2-3 s cold-launch skew between the two apps on loaded CI still leaves
+// >= 1 s of shared audio, while sequential recordings remain well below 0.
+const OVERLAP_CLIP_SECONDS = "6.0";
+// One continuous RemoteIO capture across `mic play` (~0.3 s leading silence + ~1-2 s play latency
+// + 4.8 s two-tone file + trailing silence) avoids inter-run priming silence.
+const REPLAY_RUN_SECONDS = "8.0";
+const REPLAY_FIRST_HZ = 1000;
+const REPLAY_FIRST_SEC = 1.8;
+const REPLAY_SECOND_HZ = 500;
+const REPLAY_SECOND_SEC = 3.0;
 const udid = e2eDevice();
 const ready = udid !== null && existsSync(SERVE_SIM_CLI) && existsSync(FIXTURE);
 let scratch = "";
@@ -182,12 +189,205 @@ async function waitForDone(app: string, pid: string, timeoutMs = 30_000): Promis
     message: () => `expected done for pid ${pid} in ${JSON.stringify(lines(app))}`,
   });
 }
-async function record(app: string, args: string[]): Promise<Line> {
+async function record(app: string, args: string[], waitTimeoutMs = 30_000): Promise<Line> {
   const pid = launch(app, args);
-  await waitForDone(app, pid);
+  await waitForDone(app, pid, waitTimeoutMs);
   const [result] = results(app);
   expect(result?.values.status, JSON.stringify(lines(app))).toBe("ok");
   return result!;
+}
+
+/** Reads a mono 32-bit float LPCM Core Audio Format (.caf) file written by ServeSimMicFixture. */
+function readMonoFloatCaf(path: string): { sampleRate: number; samples: Float32Array } {
+  const buf = readFileSync(path);
+  expect(buf.length, path).toBeGreaterThan(8);
+  expect(buf.toString("ascii", 0, 4), path).toBe("caff");
+
+  let sampleRate = 0;
+  let formatFlags = 0;
+  let littleEndian = false;
+  let hasDesc = false;
+  let dataStart = -1;
+  let dataEnd = -1;
+
+  let offset = 8;
+  while (offset + 12 <= buf.length) {
+    const type = buf.toString("ascii", offset, offset + 4);
+    const size = buf.readBigInt64BE(offset + 4);
+    const body = offset + 12;
+    const end = size < 0n ? buf.length : body + Number(size);
+    if (type === "desc") {
+      expect(end, path).toBeGreaterThanOrEqual(body + 32);
+      sampleRate = buf.readDoubleBE(body);
+      const formatId = buf.toString("ascii", body + 8, body + 12);
+      formatFlags = buf.readUInt32BE(body + 12);
+      const bytesPerPacket = buf.readUInt32BE(body + 16);
+      const framesPerPacket = buf.readUInt32BE(body + 20);
+      const channelsPerFrame = buf.readUInt32BE(body + 24);
+      const bitsPerChannel = buf.readUInt32BE(body + 28);
+      expect(formatId, path).toBe("lpcm");
+      expect(formatFlags & 1, path).toBe(1); // kCAFLinearPCMFormatFlagIsFloat
+      expect(channelsPerFrame, path).toBe(1);
+      expect(bitsPerChannel, path).toBe(32);
+      expect(bytesPerPacket, path).toBe(4);
+      expect(framesPerPacket, path).toBe(1);
+      littleEndian = (formatFlags & 2) !== 0; // kCAFLinearPCMFormatFlagIsLittleEndian
+      hasDesc = true;
+    } else if (type === "data") {
+      dataStart = body + 4; // skip mEditCount
+      dataEnd = Math.min(end, buf.length);
+    }
+    if (size < 0n) break;
+    offset = end;
+  }
+
+  expect(hasDesc, `missing desc chunk in ${path}`).toBe(true);
+  expect(dataStart, `missing data chunk in ${path}`).toBeGreaterThan(0);
+  expect(dataEnd, `empty data chunk in ${path}`).toBeGreaterThan(dataStart);
+  const count = Math.floor((dataEnd - dataStart) / 4);
+  const samples = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const pos = dataStart + i * 4;
+    samples[i] = littleEndian ? buf.readFloatLE(pos) : buf.readFloatBE(pos);
+  }
+  return { sampleRate, samples };
+}
+
+function windowRmsDb(samples: Float32Array, start: number, count: number): number {
+  if (count <= 0) return -200;
+  let sumSq = 0;
+  for (let i = 0; i < count; i++) {
+    const sample = samples[start + i]!;
+    sumSq += sample * sample;
+  }
+  const rms = Math.sqrt(sumSq / count);
+  return rms > 0 ? 20 * Math.log10(rms) : -200;
+}
+
+/** Sine-equivalent RMS level (dBFS) at `hz` over `[start, start + count)`. */
+function goertzelDb(
+  samples: Float32Array,
+  start: number,
+  count: number,
+  rate: number,
+  hz: number,
+): number {
+  if (count <= 0) return -200;
+  const omega = (2 * Math.PI * hz) / rate;
+  const coeff = 2 * Math.cos(omega);
+  let q1 = 0;
+  let q2 = 0;
+  for (let i = 0; i < count; i++) {
+    const q0 = coeff * q1 - q2 + samples[start + i]!;
+    q2 = q1;
+    q1 = q0;
+  }
+  const power = q1 * q1 + q2 * q2 - q1 * q2 * coeff;
+  const rms = Math.sqrt(Math.max(0, 2 * power)) / count;
+  return rms > 0 ? 20 * Math.log10(rms) : -200;
+}
+
+/**
+ * Verifies a continuous RemoteIO recording across `mic play`: leading silence, frame-0 1000 Hz
+ * opening (tightly bounded within 150 ms of 1.8 s), 3.0 s 500 Hz continuation with no return of
+ * 1000 Hz, and trailing silence.
+ */
+function expectTwoToneReplayCaf(cafPath: string, minFrames: number, ioFrames: number): void {
+  const { sampleRate, samples } = readMonoFloatCaf(cafPath);
+  expect(sampleRate).toBe(44_100);
+  expect(samples.length).toBe(ioFrames);
+  expect(samples.length).toBeGreaterThanOrEqual(minFrames);
+
+  const soundThreshold = 1e-4; // -80 dBFS; exact silence is 0.0
+  let firstSound = -1;
+  let lastSound = -1;
+  for (let i = 0; i < samples.length; i++) {
+    if (Math.abs(samples[i]!) > soundThreshold) {
+      if (firstSound < 0) firstSound = i;
+      lastSound = i;
+    }
+  }
+  expect(firstSound, "expected leading silence before mic play").toBeGreaterThan(
+    Math.round(sampleRate * 0.05),
+  );
+  expect(windowRmsDb(samples, 0, firstSound)).toBeLessThan(-100);
+  expect(lastSound, "expected trailing silence after replay finishes").toBeLessThan(
+    samples.length - Math.round(sampleRate * 0.1),
+  );
+  expect(windowRmsDb(samples, lastSound + 1, samples.length - lastSound - 1)).toBeLessThan(-100);
+
+  // 20 ms = 882 samples at 44.1 kHz, exact integer cycles for both 1000 Hz (20) and 500 Hz (10).
+  const winSamples = Math.round(sampleRate * 0.02);
+  const windows: Array<{
+    offsetSec: number;
+    rmsDb: number;
+    db1000: number;
+    db500: number;
+  }> = [];
+  for (let start = firstSound; start + winSamples <= lastSound + 1; start += winSamples) {
+    windows.push({
+      offsetSec: (start - firstSound) / sampleRate,
+      rmsDb: windowRmsDb(samples, start, winSamples),
+      db1000: goertzelDb(samples, start, winSamples, sampleRate, REPLAY_FIRST_HZ),
+      db500: goertzelDb(samples, start, winSamples, sampleRate, REPLAY_SECOND_HZ),
+    });
+  }
+  const soundSec = (lastSound - firstSound + 1) / sampleRate;
+  const expectedTotalSec = REPLAY_FIRST_SEC + REPLAY_SECOND_SEC;
+  const replayStats = JSON.stringify({
+    firstSound,
+    lastSound,
+    soundSec,
+    firstWin: windows[0],
+    windowCount: windows.length,
+  });
+
+  // The first 20 ms of sound is already the 1000 Hz opening at full level (robust vs -9.03 dB).
+  expect(windows.length, replayStats).toBeGreaterThan(20);
+  expect(windows[0]!.db1000, replayStats).toBeGreaterThanOrEqual(TONE_DB - 2.0);
+  expect(windows[0]!.db1000, replayStats).toBeLessThanOrEqual(TONE_DB + 1.5);
+  expect(windows[0]!.db500, replayStats).toBeLessThan(windows[0]!.db1000 - 15);
+
+  // Transition to 500 Hz occurs ~1.80 s after firstSound, rejecting start offsets > 0.15 s.
+  const first500Idx = windows.findIndex(
+    (w) => w.db500 >= TONE_DB - 2.0 && w.db500 <= TONE_DB + 1.5 && w.db1000 < w.db500 - 12,
+  );
+  expect(first500Idx, replayStats).toBeGreaterThan(0);
+  const openingSec = windows[first500Idx]!.offsetSec;
+  expect(openingSec, replayStats).toBeGreaterThanOrEqual(REPLAY_FIRST_SEC - 0.15);
+  expect(openingSec, replayStats).toBeLessThanOrEqual(REPLAY_FIRST_SEC + 0.1);
+
+  expect(soundSec, replayStats).toBeGreaterThanOrEqual(expectedTotalSec - 0.15);
+  expect(soundSec, replayStats).toBeLessThanOrEqual(expectedTotalSec + 0.15);
+
+  // Whole opening segment is 1000 Hz at full level; whole second segment is 500 Hz at full level.
+  const openingEnd = firstSound + Math.max(1, first500Idx - 1) * winSamples;
+  expect(
+    goertzelDb(samples, firstSound, openingEnd - firstSound, sampleRate, REPLAY_FIRST_HZ),
+    replayStats,
+  ).toBeGreaterThanOrEqual(TONE_DB - 1.5);
+  const openingRmsDb = windowRmsDb(samples, firstSound, openingEnd - firstSound);
+  expect(openingRmsDb, replayStats).toBeGreaterThanOrEqual(TONE_DB - 1.5);
+  expect(openingRmsDb, replayStats).toBeLessThanOrEqual(TONE_DB + 1.5);
+
+  const secondStart = firstSound + (first500Idx + 1) * winSamples;
+  const secondEnd = lastSound + 1 - winSamples;
+  expect(secondEnd - secondStart, replayStats).toBeGreaterThan(
+    Math.round(sampleRate * (REPLAY_SECOND_SEC - 0.25)),
+  );
+  expect(
+    goertzelDb(samples, secondStart, secondEnd - secondStart, sampleRate, REPLAY_SECOND_HZ),
+    replayStats,
+  ).toBeGreaterThanOrEqual(TONE_DB - 1.5);
+  const secondRmsDb = windowRmsDb(samples, secondStart, secondEnd - secondStart);
+  expect(secondRmsDb, replayStats).toBeGreaterThanOrEqual(TONE_DB - 1.5);
+  expect(secondRmsDb, replayStats).toBeLessThanOrEqual(TONE_DB + 1.5);
+
+  // The opening 1000 Hz tone never returns once the 500 Hz part has started.
+  const strayOpening = windows
+    .slice(first500Idx)
+    .find((w) => w.db1000 >= TONE_DB - 6 || w.db1000 > w.db500 - 10);
+  expect(strayOpening, JSON.stringify({ strayOpening, replayStats })).toBeUndefined();
 }
 
 /** One number for each channel of a recording, from a comma-separated field of the fixture. */
@@ -271,7 +471,7 @@ beforeAll(async () => {
   stateDir = useTempStateDir();
   wav1000 = tone(1000);
   wav660 = tone(660);
-  wavTwoTone = twoTone(1000, 1.8, 500, 3.0);
+  wavTwoTone = twoTone(REPLAY_FIRST_HZ, REPLAY_FIRST_SEC, REPLAY_SECOND_HZ, REPLAY_SECOND_SEC);
   cli(["disable"]);
   removeCapabilityLoaderSync(udid!);
   clearLaunchState(udid!);
@@ -302,24 +502,30 @@ beforeAll(async () => {
   springboard = springboardPid(udid!);
 }, 120_000);
 
-afterAll(() => {
+afterAll(async () => {
   try {
+    clearRegisteredCapabilities();
     if (ready) {
       try {
-        cli(["disable"]);
+        await releaseCapabilityOwnership(udid!, "mic", process.pid);
       } finally {
-        removeCapabilityLoaderSync(udid!);
-        clearLaunchState(udid!);
-        for (const app of [APP, SECOND_APP]) {
-          terminate(app);
-          try {
-            simctl(["uninstall", udid!, app]);
-          } catch {}
+        try {
+          cli(["disable"]);
+        } finally {
+          removeCapabilityLoaderSync(udid!);
+          clearLaunchState(udid!);
+          for (const app of [APP, SECOND_APP]) {
+            terminate(app);
+            try {
+              simctl(["uninstall", udid!, app]);
+            } catch {}
+          }
         }
       }
       expect(readInsert(udid!)).toBe("");
     }
   } finally {
+    clearRegisteredCapabilities();
     if (scratch) rmSync(scratch, { recursive: true, force: true });
     stateDir?.restore();
   }
@@ -393,7 +599,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 90_000);
+  }, 120_000);
 
   test("one running app follows switch, disable, and enable without a restart", async () => {
     registerCapability(micCapability);
@@ -406,9 +612,14 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       const pid = launch(APP, [...RECORDER, "-seconds", "8.0", "-repeat", "7"]);
       const started = (run: number) =>
         lines(APP).some((line) => line.kind === "start" && line.values.run === String(run));
-      const change = async (after: number, args: string[], afterChange?: () => Promise<void>) => {
+      const change = async (
+        after: number,
+        waitTimeoutMs: number,
+        args: string[],
+        afterChange?: () => Promise<void>,
+      ) => {
         await waitFor(() => results(APP).length >= after, {
-          timeoutMs: 30_000,
+          timeoutMs: waitTimeoutMs,
           message: () => `expected ${after} results in ${JSON.stringify(lines(APP))}`,
         });
         cli(args);
@@ -417,19 +628,20 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         // still hear the old source.
         expect(started(after + 2), JSON.stringify(lines(APP))).toBe(false);
       };
-      await change(1, ["switch", "file", wav660, "--loop"]);
-      await change(3, ["disable"]);
+      await change(1, 25_000, ["switch", "file", wav660, "--loop"]);
+      await change(3, 30_000, ["disable"]);
       // The session still owns the mic, so disable stops only the feed.
       expect(isCapabilityEnabled(udid!, "mic")).toBe(true);
       expect((await readMicStatus(udid!)).alive).toBe(false);
       // Wait for the already-running app to discover the replacement helper's new shm ring.
-      await change(5, ["enable", "--file", wav1000, "--loop"], async () => {
+      await change(5, 30_000, ["enable", "--file", wav1000, "--loop"], async () => {
         await waitFor(async () => ((await readMicStatus(udid!)).hookHealth?.appCount ?? 0) >= 1, {
           timeoutMs: 5_000,
           message: "expected running app to re-attach to the new mic helper ring",
         });
       });
-      await waitForDone(APP, pid, 90_000);
+      // Only 2 runs (~17 s) remain after run 5; keep all inner waits strictly under 180 s.
+      await waitForDone(APP, pid, 45_000);
 
       const runs = results(APP);
       expect(runs).toHaveLength(7);
@@ -456,22 +668,24 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         }
       }
     }
-  }, 150_000);
+  }, 180_000);
 
   test("two apps that record at once both get the whole feed", async () => {
     try {
       cli(["enable", "--file", wav660, "--loop"]);
       prepareLaunch(APP);
       prepareLaunch(SECOND_APP);
-      const args = [...RECORDER, "-seconds", "3.5"];
+      const args = [...RECORDER, "-seconds", OVERLAP_CLIP_SECONDS];
       // The two launches run at the same time: one blocking launch after the other can take
       // longer than a clip on a loaded machine.
       const pids = await Promise.all([
         launchWithoutBlocking(APP, args),
         launchWithoutBlocking(SECOND_APP, args),
       ]);
-      await waitForDone(APP, pids[0]!);
-      await waitForDone(SECOND_APP, pids[1]!);
+      await Promise.all([
+        waitForDone(APP, pids[0]!, 30_000),
+        waitForDone(SECOND_APP, pids[1]!, 30_000),
+      ]);
       const windows = [APP, SECOND_APP].map((app) => {
         const runs = results(app);
         expect(runs).toHaveLength(1);
@@ -490,7 +704,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       const sharedAudioNs = earlierStopNs - laterStartNs - first.slackNs - second.slackNs;
       expect(
         sharedAudioNs,
-        `the two 3.5 s recordings must have 1 s or more of audio from the same time: ${JSON.stringify(
+        `the two ${OVERLAP_CLIP_SECONDS} s recordings must have 1 s or more of audio from the same time: ${JSON.stringify(
           windows,
           (_key, value) => (typeof value === "bigint" ? value.toString() : value),
         )}`,
@@ -507,7 +721,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(SECOND_APP);
       }
     }
-  }, 90_000);
+  }, 120_000);
 
   test("file source arms at frame 0 until recording starts, pauses on stop, resumes in place, and replays via mic play", async () => {
     try {
@@ -523,7 +737,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       expect(armed.writeFrame).toBe(0);
 
       // First recording triggers playback from frame 0 -> must hear the 1000 Hz first half.
-      expectTone(await record(APP, [...RECORDER, "-seconds", "1.1"]), 1000);
+      expectTone(await record(APP, [...RECORDER, "-seconds", "1.1"], 25_000), 1000);
       expectHealthyHooks(APP);
 
       // Once the app stops recording, playback pauses and holds position instead of running to EOF.
@@ -539,34 +753,45 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
       expect((await readMicStatus(udid!)).writeFrame).toBe(pausedFrame);
 
       // Second recording resumes from the paused position -> full-level 500 Hz second half.
-      expectTone(await record(APP, [...RECORDER, "-seconds", "2.0"]), 500);
+      expectTone(await record(APP, [...RECORDER, "-seconds", "2.0"], 25_000), 500);
 
       // Finish the remaining clip so the non-looping file reaches EOF cleanly.
-      await record(APP, [...RECORDER, "-seconds", "2.0"]);
+      await record(APP, [...RECORDER, "-seconds", "2.0"], 25_000);
       await waitFor(async () => (await readMicStatus(udid!)).playbackState === "ended", {
         timeoutMs: 5_000,
         message: "expected non-looping file to reach ended state after finishing",
       });
 
-      // `serve-sim mic play` replays the ended file from frame 0 at once. It does not wait for
-      // an app, so an app that starts after it would miss the 1.8 s opening. The app records
-      // short runs one after the other, and `mic play` takes effect during them. RemoteIO starts
-      // a run about 30 ms after the last one; AVAudioRecorder needs about 450 ms.
-      const beforePlay = (await readMicStatus(udid!)).writeFrame ?? 0;
+      // `serve-sim mic play` replays the ended file from frame 0 at once without waiting for an
+      // app. Record one continuous RemoteIO clip across `mic play` and analyze the CAF samples
+      // directly so there is no inter-run priming silence and any start offset > 150 ms fails.
+      const beforeStatus = await readMicStatus(udid!);
+      const beforePlay = beforeStatus.writeFrame ?? 0;
+      const beforeWrapCount = beforeStatus.hookHealth?.ioProcWrapCount ?? 0;
       const replayPid = launch(APP, [
         "-mode",
         "remoteio",
         "-rate",
         "44100",
         "-seconds",
-        "0.4",
-        "-repeat",
-        String(REPLAY_RUNS),
+        REPLAY_RUN_SECONDS,
       ]);
-      await waitFor(() => results(APP).length >= 1, {
-        timeoutMs: 30_000,
-        message: () => `expected the first replay run in ${JSON.stringify(lines(APP))}`,
-      });
+      await waitFor(
+        () => lines(APP).some((line) => line.kind === "start" && line.values.pid === replayPid),
+        {
+          timeoutMs: 15_000,
+          message: () => `expected replay start line in ${JSON.stringify(lines(APP))}`,
+        },
+      );
+      await waitFor(
+        async () =>
+          ((await readMicStatus(udid!)).hookHealth?.ioProcWrapCount ?? 0) > beforeWrapCount,
+        {
+          timeoutMs: 15_000,
+          message: "expected replay RemoteIO unit to wrap its IOProc before mic play",
+        },
+      );
+      await Bun.sleep(200);
       const playOut = JSON.parse(cli(["play"])) as {
         ok?: boolean;
         playbackState?: string;
@@ -579,35 +804,25 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         timeoutMs: 3_000,
         message: "expected mic play to advance writeFrame",
       });
-      await waitForDone(APP, replayPid, 60_000);
+      await waitForDone(APP, replayPid, 30_000);
 
       const replayRuns = results(APP);
       const replayDetail = JSON.stringify(replayRuns.map((run) => run.fields));
-      expect(replayRuns, replayDetail).toHaveLength(REPLAY_RUNS);
-      for (const run of replayRuns) expect(run.values.status, replayDetail).toBe("ok");
-      // The first run ended before `mic play`: an ended file sends silence.
-      expectSilence(replayRuns[0]!);
-      const isRunOf = (run: Line, hz: number) =>
-        Number(run.values.peakHz) >= hz * 0.99 && Number(run.values.peakHz) <= hz * 1.01;
-      const heard = replayRuns.filter((run) => Number(run.values.peakHz) > 0);
-      // The first sound of the replay is the 1000 Hz opening. A replay that started in the
-      // 500 Hz part, or at the end of the file, does not have it.
-      expect(heard.length, replayDetail).toBeGreaterThanOrEqual(2);
-      expect(isRunOf(heard[0]!, 1000), replayDetail).toBe(true);
-      // The opening is 1.8 s long, so two or more of the 0.4 s runs are inside it and have the
-      // whole level. A replay that started more than about 1 s into the file has one or none.
-      const wholeOpeningRuns = replayRuns.filter((run) =>
-        isTone(Number(run.values.peakHz), Number(run.values.rmsDb), 1000),
+      expect(replayRuns, replayDetail).toHaveLength(1);
+      const replayRun = replayRuns[0]!;
+      expect(replayRun.values.status, replayDetail).toBe("ok");
+      expectHealthyHooks(APP);
+
+      const replayIo = lines(APP)
+        .filter((line) => line.kind === "io")
+        .at(-1);
+      expect(replayIo?.values.frames, replayDetail).toMatch(/^\d+$/);
+      const cafPath = join(fixtureLog!.containerPath(APP)!, "Documents", replayRun.values.file!);
+      expectTwoToneReplayCaf(
+        cafPath,
+        Number(replayRun.values.frames),
+        Number(replayIo!.values.frames),
       );
-      expect(wholeOpeningRuns.length, replayDetail).toBeGreaterThanOrEqual(2);
-      // The opening plays one time: no run has it after the 500 Hz part started.
-      const firstSecondPart = heard.findIndex((run) => isRunOf(run, 500));
-      if (firstSecondPart >= 0) {
-        expect(
-          heard.slice(firstSecondPart).some((run) => isRunOf(run, 1000)),
-          replayDetail,
-        ).toBe(false);
-      }
     } finally {
       try {
         cli(["disable"]);
@@ -615,7 +830,7 @@ describe.skipIf(!ready)("device-wide mic lifecycle", () => {
         terminate(APP);
       }
     }
-  }, 120_000);
+  }, 180_000);
 
   test("a rejected host-microphone source keeps the current feed, and silence stays exact", async () => {
     try {
