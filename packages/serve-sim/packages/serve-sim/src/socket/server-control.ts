@@ -118,6 +118,13 @@ async function resolveStreamTarget(
       action === "mic.disable"
         ? await device.resolveDeviceAsync(params.udid, { preferLiteralBootedName: true })
         : await device.resolveBootedDeviceAsync(params.udid);
+    // A mic action that named the UDID in another case keeps the client's spelling: its reply
+    // gives it back, and every key of the mic path (the queue, the claim, the stop) is in upper
+    // case. A device name becomes the UDID that it gave.
+    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 5: a reply keeps the client's spelling of the UDID
+    if (QUEUED_MIC_ACTIONS.has(action) && udid.toUpperCase() === params.udid.toUpperCase()) {
+      return params;
+    }
     return { ...params, udid };
   } catch (error) {
     if (error instanceof device.DeviceResolutionError)
