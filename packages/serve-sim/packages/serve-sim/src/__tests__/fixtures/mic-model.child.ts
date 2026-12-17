@@ -73,6 +73,16 @@ type Action = {
   capture: Capture | null;
   // The tab gave up the operation of this command: Disable, a failure of its feed, a closed panel.
   abandoned: boolean;
+  // The socket of the tab that the command went out on.
+  socket: number;
+  // The tab took the reply to this command.
+  replied: boolean;
+  // The reply to this command never comes.
+  lost: boolean;
+  // The server still has this command to run, and the tab gets no reply to it.
+  late: boolean;
+  // The time limit that the tool gave the command. Null when it gave none.
+  limit: AbortController | null;
   resolve(result: Result): void;
   reject(error: unknown): void;
 };
@@ -87,7 +97,14 @@ type Status = {
   hookHealthError?: string;
 };
 type Fetch = { tab: Tab; snapshot: Status; sendsAtFetch: number; resolve(r: Response): void };
-type Upload = { tab: Tab; name: string; resolve(path: string): void; reject(e: unknown): void };
+type Upload = {
+  tab: Tab;
+  name: string;
+  // The viewer picked another source after this file, or closed the Tools panel.
+  replaced: boolean;
+  resolve(path: string): void;
+  reject(e: unknown): void;
+};
 type Held = { udid: string; session: TestSession; abort: AbortController };
 type EffectSlot = { deps: readonly unknown[]; cleanup?: () => void };
 type Outgoing = {
@@ -117,6 +134,8 @@ type Tab = {
   held: Held | null;
   // The commands of the page for the simulator. It outlives the panel, as the socket does.
   commands: Promise<unknown>;
+  // The number of the socket of the page. Each close of the socket gives the page a new one.
+  socket: number;
   // The step of the event that caused the last thing that this tab sent on its socket.
   lastOrigin: number;
   failedMessage: string | null;
@@ -242,8 +261,20 @@ mock.module("react", () => ({
 
 // I6: the commands of a tab, and its stop of the audio after a selection of the stream that it
 // gave up, go out in the order of the events that caused them. A stop of the audio that goes out
-// after a later selection of the stream ends the claim of that selection.
+// after a later selection of the stream ends the claim of that selection. And each of them goes
+// out only when every earlier command on the same socket has its reply: the server runs a stop of
+// the audio at once, so a stop that goes out before the reply to a selection of the stream comes
+// before the claim of that selection, and the claim stays with no capture. A close of the socket
+// ends the wait: the server gives a closed socket no claim. This check is called before the
+// thing that the tab sends is recorded.
 function checkOrder(tab: Tab, what: string, origin: number) {
+  const open = tab.actions.find((action) => action.socket === tab.socket && !action.replied);
+  if (open) {
+    violate(
+      "I6",
+      `${tab.name} sent ${what} before the reply to its ${open.action} of step ${open.origin}, on the same socket`,
+    );
+  }
   if (origin < tab.lastOrigin) {
     const selection = helper.claim === tab && helper.setBy?.tab === tab ? helper.setBy : null;
     const claim =
@@ -341,7 +372,9 @@ function commit(action: Action, refuse: boolean): Result {
     helper.arg = helper.source === "file" ? String(params.target) : "";
     helper.loop = helper.source === "file" && params.loop === true;
     helper.playback = helper.source === "file" ? "armed" : "idle";
-    if (helper.source === "stream") helper.claim = tab;
+    // The server gives the claim to the socket that sent the selection, and only while that
+    // socket is open.
+    if (helper.source === "stream") helper.claim = action.socket === tab.socket ? tab : null;
   };
   if (action.action === "mic.disable") {
     if (refuse) return fail("could not stop the microphone helper");
@@ -375,9 +408,15 @@ function commit(action: Action, refuse: boolean): Result {
 }
 
 mock.module("../../socket/client-control", () => ({
-  runHostAction: (action: string, params: Record<string, unknown> = {}) => {
+  runHostAction: (
+    action: string,
+    params: Record<string, unknown> = {},
+    opts?: { signal?: AbortSignal },
+  ) => {
     const tab = here();
     return new Promise<Result>((resolve, reject) => {
+      checkOrder(tab, action, als.getStore()!.step);
+      const signal = opts?.signal;
       const record: Action = {
         tab,
         action,
@@ -391,12 +430,27 @@ mock.module("../../socket/client-control", () => ({
         capture: params.source === "stream" ? (tab.captures.filter(live).at(-1) ?? null) : null,
         // A command that waited behind another one can go out after its operation was given up.
         abandoned: als.getStore()!.step < tab.hardStep,
+        socket: tab.socket,
+        replied: false,
+        lost: false,
+        late: false,
+        limit: (signal && limits.get(signal)) ?? null,
         resolve,
         reject,
       };
+      // As the socket does: at the limit, the request ends with the reason of the signal.
+      signal?.addEventListener(
+        "abort",
+        () => {
+          if (record.settled) return;
+          record.settled = true;
+          if (tab.outgoing?.action === record) tab.outgoing = null;
+          reject(signal.reason);
+        },
+        { once: true },
+      );
       tab.actions.push(record);
       tab.sends++;
-      checkOrder(tab, action, record.origin);
       if (record.abandoned && action !== "mic.disable") {
         violate("I2", `${tab.name} sent ${action} for an operation that it gave up`);
       }
@@ -434,6 +488,10 @@ mock.module("../../socket/client-control", () => ({
     checkOrder(tab, "the stop of its audio", als.getStore()!.step);
     if (helper.claim === tab) helper.claim = null;
   },
+  // The page ends its socket after a command with no reply.
+  resetExecSocket() {
+    closeSocket(here(), false, false);
+  },
 }));
 
 mock.module("../../client/utils/browser-mic", () => ({
@@ -454,6 +512,13 @@ mock.module("../../client/utils/browser-mic", () => ({
     tab.credits.captures--;
     if (tab.credits.captures < 0) {
       violate("I2", `${tab.name} asked for the microphone with no action of the user in this tab`);
+    }
+    // A file in upload is the last change of the user. The request is for a change before it.
+    if (tab.uploads.some((upload) => !upload.replaced)) {
+      violate(
+        "I3",
+        `${tab.name} asked for the microphone during the upload of a file that the viewer picked after Browser microphone`,
+      );
     }
     return new Promise<TestSession>((resolve, reject) => {
       tab.opens.push({ tab, options, done: false, resolve, reject });
@@ -500,8 +565,9 @@ mock.module("../../client/utils/browser-mic", () => ({
 mock.module("../../client/utils/drop", () => ({
   uploadFileToTmp: (file: File) => {
     const tab = here();
+    replaceUploads(tab);
     return new Promise<string>((resolve, reject) => {
-      tab.uploads.push({ tab, name: file.name, resolve, reject });
+      tab.uploads.push({ tab, name: file.name, replaced: false, resolve, reject });
     });
   },
 }));
@@ -509,6 +575,14 @@ mock.module("../../client/utils/frame-permission", () => ({
   framePolicyBlocks: () => false,
   requestFramePermission: () => {},
 }));
+
+// The time limit of a command of the tool. It ends only at the event "replyLost".
+const limits = new WeakMap<AbortSignal, AbortController>();
+AbortSignal.timeout = () => {
+  const controller = new AbortController();
+  limits.set(controller.signal, controller);
+  return controller.signal;
+};
 
 const globals = globalThis as Record<string, unknown>;
 const realSetTimeout = globalThis.setTimeout;
@@ -574,6 +648,7 @@ function newTab(name: string): Tab {
     hidden: false,
     held: null,
     commands: Promise.resolve(),
+    socket: 1,
     lastOrigin: -1,
     failedMessage: null,
     listeners: new Set(),
@@ -754,6 +829,41 @@ function grant(tab: Tab, open: Open): Capture {
   return capture;
 }
 
+// The viewer left each file that is in upload: a pick of another source, or a closed panel.
+function replaceUploads(tab: Tab) {
+  for (const upload of tab.uploads) upload.replaced = true;
+}
+
+// The socket of the tab closes: the connection ended, or the page ended it after a command with no
+// reply. The server ends each claim of the socket, and a command of the socket that lands later
+// gives it none. Each request in flight ends with an error, and a capture that sends audio stops.
+function closeSocket(tab: Tab, serverCanHaveCommands: boolean, feedFirst: boolean) {
+  const sending = tab.captures.find((capture) => capture.started && live(capture));
+  tab.socket++;
+  if (helper.claim === tab) helper.claim = null;
+  const rejectAll = () => {
+    for (const action of unsettled(tab)) {
+      // The server can have the command or not.
+      if (serverCanHaveCommands && action.result === null && !action.lost && random() < 0.5) {
+        action.result = commit(action, false);
+      }
+      action.settled = true;
+      if (tab.outgoing?.action === action) tab.outgoing = null;
+      action.reject(new Error("WebSocket closed"));
+    }
+  };
+  const failFeed = () => {
+    if (sending) failCapture(sending, "disconnected", DISCONNECTED);
+  };
+  if (feedFirst) {
+    failFeed();
+    rejectAll();
+  } else {
+    rejectAll();
+    failFeed();
+  }
+}
+
 type Event = { tab?: Tab; name: string; weight: number; run(): void };
 
 // Every event that can happen now. `name` is also the word of a fixed sequence.
@@ -826,6 +936,7 @@ function possibleEvents(): Event[] {
       if (item) {
         add("browser", 4, () => {
           userAction(tab);
+          replaceUploads(tab);
           press(tab, item);
         });
         // A press outside the menu closes it. It is no change of the source.
@@ -834,6 +945,7 @@ function possibleEvents(): Event[] {
         add("menu", 2, () => press(tab, sourceButton(tab)!));
         add("browser", 4, () => {
           userAction(tab);
+          replaceUploads(tab);
           press(tab, sourceButton(tab)!);
           render(tab);
           press(tab, browserItem(tab)!);
@@ -855,6 +967,7 @@ function possibleEvents(): Event[] {
       const busy = unsettled(tab).length > 0 || liveOpens(tab).length > 0;
       add("close", busy ? 1 : 0.4, () => {
         hardStop(tab);
+        replaceUploads(tab);
         unmount(tab);
       });
       if (tab.pagehide) {
@@ -884,7 +997,18 @@ function possibleEvents(): Event[] {
       add("status:503", 0.5, () => deliver("503"));
       add("status:timeout", 0.5, () => deliver("timeout"));
     }
-    const sent = tab.actions.find((action) => action.result === null && !action.settled);
+    // The server runs the commands of a device one at a time in the order of their arrival. So a
+    // command that the server still has, from before the tab gave it up, runs before each later
+    // command of the tab.
+    const late = tab.actions.find((action) => action.late && action.result === null);
+    if (late) {
+      add("commit:late", 4, () => {
+        late.result = commit(late, refuseNext ?? random() < 0.2);
+      });
+    }
+    const sent = late
+      ? undefined
+      : tab.actions.find((action) => action.result === null && !action.settled && !action.lost);
     if (sent) {
       add("commit", 6, () => {
         sent.result = commit(sent, refuseNext ?? random() < 0.2);
@@ -893,11 +1017,27 @@ function possibleEvents(): Event[] {
         sent.result = commit(sent, true);
       });
     }
-    const committed = tab.actions.find((action) => action.result !== null && !action.settled);
+    // The reply to the command in flight never comes: the connection is open on the side of the
+    // page only, or the server does not end the command. The time limit of the command passes. A
+    // tool that gave the command no limit waits with no end.
+    const waiting = unsettled(tab).find((action) => !action.lost);
+    if (waiting) {
+      add("replyLost", 0.5, () => {
+        waiting.lost = true;
+        // The server still has the command to run, or the command never came to it.
+        waiting.late = waiting.result === null && random() >= 0.3;
+        const reason = new DOMException("The command had no reply in time.", "TimeoutError");
+        enter(tab, () => waiting.limit?.abort(reason));
+      });
+    }
+    const committed = tab.actions.find(
+      (action) => action.result !== null && !action.settled && !action.lost,
+    );
     if (committed) {
       add("reply", 6, () => {
         const result = committed.result!;
         committed.settled = true;
+        committed.replied = true;
         const apply = committed.action === "mic.enable" || committed.action === "mic.switch";
         if (!committed.abandoned) {
           const feeds = apply || committed.action === "mic.play";
@@ -967,30 +1107,7 @@ function possibleEvents(): Event[] {
     }
     const sending = tab.captures.find((capture) => capture.started && live(capture));
     if (unsettled(tab).length > 0 || sending) {
-      add("disconnect", 0.7, () => {
-        if (helper.claim === tab) helper.claim = null;
-        const rejectAll = () => {
-          for (const action of unsettled(tab)) {
-            // The server can have the command or not.
-            if (action.result === null && random() < 0.5) action.result = commit(action, false);
-            action.settled = true;
-            if (tab.outgoing?.action === action) tab.outgoing = null;
-            action.reject(new Error("WebSocket closed"));
-          }
-        };
-        const failFeed = () => {
-          if (sending) failCapture(sending, "disconnected", DISCONNECTED);
-        };
-        if (random() < 0.5) {
-          rejectAll();
-          failFeed();
-        } else {
-          failFeed();
-          rejectAll();
-        }
-        // A selection of the stream that lands after its socket closed gives no claim.
-        if (helper.claim === tab) helper.claim = null;
-      });
+      add("disconnect", 0.7, () => closeSocket(tab, true, random() >= 0.5));
     }
   }
   const world = (name: string, weight: number, run: () => void) =>
@@ -1114,9 +1231,16 @@ async function drain(refuse: boolean | null) {
   try {
     for (let round = 0; round < 200; round++) {
       const next = possibleEvents().find((event) =>
-        ["status", "commit", "reply", "grant", "upload", "timer", "claimEnded"].includes(
-          event.name,
-        ),
+        [
+          "status",
+          "commit",
+          "commit:late",
+          "reply",
+          "grant",
+          "upload",
+          "timer",
+          "claimEnded",
+        ].includes(event.name),
       );
       if (!next) return;
       await step(next.tab, next.name);
@@ -1320,6 +1444,49 @@ async function randomSequence(seed: number) {
 // The sequences of the reviews of this panel. Each one ends with every reply, the check of the
 // last change, and the convergence check.
 const FIXED: Record<string, { tabs?: 2; script: string[] }> = {
+  // PR #697, fifth review.
+  "a command with no reply, after the Tools panel closed: its stop of the audio does not go out on the same socket":
+    {
+      script: [...BROWSER_ENABLING, "A close", "A replyLost", "A commit:late", "A reopen"],
+    },
+  "a tool that starts after a command with no reply is not held with no end": {
+    script: [
+      ...BROWSER_ENABLING,
+      "A close",
+      "A reopen",
+      "A file",
+      "A upload",
+      "A primary",
+      "A replyLost",
+      "A commit:late",
+      "A drain",
+    ],
+  },
+  "no reply to a switch from the browser microphone to a file, and the file plays": {
+    script: [...BROWSER, "A file", "A upload", "A replyLost", "A commit:late", "A status"],
+  },
+  "no reply to Enable of a file, then the file plays": {
+    script: ["A file", "A upload", "A primary", "A replyLost", "A status", "A commit:late"],
+  },
+  "no reply to Disable, and a second Enable after it": {
+    script: [...FILE_PLAYING, "A primary", "A replyLost", "A status", "A primary", "A drain"],
+  },
+  "a failed upload of a file that took the place of a waiting pick of Browser microphone": {
+    script: [...FILE_ENDED, "A menu", "A play", "A browser", "A file", "A upload:fail", "A ok"],
+  },
+  "a file dropped while a pick of Browser microphone waits takes its place": {
+    script: [
+      ...FILE_ENDED,
+      "A menu",
+      "A play",
+      "A browser",
+      "A file",
+      "A ok",
+      "A poll",
+      "A status",
+      "A upload",
+    ],
+  },
   // PR #697, fourth review.
   "a file dropped during Replay of an ended file becomes the feed": {
     script: [...FILE_ENDED, "A play", "A file", "A upload", "A ok"],

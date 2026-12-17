@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { AudioLines, Repeat, X } from "lucide-react";
 import { PlayGlyph, StopGlyph } from "../icons";
-import { runHostAction, stopMicAudio } from "../../socket/client-control";
+import { resetExecSocket, runHostAction, stopMicAudio } from "../../socket/client-control";
 import { uploadFileToTmp } from "../utils/drop";
 import {
   BROWSER_MIC_FRAME_BLOCKED,
@@ -23,6 +23,8 @@ import {
 import { framePolicyBlocks, requestFramePermission } from "../utils/frame-permission";
 import { sameSimulator } from "../utils/sim-endpoint";
 import {
+  MIC_COMMAND_TIMED_OUT,
+  MIC_COMMAND_TIMEOUT_MS,
   MIC_LARGE_AUDIO_WARNING,
   MIC_POLL_INTERVAL_MS,
   type MicPillState,
@@ -119,6 +121,8 @@ export function MicTool({ udid }: { udid: string }) {
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCountRef = useRef(0);
   const [uploading, setUploading] = useState(false);
+  const uploadingRef = useRef(uploading);
+  uploadingRef.current = uploading;
   const uploadSeqRef = useRef(0);
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -180,6 +184,22 @@ export function MicTool({ udid }: { udid: string }) {
   const clearableRef = useRef<string | null>(null);
   const restoredFailureRef = useRef<string | null>(null);
   const runQueuedRef = useRef<(queued: QueuedChange) => void>(() => {});
+  // Reads the status now, when no operation is in flight.
+  const readStatusRef = useRef<() => void>(() => {});
+  // True when the panel must read the status as soon as no operation is in flight: after a
+  // command with no reply, and after a failed upload.
+  const reconcileRef = useRef(false);
+
+  const forgetHelper = useCallback(() => {
+    confirmedRef.current = null;
+    ownFileRef.current = null;
+    clearableRef.current = null;
+  }, []);
+  const reconcile = useCallback(() => {
+    if (!reconcileRef.current || !mountedRef.current || operationRef.current) return;
+    reconcileRef.current = false;
+    readStatusRef.current();
+  }, []);
 
   // The commands go to the helper one at a time, in the order of the clicks. The queue is the
   // page's, not this tool's: a command of this tool also waits for the commands that the tool had
@@ -187,15 +207,37 @@ export function MicTool({ udid }: { udid: string }) {
   // gives up its operation is not sent. `mic.disable` is always sent: the user asked for it, also
   // when the page hides or the panel closes before its turn.
   // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a hard stop gives up the operation
+  //
+  // A command has a time limit, which starts when the command goes out. Without one, a reply that
+  // never comes (a connection that is open on this side only reports no close) held each later
+  // command of the page for this simulator, also those of a tool that started later. At the limit
+  // the page does not know if the server still runs the command. So it ends the socket: the
+  // server then gives the socket no claim for that command, and a later stop of the audio or a
+  // later command cannot arrive on the same socket before that command is done. The helper's
+  // source is not known then, and the panel reads the status.
+  // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a command with no reply ends the socket
   const micAction = useCallback(
     (id: number, action: string, params: Record<string, string | boolean | undefined> = {}) =>
-      queueMicCommand(udid, () => {
+      queueMicCommand(udid, async () => {
         if (action !== "mic.disable" && operationRef.current?.id !== id) {
           throw new Error("The microphone operation ended before this command.");
         }
-        return runHostAction(action, { ...params, udid });
+        const limit = AbortSignal.timeout(MIC_COMMAND_TIMEOUT_MS);
+        try {
+          return await runHostAction(action, { ...params, udid }, { signal: limit });
+        } catch (error) {
+          if (!limit.aborted) throw error;
+          // This can end the capture of this tab, and with it the operation of this panel.
+          resetExecSocket();
+          if (mountedRef.current) {
+            forgetHelper();
+            reconcileRef.current = true;
+            reconcile();
+          }
+          throw new Error(MIC_COMMAND_TIMED_OUT, { cause: error });
+        }
       }),
-    [udid],
+    [forgetHelper, reconcile, udid],
   );
   // A selection of the stream that this tool gave up can still land, and it gives this socket a
   // claim with no capture. The stop of the audio ends that claim. It goes out in its turn: after
@@ -222,16 +264,15 @@ export function MicTool({ udid }: { udid: string }) {
     enabledRef.current = next;
     setEnabled(next);
   }, []);
+  const showUploading = useCallback((next: boolean) => {
+    uploadingRef.current = next;
+    setUploading(next);
+  }, []);
   const shownKey = useCallback(
     () => micSourceKey(sourceRef.current, filePathRef.current, loopRef.current),
     [],
   );
 
-  const forgetHelper = useCallback(() => {
-    confirmedRef.current = null;
-    ownFileRef.current = null;
-    clearableRef.current = null;
-  }, []);
   const confirmApplied = useCallback((key: string) => {
     confirmedRef.current = key;
     ownFileRef.current = isMicFileSourceKey(key) ? key : null;
@@ -276,8 +317,9 @@ export function MicTool({ udid }: { udid: string }) {
       if (!mountedRef.current) return;
       setOperation(null);
       if (queued) runQueuedRef.current(queued);
+      reconcile();
     },
-    [setQueued],
+    [reconcile, setQueued],
   );
   // Gives up the operation in flight and the change that waits for it. The reply to its action, if
   // one comes, changes nothing.
@@ -389,7 +431,7 @@ export function MicTool({ udid }: { udid: string }) {
     (reply: MicStatusResponse): MicSource | null => {
       if (!observeHelper(reply)) return null;
       uploadSeqRef.current++;
-      setUploading(false);
+      showUploading(false);
       const shown: MicSource =
         reply.source === "stream" ? "browser" : reply.source === "file" ? "file" : "silence";
       const path = shown === "file" ? (reply.arg ?? "") : "";
@@ -401,7 +443,7 @@ export function MicTool({ udid }: { udid: string }) {
       if (shown === "file") showLoop(reply.loop === true);
       return shown;
     },
-    [observeHelper, showLoop, showSource],
+    [observeHelper, showLoop, showSource, showUploading],
   );
 
   useEffect(() => {
@@ -452,9 +494,14 @@ export function MicTool({ udid }: { udid: string }) {
         // user picked but did not enable is kept while the helper has no enabled source.
         const leftStream = browserSessionRef.current !== null && observedSourceKey !== BROWSER_KEY;
         if (leftStream) stopBrowserMic();
-        const shown = showHelperSource(reply);
+        // A file in upload is the last change of the user, and the panel shows it when the upload
+        // ends. The helper's source in its place would take the file back.
+        // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a file in upload stays
+        const shown = uploadingRef.current ? null : showHelperSource(reply);
         if (leftStream) {
           setWarning(CHANGED_ELSEWHERE);
+        } else if (uploadingRef.current) {
+          // Nothing more: the panel keeps what it shows until the upload ends.
         } else if (shown === "browser") {
           if (browserSessionRef.current === null) setWarning(TAB_NOT_SENDING);
         } else {
@@ -469,6 +516,7 @@ export function MicTool({ udid }: { udid: string }) {
       }
     };
     void tick();
+    readStatusRef.current = () => void tick();
     const timer = setInterval(() => {
       void tick();
     }, MIC_POLL_INTERVAL_MS);
@@ -478,6 +526,7 @@ export function MicTool({ udid }: { udid: string }) {
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
+      readStatusRef.current = () => {};
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -508,7 +557,8 @@ export function MicTool({ udid }: { udid: string }) {
         return;
       }
       // A change that the user made meanwhile is next: the panel keeps the source of that change.
-      if (queuedRef.current) {
+      // A file in upload is such a change.
+      if (queuedRef.current || uploadingRef.current) {
         observeHelper(actual);
         return;
       }
@@ -862,23 +912,26 @@ export function MicTool({ udid }: { udid: string }) {
         return;
       }
       const seq = ++uploadSeqRef.current;
-      // The user picked a file, so an Enable that has sent nothing takes no effect: a microphone
-      // prompt that is still open ends now, and an Enable that waits for an operation is dropped.
-      // Otherwise that Enable could land during the upload, with the source that the user left.
+      // The file is the last change of the user, so a change that has sent nothing takes no
+      // effect: a microphone prompt that is still open ends now, and a change that waits for an
+      // operation is dropped. Otherwise that change could run during the upload with the source
+      // that the user left: an Enable for it, or a request for the browser microphone.
+      // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a file takes the place of a change that waits
       cancelPrompt();
-      if (queuedRef.current) setQueued(feedWanted() ? { connectKey: null } : null);
+      if (queuedRef.current) setQueued(null);
       // A file that the user picked while nothing was enabled waits for Enable, also when another
       // session enables a source before the upload ends. An Enable or a replay of this panel that
       // is in flight counts as enabled: the file is the source that it must end on. When that
       // action enables nothing, the file waits for Enable too.
       const wasFeed = feedWanted();
       const takeBacks = takeBacksRef.current;
-      setUploading(true);
+      showUploading(true);
       setError(null);
       setWarning(isOversizedMicAudio(file) ? MIC_LARGE_AUDIO_WARNING : null);
       try {
         const tmpPath = await uploadFileToTmp(file, "serve-sim-micsrc", audioFileExtension(file));
         if (!mountedRef.current || seq !== uploadSeqRef.current) return;
+        showUploading(false);
         setDroppedFileName(file.name);
         showSource("file", tmpPath);
         // A hard stop during the upload, or an Enable that failed during it, took the feed change
@@ -886,15 +939,17 @@ export function MicTool({ udid }: { udid: string }) {
         if (wasFeed && takeBacks === takeBacksRef.current) requestChange("switch");
       } catch (error) {
         if (mountedRef.current && seq === uploadSeqRef.current) {
+          showUploading(false);
           setError(error instanceof Error ? error.message : "Upload failed");
-        }
-      } finally {
-        if (mountedRef.current && seq === uploadSeqRef.current) {
-          setUploading(false);
+          // The file took back a change that had sent nothing, and that change does not come
+          // back. The panel can show the source of that change beside a feed of another source,
+          // so it reads the status as soon as no operation is in flight.
+          reconcileRef.current = true;
+          reconcile();
         }
       }
     },
-    [cancelPrompt, feedWanted, requestChange, setQueued, showSource],
+    [cancelPrompt, feedWanted, reconcile, requestChange, setQueued, showSource, showUploading],
   );
 
   const onDrop = useCallback(
@@ -918,7 +973,7 @@ export function MicTool({ udid }: { udid: string }) {
   // @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 10: Clear takes from the helper only an ended file that this panel applied
   const clearSource = useCallback(() => {
     uploadSeqRef.current++;
-    setUploading(false);
+    showUploading(false);
     cancelPrompt();
     const clearHelperFile =
       operationRef.current === null && !enabledRef.current && clearableRef.current !== null;
@@ -969,6 +1024,7 @@ export function MicTool({ udid }: { udid: string }) {
     requestChange,
     showActualStatus,
     showSource,
+    showUploading,
   ]);
 
   const openFilePicker = useCallback(() => {
@@ -1008,7 +1064,7 @@ export function MicTool({ udid }: { udid: string }) {
       return;
     }
     uploadSeqRef.current++;
-    setUploading(false);
+    showUploading(false);
     setDroppedFileName(null);
     const again = sourceRef.current === "browser";
     if (!again) {
@@ -1019,7 +1075,7 @@ export function MicTool({ udid }: { udid: string }) {
     showSource("browser");
     // Picking it again connects this tab: the source did not change, so no hot switch runs.
     requestChange(again ? "connect" : "switch");
-  }, [requestChange, showSource]);
+  }, [requestChange, showSource, showUploading]);
 
   const onDragEnter = useCallback((e: DragEvent) => {
     e.preventDefault();

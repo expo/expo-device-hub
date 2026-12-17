@@ -7,6 +7,21 @@ export type MicPillState = "ready" | "armed" | "active" | "disconnected" | "erro
 
 export const MIC_POLL_INTERVAL_MS = 3000;
 
+// The longest time that the page waits for the reply to one `mic.*` host action.
+//
+// The server stops the command of a host action after 120 s (`DEFAULT_ACTION_TIMEOUT_MS` in
+// `src/host-actions-utils.ts`), and then replies. `serve-sim mic enable` alone can wait 90 s for
+// the launch-state lock and 30 s for each `simctl` step after it, so a slow host does reach that
+// limit. The server runs the mic actions of a device one at a time for all pages, so an action
+// can also wait for one action of another page: 120 s more. The last 30 s are for the stop of the
+// command, the reply and the network. A shorter limit would end an action that is slow and not
+// lost. A host that raises `SERVE_SIM_ACTION_TIMEOUT_MS` above 120 s can make an action slower
+// than this limit.
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a command with no reply ends the socket
+export const MIC_COMMAND_TIMEOUT_MS = 2 * 120_000 + 30_000;
+export const MIC_COMMAND_TIMED_OUT =
+  "The preview did not answer the microphone command, so this page opened a new connection to it. Check the source, then try again.";
+
 export interface MicStatusResponse {
   alive?: boolean;
   /** False on silence, on an armed/ended file, and on a stream with no audio arriving. */

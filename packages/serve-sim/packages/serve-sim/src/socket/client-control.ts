@@ -93,6 +93,24 @@ function rejectAllPending(reason: Error): void {
   pendingRequests.clear();
 }
 
+// Closes the socket that the page has now. Null while the page has no socket.
+let closeCurrentSocket: (() => void) | null = null;
+
+/**
+ * Ends the control socket of the page at once, as a closed connection does: each request in
+ * flight is rejected, each disconnect listener runs, and the next request opens a new socket. It
+ * does not wait for the browser to report the close: a connection that is open on one side only
+ * (a proxy or a network that dropped it) does not report one.
+ *
+ * The caller is a request that had no reply before its time limit. The server knows the socket,
+ * not the request, so only the close tells it that the page gave the request up: the server ends
+ * each claim of the socket, and gives it no new one for a request that is still in progress.
+ */
+// @ref LLP 0026#ios-browser-microphone-capture-and-microphone-tool — rule 12: a command with no reply ends the socket
+export function resetExecSocket(): void {
+  closeCurrentSocket?.();
+}
+
 // A token outside the subprotocol charset cannot go in the handshake, so it goes in the first frame.
 function connectExecSocket(token: string): { ws: WebSocket; sendsToken: boolean } {
   try {
@@ -172,9 +190,11 @@ function openExecSocket(): Promise<WebSocket> {
       pending.resolve(msg);
     };
     let failed = false;
+    let release = () => {};
     const fail = () => {
       if (failed) return;
       failed = true;
+      release();
       socketPromise = null;
       openSocket = null;
       const err = new Error("control socket closed — reload the page if this persists");
@@ -191,6 +211,18 @@ function openExecSocket(): Promise<WebSocket> {
     };
     ws.onerror = fail;
     ws.onclose = fail;
+    const closeNow = () => {
+      fail();
+      // A late message of this socket must not reach the listeners of the next one.
+      ws.onmessage = null;
+      try {
+        ws.close();
+      } catch {}
+    };
+    closeCurrentSocket = closeNow;
+    release = () => {
+      if (closeCurrentSocket === closeNow) closeCurrentSocket = null;
+    };
   });
   return socketPromise;
 }
