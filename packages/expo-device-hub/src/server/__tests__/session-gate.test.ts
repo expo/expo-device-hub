@@ -27,6 +27,10 @@ type EmuAttachOptions = { request?: Request; video: boolean; frameMeta: boolean 
 const { fromWsSocket: realFromWsSocket } = (await import(`${EMU_SRC}/stream-socket.ts`)) as {
   fromWsSocket: (socket: unknown) => unknown;
 };
+const { fromWsMicSocket: realFromWsMicSocket } = (await import(`${EMU_SRC}/mic-ws.ts`)) as {
+  fromWsMicSocket: (socket: unknown) => unknown;
+};
+type EmuMicAttachOptions = { serial?: string | null; request?: Request };
 
 const TOKEN = "hub-gate-token";
 const ORIGIN = "http://192.168.1.20:3400";
@@ -43,6 +47,8 @@ const simSockets: Request[] = [];
 const emuRequests: Request[] = [];
 const emuUpgrades: Request[] = [];
 const emuAttached: Array<{ request?: Request }> = [];
+const emuMicAttached: EmuMicAttachOptions[] = [];
+let emuEnsured = 0;
 // A test that needs serve-emu's real socket handling sets this.
 let emuAttach: ((socket: unknown, options: EmuAttachOptions) => void) | null = null;
 let simOptions: Record<string, unknown> = {};
@@ -84,6 +90,7 @@ mock.module("../../../vendor/serve-emu/dist/middleware.js", () => ({
   cameraLaunchArgs: () => [],
   seedCameraFeeds: async () => {},
   fromWsSocket: realFromWsSocket,
+  fromWsMicSocket: realFromWsMicSocket,
   SESSION_TOKEN_SUBPROTOCOL_PREFIX: "serve-emu.token.",
   createRouter: (options: Record<string, unknown>) => {
     emuOptions = options;
@@ -102,10 +109,16 @@ mock.module("../../../vendor/serve-emu/dist/middleware.js", () => ({
         emuUpgrades.push(request);
         return true;
       },
-      ensure: async () => ({ serial: "emulator-5554" }),
+      ensure: async () => {
+        emuEnsured++;
+        return { serial: "emulator-5554" };
+      },
       attachWebSocket: (socket: unknown, options: EmuAttachOptions) => {
         emuAttached.push(options);
         emuAttach?.(socket, options);
+      },
+      attachMicrophoneWebSocket: async (_socket: unknown, options: EmuMicAttachOptions) => {
+        emuMicAttached.push(options);
       },
       startScreenRecording: async () => {},
       finishScreenRecording: async () => null,
@@ -142,6 +155,8 @@ beforeEach(() => {
   emuRequests.length = 0;
   emuUpgrades.length = 0;
   emuAttached.length = 0;
+  emuMicAttached.length = 0;
+  emuEnsured = 0;
   deviceListings = 0;
 });
 
@@ -436,6 +451,12 @@ describe("the Hub under a session token", () => {
       (socket: unknown, request: Request) => void
     >;
 
+    const acceptedMic = Object.assign(new EventEmitter(), {
+      close() {},
+      bufferedAmount: 0,
+      send() {},
+    });
+
     handlers["/api/devices/ws"](refused, new Request(`${ORIGIN}/api/devices/ws`));
     handlers["/vendor/serve-emu/ws"](
       accepted,
@@ -443,9 +464,16 @@ describe("the Hub under a session token", () => {
         headers: { "sec-websocket-protocol": `serve-emu.token.${TOKEN}` },
       }),
     );
+    handlers["/vendor/serve-emu/ws/microphone"](
+      acceptedMic,
+      new Request(`${ORIGIN}/vendor/serve-emu/ws/microphone`, {
+        headers: { "sec-websocket-protocol": `serve-emu.token.${TOKEN}` },
+      }),
+    );
 
     expect(() => refused.emit("error", new Error("WS_ERR_EXPECTED_MASK"))).not.toThrow();
     expect(() => accepted.emit("error", new Error("WS_ERR_EXPECTED_MASK"))).not.toThrow();
+    expect(() => acceptedMic.emit("error", new Error("WS_ERR_EXPECTED_MASK"))).not.toThrow();
   });
 
   test("forwards an authorized socket to each backend with the token as a bearer", async () => {
@@ -464,6 +492,26 @@ describe("the Hub under a session token", () => {
     expect(emuAttached.map((o) => o.request?.headers.get("authorization"))).toEqual([
       `Bearer ${TOKEN}`,
     ]);
+  });
+
+  // The microphone socket needs no video session, so the Hub never starts one for it.
+  test("forwards an authorized microphone socket without starting a device", async () => {
+    const route = "/vendor/serve-emu/ws/microphone";
+    expect(Object.keys(server.webSocketHandlers)).toContain(route);
+    const socket = openSocket(`${route}`, {
+      "sec-websocket-protocol": `serve-emu.token.${TOKEN}`,
+    });
+    expect(socket.closed).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(emuUpgrades.map((r) => r.headers.get("authorization"))).toEqual([`Bearer ${TOKEN}`]);
+    // serve-emu's `attachMicrophoneWebSocket` checks the token again.
+    expect(emuMicAttached.map((o) => o.request?.headers.get("authorization"))).toEqual([
+      `Bearer ${TOKEN}`,
+    ]);
+    expect(emuMicAttached[0]?.serial ?? null).toBeNull();
+    expect(emuEnsured).toBe(0);
+    expect(emuAttached).toEqual([]);
   });
 });
 

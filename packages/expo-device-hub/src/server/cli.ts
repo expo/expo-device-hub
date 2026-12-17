@@ -154,12 +154,20 @@ async function main(): Promise<void> {
     if (server.listening) fail(String(error));
   });
 
+  // Match standalone serve-emu's 512 KiB ceiling so mic-ws.ts closes >256 KiB frames with 1009
+  // without buffering ws's 100 MiB default payload limit.
+  const MIC_WS_MAX_PAYLOAD_BYTES = 512 * 1024;
   const webSocketRoutes = new Map<string, WebSocketServer>();
   for (const [route, wsHandler] of Object.entries(
     hubServer.webSocketHandlers as Record<string, WebSocketRouteHandler>,
   )) {
     const normalizedRoute = route.startsWith("/") ? route : `/${route}`;
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({
+      noServer: true,
+      ...(normalizedRoute.endsWith("/ws/microphone")
+        ? { maxPayload: MIC_WS_MAX_PAYLOAD_BYTES }
+        : {}),
+    });
     wss.on("connection", (socket, request) =>
       wsHandler(socket, toUpgradeRequest(request, normalizedRoute), wss),
     );
@@ -185,6 +193,14 @@ async function main(): Promise<void> {
       // the Android recording finishes.
       withdrawHubState?.();
       server.close();
+      // Notify live microphone sockets with `mic-stopped: shutdown` synchronously before the
+      // generic close loop terminates remaining sockets, and wait for gRPC teardown before exit.
+      let microphoneDisposal: Promise<void> = Promise.resolve();
+      try {
+        microphoneDisposal = Promise.resolve(hubServer.disposeAndroidMicrophones?.());
+      } catch (error) {
+        microphoneDisposal = Promise.reject(error);
+      }
       for (const wss of webSocketRoutes.values()) {
         for (const client of wss.clients) client.close(1001, "Server stopping");
       }
@@ -192,12 +208,15 @@ async function main(): Promise<void> {
       shutdownTask = Promise.allSettled([
         hubServer.shutdownAndroid(),
         hubServer.shutdownServeSim(),
-      ]).then(([android, serveSim]) => {
+        microphoneDisposal,
+      ]).then(([android, serveSim, microphones]) => {
         if (android.status === "rejected")
           console.error("Android recording shutdown failed:", android.reason);
         // serve-sim's exit listener retries the release; a deleted simulator also fails here.
         if (serveSim.status === "rejected")
           console.error("serve-sim shutdown failed:", serveSim.reason);
+        if (microphones.status === "rejected")
+          console.error("Android microphone shutdown failed:", microphones.reason);
         clearTimeout(deadline);
         process.exit(android.status === "rejected" ? 1 : 0);
       });

@@ -12,6 +12,13 @@ export default async () => null;
 export const staticFileHeaders = {};
 export const webSocketHandlers = {};
 export const startAndroidScreenRecording = async () => ({ started: false, reason: 'stub' });
+export const disposeAndroidMicrophones = async () => {
+  console.log('microphones disposing');
+  if (process.env.STUB_MIC_DELAY === '1') {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  console.log('microphones disposed');
+};
 export const shutdownAndroid = async () => {
   if (process.env.STUB_ANDROID === 'reject') throw new Error('Android failed on purpose');
   console.log('Android stopped');
@@ -88,8 +95,27 @@ describe("Hub CLI shutdown", () => {
     const result = await interruptWhenReady({});
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("microphones disposing");
+    expect(result.stdout).toContain("microphones disposed");
     expect(result.stdout).toContain("Android stopped");
     expect(result.stdout).toContain("serve-sim stopped");
+    expect(result.stdout.indexOf("microphones disposing")).toBeLessThan(
+      result.stdout.indexOf("Android stopped"),
+    );
+  }, 15_000);
+
+  test("waits for deferred Android microphone disposal before exiting", async () => {
+    const result = await interruptWhenReady({ STUB_MIC_DELAY: "1" });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("microphones disposing");
+    expect(result.stdout).toContain("microphones disposed");
+    expect(result.stdout.indexOf("microphones disposing")).toBeLessThan(
+      result.stdout.indexOf("Android stopped"),
+    );
+    expect(result.stdout.indexOf("serve-sim stopped")).toBeLessThan(
+      result.stdout.indexOf("microphones disposed"),
+    );
   }, 15_000);
 
   test("logs a failed serve-sim release and still exits 0", async () => {
