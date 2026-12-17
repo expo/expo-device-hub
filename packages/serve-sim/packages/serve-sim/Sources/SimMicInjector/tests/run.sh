@@ -66,6 +66,8 @@ for frames in 1024 2048; do
   done
   check source-test window-covers-writer "$frames"
   check source-test late-reader-joins-live "$frames"
+  check source-test restart-same-stream-joins-live "$frames"
+  check source-test restart-new-stream-catches-up "$frames"
 done
 check source-test idle-ring-replaced
 check source-test idle-ring-replaced-same-pid

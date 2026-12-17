@@ -334,10 +334,16 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   // For a freshly started/resumed file clip (within FILE_START_CATCHUP_FRAMES),
   // start at `startFrame` so the recording receives exact frame 0 with no clipped
   // opening burst. The window is at most SAFE_SPAN (static assert above).
+  // A reader that a resync stopped and started again (AudioDeviceStop, then a
+  // new start) on the same ring, owner, and stream has already played from
+  // `startFrame`: it joins at the writer, so the file does not play again.
+  // A new stream (the file starts or resumes) bumps `gen` and catches up.
   if (!r->synced) {
     uint32_t src_kind = atomic_load_explicit(&h->sourceKind, memory_order_acquire);
     uint64_t sf = atomic_load_explicit(&h->startFrame, memory_order_acquire);
-    if (src_kind == SIMMIC_SOURCE_FILE && sf != SIMMIC_NO_START_FRAME && w >= sf &&
+    int same_stream = r->rejoin && (const void *)h == r->ring && owner == r->owner && gen == r->gen;
+    r->rejoin = 0;
+    if (!same_stream && src_kind == SIMMIC_SOURCE_FILE && sf != SIMMIC_NO_START_FRAME && w >= sf &&
         w - sf <= FILE_START_CATCHUP_FRAMES) {
       r->read = sf;
       r->frac = 0;
@@ -437,6 +443,7 @@ void simmic_source_read(SimMicReader *r, float *out, uint32_t frames, double rat
   if (atomic_exchange_explicit(&r->resync, 0, memory_order_relaxed)) {
     r->synced = 0;
     r->pinned = 0;
+    r->rejoin = 1;
   }
   uint32_t slot;
   SimMicRingHeader *h = reader_enter(&slot);

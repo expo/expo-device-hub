@@ -32,6 +32,7 @@ typedef struct {
   int synced;           // `read` belongs to `ring`, `owner`, and `gen`
   int priming;          // waiting until enough frames are buffered
   int pinned;           // keep `read` pinned at `startFrame` when priming finishes (exact frame-0 start)
+  int rejoin;           // after a resync: join the same stream at the writer, not at `startFrame`
   uint64_t read;        // next ring frame
   double frac;          // fractional read position for resampling
 #if SIMMIC_DIAGNOSTICS

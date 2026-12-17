@@ -205,6 +205,52 @@ static void late_reader_joins_live(uint32_t frames) {
         (double)g_out[frames]);
 }
 
+// A recording reads the start of a file, stops (AudioDeviceStop resyncs its
+// reader), and starts again while the same stream still plays. It must not
+// get the file from frame 0 again: it joins at the writer, like a late reader.
+static void restart_same_stream_joins_live(uint32_t frames) {
+  SimMicRingHeader *h = new_ring();
+  atomic_store(&g_ring, h);
+  SimMicReader r = {0};
+  start_clip(h);
+  uint32_t played = 4u * frames + CUSHION_FRAMES;
+  write_clip(h, 0, played);
+  simmic_source_read(&r, g_out, frames, 48000.0);
+  CHECK(g_out[0] == clip_value(0), "the first recording starts at clip frame 0 (%f)",
+        (double)g_out[0]);
+  g_out_frames = frames;
+
+  simmic_reader_resync(&r);
+  simmic_source_read(&r, g_out + g_out_frames, frames, 48000.0);
+  CHECK(all_silent(g_out + g_out_frames, frames), "a restarted reader does not replay old frames");
+  g_out_frames += frames;
+  write_clip(h, played, frames + 2u + CUSHION_FRAMES);
+  simmic_source_read(&r, g_out + g_out_frames, frames, 48000.0);
+  CHECK(g_out[g_out_frames] == clip_value(played),
+        "a restarted reader starts at the frame it joined at (%f, not %f)",
+        (double)g_out[g_out_frames], (double)clip_value(played));
+  atomic_store(&g_ring, (SimMicRingHeader *)NULL);
+}
+
+// The file resumes after a pause (a new stream): a reader that a resync
+// stopped catches up from the new startFrame, as before.
+static void restart_new_stream_catches_up(uint32_t frames) {
+  SimMicRingHeader *h = new_ring();
+  atomic_store(&g_ring, h);
+  SimMicReader r = {0};
+  start_clip(h);
+  write_clip(h, 0, 4u * frames + CUSHION_FRAMES);
+  simmic_source_read(&r, g_out, frames, 48000.0);
+
+  simmic_reader_resync(&r);
+  start_clip(h);
+  write_clip(h, 0, 2u * frames + CUSHION_FRAMES);
+  simmic_source_read(&r, g_out, frames, 48000.0);
+  CHECK(g_out[0] == clip_value(0), "a resumed file starts at its startFrame (%f)",
+        (double)g_out[0]);
+  atomic_store(&g_ring, (SimMicRingHeader *)NULL);
+}
+
 #pragma mark - Timer
 
 static SimMicRingHeader *create_shm(uint32_t owner) {
@@ -367,6 +413,10 @@ int main(int argc, char **argv) {
     window_covers_writer(a);
   } else if (strcmp(name, "late-reader-joins-live") == 0) {
     late_reader_joins_live(a);
+  } else if (strcmp(name, "restart-same-stream-joins-live") == 0) {
+    restart_same_stream_joins_live(a);
+  } else if (strcmp(name, "restart-new-stream-catches-up") == 0) {
+    restart_new_stream_catches_up(a);
   } else if (strcmp(name, "idle-ring-replaced") == 0) {
     idle_ring_replaced();
   } else if (strcmp(name, "idle-ring-replaced-same-pid") == 0) {
