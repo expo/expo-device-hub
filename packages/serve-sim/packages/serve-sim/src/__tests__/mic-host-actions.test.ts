@@ -576,6 +576,47 @@ describe("mic action output for a remote viewer", () => {
     }
   });
 
+  // The exec channel resolves the device of a queued action before the action runs. The reply
+  // still has the client's spelling, as the status route and `mic.status` do.
+  test("the exec channel keeps the client's spelling of the UDID in every mic reply", async () => {
+    const lower = UDID.toLowerCase();
+    const handler = createExecWebSocketHandler({
+      path: "/exec-ws",
+      execToken: "mic-test",
+      serveSimBinPath: bin,
+    });
+    const socket = new TestSocket();
+    handler(new Request("http://localhost/exec-ws"), socket);
+    socket.emit("message", Buffer.from('{"token":"mic-test"}'), false);
+    process.env.TEST_MIC_JSON = JSON.stringify({ ok: true, udid: UDID });
+    const actions = ["mic.enable", "mic.switch", "mic.play", "mic.disable", "mic.status"];
+    try {
+      for (const [index, action] of actions.entries()) {
+        const id = index + 1;
+        const params =
+          action.endsWith("able") || action === "mic.switch"
+            ? { udid: lower, source: "silence" }
+            : { udid: lower };
+        socket.emit("message", Buffer.from(JSON.stringify({ id, action, params })), false);
+        const replied = () => socket.sent.some((frame) => frame.includes(`"id":${id}`));
+        expect(await pollUntil(replied, 10_000, 10)).toBe(true);
+      }
+    } finally {
+      delete process.env.TEST_MIC_JSON;
+      socket.close();
+    }
+    for (const [index, action] of actions.entries()) {
+      const frame = socket.sent.find((sent) => sent.includes(`"id":${index + 1}`))!;
+      const reply = JSON.parse(frame);
+      expect({ action, exitCode: reply.exitCode, error: reply.error }).toEqual({
+        action,
+        exitCode: 0,
+        error: undefined,
+      });
+      expect({ action, udid: JSON.parse(reply.stdout).udid }).toEqual({ action, udid: lower });
+    }
+  });
+
   test("keeps what the preview panel reads from mic enable and mic disable", async () => {
     const enabled = {
       udid: UDID,

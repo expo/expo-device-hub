@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020); 2026-12-14 (the microphone module, and capability records at a grid stop)
+**Revised:** 2026-10-06 (added startup installation to the detached-mode restrictions and linked the startup explainer); 2026-11-10 (internal manager, direct module imports and capability migration order); 2026-12-01 (the camera is armed by default and stays present, LLP 0020); 2026-12-14 (the microphone module, and capability records at a grid stop); 2026-12-15 (the microphone's published sources)
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
 
@@ -122,9 +122,14 @@ and startup policy follow [LLP 0007.001](0007.001-serve-sim-camera-lifecycle.exp
 
 The microphone's capability runtime, helper control and native asset lookup live
 in `capabilities/mic/`, with the same files as the camera: `assets.ts`,
-`helper.ts`, `runtime.ts` and `index.ts`. The CLI entry and the device lifecycle
-use the module entry point. `helper.ts` reads state paths directly, and is in the
-published source list, like the camera's helper. How serve-sim starts, adopts and
+`helper.ts`, `runtime.ts`, `frames.ts` and `index.ts`, and two more:
+`preview.ts` reduces what a client sees, and `stream-selection.ts` keeps the
+stream token of an action result. The CLI entry and the device
+lifecycle use the module entry point. `helper.ts` reads state paths directly, and is
+in the published source list, like the camera's helper. `frames.ts` sends the audio
+of a viewer's browser microphone to the helper, and is in that list too, with
+`stream-selection.ts`, which it imports
+([LLP 0026](0026-device-audio-input.decision.md#ios-browser-microphone-transport)). How serve-sim starts, adopts and
 stops the helper, and what a grid stop and a grid start do, is in
 [LLP 0026](0026-device-audio-input.decision.md#ios-host-side-helper-lifecycle)
 [observed: `src/capabilities/mic/`, `src/index.ts`, `src/device-lifecycle.ts`, `package.json` `files`].

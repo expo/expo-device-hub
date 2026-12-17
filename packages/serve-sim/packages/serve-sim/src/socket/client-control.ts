@@ -1,5 +1,10 @@
 import { simEndpoint } from "../client/utils/sim-endpoint";
-import { MAX_CAMERA_WS_FRAME_BYTES } from "./control-utils";
+import {
+  MAX_CAMERA_WS_FRAME_BYTES,
+  MAX_MIC_PCM_BYTES,
+  MAX_MIC_SAMPLE_RATE,
+  MIN_MIC_SAMPLE_RATE,
+} from "./control-utils";
 
 export interface ExecResult {
   stdout: string;
@@ -25,6 +30,7 @@ type SocketReply = {
   end?: boolean;
   ready?: boolean;
   cameraStopped?: string;
+  micStopped?: string;
   error?: string;
 } & Partial<ExecResult> & { status?: Record<string, string>; ok?: boolean };
 
@@ -46,6 +52,7 @@ const pendingRequests = new Map<number, PendingRequest>();
 const activeSubscriptions = new Map<number, ActiveSubscription>();
 const disconnectListeners = new Set<() => void>();
 const cameraStoppedListeners = new Map<string, Set<() => void>>();
+const micStoppedListeners = new Map<string, Set<() => void>>();
 
 export function onCameraStopped(udid: string, listener: () => void): () => void {
   const listeners = cameraStoppedListeners.get(udid) ?? new Set<() => void>();
@@ -54,6 +61,17 @@ export function onCameraStopped(udid: string, listener: () => void): () => void 
   return () => {
     listeners.delete(listener);
     if (!listeners.size) cameraStoppedListeners.delete(udid);
+  };
+}
+
+export function onMicStopped(udid: string, listener: () => void): () => void {
+  const key = udid.toUpperCase();
+  const listeners = micStoppedListeners.get(key) ?? new Set<() => void>();
+  listeners.add(listener);
+  micStoppedListeners.set(key, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) micStoppedListeners.delete(key);
   };
 }
 
@@ -126,6 +144,13 @@ function openExecSocket(): Promise<WebSocket> {
       }
       if (typeof msg.cameraStopped === "string") {
         for (const listener of Array.from(cameraStoppedListeners.get(msg.cameraStopped) ?? []))
+          listener();
+        return;
+      }
+      if (typeof msg.micStopped === "string") {
+        for (const listener of Array.from(
+          micStoppedListeners.get(msg.micStopped.toUpperCase()) ?? [],
+        ))
           listener();
         return;
       }
@@ -203,23 +228,23 @@ async function socketRequest(
   });
 }
 
-const CAMERA_DEVICE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const cameraTextEncoder = new TextEncoder();
+const DEVICE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const deviceTextEncoder = new TextEncoder();
 let cachedDeviceUdid = "";
 let cachedDeviceBytes: Uint8Array | null = null;
 
-function encodedCameraDevice(udid: string): Uint8Array | null {
+function encodedDevice(udid: string): Uint8Array | null {
   if (udid === cachedDeviceUdid && cachedDeviceBytes) return cachedDeviceBytes;
-  if (!CAMERA_DEVICE_ID.test(udid)) return null;
+  if (!DEVICE_ID.test(udid)) return null;
   cachedDeviceUdid = udid;
-  cachedDeviceBytes = cameraTextEncoder.encode(udid);
+  cachedDeviceBytes = deviceTextEncoder.encode(udid);
   return cachedDeviceBytes;
 }
 
 export function stopCameraFrames(udid: string): void {
   const ws = openSocket;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const device = encodedCameraDevice(udid);
+  const device = encodedDevice(udid);
   if (!device) return;
   const message = new Uint8Array(2 + device.length);
   message[0] = 2;
@@ -230,16 +255,31 @@ export function stopCameraFrames(udid: string): void {
   } catch {}
 }
 
+// Camera frames and mic audio share this socket, and both are dropped when the browser's send
+// queue is too long. The check uses the queue as it will be after the send. A camera frame must
+// leave the last part of the queue for mic audio. Before, both checked the queue as it was
+// before the send, against the same limit: on a slow link, each camera frame took the queue past
+// the limit again, and most of the 20 ms mic chunks in between were dropped.
+// @ref LLP 0026#ios-browser-microphone-transport — rule 6: camera frames leave room for mic audio
+const MAX_SEND_QUEUE_BYTES = 512 * 1024;
+const MIC_SEND_QUEUE_HEADROOM_BYTES = 128 * 1024;
+const MAX_CAMERA_SEND_QUEUE_BYTES = MAX_SEND_QUEUE_BYTES - MIC_SEND_QUEUE_HEADROOM_BYTES;
+
 export type CameraFrameSendResult = "sent" | "dropped" | "disconnected";
 
 export function sendCameraFrame(udid: string, frame: Uint8Array): CameraFrameSendResult {
   const ws = openSocket;
   if (!ws || ws.readyState !== WebSocket.OPEN) return "disconnected";
-  if (ws.bufferedAmount > 512 * 1024) return "dropped";
   if (!frame.length || frame.length > MAX_CAMERA_WS_FRAME_BYTES) return "dropped";
-  const device = encodedCameraDevice(udid);
+  const device = encodedDevice(udid);
   if (!device) return "dropped";
-  const message = new Uint8Array(2 + device.length + frame.length);
+  const messageBytes = 2 + device.length + frame.length;
+  // An empty queue takes a frame of any valid size: a frame larger than the camera's part of the
+  // queue would never go otherwise.
+  if (ws.bufferedAmount > 0 && ws.bufferedAmount + messageBytes > MAX_CAMERA_SEND_QUEUE_BYTES) {
+    return "dropped";
+  }
+  const message = new Uint8Array(messageBytes);
   message[0] = 1;
   message[1] = device.length;
   message.set(device, 2);
@@ -250,6 +290,59 @@ export function sendCameraFrame(udid: string, frame: Uint8Array): CameraFrameSen
   } catch {
     return "disconnected";
   }
+}
+
+export type MicAudioSendResult = "sent" | "dropped" | "disconnected";
+
+export function sendMicAudio(
+  udid: string,
+  pcm: Uint8Array,
+  sampleRate: number,
+): MicAudioSendResult {
+  const ws = openSocket;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return "disconnected";
+  if (!pcm.length || pcm.length > MAX_MIC_PCM_BYTES || pcm.length % 2 !== 0) return "dropped";
+  if (
+    !Number.isInteger(sampleRate) ||
+    sampleRate < MIN_MIC_SAMPLE_RATE ||
+    sampleRate > MAX_MIC_SAMPLE_RATE
+  ) {
+    return "dropped";
+  }
+  const device = encodedDevice(udid);
+  if (!device) return "dropped";
+  const messageBytes = 2 + device.length + 4 + pcm.length;
+  if (ws.bufferedAmount + messageBytes > MAX_SEND_QUEUE_BYTES) return "dropped";
+  const message = new Uint8Array(messageBytes);
+  message[0] = 3;
+  message[1] = device.length;
+  message.set(device, 2);
+  new DataView(message.buffer, message.byteOffset, message.byteLength).setUint32(
+    2 + device.length,
+    sampleRate,
+    false,
+  );
+  message.set(pcm, 2 + device.length + 4);
+  try {
+    ws.send(message);
+    return "sent";
+  } catch {
+    return "disconnected";
+  }
+}
+
+export function stopMicAudio(udid: string): void {
+  const ws = openSocket;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const device = encodedDevice(udid);
+  if (!device) return;
+  const message = new Uint8Array(2 + device.length);
+  message[0] = 4;
+  message[1] = device.length;
+  message.set(device, 2);
+  try {
+    ws.send(message);
+  } catch {}
 }
 
 /**

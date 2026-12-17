@@ -1,5 +1,8 @@
 import {
   MAX_CAMERA_WS_FRAME_BYTES,
+  MAX_MIC_PCM_BYTES,
+  MAX_MIC_SAMPLE_RATE,
+  MIN_MIC_SAMPLE_RATE,
   messageToString,
   requestHost,
   type SseRequestHandler,
@@ -49,6 +52,10 @@ import {
 // Binary camera frames: opcode 1, one-byte UDID length, UTF-8 UDID, encoded JPEG.
 // Opcode 2 uses the same header without a payload to stop this socket’s feed.
 // Frames are dropped when the helper cannot keep up; they have no replies.
+//
+// Binary microphone audio: opcode 3, one-byte UDID length, UTF-8 UDID, uint32 BE sampleRate,
+// mono SInt16 LE PCM payload. Opcode 4 uses the opcode + UDID header without a payload to stop
+// this socket’s mic feed. Ownership loss replies once per device with `{ micStopped: udid }`.
 
 const AUTH_TIMEOUT_MS = 10_000;
 // A shareable link must not spawn unbounded work: a subscription holds a stream or watcher and an
@@ -57,16 +64,26 @@ const MAX_SUBSCRIPTIONS_PER_SOCKET = 16;
 const MAX_ACTIONS_IN_FLIGHT_PER_SOCKET = 8;
 
 const MAX_STOPPED_CAMERAS_PER_SOCKET = 64;
+const MAX_STOPPED_MICS_PER_SOCKET = 64;
 const BINARY_CAMERA_FRAME = 1;
 const BINARY_CAMERA_STOP = 2;
+const BINARY_MIC_AUDIO = 3;
+const BINARY_MIC_STOP = 4;
 const BINARY_DEVICE_BYTES = 36;
+const BINARY_MIC_HEADER_BYTES = 2 + BINARY_DEVICE_BYTES + 4;
 
 export interface BinaryCameraFrame {
   udid: string;
   frame: Buffer;
 }
 
-function binaryCameraDevice(data: Buffer): string | null {
+export interface BinaryMicAudio {
+  udid: string;
+  sampleRate: number;
+  pcm: Buffer;
+}
+
+function binaryDevice(data: Buffer): string | null {
   if (data.length < 2 + BINARY_DEVICE_BYTES || data[1] !== BINARY_DEVICE_BYTES) return null;
   const udid = data.toString("utf8", 2, 2 + BINARY_DEVICE_BYTES);
   // Claims use the uppercase UDID that camera actions resolve to.
@@ -74,19 +91,41 @@ function binaryCameraDevice(data: Buffer): string | null {
 }
 
 const QUEUED_CAMERA_ACTIONS = new Set(["camera.inject", "camera.switch", "camera.stopWebcam"]);
+const QUEUED_MIC_ACTIONS = new Set(["mic.enable", "mic.switch", "mic.play", "mic.disable"]);
 
 /**
- * Resolves a camera action's device name or UDID to the canonical UDID. The feed claim, the frame
- * header, the helper socket path, and the action queue all key on that one spelling.
+ * Resolves a camera or mic action's device name or UDID to the canonical UDID. The feed claim,
+ * the binary packet header, the helper socket path, and the action queue all key on that spelling.
  */
-async function resolveCameraTarget(
+async function resolveStreamTarget(
   action: string,
   params: Record<string, unknown> | undefined,
 ): Promise<Record<string, unknown> | undefined> {
-  if (!QUEUED_CAMERA_ACTIONS.has(action) || typeof params?.udid !== "string") return params;
+  if (
+    (!QUEUED_CAMERA_ACTIONS.has(action) && !QUEUED_MIC_ACTIONS.has(action)) ||
+    typeof params?.udid !== "string"
+  ) {
+    return params;
+  }
   const device = await import("../device");
   try {
-    return { ...params, udid: await device.resolveBootedDeviceAsync(params.udid) };
+    // Disabling a mic stops a host helper and cleans up launch state even after the simulator
+    // shuts down, so it resolves by name without requiring a booted simulator. A shut-down
+    // simulator can have the name "Booted": without the literal-name option, that name gives the
+    // one running simulator, and the disable stops the mic of the wrong device.
+    // @ref LLP 0026#ios-browser-microphone-transport — rule 7: `mic.disable` takes "Booted" as a device name first
+    const udid =
+      action === "mic.disable"
+        ? await device.resolveDeviceAsync(params.udid, { preferLiteralBootedName: true })
+        : await device.resolveBootedDeviceAsync(params.udid);
+    // A mic action that named the UDID in another case keeps the client's spelling: its reply
+    // gives it back, and every key of the mic path (the queue, the claim, the stop) is in upper
+    // case. A device name becomes the UDID that it gave.
+    // @ref LLP 0026#ios-cli-host-actions-and-status — rule 5: a reply keeps the client's spelling of the UDID
+    if (QUEUED_MIC_ACTIONS.has(action) && udid.toUpperCase() === params.udid.toUpperCase()) {
+      return params;
+    }
+    return { ...params, udid };
   } catch (error) {
     if (error instanceof device.DeviceResolutionError)
       throw new InvalidHostActionError(error.message);
@@ -99,8 +138,20 @@ export function parseBinaryCameraFrame(data: Buffer): BinaryCameraFrame | null {
   const frameStart = 2 + BINARY_DEVICE_BYTES;
   if (data.length <= frameStart || data.length - frameStart > MAX_CAMERA_WS_FRAME_BYTES)
     return null;
-  const udid = binaryCameraDevice(data);
+  const udid = binaryDevice(data);
   return udid ? { udid, frame: data.subarray(frameStart) } : null;
+}
+
+export function parseBinaryMicAudio(data: Buffer): BinaryMicAudio | null {
+  if (data[0] !== BINARY_MIC_AUDIO) return null;
+  if (data.length <= BINARY_MIC_HEADER_BYTES) return null;
+  const pcmLength = data.length - BINARY_MIC_HEADER_BYTES;
+  if (pcmLength > MAX_MIC_PCM_BYTES || pcmLength % 2 !== 0) return null;
+  const udid = binaryDevice(data);
+  if (!udid) return null;
+  const sampleRate = data.readUInt32BE(2 + BINARY_DEVICE_BYTES);
+  if (sampleRate < MIN_MIC_SAMPLE_RATE || sampleRate > MAX_MIC_SAMPLE_RATE) return null;
+  return { udid, sampleRate, pcm: data.subarray(BINARY_MIC_HEADER_BYTES) };
 }
 
 interface ExecMessage {
@@ -141,6 +192,11 @@ interface ExecChannelOptions {
   /** May run again after an in-flight action finishes; releasing ownership must be idempotent. */
   onCameraClose?: (owner: symbol) => void;
   onCameraStop?: (udid: string, owner: symbol) => void;
+  /** False means ownership was lost; temporary delivery drops still return true. */
+  onMicAudio?: (udid: string, sampleRate: number, pcm: Buffer, owner: symbol) => boolean;
+  /** May run again after an in-flight action finishes; releasing ownership must be idempotent. */
+  onMicClose?: (owner: symbol) => void;
+  onMicStop?: (udid: string, owner: symbol) => void;
   /** Routes an authenticated subscription back through the owning middleware. */
   onSseRequest?: SseRequestHandler;
   serveSimBinPath?: string;
@@ -162,11 +218,12 @@ function wireExecSocket(
   request: Request,
   opts: ExecChannelOptions,
   runAction: ExecRunAction,
-  resolveTarget: typeof resolveCameraTarget,
+  resolveTarget: typeof resolveStreamTarget,
 ): void {
   let closed = false;
-  const cameraOwner = Symbol("camera socket");
+  const socketOwner = Symbol("exec socket");
   const stoppedCameras = new Set<string>();
+  const stoppedMics = new Set<string>();
   const subscriptions = new Map<number, { destroy: () => void }>();
   let actionsInFlight = 0;
   // A ui request spawns simctl or ax just as an action does, so both draw on the same ceiling.
@@ -298,14 +355,37 @@ function wireExecSocket(
       if (!authed) return;
       const packet = Buffer.isBuffer(data) ? data : Buffer.from(data);
       if (packet[0] === BINARY_CAMERA_STOP && packet.length === 2 + BINARY_DEVICE_BYTES) {
-        const udid = binaryCameraDevice(packet);
-        if (udid) opts.onCameraStop?.(udid, cameraOwner);
+        const udid = binaryDevice(packet);
+        if (udid) opts.onCameraStop?.(udid, socketOwner);
+        return;
+      }
+      if (packet[0] === BINARY_MIC_STOP && packet.length === 2 + BINARY_DEVICE_BYTES) {
+        const udid = binaryDevice(packet);
+        if (udid) opts.onMicStop?.(udid, socketOwner);
+        return;
+      }
+      if (packet[0] === BINARY_MIC_AUDIO) {
+        const parsed = parseBinaryMicAudio(packet);
+        if (
+          parsed &&
+          opts.onMicAudio?.(parsed.udid, parsed.sampleRate, parsed.pcm, socketOwner) === false
+        ) {
+          const micKey = parsed.udid.toUpperCase();
+          if (!stoppedMics.has(micKey)) {
+            if (stoppedMics.size === MAX_STOPPED_MICS_PER_SOCKET) {
+              ws.close();
+              return;
+            }
+            stoppedMics.add(micKey);
+            send({ micStopped: parsed.udid });
+          }
+        }
         return;
       }
       const parsed = parseBinaryCameraFrame(packet);
       if (
         parsed &&
-        opts.onCameraFrame?.(parsed.udid, parsed.frame, cameraOwner) === false &&
+        opts.onCameraFrame?.(parsed.udid, parsed.frame, socketOwner) === false &&
         !stoppedCameras.has(parsed.udid)
       ) {
         if (stoppedCameras.size === MAX_STOPPED_CAMERAS_PER_SOCKET) {
@@ -443,14 +523,20 @@ function wireExecSocket(
       })
       .then((result) => {
         try {
-          opts.onActionResult?.(action, params, result, closed ? null : cameraOwner);
+          // The hook gets the object that `runHostActionAsync` returned, and the client gets a
+          // copy of its fields: serve-sim reads the token of a mic stream selection by the object.
+          // @ref LLP 0026#ios-cli-host-actions-and-status — rule 7: the token of a stream selection stays in serve-sim
+          opts.onActionResult?.(action, params, result, closed ? null : socketOwner);
           if (
             result.exitCode === 0 &&
             params?.source === "stream" &&
-            typeof params.udid === "string" &&
-            (action === "camera.inject" || action === "camera.switch")
+            typeof params.udid === "string"
           ) {
-            stoppedCameras.delete(params.udid);
+            if (action === "camera.inject" || action === "camera.switch") {
+              stoppedCameras.delete(params.udid);
+            } else if (action === "mic.enable" || action === "mic.switch") {
+              stoppedMics.delete(params.udid.toUpperCase());
+            }
           }
         } catch (e) {
           console.error("serve-sim action result hook failed:", e);
@@ -473,7 +559,16 @@ function wireExecSocket(
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    opts.onCameraClose?.(cameraOwner);
+    try {
+      opts.onCameraClose?.(socketOwner);
+    } catch (e) {
+      console.error("serve-sim camera close hook failed:", e);
+    }
+    try {
+      opts.onMicClose?.(socketOwner);
+    } catch (e) {
+      console.error("serve-sim mic close hook failed:", e);
+    }
     clearTimeout(authTimer);
     for (const sub of subscriptions.values()) sub.destroy();
     subscriptions.clear();
@@ -501,54 +596,85 @@ function isAllowedExecOrigin(
   return corsOrigins.some((allowed) => originMatches(allowed, parsed));
 }
 
+// The mic queue and the mic name lookups are for the whole process, not for one handler. The
+// claims in `capabilities/mic/frames.ts` are for the whole process too, because a device has one
+// mic helper. With a queue for each handler, two mounted middlewares could select the stream of
+// one device at the same time and apply their results in the other order: the claim then had the
+// token of the older selection, and the helper refused its audio.
+// @ref LLP 0026#ios-browser-microphone-transport — rule 5: one mic action at a time for a device
+const micActions = new Map<string, Promise<void>>();
+let micAdmission: Promise<unknown> = Promise.resolve();
+
 /**
  * Websocket handler for `<basePath>/exec-ws`. Returns true when the request was
  * for the exec channel, false when the caller should close or route it.
  */
 export function createExecWebSocketHandler(opts: ExecChannelOptions) {
   const cameraActions = new Map<string, Promise<void>>();
-  const runAction: ExecRunAction = (msg, binPath, streamSettings, deviceName, isCancelled) => {
-    const { action, params } = msg;
-    const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
-    if (
-      (action !== "camera.inject" &&
-        action !== "camera.switch" &&
-        action !== "camera.stopWebcam") ||
-      typeof udid !== "string"
-    ) {
-      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
-    }
-    const result = (cameraActions.get(udid) ?? Promise.resolve()).then(() => {
-      // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
-      // the frames of the socket that holds the feed. Checked here, when the action reaches the
-      // front of the queue. A queued stop still runs.
-      const source = (params as { source?: unknown }).source;
-      if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
-        throw new InvalidHostActionError("connection closed before the camera action ran");
-      }
-      return runHostActionAsync(msg, binPath, streamSettings, deviceName);
-    });
+  const serializeDeviceAction = (
+    queue: Map<string, Promise<void>>,
+    key: string,
+    execute: () => ReturnType<typeof runHostActionAsync>,
+  ): ReturnType<typeof runHostActionAsync> => {
+    const result = (queue.get(key) ?? Promise.resolve()).then(execute);
     const settled = result.then(
       () => {},
       () => {},
     );
-    cameraActions.set(udid, settled);
+    queue.set(key, settled);
     void settled.then(() => {
-      if (cameraActions.get(udid) === settled) cameraActions.delete(udid);
+      if (queue.get(key) === settled) queue.delete(key);
     });
     return result;
+  };
+  const runAction: ExecRunAction = (msg, binPath, streamSettings, deviceName, isCancelled) => {
+    const { action, params } = msg;
+    const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
+    if (typeof udid === "string") {
+      if (
+        action === "camera.inject" ||
+        action === "camera.switch" ||
+        action === "camera.stopWebcam"
+      ) {
+        return serializeDeviceAction(cameraActions, udid.toUpperCase(), () => {
+          // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
+          // the frames of the socket that holds the feed. Checked here, when the action reaches the
+          // front of the queue. A queued stop still runs.
+          const source = (params as { source?: unknown }).source;
+          if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
+            throw new InvalidHostActionError("connection closed before the camera action ran");
+          }
+          return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+        });
+      }
+      if (typeof action === "string" && QUEUED_MIC_ACTIONS.has(action)) {
+        return serializeDeviceAction(micActions, udid.toUpperCase(), () => {
+          const source = (params as { source?: unknown }).source;
+          if (action !== "mic.disable" && source === "stream" && isCancelled?.()) {
+            throw new InvalidHostActionError("connection closed before the mic action ran");
+          }
+          return runHostActionAsync(msg, binPath, streamSettings, deviceName);
+        });
+      }
+    }
+    return runHostActionAsync(msg, binPath, streamSettings, deviceName);
   };
   // A name lookup runs simctl, so a later action by UDID could otherwise join a device's queue first.
   // Lookups run one at a time, in arrival order; each action joins its queue before the next lookup starts.
   let cameraAdmission: Promise<unknown> = Promise.resolve();
-  const resolveTarget: typeof resolveCameraTarget = (action, params) => {
-    if (!QUEUED_CAMERA_ACTIONS.has(action) || typeof params?.udid !== "string") {
-      return Promise.resolve(params);
+  const resolveTarget: typeof resolveStreamTarget = (action, params) => {
+    if (typeof params?.udid !== "string") return Promise.resolve(params);
+    if (QUEUED_CAMERA_ACTIONS.has(action)) {
+      const target = cameraAdmission.then(() => resolveStreamTarget(action, params));
+      cameraAdmission = target.catch(() => {});
+      return target;
     }
-    const target = cameraAdmission.then(() => resolveCameraTarget(action, params));
-    // The caller queues the action as `target` settles; the next lookup starts a microtask later.
-    cameraAdmission = target.catch(() => {});
-    return target;
+    if (QUEUED_MIC_ACTIONS.has(action)) {
+      const target = micAdmission.then(() => resolveStreamTarget(action, params));
+      micAdmission = target.catch(() => {});
+      return target;
+    }
+    return Promise.resolve(params);
   };
   return function handleWebSocket(request: Request, websocket: UpgradeHandlerWebSocket): boolean {
     const url = new URL(request.url);

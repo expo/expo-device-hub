@@ -2,6 +2,9 @@ import { basename, sep } from "path";
 import { redactAbsolutePaths, redactHostProcessIds } from "../../host-actions-utils";
 import { ConfinedPath, UPLOAD_ROOT } from "../../host-paths";
 import { readMicStatus } from "./helper";
+import { keepMicActionStreamSelection } from "./stream-selection";
+
+export { micActionStreamSelection } from "./stream-selection";
 
 // What a remote viewer gets of the mic helper's state: `GET /helper/<udid>/mic/status` and the
 // `mic.*` host actions. The CLI on the host prints the helper's reply as it is.
@@ -159,10 +162,9 @@ function requestedFilePaths(params: unknown): string[] {
 
 // The token of a stream selection contains `helperInstance`, and `<helperInstance>-<count + 1>`
 // is the next token. So no reply has it. serve-sim itself needs it for the helper's `audio`
-// handshake, and reads it here by the result object of the action that made the selection.
+// handshake, and reads it by the result object of the action that made the selection
+// (`micActionStreamSelection` in `./stream-selection`).
 // @ref LLP 0026#ios-cli-host-actions-and-status — rule 7: the token of a stream selection stays in serve-sim
-const streamSelections = new WeakMap<object, string>();
-
 function committedStreamSelection(action: string, stdout: string): string | undefined {
   // A status shows the selection of another client, so it is never a source of the token.
   if (action !== "mic.enable" && action !== "mic.switch") return undefined;
@@ -173,15 +175,6 @@ function committedStreamSelection(action: string, stdout: string): string | unde
   } catch {
     return undefined;
   }
-}
-
-/**
- * The token of the stream selection that a `mic.enable` or `mic.switch` action committed.
- * `result` must be the object that `runHostActionAsync` returned for that action. A copy of it,
- * and what a client gets of it, has no token.
- */
-export function micActionStreamSelection(result: object): string | undefined {
-  return streamSelections.get(result);
 }
 
 /**
@@ -199,6 +192,6 @@ export function micActionResultForPreview<
   };
   const selection =
     result.exitCode === 0 ? committedStreamSelection(action, result.stdout) : undefined;
-  if (selection !== undefined) streamSelections.set(safe, selection);
+  if (selection !== undefined) keepMicActionStreamSelection(safe, selection);
   return safe;
 }
