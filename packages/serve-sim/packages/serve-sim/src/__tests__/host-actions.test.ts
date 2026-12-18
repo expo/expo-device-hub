@@ -342,6 +342,12 @@ describe("runHostActionAsync validation", () => {
     expect(viaBun.stderr).not.toContain(homedir());
     expect(direct.stderr).toContain("ENOENT");
   });
+
+  it("rejects non-UDID targets on app.list before spawning", async () => {
+    await expect(
+      runHostActionAsync({ action: "app.list", params: { udid: "booted" } }, BIN),
+    ).rejects.toBeInstanceOf(InvalidHostActionError);
+  });
 });
 
 describe("capture actions", () => {
