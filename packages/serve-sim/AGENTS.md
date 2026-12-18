@@ -111,7 +111,7 @@ through `serve-sim` subcommands against a running server:
 - `serve-sim ui <option> [value] [-d udid]` — simulator-wide UI options
   (appearance, liquid-glass, color-filter, text-size, reduce-motion,
   increase-contrast, show-borders, reduce-transparency, voiceover,
-  hardware-keyboard, time-zone); `ui status
+  hardware-keyboard, time-zone, clock); `ui status
 --json` dumps all. Verify sets via `simctl ui <udid> <option>` readback or
   `simctl spawn <udid> defaults read` on com.apple.Accessibility /
   com.apple.mediaaccessibility / com.apple.UIKit.
@@ -126,6 +126,16 @@ through `serve-sim` subcommands against a running server:
   `simctl getenv <udid> TZ`. The override lasts until the simulator reboots.
   A simulator booted with `SIMCTL_CHILD_TZ` keeps that zone: `ui time-zone`
   reports it, and `host` is refused until a reboot without `SIMCTL_CHILD_TZ`.
+- `serve-sim ui clock <date and time | host>` shifts the wall clock of apps
+  through the clock capability, so it needs a serve-sim session that owns the
+  device. A time without a zone (`2030-01-01T09:00`) is in the simulator's
+  zone; `Z` or an offset makes it absolute. The time keeps ticking, and
+  timed waits keep their real length. Only apps that carry the capability
+  loader see it, and the status bar clock keeps the Mac's time. When the
+  session ends with its teardown, apps go back to the Mac's time. After an
+  unclean exit they keep the time until `serve-sim ui clock host` or a
+  reboot, or until launchd drops the config. Verify with
+  `serve-sim ui clock -d <udid>`.
 - `xcrun simctl openurl booted <url>` — deep-link into apps (faster than
   tapping through Expo Go's recent-projects list).
 
