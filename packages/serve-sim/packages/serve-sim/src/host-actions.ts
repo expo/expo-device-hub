@@ -20,7 +20,7 @@ import {
   actionTimeoutMs,
 } from "./host-actions-utils";
 import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
-import { cameraStatusActionResultForPreview } from "./capabilities/camera/preview";
+import { cameraActionResultForPreview } from "./capabilities/camera/preview";
 import { micActionResultForPreview } from "./capabilities/mic/preview";
 import {
   ScreenshotDisplay,
@@ -1343,8 +1343,11 @@ export async function runHostActionAsync(
     // path nor a process of the host, and not the token of a stream selection. This is the last
     // step: serve-sim reads the token by the object that this function returns.
     // @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a remote viewer gets the listed fields only
+    // @ref LLP 0003#camera-actions — remote viewers receive allowlisted camera fields only
     if (action.startsWith("mic.")) return micActionResultForPreview(action, params, result);
-    if (action === "camera.status") return cameraStatusActionResultForPreview(params, result);
+    if (action.startsWith("camera.") && action !== "camera.listWebcams") {
+      return cameraActionResultForPreview(action, params, result);
+    }
     return result;
   }
   const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);

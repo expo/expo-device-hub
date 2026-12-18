@@ -323,12 +323,11 @@ Examples:
 
   try {
     validatedAdditionalDylibs();
-    // Check the state directory before any notice, so --quiet prints only the JSON error.
     ensureStateDir();
   } catch (error) {
+    // Errors always go to stderr, even with --quiet, so host actions never return raw paths in stdout.
     const message = error instanceof Error ? error.message : String(error);
-    if (quiet) console.log(JSON.stringify({ error: message }));
-    else console.error(message);
+    console.error(message);
     process.exit(1);
   }
 

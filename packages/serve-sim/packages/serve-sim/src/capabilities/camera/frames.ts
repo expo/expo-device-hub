@@ -3,6 +3,7 @@ import net from "net";
 
 import { debugCamera } from "../../debug";
 import { cameraHelperSocketFile } from "./helper";
+import { cameraActionStreamSelection } from "./stream-selection";
 
 const HANDSHAKE_TIMEOUT_MS = 3_000;
 const IDLE_TIMEOUT_MS = 10_000;
@@ -166,7 +167,11 @@ export function applyCameraActionResult(
   if (action === "camera.stopWebcam" || action === "camera.disable" || params.source !== "stream") {
     closeCameraFrameStream(udid);
   } else if (owner) {
-    claimCameraFrameStream(udid, owner, streamSelection(result.stdout));
+    claimCameraFrameStream(
+      udid,
+      owner,
+      cameraActionStreamSelection(result) ?? streamSelection(result.stdout),
+    );
   }
 }
 

@@ -7,10 +7,16 @@ import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
 
 import {
+  applyCameraActionResult,
+  closeCameraFrameStreams,
+  writeCameraFrame,
+} from "../capabilities/camera/frames";
+import {
   cameraHelperBundlesFile,
   cameraHelperPidFile,
   cameraHelperSocketFile,
 } from "../capabilities/camera/helper";
+import { cameraActionStreamSelection } from "../capabilities/camera/preview";
 import * as device from "../device";
 import { InvalidHostActionError, describeHostActions, runHostActionAsync } from "../host-actions";
 import { UPLOAD_ROOT } from "../host-paths";
@@ -384,6 +390,69 @@ describe("camera.status preview sanitization", () => {
     expect(failed.stderr).not.toContain("4321");
     expect(failed.stderr).not.toContain("PrivateCamera");
   });
+
+  test("sanitizes camera.enable, camera.inject, camera.switch, camera.disable, and camera.mirror while keeping streamSelection out of band", async () => {
+    const cases: Array<[string, Record<string, unknown>, boolean]> = [
+      ["camera.enable", { udid: UDID, source: "stream" }, true],
+      ["camera.inject", { udid: UDID, mirror: "auto", source: "stream" }, true],
+      ["camera.switch", { udid: UDID, source: "stream" }, true],
+      ["camera.disable", { udid: UDID }, false],
+      ["camera.mirror", { udid: UDID, value: "on" }, false],
+    ];
+    for (const [action, params, expectsSelection] of cases) {
+      process.env.TEST_CAM_STDOUT = JSON.stringify({
+        udid: UDID,
+        ok: true,
+        enabled: true,
+        stopped: false,
+        present: true,
+        source: "stream",
+        arg: `${HOST_DIR}/secret.png`,
+        mirror: "auto",
+        shm: "/serve-sim-cam-deadbeef",
+        helperPid: 4321,
+        pid: 4321,
+        streamSelection: 17,
+        helperRelaunched: false,
+        hotSwapped: false,
+        initialError: `failed reading ${HOST_DIR}/secret.png (pid 4321)`,
+        secretExtra: "nope",
+      });
+      process.env.TEST_CAM_STDERR = `camera helper exited early — see log at ${HOST_DIR}/${UDID}.log (pid 4321)`;
+      delete process.env.TEST_CAM_EXIT;
+      try {
+        const result = await runHostActionAsync({ action, params }, outputBin);
+        expect(result.exitCode).toBe(0);
+        const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
+        expect(parsed).toEqual({
+          udid: UDID,
+          ok: true,
+          enabled: true,
+          stopped: false,
+          present: true,
+          source: "stream",
+          arg: "secret.png",
+          mirror: "auto",
+          helperRelaunched: false,
+          hotSwapped: false,
+          initialError: "failed reading secret.png (pid <pid>)",
+        });
+        expect(parsed).not.toHaveProperty("helperPid");
+        expect(parsed).not.toHaveProperty("pid");
+        expect(parsed).not.toHaveProperty("shm");
+        expect(parsed).not.toHaveProperty("streamSelection");
+        expect(parsed).not.toHaveProperty("secretExtra");
+        expect(result.stderr).not.toContain("4321");
+        expect(result.stderr).not.toContain("PrivateCamera");
+        expect(cameraActionStreamSelection(result)).toBe(expectsSelection ? 17 : undefined);
+        // A copied result object never carries the stream selection token.
+        expect(cameraActionStreamSelection({ ...result })).toBeUndefined();
+      } finally {
+        delete process.env.TEST_CAM_STDOUT;
+        delete process.env.TEST_CAM_STDERR;
+      }
+    }
+  });
 });
 
 class FakeExecSocket extends EventEmitter {
@@ -499,7 +568,171 @@ describe("camera.enable and camera.disable over exec-ws", () => {
 
       ws.emit("message", packet, true);
       expect(ws.replies.filter((r) => "cameraStopped" in r)).toEqual([{ cameraStopped: udid }]);
+
+      // Re-enabling stream via camera.enable clears the stoppedCameras latch so a second loss notifies again.
+      ws.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({ id: 3, action: "camera.enable", params: { udid, source: "stream" } }),
+        ),
+        false,
+      );
+      expect(await ws.reply((r) => r.id === 3)).toMatchObject({ id: 3, exitCode: 0 });
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 4, action: "camera.disable", params: { udid } })),
+        false,
+      );
+      expect(await ws.reply((r) => r.id === 4)).toMatchObject({ id: 4, exitCode: 0 });
+      ws.emit("message", packet, true);
+      expect(ws.replies.filter((r) => "cameraStopped" in r)).toEqual([
+        { cameraStopped: udid },
+        { cameraStopped: udid },
+      ]);
     } finally {
+      runSpy.mockRestore();
+    }
+  });
+
+  test("camera.enable keeps streamSelection out of the client reply while forwarding it to the helper handshake", async () => {
+    state = useTempStateDir();
+    const udid = randomUUID().toUpperCase();
+    const sockPath = cameraHelperSocketFile(udid);
+    mkdirSync(dirname(sockPath), { recursive: true });
+    cleanupPaths.push(sockPath);
+
+    const handshakes: Array<Record<string, unknown>> = [];
+    const server = net.createServer((socket) => {
+      peers.push(socket);
+      socket.once("data", (data: Buffer) => {
+        const line = data.toString("utf8").split("\n")[0]!;
+        handshakes.push(JSON.parse(line) as Record<string, unknown>);
+        socket.write('{"ok":true}\n');
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(sockPath, resolve);
+    });
+
+    process.env.TEST_CAM_STDOUT = JSON.stringify({
+      udid,
+      ok: true,
+      enabled: true,
+      source: "stream",
+      arg: null,
+      helperPid: 4321,
+      shm: "/serve-sim-cam-12345678",
+      streamSelection: 23,
+    });
+    delete process.env.TEST_CAM_STDERR;
+    delete process.env.TEST_CAM_EXIT;
+
+    try {
+      const handleWebSocket = createExecWebSocketHandler({
+        path: "/exec-ws",
+        execToken: TOKEN,
+        serveSimBinPath: outputBin,
+        onActionResult: applyCameraActionResult,
+        onCameraFrame: writeCameraFrame,
+        onCameraClose: closeCameraFrameStreams,
+      });
+      const ws = new FakeExecSocket();
+      sockets.push(ws);
+      expect(
+        handleWebSocket(
+          new Request("http://localhost/exec-ws", {
+            headers: { host: "localhost", "sec-websocket-protocol": `serve-sim.token.${TOKEN}` },
+          }),
+          ws,
+        ),
+      ).toBe(true);
+      await ws.reply((r) => r.ready === true);
+
+      ws.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({ id: 1, action: "camera.enable", params: { udid, source: "stream" } }),
+        ),
+        false,
+      );
+      const reply = await ws.reply((r) => r.id === 1);
+      expect(reply).toMatchObject({ id: 1, exitCode: 0 });
+      const clientPayload = JSON.parse(String(reply.stdout)) as Record<string, unknown>;
+      expect(clientPayload).not.toHaveProperty("streamSelection");
+      expect(clientPayload).not.toHaveProperty("helperPid");
+      expect(clientPayload).not.toHaveProperty("shm");
+
+      ws.emit("message", frameMessage(udid, JPEG), true);
+      await waitFor(() => handshakes.length === 1, {
+        timeoutMs: 2000,
+        intervalMs: 5,
+        message: "camera helper did not receive frames handshake",
+      });
+      expect(handshakes[0]).toEqual({ action: "frames", selection: 23 });
+    } finally {
+      delete process.env.TEST_CAM_STDOUT;
+    }
+  });
+
+  test("camera.status and mic.status resolve device names on the server while preserving client UDID case", async () => {
+    const resolvedUdid = randomUUID().toUpperCase();
+    const resolveSpy = spyOn(device, "resolveDeviceAsync").mockImplementation(
+      async (name, options) => {
+        expect(options).toEqual({ preferLiteralBootedName: true });
+        if (/^[0-9a-f-]{36}$/i.test(name)) return name.toUpperCase();
+        return resolvedUdid;
+      },
+    );
+    const dispatched: Array<{ action: unknown; params: unknown }> = [];
+    const hostActions = await import("../host-actions");
+    const runSpy = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => {
+      dispatched.push({ action: msg.action, params: msg.params });
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+    try {
+      const handler = createExecWebSocketHandler({
+        path: "/exec-ws",
+        execToken: TOKEN,
+        serveSimBinPath: serveSimBin,
+      });
+      const ws = new FakeExecSocket();
+      sockets.push(ws);
+      expect(
+        handler(
+          new Request("http://localhost/exec-ws", {
+            headers: { host: "localhost", "sec-websocket-protocol": `serve-sim.token.${TOKEN}` },
+          }),
+          ws,
+        ),
+      ).toBe(true);
+      await ws.reply((r) => r.ready === true);
+
+      const lower = resolvedUdid.toLowerCase();
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 1, action: "camera.status", params: { udid: "booted" } })),
+        false,
+      );
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 2, action: "camera.status", params: { udid: lower } })),
+        false,
+      );
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 3, action: "mic.status", params: { udid: "iPhone 16" } })),
+        false,
+      );
+      await pollUntil(() => dispatched.length === 3, 2000);
+      expect(dispatched).toEqual([
+        { action: "camera.status", params: { udid: resolvedUdid } },
+        { action: "camera.status", params: { udid: lower } },
+        { action: "mic.status", params: { udid: resolvedUdid } },
+      ]);
+    } finally {
+      resolveSpy.mockRestore();
       runSpy.mockRestore();
     }
   });

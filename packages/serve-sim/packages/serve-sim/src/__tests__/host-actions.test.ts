@@ -15,7 +15,7 @@ import { homedir, tmpdir } from "os";
 import { join } from "path";
 
 import { InvalidHostActionError, describeHostActions, runHostActionAsync } from "../host-actions";
-import { UDID } from "./helpers";
+import { UDID, installShims } from "./helpers";
 import { SCREENSHOT_DIR, UPLOAD_DIR } from "../host-paths";
 
 // `true` ignores its arguments and exits 0, so these assert validation without running simctl.
@@ -274,11 +274,21 @@ describe("runHostActionAsync validation", () => {
   // An upload target does not exist until the first chunk lands, so a missing leaf is not a link.
   it("accepts a path under an allowed root whose leaf does not exist yet", async () => {
     const target = join(UPLOAD_DIR, `probe-missing-${randomUUID()}.bin`);
-    const result = await runHostActionAsync(
-      { action: "camera.switch", params: { source: "file", target, udid: "U" } },
-      "echo",
-    );
-    expect(result.stdout).toContain(`camera switch file ${target} -d U --quiet`);
+    const shim = installShims({
+      "serve-sim": `#!/bin/sh\nprintf '%s\\n' "$*" > "$0.args"\n`,
+    });
+    try {
+      const result = await runHostActionAsync(
+        { action: "camera.switch", params: { source: "file", target, udid: "U" } },
+        join(shim.dir, "serve-sim"),
+      );
+      expect(result.exitCode).toBe(0);
+      expect(readFileSync(join(shim.dir, "serve-sim.args"), "utf8").trim()).toBe(
+        `camera switch file ${target} -d U --quiet`,
+      );
+    } finally {
+      shim.restore();
+    }
   });
 
   // A file source is rendered into the preview stream, so it is confined like any other read.

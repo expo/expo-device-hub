@@ -88,6 +88,31 @@ describe("published sources", () => {
     }
     expect(missing).toEqual([]);
   });
+
+  test("the published camera sources import only published sources", () => {
+    const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")) as {
+      files: string[];
+    };
+    const published = pkg.files.filter((file) => file.startsWith("src/capabilities/camera/"));
+    expect(published).toEqual([
+      "src/capabilities/camera/assets.ts",
+      "src/capabilities/camera/frames.ts",
+      "src/capabilities/camera/helper.ts",
+      "src/capabilities/camera/media.ts",
+      "src/capabilities/camera/stream-selection.ts",
+    ]);
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
+    const missing: string[] = [];
+    for (const file of published) {
+      const source = readFileSync(join(PKG_DIR, file), "utf8");
+      for (const { path } of transpiler.scanImports(source)) {
+        if (!path.startsWith(".")) continue;
+        const target = relative(PKG_DIR, resolve(PKG_DIR, dirname(file), `${path}.ts`));
+        if (!pkg.files.includes(target)) missing.push(`${file} imports ${target}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
 });
 
 describeIfBuilt("bundle portability", () => {

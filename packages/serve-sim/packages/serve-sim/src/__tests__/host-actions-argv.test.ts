@@ -90,6 +90,7 @@ function loggedArgv(): string[][] {
 }
 
 async function argv(action: string, params?: Record<string, unknown>): Promise<string[]> {
+  const before = loggedArgv().length;
   const result = await runHostActionAsync(
     params === undefined ? { action } : { action, params },
     action === "app.install"
@@ -97,6 +98,12 @@ async function argv(action: string, params?: Record<string, unknown>): Promise<s
       : serveSimBin,
   );
   expect(result.exitCode).toBe(0);
+  // Camera actions redact host paths in non-JSON stdout, so read their recorded argv from the shim log.
+  if (action.startsWith("camera.")) {
+    const added = loggedArgv().slice(before);
+    expect(added).toHaveLength(1);
+    return added[0]!;
+  }
   return result.stdout.trimEnd().split("\n");
 }
 

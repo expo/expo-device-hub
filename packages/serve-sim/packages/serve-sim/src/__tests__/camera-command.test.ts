@@ -7,6 +7,7 @@ import { camera } from "../camera-command";
 import * as cameraHelper from "../capabilities/camera/helper";
 import * as device from "../device";
 import * as launchManager from "../capabilities/runtime/manager";
+import * as statePaths from "../state-paths";
 import {
   BOOTED_SIM_SHIM,
   NO_BOOTED_SIM_SHIM,
@@ -240,6 +241,19 @@ describe("camera CLI argument validation", () => {
       aliveSpy.mockRestore();
       sendSpy.mockRestore();
       enableSpy.mockRestore();
+    }
+  });
+
+  test("writes state-dir errors to stderr even with --quiet", async () => {
+    const stateSpy = spyOn(statePaths, "ensureStateDir").mockImplementation(() => {
+      throw new Error("state dir /Users/someone/private-state is not writable");
+    });
+    try {
+      expect(await runCamera(["enable"], true)).toBe(1);
+      expect(stdout).toEqual([]);
+      expect(stderr.join("\n")).toContain("is not writable");
+    } finally {
+      stateSpy.mockRestore();
     }
   });
 });

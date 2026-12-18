@@ -818,15 +818,23 @@ claim; like `mic.disable`, it resolves shut-down simulator names and prefers a l
 device name over the booted alias. `camera.stopWebcam` remains hidden for legacy preview
 callers.
 
-`GET /helper/<udid>/camera/status` and `camera.status` return the same remote-viewer status
-object (`src/capabilities/camera/preview.ts`): allowlisted fields (`udid`, `alive`, `ok`,
+`GET /helper/<udid>/camera/status` and remote `camera.*` host actions (`camera.enable`,
+`camera.inject`, `camera.switch`, `camera.mirror`, `camera.status`, `camera.disable`,
+`camera.stopWebcam`) sanitize their output for remote viewers
+(`src/capabilities/camera/preview.ts`): allowlisted status fields (`udid`, `alive`, `ok`,
 `connected`, `source`, `arg`, `mirror`, `frameSeq`, `ringBusyDrops`, `streamRejectedFrames`,
-`surfacesInUse`, `protocol`, `helperRevision`, `bundleIds`, `error`) without host process IDs
-(`pid`, `helperPid`), `initialError`, or `streamSelection`. `arg` keeps the full path only for
-a staged upload under `UPLOAD_ROOT` and keeps a webcam device name intact; other paths keep
-only their file name. `error` and `camera.status` `stderr` redact host paths and process IDs.
-Helper file paths and socket hashes normalize the UDID to uppercase, while status replies keep
-the client's spelling of the UDID.
+`surfacesInUse`, `protocol`, `helperRevision`, `bundleIds`, `error`) and action fields
+(`enabled`, `stopped`, `present`, `hotSwapped`, `helperRelaunched`, `initialError`) without
+host process IDs (`pid`, `helperPid`), `shm`, or `streamSelection`. For `camera.enable`,
+`camera.inject`, and `camera.switch`, serve-sim keeps the numeric `streamSelection` out of band
+in `src/capabilities/camera/stream-selection.ts` so the frame relay sends it to the helper
+without exposing it to clients. `arg` keeps the full path only for a staged upload under
+`UPLOAD_ROOT` and keeps a webcam device name intact; other paths keep only their file name.
+Text fields (`error`, `initialError`), non-JSON `stdout`, and `stderr` redact host paths and
+process IDs. Helper file paths, shared memory names, and socket hashes normalize the UDID to
+uppercase, while status replies keep the client's spelling of the UDID. On `/exec-ws`,
+`camera.status` and `mic.status` resolve device names through `resolveDeviceAsync` with
+`preferLiteralBootedName: true` without joining the mutating action queues.
 
 ### Microphone actions
 

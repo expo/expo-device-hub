@@ -99,6 +99,7 @@ const QUEUED_CAMERA_ACTIONS = new Set([
   "camera.stopWebcam",
 ]);
 const QUEUED_MIC_ACTIONS = new Set(["mic.enable", "mic.switch", "mic.play", "mic.disable"]);
+const STATUS_DEVICE_ACTIONS = new Set(["camera.status", "mic.status"]);
 
 /**
  * Resolves a camera or mic action's device name or UDID to the canonical UDID. The feed claim,
@@ -109,7 +110,9 @@ async function resolveStreamTarget(
   params: Record<string, unknown> | undefined,
 ): Promise<Record<string, unknown> | undefined> {
   if (
-    (!QUEUED_CAMERA_ACTIONS.has(action) && !QUEUED_MIC_ACTIONS.has(action)) ||
+    (!QUEUED_CAMERA_ACTIONS.has(action) &&
+      !QUEUED_MIC_ACTIONS.has(action) &&
+      !STATUS_DEVICE_ACTIONS.has(action)) ||
     typeof params?.udid !== "string"
   ) {
     return params;
@@ -117,19 +120,23 @@ async function resolveStreamTarget(
   const device = await import("../device");
   try {
     // Disabling a camera or mic stops a host helper and cleans up launch state even after the
-    // simulator shuts down, so it resolves by name without requiring a booted simulator. A
-    // shut-down simulator can have the name "Booted": without the literal-name option, that name
-    // gives the one running simulator, and the disable stops the wrong device.
+    // simulator shuts down, and status reads also work for shut-down devices, so they resolve by
+    // name without requiring a booted simulator. A shut-down simulator can have the name "Booted":
+    // without the literal-name option, that name gives the one running simulator instead.
     // @ref LLP 0026#ios-browser-microphone-transport — rule 7: `mic.disable` takes "Booted" as a device name first
+    // @ref LLP 0003#camera-actions — camera.disable and status actions resolve shut-down devices and take "Booted" literally
     const udid =
-      action === "mic.disable" || action === "camera.disable"
+      action === "mic.disable" || action === "camera.disable" || STATUS_DEVICE_ACTIONS.has(action)
         ? await device.resolveDeviceAsync(params.udid, { preferLiteralBootedName: true })
         : await device.resolveBootedDeviceAsync(params.udid);
-    // A mic action that named the UDID in another case keeps the client's spelling: its reply
-    // gives it back, and every key of the mic path (the queue, the claim, the stop) is in upper
-    // case. A device name becomes the UDID that it gave.
+    // Mic and status actions that named the UDID in another case keep the client's spelling: their
+    // reply gives it back, and every key of the mic/camera paths (queue, claim, stop, helper files)
+    // is normalized to upper case. A device name becomes the UDID that it gave.
     // @ref LLP 0026#ios-cli-host-actions-and-status — rule 5: a reply keeps the client's spelling of the UDID
-    if (QUEUED_MIC_ACTIONS.has(action) && udid.toUpperCase() === params.udid.toUpperCase()) {
+    if (
+      (QUEUED_MIC_ACTIONS.has(action) || STATUS_DEVICE_ACTIONS.has(action)) &&
+      udid.toUpperCase() === params.udid.toUpperCase()
+    ) {
       return params;
     }
     return { ...params, udid };
@@ -701,6 +708,9 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
       const target = micAdmission.then(() => resolveStreamTarget(action, params));
       micAdmission = target.catch(() => {});
       return target;
+    }
+    if (STATUS_DEVICE_ACTIONS.has(action)) {
+      return resolveStreamTarget(action, params);
     }
     return Promise.resolve(params);
   };
