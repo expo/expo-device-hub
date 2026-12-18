@@ -21,6 +21,7 @@ import * as device from "../device";
 import { InvalidHostActionError, describeHostActions, runHostActionAsync } from "../host-actions";
 import { UPLOAD_ROOT } from "../host-paths";
 import { simMiddleware } from "../middleware";
+import { SingleDevicePolicy } from "../single-device";
 import { createExecWebSocketHandler } from "../socket/server-control";
 import { UDID, installShims, pollUntil, useTempStateDir, waitFor } from "./helpers";
 
@@ -734,6 +735,66 @@ describe("camera.enable and camera.disable over exec-ws", () => {
     } finally {
       resolveSpy.mockRestore();
       runSpy.mockRestore();
+    }
+  });
+
+  test("single-device camera.status preserves explicitly supplied lowercase UDID while defaulting omitted UDID to canonical uppercase", async () => {
+    const pinned = randomUUID().toUpperCase();
+    const lower = pinned.toLowerCase();
+    const other = randomUUID().toUpperCase();
+    process.env.TEST_CAM_STDOUT = JSON.stringify({ udid: pinned, alive: false });
+    delete process.env.TEST_CAM_STDERR;
+    delete process.env.TEST_CAM_EXIT;
+
+    try {
+      const handler = createExecWebSocketHandler({
+        path: "/exec-ws",
+        execToken: TOKEN,
+        serveSimBinPath: outputBin,
+        singleDevicePolicy: new SingleDevicePolicy(pinned),
+      });
+      const ws = new FakeExecSocket();
+      sockets.push(ws);
+      expect(
+        handler(
+          new Request("http://localhost/exec-ws", {
+            headers: { host: "localhost", "sec-websocket-protocol": `serve-sim.token.${TOKEN}` },
+          }),
+          ws,
+        ),
+      ).toBe(true);
+      await ws.reply((r) => r.ready === true);
+
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 1, action: "camera.status", params: { udid: lower } })),
+        false,
+      );
+      const lowerReply = await ws.reply((r) => r.id === 1);
+      expect(lowerReply).toMatchObject({ id: 1, exitCode: 0 });
+      expect(JSON.parse(String(lowerReply.stdout))).toEqual({ udid: lower, alive: false });
+
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 2, action: "camera.status", params: {} })),
+        false,
+      );
+      const omittedReply = await ws.reply((r) => r.id === 2);
+      expect(omittedReply).toMatchObject({ id: 2, exitCode: 0 });
+      expect(JSON.parse(String(omittedReply.stdout))).toEqual({ udid: pinned, alive: false });
+
+      ws.emit(
+        "message",
+        Buffer.from(JSON.stringify({ id: 3, action: "camera.status", params: { udid: other } })),
+        false,
+      );
+      const otherReply = await ws.reply((r) => r.id === 3);
+      expect(otherReply).toEqual({
+        id: 3,
+        error: "This single-device session cannot access another device.",
+      });
+    } finally {
+      delete process.env.TEST_CAM_STDOUT;
     }
   });
 

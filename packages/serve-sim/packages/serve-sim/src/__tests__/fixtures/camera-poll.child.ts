@@ -1354,3 +1354,23 @@ test("a Disable that succeeds after a source switch started leaves the camera en
   expect(findProps(tree, "aria-label", "Disable")).toBeDefined();
   expect(findProps(tree, "aria-label", "Choose camera source")?.disabled).toBe(false);
 });
+
+test("re-enabling a CLI camera file whose sanitized arg is display-only prompts for a drop instead of sending a bare filename", async () => {
+  status = { alive: true, connected: true, source: "image", arg: "sample.png" };
+  render();
+  await flush();
+  render();
+
+  click("aria-label", "Disable");
+  await flush();
+  render();
+  expect(hostActions).toEqual(["camera.stopWebcam"]);
+
+  click("aria-label", "Enable");
+  await flush();
+  render();
+  expect(hostActions).toEqual(["camera.stopWebcam"]);
+  expect(JSON.stringify(tree)).toContain(
+    "This media file was enabled from the CLI. Re-enable it from the CLI or drop a media file here.",
+  );
+});

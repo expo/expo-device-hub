@@ -528,12 +528,21 @@ function wireExecSocket(
     }
     if (!reserveAction(id)) return;
     let params = msg.params as Record<string, unknown> | undefined;
+    const requestedUdid = typeof params?.udid === "string" ? params.udid : undefined;
     try {
       if (opts.singleDevicePolicy) params = opts.singleDevicePolicy.scopeAction(action, params);
     } catch (error) {
       actionsInFlight -= 1;
       send({ id, error: error instanceof Error ? error.message : "Invalid device" });
       return;
+    }
+    if (
+      requestedUdid !== undefined &&
+      (QUEUED_MIC_ACTIONS.has(action) || STATUS_DEVICE_ACTIONS.has(action)) &&
+      typeof params?.udid === "string" &&
+      params.udid.toUpperCase() === requestedUdid.toUpperCase()
+    ) {
+      params = { ...params, udid: requestedUdid };
     }
     const task = resolveTarget(action, params)
       .then((target) => {
