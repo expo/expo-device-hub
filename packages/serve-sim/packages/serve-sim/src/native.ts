@@ -32,7 +32,15 @@ interface SimHIDHandle {
   supportsPhysicalOrientation(): Promise<boolean>;
   setPhysicalOrientation(value: HingePhysicalOrientation): Promise<boolean>;
   setTableMode(enabled: boolean): Promise<boolean>;
-  touch(type: TouchType, x: number, y: number, w: number, hh: number, edge: number): Promise<void>;
+  // Newer addons return keyboard availability after touch and key calls.
+  touch(
+    type: TouchType,
+    x: number,
+    y: number,
+    w: number,
+    hh: number,
+    edge: number,
+  ): Promise<boolean | void>;
   multiTouch(
     type: TouchType,
     x1: number,
@@ -41,10 +49,10 @@ interface SimHIDHandle {
     y2: number,
     w: number,
     hh: number,
-  ): Promise<void>;
+  ): Promise<boolean | void>;
   button(button: string): Promise<void>;
   buttonHid(page: number, usage: number, phase: ButtonPhase): Promise<void>;
-  key(type: KeyType, usage: number): Promise<void>;
+  key(type: KeyType, usage: number): Promise<boolean | void>;
   scroll(
     dx: number,
     dy: number,
@@ -58,6 +66,8 @@ interface SimHIDHandle {
   orientation(orientation: number): Promise<boolean>;
   memoryWarning(): Promise<void>;
   softwareKeyboard(): Promise<void>;
+  // Newer addons stop background CoreDevice lookups.
+  dispose?(): Promise<void>;
   caDebug(name: string, enabled: boolean): Promise<boolean>;
 }
 
@@ -221,9 +231,21 @@ export class NativeHid {
   private readonly handle: SimHIDHandle;
   private setupFailed = false;
   keyboardUnavailable = false;
+  /** Called when a touch or key reports a keyboard availability change. */
+  onKeyboardAvailabilityChange?: () => void;
 
   constructor(udid: string) {
     this.handle = new (load().SimHID)(udid);
+  }
+
+  /** Stops native background work; the session no longer sends input through this HID. */
+  dispose(): Promise<void> {
+    this.onKeyboardAvailabilityChange = undefined;
+    return Promise.resolve()
+      .then(() => this.handle.dispose?.())
+      .catch((err) => {
+        console.error("[hid] dispose failed:", err instanceof Error ? err.message : err);
+      });
   }
 
   /** A failed native setup stays unavailable until this session is recreated. */
@@ -249,7 +271,22 @@ export class NativeHid {
   }
 
   touch(type: TouchType, x: number, y: number, w: number, h: number, edge = 0): Promise<void> {
-    return this.guard("touch", () => this.handle.touch(type, x, y, w, h, edge), undefined);
+    return this.guard(
+      "touch",
+      async () => this.noteKeyboard(await this.handle.touch(type, x, y, w, h, edge)),
+      undefined,
+    );
+  }
+
+  // @ref LLP 0004#touch-transport — a CoreDevice transport adopted after a legacy fallback
+  // can change keyboard availability without a screen change.
+  private noteKeyboard(available: boolean | void): void {
+    // Older addons return void.
+    if (available === undefined) return;
+    const unavailable = !available;
+    if (unavailable === this.keyboardUnavailable) return;
+    this.keyboardUnavailable = unavailable;
+    this.onKeyboardAvailabilityChange?.();
   }
 
   async setScreen(screenId: number): Promise<void> {
@@ -326,7 +363,7 @@ export class NativeHid {
   ): Promise<void> {
     return this.guard(
       "multiTouch",
-      () => this.handle.multiTouch(type, x1, y1, x2, y2, w, h),
+      async () => this.noteKeyboard(await this.handle.multiTouch(type, x1, y1, x2, y2, w, h)),
       undefined,
     );
   }
@@ -339,16 +376,32 @@ export class NativeHid {
     return this.guard("buttonHid", () => this.handle.buttonHid(page, usage, phase), undefined);
   }
 
-  key(type: KeyType, usage: number): Promise<void> {
+  async key(type: KeyType, usage: number): Promise<void> {
     if (this.keyboardUnavailable) return this.rejectUnavailableKeyboard("key");
-    return this.guard("key", () => this.handle.key(type, usage), undefined);
+    const available = await this.guard(
+      "key",
+      async () => {
+        const result = await this.handle.key(type, usage);
+        this.noteKeyboard(result);
+        return result;
+      },
+      undefined,
+    );
+    // A key down whose call reports keyboard input unavailable must not be
+    // recorded as held. A key up still resolves, so a held key is always released.
+    if (type === "down" && available === false) return this.rejectUnavailableKeyboard("key");
   }
 
   /** Clipboard shortcuts need a failed keypress to reach their acknowledgement path. */
   keyChecked(type: KeyType, usage: number): Promise<void> {
     if (this.keyboardUnavailable) return this.rejectUnavailableKeyboard("keyChecked");
     if (this.inputUnavailable) return Promise.reject(new Error("Simulator input is unavailable"));
-    return Promise.resolve().then(() => this.handle.key(type, usage));
+    return Promise.resolve().then(async () => {
+      const available = await this.handle.key(type, usage);
+      this.noteKeyboard(available);
+      // Keyboard input is unavailable; the acknowledgement must not report success.
+      if (available === false) throw new Error("Simulator keyboard input is unavailable");
+    });
   }
 
   private rejectUnavailableKeyboard(operation: string): Promise<never> {

@@ -401,9 +401,23 @@ export class DeviceSession {
     const streamSettings = streamControlSettingsFrom(initialStreamSettings);
     this.transport = streamSettings.transport;
     this.encoderSettings = streamEncoderSettingsFrom(streamSettings);
-    this.hid = new NativeHid(udid);
+    this.hid = this.createHid(udid);
     this.capture = new NativeCapture(udid, this.encoderSettings);
     this.activeHidKeyUsages.set(this.serverInput, new Set());
+  }
+
+  // Teardown must not fail on HID cleanup; injected test doubles can omit dispose.
+  private async disposeHid(): Promise<void> {
+    try {
+      await this.hid.dispose?.();
+    } catch {}
+  }
+
+  private createHid(udid: string): NativeHid {
+    const hid = new NativeHid(udid);
+    // Viewers learn keyboard availability from the config, like after a screen change.
+    hid.onKeyboardAvailabilityChange = () => this.broadcastConfig();
+    return hid;
   }
 
   async activeScreenId(): Promise<number> {
@@ -529,6 +543,8 @@ export class DeviceSession {
     // It must settle before suspend, but its failure must not strand reboot input.
     await this.recordingStart?.catch(() => {});
     await this.retireInputConsumers();
+    // The next boot gets a new HID; this one must stop looking for CoreDevice.
+    await this.disposeHid();
     for (const panel of this.panels.values()) this.stopPanel(panel);
     this.latestJpegBuffer = null;
     this.latestJpegLength = 0;
@@ -559,7 +575,7 @@ export class DeviceSession {
     if (this.phase !== "running" || !this.rebootSuspended) return;
     await this.capture.resumeAfterReboot();
     if (this.phase !== "running") return;
-    this.hid = new NativeHid(this.udid);
+    this.hid = this.createHid(this.udid);
     this.softwareKeyboardHidden = false;
     await this.refreshScreenSizeFromNative();
     if (this.phase !== "running") return;
@@ -589,6 +605,9 @@ export class DeviceSession {
     this.unsubscribeScreenChanges = undefined;
     const deviceStateDetached = this.unsubscribeDeviceState?.().catch(() => {});
     this.unsubscribeDeviceState = undefined;
+    // Stopping the CoreDevice retry does not affect input still in flight, and
+    // shutdown need not wait for it.
+    void this.disposeHid();
     this.queueInputCleanup(this.serverInput, true);
     for (const ws of this.admittedHidSockets) {
       this.discardQueuedInput(ws);
