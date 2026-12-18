@@ -2,6 +2,8 @@
 import { RESIDENT_BOOT_CHECKS_MS, TIME_ZONE_LOCK_WAIT_MS, isHostAlias } from "./time-zone";
 
 export const HOST_CLOCK = "host";
+/** Read-only status metadata: host time in the Simulator's selected zone, sampled by the Mac. */
+export const CLOCK_HOST_TIME_KEY = "clock-host-time";
 
 /**
  * How long a clock write waits for another one on the same simulator. Like a zone write, while
@@ -151,7 +153,16 @@ export async function clockValue(
   offsetOf: ZoneOffset = intlZoneOffset,
 ): Promise<string> {
   if (offsetMs === 0) return HOST_CLOCK;
-  const at = Math.floor((now + offsetMs) / 1000) * 1000;
+  return clockInstantValue(now + offsetMs, zone, offsetOf);
+}
+
+/** A sampled instant in `zone`, including its offset even when no clock override is set. */
+export async function clockInstantValue(
+  instant: number,
+  zone: string,
+  offsetOf: ZoneOffset = intlZoneOffset,
+): Promise<string> {
+  const at = Math.floor(instant / 1000) * 1000;
   const offset = zone === "UTC" ? 0 : await offsetOf(zone, at);
   // UTC says so; an offset with seconds (local mean time, before about 1972) has no ISO form.
   if (zone === "UTC" || offset % 60_000 !== 0) {
