@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { ChildProcess, spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import {
   clearEmulatorResolutionCache,
   listAvds,
   listRunningAvds,
+  readEmulatorVersion,
   resolveEmulator,
   resolveRunningAvds,
   startEmulator,
@@ -210,7 +212,7 @@ describe("emulator lifecycle", () => {
       [
         "/sdk/emulator",
         ["@Pixel_8", "-port", "5558", "-no-metrics", "-gpu", "host"],
-        { stdio: ["ignore", "inherit", "inherit"] },
+        { stdio: ["ignore", "pipe", "pipe"] },
       ],
     ]);
     launch.stop();
@@ -384,5 +386,137 @@ describe("emulator lifecycle", () => {
     await expect(stopEmulator("emulator-5554", failed)).rejects.toThrow(
       "Failed to stop emulator-5554: console unavailable",
     );
+  });
+
+  test("includes a bounded emulator output tail on boot failure and drains after boot", async () => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const failingProc = Object.assign(new EventEmitter(), {
+      exitCode: 1,
+      signalCode: null,
+      stdout,
+      stderr,
+      kill: () => true,
+    }) as unknown as ChildProcess;
+
+    const hugePrefix = "x".repeat(10_000);
+    const errorLine = "FATAL | Missing HVF entitlement";
+    const failingExec = (async (command) =>
+      command === "/sdk/emulator"
+        ? result("Pixel_8\n")
+        : result("", { status: 1 })) as typeof execText;
+
+    const failPromise = startEmulator(
+      { avd: "Pixel_8", emulatorPath: "/sdk/emulator", port: 5554 },
+      {
+        execText: failingExec,
+        listAllDevices: async () => [],
+        spawn: ((..._args: unknown[]) => {
+          queueMicrotask(() => {
+            stderr.end(`${hugePrefix}\n${errorLine}\n`);
+            stdout.end();
+          });
+          return failingProc;
+        }) as unknown as typeof spawn,
+      },
+    );
+    // Write synchronously before waitForBoot polls exitCode on the next tick.
+    let capturedError: Error | null = null;
+    try {
+      await failPromise;
+    } catch (error) {
+      capturedError = error as Error;
+    }
+    expect(capturedError).not.toBeNull();
+    expect(capturedError!.message).toContain("emulator exited before boot completed (code 1)");
+    expect(capturedError!.message).toContain(errorLine);
+    expect(capturedError!.message.length).toBeLessThan(9_000);
+
+    // On boot success, stdout/stderr keep flowing without retaining listeners or blocking.
+    const okStdout = new PassThrough();
+    const okStderr = new PassThrough();
+    const okProc = Object.assign(new EventEmitter(), {
+      exitCode: null,
+      signalCode: null,
+      stdout: okStdout,
+      stderr: okStderr,
+      kill: () => true,
+    }) as unknown as ChildProcess;
+    const okExec = (async (command, args) => {
+      if (command === "/sdk/emulator") return result("Pixel_8\n");
+      const adbCommand = args.slice(2).join(" ");
+      if (adbCommand === "get-state") return result("device\n");
+      if (adbCommand === "shell getprop sys.boot_completed") return result("1\n");
+      return result("");
+    }) as typeof execText;
+    await startEmulator(
+      { avd: "Pixel_8", emulatorPath: "/sdk/emulator", port: 5556 },
+      {
+        execText: okExec,
+        listAllDevices: async () => [],
+        spawn: spawnWith(okProc),
+      },
+    );
+    expect(okStdout.listenerCount("data")).toBe(0);
+    expect(okStderr.listenerCount("data")).toBe(0);
+    expect(okStdout.readableFlowing).toBe(true);
+    expect(okStderr.readableFlowing).toBe(true);
+  });
+
+  test("honors AbortSignal in resolveEmulator without poisoning the shared cache and respects Windows Path key", async () => {
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolveGate) => {
+      releaseProbe = resolveGate;
+    });
+    let probes = 0;
+    const slowExec = (async () => {
+      probes += 1;
+      await probeGate;
+      return result("Android emulator version 37.2.13.0\n");
+    }) as typeof execText;
+
+    const ac = new AbortController();
+    const env = { Path: "C:\\sdk\\emulator" } as NodeJS.ProcessEnv;
+    const abortedCall = resolveEmulator(undefined, {
+      execText: slowExec,
+      env,
+      signal: ac.signal,
+    });
+    const survivingCall = resolveEmulator(undefined, {
+      execText: slowExec,
+      env,
+    });
+
+    ac.abort(new Error("caller cancelled"));
+    await expect(abortedCall).rejects.toThrow("caller cancelled");
+
+    releaseProbe();
+    await expect(survivingCall).resolves.toBe("emulator");
+    expect(probes).toBe(1);
+
+    // Changing ONLY Windows `Path` (same ANDROID_HOME) invalidates the resolution cache key.
+    let secondProbeCount = 0;
+    const secondEnv = { Path: "C:\\other\\emulator" } as NodeJS.ProcessEnv;
+    await expect(
+      resolveEmulator(undefined, {
+        execText: async () => {
+          secondProbeCount += 1;
+          return result("Android emulator version 37.2.13.0\n");
+        },
+        env: secondEnv,
+      }),
+    ).resolves.toBe("emulator");
+    expect(secondProbeCount).toBe(1);
+
+    // readEmulatorVersion does not use cache when existsSync is injected.
+    clearEmulatorResolutionCache();
+    expect(
+      await readEmulatorVersion(undefined, {
+        execText: async (_cmd, args) =>
+          args.includes("-version") ? result("Android emulator version 37.2.13.0\n") : result(""),
+        env: { PATH: "/bin" } as NodeJS.ProcessEnv,
+        existsSync: () => false,
+      }),
+    ).toEqual([37, 2, 13]);
   });
 });

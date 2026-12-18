@@ -357,6 +357,59 @@ describe("readCameraWiring", () => {
     expect(await readCameraWiring("R3CN90ABCDE", runExec)).toBe(false);
     expect(calls).toEqual([]);
   });
+
+  test("resolves relative imagefile paths only against a verified emulator working directory", async () => {
+    const previous = process.env.SERVE_EMU_CAMERA_DIR;
+    process.env.SERVE_EMU_CAMERA_DIR = "relative-camera-feeds";
+    try {
+      const { runExec } = fakeConsole(serial, consoleOk(`${avdDir}\nOK\n`));
+      await writeHardwareIni(
+        avdDir,
+        `imagefile:relative-camera-feeds/${serial}-back.png`,
+        `imagefile:relative-camera-feeds/${serial}-front.png`,
+      );
+
+      // Same verified working directory -> wired (and queried once across both facings).
+      let cwdReads = 0;
+      const sameCwd = () => {
+        cwdReads += 1;
+        return process.cwd();
+      };
+      expect(await readCameraWiring(serial, runExec, sameCwd)).toBe(true);
+      expect(cwdReads).toBe(1);
+      await expect(
+        cameraLaunchIsWired({ serial, cameraFeed: false }, (target) =>
+          readCameraWiring(target, runExec, () => process.cwd()),
+        ),
+      ).resolves.toBe(true);
+
+      // Distinct emulator working directory with the same relative SERVE_EMU_CAMERA_DIR -> unwired.
+      const distinctCwd = join(avdDir, "other-launch-dir");
+      expect(await readCameraWiring(serial, runExec, () => distinctCwd)).toBe(false);
+
+      // Unverifiable emulator working directory -> unwired (fail closed).
+      expect(await readCameraWiring(serial, runExec, () => null)).toBe(false);
+      expect(await readCameraWiring(serial, runExec)).toBe(false);
+
+      // Absolute configured paths match without consulting emulator working directory.
+      await writeHardwareIni(
+        avdDir,
+        `imagefile:${cameraFeedPath(serial, "back")}`,
+        `imagefile:${cameraFeedPath(serial, "front")}`,
+      );
+      let absCwdReads = 0;
+      expect(
+        await readCameraWiring(serial, runExec, () => {
+          absCwdReads += 1;
+          return null;
+        }),
+      ).toBe(true);
+      expect(absCwdReads).toBe(0);
+    } finally {
+      if (previous === undefined) delete process.env.SERVE_EMU_CAMERA_DIR;
+      else process.env.SERVE_EMU_CAMERA_DIR = previous;
+    }
+  });
 });
 
 describe("handleCameraRequest error statuses", () => {

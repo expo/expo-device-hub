@@ -10,16 +10,57 @@ import {
   describeAndroidSdkRoots,
   type AndroidSdkRoot,
 } from "./android-sdk.ts";
-import { cameraLaunchArgs, seedCameraFeeds } from "./camera.ts";
+import { resolveAvdDirectory, resolveAvdHome } from "./avd-directory.ts";
+import {
+  CameraEngineError,
+  parseEmulatorWebcamList,
+  type CameraMode,
+  type HostWebcam,
+} from "./camera-feed-validation.ts";
+import { cameraLaunchArgs, prepareEnvironmentCameraLaunch, seedCameraFeeds } from "./camera.ts";
 import { isEmulatorSerial, parseEmulatorSerial } from "./device-capabilities.ts";
 import { execText, type ExecResult } from "./exec.ts";
+
+export { resolveAvdDirectory, resolveAvdHome };
+
+export type EmulatorVersion = readonly [number, number, number];
+
+/**
+ * First Android Emulator release that supports `-camera-* environment` and
+ * `VirtualSceneService/reloadEnvironment`.
+ * @ref LLP 0030#emulator-version-and-fallback — environment mode requires 36.6.11 or later
+ */
+export const MIN_ENVIRONMENT_CAMERA_VERSION: EmulatorVersion = [36, 6, 11];
+
+const EMULATOR_VERSION_PATTERN = /Android emulator version\s+(\d+)\.(\d+)\.(\d+)(?:\.\d+)?/i;
+
+export function parseEmulatorVersion(output: string): EmulatorVersion | null {
+  const match = output.match(EMULATOR_VERSION_PATTERN);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function emulatorVersionSupportsEnvironment(version: EmulatorVersion | null): boolean {
+  if (!version) return false;
+  const [major, minor, patch] = version;
+  const [minMajor, minMinor, minPatch] = MIN_ENVIRONMENT_CAMERA_VERSION;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
 
 export type EmulatorLaunch = {
   serial: string;
   proc: ChildProcess | null;
   ownsProcess: boolean;
-  /** True when this launch attached serve-emu's still-image camera feeds. */
+  /** True when this launch attached serve-emu's camera feeds (`environment` or `imagefile`). */
   cameraFeed: boolean;
+  /** Which camera mode this launch wired, when `cameraFeed` is true. */
+  cameraMode?: CameraMode;
+  /** Resolved AVD directory when `environment` camera mode was prepared before boot. */
+  avdDir?: string;
+  /** Version detected from the launched emulator binary when camera wiring was probed. */
+  emulatorVersion?: EmulatorVersion | null;
   stop: () => void;
 };
 
@@ -57,6 +98,7 @@ export type EmulatorResolverDependencies = {
   existsSync?: typeof existsSync;
   env?: NodeJS.ProcessEnv;
   cacheKey?: string;
+  signal?: AbortSignal;
 };
 
 export type EmulatorRuntimeDependencies = EmulatorResolverDependencies & {
@@ -64,6 +106,10 @@ export type EmulatorRuntimeDependencies = EmulatorResolverDependencies & {
   spawn?: typeof spawn;
   sleep?: (delayMs: number) => Promise<unknown>;
   now?: () => number;
+  platform?: NodeJS.Platform;
+  readEmulatorVersion?: (emulatorPath: string) => Promise<EmulatorVersion | null>;
+  readAvdDirectory?: (avdName: string) => Promise<string | null>;
+  disposeCamera?: (serial: string) => Promise<void>;
 };
 
 function execSucceeded(result: ExecResult<string>): boolean {
@@ -74,10 +120,48 @@ function execFailure(result: ExecResult<string>): string {
   return result.stderr.trim() || result.error?.message || result.stdout.trim() || "unknown error";
 }
 
+const EMULATOR_VERSION_CACHE_MS = 10_000;
+const MAX_EMULATOR_VERSION_CACHE_ENTRIES = 16;
+const BOOT_OUTPUT_TAIL_MAX_CHARS = 8 * 1024;
+
 let emulatorResolutionCache: {
   key: string;
   resolution: Promise<string>;
 } | null = null;
+
+const emulatorVersionCache = new Map<string, { version: EmulatorVersion; expiresAt: number }>();
+const emulatorVersionInFlight = new Map<string, Promise<EmulatorVersion | null>>();
+
+function abortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException(
+    typeof reason === "string" && reason.length > 0 ? reason : "The operation was aborted.",
+    "AbortError",
+  );
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    throw abortError(signal);
+  }
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    const onAbort = () => rejectPromise(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        rejectPromise(error);
+      },
+    );
+  });
+}
 
 function sdkEmulatorCandidates(roots: readonly AndroidSdkRoot[]): string[] {
   const executable = androidExecutable("emulator");
@@ -89,7 +173,7 @@ function sdkEmulatorCandidates(roots: readonly AndroidSdkRoot[]): string[] {
 
 function emulatorEnvironmentKey(env: NodeJS.ProcessEnv): string {
   return [
-    env.PATH ?? "",
+    env.PATH ?? env.Path ?? "",
     env.ANDROID_HOME ?? "",
     env.ANDROID_SDK_ROOT ?? "",
     env.HOME ?? "",
@@ -99,18 +183,23 @@ function emulatorEnvironmentKey(env: NodeJS.ProcessEnv): string {
 
 export function clearEmulatorResolutionCache(): void {
   emulatorResolutionCache = null;
+  emulatorVersionCache.clear();
+  emulatorVersionInFlight.clear();
 }
 
 export async function resolveEmulator(
   explicit?: string,
   dependencies: EmulatorResolverDependencies = {},
 ): Promise<string> {
+  if (dependencies.signal?.aborted) {
+    throw abortError(dependencies.signal);
+  }
   if (explicit) return explicit;
 
   const env = dependencies.env ?? process.env;
   const cacheKey = dependencies.cacheKey ?? emulatorEnvironmentKey(env);
   if (emulatorResolutionCache?.key === cacheKey) {
-    return emulatorResolutionCache.resolution;
+    return raceWithAbort(emulatorResolutionCache.resolution, dependencies.signal);
   }
 
   const runExec = dependencies.execText ?? execText;
@@ -139,14 +228,115 @@ export async function resolveEmulator(
     );
   })();
   emulatorResolutionCache = { key: cacheKey, resolution };
-  try {
-    return await resolution;
-  } catch (error) {
+  resolution.catch(() => {
     if (emulatorResolutionCache?.resolution === resolution) {
       emulatorResolutionCache = null;
     }
-    throw error;
+  });
+  return raceWithAbort(resolution, dependencies.signal);
+}
+
+async function readEmulatorVersionWithBinary(
+  emulator: string,
+  runExec: typeof execText = execText,
+  signal?: AbortSignal,
+): Promise<EmulatorVersion | null> {
+  try {
+    const r = await runExec(emulator, ["-version"], {
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+      signal,
+    });
+    if (!execSucceeded(r)) return null;
+    return parseEmulatorVersion(`${r.stdout}\n${r.stderr}`);
+  } catch {
+    return null;
   }
+}
+
+function versionCacheKey(
+  resolvedEmulator: string,
+  env: NodeJS.ProcessEnv,
+  explicitKey: string | undefined,
+): string {
+  const isBareBinary = !resolvedEmulator.includes("/") && !resolvedEmulator.includes("\\");
+  return isBareBinary
+    ? `${resolvedEmulator}\0${explicitKey ?? emulatorEnvironmentKey(env)}`
+    : resolvedEmulator;
+}
+
+/** Read the installed emulator binary's version, or `null` when unavailable or unreadable. */
+export async function readEmulatorVersion(
+  emulatorPath?: string,
+  dependencies: EmulatorResolverDependencies = {},
+): Promise<EmulatorVersion | null> {
+  const canCache = dependencies.execText === undefined && dependencies.existsSync === undefined;
+  const env = dependencies.env ?? process.env;
+  try {
+    const emulator = await resolveEmulator(emulatorPath, dependencies);
+    const cacheKey = versionCacheKey(emulator, env, dependencies.cacheKey);
+    if (canCache) {
+      const now = Date.now();
+      const cached = emulatorVersionCache.get(cacheKey);
+      if (cached && now < cached.expiresAt) {
+        return cached.version;
+      }
+      if (cached) {
+        emulatorVersionCache.delete(cacheKey);
+      }
+      const inFlight = emulatorVersionInFlight.get(cacheKey);
+      if (inFlight) {
+        return await raceWithAbort(inFlight, dependencies.signal);
+      }
+      const probe = readEmulatorVersionWithBinary(emulator, dependencies.execText).then(
+        (version) => {
+          if (emulatorVersionInFlight.get(cacheKey) === probe) {
+            emulatorVersionInFlight.delete(cacheKey);
+            if (version !== null) {
+              if (emulatorVersionCache.size >= MAX_EMULATOR_VERSION_CACHE_ENTRIES) {
+                const oldestKey = emulatorVersionCache.keys().next().value;
+                if (oldestKey !== undefined) emulatorVersionCache.delete(oldestKey);
+              }
+              emulatorVersionCache.set(cacheKey, {
+                version,
+                expiresAt: Date.now() + EMULATOR_VERSION_CACHE_MS,
+              });
+            }
+          }
+          return version;
+        },
+      );
+      emulatorVersionInFlight.set(cacheKey, probe);
+      return await raceWithAbort(probe, dependencies.signal);
+    }
+    return await readEmulatorVersionWithBinary(
+      emulator,
+      dependencies.execText,
+      dependencies.signal,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** Query the host's available webcams via `emulator -webcam-list`. */
+export async function listHostWebcams(
+  emulatorPath?: string,
+  dependencies: EmulatorResolverDependencies = {},
+): Promise<HostWebcam[]> {
+  const runExec = dependencies.execText ?? execText;
+  const emulator = await resolveEmulator(emulatorPath, dependencies);
+  const result = await runExec(emulator, ["-webcam-list"], {
+    timeout: 5_000,
+    maxBuffer: 256 * 1024,
+    signal: dependencies.signal,
+  });
+  if (!execSucceeded(result)) {
+    throw new Error(`emulator -webcam-list failed: ${execFailure(result)}`, {
+      cause: result.error ?? undefined,
+    });
+  }
+  return parseEmulatorWebcamList(`${result.stdout}\n${result.stderr}`);
 }
 
 async function listAvdsWithEmulator(
@@ -186,21 +376,22 @@ function emulatorAvdArg(avd: string): string {
   return avd.startsWith("@") ? avd : `@${avd}`;
 }
 
-async function usedEmulatorPorts(
-  readDevices: typeof listAllDevices = listAllDevices,
-): Promise<Set<number>> {
+function usedPortsFromDevices(devices: readonly Device[]): Set<number> {
   const ports = new Set<number>();
-  for (const device of await readDevices()) {
+  for (const device of devices) {
     const parsed = parseEmulatorSerial(device.serial);
     if (parsed) ports.add(Number(parsed.consolePort));
   }
   return ports;
 }
 
-async function pickEmulatorPort(
+async function usedEmulatorPorts(
   readDevices: typeof listAllDevices = listAllDevices,
-): Promise<number> {
-  const used = await usedEmulatorPorts(readDevices);
+): Promise<Set<number>> {
+  return usedPortsFromDevices(await readDevices());
+}
+
+function pickAvailablePortFromUsed(used: ReadonlySet<number>): number {
   for (let port = 5554; port <= 5682; port += 2) {
     if (!used.has(port)) return port;
   }
@@ -259,15 +450,6 @@ export async function listRunningAvds(
   return resolveRunningAvds(snapshot, dependencies.execText);
 }
 
-async function findRunningAvd(
-  name: string,
-  dependencies: Pick<EmulatorRuntimeDependencies, "execText" | "listAllDevices"> = {},
-): Promise<RunningAvd | null> {
-  return (
-    (await listRunningAvds(undefined, dependencies)).find((running) => running.avd === name) ?? null
-  );
-}
-
 export async function stopEmulator(
   serial: string,
   runExec: typeof execText = execText,
@@ -282,13 +464,14 @@ async function waitForEmulatorExit(
   serial: string,
   timeoutMs = 30_000,
   dependencies: Pick<EmulatorRuntimeDependencies, "listAllDevices" | "sleep" | "now"> = {},
-): Promise<void> {
+): Promise<Device[]> {
   const now = dependencies.now ?? Date.now;
   const pause = dependencies.sleep ?? sleep;
   const readDevices = dependencies.listAllDevices ?? listAllDevices;
   const startedAt = now();
   while (now() - startedAt < timeoutMs) {
-    if (!(await readDevices()).some((device) => device.serial === serial)) return;
+    const devices = await readDevices();
+    if (!devices.some((device) => device.serial === serial)) return devices;
     await pause(500);
   }
   throw new Error(`Timed out waiting for ${serial} to stop.`);
@@ -321,6 +504,84 @@ async function waitForBoot(
   throw new Error(`Timed out waiting for ${serial} to boot.`);
 }
 
+function attachBootOutputDrain(proc: ChildProcess): {
+  getTail: () => string;
+  flushOnExit: (timeoutMs?: number) => Promise<void>;
+  stopCapturing: () => void;
+} {
+  let capturing = true;
+  let tail = "";
+  const streams = [proc.stdout, proc.stderr].filter(
+    (stream): stream is NonNullable<ChildProcess["stdout"]> => stream != null,
+  );
+  const cleanups: Array<() => void> = [];
+  const openStreams = new Set(streams);
+  const closedListeners: Array<() => void> = [];
+
+  for (const stream of streams) {
+    const onData = (chunk: Buffer | string) => {
+      if (!capturing) return;
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (!text) return;
+      if (text.length >= BOOT_OUTPUT_TAIL_MAX_CHARS) {
+        tail = text.slice(-BOOT_OUTPUT_TAIL_MAX_CHARS);
+      } else {
+        const combined = tail + text;
+        tail =
+          combined.length > BOOT_OUTPUT_TAIL_MAX_CHARS
+            ? combined.slice(-BOOT_OUTPUT_TAIL_MAX_CHARS)
+            : combined;
+      }
+    };
+    const markClosed = () => {
+      if (!openStreams.delete(stream)) return;
+      if (openStreams.size === 0) {
+        for (const listener of closedListeners.splice(0)) listener();
+      }
+    };
+    const onError = () => {
+      markClosed();
+    };
+    stream.on("data", onData);
+    stream.on("error", onError);
+    stream.once("end", markClosed);
+    stream.once("close", markClosed);
+    if (stream.readableEnded || stream.destroyed) {
+      openStreams.delete(stream);
+    }
+    cleanups.push(() => {
+      stream.removeListener("data", onData);
+      // Keep flowing so the emulator never blocks on a full stdout/stderr pipe at 15 fps.
+      stream.resume();
+    });
+  }
+
+  return {
+    getTail: () => tail.trim(),
+    flushOnExit: (timeoutMs = 100) => {
+      if (openStreams.size === 0) return Promise.resolve();
+      return new Promise<void>((resolveFlush) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolveFlush();
+        };
+        closedListeners.push(finish);
+        const timer = setTimeout(finish, timeoutMs);
+        timer.unref?.();
+      });
+    },
+    stopCapturing: () => {
+      if (!capturing) return;
+      capturing = false;
+      tail = "";
+      for (const cleanup of cleanups) cleanup();
+    },
+  };
+}
+
 export async function startEmulator(
   opts: StartEmulatorOpts,
   dependencies: EmulatorRuntimeDependencies = {},
@@ -334,35 +595,99 @@ export async function startEmulator(
     throw new Error(`Unknown AVD "${name}". Available AVDs: ${available}`);
   }
 
-  const running = await findRunningAvd(name, dependencies);
-  if (running) {
-    if (!opts.restartAvd) {
-      return {
-        serial: running.serial,
-        proc: null,
-        ownsProcess: false,
-        cameraFeed: false,
-        stop: () => {},
-      };
+  const readDevices = dependencies.listAllDevices ?? listAllDevices;
+  let currentDevices = await readDevices();
+  const running =
+    (await resolveRunningAvds(currentDevices, runExec)).find((entry) => entry.avd === name) ?? null;
+  if (running && !opts.restartAvd) {
+    return {
+      serial: running.serial,
+      proc: null,
+      ownsProcess: false,
+      cameraFeed: false,
+      stop: () => {},
+    };
+  }
+  if (opts.port !== undefined) {
+    validateEmulatorPort(opts.port);
+    const otherUsedPorts = usedPortsFromDevices(
+      running
+        ? currentDevices.filter((device) => device.serial !== running.serial)
+        : currentDevices,
+    );
+    if (otherUsedPorts.has(opts.port)) {
+      throw new Error(
+        `Emulator console port ${opts.port} (emulator-${opts.port}) is already in use by another running emulator.`,
+      );
     }
+  }
+  if (running) {
     await stopEmulator(running.serial, runExec);
-    await waitForEmulatorExit(running.serial, 30_000, dependencies);
+    currentDevices = await waitForEmulatorExit(running.serial, 30_000, dependencies);
+    await dependencies.disposeCamera?.(running.serial);
   }
 
-  const port = opts.port ?? (await pickEmulatorPort(dependencies.listAllDevices));
-  validateEmulatorPort(port);
+  let port: number;
+  if (opts.port !== undefined) {
+    validateEmulatorPort(opts.port);
+    const usedPorts = usedPortsFromDevices(currentDevices);
+    if (usedPorts.has(opts.port)) {
+      throw new Error(
+        `Emulator console port ${opts.port} (emulator-${opts.port}) is already in use by another running emulator.`,
+      );
+    }
+    port = opts.port;
+  } else {
+    const usedPorts = await usedEmulatorPorts(dependencies.listAllDevices);
+    port = pickAvailablePortFromUsed(usedPorts);
+  }
 
   const serial = `emulator-${port}`;
+  if (serial !== running?.serial) {
+    await dependencies.disposeCamera?.(serial);
+  }
   const args = [emulatorAvdArg(name), "-port", String(port), "-no-metrics"];
   if (opts.gpu) args.push("-gpu", opts.gpu);
+  let cameraMode: CameraMode = null;
+  let cameraAvdDir: string | undefined;
+  let emulatorVersion: EmulatorVersion | null | undefined;
   if (opts.camera) {
-    await seedCameraFeeds(serial);
-    args.push(...cameraLaunchArgs(serial));
+    const version = dependencies.readEmulatorVersion
+      ? await dependencies.readEmulatorVersion(emulator)
+      : await readEmulatorVersion(emulator, dependencies);
+    emulatorVersion = version;
+    const avdDir = emulatorVersionSupportsEnvironment(version)
+      ? await (dependencies.readAvdDirectory
+          ? dependencies.readAvdDirectory(name)
+          : resolveAvdDirectory(name, {
+              env: dependencies.env,
+              homeDir: dependencies.env?.HOME || undefined,
+              platform: dependencies.platform,
+            }))
+      : null;
+    if (avdDir) {
+      try {
+        // @ref LLP 0030#emulator-version-and-fallback — emulator >= 36.6.11 uses environment mode
+        args.push(...(await prepareEnvironmentCameraLaunch(serial, avdDir)));
+        cameraMode = "environment";
+        cameraAvdDir = avdDir;
+      } catch (error) {
+        if (error instanceof CameraEngineError) throw error;
+      }
+    }
+    if (cameraMode !== "environment") {
+      // @ref LLP 0030#emulator-version-and-fallback — fallback to imagefile flags when version is old/unreadable or AVD dir unavailable
+      await seedCameraFeeds(serial);
+      args.push(...cameraLaunchArgs(serial));
+      cameraMode = "imagefile";
+    }
   }
 
+  // @ref LLP 0030#feed-engine-rules — rule 8: keep only a bounded tail for boot errors, then drain and discard
   const proc = (dependencies.spawn ?? spawn)(emulator, args, {
-    stdio: ["ignore", "inherit", "inherit"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  const bootOutput = attachBootOutputDrain(proc);
   const spawnError = new Promise<never>((_, reject) => {
     proc.once("error", reject);
   });
@@ -382,15 +707,27 @@ export async function startEmulator(
       waitForBoot(serial, proc, opts.bootTimeoutMs ?? 120_000, dependencies),
       spawnError,
     ]);
+    bootOutput.stopCapturing();
     return {
       serial,
       proc,
       ownsProcess: true,
       cameraFeed: Boolean(opts.camera),
+      cameraMode,
+      ...(cameraAvdDir ? { avdDir: cameraAvdDir } : {}),
+      ...(emulatorVersion !== undefined ? { emulatorVersion } : {}),
       stop,
     };
   } catch (err) {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      await bootOutput.flushOnExit();
+    }
+    const tail = bootOutput.getTail();
+    bootOutput.stopCapturing();
     stop();
+    if (tail && err instanceof Error) {
+      throw new Error(`${err.message}\nEmulator output:\n${tail}`, { cause: err });
+    }
     throw err;
   }
 }

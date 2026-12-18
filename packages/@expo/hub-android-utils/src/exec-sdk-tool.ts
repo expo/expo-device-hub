@@ -11,12 +11,23 @@ const execFileAsync = promisify(execFile);
  * through `cmd.exe` as one pre-quoted command line; native binaries such as
  * `adb` spawn as-is.
  */
+export interface ExecSdkToolOptions {
+  timeout?: number;
+  maxBuffer?: number;
+}
+
 export async function execSdkTool(
   toolPath: string,
   args: string[],
+  options?: ExecSdkToolOptions,
 ): Promise<{ stdout: string; stderr: string }> {
-  if (!isBatchFile(toolPath)) return execFileAsync(toolPath, args);
-  return execFileAsync(buildBatchCommand(toolPath, args), [], { shell: true });
+  if (!isBatchFile(toolPath))
+    return execFileAsync(toolPath, args, { ...options, encoding: "utf8" });
+  return execFileAsync(buildBatchCommand(toolPath, args), [], {
+    ...options,
+    encoding: "utf8",
+    shell: true,
+  });
 }
 
 /** Whether `toolPath` is a Windows batch wrapper rather than a native binary. */
