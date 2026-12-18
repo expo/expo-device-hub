@@ -2523,6 +2523,7 @@ export type RouterDependencies = {
   stopEmulator?: typeof stopEmulator;
   readCameraWiring?: typeof readCameraWiring;
   readCameraMode?: (serial: string) => Promise<CameraMode>;
+  readCameraInstanceId?: (serial: string) => string | null | Promise<string | null>;
   readEmulatorVersion?: () => Promise<EmulatorVersion | null>;
   cameraRegistry?: CameraEngineRegistry;
   createApp?: (opts: AppOptions) => Promise<EmuApp>;
@@ -2581,6 +2582,9 @@ export function createRouter(
     dependencies.cameraRegistry ??
     createCameraEngineRegistry({
       ...(rawReadMode ? { readMode: rawReadMode } : {}),
+      ...(dependencies.readCameraInstanceId
+        ? { readInstanceId: dependencies.readCameraInstanceId }
+        : {}),
       ...(dependencies.readEmulatorVersion
         ? { readVersion: dependencies.readEmulatorVersion }
         : {}),
@@ -3742,6 +3746,7 @@ export function createRouter(
           stoppingSerials.add(serial);
           invalidateCameraMutations(serial);
           await stopApp(serial);
+          await cameraRegistry.close(serial);
           try {
             await killEmulator(serial);
           } catch (err) {
@@ -4069,7 +4074,8 @@ export function createRouter(
     const liveApps = Array.from(new Set(apps.values()));
     apps.clear();
     const liveStops = liveApps.map(initiateAppStop);
-    const cameraDispose = cameraRegistry.disposeAll().catch(() => {});
+    // @ref LLP 0008#disposal — close runtime resources without deleting active files on host shutdown
+    const cameraDispose = cameraRegistry.closeAll().catch(() => {});
     const startupTasks = [...pending.values()];
     const sourceTasks = [...streamModeQueues.values()];
     stopAllTask = (async () => {

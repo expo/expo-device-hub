@@ -581,7 +581,10 @@ describe("startEmulator camera wiring", () => {
   });
 
   test("defaults disposeCamera to cameraRegistry.dispose when cameraRegistry is provided without disposeCamera", async () => {
-    const registry = createCameraEngineRegistry({ feedRoot: () => root });
+    const registry = createCameraEngineRegistry({
+      feedRoot: () => root,
+      readMode: async () => null,
+    });
     registry.setMode("emulator-5568", "environment");
     expect(registry.hasState("emulator-5568")).toBe(true);
 

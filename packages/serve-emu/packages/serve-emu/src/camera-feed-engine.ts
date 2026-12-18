@@ -13,6 +13,7 @@ import {
   cameraPlaceholderPath,
   cameraStoredImagePath,
   LiveSlotWriter,
+  readStoredCameraImage,
   removeEngineFiles,
   writeFileAtomic,
   type WrittenLiveSlot,
@@ -72,6 +73,8 @@ export type CameraFeedEngineOptions = {
   maxLiveFps?: number;
   /** Mode resolver; defaults to assuming `"environment"` when constructed directly. */
   readMode?: (serial: string) => Promise<CameraMode>;
+  /** Resolve the running emulator's AVD directory for `environment.ini` recovery. */
+  readAvdDir?: (serial: string) => Promise<string | null>;
   /** Host emulator version support check. */
   isVersionSupported?: (mode: CameraMode) => Promise<boolean>;
   /** Optional callback when `UNIMPLEMENTED` (gRPC 12) is observed for this serial. */
@@ -102,6 +105,7 @@ export class CameraFeedEngine {
   readonly #listWebcams: (signal?: AbortSignal) => Promise<readonly HostWebcam[]>;
   readonly #clock: CameraEngineClock;
   readonly #readMode: (serial: string) => Promise<CameraMode>;
+  readonly #readAvdDir: ((serial: string) => Promise<string | null>) | undefined;
   readonly #isVersionSupported: (mode: CameraMode) => Promise<boolean>;
   readonly #onUnimplemented: ((serial: string) => void) | undefined;
   readonly #removeFiles: (
@@ -115,6 +119,7 @@ export class CameraFeedEngine {
   readonly #queue: CameraReloadQueue;
 
   #disposed = false;
+  #closePromise: Promise<void> | null = null;
   #disposePromise: Promise<void> | null = null;
   #unimplemented = false;
   #source: CameraSourceKind = "placeholder";
@@ -127,6 +132,8 @@ export class CameraFeedEngine {
   #storedImagePath: string | null = null;
   #activeSceneImagePath: string | null = null;
   readonly #retiredImagePaths = new Set<string>();
+  #hydratedFromDisk = false;
+  #hydrationPromise: Promise<void> | null = null;
   #storedVideoPath: string | null = null;
   #imageSeq = 0;
 
@@ -147,6 +154,7 @@ export class CameraFeedEngine {
     this.#listWebcams = options.listWebcams ?? ((signal) => listHostWebcams(undefined, { signal }));
     this.#clock = options.clock ?? SYSTEM_ENGINE_CLOCK;
     this.#readMode = options.readMode ?? (async () => "environment");
+    this.#readAvdDir = options.readAvdDir;
     this.#isVersionSupported = options.isVersionSupported ?? (async () => true);
     this.#onUnimplemented = options.onUnimplemented;
     this.#removeFiles = options.removeFiles ?? removeEngineFiles;
@@ -283,6 +291,7 @@ export class CameraFeedEngine {
     >(async () => {
       options.beforeCommit?.();
       await this.#assertEnvironmentReady();
+      await this.#hydrateStoredImageIfNeeded();
       options.beforeCommit?.();
       this.#assertActive();
       if (this.#ownerId === ownerId && this.#source === "browser" && this.#pendingClaim === null) {
@@ -591,6 +600,7 @@ export class CameraFeedEngine {
     const queued = await this.#queue.serializeAcceptance(async () => {
       options.beforeCommit?.();
       await this.#assertEnvironmentReady();
+      await this.#hydrateStoredImageIfNeeded();
       options.beforeCommit?.();
 
       let sceneMode: string | null = null;
@@ -709,6 +719,7 @@ export class CameraFeedEngine {
     const queued = await this.#queue.serializeAcceptance(async () => {
       options.beforeCommit?.();
       await this.#assertEnvironmentReady();
+      await this.#hydrateStoredImageIfNeeded();
       options.beforeCommit?.();
       this.#assertActive();
       if (!this.#queue.hasSourceQueueCapacity()) {
@@ -749,6 +760,7 @@ export class CameraFeedEngine {
               },
               onSuccess: async () => {
                 const previousPath = this.#storedImagePath;
+                this.#hydratedFromDisk = true;
                 this.#storedImagePath = newPath;
                 this.#activeSceneImagePath = newPath;
                 if (previousPath && previousPath !== newPath) {
@@ -789,6 +801,7 @@ export class CameraFeedEngine {
     const queued = await this.#queue.serializeAcceptance(async () => {
       options.beforeCommit?.();
       await this.#assertEnvironmentReady();
+      await this.#hydrateStoredImageIfNeeded();
       options.beforeCommit?.();
       this.#assertActive();
       if (!this.#queue.hasSourceQueueCapacity()) {
@@ -814,6 +827,7 @@ export class CameraFeedEngine {
             }
             const previousPath = this.#storedImagePath;
             if (this.#source !== "image") {
+              this.#hydratedFromDisk = true;
               this.#storedImagePath = null;
               if (previousPath) {
                 // @ref LLP 0030#feed-engine-rules — rule 3: keep an old file until the reload that replaces it returns
@@ -910,6 +924,7 @@ export class CameraFeedEngine {
             }
 
             this.#slotWriter.clearActive();
+            this.#hydratedFromDisk = true;
             this.#storedImagePath = null;
             this.#activeSceneImagePath = null;
             if (this.#ownerId === null) {
@@ -941,9 +956,10 @@ export class CameraFeedEngine {
     return this.#storedImagePath ?? cameraPlaceholderPath(this.serial, this.#feedRoot());
   }
 
-  /** Wait for any pending prior disposal before returning the active stored or placeholder path. */
+  /** Hydrate any persisted still image from disk (for reattach) before returning the active path. */
   async resolveStoredOrPlaceholderPath(): Promise<string> {
     if (this.#queue.hasPriorDispose()) await this.#queue.waitBeforeIo();
+    await this.#hydrateStoredImageIfNeeded();
     return this.storedOrPlaceholderPath();
   }
 
@@ -951,6 +967,8 @@ export class CameraFeedEngine {
   async readStoredImage(): Promise<Buffer | null> {
     if (this.#disposed) return null;
     if (this.#queue.hasPriorDispose()) await this.#queue.waitBeforeIo();
+    if (this.#disposed) return null;
+    await this.#hydrateStoredImageIfNeeded();
     if (this.#disposed) return null;
     const path = this.storedOrPlaceholderPath();
     try {
@@ -983,6 +1001,17 @@ export class CameraFeedEngine {
   }
 
   /**
+   * Close runtime resources (owner notification, timers, queue, gRPC client)
+   * without deleting feed files on disk, so a still-running emulator keeps its
+   * active backing file and a later attach can recover the stored image.
+   * @ref LLP 0030#feed-engine-rules — rule 13: runtime close vs stopped-emulator cleanup
+   * @ref LLP 0008#disposal — preserve files for emulators left running on shutdown
+   */
+  close(): Promise<void> {
+    return this.#closeRuntime();
+  }
+
+  /**
    * Dispose this engine: notify any active owner with `shutdown`, abort any
    * in-flight RPC, close the gRPC client, reject queued source changes, wait
    * for any in-flight write/reload to settle, and delete this serial's slot and
@@ -991,9 +1020,12 @@ export class CameraFeedEngine {
    * @ref LLP 0008#disposal — shutdown notification and file cleanup
    */
   dispose(options: DisposeCameraOptions = {}): Promise<void> {
+    if (options.skipFileCleanup) {
+      const closePromise = this.#closeRuntime();
+      if (!options.waitBeforeCleanup) return closePromise;
+      return closePromise.then(() => options.waitBeforeCleanup!.catch(() => {}));
+    }
     if (this.#disposePromise) return this.#disposePromise;
-    this.#disposed = true;
-    const disposedError = new CameraEngineError("unavailable", "camera feed engine was disposed");
     let resolveDispose!: () => void;
     let rejectDispose!: (error: unknown) => void;
     const disposePromise = new Promise<void>((resolve, reject) => {
@@ -1001,6 +1033,33 @@ export class CameraFeedEngine {
       rejectDispose = reject;
     });
     this.#disposePromise = disposePromise;
+    const closePromise = this.#closeRuntime();
+    void (async () => {
+      try {
+        await closePromise;
+        if (options.waitBeforeCleanup) {
+          await options.waitBeforeCleanup.catch(() => {});
+        }
+        await this.#removeFiles(this.serial, this.#feedRoot(), options);
+        resolveDispose();
+      } catch (error) {
+        rejectDispose(error);
+      }
+    })();
+    return disposePromise;
+  }
+
+  #closeRuntime(): Promise<void> {
+    if (this.#closePromise) return this.#closePromise;
+    this.#disposed = true;
+    const disposedError = new CameraEngineError("unavailable", "camera feed engine was disposed");
+    let resolveClose!: () => void;
+    let rejectClose!: (error: unknown) => void;
+    const closePromise = new Promise<void>((resolve, reject) => {
+      resolveClose = resolve;
+      rejectClose = reject;
+    });
+    this.#closePromise = closePromise;
     void (async () => {
       try {
         try {
@@ -1029,19 +1088,57 @@ export class CameraFeedEngine {
           while (this.#pendingDiskWrites.size > 0) {
             await Promise.allSettled(Array.from(this.#pendingDiskWrites));
           }
-          if (options.waitBeforeCleanup) {
-            await options.waitBeforeCleanup.catch(() => {});
-          }
-          if (!options.skipFileCleanup) {
-            await this.#removeFiles(this.serial, this.#feedRoot(), options);
-          }
         }
-        resolveDispose();
+        resolveClose();
       } catch (error) {
-        rejectDispose(error);
+        rejectClose(error);
       }
     })();
-    return disposePromise;
+    return closePromise;
+  }
+
+  async #hydrateStoredImageIfNeeded(): Promise<void> {
+    if (
+      this.#hydratedFromDisk ||
+      this.#storedImagePath !== null ||
+      this.#disposed ||
+      !this.#readAvdDir
+    ) {
+      return;
+    }
+    if (this.#hydrationPromise !== null) {
+      await this.#hydrationPromise;
+      return;
+    }
+    const task = (async () => {
+      const avdDir = await this.#readAvdDir!(this.serial);
+      if (this.#disposed || this.#hydratedFromDisk || this.#storedImagePath !== null) return;
+      if (!avdDir) {
+        // Transient null AVD dir: leave #hydratedFromDisk false so a later call can still recover.
+        return;
+      }
+      const found = await readStoredCameraImage(this.serial, this.#feedRoot(), avdDir);
+      if (this.#disposed || this.#hydratedFromDisk || this.#storedImagePath !== null) return;
+      this.#hydratedFromDisk = true;
+      if (!found) return;
+      this.#storedImagePath = found.path;
+      this.#activeSceneImagePath = found.path;
+      this.#imageSeq = Math.max(this.#imageSeq, found.seq);
+      if (this.#source === "placeholder" && this.#ownerId === null) {
+        this.#source = "image";
+      }
+      if (!this.#disposed) {
+        this.#emitStateChange();
+      }
+    })();
+    this.#hydrationPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.#hydrationPromise === task) {
+        this.#hydrationPromise = null;
+      }
+    }
   }
 
   async #flushRetiredImages(keepPath: string | null = null): Promise<void> {

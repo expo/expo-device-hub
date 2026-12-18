@@ -145,7 +145,7 @@ serve-emu --running-avds
 | `--running-avds`            | false                | List currently running emulator serials and AVD names                                                                                                                                                                             |
 | `--emulator`                | auto                 | Android Emulator binary path; defaults to PATH, then the Android SDK (see [Requirements](#requirements))                                                                                                                          |
 | `--emulator-port`           | auto                 | Android Emulator console port for `--avd`; must be an even port from 5554 through 5682                                                                                                                                            |
-| `--camera`                  | false                | Feed the emulator cameras from PNG files serve-emu owns, so the picture can change while the emulator runs. Requires `--avd`; see [Camera Image](#camera-image)                                                                   |
+| `--camera`                  | false                | Wire the emulator cameras (`environment` mode on emulator 36.6.11+ with automatic `imagefile:` fallback on older builds) so the picture can change while the emulator runs. Requires `--avd`; see [Camera Image](#camera-image)   |
 | `--camera-image`            | none                 | Implies `--camera` and preloads this PNG as the back camera                                                                                                                                                                       |
 
 By default, `serve-emu` attaches to the only online device. If more than one device is online, pass `-s <serial>` or select another running device later through the HTTP API/UI.
@@ -580,21 +580,28 @@ serve-emu --avd Pixel_8 --camera
 serve-emu --avd Pixel_8 --camera-image ~/fixtures/id-card.png
 ```
 
-`--camera` starts the emulator with `-camera-back` and `-camera-front` pointed
-at two PNG files under `~/.cache/serve-emu/camera/` (override the directory with
-`SERVE_EMU_CAMERA_DIR`). The emulator only reads its camera source at startup,
-so feeds cannot be added to an emulator that is already running. Asking for the
-camera against one an earlier launch already wired still succeeds: serve-emu
-reads the wiring back off the emulator instead of refusing, so a restart keeps
-working. Use `--restart-avd` for an emulator that is running unwired.
+`--camera` prepares camera feeds under `~/.cache/serve-emu/camera/` (override the
+directory with `SERVE_EMU_CAMERA_DIR`). On Android Emulator 36.6.11+, serve-emu
+writes `<avd dir>/environment.ini` and launches with `-camera-back environment`
+and `-camera-front environment`, sharing one scene across both cameras and
+reloading it live over emulator gRPC (`VirtualSceneService/reloadEnvironment`) so
+open camera apps update without reopening. On older emulators (or when pre-boot
+AVD directory prep is unavailable), serve-emu automatically falls back to
+`-camera-back imagefile:<path>` and `-camera-front imagefile:<path>`. The
+emulator only reads its camera mode at startup, so camera wiring cannot be added
+to an emulator that is already running unwired. Asking for the camera against one
+an earlier launch already wired still succeeds: serve-emu detects the running
+emulator's mode (`environment` or `imagefile`) instead of refusing, so a restart
+keeps working. Use `--restart-avd` for an emulator that is running unwired.
 
 The embeddable middleware (`createRouter`, the package's default export) serves
 the same routes, scoped per `?device=<serial>`. A host that launches the
-emulator itself calls `seedCameraFeeds(serial)` first and adds
-`cameraLaunchArgs(serial)` to its emulator command. Nothing else: serve-emu
-reads the wiring back off the emulator, so no host has to declare it.
+emulator itself prepares `environment` mode (or calls `seedCameraFeeds(serial)`
+and adds `cameraLaunchArgs(serial)` for `imagefile:` fallback). Serve-emu reads
+the running emulator's mode back from `hardware-qemu.ini` and `environment.ini`
+and invalidates cached per-instance state if the emulator restarts externally.
 
-Once wired, changing the picture is a plain file write, so no restart is needed:
+Once wired, changing the picture requires no emulator restart:
 
 ```sh
 curl "$BASE/api/camera"
@@ -605,36 +612,40 @@ curl -X DELETE "$BASE/api/camera/image?facing=front"
 ```
 
 `GET /api/camera` reports, per facing, the feed path and the current image's
-size, byte count, and sha256. `GET /api/camera/image?facing=` returns the
-current PNG for one facing. `wiredAtLaunch` is read from the running emulator's
-`hardware-qemu.ini`, the effective hardware config it writes at launch, so it is
-true for any launch route (serve-emu's own, or a host's own emulator command)
-and survives a serve-emu restart. When it is false the response still lists the
-`launchArgs` that would attach the feeds. `DELETE` restores a generated
-checkerboard test card that means "no image set".
+size, byte count, and sha256 (in `environment` mode both facings report the same
+shared scene). `GET /api/camera/image?facing=` returns the current PNG for one
+facing. `wiredAtLaunch` is read from the running emulator's `hardware-qemu.ini`
+(and `<avd dir>/environment.ini` in `environment` mode), so it works for any
+launch route and survives a serve-emu restart. When it is false the response
+still lists the `launchArgs` that would attach the feeds. `DELETE` restores a
+generated checkerboard test card that means "no image set".
 
 Three constraints come from the emulator, not from serve-emu:
 
-- **PNG only.** The emulator's `imagefile` camera loads PNG and nothing else; a
-  JPEG body is rejected with `400`. Convert first with `sips -s format png
-in.jpg --out out.png` or `magick in.jpg out.png`.
-- **The guest re-reads the file when it opens the camera device.** An app
-  already showing a preview keeps the old picture. Reopen the camera screen, or
-  restart the app with `POST /api/apps/force-stop` and `POST /api/apps/launch`.
+- **PNG only.** `POST /api/camera/image` accepts PNG and nothing else; a JPEG
+  body is rejected with `400`. Convert first with `sips -s format png in.jpg
+--out out.png` or `magick in.jpg out.png`.
+- **Live updates require `environment` mode (emulator 36.6.11+).** In
+  `environment` mode, uploading or clearing an image reloads the active camera
+  scene immediately even while an app keeps the camera open. In the legacy
+  `imagefile:` fallback mode, the guest re-reads the file only when it opens the
+  camera device, so reopen the camera screen or restart the app with
+  `POST /api/apps/force-stop` and `POST /api/apps/launch`.
 - **4:3 landscape is the sensor's shape.** The emulator scales a source to fill
   a 4:3 frame and crops the overflow, then the app crops that again for its own
   preview aspect, exactly as it would crop a real sensor. A 4:3 image reaches
   the guest uncropped.
 
 An absent or unparsable feed file makes the emulator render a solid magenta
-frame, so serve-emu keeps a valid PNG at both paths from the moment it wires
-them.
+frame, so serve-emu keeps a valid PNG at its active feed paths from launch.
 
-Feed files outlive the process. They stay in `~/.cache/serve-emu/camera/`, named
-by emulator serial, holding whatever image was posted last, so delete them by
-hand if a fixture is sensitive. A launch always rewrites both feeds rather than
-adopting what it finds, because serials are recycled and the file left behind
-belongs to an unrelated earlier run.
+When serve-emu detaches or stops without stopping an attached emulator, it closes
+runtime camera resources (gRPC client, reload queue, and cached state) while
+leaving the running emulator's active feed files on disk so the saved scene
+survives reattach. Explicitly stopping an emulator (`POST /api/avds/stop`,
+`router.disposeCamera(serial)`) or launching a fresh emulator on that serial
+deletes the serial's feed files so recycled serials start clean. Delete files
+under `~/.cache/serve-emu/camera/` by hand if a fixture is sensitive.
 
 ### Microphone
 
