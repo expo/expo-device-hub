@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import {
@@ -113,13 +113,39 @@ type Props = {
   active?: boolean;
   token?: string;
   startSession?: (options: BrowserMicrophoneSessionOptions) => FakeSession;
+  onChildMount?: (mic: ReturnType<typeof useAndroidMicrophone>) => void;
+  onChildDeviceEffect?: (mic: ReturnType<typeof useAndroidMicrophone>, device: string) => void;
 };
+
+function ChildEffectRunner({
+  mic,
+  device,
+  onChildMount,
+  onChildDeviceEffect,
+}: {
+  mic: ReturnType<typeof useAndroidMicrophone>;
+  device: string;
+  onChildMount?: (mic: ReturnType<typeof useAndroidMicrophone>) => void;
+  onChildDeviceEffect?: (mic: ReturnType<typeof useAndroidMicrophone>, device: string) => void;
+}) {
+  const latest = useRef({ mic, onChildMount, onChildDeviceEffect });
+  latest.current = { mic, onChildMount, onChildDeviceEffect };
+  useEffect(() => {
+    latest.current.onChildMount?.(latest.current.mic);
+  }, []);
+  useEffect(() => {
+    latest.current.onChildDeviceEffect?.(latest.current.mic, device);
+  }, [device]);
+  return null;
+}
 
 function Harness({
   device = "emulator-5554",
   active = true,
   token = "secret",
   startSession: customStartSession = startSession,
+  onChildMount,
+  onChildDeviceEffect,
 }: Props) {
   const scope = `${BASE}|${device}`;
   const scopeRef = useRef(scope);
@@ -135,6 +161,16 @@ function Harness({
     token,
     startSession: customStartSession,
   });
+  if (onChildMount || onChildDeviceEffect) {
+    return (
+      <ChildEffectRunner
+        mic={client}
+        device={device}
+        onChildMount={onChildMount}
+        onChildDeviceEffect={onChildDeviceEffect}
+      />
+    );
+  }
   return null;
 }
 
@@ -840,4 +876,110 @@ test("keeps a backend busy error when followed by mic-stopped('stopped')", async
   });
   expect(client.browserMicrophoneState).toBe("idle");
   expect(client.microphoneError).toBe(busyError);
+});
+
+test("saved callbacks stay invalid after switching A → B → A with the same token", async () => {
+  await mount({ device: "emulator-5554", token: "secret" });
+  const savedStartA = client.startBrowserMicrophone;
+  const savedStopA = client.stopBrowserMicrophone;
+  const savedClearA = client.clearMicrophoneAudio;
+  const savedSetAudioA = client.setMicrophoneAudio;
+
+  await update({ device: "emulator-5556", token: "secret" });
+  await update({ device: "emulator-5554", token: "secret" });
+
+  // Stale start and write callbacks from the first A connection must do nothing.
+  await act(async () => {
+    savedStartA();
+    savedClearA();
+    savedSetAudioA(new Blob(["wav"]), { label: "stale.wav" });
+  });
+  expect(sessions).toHaveLength(0);
+  expect(writes()).toHaveLength(0);
+  expect(client.browserMicrophoneState).toBe("idle");
+
+  // Start a new capture on the returned A connection; stale stop from first A must not stop it.
+  await act(async () => client.startBrowserMicrophone());
+  expect(sessions).toHaveLength(1);
+  expect(client.browserMicrophoneState).toBe("requesting");
+
+  await act(async () => savedStopA());
+  expect(sessions[0]!.stops).toBe(0);
+  expect(client.browserMicrophoneState).toBe("requesting");
+
+  // Current stop callback still stops the active capture.
+  await act(async () => client.stopBrowserMicrophone());
+  expect(sessions[0]!.stops).toBe(1);
+  expect(client.browserMicrophoneState).toBe("idle");
+});
+
+test("preserves startBrowserMicrophone called from a child's mount effect", async () => {
+  await mount({
+    onChildMount: (mic) => {
+      mic.startBrowserMicrophone();
+    },
+  });
+
+  expect(sessions).toHaveLength(1);
+  expect(client.browserMicrophoneState).toBe("requesting");
+
+  // A duplicate start is ignored while the mount-started request is active.
+  await act(async () => client.startBrowserMicrophone());
+  expect(sessions).toHaveLength(1);
+
+  // Lifecycle callbacks on the mount-started session still apply normally.
+  await act(async () => sessions[0]!.options.onStreaming?.());
+  expect(client.browserMicrophoneState).toBe("streaming");
+
+  await act(async () => client.stopBrowserMicrophone());
+  expect(sessions[0]!.stops).toBe(1);
+  expect(client.browserMicrophoneState).toBe("idle");
+});
+
+test("preserves setMicrophoneAudio called from a child's mount effect", async () => {
+  const upload = deferred<Response>();
+  respond = (call) => (call.method === "POST" ? upload.promise : ok(SILENCE));
+
+  await mount({
+    onChildMount: (mic) => {
+      mic.setMicrophoneAudio(new Blob(["RIFF"], { type: "audio/wav" }), { label: "mount.wav" });
+    },
+  });
+
+  expect(writes()).toHaveLength(1);
+  expect(client.microphonePending).toBe(true);
+  expect(client.microphone?.source).not.toEqual(CLIP);
+
+  await act(async () => upload.resolve(ok(CLIP)));
+  expect(client.microphonePending).toBe(false);
+  expect(client.microphone?.source).toEqual(CLIP);
+  expect(client.microphoneError).toBeNull();
+});
+
+test("preserves startBrowserMicrophone called from a child's effect on a device switch", async () => {
+  await mount({
+    device: "emulator-5554",
+    onChildDeviceEffect: (mic, device) => {
+      if (device === "emulator-5556") {
+        mic.startBrowserMicrophone();
+      }
+    },
+  });
+  await act(async () => client.startBrowserMicrophone());
+  expect(sessions).toHaveLength(1);
+  expect(sessions[0]!.options.device).toBe("emulator-5554");
+
+  await update({
+    device: "emulator-5556",
+    onChildDeviceEffect: (mic, device) => {
+      if (device === "emulator-5556") {
+        mic.startBrowserMicrophone();
+      }
+    },
+  });
+
+  expect(sessions[0]!.stops).toBe(1);
+  expect(sessions).toHaveLength(2);
+  expect(sessions[1]!.options.device).toBe("emulator-5556");
+  expect(client.browserMicrophoneState).toBe("requesting");
 });
