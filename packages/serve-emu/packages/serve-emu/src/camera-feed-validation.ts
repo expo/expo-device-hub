@@ -116,7 +116,7 @@ const WEBCAM_LIST_LEGACY_PATTERN = /Camera '([^']+)' is connected to device '([^
 export const SYSTEM_ENGINE_CLOCK: CameraEngineClock = {
   now: () => performance.now(),
   setTimeout: (callback, delayMs) => {
-    const timer = setTimeout(callback, delayMs);
+    const timer = setTimeout(callback, Math.max(0, Math.ceil(delayMs)));
     timer.unref?.();
     return timer;
   },
