@@ -584,8 +584,22 @@ function retainResidentEnrollment(udid: string): boolean {
   return false;
 }
 
+// @ref LLP 0011#failure-and-teardown — withdraw the config first, so a failed launchctl cleanup leaves the loader nothing to load
+function withdrawCapabilityConfig(udid: string): void {
+  try {
+    if (existsSync(capabilityConfigPath(udid))) commitCapabilityConfig(udid, "");
+  } catch (error) {
+    // The launchctl cleanup still runs: it removes the loader whether or not the config is empty.
+    console.error(
+      `Could not empty the capability config of ${udid} before removing the loader ` +
+        `(${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+}
+
 export function removeCapabilityLoaderSync(udid: string): void {
   if (retainResidentEnrollment(udid)) return;
+  withdrawCapabilityConfig(udid);
   try {
     simctlSync(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);
     const current = simctlSync(["spawn", udid, "launchctl", "getenv", INSERT], 15_000);
@@ -668,6 +682,7 @@ export async function removeCapabilityLoader(
   { requireConfigUnset = false }: { requireConfigUnset?: boolean } = {},
 ): Promise<void> {
   if (retainResidentEnrollment(udid)) return;
+  withdrawCapabilityConfig(udid);
   let configUnsetError: unknown;
   try {
     await simctl(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);

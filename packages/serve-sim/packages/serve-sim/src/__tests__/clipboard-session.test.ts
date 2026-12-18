@@ -255,12 +255,20 @@ describe("clipboard session", () => {
     const blocked = new Promise<void>((resolve) => {
       proceed = resolve;
     });
+    let started!: () => void;
+    const preparing = new Promise<void>((resolve) => {
+      started = resolve;
+    });
     prepare.mockImplementationOnce(async () => {
+      started();
       await blocked;
       return { dylib: READER };
     });
     const clipboard = createClipboardSession();
     const initialized = clipboard.initialize(UDID);
+    // The setup is past its device check and prepares the reader. A setup that has not started
+    // when dispose() begins stops instead.
+    await preparing;
     let disposed = false;
     const disposal = clipboard.dispose().then(() => {
       disposed = true;
@@ -364,6 +372,35 @@ describe("clipboard in the preview middleware", () => {
       forgetState();
     }
     expect(readLaunchState(UDID)).toBeNull();
+  });
+
+  // The serve-sim CLI releases its whole session right after. A withdrawal of the reader first
+  // would hold the device lock for three more launchctl commands on a simulator that can be slow.
+  test("a disposal that leaves the release to the session runs no simctl command", async () => {
+    const forgetState = recordState(UDID, process.pid, 3200);
+    const calls = () => readFileSync(process.env.TEST_CLIPBOARD_CALLS!, "utf8");
+    const middleware = simMiddleware({ device: UDID });
+    try {
+      expect((await middleware(apiRequest()))?.status).toBe(200);
+      for (let attempt = 0; attempt < 200 && !isCapabilityEnabled(UDID, "clipboard"); attempt++)
+        await Bun.sleep(10);
+      const armed = readLaunchState(UDID);
+      expect(armed?.capabilities.clipboard?.ownerPids).toEqual([process.pid]);
+      const callsBefore = calls();
+      await middleware.dispose({ releaseClipboard: false });
+      expect(calls().slice(callsBefore.length)).toBe("");
+      expect(readLaunchState(UDID)).toEqual(armed);
+      // The session release takes the reader and the loader in one step.
+      releaseSessionSync(UDID, process.pid, () => {});
+      expect(readLaunchState(UDID)).toBeNull();
+      expect(calls().slice(callsBefore.length).trim().split("\n")).toEqual([
+        `simctl spawn ${UDID} launchctl unsetenv SERVE_SIM_CAPABILITIES_CONFIG`,
+        `simctl spawn ${UDID} launchctl getenv DYLD_INSERT_LIBRARIES`,
+        `simctl spawn ${UDID} launchctl unsetenv DYLD_INSERT_LIBRARIES`,
+      ]);
+    } finally {
+      forgetState();
+    }
   });
 
   test("an unmanaged middleware neither sets up nor removes the session's reader", async () => {
