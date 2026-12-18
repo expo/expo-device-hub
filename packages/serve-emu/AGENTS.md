@@ -10,11 +10,11 @@
 - HTTP, WebSocket, health, and REST APIs: `packages/serve-emu/src/server.ts`.
 - scrcpy process, adb forward tunnel, socket setup, and frame parsing: `packages/serve-emu/src/scrcpy.ts`.
 - scrcpy control socket message encoding for taps, swipes, keys, text, and video reset: `packages/serve-emu/src/input.ts`.
-- Android emulator discovery and launch helpers: `packages/serve-emu/src/emulator.ts`.
+- Android emulator discovery, AVD directory resolution, gRPC control, and launch helpers: `packages/serve-emu/src/emulator.ts`, `packages/serve-emu/src/avd-directory.ts`, and `packages/serve-emu/src/emulator-grpc.ts`.
 - ADB helpers: `packages/serve-emu/src/adb.ts`.
 - App install/launch/clear/grant/import helpers: `packages/serve-emu/src/app-management.ts`.
 - Location and route playback: `packages/serve-emu/src/location.ts` and `packages/serve-emu/src/route-playback.ts`.
-- Still-image camera passthrough for the emulator: `packages/serve-emu/src/camera.ts`.
+- Camera injection, feed engine, reload queue, and per-serial registry: `packages/serve-emu/src/camera.ts`, `packages/serve-emu/src/camera-feed-engine.ts`, `packages/serve-emu/src/camera-engine-registry.ts`, `packages/serve-emu/src/camera-reload-queue.ts`, `packages/serve-emu/src/camera-feed-files.ts`, and `packages/serve-emu/src/camera-feed-validation.ts`.
 - Microphone injection into the emulator: `packages/serve-emu/src/microphone.ts` (HTTP), `src/mic-injector.ts` (the `injectAudio` call and its rules, LLP 0026), `src/mic-recording.ts` (recording detection), `src/mic-audio.ts` (decoding), `src/mic-jitter-buffer.ts` (the bounded, resampling queue for live PCM), and `src/mic-ws.ts` (the `/ws/microphone` live PCM socket and its wire format).
 - Session recording/replay: `packages/serve-emu/src/session-recorder.ts`.
 - React UI: `packages/serve-emu/src/ui`.
@@ -49,13 +49,20 @@ scrcpy setup lazily on first start.
 - Default device selection should remain the only booted device. If multiple devices are connected, require or pass `-s <serial>`.
 - Do not shell out to `adb shell input` for input events. Write directly to scrcpy's control socket via `src/input.ts`; this keeps latency low enough for agent workflows.
 - Location control is emulator-only and uses Android Emulator `geo fix`.
-- Camera image passthrough is emulator-only. The [Camera Image](README.md#camera-image)
-  section is the source of truth for the mechanism and its constraints. In code, wire feeds
-  through `startEmulator({ camera: true })`, and keep a valid PNG at every wired feed path.
-  `wiredAtLaunch` is derived by reading the running emulator's `hardware-qemu.ini`, never
-  tracked in memory. `handleCameraRequest` in `src/camera.ts` is the single camera HTTP
-  handler; both the standalone server and the middleware router mount it rather than
-  routing camera requests themselves.
+- Camera passthrough is emulator-only. The [Camera Image](README.md#camera-image)
+  section and [LLP 0030](../../llp/0030-serve-emu-live-camera.decision.md) document the
+  mechanism and its constraints. In code, wire feeds through `startEmulator({ camera: true })`:
+  on Android Emulator 36.6.11+, serve-emu writes `<avd dir>/environment.ini` and launches in
+  `environment` mode (updating the shared camera scene via gRPC
+  `VirtualSceneService/reloadEnvironment` through `CameraFeedEngine` and
+  `CameraEngineRegistry`); on older emulators or emulators already launched with
+  `-camera-* imagefile:...`, it uses the per-facing `imagefile:` fallback. Camera mode and
+  AVD directory are read from the running emulator's `hardware-qemu.ini` / `environment.ini`
+  and cached per emulator instance in `CameraEngineRegistry`, which invalidates cached state
+  on explicit disposal or external emulator restarts (`pid_<PID>.ini` / `boot_id`).
+  `handleCameraRequest` in `src/camera.ts` is the single camera HTTP handler; both the
+  standalone server and the middleware router mount it rather than routing camera requests
+  themselves.
 - WebCodecs support matters for the bundled UI, so test streaming changes in a browser that supports it.
 
 ## scrcpy Protocol Notes

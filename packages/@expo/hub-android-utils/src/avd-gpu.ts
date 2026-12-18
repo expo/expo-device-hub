@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
+import { resolveAvdDirectory } from "./avd-directory";
 import { defaultEmulatorGpu } from "./host-gpu";
 import { parseConfigIni } from "./parse-config-ini";
 
@@ -10,33 +11,18 @@ import { parseConfigIni } from "./parse-config-ini";
  * no avdmanager/Java subprocess on this boot path.
  */
 async function avdConfig(name: string, env: NodeJS.ProcessEnv, home: string) {
-  if (!name || name === "." || name === ".." || /[/\\]/.test(name)) return null;
-  const userHome = env.ANDROID_USER_HOME || join(env.ANDROID_SDK_HOME || home, ".android");
-  const emulatorHome = env.ANDROID_EMULATOR_HOME || userHome;
-  const roots = new Set([
-    ...(env.ANDROID_AVD_HOME ? [env.ANDROID_AVD_HOME] : []),
-    join(emulatorHome, "avd"),
-    join(userHome, "avd"),
-    join(home, ".android", "avd"),
-  ]);
-  for (const root of roots) {
-    let registry: string;
-    try {
-      registry = await readFile(join(root, `${name}.ini`), "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      return null;
-    }
-    const path = parseConfigIni(registry).path;
-    // Let the emulator resolve relative-only or malformed entries itself.
-    if (!path || !isAbsolute(path)) return null;
-    try {
-      return parseConfigIni(await readFile(join(path, "config.ini"), "utf8"));
-    } catch {
-      return null;
-    }
+  // Let the emulator resolve relative-only or malformed entries itself.
+  const avdDir = await resolveAvdDirectory(name, {
+    env,
+    homeDir: home,
+    allowRelativePath: false,
+  });
+  if (!avdDir) return null;
+  try {
+    return parseConfigIni(await readFile(join(avdDir, "config.ini"), "utf8"));
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /** null means omit -gpu and preserve the AVD, including a saved Auto value. */
