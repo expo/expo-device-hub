@@ -7,6 +7,8 @@ import {
   EmulatorGrpcClient,
   encodeAudioFormat,
   encodeAudioPacket,
+  findEmulatorBootIdentity,
+  findEmulatorInstanceId,
   GrpcMessageParser,
   MAX_AUDIO_PACKET_BYTES,
 } from "../src/emulator-grpc.ts";
@@ -278,5 +280,90 @@ describe("EmulatorGrpcClient.injectAudio", () => {
     } finally {
       await server.close();
     }
+  });
+
+  test("keeps an accepted injectAudio stream alive past the GOAWAY(NO_ERROR) drain deadline while rejecting new calls", async () => {
+    let firstPacketSeen!: () => void;
+    const firstPacketPromise = new Promise<void>((resolve) => {
+      firstPacketSeen = resolve;
+    });
+    let acceptedStreamId = 0;
+    const server = http2.createServer();
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      acceptedStreamId = stream.id ?? 1;
+      const parser = new GrpcMessageParser(1024 * 1024, () => {
+        firstPacketSeen();
+      });
+      stream.on("data", (chunk: Buffer) => parser.push(chunk));
+      stream.on("end", () => {
+        if (stream.closed || stream.destroyed) return;
+        stream.respond(
+          { ":status": 200, "content-type": "application/grpc" },
+          { waitForTrailers: true },
+        );
+        stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+        stream.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing test port");
+    const sessionErrors: string[] = [];
+    let clientSession!: http2.ClientHttp2Session;
+    const client = new EmulatorGrpcClient(
+      { port: address.port, token: "t", avdName: null },
+      {
+        goawayDrainTimeoutMs: 30,
+        connect: (authority, options) => {
+          clientSession = http2.connect(authority, options);
+          return clientSession;
+        },
+      },
+    );
+    client.onSessionError((error) => sessionErrors.push(error.message));
+    try {
+      const call = client.injectAudio(REALTIME_44K);
+      await call.write(Buffer.from([1, 2]));
+      await firstPacketPromise;
+
+      // Simulate RFC 9113 GOAWAY(NO_ERROR) keeping the connection open for the accepted stream.
+      clientSession.emit("goaway", http2.constants.NGHTTP2_NO_ERROR, acceptedStreamId);
+      expect(() => client.injectAudio(REALTIME_44K)).toThrow(/GOAWAY/);
+
+      // Wait well past goawayDrainTimeoutMs (30ms): accepted injectAudio must NOT be cancelled.
+      await new Promise((r) => setTimeout(r, 80));
+      expect(sessionErrors).toEqual([]);
+
+      // Accepted injectAudio still writes and finishes cleanly, then the drained session closes.
+      await call.write(Buffer.from([3, 4]));
+      await expect(call.end()).resolves.toBeUndefined();
+      expect(sessionErrors).toHaveLength(1);
+      expect(sessionErrors[0]).toMatch(/GOAWAY/);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  test("findEmulatorBootIdentity matches findEmulatorInstanceId and stays stable across grpc activation", () => {
+    let mtime = 1000;
+    let ini = "port.serial=5554\navd.dir=/avds/Pixel_9.avd\n";
+    const deps = {
+      discoveryDirs: () => ["/tmp/avd"],
+      readDirectory: () => ["pid_4321.ini"],
+      processIsAlive: () => true,
+      readText: () => ini,
+      modifiedMs: () => mtime,
+    };
+    const before = findEmulatorBootIdentity("emulator-5554", deps);
+    expect(before).toBe(findEmulatorInstanceId("emulator-5554", deps));
+    expect(before).toBe("pid:4321:/avds/Pixel_9.avd");
+
+    // Activating gRPC rewrites the ini with a new mtime and grpc.port; identity must stay stable.
+    mtime = 2000;
+    ini = "port.serial=5554\navd.dir=/avds/Pixel_9.avd\ngrpc.port=8554\ngrpc.token=tok\n";
+    expect(findEmulatorBootIdentity("emulator-5554", deps)).toBe(before);
   });
 });
