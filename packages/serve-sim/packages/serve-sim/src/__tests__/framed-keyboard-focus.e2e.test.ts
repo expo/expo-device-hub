@@ -136,7 +136,8 @@ describeWithSim(`desktop keyboard focus (sim ${udid ?? "<skipped>"})`, () => {
   async function waitForStream(sessionId?: string): Promise<{ x: number; y: number }> {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      const point = await elementCenter(STREAM_LAYER, sessionId, 0.75);
+      // Click the fixture background below the text field and above the software keyboard.
+      const point = await elementCenter(STREAM_LAYER, sessionId, 0.35);
       if (
         point &&
         (await cdp.evaluate<boolean>(
@@ -283,6 +284,9 @@ describeWithSim(`desktop keyboard focus (sim ${udid ?? "<skipped>"})`, () => {
       simctl("uninstall", udid!, APP);
     } catch {}
     simctl("install", udid!, FIXTURE);
+    // The framed paste test exercises Chrome's permission flow. An iOS paste
+    // prompt would block delivery to the fixture after Chrome grants access.
+    simctl("privacy", udid!, "grant", "pasteboard", APP);
     fixtureLog?.invalidate(APP);
 
     const port = await freePortAsync();
@@ -493,9 +497,12 @@ describeWithSim(`desktop keyboard focus (sim ${udid ?? "<skipped>"})`, () => {
   test("one click on the stream takes the keyboard back from a toolbar button", async () => {
     await load(simUrl);
     const start = await launchTextField();
-    await clickOnce(await waitForElement(TOOLS_BUTTON));
+    await waitForElement(TOOLS_BUTTON);
+    // Give the button focus without toggling the panel and moving the stream.
+    await cdp.evaluate(`(${TOOLS_BUTTON}).focus({ preventScroll: true })`);
     expect(await cdp.evaluate<boolean>(`document.activeElement === ${TOOLS_BUTTON}`)).toBe(true);
     await clickOnce(await waitForStream());
+    expect(await cdp.evaluate<boolean>(`document.activeElement === ${TOOLS_BUTTON}`)).toBe(false);
     await typeKeys("zq");
     await waitFor(() => lastText(start), "zq");
   }, 90_000);
