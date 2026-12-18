@@ -513,7 +513,7 @@ describe("camera.enable and camera.disable over exec-ws", () => {
         return name === "Booted" ? literal.udid : running.udid;
       },
     );
-    const dispatched: Array<{ action: string; params: unknown }> = [];
+    const dispatched: Array<{ action: unknown; params: unknown }> = [];
     const hostActions = await import("../host-actions");
     const runSpy = spyOn(hostActions, "runHostActionAsync").mockImplementation(async (msg) => {
       dispatched.push({ action: msg.action, params: msg.params });
@@ -544,7 +544,7 @@ describe("camera.enable and camera.disable over exec-ws", () => {
         ),
         false,
       );
-      await pollUntil(() => dispatched.length === 1);
+      await pollUntil(() => dispatched.length === 1, 2000);
       expect(dispatched).toEqual([{ action: "camera.disable", params: { udid: literal.udid } }]);
     } finally {
       resolveSpy.mockRestore();
@@ -591,7 +591,9 @@ describe("camera.enable and camera.disable over exec-ws", () => {
     );
 
     const middleware = simMiddleware({ basePath: "/", proxyHelpers: true });
-    const response = await middleware(new Request(`http://localhost/helper/${lower}/camera/status`));
+    const response = await middleware(
+      new Request(`http://localhost/helper/${lower}/camera/status`),
+    );
     expect(response?.status).toBe(200);
     const body = (await response!.json()) as Record<string, unknown>;
     expect(body).toEqual({

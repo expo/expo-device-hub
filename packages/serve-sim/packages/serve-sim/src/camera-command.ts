@@ -19,6 +19,13 @@ import {
   type ResolvedSource,
 } from "./capabilities/camera";
 
+function formatCameraSourceError(source: string, message: string): string {
+  if (source === "webcam" && /no matching camera/i.test(message)) {
+    return `${message} (webcam requires a physical camera attached to the host machine and is unavailable on headless hosted VMs; use file or placeholder instead)`;
+  }
+  return message;
+}
+
 export async function camera(args: string[], globalQuiet = false) {
   let deviceArg: string | undefined;
   let filePath: string | undefined;
@@ -154,7 +161,13 @@ Examples:
       console.error("No booted simulator.");
       process.exit(1);
     }
-    const kept = await stopCapabilityFeed(udid, cameraCapability);
+    let kept: boolean;
+    try {
+      kept = await stopCapabilityFeed(udid, cameraCapability);
+    } catch (e: any) {
+      console.error(e?.message ?? String(e));
+      process.exit(1);
+    }
     if (quiet) console.log(JSON.stringify({ udid, stopped: true, enabled: false, present: kept }));
     else if (kept) console.log(`Camera feed stopped on ${udid}; apps see an interrupted camera`);
     else console.log(`Camera disabled on ${udid}`);
@@ -254,19 +267,19 @@ Examples:
       );
       process.exit(1);
     }
+    let reply: Awaited<ReturnType<typeof sendHelperCommand>>;
     try {
-      const reply = await sendHelperCommand(udid, { action: "switch", source: wanted, arg });
-      if (!reply.ok) {
-        console.error(`switch failed: ${reply.error ?? "?"}`);
-        process.exit(1);
-      }
-      if (quiet) console.log(JSON.stringify({ udid, ...reply }));
-      else
-        console.log(`📷 Switched ${udid} → ${reply.source}${reply.arg ? ` (${reply.arg})` : ""}`);
+      reply = await sendHelperCommand(udid, { action: "switch", source: wanted, arg });
     } catch (e: any) {
       console.error(`switch failed: ${e?.message ?? e}`);
       process.exit(1);
     }
+    if (!reply.ok) {
+      console.error(`switch failed: ${formatCameraSourceError(wanted, reply.error ?? "?")}`);
+      process.exit(1);
+    }
+    if (quiet) console.log(JSON.stringify({ udid, ...reply }));
+    else console.log(`📷 Switched ${udid} → ${reply.source}${reply.arg ? ` (${reply.arg})` : ""}`);
     return;
   }
 
@@ -368,7 +381,7 @@ Examples:
       enabled: true,
     });
   } catch (e: any) {
-    console.error(e?.message ?? String(e));
+    console.error(formatCameraSourceError(source.kind, e?.message ?? String(e)));
     process.exit(1);
   }
   const shmName = shmNameForUdid(udid);

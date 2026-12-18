@@ -52,7 +52,7 @@ import {
   ownsCameraFrameStream,
   writeCameraFrame,
 } from "./capabilities/camera/frames";
-import { readCameraStatus } from "./capabilities/camera/helper";
+import { readCameraStatusForPreview } from "./capabilities/camera/preview";
 import {
   applyMicActionResult,
   closeMicAudioStream,
@@ -759,7 +759,7 @@ function serveHelperInProcess(
     }
   }
   if (endpoint === "/camera/status") {
-    void handleHelperStatus(req, res, device, readCameraStatus);
+    void handleHelperStatus(req, res, device, readCameraStatusForPreview);
     return true;
   }
   if (endpoint === "/mic/status") {

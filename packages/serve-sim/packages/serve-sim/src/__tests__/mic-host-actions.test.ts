@@ -58,10 +58,10 @@ describe("mic action catalog", () => {
 
   test("lists enable, switch, play, status, and disable with descriptions", () => {
     expect(catalog["mic.enable"]?.description).toBe(
-      "Enable the simulated microphone feed for the device.",
+      "Enable the simulated microphone feed for the device (silence, file, or stream over a persistent /exec-ws connection).",
     );
     expect(catalog["mic.switch"]?.description).toBe(
-      "Change the simulated microphone feed for the device.",
+      "Change the simulated microphone feed for the device (silence, file, or stream over a persistent /exec-ws connection).",
     );
     expect(catalog["mic.play"]).toMatchObject({
       description: "Start or replay the loaded simulator microphone audio file from the beginning.",

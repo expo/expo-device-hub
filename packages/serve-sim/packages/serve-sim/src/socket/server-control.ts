@@ -91,7 +91,13 @@ function binaryDevice(data: Buffer): string | null {
   return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(udid) ? udid.toUpperCase() : null;
 }
 
-const QUEUED_CAMERA_ACTIONS = new Set(["camera.inject", "camera.switch", "camera.stopWebcam"]);
+const QUEUED_CAMERA_ACTIONS = new Set([
+  "camera.enable",
+  "camera.inject",
+  "camera.switch",
+  "camera.disable",
+  "camera.stopWebcam",
+]);
 const QUEUED_MIC_ACTIONS = new Set(["mic.enable", "mic.switch", "mic.play", "mic.disable"]);
 
 /**
@@ -110,13 +116,13 @@ async function resolveStreamTarget(
   }
   const device = await import("../device");
   try {
-    // Disabling a mic stops a host helper and cleans up launch state even after the simulator
-    // shuts down, so it resolves by name without requiring a booted simulator. A shut-down
-    // simulator can have the name "Booted": without the literal-name option, that name gives the
-    // one running simulator, and the disable stops the mic of the wrong device.
+    // Disabling a camera or mic stops a host helper and cleans up launch state even after the
+    // simulator shuts down, so it resolves by name without requiring a booted simulator. A
+    // shut-down simulator can have the name "Booted": without the literal-name option, that name
+    // gives the one running simulator, and the disable stops the wrong device.
     // @ref LLP 0026#ios-browser-microphone-transport — rule 7: `mic.disable` takes "Booted" as a device name first
     const udid =
-      action === "mic.disable"
+      action === "mic.disable" || action === "camera.disable"
         ? await device.resolveDeviceAsync(params.udid, { preferLiteralBootedName: true })
         : await device.resolveBootedDeviceAsync(params.udid);
     // A mic action that named the UDID in another case keeps the client's spelling: its reply
@@ -544,8 +550,12 @@ function wireExecSocket(
             params?.source === "stream" &&
             typeof params.udid === "string"
           ) {
-            if (action === "camera.inject" || action === "camera.switch") {
-              stoppedCameras.delete(params.udid);
+            if (
+              action === "camera.enable" ||
+              action === "camera.inject" ||
+              action === "camera.switch"
+            ) {
+              stoppedCameras.delete(params.udid.toUpperCase());
             } else if (action === "mic.enable" || action === "mic.switch") {
               stoppedMics.delete(params.udid.toUpperCase());
             }
@@ -648,17 +658,18 @@ export function createExecWebSocketHandler(opts: ExecChannelOptions) {
     const { action, params } = msg;
     const udid = params && typeof params === "object" && "udid" in params ? params.udid : null;
     if (typeof udid === "string") {
-      if (
-        action === "camera.inject" ||
-        action === "camera.switch" ||
-        action === "camera.stopWebcam"
-      ) {
+      if (typeof action === "string" && QUEUED_CAMERA_ACTIONS.has(action)) {
         return serializeDeviceAction(cameraActions, udid.toUpperCase(), () => {
           // A closed socket cannot send frames. If its stream selection ran, the helper would refuse
           // the frames of the socket that holds the feed. Checked here, when the action reaches the
           // front of the queue. A queued stop still runs.
           const source = (params as { source?: unknown }).source;
-          if (action !== "camera.stopWebcam" && source === "stream" && isCancelled?.()) {
+          if (
+            action !== "camera.stopWebcam" &&
+            action !== "camera.disable" &&
+            source === "stream" &&
+            isCancelled?.()
+          ) {
             throw new InvalidHostActionError("connection closed before the camera action ran");
           }
           return runHostActionAsync(msg, binPath, streamSettings, deviceName);
