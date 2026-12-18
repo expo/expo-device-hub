@@ -151,6 +151,31 @@ describe("eventLogEventForAction", () => {
       details: { exitCode: 0, value: "off" },
     });
 
+    const enable = eventLogEventForAction(
+      "camera.enable",
+      { udid: "DEVICE-A", source: "file", target: "/Users/someone/secret.mp4", mirror: "auto" },
+      { exitCode: 0 },
+    );
+    expect(enable).toMatchObject({
+      kind: "camera",
+      action: "enable",
+      summary: "Camera enable",
+      details: { exitCode: 0, source: "file" },
+    });
+    expect(JSON.stringify(enable)).not.toContain("secret.mp4");
+
+    const disable = eventLogEventForAction("camera.disable", { udid: "DEVICE-A" }, { exitCode: 0 });
+    expect(disable).toMatchObject({
+      kind: "camera",
+      action: "disable",
+      summary: "Camera disable",
+      details: { exitCode: 0 },
+    });
+
+    expect(
+      eventLogEventForAction("camera.status", { udid: "DEVICE-A" }, { exitCode: 0 }),
+    ).toBeNull();
+
     const invalid = eventLogEventForAction(
       "camera.switch",
       { udid: "DEVICE-A", source: "not-a-source" },

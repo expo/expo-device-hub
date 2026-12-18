@@ -218,4 +218,28 @@ describe("camera CLI argument validation", () => {
       expect(stderr.join("\n")).toContain("No booted simulator");
     }
   });
+
+  test("explains hosted-VM webcam unavailability when helper reports no matching camera", async () => {
+    const aliveSpy = spyOn(cameraHelper, "isCameraHelperAlive").mockReturnValue(true);
+    const sendSpy = spyOn(cameraHelper, "sendCameraHelperCommand").mockResolvedValue({
+      ok: false,
+      error: "no matching camera",
+    });
+    const enableSpy = spyOn(launchManager, "setCapabilityEnabled").mockRejectedValue(
+      new Error("camera source webcam failed: no matching camera"),
+    );
+    try {
+      expect(await runCamera(["switch", "webcam"])).toBe(1);
+      expect(stderr.join("\n")).toContain("no matching camera");
+      expect(stderr.join("\n")).toContain("physical camera");
+
+      expect(await runCamera(["enable", "--webcam"])).toBe(1);
+      expect(stderr.join("\n")).toContain("no matching camera");
+      expect(stderr.join("\n")).toContain("physical camera");
+    } finally {
+      aliveSpy.mockRestore();
+      sendSpy.mockRestore();
+      enableSpy.mockRestore();
+    }
+  });
 });
