@@ -1,17 +1,22 @@
+const UDID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 // @ref LLP 0003#single-device-sessions — session target and layout contract
 /** Immutable server policy. Device selection preferences must never override it. */
 export class SingleDevicePolicy {
   readonly device: string;
 
   constructor(device: string) {
-    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(device)) {
+    if (!UDID_PATTERN.test(device)) {
       throw new Error("single-device requires a simulator UDID");
     }
     this.device = device.toUpperCase();
   }
 
   resolveTarget(requested?: string | null): string {
-    if (requested != null && requested.toUpperCase() !== this.device) {
+    if (
+      requested != null &&
+      (!UDID_PATTERN.test(requested) || requested.toUpperCase() !== this.device)
+    ) {
       throw new Error("This single-device session cannot access another device.");
     }
     return this.device;

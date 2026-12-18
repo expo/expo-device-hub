@@ -5,7 +5,7 @@
 **Systems:** ServeSim, ServeEmu, Hub, HubClient
 **Author:** Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-12-16 (no app process in a microphone `hookHealth`; a microphone action reply keeps the client's spelling of the UDID; Claude Code, directed by Eric Dauenhauer); 2026-12-15 (no `streamSelection` in a microphone action reply; the preview's Microphone tool sends microphone actions only after a change by the viewer; Claude Code, directed by Eric Dauenhauer); 2026-12-14 (microphone actions, `/helper/<udid>/mic/status` and microphone audio frames on `/exec-ws`; Claude Code, directed by Eric Dauenhauer); 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
+**Revised:** 2026-12-18 (camera actions `camera.enable`, `camera.disable`, `camera.status`, sanitized `/helper/<udid>/camera/status`, and hosted-VM source descriptions; Gemini 4 Neon, directed by Eric Dauenhauer); 2026-12-16 (no app process in a microphone `hookHealth`; a microphone action reply keeps the client's spelling of the UDID; Claude Code, directed by Eric Dauenhauer); 2026-12-15 (no `streamSelection` in a microphone action reply; the preview's Microphone tool sends microphone actions only after a change by the viewer; Claude Code, directed by Eric Dauenhauer); 2026-12-14 (microphone actions, `/helper/<udid>/mic/status` and microphone audio frames on `/exec-ws`; Claude Code, directed by Eric Dauenhauer); 2026-12-04 (private serve-sim state directory); 2026-11-27 (foreground app clear event); 2026-11-27 (native permission services and fresh notification initialization), 2026-11-20 (Android automated screenshots and the screenshot probe; Claude Code, directed by Gabe Debes), 2026-11-18 (Android screenshot image options; Codex, directed by Gabe Debes), 2026-11-13 (exec-ws binary screenshots are followed by a `{id, screenshotMetadata}` frame; Claude Code, directed by Gabe Debes), 2026-11-13 (`/api/apps/icon`: serve-emu returns `label`, serve-sim does not; Claude Code, directed by Krystof Woldrich), 2026-11-12 (`/appstate` events carry the app label; Claude Code, directed by Krystof Woldrich), 2026-11-10 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output; verified sole-display capture without native video), 2026-11-08 (HubClient set orientation; explicit orphan startup; prepared process handoff; rotation readback and app actions; clipboard; server-wide preview sharing; capture reboot status and recording admission; device-state recording manifest; settings and device actions; action catalog; active-display screenshots and observed hinge readback; automated screenshot activity; screenshot resizing and JPEG output), 2026-11-10 (hub-client keeps the legacy orientation controls for an unknown observed pose; Claude Code, directed by Gabe Debes)
 **Related:** LLP 0001, LLP 0002, LLP 0003.000, LLP 0026
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -27,6 +27,7 @@ server's selected device.
 | `/api/apps/icon?bundleId=<id>`                                                                      | An installed app's icon, `{ok, bundleId, icon: {mimeType, data} \| null}`: serve-emu's shape, with `bundleId` for `packageName` and no `label` (iOS sends it via `/appstate`). `icon` is null when the icon is only in `Assets.car`. 404 when not installed, 503 when `simctl` cannot answer (retry). |
 | `/api/pasteboard`                                                                                   | `POST` reads the simulator pasteboard as `{ok, text}`; `?copy=1` presses Command+C first; `PUT` with `{"text": …}` writes it. See [Pasteboard](#pasteboard).                                                                                                                                          |
 | `/helper/<udid>/recording/video`                                                                    | `GET` reports whether a recording is active; `POST` starts, `PUT` renews, and `DELETE` finalizes a native-size H.264 recording. Mutations require a recording ID; when `--require-token` is set, they also require its bearer token.                                                                  |
+| `/helper/<udid>/camera/status`                                                                      | The state of the simulated camera feed, in the form for a remote viewer. See [Camera actions](#camera-actions).                                                                                                                                                                                       |
 | `/helper/<udid>/mic/status`                                                                         | The state of the simulated microphone feed, in the form for a remote viewer. See [Microphone actions](#microphone-actions).                                                                                                                                                                           |
 | `/api/events`, `/api/event-log`, `/api/event-log/events`                                            | Device events and the recorded log.                                                                                                                                                                                                                                                                   |
 | `/metrics`                                                                                          | CPU, memory and network samples, one per second.                                                                                                                                                                                                                                                      |
@@ -796,6 +797,44 @@ configured transport and encoder settings; action parameters cannot supply those
 settings [observed: `src/middleware.ts`, `src/socket/server-control.ts`,
 `src/host-actions.ts`]. Errors return a nonzero `exitCode` and explanatory `stderr`,
 including any key cleanup warning. See [LLP 0010](0010-serve-sim-clipboard.explainer.md).
+
+### Camera actions
+
+`camera.enable` and `camera.switch` take `{udid, source}` with `args: ["source", "target"]`.
+`source` is `placeholder`, `file`, `webcam`, or `stream`. A `file` source also takes `target`,
+the path of a staged upload (`upload: "target"`, `uploadWhen: { source: "file" }`,
+`keepUpload: true`). A `webcam` source takes an optional `target` webcam name or ID and
+requires a physical camera attached to the host machine (unavailable on headless hosted VMs).
+A `stream` source requires binary JPEG frames (opcode 1) on the same `/exec-ws` connection
+and is not usable from one-shot CLI invocations that exit after enabling or switching.
+`camera.enable` also takes an optional `mirror` (`auto`, `on`, or `off`, defaulting to `auto`).
+`camera.inject` is retained as a backwards-compatible alias for `camera.enable` with a required
+`mirror` parameter and `args: ["mirror", "source", "target"]`. `camera.mirror` takes
+`{udid, value}` (`auto`, `on`, or `off`). `camera.status` and `camera.disable` take `{udid}`.
+
+Each action runs the matching `serve-sim camera` command (`enable`, `switch`, `mirror`,
+`status`, or `disable`). `camera.disable` stops the camera feed and releases any active stream
+claim; like `mic.disable`, it resolves shut-down simulator names and prefers a literal `Booted`
+device name over the booted alias. `camera.stopWebcam` remains hidden for legacy preview
+callers.
+
+`GET /helper/<udid>/camera/status` and remote `camera.*` host actions (`camera.enable`,
+`camera.inject`, `camera.switch`, `camera.mirror`, `camera.status`, `camera.disable`,
+`camera.stopWebcam`) sanitize their output for remote viewers
+(`src/capabilities/camera/preview.ts`): allowlisted status fields (`udid`, `alive`, `ok`,
+`connected`, `source`, `arg`, `mirror`, `frameSeq`, `ringBusyDrops`, `streamRejectedFrames`,
+`surfacesInUse`, `protocol`, `helperRevision`, `bundleIds`, `error`) and action fields
+(`enabled`, `stopped`, `present`, `hotSwapped`, `helperRelaunched`, `initialError`) without
+host process IDs (`pid`, `helperPid`), `shm`, or `streamSelection`. For `camera.enable`,
+`camera.inject`, and `camera.switch`, serve-sim keeps the numeric `streamSelection` out of band
+in `src/capabilities/camera/stream-selection.ts` so the frame relay sends it to the helper
+without exposing it to clients. `arg` keeps the full path only for a staged upload under
+`UPLOAD_ROOT` and keeps a webcam device name intact; other paths keep only their file name.
+Text fields (`error`, `initialError`), non-JSON `stdout`, and `stderr` redact host paths and
+process IDs. Helper file paths, shared memory names, and socket hashes normalize the UDID to
+uppercase, while status replies keep the client's spelling of the UDID. On `/exec-ws`,
+`camera.status` and `mic.status` resolve device names through `resolveDeviceAsync` with
+`preferLiteralBootedName: true` without joining the mutating action queues.
 
 ### Microphone actions
 

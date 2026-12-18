@@ -464,9 +464,11 @@ export function eventLogEventForAction(
         summary: `Button ${String(params?.value ?? "")}`.trim(),
         details,
       };
+    case "camera.enable":
     case "camera.switch":
     case "camera.inject":
     case "camera.mirror":
+    case "camera.disable":
     case "camera.stopWebcam": {
       const subAction = action.slice("camera.".length);
       const source = stringValue(params?.source);

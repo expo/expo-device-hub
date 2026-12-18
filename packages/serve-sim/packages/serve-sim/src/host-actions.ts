@@ -20,6 +20,7 @@ import {
   actionTimeoutMs,
 } from "./host-actions-utils";
 import { Argument, ConfinedPath, DESKTOP_DIR, SCREENSHOT_DIR } from "./host-paths";
+import { cameraActionResultForPreview } from "./capabilities/camera/preview";
 import { micActionResultForPreview } from "./capabilities/mic/preview";
 import {
   ScreenshotDisplay,
@@ -142,15 +143,63 @@ const CaptureFieldList = z
   .max(CAPTURE_FIELDS.length)
   .refine((fields) => new Set(fields).size === fields.length, "list each capture field once");
 
+const CameraMirrorOption = z
+  .enum(CAMERA_MIRROR_VALUES)
+  .default("auto")
+  .describe("Preview mirroring mode (auto, on, or off; default: auto).");
+
+const CameraEnableSource = z.discriminatedUnion("source", [
+  z
+    .object({
+      udid: Device,
+      source: z.literal("file"),
+      target: ConfinedPath,
+      mirror: CameraMirrorOption,
+    })
+    .describe("Image or video file staged via upload."),
+  z
+    .object({
+      udid: Device,
+      source: z.literal("webcam"),
+      target: Argument.optional(),
+      mirror: CameraMirrorOption,
+    })
+    .describe(
+      "Live host webcam; requires a physical camera attached to the host machine (unavailable on headless hosted VMs).",
+    ),
+  z
+    .object({
+      udid: Device,
+      source: z.literal("placeholder"),
+      mirror: CameraMirrorOption,
+    })
+    .describe("Built-in synthetic placeholder camera feed."),
+  z
+    .object({
+      udid: Device,
+      source: z.literal("stream"),
+      mirror: CameraMirrorOption,
+    })
+    .describe(
+      "Live frames pushed as binary messages on the same /exec-ws connection; not usable from one-shot CLI invocations that exit after enabling.",
+    ),
+]);
+
 const MicSource = z.discriminatedUnion("source", [
-  z.object({
-    udid: Device,
-    source: z.literal("file"),
-    target: ConfinedPath,
-    loop: z.boolean().optional(),
-  }),
-  z.object({ udid: Device, source: z.literal("silence") }),
-  z.object({ udid: Device, source: z.literal("stream") }),
+  z
+    .object({
+      udid: Device,
+      source: z.literal("file"),
+      target: ConfinedPath,
+      loop: z.boolean().optional().describe("Repeat the audio file continuously."),
+    })
+    .describe("Audio file staged via upload; plays when an app records or via mic.play."),
+  z.object({ udid: Device, source: z.literal("silence") }).describe("Silent microphone feed."),
+  z
+    .object({ udid: Device, source: z.literal("stream") })
+    .describe(
+      "Live PCM audio pushed as binary messages on the same /exec-ws connection; not usable from one-shot CLI invocations that exit after selecting stream.",
+    ),
 ]);
 
 const ACTION_SCHEMAS = {
@@ -286,15 +335,36 @@ const ACTION_SCHEMAS = {
     .meta({ hidden: true }),
   "server.kill": z.object({}).meta({ hidden: true }),
   "camera.listWebcams": z.object({}).meta({ hidden: true }),
+  "camera.enable": CameraEnableSource.meta({
+    description:
+      "Enable the simulated camera feed for the device (placeholder, file, webcam on hosts with a physical camera, or stream over a persistent /exec-ws connection).",
+    args: ["source", "target"],
+    upload: "target",
+    uploadWhen: { source: "file" },
+    keepUpload: true,
+  }),
   "camera.switch": z
     .discriminatedUnion("source", [
-      z.object({ udid: Device, source: z.literal("file"), target: ConfinedPath }),
-      z.object({ udid: Device, source: z.literal("webcam"), target: Argument.optional() }),
-      z.object({ udid: Device, source: z.literal("placeholder") }),
-      z.object({ udid: Device, source: z.literal("stream") }),
+      z
+        .object({ udid: Device, source: z.literal("file"), target: ConfinedPath })
+        .describe("Image or video file staged via upload."),
+      z
+        .object({ udid: Device, source: z.literal("webcam"), target: Argument.optional() })
+        .describe(
+          "Live host webcam; requires a physical camera attached to the host machine (unavailable on headless hosted VMs).",
+        ),
+      z
+        .object({ udid: Device, source: z.literal("placeholder") })
+        .describe("Built-in synthetic placeholder camera feed."),
+      z
+        .object({ udid: Device, source: z.literal("stream") })
+        .describe(
+          "Live frames pushed as binary messages on the same /exec-ws connection; not usable from one-shot CLI invocations that exit after switching.",
+        ),
     ])
     .meta({
-      description: "Change the simulated camera feed for the device.",
+      description:
+        "Change the simulated camera feed for the device (placeholder, file, webcam on hosts with a physical camera, or stream over a persistent /exec-ws connection).",
       args: ["source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
@@ -302,31 +372,44 @@ const ACTION_SCHEMAS = {
     }),
   "camera.inject": z
     .discriminatedUnion("source", [
-      z.object({
-        udid: Device,
-        mirror: z.enum(CAMERA_MIRROR_VALUES),
-        source: z.literal("file"),
-        target: ConfinedPath,
-      }),
-      z.object({
-        udid: Device,
-        mirror: z.enum(CAMERA_MIRROR_VALUES),
-        source: z.literal("webcam"),
-        target: Argument.optional(),
-      }),
-      z.object({
-        udid: Device,
-        mirror: z.enum(CAMERA_MIRROR_VALUES),
-        source: z.literal("placeholder"),
-      }),
-      z.object({
-        udid: Device,
-        mirror: z.enum(CAMERA_MIRROR_VALUES),
-        source: z.literal("stream"),
-      }),
+      z
+        .object({
+          udid: Device,
+          mirror: z.enum(CAMERA_MIRROR_VALUES),
+          source: z.literal("file"),
+          target: ConfinedPath,
+        })
+        .describe("Image or video file staged via upload."),
+      z
+        .object({
+          udid: Device,
+          mirror: z.enum(CAMERA_MIRROR_VALUES),
+          source: z.literal("webcam"),
+          target: Argument.optional(),
+        })
+        .describe(
+          "Live host webcam; requires a physical camera attached to the host machine (unavailable on headless hosted VMs).",
+        ),
+      z
+        .object({
+          udid: Device,
+          mirror: z.enum(CAMERA_MIRROR_VALUES),
+          source: z.literal("placeholder"),
+        })
+        .describe("Built-in synthetic placeholder camera feed."),
+      z
+        .object({
+          udid: Device,
+          mirror: z.enum(CAMERA_MIRROR_VALUES),
+          source: z.literal("stream"),
+        })
+        .describe(
+          "Live frames pushed as binary messages on the same /exec-ws connection; not usable from one-shot CLI invocations that exit after enabling.",
+        ),
     ])
     .meta({
-      description: "Enable a simulated camera feed for the device.",
+      description:
+        "Enable the simulated camera feed with a required mirror mode (alias for camera.enable; webcam requires a host camera and stream requires a persistent /exec-ws connection).",
       args: ["mirror", "source", "target"],
       upload: "target",
       uploadWhen: { source: "file" },
@@ -335,17 +418,25 @@ const ACTION_SCHEMAS = {
   "camera.mirror": z
     .object({ udid: Device, value: z.enum(CAMERA_MIRROR_VALUES) })
     .meta({ description: "Mirror the simulated camera feed." }),
+  "camera.status": z.object({ udid: Device }).meta({
+    description: "Read the state of the simulated camera feed for the device.",
+  }),
+  "camera.disable": z.object({ udid: Device }).meta({
+    description: "Stop the simulated camera feed for the device.",
+  }),
   "camera.stopWebcam": z.object({ udid: Device }).meta({ hidden: true }),
   // The host microphone is never a source, so neither action accepts one.
   "mic.enable": MicSource.meta({
-    description: "Enable the simulated microphone feed for the device.",
+    description:
+      "Enable the simulated microphone feed for the device (silence, file, or stream over a persistent /exec-ws connection).",
     args: ["source", "target"],
     upload: "target",
     uploadWhen: { source: "file" },
     keepUpload: true,
   }),
   "mic.switch": MicSource.meta({
-    description: "Change the simulated microphone feed for the device.",
+    description:
+      "Change the simulated microphone feed for the device (silence, file, or stream over a persistent /exec-ws connection).",
     args: ["source", "target"],
     upload: "target",
     uploadWhen: { source: "file" },
@@ -775,6 +866,7 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
         "--quiet",
       ]);
     }
+    case "camera.enable":
     case "camera.inject": {
       const p = parseParams(action, raw);
       const args = ["camera", "enable", "-d", p.udid, "--quiet"];
@@ -787,6 +879,14 @@ function buildInvocation(action: InvocationAction, raw: unknown, binPath: string
     case "camera.mirror": {
       const p = parseParams(action, raw);
       return serveSim(["camera", "mirror", p.value, "-d", p.udid, "--quiet"]);
+    }
+    case "camera.status": {
+      const p = parseParams(action, raw);
+      return serveSim(["camera", "status", "-d", p.udid]);
+    }
+    case "camera.disable": {
+      const p = parseParams(action, raw);
+      return serveSim(["camera", "disable", "-d", p.udid, "--quiet"]);
     }
     case "camera.stopWebcam": {
       const p = parseParams(action, raw);
@@ -1243,7 +1343,12 @@ export async function runHostActionAsync(
     // path nor a process of the host, and not the token of a stream selection. This is the last
     // step: serve-sim reads the token by the object that this function returns.
     // @ref LLP 0026#ios-cli-host-actions-and-status — rule 2: a remote viewer gets the listed fields only
-    return action.startsWith("mic.") ? micActionResultForPreview(action, params, result) : result;
+    // @ref LLP 0003#camera-actions — remote viewers receive allowlisted camera fields only
+    if (action.startsWith("mic.")) return micActionResultForPreview(action, params, result);
+    if (action.startsWith("camera.") && action !== "camera.listWebcams") {
+      return cameraActionResultForPreview(action, params, result);
+    }
+    return result;
   }
   const { udid: requestedDevice, bundleId: key, args } = parsePermissionRequest(action, params);
   let expired = false;

@@ -249,7 +249,7 @@ describe("exec-ws control channel", () => {
     channel.close();
   });
 
-  test.each(["camera.inject", "mic.enable"])(
+  test.each(["camera.inject", "camera.enable", "mic.enable"])(
     "refuses a queued %s when the session starts shutting down",
     async (action) => {
       const params = (udid: string) =>
