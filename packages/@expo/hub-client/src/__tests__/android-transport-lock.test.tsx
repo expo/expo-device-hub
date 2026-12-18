@@ -157,6 +157,18 @@ test("an H.264 viewer of a WebRTC-only host uses WebRTC and never opens a video 
   expect(client.videoKind).toBe("video");
 });
 
+test("a WebSocket video transport ignores the trickle ICE flag", async () => {
+  const { sockets, requests } = stubBrowser({
+    webRtcTrickleIce: true,
+    stream: { transport: "websocket" },
+    viewerTransports: { default: "websocket", available: ["websocket"] },
+  });
+  const client = await renderAndroid();
+  expect(client.videoKind).toBe("canvas");
+  expect(sockets.map((url) => new URL(url).searchParams.get("frame-meta"))).toEqual(["1"]);
+  expect(requests.filter((url) => url.includes("/webrtc/"))).toEqual([]);
+});
+
 test("an H.264 viewer of an older WebRTC host keeps the video WebSocket", async () => {
   const { sockets, requests } = stubBrowser({ stream: WEBRTC_STREAM });
   const client = await renderAndroid();

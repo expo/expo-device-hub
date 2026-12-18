@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { VideoPacket, ScrcpySession } from "../src/scrcpy.ts";
 import { startServer, type ServerDependencies } from "../src/server.ts";
 import type { RecoveryWatchdogClock } from "../src/session-recovery-watchdog.ts";
@@ -203,6 +203,10 @@ class FakeWebRtcPublisher {
     this.activePeerCount = 1;
     this.sessionId = offer.sessionId;
     return { type: "answer", sdp: "v=0\r\n" };
+  }
+
+  addIceCandidate(sessionId: string): boolean {
+    return this.sessionId === sessionId;
   }
 
   closeSession(): void {
@@ -461,6 +465,53 @@ async function pushFrame(
 }
 
 describe("server recovery watchdog", () => {
+  test("ICE updates require the answered session on the same device", async () => {
+    const publisher = new FakeWebRtcPublisher();
+    const harness = await createHarness({ webRtcPublisher: publisher });
+    const sessionId = crypto.randomUUID();
+    const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+    const ice = (device = "A", line = candidate) =>
+      harness.post(`/webrtc/ice?device=${device}`, { sessionId, candidate: line });
+    try {
+      expect((await ice()).status).toBe(404);
+      expect(harness.webRtcPublisherCreateCalls).toBe(0);
+      const offer = await harness.post("/webrtc/offer", {
+        type: "offer",
+        sdp: "v=0\r\n",
+        sessionId,
+      });
+      expect(offer.status).toBe(200);
+      expect((await ice("B")).status).toBe(409);
+      for (const line of [
+        "candidate:1 1",
+        "candidate:1 0 udp 123 192.0.2.1 4567 typ host",
+        "candidate:1 1 udp 2147483648 192.0.2.1 4567 typ host",
+        "candidate:1 1 udp 123 192.0.2.1 65536 typ host",
+        candidate + "\r\na=inactive",
+      ]) {
+        const invalid = await ice("A", line);
+        expect(invalid.status).toBe(400);
+        expect(await invalid.json()).toMatchObject({ code: "invalid_candidate" });
+      }
+      expect((await ice("A", candidate.repeat(60))).status).toBe(400);
+      expect((await ice("A", candidate.repeat(100))).status).toBe(413);
+      expect((await ice()).status).toBe(204);
+      spyOn(publisher, "addIceCandidate").mockImplementationOnce(() => {
+        throw new Error("native peer closed");
+      });
+      const failed = await ice();
+      expect(failed.status).toBe(500);
+      expect(await failed.json()).toMatchObject({
+        code: "webrtc_ice_failed",
+        error: "Failed to apply ICE candidate",
+      });
+      await harness.post("/webrtc/close", { sessionId });
+      expect((await ice()).status).toBe(404);
+    } finally {
+      await harness.started.stop();
+    }
+  });
+
   test("a close racing lazy publisher startup cancels the pending viewer", async () => {
     const publisher = new FakeWebRtcPublisher();
     const publisherGate = deferred<void>();

@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { androidStreamSettingsPatch, parseAndroidStreamSettings } from "../android-stream-settings";
+import { sessionTokenFetch } from "../session-token";
 import { useAndroidDeviceClient } from "../useAndroidDevice";
+import { useIosDeviceClient } from "../useIosDevice";
 import { useStreamSettingsResource } from "../useStreamSettingsResource";
 import { useWebRtcStream } from "../useWebRtcStream";
 import { PLAYBACK_STALL_POLLS, PLAYBACK_STALL_POLL_MS } from "../webrtc-playback-stall";
@@ -13,7 +15,7 @@ import { createGlobalStubs } from "./test-globals";
 // browser DOM environment. Its deprecation warning is intentionally not hidden;
 // actual decoding and presentation are also checked in the browser recording.
 
-class Peer {
+class Peer extends EventTarget {
   static instances: Peer[] = [];
   iceGatheringState = "complete";
   connectionState = "connected";
@@ -23,8 +25,10 @@ class Peer {
   receivedTrack?: { onended?: () => void };
   receivedFrames = 0;
   ontrack?: (event: { streams: object[]; track: object }) => void;
+  onconnectionstatechange?: () => void;
 
   constructor() {
+    super();
     Peer.instances.push(this);
   }
   addTransceiver() {
@@ -35,6 +39,15 @@ class Peer {
   }
   async setLocalDescription() {}
   async setRemoteDescription() {}
+  async gather(candidate: string) {
+    await act(async () => {
+      this.localDescription = {
+        type: "offer",
+        sdp: this.localDescription.sdp + "\r\na=" + candidate,
+      };
+      this.dispatchEvent(Object.assign(new Event("icecandidate"), { candidate: { candidate } }));
+    });
+  }
   async getStats() {
     this.receivedFrames += 100;
     return new Map([
@@ -67,6 +80,7 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
   restoreGlobals();
+  jest.useRealTimers();
   Peer.instances = [];
   ControlSocket.instances = [];
 });
@@ -130,6 +144,231 @@ test("closes with the plain URL, and puts the token URL only on the unload beaco
   renderer = undefined;
   expect(beaconUrls).toEqual(["https://hub.test/webrtc/close?token=tok-1"]);
   expect(closeRequests).toEqual([]);
+});
+
+for (const trickle of [true, false]) {
+  test(`WebRTC sends ${trickle ? "the first candidate then late candidates" : "a gathered offer to a legacy host"}`, async () => {
+    stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    let retry: () => void;
+    stubGlobal("window", {
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout(fn: () => void, ms: number) {
+        if (ms !== 500) return setTimeout(fn, ms);
+        retry = fn;
+        return 0;
+      },
+      clearTimeout,
+    });
+    stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+    stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+    stubGlobal(
+      "RTCPeerConnection",
+      class extends Peer {
+        iceGatheringState = "gathering";
+      },
+    );
+    const posts: { path: string; sessionId: string; candidate?: string; sdp?: string }[] = [];
+    const updates: RequestInit[] = [];
+    const answer = Promise.withResolvers<Response>();
+    stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+      posts.push({ path, ...JSON.parse(String(init?.body)) });
+      if (path.startsWith("/ice")) updates.push(init!);
+      return path === "/offer"
+        ? (await answer.promise).clone()
+        : new Response(null, { status: 204 });
+    });
+    const fetchImpl = sessionTokenFetch("test");
+    function Harness() {
+      useWebRtcStream({
+        fetchImpl,
+        enabled: true,
+        codec: "h264",
+        offerUrl: "/offer",
+        iceUrl: trickle ? "/ice?device=A" : undefined,
+        closeUrl: "/close",
+      });
+      return null;
+    }
+    await act(async () => {
+      renderer = create(<Harness />);
+    });
+    let peer = Peer.instances[0]!;
+    expect(posts).toHaveLength(0);
+    await peer.gather("candidate:host");
+    await peer.gather("candidate:srflx");
+    expect(posts).toHaveLength(trickle ? 1 : 0);
+    if (!trickle) {
+      peer.iceGatheringState = "complete";
+      await act(async () => {
+        peer.dispatchEvent(new Event("icegatheringstatechange"));
+      });
+    }
+    expect(posts[0]!.sdp).toBe(trickle ? "offer\r\na=candidate:host" : peer.localDescription.sdp);
+    await act(async () => {
+      answer.resolve(Response.json({ type: "answer", sdp: "answer" }));
+    });
+    await peer.gather("candidate:relay");
+    await peer.gather("candidate:relay");
+    const sessionId = posts[0]!.sessionId;
+    expect(posts.slice(1)).toEqual(
+      trickle
+        ? ["candidate:srflx", "candidate:relay"].map((candidate) => ({
+            path: "/ice?device=A",
+            sessionId,
+            candidate,
+          }))
+        : [],
+    );
+    if (trickle) {
+      expect(new Headers(updates[0]!.headers).get("authorization")).toBe("Bearer test");
+      expect(updates[0]!.signal?.aborted).toBe(false);
+      // Transport recovery must work even if a proxy dropped every candidate update.
+      await act(async () => {
+        peer.connectionState = "failed";
+        peer.onconnectionstatechange!();
+      });
+      expect(updates[0]!.signal?.aborted).toBe(true);
+      await peer.gather("candidate:retired");
+      expect(updates).toHaveLength(2);
+      await act(async () => retry());
+      peer = Peer.instances[1]!;
+      const offers = () => posts.filter((post) => post.path === "/offer");
+      await peer.gather("candidate:host");
+      await peer.gather("candidate:relay");
+      expect(offers()).toHaveLength(1);
+      await act(async () => {
+        peer.iceGatheringState = "complete";
+        peer.dispatchEvent(new Event("icegatheringstatechange"));
+      });
+      expect(offers()[1]!.sdp).toBe(peer.localDescription.sdp);
+      expect(offers()[1]!.sessionId).not.toBe(sessionId);
+    }
+  });
+}
+
+async function startWithLateCandidates(reply: "slow" | "rejected" | "lost" | "accepted") {
+  jest.useFakeTimers();
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  });
+  stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+  stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+  const early = "offer\r\na=candidate:host";
+  const gathered = [
+    early,
+    ...Array.from({ length: 5 }, (_, i) => "a=candidate:host" + i),
+    "a=candidate:relay",
+  ].join("\r\n");
+  stubGlobal(
+    "RTCPeerConnection",
+    class extends Peer {
+      connectionState = "connecting";
+      iceGatheringState = "gathering";
+      localDescription = { type: "offer", sdp: early };
+      async setRemoteDescription() {
+        this.localDescription = { type: "offer", sdp: gathered };
+        this.iceGatheringState = "complete";
+      }
+    },
+  );
+  const offers: { sdp: string; sessionId: string; codec: string }[] = [];
+  const updates: AbortSignal[] = [];
+  stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (path === "/offer") {
+      offers.push(JSON.parse(String(init.body)));
+      return Response.json({ type: "answer", sdp: "answer" });
+    }
+    if (path === "/ice") {
+      updates.push(init.signal!);
+      if (reply === "slow") await new Promise((resolve) => setTimeout(resolve, 1_500));
+      if (reply === "rejected") return new Response(null, { status: 404 });
+      if (reply === "lost" && updates.length === 1) throw new TypeError("Network error");
+    }
+    return new Response(null, { status: 204 });
+  });
+  function Harness() {
+    useWebRtcStream({
+      enabled: true,
+      codec: "h264",
+      offerUrl: "/offer",
+      iceUrl: "/ice",
+      closeUrl: "/close",
+    });
+    return null;
+  }
+  await act(async () => {
+    renderer = create(<Harness />);
+  });
+  expect(offers[0]?.sdp).toBe(early);
+  const advance = async (ms: number) =>
+    act(async () => {
+      jest.advanceTimersByTime(ms);
+    });
+  return { peer: Peer.instances[0]!, offers, updates, gathered, advance };
+}
+
+for (const reply of ["slow", "rejected", "lost"] as const) {
+  test(`a connecting peer retries with a gathered offer after ${reply} ICE updates`, async () => {
+    const { peer, offers, updates, gathered, advance } = await startWithLateCandidates(reply);
+    // Acknowledgements can each beat the request timeout and still hold up the relay.
+    await advance(1_500);
+    await advance(1_500);
+    await advance(999);
+    expect(peer.closeCount).toBe(0);
+    await advance(1);
+    expect(peer.closeCount).toBe(1);
+    expect(updates.at(-1)?.aborted).toBe(true);
+    await advance(500);
+    const replacement = Peer.instances[1]!;
+    expect(offers).toHaveLength(1);
+    await act(async () => {
+      replacement.localDescription = { type: "offer", sdp: gathered };
+      replacement.iceGatheringState = "complete";
+      replacement.dispatchEvent(new Event("icegatheringstatechange"));
+    });
+    expect(offers[1]).toMatchObject({ sdp: gathered, codec: "h264" });
+    expect(offers[1]!.sessionId).not.toBe(offers[0]!.sessionId);
+    await advance(5_000);
+    expect(updates).toHaveLength(reply === "slow" ? 3 : 6);
+    expect(replacement.closeCount).toBe(0);
+  });
+}
+
+test("late ICE delivery cannot interrupt a connected stream", async () => {
+  const { peer, offers, advance } = await startWithLateCandidates("slow");
+  await act(async () => {
+    peer.connectionState = "connected";
+    peer.onconnectionstatechange!();
+  });
+  await advance(5_000);
+  expect(peer.closeCount).toBe(0);
+  expect(offers).toHaveLength(1);
+});
+
+test("late ICE delivery cannot shorten the disconnect grace during recovery", async () => {
+  const { peer, advance } = await startWithLateCandidates("slow");
+  await act(async () => {
+    for (const state of ["connected", "disconnected", "connecting"]) {
+      peer.connectionState = state;
+      peer.onconnectionstatechange!();
+    }
+  });
+  await advance(9_999);
+  expect(peer.closeCount).toBe(0);
+  await advance(1);
+  expect(peer.closeCount).toBe(1);
+});
+
+test("a connecting peer keeps its full connection window when all ICE updates arrived", async () => {
+  const { peer, updates, advance } = await startWithLateCandidates("accepted");
+  expect(updates).toHaveLength(6);
+  await advance(5_000);
+  expect(peer.closeCount).toBe(0);
 });
 
 test("a known server restart replaces a still-connected peer without waiting for ICE failure", async () => {
@@ -274,6 +513,121 @@ class Video extends EventTarget {
     this.dispatchEvent(new Event("loadeddata"));
   }
 }
+
+for (const [device, paths] of [
+  ["iPhone", ["/helper/A/webrtc/ice"]],
+  ["Duo", ["/helper/A/panel/1/webrtc/ice", "/helper/A/panel/3/webrtc/ice"]],
+  ["Android", ["/webrtc/ice?device=A"]],
+] as const) {
+  test(`${device} uses the trickle ICE flag from /api for each WebRTC session`, async () => {
+    stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    stubGlobal("window", {
+      location: { href: "https://hub.test/" },
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout,
+      clearTimeout,
+    });
+    stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+    stubGlobal("WebSocket", ControlSocket);
+    stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+    stubGlobal(
+      "RTCPeerConnection",
+      class extends Peer {
+        iceGatheringState = "gathering";
+      },
+    );
+    const offers = new Map<string, string>();
+    const updates: { path: string; sessionId: string; candidate: string }[] = [];
+    stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const { pathname, search } = new URL(url);
+      if (pathname === "/api") {
+        return Response.json({
+          webRtcTrickleIce: true,
+          device: "A",
+          url: "https://hub.test/helper/A",
+          chrome: device === "Duo" ? { identifier: "phone15" } : null,
+          streamSettings: { transport: "webrtc", codec: "h264" },
+          stream: { transport: "webrtc", codec: "h264", iceServers: [], iceTransportPolicy: "all" },
+        });
+      }
+      if (init?.method === "POST" && pathname.endsWith("/webrtc/offer")) {
+        offers.set(pathname + search, JSON.parse(String(init.body)).sessionId);
+        return Response.json({ type: "answer", sdp: "answer" });
+      }
+      if (init?.method === "POST" && pathname.endsWith("/webrtc/ice")) {
+        updates.push({ path: pathname + search, ...JSON.parse(String(init.body)) });
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({}, { status: 404 });
+    });
+    const useClient = device === "Android" ? useAndroidDeviceClient : useIosDeviceClient;
+    let client!: ReturnType<typeof useClient>;
+    function Harness() {
+      client = useClient({ baseUrl: "https://hub.test", device: "A", streamMode: "webrtc" });
+      return null;
+    }
+    await act(async () => {
+      renderer = create(<Harness />);
+    });
+    if (device === "Duo") {
+      await act(async () => {
+        for (const display of client.displays!) {
+          display.attachVideo(new Video() as unknown as HTMLVideoElement);
+        }
+      });
+    }
+    const peers = Peer.instances.filter((peer) => peer.closeCount === 0);
+    expect(peers).toHaveLength(paths.length);
+    for (const peer of peers) await peer.gather("candidate:host");
+    expect(new Set(offers.values()).size).toBe(paths.length);
+    for (const peer of peers) await peer.gather("candidate:relay");
+    expect(updates).toHaveLength(paths.length);
+    for (const path of paths) {
+      const sessionId = offers.get(path.replace("/ice", "/offer"))!;
+      expect(sessionId).toBeString();
+      expect(updates).toContainEqual({ path, sessionId, candidate: "candidate:relay" });
+    }
+  });
+}
+
+test("Android with the WebSocket transport never posts ICE updates", async () => {
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  stubGlobal("window", {
+    location: { href: "https://hub.test/" },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  });
+  stubGlobal("document", { hidden: false, addEventListener() {}, removeEventListener() {} });
+  stubGlobal("WebSocket", ControlSocket);
+  stubGlobal("RTCRtpReceiver", { getCapabilities: () => null });
+  stubGlobal("VideoDecoder", class {});
+  stubGlobal("EncodedVideoChunk", class {});
+  stubGlobal("RTCPeerConnection", Peer);
+  const posts: string[] = [];
+  stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const { pathname } = new URL(url);
+    if (init?.method === "POST") posts.push(pathname);
+    if (pathname === "/api") {
+      return Response.json({ webRtcTrickleIce: true, stream: { transport: "websocket" } });
+    }
+    return Response.json({}, { status: 404 });
+  });
+  function Harness() {
+    useAndroidDeviceClient({ baseUrl: "https://hub.test", device: "A", streamMode: "auto" });
+    return null;
+  }
+  await act(async () => {
+    renderer = create(<Harness />);
+  });
+  for (const peer of Peer.instances) await peer.gather("candidate:host");
+  expect(ControlSocket.instances.map((socket) => socket.url)).toContain(
+    "wss://hub.test/ws?frame-meta=1&device=A",
+  );
+  expect(posts.filter((path) => path.endsWith("/webrtc/ice"))).toEqual([]);
+});
 
 async function androidHarness({
   delaySource = false,

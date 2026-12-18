@@ -53,6 +53,7 @@ const ICE_GATHERING_TIMEOUT_MS = 3_000;
 const CONNECTION_TIMEOUT_MS = 10_000;
 const DISCONNECTED_GRACE_MS = 10_000;
 const MAX_CANCELLED_SESSION_IDS = 64;
+const MAX_REMOTE_ICE_CANDIDATES = 64;
 
 let loggerInitialized = false;
 
@@ -314,6 +315,11 @@ export class WebRtcPublisher {
     }
   }
 
+  addIceCandidate(sessionId: string, candidate: string): boolean {
+    if (this.pendingSessionId === sessionId) return false;
+    return this.peers.get(sessionId)?.addIceCandidate(candidate) ?? false;
+  }
+
   closeSession(sessionId: string): void {
     this.rememberCancelledSession(sessionId);
     this.peers.get(sessionId)?.close();
@@ -393,6 +399,7 @@ class WebRtcPeer {
   private readonly createdMs = performance.now();
   private lastRtpTicks = 0;
   private selectedMid: string | null = null;
+  private remoteCandidateCount = 0;
   private connectionTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -480,6 +487,18 @@ class WebRtcPeer {
       type: finalDescription.type,
       sdp: injectVideoSsrc(finalDescription.sdp, mid, ssrc),
     };
+  }
+
+  addIceCandidate(candidate: string): boolean {
+    if (
+      this.closed ||
+      this.selectedMid === null ||
+      this.remoteCandidateCount >= MAX_REMOTE_ICE_CANDIDATES
+    )
+      return false;
+    this.remoteCandidateCount++;
+    this.pc.addRemoteCandidate(candidate, this.selectedMid);
+    return true;
   }
 
   private attachTrack(track: Track): void {

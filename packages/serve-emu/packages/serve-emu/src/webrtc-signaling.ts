@@ -1,4 +1,9 @@
+import { HttpBodyError } from "./request-body.ts";
+
 export const MAX_WEBRTC_SIGNALING_BODY_BYTES = 256 * 1024;
+export const MAX_WEBRTC_ICE_BODY_BYTES = 4 * 1024;
+export const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
+const MAX_ICE_CANDIDATE_LENGTH = 2_048;
 
 export type WebRtcOffer = {
   type: "offer";
@@ -68,6 +73,46 @@ export function parseWebRtcOffer(value: unknown): WebRtcOffer {
     sessionId: requireSessionId(value.sessionId),
     ...(value.codec !== undefined ? { codec: "h264" as const } : {}),
   };
+}
+
+export function webRtcIceFailure(error: unknown): WebRtcSignalingError | HttpBodyError {
+  return error instanceof WebRtcSignalingError || error instanceof HttpBodyError
+    ? error
+    : new WebRtcSignalingError("Failed to apply ICE candidate", 500, "webrtc_ice_failed");
+}
+
+function isIceNumber(value: string | undefined, max: number): boolean {
+  if (!value || !/^\d+$/.test(value)) return false;
+  const number = Number(value);
+  return number > 0 && number <= max;
+}
+
+function isIceCandidate(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length > MAX_ICE_CANDIDATE_LENGTH ||
+    !/^candidate:[a-zA-Z0-9+/]{1,32}(?: [!-~]+)+$/.test(value)
+  ) {
+    return false;
+  }
+
+  // RFC 8839 §5.1 defines the first eight fields. Leave extensions to the native ICE agent.
+  const [, component, transport, priority, , port, marker, type] = value.split(" ", 8);
+  return (
+    isIceNumber(component, 256) &&
+    /^(udp|tcp)$/i.test(transport ?? "") &&
+    isIceNumber(priority, 0x7fff_ffff) &&
+    isIceNumber(port, 65535) &&
+    marker === "typ" &&
+    /^(host|srflx|prflx|relay)$/.test(type ?? "")
+  );
+}
+
+export function parseWebRtcIceCandidate(value: unknown) {
+  if (!isRecord(value) || !isIceCandidate(value.candidate)) {
+    throw new WebRtcSignalingError("Invalid ICE candidate", 400, "invalid_candidate");
+  }
+  return { sessionId: requireSessionId(value.sessionId), candidate: value.candidate };
 }
 
 export function parseWebRtcCloseRequest(value: unknown): WebRtcCloseRequest {

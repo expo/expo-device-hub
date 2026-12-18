@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import type nodeDataChannel from "node-datachannel";
 import { injectVideoSsrc, selectH264Media, WebRtcPublisher } from "../src/webrtc-publisher.ts";
 import { WebRtcSignalingError } from "../src/webrtc-signaling.ts";
@@ -299,6 +299,34 @@ describe("WebRTC publisher SDP helpers", () => {
 });
 
 describe("WebRTC publisher signaling", () => {
+  test("routes late candidates to the negotiated video mid only after the answer", async () => {
+    const addRemoteCandidate = mock((_candidate: string, _mid: string) => {});
+    const ndc = {
+      ...fakeNodeDataChannel(),
+      PeerConnection: class extends FakePeerConnection {
+        addRemoteCandidate = addRemoteCandidate;
+      },
+    } as unknown as typeof nodeDataChannel;
+    const publisher = new WebRtcPublisher(ndc, {
+      settings: { transport: "webrtc", codec: "h264", iceServers: [], iceTransportPolicy: "all" },
+      onKeyframeRequest() {},
+    });
+    const sessionId = crypto.randomUUID();
+    const candidate = "candidate:1 1 udp 123 192.0.2.1 4567 typ host";
+    const offer = publisher.handleOffer({ type: "offer", sdp: OFFER_SDP, sessionId });
+    expect(publisher.addIceCandidate(sessionId, candidate)).toBe(false);
+    await offer;
+    expect(publisher.addIceCandidate(sessionId, candidate)).toBe(true);
+    expect(addRemoteCandidate).toHaveBeenCalledWith(candidate, "video0");
+    addRemoteCandidate.mockImplementationOnce(() => {
+      throw new Error("native peer closed");
+    });
+    expect(() => publisher.addIceCandidate(sessionId, candidate)).toThrow("native peer closed");
+    publisher.closeSession(sessionId);
+    expect(publisher.addIceCandidate(sessionId, candidate)).toBe(false);
+    expect(addRemoteCandidate).toHaveBeenCalledTimes(2);
+  });
+
   test("rejects concurrent offers, including duplicate session IDs", async () => {
     const publisher = new WebRtcPublisher(fakeNodeDataChannel(10), {
       settings: {

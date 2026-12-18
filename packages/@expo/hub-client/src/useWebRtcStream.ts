@@ -11,6 +11,7 @@ import {
 import {
   closeWebRtcSession,
   postWebRtcOffer,
+  sendLateIceCandidates,
   WebRtcSignalingBusyError,
   WebRtcSignalingTimeoutError,
 } from "./webrtc-negotiation";
@@ -149,6 +150,7 @@ function createSessionId(): string {
 /** Negotiate and maintain a recv-only serve-sim / serve-emu WebRTC stream. */
 export function useWebRtcStream({
   offerUrl,
+  iceUrl,
   closeUrl,
   closeBeaconUrl = closeUrl,
   statsUrl = "",
@@ -167,6 +169,8 @@ export function useWebRtcStream({
   raiseH264Level = false,
 }: {
   offerUrl: string;
+  /** Present only when the selected publisher accepts trickled candidates. */
+  iceUrl?: string;
   closeUrl: string;
   /** `closeUrl` for `navigator.sendBeacon` on unload, which cannot set a header. */
   closeBeaconUrl?: string;
@@ -271,6 +275,7 @@ export function useWebRtcStream({
   }, [
     enabled,
     offerUrl,
+    iceUrl,
     closeUrl,
     closeBeaconUrl,
     statsUrl,
@@ -323,6 +328,10 @@ export function useWebRtcStream({
     const lifecycleController = new AbortController();
     const sessionId = createSessionId();
     const servers = iceServers?.length ? iceServers : DEFAULT_ICE_SERVERS;
+    const trickle =
+      iceUrl && transportRetryAttemptRef.current === 0
+        ? { url: iceUrl, controller: new AbortController() }
+        : null;
     setStream(null);
     setFailure(null);
     setError(null);
@@ -365,6 +374,7 @@ export function useWebRtcStream({
       clearDisconnectedTimer();
       if (peerClosed) return;
       peerClosed = true;
+      trickle?.controller.abort();
       if (peer) {
         try {
           beforeDisconnectRef.current?.();
@@ -536,7 +546,11 @@ export function useWebRtcStream({
 
     const waitForIce = (connection: RTCPeerConnection) =>
       new Promise<void>((resolve) => {
-        if (connection.iceGatheringState === "complete") {
+        const signal = (trickle?.controller ?? lifecycleController).signal;
+        const ready = () =>
+          connection.iceGatheringState === "complete" ||
+          (trickle && /^a=candidate:/m.test(connection.localDescription?.sdp ?? ""));
+        if (signal.aborted || ready()) {
           resolve();
           return;
         }
@@ -546,13 +560,17 @@ export function useWebRtcStream({
           if (settled) return;
           settled = true;
           connection.removeEventListener("icegatheringstatechange", onState);
+          connection.removeEventListener("icecandidate", onState);
+          signal.removeEventListener("abort", finish);
           if (timeout !== undefined) window.clearTimeout(timeout);
           resolve();
         };
         const onState = () => {
-          if (connection.iceGatheringState === "complete") finish();
+          if (ready()) finish();
         };
         connection.addEventListener("icegatheringstatechange", onState);
+        if (trickle) connection.addEventListener("icecandidate", onState);
+        signal.addEventListener("abort", finish);
         timeout = window.setTimeout(finish, ICE_GATHERING_TIMEOUT_MS);
       });
 
@@ -603,6 +621,7 @@ export function useWebRtcStream({
         const offer = await peer.createOffer();
         await peer.setLocalDescription(offer);
         await waitForIce(peer);
+        if (stopped || failing) return;
         const local = peer.localDescription;
         if (!local) throw new Error("WebRTC offer was not created");
         const response = await postWebRtcOffer({
@@ -640,6 +659,22 @@ export function useWebRtcStream({
           await peer.setRemoteDescription(answer);
         } catch {
           failPermanently("WebRTC returned an invalid session description.");
+          return;
+        }
+        if (trickle && !stopped && !failing) {
+          sendLateIceCandidates(
+            peer,
+            local.sdp,
+            trickle.url,
+            sessionId,
+            fetchImpl,
+            trickle.controller.signal,
+            () => {
+              // Once connected, the normal disconnect grace owns recovery.
+              if (!connectionReady && disconnectedTimer === undefined)
+                retryTransport("WebRTC ICE updates timed out.");
+            },
+          );
         }
       } catch (caught) {
         if (stopped || lifecycleController.signal.aborted) return;
@@ -672,6 +707,7 @@ export function useWebRtcStream({
   }, [
     enabled,
     offerUrl,
+    iceUrl,
     closeUrl,
     closeBeaconUrl,
     statsUrl,

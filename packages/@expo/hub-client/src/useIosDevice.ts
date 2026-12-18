@@ -414,11 +414,13 @@ interface ResolvedConfig {
   /** DeviceKit chrome advertised for the device: `phone15` is the Duo's cover, with its inner display as a variant. */
   chrome: DeviceDisplayChrome | null;
   webRtcCodec: WebRtcCodec;
+  webRtcTrickleIce: boolean;
   webRtcIceServers?: WebRtcIceServer[];
 }
 
 /** Shape of the serve-sim middleware `/api` (and grid) responses we read. */
 interface PreviewApi {
+  webRtcTrickleIce?: boolean;
   url?: string;
   streamUrl?: string;
   wsUrl?: string;
@@ -1564,6 +1566,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         ),
         chrome: c.chrome ?? null,
         webRtcCodec: c.streamSettings?.transport === "webrtc" ? c.streamSettings.codec : "h264",
+        webRtcTrickleIce: c.webRtcTrickleIce === true,
         ...(c.streamSettings?.transport === "webrtc" && c.streamSettings.iceServers
           ? { webRtcIceServers: c.streamSettings.iceServers }
           : {}),
@@ -1742,6 +1745,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     setStreamStatsEnabled: setFlatStreamStatsEnabled,
   } = useWebRtcStream({
     offerUrl: config ? `${config.url}/webrtc/offer` : "",
+    iceUrl: config?.webRtcTrickleIce ? `${config.url}/webrtc/ice` : undefined,
     closeUrl: config ? `${config.url}/webrtc/close` : "",
     closeBeaconUrl: config ? withSessionTokenQuery(`${config.url}/webrtc/close`, token) : "",
     statsUrl: config ? `${config.url}/webrtc/stats` : "",
@@ -2496,6 +2500,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       mode: useWebRtc ? "webrtc" : useAvcc ? "avcc" : "mjpeg",
       codec: activeWebRtcCodec,
       iceServers: config.webRtcIceServers,
+      trickleIce: config.webRtcTrickleIce,
       transportLocked: streamTransportLocked,
       statsEnabled: streamStatsEnabled,
       onFrame: onAvccFrame,

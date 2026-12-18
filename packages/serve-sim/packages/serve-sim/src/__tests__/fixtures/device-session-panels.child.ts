@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { MjpegFrame, NativeCaptureOptions, NativeDeviceStateSnapshot } from "../../native";
 
 const DEVICE = "404F2659-7202-4450-8465-912BD2AB744B";
@@ -16,6 +16,7 @@ class Capture {
     (frame: MjpegFrame & { isDescription: boolean; isKeyframe: boolean }) => Promise<void>
   >();
   sessions = new Set<string>();
+  ice: string[] = [];
   pendingOffers = 0;
   constructor(
     _udid: string,
@@ -70,6 +71,11 @@ class Capture {
   }
   async closeWebRTCSession(id: string) {
     this.sessions.delete(id);
+  }
+  async addWebRTCIceCandidate(id: string, candidate: string) {
+    if (!this.sessions.has(id)) return false;
+    this.ice.push(candidate);
+    return true;
   }
   async webRTCSenderStats() {
     return { sessions: this.sessions.size };
@@ -252,6 +258,40 @@ test("keeps WebRTC captures alive after SDP, shares sessions, and closes each pa
   closeDeviceSession(DEVICE);
   await waitUntil(() => cover.stopped);
   expect(cover.sessions.size).toBe(0);
+});
+
+test("late ICE candidates reach only the live peer on the requested display", async () => {
+  const sessionId = crypto.randomUUID();
+  const candidate = "candidate:1 1 udp 123 2001:db8::1 4567 typ relay raddr :: rport 0";
+  const ice = (path: string, line = candidate) =>
+    request(path + "webrtc/ice", json({ sessionId, candidate: line }));
+  for (const path of ["", "panel/3/"]) {
+    expect((await ice(path))?.status).toBe(404);
+    const offer = json({ type: "offer", sdp: "v=0", sessionId });
+    expect((await request(path + "webrtc/offer", offer))?.status).toBe(200);
+    for (const line of [
+      "candidate:1 1",
+      "candidate:1 1 udp 123 192.0.2.1 4567 host",
+      "candidate:1 1 udp 123 192.0.2.1 invalid typ host",
+      candidate + "\r\na=inactive",
+    ]) {
+      const invalid = (await ice(path, line))!;
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: "invalid_candidate" });
+    }
+    expect((await ice(path, candidate.repeat(60)))?.status).toBe(400);
+    expect((await ice(path, candidate.repeat(100)))?.status).toBe(413);
+    expect((await ice(path))?.status).toBe(204);
+    expect((await ice("panel/1/"))?.status).toBe(404);
+    const capture = captures.find((capture) => capture.sessions.has(sessionId))!;
+    spyOn(capture, "addWebRTCIceCandidate").mockRejectedValueOnce(new Error("native peer closed"));
+    const failed = (await ice(path))!;
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({ error: "webrtc_ice_failed" });
+    expect((await request(path + "webrtc/close", json({ sessionId })))?.status).toBe(204);
+    expect((await ice(path))?.status).toBe(404);
+  }
+  expect(captures.map((capture) => capture.ice)).toEqual([[candidate], [candidate]]);
 });
 
 test("does not start capture for stats, close, preflight, or direct-helper invalid IDs", async () => {

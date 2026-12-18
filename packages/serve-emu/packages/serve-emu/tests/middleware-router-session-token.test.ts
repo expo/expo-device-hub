@@ -158,6 +158,7 @@ describe("createRouter with a session token", () => {
       ["/api/camera"],
       ["/webrtc/stats?sessionId=00000000-0000-4000-8000-000000000000"],
       ["/webrtc/offer", { method: "POST", headers: json, body: "{}" }],
+      ["/webrtc/ice", { method: "POST", headers: json, body: "{}" }],
       ["/webrtc/close", { method: "POST", headers: json, body: "{}" }],
       ["/api/devices", { method: "HEAD" }],
       ["/api/devices/select", { method: "POST", headers: json, body: `{"serial":"${SERIAL}"}` }],
@@ -229,7 +230,7 @@ describe("createRouter with a session token", () => {
   test("answers the WebRTC signaling preflights without the token or a device", async () => {
     const { request, created } = trackedRouter(TOKEN, [ALLOWED_ORIGIN]);
 
-    for (const path of ["/webrtc/offer", "/webrtc/close"]) {
+    for (const path of ["/webrtc/offer", "/webrtc/ice", "/webrtc/close"]) {
       const { path: target, ...init } = preflight(path);
       const response = await request(target, init);
       expect(response.status).toBe(204);

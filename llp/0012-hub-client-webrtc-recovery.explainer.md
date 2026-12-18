@@ -5,7 +5,7 @@
 **Systems:** HubClient, ServeEmu
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-10-16 (Codex, directed by Gabe Debes); 2026-10-16 (Claude Code, directed by Krystof Woldrich: serve-emu locked transport); 2026-10-21 (Claude Code, directed by Krystof Woldrich: inactive iPhone Duo panels, from #248; the client streams the panels into elements that a consumer attaches; iOS keeps the last frame as a poster, see LLP 0015); 2026-11-03 (Claude Code, directed by Krystof Woldrich: Duo panel resume and helper replacement, from #248)
+**Revised:** 2026-12-15 (Codex, viewer trickle ICE and bounded retries); 2026-10-16 (Codex, directed by Gabe Debes); 2026-10-16 (Claude Code, directed by Krystof Woldrich: serve-emu locked transport); 2026-10-21 (Claude Code, directed by Krystof Woldrich: inactive iPhone Duo panels, from #248; the client streams the panels into elements that a consumer attaches; iOS keeps the last frame as a poster, see LLP 0015); 2026-11-03 (Claude Code, directed by Krystof Woldrich: Duo panel resume and helper replacement, from #248)
 **Related:** LLP 0000, LLP 0002
 
 ## Summary
@@ -27,6 +27,30 @@ HubClient must recover from WebRTC failures the same way as the serve-sim browse
 
 ## Signaling deadlines
 
+- When `/api` advertises `webRtcTrickleIce: true`, HubClient can post its
+  offer as soon as the browser puts a candidate in the local description.
+  Waiting for a first candidate matters because the publisher can otherwise
+  spend its own gathering window waiting for connectivity checks [observed:
+  WKWebView against serve-sim, 2026-12-15]. A complete gather or the existing
+  three-second deadline still releases the offer if no candidate arrives.
+- After applying the answer, the client posts each additional candidate to
+  `/webrtc/ice` on the same device or panel, using the offer's session ID and
+  authenticated fetch. This includes candidates gathered during a busy retry.
+  Updates run in order with a two-second limit each and stop on peer teardown.
+  Five slow responses can hold a relay candidate past the publishers' ten-second
+  connection deadline. The first queued update starts a shared four-second timer.
+  Only a successful response counts as delivery. Once all updates arrive, the
+  client clears the timer. If it expires while the peer is still `new` or
+  `connecting`, the client retries the same codec with a fresh session. A missed
+  update leaves a connected peer and the normal disconnect grace alone.
+  Transport retries gather up to three seconds before posting, as they do with
+  older servers [observed: `webrtc-stream-restart.test.tsx`, the connection timers
+  in ServeSim `WebRTCPublisher.swift` and ServeEmu `webrtc-publisher.ts`,
+  `useWebRtcStream.ts`, `sendLateIceCandidates` in
+  `webrtc-negotiation.ts`, `useAndroidDevice.ts`, `useIosDevice.ts` and
+  `duo/useDuoPanelStreams.ts`]. The standalone preview clients still gather
+  before sending an offer. Publishers return a single SDP answer
+  ([LLP 0002](0002-serve-sim-webrtc-architecture.explainer.md#signaling-lifecycle)).
 - A close request (`POST /webrtc/close`) stops waiting after 2 s. A close that never answers must not block the next codec attempt. Page-unload closes use `sendBeacon` or `keepalive` and have no deadline [observed: `closeWebRtcSession` in `webrtc-negotiation.ts`].
 - A `409` from `/webrtc/offer` retries when `code` or `error` names temporary offer contention (`webrtc_session_busy`), capture changing during publisher setup (`webrtc_stream_changed`), or a device-session generation change (`session_changed`). Older unnamed conflicts retain the legacy retry behavior. Other named conflicts return unchanged to the caller. Retries share the existing finite budget and teardown cancellation [observed: `isRetryableOfferConflict` and `postWebRtcOffer` in `webrtc-negotiation.ts`].
 - serve-sim and the serve-emu middleware mounted by Device Hub put the busy name in `error`; standalone serve-emu uses `code` alongside a human-readable `error`. Both fields are accepted [observed: `device-session.ts` in serve-sim, `middleware.ts` and `server.ts` in serve-emu, `webrtc-negotiation.test.ts`].

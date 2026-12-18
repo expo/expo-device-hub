@@ -168,10 +168,14 @@ import {
   type WebRtcStreamSettings,
 } from "./stream-settings.ts";
 import {
+  MAX_WEBRTC_CLOSE_BODY_BYTES,
+  MAX_WEBRTC_ICE_BODY_BYTES,
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
+  parseWebRtcIceCandidate,
   parseWebRtcOffer,
+  webRtcIceFailure,
 } from "./webrtc-signaling.ts";
 import {
   createWebRtcPublisher,
@@ -336,6 +340,7 @@ type WebRtcPublisherLike = Pick<
   WebRtcPublisher,
   | "activePeerCount"
   | "handleOffer"
+  | "addIceCandidate"
   | "closeSession"
   | "sendFrame"
   | "resetVideoSource"
@@ -359,7 +364,6 @@ const AWAITING_KEYFRAME_RESET_MS = 2500;
 const MAX_JSON_BODY_BYTES = 8 * 1024;
 const MAX_ROUTE_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LOGCAT_QUERY_BYTES = 200;
-const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
 
 export type ServerDependencies = {
   getHardwareEncoderError?: typeof getHardwareEncoderError;
@@ -1986,6 +1990,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
             status: requestContext.status,
             clients: requestContext.clients.size,
             stream: streamSettings,
+            webRtcTrickleIce: true,
             viewerTransports: viewerTransportsFor(
               streamSettings,
               requestContext.stream.meta.codecId,
@@ -2117,7 +2122,7 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
         }
       }
 
-      if (url.pathname === "/webrtc/offer") {
+      if (url.pathname === "/webrtc/offer" || url.pathname === "/webrtc/ice") {
         if (req.method !== "POST") {
           return new Response("method not allowed", { status: 405 });
         }
@@ -2129,6 +2134,15 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           );
         }
         try {
+          if (url.pathname === "/webrtc/ice") {
+            if (!isJsonRequest(req)) return new Response(null, { status: 415 });
+            const { sessionId, candidate } = parseWebRtcIceCandidate(
+              await readJsonLimited(req, MAX_WEBRTC_ICE_BODY_BYTES, requestContext.signal),
+            );
+            sessions.assertCurrent(requestContext);
+            const accepted = publishers.get(requestContext)?.addIceCandidate(sessionId, candidate);
+            return new Response(null, { status: accepted ? 204 : 404 });
+          }
           const offer = parseWebRtcOffer(
             await readJsonLimited(req, MAX_WEBRTC_SIGNALING_BODY_BYTES, requestContext.signal),
           );
@@ -2153,6 +2167,9 @@ export async function startServer(opts: ServerOpts, dependencies: ServerDependen
           sessions.assertCurrent(requestContext);
           return Response.json(answer);
         } catch (error) {
+          if (url.pathname === "/webrtc/ice" && !(error instanceof SessionChangedError)) {
+            return errorResponse(webRtcIceFailure(error));
+          }
           return errorResponse(error);
         }
       }

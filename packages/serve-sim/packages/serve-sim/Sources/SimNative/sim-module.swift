@@ -291,6 +291,10 @@ private func u32(_ v: Int) -> UInt32 {
         try await engine.handleWebRTCOffer(offerJson)
     }
 
+    @NodeMethod func addWebRTCIceCandidate(_ sessionId: String, _ candidate: String) async throws -> Bool {
+        try await engine.addWebRTCIceCandidate(sessionId, candidate)
+    }
+
     @NodeMethod func closeWebRTCSession(_ sessionId: String) async {
         await engine.closeWebRTCSession(sessionId)
     }

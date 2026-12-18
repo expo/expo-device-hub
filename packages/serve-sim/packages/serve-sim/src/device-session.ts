@@ -84,9 +84,12 @@ import {
   WS_REASON_INPUT_UNAVAILABLE,
 } from "./socket/input-protocol";
 import {
+  MAX_WEBRTC_CLOSE_BODY_BYTES,
+  MAX_WEBRTC_ICE_BODY_BYTES,
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
+  parseWebRtcIceCandidate,
   parseWebRtcOffer,
   parseWebRtcStatsSessionId,
 } from "./webrtc-signaling";
@@ -1015,12 +1018,10 @@ export class DeviceSession {
     }
     // Install body listeners before capture startup yields: Fetch requests may
     // deliver their entire body while the native panel is still opening.
-    const body =
-      createsCapture && !isStream
-        ? readRequestBody(req, MAX_WEBRTC_SIGNALING_BODY_BYTES)
-        : endpoint === "webrtc/close"
-          ? readRequestBody(req, 4 * 1024)
-          : undefined;
+    let body: Promise<Buffer> | undefined;
+    if (endpoint === "webrtc/offer") body = readRequestBody(req, MAX_WEBRTC_SIGNALING_BODY_BYTES);
+    else if (endpoint === "webrtc/ice") body = readRequestBody(req, MAX_WEBRTC_ICE_BODY_BYTES);
+    else if (endpoint === "webrtc/close") body = readRequestBody(req, MAX_WEBRTC_CLOSE_BODY_BYTES);
     void body?.catch(() => {});
     let panel: PanelCapture | undefined;
     let closed = false;
@@ -1078,6 +1079,7 @@ export class DeviceSession {
       if (endpoint === "stream.mjpeg") this.handleMjpeg(req, res, panel);
       else if (endpoint === "stream.avcc") this.handleAvcc(req, res, panel);
       else if (endpoint === "webrtc/offer") await this.handleWebRTCOffer(req, res, panel, body);
+      else if (endpoint === "webrtc/ice") await this.handleWebRTCIce(req, res, panel, body);
       else if (endpoint === "webrtc/close") await this.handleWebRTCClose(req, res, panel, body);
       else await this.handleWebRTCStats(req, res, panel);
     } catch {
@@ -1412,6 +1414,32 @@ export class DeviceSession {
     }
   }
 
+  async handleWebRTCIce(
+    req: IncomingMessage,
+    res: ServerResponse,
+    panel?: PanelCapture,
+    pendingBody?: Promise<Buffer>,
+  ): Promise<void> {
+    if (req.method !== "POST") return this.sendJson(res, 405, { error: "method_not_allowed" });
+    if (!isJsonRequest(req)) return this.sendJson(res, 415, { error: "unsupported_media_type" });
+    try {
+      const body = await (pendingBody ?? readRequestBody(req, MAX_WEBRTC_ICE_BODY_BYTES));
+      const { sessionId, candidate } = parseWebRtcIceCandidate(
+        parseJsonBody(body, "invalid_candidate"),
+      );
+      const accepted = await (panel?.capture ?? this.capture).addWebRTCIceCandidate(
+        sessionId,
+        candidate,
+      );
+      if (!res.writableEnded && !res.destroyed) res.writeHead(accepted ? 204 : 404).end();
+    } catch (err) {
+      if (res.writableEnded || res.destroyed) return;
+      const status = err instanceof WebRtcSignalingError ? err.status : 500;
+      const error = err instanceof WebRtcSignalingError ? err.code : "webrtc_ice_failed";
+      this.sendJson(res, status, { error });
+    }
+  }
+
   async handleWebRTCClose(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1422,7 +1450,7 @@ export class DeviceSession {
       if (req.method !== "POST") {
         throw new WebRtcSignalingError("WebRTC close requires POST", 405, "method_not_allowed");
       }
-      const body = await (pendingBody ?? readRequestBody(req, 4 * 1024));
+      const body = await (pendingBody ?? readRequestBody(req, MAX_WEBRTC_CLOSE_BODY_BYTES));
       const request = parseWebRtcCloseRequest(parseJsonBody(body, "invalid_close_request"));
       await (panel?.capture ?? this.capture).closeWebRTCSession(request.sessionId);
       panel?.sessions.delete(request.sessionId);

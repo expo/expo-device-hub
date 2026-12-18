@@ -877,6 +877,18 @@ path without duplicating video over WebSocket. `/api` exposes the default,
 available viewer transports, and ICE configuration to the authenticated UI;
 `/health` redacts TURN credentials.
 
+When `/api` includes `webRtcTrickleIce: true`, a viewer can send its offer
+with the first ICE candidate. After the answer, send each additional candidate
+as JSON `{ sessionId, candidate }` to `POST /webrtc/ice` with the same device
+selector as the offer. The publisher applies the candidate to the negotiated
+video track and returns 204. The publisher still sends its own candidates
+in the SDP answer.
+
+Each peer accepts up to 64 late candidates. Each candidate is limited to
+2,048 characters and each request body to 4 KiB. An invalid candidate returns
+400, an oversized body returns 413, and a missing or closed peer returns 404.
+Unexpected publisher failures return 500 with `webrtc_ice_failed`.
+
 The UI's **Download stats** action writes a versioned, redacted JSON snapshot
 containing bounded viewer metrics, `/health`, and statistics for only the
 current WebRTC session when applicable. If a server sample is unavailable, the

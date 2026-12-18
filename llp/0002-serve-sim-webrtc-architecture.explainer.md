@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
+**Revised:** 2026-12-16 (Codex, late ICE validation, responses and limits), 2026-12-15 (Codex, viewer trickle ICE); 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
 **Related:** LLP 0001
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -67,7 +67,7 @@ simMiddleware / serve-sim CLI
   +-- preview config: preferred transport, codec, ICE servers
   +-- /helper/<udid>/stream.mjpeg
   +-- /helper/<udid>/stream.avcc
-  +-- /helper/<udid>/webrtc/offer + /close
+  +-- /helper/<udid>/webrtc/offer + /ice + /close
   +-- /helper/<udid>/ws
           |
           v
@@ -228,9 +228,27 @@ The publisher negotiates one offer at a time because ICE gathering mutates
 delegate state asynchronously. A concurrent offer receives `409` and retries;
 an already established viewer does not block a new offer.
 
-Signaling is currently non-trickle. Browser and native each wait up to three
-seconds for ICE gathering. This keeps the protocol small but increases startup
-time and can miss a slow TURN candidate.
+The helper advertises `webRtcTrickleIce: true` in its device state. A viewer
+can send the offer with its first candidate and POST later candidates to
+`webrtc/ice` beside `webrtc/offer` once the answer arrives. The JSON body
+contains `sessionId` and one `candidate` string for the single video media
+section. Only an answered peer on that display accepts the update. A late
+request cannot start capture or create a peer [observed: `src/state.ts`,
+`src/middleware.ts`, `src/device-session.ts`, `WebRTCPublisher.addIceCandidate`].
+
+The route accepts up to 4 KiB per body and 2,048 characters per candidate.
+The route checks the required candidate fields before calling the publisher.
+Malformed candidates return 400 with `invalid_candidate` and do not count
+toward the 64 late candidates per peer. An accepted update returns 204,
+an oversized body returns 413, and a missing or closed peer returns 404.
+Unexpected publisher failures return 500 with
+`webrtc_ice_failed` [observed: `src/webrtc-signaling.ts`,
+`DeviceSession.handleWebRTCIce`, `WebRTCPublisher.addIceCandidate`].
+
+The publisher still gathers for up to three seconds and sends one SDP answer.
+The standalone preview still gathers before sending its offer. Both work
+with viewers and helpers that implement only offer and close [observed:
+`WebRTCSession.waitForIceGathering`, `src/client/hooks/use-webrtc-stream.ts`].
 
 ### Failure policy
 
@@ -411,7 +429,7 @@ to HTTP when the network cannot establish WebRTC media.
 ### Later, when required
 
 - Add HTTP fallback after repeated ICE/transport failures.
-- Add trickle ICE for faster startup and slow TURN discovery.
+- Trickle publisher candidates if gathering the answer delays startup.
 - Add resource profiles or a process-wide software-encoding budget.
 - Split the native publisher into testable units.
 - Consider an SFU or encoded-frame relay if concurrent viewer counts make

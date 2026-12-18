@@ -172,10 +172,14 @@ import {
   type BrowserOriginPolicy,
 } from "./origin-policy.ts";
 import {
+  MAX_WEBRTC_CLOSE_BODY_BYTES,
+  MAX_WEBRTC_ICE_BODY_BYTES,
   MAX_WEBRTC_SIGNALING_BODY_BYTES,
   WebRtcSignalingError,
   parseWebRtcCloseRequest,
+  parseWebRtcIceCandidate,
   parseWebRtcOffer,
+  webRtcIceFailure,
 } from "./webrtc-signaling.ts";
 import { createWebRtcPublisher, type WebRtcPublisher } from "./webrtc-publisher.ts";
 import { HttpBodyError, readBodyLimited, readJsonLimited } from "./request-body.ts";
@@ -356,7 +360,6 @@ const FRAME_FLAG_KEY = 1 << 0;
 const VIDEO_RESET_COOLDOWN_MS = 1500;
 const MAX_JSON_BODY_BYTES = 8 * 1024;
 const MAX_ROUTE_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_WEBRTC_CLOSE_BODY_BYTES = 4 * 1024;
 const MAX_LOGCAT_QUERY_BYTES = 200;
 const FRAME_STAT_WINDOW = 240;
 // After a device's scrcpy start fails, wait this long before retrying so a
@@ -1556,6 +1559,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
           lastError,
           clients: clients.size,
           stream: streamSettings,
+          webRtcTrickleIce: true,
           screenRecording: opts.screenRecording?.snapshot() ?? null,
           viewerTransports: viewerTransportsFor(streamSettings, session.meta.codecId),
         },
@@ -1800,7 +1804,7 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       return Response.json(health(), { status: status === "streaming" ? 200 : 503 });
     }
 
-    if (url.pathname === "/webrtc/offer") {
+    if (url.pathname === "/webrtc/offer" || url.pathname === "/webrtc/ice") {
       if (!isAllowedBrowserOrigin(req, opts)) return webRtcForbiddenOrigin(req);
       if (req.method === "OPTIONS")
         return new Response(null, { status: 204, headers: webRtcCorsHeaders(req) });
@@ -1809,10 +1813,20 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
       try {
         if (!isJsonRequest(req)) {
           throw new WebRtcSignalingError(
-            "WebRTC offers require application/json",
+            "WebRTC signaling requires application/json",
             415,
             "unsupported_media_type",
           );
+        }
+        if (url.pathname === "/webrtc/ice") {
+          const { sessionId, candidate } = parseWebRtcIceCandidate(
+            parseJsonBody(await readBodyText(req, MAX_WEBRTC_ICE_BODY_BYTES), "invalid_candidate"),
+          );
+          const accepted = webRtcPublisher?.addIceCandidate(sessionId, candidate);
+          return new Response(null, {
+            status: accepted ? 204 : 404,
+            headers: webRtcCorsHeaders(req),
+          });
         }
         const offer = parseWebRtcOffer(
           parseJsonBody(await readBodyText(req, MAX_WEBRTC_SIGNALING_BODY_BYTES), "invalid_offer"),
@@ -1825,11 +1839,15 @@ async function createAppInternal(opts: AppOptions, dependencies: CreateAppDepend
         }
         return Response.json(answer, { headers: webRtcJsonHeaders(req) });
       } catch (err) {
-        const status = err instanceof WebRtcSignalingError ? err.status : 500;
-        const code = err instanceof WebRtcSignalingError ? err.code : "webrtc_offer_failed";
+        const failure =
+          url.pathname === "/webrtc/ice"
+            ? webRtcIceFailure(err)
+            : err instanceof WebRtcSignalingError
+              ? err
+              : new WebRtcSignalingError(errMsg(err), 500, "webrtc_offer_failed");
         return Response.json(
-          { error: code, message: errMsg(err) },
-          { status, headers: webRtcJsonHeaders(req) },
+          { error: failure.code, message: failure.message },
+          { status: failure.status, headers: webRtcJsonHeaders(req) },
         );
       }
     }
@@ -3444,7 +3462,7 @@ export function createRouter(
     sessionGenerations.delete(serial);
   };
 
-  const activeAppForStats = (requested: string | null): EmuApp | null => {
+  const activeStreamingApp = (requested: string | null): EmuApp | null => {
     if (requested !== null) {
       const app = apps.get(requested);
       return app?.isStreaming() ? app : null;
@@ -3496,8 +3514,18 @@ export function createRouter(
     // Statistics are observational: polling must never start or restart scrcpy.
     if (url.pathname === "/webrtc/stats") {
       return handleWebRtcStatsRequest(req, defaults, (sessionId, device) => {
-        return activeAppForStats(device)?.webRtcStats(sessionId) ?? null;
+        return activeStreamingApp(device)?.webRtcStats(sessionId) ?? null;
       });
+    }
+    // A late candidate must never restart a stopped device or its capture.
+    if (url.pathname === "/webrtc/ice") {
+      try {
+        const app = activeStreamingApp(url.searchParams.get("device"));
+        return app ? app.handleRequest(req) : new Response(null, { status: 404 });
+      } catch (err) {
+        if (err instanceof WebRtcStatsRequestError) return middlewareFailure(err.code, err.status);
+        throw err;
+      }
     }
 
     // Fleet endpoint — lists every adb device, so it is not device-scoped.
