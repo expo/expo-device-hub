@@ -21,17 +21,17 @@ function lockHolderIsGone(path: string): boolean {
   }
 }
 
+/** `timeoutError` learns whether the process named in the lock file still runs. */
 export async function withStateLock<T>(
   path: string,
   timeoutMs: number,
-  timeoutError: () => Error,
+  timeoutError: (holderAlive: boolean) => Error,
   fn: () => Promise<T>,
 ): Promise<T> {
   mkdirSync(dirname(path), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   let fd: number | undefined;
   while (fd === undefined) {
-    if (Date.now() >= deadline) throw timeoutError();
     try {
       fd = openSync(path, "wx");
       writeFileSync(fd, String(process.pid));
@@ -39,8 +39,11 @@ export async function withStateLock<T>(
       if (lockHolderIsGone(path)) {
         try {
           unlinkSync(path);
+          continue;
         } catch {}
       }
+      // Checked after a try, so a lock freed during the last wait is taken, not reported.
+      if (Date.now() >= deadline) throw timeoutError(!lockHolderIsGone(path));
       await new Promise((resolve) => setTimeout(resolve, STATE_LOCK_POLL_MS));
     }
   }
