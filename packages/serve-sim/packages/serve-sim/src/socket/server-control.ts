@@ -84,11 +84,13 @@ export interface BinaryMicAudio {
   pcm: Buffer;
 }
 
+const ASCII_UDID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 function binaryDevice(data: Buffer): string | null {
   if (data.length < 2 + BINARY_DEVICE_BYTES || data[1] !== BINARY_DEVICE_BYTES) return null;
   const udid = data.toString("utf8", 2, 2 + BINARY_DEVICE_BYTES);
   // Claims use the uppercase UDID that camera actions resolve to.
-  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(udid) ? udid.toUpperCase() : null;
+  return ASCII_UDID.test(udid) ? udid.toUpperCase() : null;
 }
 
 const QUEUED_CAMERA_ACTIONS = new Set([
@@ -135,6 +137,7 @@ async function resolveStreamTarget(
     // @ref LLP 0026#ios-cli-host-actions-and-status — rule 5: a reply keeps the client's spelling of the UDID
     if (
       (QUEUED_MIC_ACTIONS.has(action) || STATUS_DEVICE_ACTIONS.has(action)) &&
+      ASCII_UDID.test(params.udid) &&
       udid.toUpperCase() === params.udid.toUpperCase()
     ) {
       return params;
@@ -538,6 +541,7 @@ function wireExecSocket(
     }
     if (
       requestedUdid !== undefined &&
+      ASCII_UDID.test(requestedUdid) &&
       (QUEUED_MIC_ACTIONS.has(action) || STATUS_DEVICE_ACTIONS.has(action)) &&
       typeof params?.udid === "string" &&
       params.udid.toUpperCase() === requestedUdid.toUpperCase()

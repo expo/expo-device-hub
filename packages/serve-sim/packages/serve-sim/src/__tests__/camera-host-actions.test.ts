@@ -739,9 +739,12 @@ describe("camera.enable and camera.disable over exec-ws", () => {
   });
 
   test("single-device camera.status preserves explicitly supplied lowercase UDID while defaulting omitted UDID to canonical uppercase", async () => {
-    const pinned = randomUUID().toUpperCase();
+    const pinned = "FF000000-0000-4000-8000-000000000001";
     const lower = pinned.toLowerCase();
     const other = randomUUID().toUpperCase();
+    // Unicode ligature U+FB00 uppercases to "FF" and must never pass device pinning or name lookup.
+    const ligatureSpoof = "\uFB00000000-0000-4000-8000-000000000001";
+    expect(ligatureSpoof.toUpperCase()).toBe(pinned);
     process.env.TEST_CAM_STDOUT = JSON.stringify({ udid: pinned, alive: false });
     delete process.env.TEST_CAM_STDERR;
     delete process.env.TEST_CAM_EXIT;
@@ -791,6 +794,19 @@ describe("camera.enable and camera.disable over exec-ws", () => {
       const otherReply = await ws.reply((r) => r.id === 3);
       expect(otherReply).toEqual({
         id: 3,
+        error: "This single-device session cannot access another device.",
+      });
+
+      ws.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({ id: 4, action: "camera.status", params: { udid: ligatureSpoof } }),
+        ),
+        false,
+      );
+      const spoofReply = await ws.reply((r) => r.id === 4);
+      expect(spoofReply).toEqual({
+        id: 4,
         error: "This single-device session cannot access another device.",
       });
     } finally {
