@@ -392,6 +392,28 @@ describe("camera.status preview sanitization", () => {
     expect(failed.stderr).not.toContain("PrivateCamera");
   });
 
+  test("redacts host paths in --quiet JSON error replies from camera.enable", async () => {
+    process.env.TEST_CAM_STDOUT = JSON.stringify({
+      error: `state dir ${HOST_DIR}/private-state is not writable`,
+    });
+    delete process.env.TEST_CAM_STDERR;
+    process.env.TEST_CAM_EXIT = "1";
+    try {
+      const result = await runHostActionAsync(
+        { action: "camera.enable", params: { udid: UDID, source: "placeholder" } },
+        outputBin,
+      );
+      expect(result.exitCode).toBe(1);
+      expect(JSON.parse(result.stdout)).toEqual({
+        error: "state dir private-state is not writable",
+      });
+      expect(result.stdout).not.toContain("PrivateCamera");
+    } finally {
+      delete process.env.TEST_CAM_STDOUT;
+      delete process.env.TEST_CAM_EXIT;
+    }
+  });
+
   test("sanitizes camera.enable, camera.inject, camera.switch, camera.disable, and camera.mirror while keeping streamSelection out of band", async () => {
     const cases: Array<[string, Record<string, unknown>, boolean]> = [
       ["camera.enable", { udid: UDID, source: "stream" }, true],

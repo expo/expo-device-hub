@@ -323,11 +323,13 @@ Examples:
 
   try {
     validatedAdditionalDylibs();
+    // Check the state directory before any notice, so --quiet prints only the JSON error.
+    // Remote host actions sanitize stdout JSON error fields in `capabilities/camera/preview.ts`.
     ensureStateDir();
   } catch (error) {
-    // Errors always go to stderr, even with --quiet, so host actions never return raw paths in stdout.
     const message = error instanceof Error ? error.message : String(error);
-    console.error(message);
+    if (quiet) console.log(JSON.stringify({ error: message }));
+    else console.error(message);
     process.exit(1);
   }
 

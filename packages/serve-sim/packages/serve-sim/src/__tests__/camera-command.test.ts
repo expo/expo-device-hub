@@ -244,14 +244,16 @@ describe("camera CLI argument validation", () => {
     }
   });
 
-  test("writes state-dir errors to stderr even with --quiet", async () => {
+  test("prints a JSON error on stdout for state-dir failures with --quiet", async () => {
     const stateSpy = spyOn(statePaths, "ensureStateDir").mockImplementation(() => {
       throw new Error("state dir /Users/someone/private-state is not writable");
     });
     try {
       expect(await runCamera(["enable"], true)).toBe(1);
-      expect(stdout).toEqual([]);
-      expect(stderr.join("\n")).toContain("is not writable");
+      expect(stderr).toEqual([]);
+      expect(JSON.parse(stdout[0]!)).toEqual({
+        error: "state dir /Users/someone/private-state is not writable",
+      });
     } finally {
       stateSpy.mockRestore();
     }
