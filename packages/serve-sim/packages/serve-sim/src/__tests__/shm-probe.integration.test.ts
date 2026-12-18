@@ -605,11 +605,16 @@ describeIf("SimCameraHelper shm probe", () => {
     expect(after.connected).toBe(true);
   });
 
-  // Samples frameSeq while `pending` runs, so a stopped source shows up as a gap.
+  // Samples frameSeq while `pending` runs, and for at least `minWindowMs`, so a
+  // stopped source shows up as a gap. The placeholder asks for 30 fps, but on the
+  // CI VM it published about 10 fps (gaps up to 103 ms, 2026-12-17), so one
+  // 100 ms sample after a fast reply could see no new frame.
   async function frameSeqsDuring<T>(
     buffer: ArrayBuffer,
     pending: Promise<T>,
+    minWindowMs = 500,
   ): Promise<{ result: T; seqs: bigint[] }> {
+    const started = performance.now();
     const seqs: bigint[] = [readHeader(buffer).frameSeq];
     let finished = false;
     const sampler = (async () => {
@@ -621,6 +626,8 @@ describeIf("SimCameraHelper shm probe", () => {
     try {
       return { result: await pending, seqs };
     } finally {
+      const left = minWindowMs - (performance.now() - started);
+      if (left > 0) await new Promise((r) => setTimeout(r, left));
       finished = true;
       await sampler;
     }
