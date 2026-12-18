@@ -1766,7 +1766,7 @@ describe("MicInjectors", () => {
           },
           verifyBoot: async () => {
             const same = await injectors.verifyBoot(serial);
-            verifySettled = true;
+            if (!same) verifySettled = true;
             return same;
           },
           log: () => {},
@@ -1793,6 +1793,162 @@ describe("MicInjectors", () => {
       "pid_2.ini:2000:8554",
     );
     expect(injectors.commitOperation("emulator-5554", op)).toBe(true);
+    await injectors.disposeAll();
+  });
+
+  test("rechecks boot identity after reconnect prepareStream and delivers no samples to the new boot", async () => {
+    const clock = new FakeClock();
+    let bootId: string | null = "pid_1.ini:1000:8554";
+    let prepareCalls = 0;
+    let notifySecondPrepare!: () => void;
+    const secondPrepareStarted = new Promise<void>((resolve) => {
+      notifySecondPrepare = resolve;
+    });
+    let releaseSecondPrepare!: () => void;
+    const streamsByBoot: Array<{ boot: string | null; stream: FakeStream }> = [];
+    const endReasons: string[] = [];
+
+    const injectors: MicInjectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          now: () => clock.now,
+          wait: clock.wait,
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          prepareStream: async () => {
+            prepareCalls++;
+            if (prepareCalls === 2) {
+              notifySecondPrepare();
+              await new Promise<void>((resolve) => {
+                releaseSecondPrepare = resolve;
+              });
+            }
+          },
+          openStream: async () => {
+            const stream = fakeStream();
+            streamsByBoot.push({ boot: bootId, stream });
+            return stream;
+          },
+          verifyBoot: () => injectors.verifyBoot(serial),
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+
+    const injector = injectors.get("emulator-5554");
+    const { streamId } = injector.startStream({
+      onEnd: (reason) => endReasons.push(reason),
+    });
+    await clock.advance(0);
+    expect(streamsByBoot.length).toBe(1);
+    expect(streamsByBoot[0]!.boot).toBe("pid_1.ini:1000:8554");
+
+    // Stream fails while boot A is still alive -> catch check sees boot A and schedules reconnect.
+    streamsByBoot[0]!.stream.fail(new Error("injectAudio: transient grpc failure"));
+    await clock.advance(RECORDING_POLL_MS + PACKET_MS);
+    await secondPrepareStarted;
+    expect(prepareCalls).toBe(2);
+    expect(endReasons).toEqual([]);
+
+    // Boot B takes over the serial during reconnect prepareStream.
+    bootId = "pid_2.ini:2000:8554";
+    releaseSecondPrepare();
+    await flush();
+
+    expect(endReasons).toEqual(["disposed"]);
+    expect(injector.pushStreamPcm(streamId, constantPcm(20, 400), 44_100)).toBe(false);
+    expect(injectors.status("emulator-5554")).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    // Boot B must never receive a stream or samples from boot A's source.
+    expect(streamsByBoot.filter((entry) => entry.boot === "pid_2.ini:2000:8554")).toEqual([]);
+    expect(streamsByBoot.length).toBe(1);
+
+    // Next operation on boot B commits cleanly without self-invalidating.
+    const op = injectors.beginOperation();
+    expect(await injectors.syncBoot("emulator-5554", { beforeOperationId: op })).toBe(
+      "pid_2.ini:2000:8554",
+    );
+    expect(injectors.commitOperation("emulator-5554", op)).toBe(true);
+    await injectors.disposeAll();
+  });
+
+  test("disposes on disconnect when boot identity was unknown even if discovery stays unavailable", async () => {
+    const clock = new FakeClock();
+    const streams: FakeStream[] = [];
+    const injectors: MicInjectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          now: () => clock.now,
+          wait: clock.wait,
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          openStream: async () => {
+            const stream = fakeStream();
+            streams.push(stream);
+            return stream;
+          },
+          verifyBoot: () => injectors.verifyBoot(serial),
+          log: () => {},
+        }),
+      readBootId: () => null,
+    });
+
+    const injector = injectors.get("emulator-5554");
+    injector.play(constantPcm(40, 200), { label: "once", loop: false });
+    await clock.advance(100);
+    expect(streams.length).toBe(1);
+    expect(injectors.status("emulator-5554").source).toMatchObject({
+      kind: "audio",
+      label: "once",
+      finished: true,
+    });
+
+    streams[0]!.fail(new Error("injectAudio: grpc-status 14"));
+    await clock.advance(RECORDING_POLL_MS + PACKET_MS);
+    expect(streams.length).toBe(1);
+    expect(injectors.status("emulator-5554")).toMatchObject({
+      stream: "idle",
+      source: { kind: "silence" },
+    });
+    await injectors.disposeAll();
+  });
+
+  test("retries transient gRPC failures when boot identity is known and unchanged", async () => {
+    const clock = new FakeClock();
+    const bootId = "pid_1.ini:1000:8554";
+    const streams: FakeStream[] = [];
+    const injectors: MicInjectors = new MicInjectors({
+      create: (serial) =>
+        new MicInjector(serial, {
+          now: () => clock.now,
+          wait: clock.wait,
+          openAfterRecordingMs: 0,
+          isRecording: async () => true,
+          openStream: async () => {
+            const stream = fakeStream();
+            streams.push(stream);
+            return stream;
+          },
+          verifyBoot: () => injectors.verifyBoot(serial),
+          log: () => {},
+        }),
+      readBootId: () => bootId,
+    });
+
+    const injector = injectors.get("emulator-5554");
+    injector.play(constantPcm(1_000, 100), { label: "tone", loop: true });
+    await clock.advance(0);
+    expect(streams.length).toBe(1);
+
+    streams[0]!.fail(new Error("injectAudio: grpc-status 14"));
+    await clock.advance(RECORDING_POLL_MS + PACKET_MS);
+    expect(streams.length).toBe(2);
+    expect(injectors.status("emulator-5554")).toMatchObject({
+      stream: "streaming",
+      source: { kind: "audio", label: "tone" },
+    });
     await injectors.disposeAll();
   });
 });

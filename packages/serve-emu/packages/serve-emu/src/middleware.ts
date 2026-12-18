@@ -3671,11 +3671,25 @@ export function createRouter(
         return Response.json({ ok: false, error: "serve-emu router is stopping" }, { status: 503 });
       }
       const operationId = micInjectors.beginOperation();
+      const requestedDevice = url.searchParams.get("device")?.trim() || null;
       let serial: string;
-      try {
-        serial = await resolveSerial(url.searchParams.get("device"));
-      } catch (err) {
-        return Response.json({ ok: false, error: errMsg(err) }, { status: 503 });
+      if (
+        req.method === "DELETE" &&
+        url.pathname === "/api/microphone/audio" &&
+        requestedDevice &&
+        micInjectors.has(requestedDevice)
+      ) {
+        // Allow explicitly targeted stops for an existing injector to clear the source and notify
+        // a live socket even during an ADB disconnect while the underlying emulator process and
+        // gRPC call stay alive. Untracked serials still go through `resolveSerial` so arbitrary
+        // `?device=` values cannot create unbounded operation bookkeeping entries.
+        serial = requestedDevice;
+      } else {
+        try {
+          serial = await resolveSerial(requestedDevice);
+        } catch (err) {
+          return Response.json({ ok: false, error: errMsg(err) }, { status: 503 });
+        }
       }
       const response = await handleMicrophoneRequest(req, url, {
         serial,
@@ -3788,7 +3802,6 @@ export function createRouter(
     // The client can go away or send frames while the serial resolves.
     let closed = false;
     let earlyStop = false;
-    let earlyBinaryCount = 0;
     let earlyTextCount = 0;
     const earlyMessages: EarlyMicMessage[] = [];
     const MAX_EARLY_MIC_MESSAGES = 16;
@@ -3804,15 +3817,9 @@ export function createRouter(
         } catch {}
         return;
       }
-      if (earlyBinaryCount >= MAX_EARLY_MIC_MESSAGES) {
-        const oldestBinary = earlyMessages.findIndex((entry) => entry.kind === "binary");
-        if (oldestBinary >= 0) {
-          earlyMessages.splice(oldestBinary, 1);
-          earlyBinaryCount--;
-        }
-      }
-      earlyMessages.push({ kind: "binary", data });
-      earlyBinaryCount++;
+      // Discard pre-attachment PCM frames instead of replaying them once attached, because
+      // recording may have been inactive when they arrived (LLP 0026 Android rule 4). Clients
+      // wait for the initial `mic-status` message before streaming live PCM.
     });
     socket.onTextMessage((text) => {
       if (closed || earlyStop) return;
