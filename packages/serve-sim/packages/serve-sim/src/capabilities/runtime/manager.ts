@@ -174,8 +174,17 @@ export async function releaseSession(
       // launchd's environment died with the device; only local ownership files remain.
       writeManagedStartupDylibs(udid, []);
       rmSync(capabilityConfigPath(udid), { force: true });
-    } else if (!othersRemain) removeCapabilityLoaderSync(udid);
-    else await removeReleasedStartup(udid, previousStartup);
+    } else if (!othersRemain) {
+      try {
+        await removeCapabilityLoader(udid, { requireConfigUnset: true });
+      } catch (error) {
+        if (!isDeviceNotBooted(error)) throw error;
+        writeManagedStartupDylibs(udid, []);
+        rmSync(capabilityConfigPath(udid), { force: true });
+      }
+    } else {
+      await removeReleasedStartup(udid, previousStartup);
+    }
     armedHere.delete(udid);
   });
 }
@@ -654,9 +663,17 @@ export async function disarmStaleCapabilityLoader(udid: string): Promise<boolean
   return true;
 }
 
-export async function removeCapabilityLoader(udid: string): Promise<void> {
+export async function removeCapabilityLoader(
+  udid: string,
+  { requireConfigUnset = false }: { requireConfigUnset?: boolean } = {},
+): Promise<void> {
   if (retainResidentEnrollment(udid)) return;
-  await simctl(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000).catch(() => undefined);
+  let configUnsetError: unknown;
+  try {
+    await simctl(["spawn", udid, "launchctl", "unsetenv", CONFIG_VAR], 15_000);
+  } catch (error) {
+    configUnsetError = error;
+  }
   const rest = withoutOurs(await readInsert(udid), managedStartupDylibs(udid)).join(":");
   const clear =
     rest === ""
@@ -667,6 +684,9 @@ export async function removeCapabilityLoader(udid: string): Promise<void> {
   try {
     unlinkSync(capabilityConfigPath(udid));
   } catch {}
+  // Only session shutdown treats a stale config variable as fatal. A standalone disable must retire its
+  // helper and clear the record once the insert is gone.
+  if (requireConfigUnset && configUnsetError !== undefined) throw configUnsetError;
   armedHere.delete(udid);
 }
 

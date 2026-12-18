@@ -72,6 +72,12 @@ mock.module("../../capabilities/clipboard/session", () => ({
     initialize: async () => {},
     dispose: async () => {
       event("clipboard-dispose");
+      if (process.env.RECORDING_SHUTDOWN_DISPOSE_FAIL === "1") {
+        throw new Error("clipboard disposal failed");
+      }
+      if (process.env.RECORDING_SHUTDOWN_PAUSE_DISPOSE === "1") {
+        await new Promise<void>((resolve) => process.stdin.once("data", () => resolve()));
+      }
     },
   }),
 }));
@@ -115,6 +121,9 @@ mock.module("../../capabilities/runtime/manager", () => ({
   waitForLaunchUpdates: async () => {},
   releaseSession: async () => {
     event("device-disarm");
+    if (process.env.RECORDING_SHUTDOWN_RELEASE_FAIL === "1") {
+      throw new Error("device release failed");
+    }
     armed = false;
   },
   releaseSessionSync: () => {

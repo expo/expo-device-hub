@@ -31,6 +31,7 @@ export async function startDeviceInProcess(
   const { signal } = options;
   signal?.throwIfAborted();
   const resident = await checkResidentEgressBoot(udid);
+  signal?.throwIfAborted();
   await bootDevice(udid, { allowBootedRecovery: !options.requireReady });
   signal?.throwIfAborted();
   // @ref LLP 0011#resident-egress-startup — refuse setup on an already-replaced resident boot
@@ -41,6 +42,7 @@ export async function startDeviceInProcess(
   await onBoot?.();
   signal?.throwIfAborted();
   if (resident) await checkResidentEgressBoot(udid, resident);
+  signal?.throwIfAborted();
   writeServeSimState(gridDeviceState(udid, port, base, streamSettings, sessionToken));
 }
 

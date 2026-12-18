@@ -154,6 +154,8 @@ type SimRes = ServerResponse;
 type SimNext = (err?: unknown) => Promise<void>;
 export type SimMiddleware = WebMiddleware & {
   handleUpgrade(req: SimReq, socket: Socket, head: Buffer): void;
+  /** Stop admitting new HTTP/WebSocket work that can arm devices once shutdown begins. */
+  stopAdmitting(): void;
   dispose(): Promise<void>;
   /** In-process owner call only; never routed over HTTP or WebSockets. */
   configureSession(
@@ -1973,6 +1975,16 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   let selectedSessionDevice = options?.device;
   let configuringSession = false;
   let awaitingAdoption = !!options?.prepareForAdoption;
+  const disposal = new AbortController();
+  const stopAdmitting = () => {
+    if (!disposal.signal.aborted) {
+      disposal.abort(new Error("The Simulator session is stopping"));
+    }
+  };
+  const unavailableReason = () => {
+    if (disposal.signal.aborted) return "The Simulator session is stopping";
+    if (configuringSession || awaitingAdoption) return "The Simulator session is being configured";
+  };
   const execSockets = new Set<UpgradeHandlerWebSocket>();
   const pendingActions = new Set<Promise<unknown>>();
   if (options?.prepareForAdoption) {
@@ -2204,13 +2216,16 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     const selectedDevice = requestedDevice ?? selectedSessionDevice ?? null;
     const devtoolsFrontendBase = base === "/" ? "/devtools-frontend" : `${base}/devtools-frontend`;
 
+    const unavailable = unavailableReason();
     const probe =
       ["GET", "HEAD"].includes(req.method ?? "GET") &&
       (url === base + "/healthz" ||
-        (!configuringSession && [base + "/readyz", base + "/api"].includes(url)));
-    if ((configuringSession || awaitingAdoption) && !probe) {
+        (!configuringSession &&
+          !disposal.signal.aborted &&
+          [base + "/readyz", base + "/api"].includes(url)));
+    if (unavailable && !probe) {
       res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ error: "The Simulator session is being configured" }));
+      res.end(JSON.stringify({ error: unavailable }));
       return;
     }
 
@@ -2593,6 +2608,13 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         body += typeof chunk === "string" ? chunk : chunk.toString();
       });
       req.on("end", () => {
+        const stopReason = unavailableReason();
+        if (stopReason) {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify({ ok: false, error: stopReason }));
+          return;
+        }
         const udid = resolveLifecycleDevice(body, res);
         if (udid === null) return;
         const port = req.socket.localPort ?? 0;
@@ -2604,9 +2626,12 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           gridStateToken(execToken, { requirePreviewToken, loopbackOnly: options?.loopbackOnly }),
           async () => {
             await initializeClipboard(udid, true);
+            disposal.signal.throwIfAborted();
             await armStartupCapabilities(udid);
+            disposal.signal.throwIfAborted();
             await enableNetworkCaptureForStartedDevice(udid, networkCapture);
           },
+          { signal: disposal.signal },
         )
           .then(() => {
             if (res.writableEnded || res.destroyed) return;
@@ -2615,7 +2640,11 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           })
           .catch((error: unknown) => {
             if (res.writableEnded || res.destroyed) return;
-            res.writeHead(500, { "Content-Type": "application/json" });
+            const status = disposal.signal.aborted ? 503 : 500;
+            res.writeHead(status, {
+              "Content-Type": "application/json",
+              ...(status === 503 ? { "Cache-Control": "no-store" } : {}),
+            });
             res.end(
               JSON.stringify({
                 ok: false,
@@ -3470,8 +3499,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     // Upgrades skip the HTTP request path, and the HID and devtools sockets carry no token of
     // their own, so gate them here too.
     if (
-      configuringSession ||
-      awaitingAdoption ||
+      unavailableReason() ||
       !upgradeHostAllowed(req.headers.host) ||
       !assertUpgradeAccess(upgradeAuthHeaders(req.headers), execToken, {
         required: requirePreviewToken,
@@ -3563,8 +3591,8 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         }),
       ))!;
     },
-    get unavailable() {
-      return configuringSession || awaitingAdoption;
+    get unavailableReason() {
+      return unavailableReason();
     },
     pendingActions,
     onCameraFrame: (udid, frame, owner) => {
@@ -3626,8 +3654,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     // Embedded hosts forward accepted sockets and bypass the request gate. The exec channel
     // re-checks the token itself; the helper HID socket does not.
     if (
-      configuringSession ||
-      awaitingAdoption ||
+      unavailableReason() ||
       !upgradeHostAllowed(request.headers.get("host")) ||
       !assertUpgradeAccess(upgradeAuthHeaders(request), execToken, {
         required: requirePreviewToken,
@@ -3741,7 +3768,9 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (verifyBoot) return finish;
     finish();
   };
+  fetchMiddleware.stopAdmitting = stopAdmitting;
   fetchMiddleware.dispose = async () => {
+    stopAdmitting();
     await clipboard?.dispose();
   };
   return fetchMiddleware;

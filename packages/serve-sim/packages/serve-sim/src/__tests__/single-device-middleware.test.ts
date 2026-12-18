@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { existsSync } from "fs";
+import { join } from "path";
 import WebSocket from "ws";
 import * as appDetails from "../foreground-app-details";
+import * as deviceModule from "../device";
+import * as egressModule from "../egress";
 import { foregroundTracker, type ForegroundApp } from "../foreground-tracker";
 import { simMiddleware } from "../middleware";
 import { servePreview, type PreviewServer } from "../runtime";
@@ -291,3 +295,63 @@ test("appstate clears foreground immediately and drops old app metadata", async 
     remove();
   }
 });
+
+test.each([
+  { stage: "before boot", check: 1, boots: 0 },
+  { stage: "before publication", check: 3, boots: 1 },
+])(
+  "stopping during grid verification $stage returns 503 without publishing state",
+  async ({ check, boots }) => {
+    const middleware = simMiddleware({
+      basePath: "/",
+      singleDevice: DEVICE,
+      execToken: TOKEN,
+      clipboard: false,
+    });
+    const startServer = await servePreview({
+      port: 0,
+      host: "127.0.0.1",
+      middleware,
+    });
+    let checkCalls = 0;
+    const reachedCheck = Promise.withResolvers<void>();
+    const resumeCheck = Promise.withResolvers<void>();
+    const bootSpy = spyOn(deviceModule, "bootDevice").mockResolvedValue(undefined);
+    const egressSpy = spyOn(egressModule, "checkResidentEgressBoot").mockImplementation(
+      async () => {
+        checkCalls += 1;
+        if (checkCalls === check) {
+          reachedCheck.resolve();
+          await resumeCheck.promise;
+        }
+        return { pid: 100, startedAt: "boot-1" };
+      },
+    );
+    try {
+      const startOrigin = `http://127.0.0.1:${startServer.port}`;
+      const responsePromise = fetch(`${startOrigin}/grid/api/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ udid: DEVICE }),
+      });
+      await reachedCheck.promise;
+      middleware.stopAdmitting();
+      resumeCheck.resolve();
+
+      const response = await responsePromise;
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({
+        ok: false,
+        error: "The Simulator session is stopping",
+      });
+      expect(bootSpy).toHaveBeenCalledTimes(boots);
+      expect(existsSync(join(stateDirectory.dir, `server-${DEVICE}.json`))).toBe(false);
+    } finally {
+      resumeCheck.resolve();
+      bootSpy.mockRestore();
+      egressSpy.mockRestore();
+      await middleware.dispose();
+      startServer.stop(true);
+    }
+  },
+);
