@@ -151,6 +151,7 @@ function previewApi(device: string, foldable: boolean) {
 }
 
 function installBrowser({ duo }: { duo: boolean }) {
+  const gridRequests: (string | null)[] = [];
   stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   stubGlobal("window", {
     location: {
@@ -193,6 +194,7 @@ function installBrowser({ duo }: { duo: boolean }) {
       );
     }
     if (pathname === "/grid/api") {
+      gridRequests.push(new Headers(init?.headers).get("authorization"));
       return Response.json({
         devices: [
           { device: "device-1", name: duo ? "iPhone Duo" : "iPhone 17 Pro", helper: {} },
@@ -202,6 +204,7 @@ function installBrowser({ duo }: { duo: boolean }) {
     }
     return Response.json({}, { status: 404 });
   });
+  return gridRequests;
 }
 
 async function connect(options: Partial<DeviceConnectionOptions> = {}) {
@@ -251,6 +254,39 @@ test("a device without a hinge exposes no fold, no displays, no model, and rotat
   expect(client().displayCorners).toBeNull();
   await act(async () => client().rotate());
   expect(socket.frames().at(-1)).toEqual({ tag: 0x07, payload: { orientation: "landscape_left" } });
+});
+
+test("screen-only mode recognizes a Duo by name on first connect and with new credentials", async () => {
+  const gridRequests = installBrowser({ duo: true });
+  apiExtra = { chrome: null };
+  const { client, update } = await connect({ screenOnly: true });
+  const panelIds = () => client().displays?.map((display) => display.id);
+  expect(panelIds()).toEqual(["cover", "inner"]);
+  expect(client().fold).not.toBeNull();
+  await update({ token: "new-session" });
+  expect(gridRequests).toEqual([null, "Bearer new-session"]);
+  expect(panelIds()).toEqual(["cover", "inner"]);
+  await update({ token: "new-session", device: "device-2" });
+  expect(client().displays).toBeNull();
+  expect(client().fold).toBeNull();
+});
+
+test("a Duo identified by name keeps both panel streams when the inspector closes", async () => {
+  const gridRequests = installBrowser({ duo: true });
+  apiExtra = { chrome: null };
+  const { client, update } = await connect();
+  const displays = client().displays!;
+  expect(displays.map((display) => display.id)).toEqual(["cover", "inner"]);
+  await act(async () => {
+    for (const display of displays) display.attachVideo(fakeImage() as unknown as HTMLImageElement);
+  });
+  expect(requests).toHaveLength(2);
+  await update({ screenOnly: true });
+  expect(client().displays).toBe(displays);
+  await update({ screenOnly: false });
+  expect(client().displays).toBe(displays);
+  expect(requests).toHaveLength(2);
+  expect(gridRequests).toHaveLength(1);
 });
 
 test("the flat view gets the active display's glass corners, turned with the device", async () => {

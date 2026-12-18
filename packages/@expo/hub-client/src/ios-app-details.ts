@@ -188,13 +188,11 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-// Details (icon included) are immutable per installed build, so cache them
-// process-wide keyed by udid:bundleId — switching between apps re-applies
-// instantly. Rejections are evicted so a transient exec-ws failure retries on
-// the next foreground change instead of pinning the miss forever.
-const detailsCache = new Map<string, Promise<IosAppDetails | null>>();
+// Share completed details only. An in-flight lookup belongs to the inspector
+// that can cancel it, including when another viewer shows the same app.
+const detailsCache = new Map<string, IosAppDetails | null>();
 
-export function getIosAppDetails(
+export async function getIosAppDetails(
   run: RunHostAction,
   udid: string,
   bundleId: string,
@@ -202,11 +200,8 @@ export function getIosAppDetails(
 ): Promise<IosAppDetails | null> {
   const key = `${udid}:${bundleId}:${options.includeIcon !== false}`;
   const cached = detailsCache.get(key);
-  if (cached) return cached;
-  const pending = fetchIosAppDetails(run, udid, bundleId, options).catch((err) => {
-    detailsCache.delete(key);
-    throw err;
-  });
-  detailsCache.set(key, pending);
-  return pending;
+  if (cached !== undefined) return cached;
+  const details = await fetchIosAppDetails(run, udid, bundleId, options);
+  detailsCache.set(key, details);
+  return details;
 }

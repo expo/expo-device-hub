@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { useLayoutEffect } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { androidStreamSettingsPatch, parseAndroidStreamSettings } from "../android-stream-settings";
@@ -233,6 +234,51 @@ for (const outcome of ["success", "failure", "superseded"] as const) {
   });
 }
 
+test("the first reopened encoder snapshot blocks edits until the new read settles", async () => {
+  stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let finishRead!: (response: Response) => void;
+  const fresh = new Promise<Response>((resolve) => {
+    finishRead = resolve;
+  });
+  const methods: string[] = [];
+  stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    methods.push(init?.method ?? "GET");
+    return methods.length === 1 ? Response.json({ maxDimension: 1080 }) : fresh;
+  });
+  const snapshots: [number | undefined, boolean][] = [];
+  let previousUpdate!: ReturnType<typeof useStreamSettingsResource>["updateStreamSettings"];
+  function Harness({ enabled, reopen = false }: { enabled: boolean; reopen?: boolean }) {
+    const { streamSettings, streamSettingsPending, updateStreamSettings } =
+      useStreamSettingsResource({
+        enabled,
+        url: "https://hub.test/stream-settings",
+        initialSettings: null,
+        parse: parseAndroidStreamSettings,
+        toPatch: androidStreamSettingsPatch,
+      });
+    useLayoutEffect(() => {
+      if (enabled && !reopen && !streamSettingsPending) previousUpdate = updateStreamSettings;
+      if (!reopen) return;
+      snapshots.push([streamSettings?.maxDimension, streamSettingsPending]);
+      if (snapshots.length === 1) updateStreamSettings({ maxDimension: 480 });
+    }, [enabled, reopen, streamSettings, streamSettingsPending, updateStreamSettings]);
+    return null;
+  }
+  await act(async () => {
+    renderer = create(<Harness enabled />);
+  });
+  await act(async () => renderer!.update(<Harness enabled={false} />));
+  expect(previousUpdate({ maxDimension: 480 })).toBeUndefined();
+  await act(async () => renderer!.update(<Harness enabled reopen />));
+  expect(previousUpdate({ maxDimension: 480 })).toBeUndefined();
+  expect(snapshots).toEqual([[1080, true]]);
+  expect(methods).toEqual(["GET", "GET"]);
+  await act(async () => finishRead(Response.json({ maxDimension: 720 })));
+  expect(snapshots.at(-1)).toEqual([720, false]);
+  expect(previousUpdate({ maxDimension: 480 })).toBeUndefined();
+  expect(methods).toEqual(["GET", "GET"]);
+});
+
 class ControlSocket {
   static OPEN = 1;
   static instances: ControlSocket[] = [];
@@ -363,8 +409,19 @@ async function androidHarness({
     return Response.json({}, { status: 404 });
   });
   let client!: ReturnType<typeof useAndroidDeviceClient>;
-  function Harness({ device = "emulator-test" }: { device?: string }) {
-    client = useAndroidDeviceClient({ baseUrl: "https://hub.test", device, streamMode: "webrtc" });
+  function Harness({
+    device = "emulator-test",
+    screenOnly = false,
+  }: {
+    device?: string;
+    screenOnly?: boolean;
+  }) {
+    client = useAndroidDeviceClient({
+      baseUrl: "https://hub.test",
+      device,
+      streamMode: "webrtc",
+      screenOnly,
+    });
     return null;
   }
   await act(async () => {
@@ -399,6 +456,9 @@ async function androidHarness({
     },
     changeDevice: async () => {
       await act(async () => renderer!.update(<Harness device="another-emulator" />));
+    },
+    setScreenOnly: async (screenOnly: boolean) => {
+      await act(async () => renderer!.update(<Harness screenOnly={screenOnly} />));
     },
     stallPlayback: async (samples = PLAYBACK_STALL_POLLS + 1) => {
       for (let sample = 0; sample < samples; sample++) {
@@ -593,6 +653,32 @@ test("attaching and remounting the Android video keeps one control socket and us
   expect(hub.captures).toEqual([remounted]);
   expect(hub.client.status).toBe("reconnecting");
 });
+
+for (const reopen of [false, true]) {
+  test(`Android finishes the resolution change with the inspector ${reopen ? "reopened" : "closed"}`, async () => {
+    const hub = await androidHarness();
+    const original = Peer.instances[0]!;
+    await act(async () => hub.client.updateStreamSettings({ maxDimension: 720 }));
+    await hub.setScreenOnly(true);
+    expect(hub.client.capabilities.streamSettings).toBe(false);
+    if (reopen) await hub.setScreenOnly(false);
+    await act(async () => hub.client.updateStreamSettings({ maxDimension: 480 }));
+    expect(hub.writes).toHaveLength(1);
+    expect(original.closeCount).toBe(0);
+    await hub.finishWrite({ maxDimension: 720 });
+    expect(original.closeCount).toBe(1);
+    expect(Peer.instances).toHaveLength(2);
+    expect(hub.client.status).toBe("reconnecting");
+    await hub.paintReplacement();
+    expect(hub.client.status).toBe("streaming");
+    expect(hub.client.streamSettingsPending).toBe(false);
+    if (reopen) expect(hub.client.streamSettings?.maxDimension).toBe(720);
+    else {
+      await act(async () => hub.client.updateStreamSettings({ maxDimension: 480 }));
+      expect(hub.writes).toHaveLength(1);
+    }
+  });
+}
 
 test("Android settings wait for fresh video, preserve the poster past grace, and still time out", async () => {
   const hub = await androidHarness();

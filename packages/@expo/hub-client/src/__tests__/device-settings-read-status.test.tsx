@@ -41,7 +41,10 @@ const ANDROID_RESPONSES: Record<string, object> = {
   "/api/reduce-motion": { ok: true, reduceMotion: { enabled: false } },
   "/api/font-weight": { ok: true, fontWeight: { enabled: false } },
   "/api/high-text-contrast": { ok: true, highTextContrast: { enabled: false } },
-  "/api/software-keyboard": { ok: true, softwareKeyboard: { enabled: true } },
+  "/api/software-keyboard": {
+    ok: true,
+    softwareKeyboard: { enabled: true, hardwareKeyboard: false },
+  },
 };
 
 const { stubGlobal, restoreGlobals } = createGlobalStubs();
@@ -194,11 +197,20 @@ function settingsServer() {
       }
       if (url.pathname === "/android/api") return Response.json({ screenRecording: null });
       const settingPath = url.pathname.replace(/^\/android/, "");
+      if (settingPath === "/api/uimode" && request.method === "POST") {
+        return request.json().then(({ night }: { night: string }) => {
+          writes.push({ device, option: "appearance", value: night === "yes" ? "dark" : "light" });
+          return new Promise<Response>((resolve) => {
+            const finish = () => {
+              state.night = night;
+              resolve(Response.json({ ok: true, night }));
+            };
+            if (state.holdWrites) pendingWrites.push(finish);
+            else finish();
+          });
+        });
+      }
       if (ANDROID_RESPONSES[settingPath]) {
-        // The bootstrap keyboard write is separate from the eight settings reads.
-        if (settingPath === "/api/software-keyboard" && request.method === "POST") {
-          return Response.json(ANDROID_RESPONSES[settingPath]);
-        }
         request.signal.addEventListener("abort", () => state.aborted++, { once: true });
         return new Promise<Response>((resolve) =>
           register({
@@ -486,13 +498,13 @@ async function waitFor(check: () => boolean) {
   }
 }
 
-type ClientProps = { device?: string; enabled?: boolean; token?: string };
+type ClientProps = { device?: string; enabled?: boolean; token?: string; screenOnly?: boolean };
 async function mountClient(platform: DevicePlatform, baseUrl: string, props: ClientProps = {}) {
   const useClient = platform === "ios" ? useIosDeviceClient : useAndroidDeviceClient;
   let client!: DeviceClient;
   const committed: DeviceSettingsStatus[] = [];
-  function Harness({ device = "DEVICE-1", enabled = true, token }: ClientProps) {
-    client = useClient({ baseUrl, device, enabled, token, streamMode: "mjpeg" });
+  function Harness({ device = "DEVICE-1", enabled = true, token, screenOnly }: ClientProps) {
+    client = useClient({ baseUrl, device, enabled, token, screenOnly, streamMode: "mjpeg" });
     useLayoutEffect(() => {
       committed.push(client.deviceSettingsStatus);
     });
@@ -509,6 +521,57 @@ async function mountClient(platform: DevicePlatform, baseUrl: string, props: Cli
 }
 
 for (const platform of ["ios", "android"] as const) {
+  test(`${platform}: reopening the inspector keeps an outstanding setting locked until its reply`, async () => {
+    const server = settingsServer();
+    server.state.mode = "ready";
+    server.state.holdWrites = true;
+    const mounted = await mountClient(platform, server.baseUrl(platform));
+    await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+    expect(mounted.client().appearance).toBe("dark");
+    await act(async () => mounted.client().setAppearance("light"));
+    await waitFor(() => server.writes.length === 1);
+    await mounted.update({ screenOnly: true });
+    expect(mounted.client().deviceSettings).toBeNull();
+    expect(mounted.client().appearance).toBeNull();
+    await mounted.update({ screenOnly: false });
+    await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+    expect(mounted.client().deviceSettingsPending.has("appearance")).toBe(true);
+    expect(mounted.client().deviceSettings?.appearance).toBe("light");
+    await act(async () => mounted.client().setAppearance("dark"));
+    await act(async () => server.finishWrites());
+    await waitFor(() => !mounted.client().deviceSettingsPending.has("appearance"));
+    expect(server.writes).toHaveLength(1);
+    expect(mounted.client().appearance).toBe("light");
+  });
+
+  test(`${platform}: screenOnly stops polling, discards pending reads and resumes on demand`, async () => {
+    const server = settingsServer();
+    const mounted = await mountClient(platform, server.baseUrl(platform));
+    await waitFor(() => server.hasAllReads(platform));
+    const reads = server.reads.length;
+    await mounted.update({ screenOnly: true });
+    await act(async () => {
+      server.reply("DEVICE-1", "ready");
+      server.setHidden(true);
+      server.setHidden(false);
+      mounted.client().setAppearance("light");
+    });
+    await server.settleReads();
+    await advanceTime(5500);
+    expect(server.reads).toHaveLength(reads);
+    expect(server.writes).toHaveLength(0);
+    expect(mounted.client().deviceSettings).toBeNull();
+    expect(mounted.client().deviceSettingsStatus).toBe("idle");
+    expect(mounted.client().appearance).toBeNull();
+
+    server.state.mode = "ready";
+    server.state.night = "no";
+    await mounted.update({ screenOnly: false });
+    await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+    expect(mounted.client().appearance).toBe("light");
+    if (platform === "ios") expect(server.execConnections()).toBe(1);
+  });
+
   test(`${platform}: idle while disabled, loading until read completes, ready without an app`, async () => {
     const server = settingsServer();
     const mounted = await mountClient(platform, server.baseUrl(platform), { enabled: false });
@@ -584,6 +647,29 @@ for (const platform of ["ios", "android"] as const) {
     await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
   });
 }
+
+test("Android: one keyboard read supplies both settings on startup and on refresh", async () => {
+  const server = settingsServer();
+  const mounted = await mountClient("android", server.baseUrl("android"));
+  const keyboardReads = () => server.reads.filter((read) => read.path === "/api/software-keyboard");
+  await waitFor(() => server.hasAllReads("android"));
+  await act(async () => keyboardReads()[0]!.reply("ready"));
+  await waitFor(() => mounted.client().hardwareKeyboardConnected === false);
+  expect(mounted.client().deviceSettingsStatus).toBe("loading");
+
+  server.state.mode = "ready";
+  await act(async () => server.reply("DEVICE-1", "ready"));
+  await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+  await server.settleReads();
+  expect(keyboardReads()).toHaveLength(1);
+  expect(mounted.client().deviceSettings?.["onscreen-keyboard"]).toBe("on");
+  expect(mounted.client().hardwareKeyboardConnected).toBe(false);
+
+  await advanceTime(5000);
+  await waitFor(() => keyboardReads().length > 1);
+  await server.settleReads();
+  expect(keyboardReads()).toHaveLength(2);
+});
 
 test("Android: supported controls remain usable when other endpoints fail", async () => {
   const server = settingsServer();
@@ -1105,6 +1191,31 @@ test("iOS: repeated settings failures back off and visibility restores a prompt 
   });
   await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
   expect(server.reads).toHaveLength(3);
+});
+
+test("iOS: closing before authentication drops queued polls but keeps the write", async () => {
+  const server = settingsServer();
+  server.state.authReady = false;
+  server.state.mode = "ready";
+  const mounted = await mountClient("ios", server.baseUrl("ios"));
+  await waitFor(() => server.state.authRequests === 1);
+  await act(async () => mounted.client().setAppearance("light"));
+  await mounted.update({ screenOnly: true });
+  await mounted.update({ screenOnly: false });
+  await mounted.update({ screenOnly: true });
+  expect(mounted.client().deviceSettingsStatus).toBe("idle");
+
+  await act(async () => server.authenticate());
+  await waitFor(() => server.subscriptions.includes(4));
+  await server.settleReads();
+  expect(server.reads).toHaveLength(0);
+  expect(server.writes).toEqual([{ device: "DEVICE-1", option: "appearance", value: "light" }]);
+
+  await mounted.update({ screenOnly: false });
+  await waitFor(() => mounted.client().deviceSettingsStatus === "ready");
+  expect(server.reads).toHaveLength(1);
+  expect(server.execConnections()).toBe(1);
+  expect(mounted.client().appearance).toBe("light");
 });
 
 test("iOS: settings polls and visibility refreshes pause until the control socket authenticates again", async () => {

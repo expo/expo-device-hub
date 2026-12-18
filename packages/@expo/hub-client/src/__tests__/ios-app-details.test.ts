@@ -146,14 +146,31 @@ describe("fetchIosAppDetails", () => {
 });
 
 describe("getIosAppDetails", () => {
-  test("caches per udid:bundleId and evicts on rejection", async () => {
+  test("one inspector can cancel its lookup without cancelling another's", async () => {
+    let cancel!: () => void;
+    const first = getIosAppDetails(
+      () =>
+        new Promise((_, reject) => {
+          cancel = () => reject(new DOMException("Aborted", "AbortError"));
+        }),
+      "UDID-A",
+      "com.example.shared",
+    );
+    const { run } = fakeRun({ container: ok(APP_PATH), plist: ok("{}") });
+    const second = getIosAppDetails(run, "UDID-A", "com.example.shared");
+    cancel();
+    const results = await Promise.allSettled([first, second]);
+    expect(results[0].status).toBe("rejected");
+    expect(results[1]).toMatchObject({ status: "fulfilled", value: { appPath: APP_PATH } });
+  });
+
+  test("caches completed lookups per udid:bundleId and retries after rejection", async () => {
     let runCount = 0;
     const failing = async (): Promise<ExecResult> => {
       runCount++;
       throw new Error("socket down");
     };
     await expect(getIosAppDetails(failing, "UDID-A", "com.example.cache")).rejects.toThrow();
-    // Rejection evicted the entry, so the retry hits the runner again…
     await expect(getIosAppDetails(failing, "UDID-A", "com.example.cache")).rejects.toThrow();
     expect(runCount).toBe(2);
 
@@ -165,7 +182,6 @@ describe("getIosAppDetails", () => {
     const first = await getIosAppDetails(run, "UDID-A", "com.example.cache");
     const callsAfterFirst = calls.length;
     const second = await getIosAppDetails(run, "UDID-A", "com.example.cache");
-    // …while a resolved value is served from cache without re-running actions.
     expect(second).toBe(first);
     expect(calls.length).toBe(callsAfterFirst);
   });

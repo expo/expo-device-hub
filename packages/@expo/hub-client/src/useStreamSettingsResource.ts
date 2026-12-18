@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { type SessionFetch } from "./session-token";
 import { DEFAULT_DEVICE_STREAM_SETTINGS, sameDeviceStreamSettings } from "./stream-settings";
@@ -15,6 +15,7 @@ type StreamSettingsPatchBuilder = (
 
 interface UseStreamSettingsResourceOptions {
   url: string | null;
+  enabled?: boolean;
   initialSettings: DeviceStreamEncoderSettings | null;
   parse: StreamSettingsParser;
   toPatch: StreamSettingsPatchBuilder;
@@ -25,6 +26,7 @@ interface UseStreamSettingsResourceOptions {
 /** Shared GET/PATCH state machine for serve-sim and serve-emu encoder settings. */
 export function useStreamSettingsResource({
   url,
+  enabled = true,
   initialSettings,
   parse,
   toPatch,
@@ -33,19 +35,24 @@ export function useStreamSettingsResource({
   const [streamSettings, setStreamSettings] = useState<DeviceStreamEncoderSettings | null>(
     initialSettings,
   );
-  const [streamSettingsPending, setStreamSettingsPending] = useState(false);
+  const [settled, setSettled] = useState<{ url: string; fetchImpl: SessionFetch } | null>(null);
+  const [writing, setWriting] = useState(false);
+  // @ref LLP 0013#screen-only-connections — the first snapshot precedes the effect that starts the GET
+  const editable =
+    enabled && url && settled?.url === url && settled.fetchImpl === fetchImpl ? settled : null;
   const requestRef = useRef(0);
   const settingsRef = useRef<DeviceStreamEncoderSettings | null>(initialSettings);
-  const pendingRef = useRef(false);
   const readControllerRef = useRef<AbortController | null>(null);
   const writeControllerRef = useRef<AbortController | null>(null);
-  const abortRequests = useCallback(() => {
-    ++requestRef.current;
-    readControllerRef.current?.abort();
-    readControllerRef.current = null;
-    writeControllerRef.current?.abort();
-    writeControllerRef.current = null;
-  }, []);
+  const editableRef = useRef<typeof editable>(null);
+
+  // A deferred edit must still belong to the inspector that scheduled it.
+  useLayoutEffect(() => {
+    editableRef.current = editable;
+    return () => {
+      editableRef.current = null;
+    };
+  }, [editable]);
 
   const requestStreamSettings = useCallback(
     async (clearPendingWhenDone: boolean) => {
@@ -72,8 +79,7 @@ export function useStreamSettingsResource({
       } finally {
         if (readControllerRef.current === controller) readControllerRef.current = null;
         if (clearPendingWhenDone && !controller.signal.aborted && requestRef.current === request) {
-          pendingRef.current = false;
-          setStreamSettingsPending(false);
+          setSettled({ url, fetchImpl });
         }
       }
     },
@@ -81,25 +87,40 @@ export function useStreamSettingsResource({
   );
 
   useEffect(() => {
-    abortRequests();
     settingsRef.current = initialSettings;
     setStreamSettings(initialSettings);
-    if (!url) {
-      pendingRef.current = false;
-      setStreamSettingsPending(false);
-      return;
-    }
+    setWriting(false);
+    return () => {
+      writeControllerRef.current?.abort();
+      writeControllerRef.current = null;
+    };
+  }, [url, fetchImpl, initialSettings]);
 
-    pendingRef.current = true;
-    setStreamSettingsPending(true);
-    void requestStreamSettings(true);
-    return abortRequests;
-  }, [abortRequests, initialSettings, requestStreamSettings, url]);
+  useEffect(() => {
+    // A PATCH can replace the encoder. Keep its result for the transport even
+    // if the inspector closes, and let its reply supply the current settings.
+    if (enabled && url && writeControllerRef.current) {
+      setSettled({ url, fetchImpl });
+    } else {
+      setSettled(null);
+      if (enabled && url) void requestStreamSettings(true);
+    }
+    return () => {
+      readControllerRef.current?.abort();
+      readControllerRef.current = null;
+    };
+  }, [enabled, fetchImpl, initialSettings, requestStreamSettings, url]);
 
   const updateStreamSettings = useCallback(
     (patch: Partial<DeviceStreamEncoderSettings>) => {
       const requestPatch = toPatch(patch);
-      if (!url || !requestPatch || pendingRef.current || writeControllerRef.current) return;
+      if (
+        !editable ||
+        editableRef.current !== editable ||
+        !requestPatch ||
+        writeControllerRef.current
+      )
+        return;
       const previous = settingsRef.current ?? DEFAULT_DEVICE_STREAM_SETTINGS;
       const optimistic = parse({ ...previous, ...requestPatch }, previous);
       if (!optimistic) return;
@@ -108,12 +129,11 @@ export function useStreamSettingsResource({
       const request = ++requestRef.current;
       const controller = new AbortController();
       writeControllerRef.current = controller;
-      pendingRef.current = true;
       settingsRef.current = optimistic;
       setStreamSettings(optimistic);
-      setStreamSettingsPending(true);
+      setWriting(true);
       // Let the device client wait for the write before replacing its transport.
-      return fetchImpl(url, {
+      return fetchImpl(editable.url, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(requestPatch),
@@ -140,21 +160,21 @@ export function useStreamSettingsResource({
         .finally(() => {
           if (writeControllerRef.current === controller) writeControllerRef.current = null;
           if (!controller.signal.aborted && requestRef.current === request) {
-            pendingRef.current = false;
-            setStreamSettingsPending(false);
+            setWriting(false);
           }
         });
     },
-    [fetchImpl, parse, toPatch, url],
+    [editable, fetchImpl, parse, toPatch],
   );
 
   const refreshStreamSettings = useCallback(() => {
-    void requestStreamSettings(false);
-  }, [requestStreamSettings]);
+    if (enabled) void requestStreamSettings(false);
+  }, [enabled, requestStreamSettings]);
 
   return {
-    streamSettings,
-    streamSettingsPending,
+    streamSettings: enabled ? streamSettings : null,
+    streamSettingsPending: (enabled && !!url && !editable) || writing,
+    streamSettingsWriting: writing,
     updateStreamSettings,
     refreshStreamSettings,
   };

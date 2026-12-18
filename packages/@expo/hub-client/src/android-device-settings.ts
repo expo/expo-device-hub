@@ -194,3 +194,11 @@ export function androidDisplayWidthDpFromPayload(payload: unknown): number | nul
   const widthDp = asRecord(data.displayDensity)?.widthDp;
   return typeof widthDp === "number" && Number.isFinite(widthDp) && widthDp > 0 ? widthDp : null;
 }
+
+/** The hardware keyboard is reported alongside the on-screen keyboard preference. */
+export function androidHardwareKeyboardFromPayload(payload: unknown): boolean | null {
+  const data = asRecord(payload);
+  if (!data || data.ok !== true) return null;
+  const connected = asRecord(data.softwareKeyboard)?.hardwareKeyboard;
+  return typeof connected === "boolean" ? connected : null;
+}

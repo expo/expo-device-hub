@@ -42,24 +42,28 @@ function writeFailureMessage(reason: unknown): string {
 }
 
 /** One simulated-location fix per device, held for whichever backend the caller supplies. */
-export function useDeviceLocation(backend: DeviceLocationBackend | null) {
+export function useDeviceLocation(backend: DeviceLocationBackend | null, enabled = true) {
   const [state, setState] = useState<LocationState>(NO_LOCATION);
   const generationRef = useRef(0);
   const pendingRef = useRef(false);
 
   useEffect(() => {
-    const generation = ++generationRef.current;
+    ++generationRef.current;
     pendingRef.current = false;
     setState(NO_LOCATION);
+  }, [backend]);
+
+  useEffect(() => {
     const read = backend?.read;
-    if (!read) return;
+    if (!enabled || !read) return;
 
     let cancelled = false;
     let reading = false;
     let controller: AbortController | null = null;
 
     const attempt = async () => {
-      if (cancelled || reading) return;
+      if (cancelled || reading || pendingRef.current) return;
+      const generation = generationRef.current;
       reading = true;
       controller = new AbortController();
       try {
@@ -81,11 +85,12 @@ export function useDeviceLocation(backend: DeviceLocationBackend | null) {
       clearInterval(retry);
       controller?.abort();
     };
-  }, [backend]);
+  }, [backend, enabled]);
 
   const write = useCallback((run: () => Promise<DeviceGeoFix | null>) => {
     if (pendingRef.current) return;
-    const generation = generationRef.current;
+    // A read started on reopen must not overwrite a newer fix.
+    const generation = ++generationRef.current;
     pendingRef.current = true;
     setState((current) => ({ ...current, pending: true, error: null }));
     run().then(
@@ -104,19 +109,19 @@ export function useDeviceLocation(backend: DeviceLocationBackend | null) {
 
   const setLocation = useCallback(
     (fix: DeviceGeoFix) => {
-      if (!backend) return;
+      if (!enabled || !backend) return;
       write(() => backend.set(fix));
     },
-    [backend, write],
+    [backend, enabled, write],
   );
 
   const clearLocation = useCallback(() => {
     const clear = backend?.clear;
-    if (!clear) return;
+    if (!enabled || !clear) return;
     write(() => clear().then(() => null));
-  }, [backend, write]);
+  }, [backend, enabled, write]);
 
-  const supported = backend ? (backend.read ? state.supported : true) : false;
+  const supported = enabled && backend && (!backend.read || state.supported);
   const locationCapabilities: DeviceLocationCapabilities = supported
     ? backend?.clear
       ? CLEAR_LOCATION_CAPABILITIES
@@ -124,9 +129,9 @@ export function useDeviceLocation(backend: DeviceLocationBackend | null) {
     : false;
 
   return {
-    location: state.location,
+    location: enabled ? state.location : null,
     locationPending: state.pending,
-    locationError: state.error,
+    locationError: enabled ? state.error : null,
     setLocation,
     clearLocation,
     locationCapabilities,

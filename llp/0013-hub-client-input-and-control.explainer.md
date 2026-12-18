@@ -5,7 +5,7 @@
 **Systems:** HubClient, HubComponents, Hub, ServeSim, ServeEmu
 **Author:** Gabe Debes
 **Date:** 2026-10-06
-**Revised:** 2026-10-21 (input addressed to a display; the input notice shares the screen status layer; Claude Code, directed by Krystof Woldrich), 2026-10-29 (orientation; recording lock), 2026-11-02 (hub-client principle recorded, confirmed by Krystof Woldrich; Claude Code, directed by Krystof Woldrich), 2026-11-03 (dashboard orientation; hub-client is platform and UI agnostic, wording confirmed by Krystof Woldrich; the iPhone Duo's clockwise Rotate and its 3D view, from #248; Claude Code, directed by Krystof Woldrich), 2026-11-09 (single-device sessions keep the left sidebar and show no device lifecycle controls; Claude Code, directed by Krystof Woldrich), 2026-11-09 (observed ordinary-device pose, Codex directed by Gabe Debes), 2026-11-10 (an unknown observed pose keeps the legacy orientation controls; Claude Code, directed by Gabe Debes), 2026-11-11 (a recording that follows folds leaves fold commands free; Claude Code, directed by Krystof Woldrich), 2026-11-17 (the dashboard keeps the Orientation row and locks it; Claude Code, directed by Krystof Woldrich), 2026-11-18 (optional screenshot image controls; Codex directed by Gabe Debes), 2026-11-27 (iOS permission controls, readback, recovery and ordered Android requests)
+**Revised:** 2026-10-21 (input addressed to a display; the input notice shares the screen status layer; Claude Code, directed by Krystof Woldrich), 2026-10-29 (orientation; recording lock), 2026-11-02 (hub-client principle recorded, confirmed by Krystof Woldrich; Claude Code, directed by Krystof Woldrich), 2026-11-03 (dashboard orientation; hub-client is platform and UI agnostic, wording confirmed by Krystof Woldrich; the iPhone Duo's clockwise Rotate and its 3D view, from #248; Claude Code, directed by Krystof Woldrich), 2026-11-09 (single-device sessions keep the left sidebar and show no device lifecycle controls; Claude Code, directed by Krystof Woldrich), 2026-11-09 (observed ordinary-device pose, Codex directed by Gabe Debes), 2026-11-10 (an unknown observed pose keeps the legacy orientation controls; Claude Code, directed by Gabe Debes), 2026-11-11 (a recording that follows folds leaves fold commands free; Claude Code, directed by Krystof Woldrich), 2026-11-17 (the dashboard keeps the Orientation row and locks it; Claude Code, directed by Krystof Woldrich), 2026-11-18 (optional screenshot image controls; Codex directed by Gabe Debes), 2026-11-27 (iOS permission controls, readback, recovery and ordered Android requests), 2026-12-16 (opt-in screen-only connections, Codex)
 **Related:** LLP 0000, LLP 0003, LLP 0004
 
 ## Summary
@@ -36,7 +36,7 @@ serve-sim's client uses the same rules and numbers, with one difference [observe
 The iOS adapter uses the admission socket [observed: `createInputSocket` call in `useIosDevice.ts`]:
 
 - After admission, every Hub client disconnects the Simulator's hardware keyboard so that iOS shows its software keyboard and browser-layout printable characters use the software-character path. This preserves the current Hub default; serve-sim's standalone browser client leaves the selected mode alone [observed: `onAdmitted` in `useIosDevice.ts`; serve-sim `client/client.tsx`].
-- The setting is shared across viewers. An admission or a manual setting changes it for everyone. Settings polls reconcile `hardwareKeyboardConnected` with the backend every 5 s. A read that overlaps admission, disconnect, or manual toggle cannot undo that newer intent. A read started before initialization finishes can briefly report the prior mode; the next poll corrects it [observed: `hardwareKeyboardIntentRef` and the settings refresh in `useIosDevice.ts`].
+- The setting is shared across viewers. An admission or a manual setting changes it for everyone. By default, settings polls reconcile `hardwareKeyboardConnected` with the backend every 5 s. A read that overlaps admission, disconnect, or manual toggle cannot undo that newer intent. A read started before initialization finishes can briefly report the prior mode; the next poll corrects it [observed: `hardwareKeyboardIntentRef` and the settings refresh in `useIosDevice.ts`].
 - Admission sends its hardware-keyboard-off setup frame directly before flushing queued controls. The helper serializes the setting change with subsequent input and gives the guest keyboard a three-second visibility window before a software-character attempt. The helper uses a bounded read-only keyboard probe rather than a full UI snapshot, and a setup revision prevents a new transition from accepting an older probe result. A stalled visibility read cannot hold the shared input queue past that window or schedule late typing; while its single read remains pending, input retains HID fallback. Failed setup sends close the connection and retain fresh pending input for retry [observed: `admit` in `input-socket.ts`; `onAdmitted` in `useIosDevice.ts`; tag `0x0e` in serve-sim `device-session.ts`].
 - A refusal notice clears when a socket is admitted. A config update for the same helper does not clear it. A replaced helper (new `pid` or exec token) gets a new input socket, which clears a client-limit notice and starts a new refusal grace.
 - A lost-input notice expires 5 s after the refusal, also when a socket is admitted sooner or the helper is replaced, because neither brings back lost commands. Selecting another device clears it at once, before that device's config arrives, and so does a new input URL. A restarting helper that briefly reports no config does not [observed: `lostInputTimerRef` in `useIosDevice.ts`]. serve-sim shows it as a toast with the default duration, and dismisses it early only when its input URL changes [observed: `client/client.tsx`, `client/components/app-toasts.tsx`].
@@ -63,6 +63,67 @@ Settings, host actions, logs, events, activity metrics and config updates share 
 - The channel retries after 1.5 s. When the config subscription ends, HTTP discovery also runs 1.5 s later, to recover rotated credentials [observed: config subscription effect in `useIosDevice.ts`].
 - Settings polls pause while the channel is down and read again once it authenticates [observed: `onConnectionChange` in `control-socket.ts`]. A read in flight when the channel drops is rejected, never replayed. An ended stream or a subscription change does not interrupt settings.
 - The metrics subscription drives `activityStatus`: `loading` on subscribe, `ready` on stream metadata or a sample, and `error` when the stream ends or the channel drops.
+
+## Screen-only connections
+
+`DeviceConnectionOptions.screenOnly` defaults to false. A consumer that renders
+only the device screen can turn it on without replacing its video peer or input
+socket. The option controls requests at the provider. Selecting fewer values with
+`useDeviceScreenClient` only limits which changes render the consumer [observed:
+`DeviceClientProvider.tsx`, `useDeviceScreenClient.ts`, `useIosDevice.ts`,
+`useAndroidDevice.ts` and `__tests__/screen-only.test.tsx`].
+
+Both adapters stop reading the foreground app, activity metrics, device
+settings and encoder settings. Camera, location and app permissions are
+unavailable. Activity and settings report `idle`. Turning the option off starts
+fresh reads. Replies to old settings reads cannot populate the new state.
+On iOS, discovery tracks its own failures for the connection. Opening the
+inspector leaves discovery running. Settings and activity report a current
+failure, or start at `loading` if the helper has recovered. The new metrics
+subscription leaves attached logs and events on their original subscriptions
+[observed: `useDeviceSettingsReadStatus.ts`,
+`useActivityStatus.ts`, `useIosDevice.ts`, `__tests__/screen-only.test.tsx`
+and `__tests__/activity-status.test.tsx`].
+
+Closing the iOS inspector removes unsent settings polls from the shared
+control channel, even while it is waiting for authentication. It leaves
+writes and the config subscription in place [observed: `exec-ws.ts`,
+`useIosDevice.ts` and `__tests__/device-settings-read-status.test.tsx`].
+It also cancels the foreground app lookup before the next host action.
+Viewers share completed bundle details only, so closing one inspector cannot
+cancel another viewer's lookup or prevent a retry [observed: `ios-app-details.ts`,
+`useIosDevice.ts` and `__tests__/screen-only.test.tsx`].
+
+Device settings keep their pending writes across inspector toggles. A fresh
+read skips keys whose writes are still pending or overlapped the read [observed:
+`useIosDevice.ts`, `useAndroidDevice.ts` and
+`__tests__/device-settings-read-status.test.tsx`].
+Location writes and Android camera updates also stay pending until they settle.
+iOS keeps the last confirmed fix for the same simulator because serve-sim has no
+location read [observed: `useDeviceLocation.ts`, `useAndroidCamera.ts`,
+`useIosDevice.ts` and `__tests__/screen-only.test.tsx`].
+
+Closing the inspector cancels encoder reads and lets a pending write finish for
+the same device. On reopen, even the first snapshot locks edits until the fresh
+read settles or the pending write supplies the result. Delayed edits from an
+earlier inspector cannot cancel that read or overwrite its result. A successful
+Android encoder change still restarts WebRTC and waits for fresh video. Reading the
+settings leaves the peer alone [observed:
+`useStreamSettingsResource.ts`, `useAndroidDevice.ts`,
+`__tests__/webrtc-stream-restart.test.tsx` and `__tests__/screen-only.test.tsx`].
+
+iOS keeps the config subscription on the shared control channel so a replacement
+helper can still take over. Input admission still sends the keyboard setup frame.
+Both adapters skip the device list except when iOS lacks a DeviceKit identifier
+and a positive hinge report. In that case the name can be the only way to
+identify a Duo. iOS looks it up even on a screen-only start and keeps it across
+helper restarts for the same device and credentials. Both panel streams stay
+attached across inspector toggles
+[observed: `useIosDevice.ts` and `__tests__/ios-hinge.test.tsx`].
+Android keeps the device metadata, fold and stream source reads for orientation,
+recording locks, fold shortcuts and the [playback watchdog](0012-hub-client-webrtc-recovery.explainer.md#playback-watchdog)
+[observed: `useAndroidDevice.ts`, `useAndroidFold.ts` and
+`useDeviceKeyboard.ts`].
 
 ## Keyboard input
 
@@ -272,9 +333,19 @@ The iOS inspector keeps the Permissions section and its expanded state while
 the connection starts. The Hub and standalone preview clear the app target on a
 serve-sim `foreground-clear` event ([LLP 0003](0003-serve-sim-http-api.spec.md#routes)). The Hub
 refreshes after reconnect when the foreground app has loaded rows or pending
-writes, even with the inspector closed. [observed: `useIosDevice.ts`;
+writes, even with the Permissions section collapsed. [observed: `useIosDevice.ts`;
 `packages/@expo/hub-components/src/dashboard/InspectorSections.tsx`; serve-sim
 `src/client/client.tsx`]
+
+In screen-only mode both adapters keep the same permission backend for the
+same device and credentials. Closing the inspector drops idle rows. In the
+default mode, a cleared foreground app keeps them, so the same app shows its
+cached rows when it comes back to the foreground. A pending
+write keeps its own ordered readback, so reopening does not invalidate that
+reply or duplicate the request. If a write fails while hidden, recovery waits
+until the same app is active again. Other permission lists stay lazy [observed:
+`useAppPermissions.ts`, `useIosDevice.ts`, `useAndroidDevice.ts`,
+`__tests__/screen-only.test.tsx` and `__tests__/use-app-permissions.test.tsx`].
 
 The Hub allows 125 seconds for permission replies, covering serve-sim's default
 120-second execution budget. Queue waits or a raised `SERVE_SIM_ACTION_TIMEOUT_MS`
