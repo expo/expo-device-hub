@@ -180,6 +180,7 @@ function DuoPanelStream({
         onStreamingChange={setStreaming}
         onStreamTouch={ignoreSourceTouch}
         hideControls
+        holdLastFrame={false}
         playbackGroup={playbackGroup}
         playbackOverlayTarget={activeScreenId === screenId ? playbackOverlayTarget : null}
       />

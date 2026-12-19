@@ -870,7 +870,11 @@ function AppWithConfig({
       };
   const [avccFallback, dispatchAvccFallback] = useReducer(avccFallbackReducer, initialAvccFallback);
   /// Whether this device has streamed, so that the pill reads a lost stream as reconnecting.
+  /// Only a device change resets it, as the view's own flag is.
   const [hadStreamed, setHadStreamed] = useState(false);
+  useEffect(() => {
+    setHadStreamed(false);
+  }, [config.streamUrl]);
   useEffect(() => {
     if (streaming) setHadStreamed(true);
   }, [streaming]);
@@ -890,7 +894,6 @@ function AppWithConfig({
   // Re-arm AVCC whenever the target stream changes (device switch / reconnect).
   useEffect(() => {
     setStreaming(false);
-    setHadStreamed(false);
     dispatchAvccFallback("reset");
     setWebRtcCodecOverride(null);
     // The session a pending restart was scheduled for is being replaced.
@@ -939,13 +942,9 @@ function AppWithConfig({
     if (!wantsWebRtcVideo || streaming) ladderRestart.cancel();
   }, [ladderRestart, streaming, wantsWebRtcVideo]);
   const onPanelAvccError = useCallback(() => dispatchAvccFallback("error"), []);
-  const lockedWebRtcError =
-    streamTransportLocked && webrtc.failure && !webrtc.error
-      ? "WebRTC streaming failed. HTTP fallback is disabled for this session."
-      : null;
-  // A transport retry recovers by itself, so the view shows it as a reconnect, not an error.
-  const streamError =
-    useWebRtcVideo && !webrtc.retrying ? (webrtc.error ?? lockedWebRtcError) : null;
+  // A transport retry and a codec failure both recover by themselves (the next codec, or the
+  // ladder restart), so the view shows them as a reconnect, not an error.
+  const streamError = useWebRtcVideo && !webrtc.retrying ? webrtc.error : null;
   // One-shot startup window; the JPEG seed paints immediately but only a
   // decoded H.264 frame proves AVCC is viable and cancels this fallback.
   useEffect(() => {

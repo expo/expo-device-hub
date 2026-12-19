@@ -27,6 +27,7 @@ import { observeVideoDimensions } from "./video-dimensions.js";
 import { captureVideoFrame } from "./video-frame-capture.js";
 import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
+import { ReloadIcon } from "../icons";
 
 // Custom round cursor matching the finger dot indicator
 const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='12' cy='12' r='9' fill='rgba(255,255,255,0.45)' stroke='rgba(0,0,0,0.55)' stroke-width='1.25' filter='drop-shadow(0 1px 2px rgba(0,0,0,0.45))'/%3E%3C/svg%3E") 12 12, pointer`;
@@ -96,6 +97,11 @@ export interface SimulatorViewProps {
   onScreenConfigChange?: (config: StreamConfig) => void;
   /** Hide the bottom controls bar (Home button + FPS). */
   hideControls?: boolean;
+  /**
+   * Show the last WebRTC frame while the stream reconnects. Off where the view only feeds
+   * another renderer, such as the Duo 3D scene, which keeps its own last texture.
+   */
+  holdLastFrame?: boolean;
   /** Called when streaming state changes (true = frames are flowing). */
   onStreamingChange?: (streaming: boolean) => void;
   /** Connection quality indicator: green (good), yellow (degraded), red (poor). */
@@ -147,6 +153,7 @@ export function SimulatorView({
   streamConfig,
   onScreenConfigChange,
   hideControls,
+  holdLastFrame = true,
   onStreamingChange,
   connectionQuality,
   streamMode = "avcc",
@@ -263,7 +270,10 @@ export function SimulatorView({
 
   useEffect(() => {
     setPlaybackIssue(null);
-    if (!useWebRtc) return;
+    if (!useWebRtc) {
+      setLastFrame(null);
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     let settled = false;
@@ -275,6 +285,8 @@ export function SimulatorView({
       if (stopped || settled) return;
       dimensionObserver?.check();
       settled = true;
+      // The staleness check would otherwise judge the new stream by the old one's last frame.
+      lastFrameAtRef.current = Date.now();
       setLastFrame(null);
       onWebRtcFrame?.();
       setConnected(true);
@@ -343,15 +355,16 @@ export function SimulatorView({
       }
       playbackRef.current = null;
       // Keep the last frame up while the stream reconnects, but never another device's frame.
-      if (urlRef.current === attachedUrl) {
+      // A detached video means the view is unmounting or leaving WebRTC: nothing to hold.
+      if (urlRef.current !== attachedUrl) {
+        setLastFrame(null);
+      } else if (holdLastFrame && video.isConnected) {
         const frame = captureVideoFrame(video);
         if (frame) setLastFrame(frame);
-      } else {
-        setLastFrame(null);
       }
       video.srcObject = null;
     };
-  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup]);
+  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup, holdLastFrame]);
 
   useEffect(() => {
     if (connected) setHadFrame(true);
@@ -711,7 +724,16 @@ export function SimulatorView({
         setConnected(false);
       }
     }, 1000);
-    return () => clearInterval(interval);
+    // No frame callbacks run while the tab is hidden, so the first tick after return would see
+    // a stale frame time and flash the reconnect state. Start the window over instead.
+    const onVisibilityChange = () => {
+      if (!document.hidden && lastFrameAtRef.current) lastFrameAtRef.current = Date.now();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [useWebRtc]);
 
   // External MJPEG only knows the stream is alive when frames arrive. Without
@@ -1491,7 +1513,7 @@ export function SimulatorView({
                 onClick={() => window.location.reload()}
                 className="mt-2 inline-flex h-[34px] items-center gap-1.5 rounded-full bg-white px-4 text-[13px] font-medium text-page hover:bg-gray-200"
               >
-                <ReloadIcon />
+                <ReloadIcon size={14} />
                 Reload
               </button>
             </div>
@@ -1636,25 +1658,6 @@ function Spinner({ size = 18 }: { size?: number }) {
       className="animate-spin"
     >
       <path d="M21 12a9 9 0 1 1-6.22-8.56" stroke="#fff" strokeWidth={2.5} strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function ReloadIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width={14}
-      height={14}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2.25}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
-      <path d="M21 3v5h-5" />
     </svg>
   );
 }

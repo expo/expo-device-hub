@@ -246,12 +246,17 @@ Codec fallback and transport recovery are distinct:
 
 What the viewer sees follows the same split. While a transport retry is pending,
 the preview shows the last frame in an image in place of the video, dims it, and shows
-"Reconnecting…"; the retry's message is not shown as an error. Only a terminal
-failure shows its message, with a Reload button. Before the first frame the
-preview shows "Connecting…" [observed: `retrying` in
+"Reconnecting…"; the retry's message goes to the console, not the screen. A codec
+failure is shown the same way, since the next codec or the ladder restart recovers
+it. A final WebRTC failure, or an error from the HTTP paths, shows its message with
+a Reload button. Before the first frame the preview shows "Connecting…". Duo panels
+don't hold the last frame: they only feed the 3D scene, which keeps its own last
+texture [observed: `retrying` in
 `src/client/hooks/use-webrtc-stream.ts`, `streamPhase` in
 `src/client/simulator/stream-phase.ts`, `captureVideoFrame` in
-`src/client/simulator/video-frame-capture.ts`]. An image, not the video's
+`src/client/simulator/video-frame-capture.ts`, `holdLastFrame` in
+`src/client/components/duo-panel-streams.tsx`, `currentSource` in
+`src/client/simulator/duo-scene.ts`]. An image, not the video's
 `poster`: Chrome paints a sourceless video with a poster black once a scrim
 covers it [observed: headed Chrome on macOS, 2026-12-19].
 

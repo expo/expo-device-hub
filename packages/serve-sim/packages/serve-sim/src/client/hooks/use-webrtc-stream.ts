@@ -245,6 +245,7 @@ export function useWebRtcStream({
       if (stopped || failing) return;
       failing = true;
       setRetrying(false);
+      console.warn(`WebRTC ${codec} playback failed.`);
       closePeer();
       void closeRemoteSession().finally(() => {
         if (!stopped) setFailure({ sessionId, kind: "codec", codec });
@@ -262,6 +263,8 @@ export function useWebRtcStream({
       );
       setError(`${message} Retrying...`);
       setRetrying(true);
+      // The viewer sees "Reconnecting…", so the console is the only place the cause shows.
+      console.warn(`${message} Retrying in ${delay} ms.`);
       closePeer();
       void closeRemoteSession().finally(() => {
         if (stopped) return;

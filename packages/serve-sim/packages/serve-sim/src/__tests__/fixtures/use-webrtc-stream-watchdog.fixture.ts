@@ -432,6 +432,36 @@ test("a final failure is never reported as reconnecting", async () => {
   expect(updates).not.toContain(true);
 });
 
+function fireTransportRetry() {
+  const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
+  if (!retry) throw new Error("Expected the transport retry to be armed");
+  timers.delete(retry[0]);
+  updates = [];
+  retry[1].callback();
+}
+
+test("a final failure during a retry stops reporting reconnecting", async () => {
+  await start("visible", 404, true);
+  offerStatus = 403;
+  fireTransportRetry();
+  await reconnect();
+  expect(failures()).toMatchObject([{ kind: "permanent" }]);
+  expect(updates).toContain(false);
+});
+
+test("a codec failure during a retry stops reporting reconnecting", async () => {
+  await start("visible", 404, true);
+  offerStatus = 200;
+  fireTransportRetry();
+  await reconnect();
+  expect(fireTimer()).toBe(4_000);
+  await flush();
+  resolveStats(0);
+  await flush();
+  expect(failures()).toMatchObject([{ kind: "codec" }]);
+  expect(updates).toContain(false);
+});
+
 /// Retrying here would be worse than failing: the reported failure is what hands the session
 /// to HTTP, and that puts a picture back straight away.
 test("a session that can fall back to HTTP reports the 404 instead of retrying", async () => {
