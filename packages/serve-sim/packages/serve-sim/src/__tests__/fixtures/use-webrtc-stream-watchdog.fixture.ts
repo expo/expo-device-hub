@@ -407,6 +407,31 @@ test("a locked session waits out an offer rejected with 404", async () => {
   expect(updates).not.toContain("WebRTC offer failed: HTTP 404. Retrying...");
 });
 
+/// The viewer sees "Reconnecting" for the whole wait, including the renegotiation that follows
+/// the backoff, and not an error. Only a painted frame ends it. `setRetrying` is the hook's only
+/// boolean setter, so `true` and `false` in `updates` are its writes.
+test("a transport retry reports reconnecting until a frame paints", async () => {
+  const hook = await start("visible", 404, true);
+  expect(updates).toContain(true);
+
+  const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
+  if (!retry) throw new Error("Expected the transport retry to be armed");
+  timers.delete(retry[0]);
+  updates = [];
+  retry[1].callback();
+  offerStatus = 200;
+  await reconnect();
+  expect(updates).not.toContain(false);
+
+  hook.markFrameDecoded();
+  expect(updates).toContain(false);
+});
+
+test("a final failure is never reported as reconnecting", async () => {
+  await start("visible", 403, true);
+  expect(updates).not.toContain(true);
+});
+
 /// Retrying here would be worse than failing: the reported failure is what hands the session
 /// to HTTP, and that puts a picture back straight away.
 test("a session that can fall back to HTTP reports the 404 instead of retrying", async () => {
