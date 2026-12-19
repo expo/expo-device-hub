@@ -95,6 +95,9 @@ export function useWebRtcStream({
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [failure, setFailure] = useState<WebRtcStreamFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /// Waiting out a transport failure, from the failure until the next painted frame. `error`
+  /// then names the cause but is not one to show: recovery is automatic.
+  const [retrying, setRetrying] = useState(false);
   const [retryGeneration, setRetryGeneration] = useState(0);
   const [peerConnection, setPeerConnection] = useState<RTCPeerConnection | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -133,11 +136,13 @@ export function useWebRtcStream({
     }
     setFailure(null);
     setError(null);
+    setRetrying(false);
   }, []);
 
   useEffect(() => {
     transportRetryAttemptRef.current = 0;
     stallReconnectAtRef.current = null;
+    setRetrying(false);
   }, [enabled, offerUrl, closeUrl, codec, iceServers]);
 
   useEffect(() => {
@@ -229,6 +234,7 @@ export function useWebRtcStream({
     const failPermanently = (message: string) => {
       if (stopped || failing) return;
       failing = true;
+      setRetrying(false);
       setError(message);
       setFailure({ sessionId, kind: "permanent" });
       closePeer();
@@ -238,6 +244,7 @@ export function useWebRtcStream({
     const failCodec = () => {
       if (stopped || failing) return;
       failing = true;
+      setRetrying(false);
       closePeer();
       void closeRemoteSession().finally(() => {
         if (!stopped) setFailure({ sessionId, kind: "codec", codec });
@@ -254,6 +261,7 @@ export function useWebRtcStream({
         TRANSPORT_RETRY_MAX_MS,
       );
       setError(`${message} Retrying...`);
+      setRetrying(true);
       closePeer();
       void closeRemoteSession().finally(() => {
         if (stopped) return;
@@ -463,6 +471,7 @@ export function useWebRtcStream({
     stream,
     failure,
     error,
+    retrying,
     markFrameDecoded,
     peerConnection,
     sessionId,

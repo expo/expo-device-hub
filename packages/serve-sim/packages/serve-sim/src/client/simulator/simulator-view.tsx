@@ -20,9 +20,11 @@ import { digitalCrownDeltaFromWheel } from "./digital-crown.js";
 import { createFrameScrollSender, wheelDeltaToPixels } from "./scroll-wheel.js";
 import { resolveScreenConfigUpdate, type ScreenConfigSource } from "./screen-config-state.js";
 import { resolveSimulatorStreamRouting } from "./simulator-stream-routing.js";
+import { streamPhase } from "./stream-phase.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
+import { captureVideoFrame } from "./video-frame-capture.js";
 import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
 
@@ -177,7 +179,13 @@ export function SimulatorView({
   const inputLayerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
+  /// Whether this device has shown a frame, so that losing the stream reads as a reconnect.
+  const [hadFrame, setHadFrame] = useState(false);
+  /// The last WebRTC frame, shown in place of the video until a new stream paints.
+  const [lastFrame, setLastFrame] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const urlRef = useRef(url);
+  urlRef.current = url;
   const [screenSize, setScreenSize] = useState<StreamConfig | null>(null);
   const screenSizeRef = useRef<StreamConfig | null>(null);
   const hasAuthoritativeScreenConfigRef = useRef(false);
@@ -262,10 +270,12 @@ export function SimulatorView({
     let stopped = false;
     let videoFrameCallback = 0;
     let dimensionObserver: ReturnType<typeof observeVideoDimensions> | null = null;
+    const attachedUrl = urlRef.current;
     const onFirstFrame = () => {
       if (stopped || settled) return;
       dimensionObserver?.check();
       settled = true;
+      setLastFrame(null);
       onWebRtcFrame?.();
       setConnected(true);
       setError(null);
@@ -332,14 +342,27 @@ export function SimulatorView({
         playback.dispose();
       }
       playbackRef.current = null;
+      // Keep the last frame up while the stream reconnects, but never another device's frame.
+      if (urlRef.current === attachedUrl) {
+        const frame = captureVideoFrame(video);
+        if (frame) setLastFrame(frame);
+      } else {
+        setLastFrame(null);
+      }
       video.srcObject = null;
     };
   }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup]);
 
   useEffect(() => {
+    if (connected) setHadFrame(true);
+  }, [connected]);
+
+  useEffect(() => {
     hasAuthoritativeScreenConfigRef.current = false;
     screenSizeRef.current = null;
     setScreenSize(null);
+    setHadFrame(false);
+    setLastFrame(null);
   }, [url, wsUrlProp]);
 
   // Notify parent when streaming state changes
@@ -1004,6 +1027,8 @@ export function SimulatorView({
     transform: `${streamImageStyle.transform ?? ""} scale(${CANVAS_SEAM_OVERSHOOT})`,
   };
 
+  const phase = streamPhase({ live: connected, hadFrame, failed: !!error });
+
   const playbackOverlay =
     useWebRtc && playbackIssue && !error && playbackOverlayTarget !== null ? (
       <div
@@ -1099,7 +1124,23 @@ export function SimulatorView({
           }
         >
           {useWebRtc ? (
-            <video ref={videoRef} muted playsInline autoPlay style={streamImageStyle} />
+            <>
+              <video
+                ref={videoRef}
+                muted
+                playsInline
+                autoPlay
+                style={lastFrame ? { ...streamImageStyle, opacity: 0 } : streamImageStyle}
+              />
+              {lastFrame && (
+                <img
+                  src={lastFrame}
+                  alt=""
+                  draggable={false}
+                  style={{ ...streamImageStyle, pointerEvents: "none" }}
+                />
+              )}
+            </>
           ) : useAvcc ? (
             <canvas ref={canvasRef} style={canvasStyle} />
           ) : (
@@ -1423,23 +1464,36 @@ export function SimulatorView({
               />
             </>
           )}
-          {!playbackIssue && !connected && !error && (
-            <div style={{ ...overlayStyle, ...imageStyle }}>
-              <span style={{ color: "#888", fontSize: 14 }}>Connecting...</span>
+          {phase === "connecting" && !playbackIssue && (
+            <div style={{ ...overlayStyle, ...imageStyle, gap: 8 }}>
+              <Spinner />
+              <span style={overlayLabelStyle}>Connecting…</span>
             </div>
           )}
-          {error && (
-            <div style={overlayStyle}>
-              <span
-                style={{
-                  color: "#f44",
-                  fontSize: 14,
-                  padding: 20,
-                  textAlign: "center",
-                }}
-              >
+          {phase === "reconnecting" && !playbackIssue && (
+            <div style={reconnectingOverlayStyle}>
+              <div role="status" style={reconnectingToastStyle}>
+                <Spinner size={14} />
+                <span style={overlayLabelStyle}>Reconnecting…</span>
+              </div>
+            </div>
+          )}
+          {phase === "failed" && (
+            <div role="alert" style={failedOverlayStyle}>
+              <span style={{ color: "#fff", fontSize: 16, fontWeight: 600 }}>
+                {hadFrame ? "Lost connection" : "Couldn't connect"}
+              </span>
+              <span style={{ color: "rgba(255,255,255,0.65)", fontSize: 13, maxWidth: 260 }}>
                 {error}
               </span>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="mt-2 inline-flex h-[34px] items-center gap-1.5 rounded-full bg-white px-4 text-[13px] font-medium text-page hover:bg-gray-200"
+              >
+                <ReloadIcon />
+                Reload
+              </button>
             </div>
           )}
           {playbackOverlay &&
@@ -1534,6 +1588,76 @@ const overlayStyle: React.CSSProperties = {
   justifyContent: "center",
   background: "rgba(0,0,0,0.8)",
 };
+
+const overlayLabelStyle: React.CSSProperties = {
+  color: "rgba(255,255,255,0.8)",
+  fontSize: 14,
+  fontWeight: 500,
+};
+
+/// The last frame stays visible underneath, dimmed so it does not read as live.
+const reconnectingOverlayStyle: React.CSSProperties = {
+  ...overlayStyle,
+  background: "rgba(0,0,0,0.45)",
+  backdropFilter: "blur(4px) saturate(0.6)",
+  WebkitBackdropFilter: "blur(4px) saturate(0.6)",
+};
+
+const reconnectingToastStyle: React.CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  height: 36,
+  padding: "0 14px",
+  borderRadius: 18,
+  background: "rgba(24,24,24,0.85)",
+  border: "1px solid rgba(255,255,255,0.12)",
+};
+
+const failedOverlayStyle: React.CSSProperties = {
+  ...overlayStyle,
+  flexDirection: "column",
+  gap: 6,
+  padding: 24,
+  textAlign: "center",
+  background: "rgba(0,0,0,0.7)",
+  backdropFilter: "blur(10px) grayscale(1)",
+  WebkitBackdropFilter: "blur(10px) grayscale(1)",
+};
+
+function Spinner({ size = 18 }: { size?: number }) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className="animate-spin"
+    >
+      <path d="M21 12a9 9 0 1 1-6.22-8.56" stroke="#fff" strokeWidth={2.5} strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function ReloadIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      width={14}
+      height={14}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.25}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  );
+}
 
 const FINGER_DOT_SIZE = 20;
 

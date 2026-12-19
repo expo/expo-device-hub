@@ -66,6 +66,7 @@ import { WS_MSG_CONFIG } from "../socket/input-protocol";
 import { ShareSessionButton } from "./components/share-session-button";
 import { SimulatorResizeSizeBadge } from "./components/simulator-resize-size-badge";
 import { StreamStatusPill } from "./components/stream-status-pill";
+import { streamPhase } from "./simulator/stream-phase";
 import { HingeControls } from "./components/hinge-controls";
 import { previewScreenConfig, screenConfigsEqual } from "./simulator/screen-config-state";
 import { HINGE_POSES } from "../hinge-control";
@@ -868,6 +869,11 @@ function AppWithConfig({
         onResetCodec: restartWebRtcStream,
       };
   const [avccFallback, dispatchAvccFallback] = useReducer(avccFallbackReducer, initialAvccFallback);
+  /// Whether this device has streamed, so that the pill reads a lost stream as reconnecting.
+  const [hadStreamed, setHadStreamed] = useState(false);
+  useEffect(() => {
+    if (streaming) setHadStreamed(true);
+  }, [streaming]);
   // `?codec=mjpeg` forces the JPEG fallback path even where WebCodecs exists —
   // an escape hatch for browsers whose H.264 decode misbehaves, and the way to
   // exercise the MJPEG pipeline in a browser that would otherwise pick AVCC.
@@ -884,6 +890,7 @@ function AppWithConfig({
   // Re-arm AVCC whenever the target stream changes (device switch / reconnect).
   useEffect(() => {
     setStreaming(false);
+    setHadStreamed(false);
     dispatchAvccFallback("reset");
     setWebRtcCodecOverride(null);
     // The session a pending restart was scheduled for is being replaced.
@@ -936,6 +943,9 @@ function AppWithConfig({
     streamTransportLocked && webrtc.failure && !webrtc.error
       ? "WebRTC streaming failed. HTTP fallback is disabled for this session."
       : null;
+  // A transport retry recovers by itself, so the view shows it as a reconnect, not an error.
+  const streamError =
+    useWebRtcVideo && !webrtc.retrying ? (webrtc.error ?? lockedWebRtcError) : null;
   // One-shot startup window; the JPEG seed paints immediately but only a
   // decoded H.264 frame proves AVCC is viable and cancels this fallback.
   useEffect(() => {
@@ -1917,7 +1927,11 @@ function AppWithConfig({
                   )}
                 </span>
                 <StreamStatusPill
-                  streaming={streaming}
+                  phase={streamPhase({
+                    live: streaming,
+                    hadFrame: hadStreamed,
+                    failed: !!streamError,
+                  })}
                   inputUnavailable={streamConfig?.inputUnavailable}
                   keyboardUnavailable={streamConfig?.keyboardUnavailable}
                 />
@@ -2011,7 +2025,7 @@ function AppWithConfig({
                     streamMode={useWebRtcVideo ? "webrtc" : useAvccVideo ? "avcc" : "mjpeg"}
                     webRtcStream={webrtc.stream}
                     onWebRtcFrame={markWebRtcFrameDecoded}
-                    streamError={useWebRtcVideo ? (webrtc.error ?? lockedWebRtcError) : null}
+                    streamError={streamError}
                     onAvccError={() => dispatchAvccFallback("error")}
                     onAvccDecodedFrame={() => dispatchAvccFallback("decoded-frame")}
                     subscribeFrame={useAvccVideo ? undefined : mjpeg.subscribeFrame}
