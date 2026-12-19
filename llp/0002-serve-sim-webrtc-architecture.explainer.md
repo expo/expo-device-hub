@@ -253,12 +253,16 @@ a Reload button. Before the first frame the preview shows "Connecting…". Duo p
 don't hold the last frame: they only feed the 3D scene, which keeps its own last
 texture [observed: `retrying` in
 `src/client/hooks/use-webrtc-stream.ts`, `streamPhase` in
-`src/client/simulator/stream-phase.ts`, `captureVideoFrame` in
+`src/client/simulator/stream-phase.ts`, `createFrameKeeper` in
 `src/client/simulator/video-frame-capture.ts`, `holdLastFrame` in
 `src/client/components/duo-panel-streams.tsx`, `currentSource` in
 `src/client/simulator/duo-scene.ts`]. An image, not the video's
 `poster`: Chrome paints a sourceless video with a poster black once a scrim
-covers it [observed: headed Chrome on macOS, 2026-12-19].
+covers it [observed: headed Chrome on macOS, 2026-12-19]. The frame is copied
+while the stream plays, at most once a second, and encoded only when the stream
+goes: once its peer connection closes, Chrome paints the video black by the next
+animation frame, before React's effect cleanup could read it [observed: headless
+Chrome against a booted Simulator, 2026-12-19].
 
 The current codec ladder is H.264 -> VP8 -> VP9 when H.264 was requested, and
 VP9 -> VP8 when VP9 was requested. Native can also prefer VP8 when its H.264

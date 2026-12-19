@@ -24,7 +24,7 @@ import { streamPhase } from "./stream-phase.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
-import { captureVideoFrame } from "./video-frame-capture.js";
+import { createFrameKeeper } from "./video-frame-capture.js";
 import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
 import { ReloadIcon } from "../icons";
@@ -281,6 +281,14 @@ export function SimulatorView({
     let videoFrameCallback = 0;
     let dimensionObserver: ReturnType<typeof observeVideoDimensions> | null = null;
     const attachedUrl = urlRef.current;
+    const frameKeeper = holdLastFrame ? createFrameKeeper() : null;
+    let frameKeptAt = -Infinity;
+    const keepFrame = () => {
+      const now = performance.now();
+      if (!frameKeeper || now - frameKeptAt < FRAME_KEEP_INTERVAL_MS) return;
+      frameKeptAt = now;
+      frameKeeper.keep(video);
+    };
     const onFirstFrame = () => {
       if (stopped || settled) return;
       dimensionObserver?.check();
@@ -297,6 +305,7 @@ export function SimulatorView({
       dimensionObserver?.check();
       lastFrameAtRef.current = Date.now();
       frameCountRef.current++;
+      keepFrame();
       onFirstFrame();
       setConnected(true);
       videoFrameCallback = video.requestVideoFrameCallback(onVideoFrame);
@@ -305,6 +314,7 @@ export function SimulatorView({
       if (stopped) return;
       dimensionObserver?.check();
       lastFrameAtRef.current = Date.now();
+      keepFrame();
       onFirstFrame();
       setConnected(true);
     };
@@ -358,8 +368,8 @@ export function SimulatorView({
       // A detached video means the view is unmounting or leaving WebRTC: nothing to hold.
       if (urlRef.current !== attachedUrl) {
         setLastFrame(null);
-      } else if (holdLastFrame && video.isConnected) {
-        const frame = captureVideoFrame(video);
+      } else if (frameKeeper && video.isConnected) {
+        const frame = frameKeeper.toDataUrl();
         if (frame) setLastFrame(frame);
       }
       video.srcObject = null;
@@ -1661,6 +1671,9 @@ function Spinner({ size = 18 }: { size?: number }) {
     </svg>
   );
 }
+
+/** How often the held frame is refreshed while a WebRTC stream plays: at most this stale. */
+const FRAME_KEEP_INTERVAL_MS = 1_000;
 
 const FINGER_DOT_SIZE = 20;
 
