@@ -21,13 +21,18 @@ import { createFrameScrollSender, wheelDeltaToPixels } from "./scroll-wheel.js";
 import { resolveScreenConfigUpdate, type ScreenConfigSource } from "./screen-config-state.js";
 import { resolveSimulatorStreamRouting } from "./simulator-stream-routing.js";
 import { streamPhase } from "./stream-phase.js";
+import {
+  overlayLabelStyle,
+  overlayStyle,
+  Spinner,
+  StreamPhaseOverlay,
+} from "./stream-phase-overlay.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
 import { createFrameKeeper } from "./video-frame-capture.js";
 import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
-import { ReloadIcon } from "../icons";
 
 // Custom round cursor matching the finger dot indicator
 const FINGER_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='12' cy='12' r='9' fill='rgba(255,255,255,0.45)' stroke='rgba(0,0,0,0.55)' stroke-width='1.25' filter='drop-shadow(0 1px 2px rgba(0,0,0,0.45))'/%3E%3C/svg%3E") 12 12, pointer`;
@@ -1502,31 +1507,8 @@ export function SimulatorView({
               <span style={overlayLabelStyle}>Connecting…</span>
             </div>
           )}
-          {phase === "reconnecting" && !playbackIssue && (
-            <div style={reconnectingOverlayStyle}>
-              <div role="status" style={reconnectingToastStyle}>
-                <Spinner size={14} />
-                <span style={overlayLabelStyle}>Reconnecting…</span>
-              </div>
-            </div>
-          )}
-          {phase === "failed" && (
-            <div role="alert" style={failedOverlayStyle}>
-              <span style={{ color: "#fff", fontSize: 16, fontWeight: 600 }}>
-                {hadFrame ? "Lost connection" : "Couldn't connect"}
-              </span>
-              <span style={{ color: "rgba(255,255,255,0.65)", fontSize: 13, maxWidth: 260 }}>
-                {error}
-              </span>
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="mt-2 inline-flex h-[34px] items-center gap-1.5 rounded-full bg-white px-4 text-[13px] font-medium text-page hover:bg-gray-200"
-              >
-                <ReloadIcon size={14} />
-                Reload
-              </button>
-            </div>
+          {(phase === "failed" || !playbackIssue) && (
+            <StreamPhaseOverlay phase={phase} hadFrame={hadFrame} error={error} />
           )}
           {playbackOverlay &&
             (playbackOverlayTarget
@@ -1611,66 +1593,6 @@ const slowOverlayStyle: React.CSSProperties = {
   padding: "4px 12px",
   pointerEvents: "none",
 };
-
-const overlayStyle: React.CSSProperties = {
-  position: "absolute",
-  inset: 0,
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  background: "rgba(0,0,0,0.8)",
-};
-
-const overlayLabelStyle: React.CSSProperties = {
-  color: "rgba(255,255,255,0.8)",
-  fontSize: 14,
-  fontWeight: 500,
-};
-
-/// The last frame stays visible underneath, dimmed so it does not read as live.
-const reconnectingOverlayStyle: React.CSSProperties = {
-  ...overlayStyle,
-  background: "rgba(0,0,0,0.45)",
-  backdropFilter: "blur(4px) saturate(0.6)",
-  WebkitBackdropFilter: "blur(4px) saturate(0.6)",
-};
-
-const reconnectingToastStyle: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 8,
-  height: 36,
-  padding: "0 14px",
-  borderRadius: 18,
-  background: "rgba(24,24,24,0.85)",
-  border: "1px solid rgba(255,255,255,0.12)",
-};
-
-const failedOverlayStyle: React.CSSProperties = {
-  ...overlayStyle,
-  flexDirection: "column",
-  gap: 6,
-  padding: 24,
-  textAlign: "center",
-  background: "rgba(0,0,0,0.7)",
-  backdropFilter: "blur(10px) grayscale(1)",
-  WebkitBackdropFilter: "blur(10px) grayscale(1)",
-};
-
-function Spinner({ size = 18 }: { size?: number }) {
-  return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      className="animate-spin"
-    >
-      <path d="M21 12a9 9 0 1 1-6.22-8.56" stroke="#fff" strokeWidth={2.5} strokeLinecap="round" />
-    </svg>
-  );
-}
 
 /** How often the held frame is refreshed while a WebRTC stream plays: at most this stale. */
 const FRAME_KEEP_INTERVAL_MS = 1_000;

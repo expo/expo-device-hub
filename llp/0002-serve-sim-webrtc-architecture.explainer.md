@@ -249,11 +249,14 @@ the preview shows the last frame in an image in place of the video, dims it, and
 "Reconnecting…"; the retry's message goes to the console, not the screen. A codec
 failure is shown the same way, since the next codec or the ladder restart recovers
 it. A final WebRTC failure, or an error from the HTTP paths, shows its message with
-a Reload button. Before the first frame the preview shows "Connecting…". Duo panels
-don't hold the last frame: they only feed the 3D scene, which keeps its own last
-texture [observed: `retrying` in
+a Reload button. Before the first frame the preview shows "Connecting…". In Duo the
+stream views are hidden texture sources, so the 3D model draws the same
+Reconnecting and Lost connection overlays for the displayed panel, and the panels
+don't hold the last frame: the 3D scene keeps its own last texture [observed: `retrying` in
 `src/client/hooks/use-webrtc-stream.ts`, `streamPhase` in
-`src/client/simulator/stream-phase.ts`, `createFrameKeeper` in
+`src/client/simulator/stream-phase.ts`, `StreamPhaseOverlay` in
+`src/client/simulator/stream-phase-overlay.tsx`, `duoPanelStatus` in
+`src/client/components/duo-panel-streams.tsx`, `createFrameKeeper` in
 `src/client/simulator/video-frame-capture.ts`, `holdLastFrame` in
 `src/client/components/duo-panel-streams.tsx`, `currentSource` in
 `src/client/simulator/duo-scene.ts`]. An image, not the video's

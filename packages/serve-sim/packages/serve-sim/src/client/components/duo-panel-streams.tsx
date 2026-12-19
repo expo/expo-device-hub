@@ -45,8 +45,10 @@ type PanelStatus = {
   streaming: boolean;
   error: string | null;
   failure: WebRtcStreamFailure | null;
+  /// A transport retry is pending, so `error` names its cause rather than a failure.
+  retrying: boolean;
 };
-const EMPTY_STATUS: PanelStatus = { streaming: false, error: null, failure: null };
+const EMPTY_STATUS: PanelStatus = { streaming: false, error: null, failure: null, retrying: false };
 
 /** Health belongs to the displayed panel; the other decoder can remain healthy independently. */
 export function duoPanelStatus(
@@ -55,14 +57,12 @@ export function duoPanelStatus(
   panels: Record<1 | 3, PanelStatus>,
 ) {
   const panel = panels[screenId === 1 ? 1 : 3];
+  // A transport retry and a codec failure both recover by themselves (the next codec, or the
+  // ladder restart), so neither is an error to show.
   const error =
-    mode === "webrtc"
+    mode === "webrtc" && !panel.retrying
       ? (panel.error ??
-        (panel.failure
-          ? panel.failure.kind === "codec"
-            ? "WebRTC could not decode this display."
-            : "WebRTC streaming failed for this display."
-          : null))
+        (panel.failure?.kind === "permanent" ? "WebRTC streaming failed for this display." : null))
       : null;
   return { streaming: panel.streaming && !error, error };
 }
@@ -109,8 +109,13 @@ function DuoPanelStream({
   });
   const [streaming, setStreaming] = useState(false);
   useEffect(() => {
-    onStatusChange(screenId, { streaming, error: webrtc.error, failure: webrtc.failure });
-  }, [screenId, streaming, webrtc.error, webrtc.failure, onStatusChange]);
+    onStatusChange(screenId, {
+      streaming,
+      error: webrtc.error,
+      failure: webrtc.failure,
+      retrying: webrtc.retrying,
+    });
+  }, [screenId, streaming, webrtc.error, webrtc.failure, webrtc.retrying, onStatusChange]);
   useEffect(() => {
     if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure);
   }, [mode, webrtc.failure, onWebRtcFailure]);
@@ -174,7 +179,7 @@ function DuoPanelStream({
         subscribeFrame={mode === "mjpeg" ? mjpeg.subscribeFrame : undefined}
         webRtcStream={webrtc.stream}
         onWebRtcFrame={webrtc.markFrameDecoded}
-        streamError={webrtc.error}
+        streamError={webrtc.retrying ? null : webrtc.error}
         onAvccError={onAvccError}
         onAvccDecodedFrame={onDecodedFrame}
         onStreamingChange={setStreaming}

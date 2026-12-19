@@ -945,6 +945,13 @@ function AppWithConfig({
   // A transport retry and a codec failure both recover by themselves (the next codec, or the
   // ladder restart), so the view shows them as a reconnect, not an error.
   const streamError = useWebRtcVideo && !webrtc.retrying ? webrtc.error : null;
+  // Duo panels run their own streams and report the displayed one's error separately.
+  const shownStreamError = useDuoPanelFeeds ? duoPanelError : streamError;
+  const shownStreamPhase = streamPhase({
+    live: streaming,
+    hadFrame: hadStreamed,
+    failed: !!shownStreamError,
+  });
   // One-shot startup window; the JPEG seed paints immediately but only a
   // decoded H.264 frame proves AVCC is viable and cancels this fallback.
   useEffect(() => {
@@ -1926,11 +1933,7 @@ function AppWithConfig({
                   )}
                 </span>
                 <StreamStatusPill
-                  phase={streamPhase({
-                    live: streaming,
-                    hadFrame: hadStreamed,
-                    failed: !!streamError,
-                  })}
+                  phase={shownStreamPhase}
                   inputUnavailable={streamConfig?.inputUnavailable}
                   keyboardUnavailable={streamConfig?.keyboardUnavailable}
                 />
@@ -2053,7 +2056,11 @@ function AppWithConfig({
                       streamConfig={activeStreamConfig}
                       hingeCommands={hingeCommands}
                       onUnavailable={onDuoUnavailable}
-                      streamError={useDuoPanelFeeds ? duoPanelError : null}
+                      streamStatus={{
+                        phase: shownStreamPhase,
+                        hadFrame: hadStreamed,
+                        error: shownStreamError,
+                      }}
                       cacheScreenOnFold={cacheScreenOnFold}
                       sizeMode={duoSizeMode}
                       onHingeAngleChange={

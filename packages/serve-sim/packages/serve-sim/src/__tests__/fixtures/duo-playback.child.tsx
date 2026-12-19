@@ -111,7 +111,7 @@ function recovery() {
   );
   expect(buttons).toHaveLength(1);
   const button = buttons[0]!;
-  expect(button.closest('[aria-hidden="true"]')).toBeNull();
+  expect(button.closest("[inert]")).toBeNull();
   expect(button.closest("[data-duo-panel]")).toBeNull();
   return button;
 }

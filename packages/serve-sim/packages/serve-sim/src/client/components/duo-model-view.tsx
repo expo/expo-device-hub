@@ -5,6 +5,8 @@ import { createDuoScene, type DuoSceneState } from "../simulator/duo-scene";
 import { DuoHingeHandle } from "./duo-hinge-handle";
 import type { DuoHingeCommands } from "../simulator/duo-hinge-commands";
 import type { DuoView } from "../simulator/duo-view";
+import type { StreamPhase } from "../simulator/stream-phase";
+import { StreamPhaseOverlay } from "../simulator/stream-phase-overlay";
 
 export interface DuoModelViewProps {
   angle?: number;
@@ -18,7 +20,8 @@ export interface DuoModelViewProps {
   hingeCommands?: DuoHingeCommands;
   children: ReactNode | ((playbackOverlayTarget: HTMLDivElement | null) => ReactNode);
   onUnavailable?: () => void;
-  streamError?: string | null;
+  /** The displayed stream's state. The stream views are hidden, so the model shows it. */
+  streamStatus?: { phase: StreamPhase; hadFrame: boolean; error: string | null };
   cacheScreenOnFold?: boolean;
   sizeMode?: "physical" | "fill";
   onHingeAngleChange?: (angle: number) => void;
@@ -74,7 +77,8 @@ export function DuoModelView({ children, ...props }: DuoModelViewProps) {
     <div style={{ position: "relative", width: "100%", height: "100%" }} data-duo-model={status}>
       <div
         ref={source}
-        aria-hidden={status !== "unavailable"}
+        // Hidden texture sources: their own overlays and buttons must not take focus.
+        inert={status !== "unavailable"}
         style={
           status === "unavailable"
             ? { width: "100%", height: "100%" }
@@ -121,13 +125,8 @@ export function DuoModelView({ children, ...props }: DuoModelViewProps) {
           Loading iPhone Duo…
         </span>
       )}
-      {props.streamError && (
-        <span
-          role="alert"
-          className="absolute inset-x-4 bottom-4 rounded-lg bg-black/90 p-3 text-center text-xs text-red-400"
-        >
-          {props.streamError}
-        </span>
+      {props.streamStatus && status !== "unavailable" && (
+        <StreamPhaseOverlay {...props.streamStatus} />
       )}
       {/* @ref LLP 0002#browser-playback-permission — recovery must escape the hidden texture sources */}
       <div
