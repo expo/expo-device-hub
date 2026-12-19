@@ -109,6 +109,8 @@ export interface SimulatorViewProps {
   holdLastFrame?: boolean;
   /** Called when streaming state changes (true = frames are flowing). */
   onStreamingChange?: (streaming: boolean) => void;
+  /** Called when the browser pauses or blocks the video, and when that clears. */
+  onPlaybackIssueChange?: (issue: boolean) => void;
   /** Connection quality indicator: green (good), yellow (degraded), red (poor). */
   connectionQuality?: "good" | "degraded" | "poor" | null;
   /** Video render mode. "avcc" falls back to MJPEG when WebCodecs is unavailable. */
@@ -160,6 +162,7 @@ export function SimulatorView({
   hideControls,
   holdLastFrame = true,
   onStreamingChange,
+  onPlaybackIssueChange,
   connectionQuality,
   streamMode = "avcc",
   webRtcStream,
@@ -239,7 +242,13 @@ export function SimulatorView({
     [],
   );
 
+  const wasWebRtcRef = useRef(useWebRtc);
   useEffect(() => {
+    const leftWebRtc = wasWebRtcRef.current && !useWebRtc;
+    wasWebRtcRef.current = useWebRtc;
+    // The HTTP paths clear the error only on their first frame; until then a WebRTC error
+    // would ask for a Reload while the fallback is already connecting.
+    if (leftWebRtc) setError(null);
     if (!useWebRtc) return;
     if (streamError) {
       setConnected(false);
@@ -399,6 +408,11 @@ export function SimulatorView({
   useEffect(() => {
     onStreamingChangeRef.current?.(connected);
   }, [connected]);
+  const onPlaybackIssueChangeRef = useRef(onPlaybackIssueChange);
+  onPlaybackIssueChangeRef.current = onPlaybackIssueChange;
+  useEffect(() => {
+    onPlaybackIssueChangeRef.current?.(playbackIssue !== null);
+  }, [playbackIssue]);
 
   // Parent-supplied configuration is authoritative regardless of video mode.
   useEffect(() => {
@@ -1507,9 +1521,12 @@ export function SimulatorView({
               <span style={overlayLabelStyle}>Connecting…</span>
             </div>
           )}
-          {(phase === "failed" || !playbackIssue) && (
-            <StreamPhaseOverlay phase={phase} hadFrame={hadFrame} error={error} />
-          )}
+          <StreamPhaseOverlay
+            phase={phase}
+            hadFrame={hadFrame}
+            error={error}
+            playbackIssue={playbackIssue !== null}
+          />
           {playbackOverlay &&
             (playbackOverlayTarget
               ? createPortal(playbackOverlay, playbackOverlayTarget)

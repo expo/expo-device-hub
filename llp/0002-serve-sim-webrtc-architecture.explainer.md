@@ -247,18 +247,20 @@ Codec fallback and transport recovery are distinct:
 What the viewer sees follows the same split. While a transport retry is pending,
 the preview shows the last frame in an image in place of the video, dims it, and shows
 "Reconnecting…"; the retry's message goes to the console, not the screen. A codec
-failure is shown the same way, since the next codec or the ladder restart recovers
-it. A final WebRTC failure, or an error from the HTTP paths, shows its message with
-a Reload button. Before the first frame the preview shows "Connecting…". In Duo the
-stream views are hidden texture sources, so the 3D model draws the same
-Reconnecting and Lost connection overlays for the displayed panel, and the panels
+failure is shown the same way while the next codec is tried. When every codec has
+failed in a session with no HTTP fallback, the preview shows that no video arrived,
+with a Reload button, while the ladder restart keeps trying; a stream that plays
+clears it. A final WebRTC failure, or an error from the HTTP paths, shows its
+message with a Reload button. Before the first frame the preview shows
+"Connecting…". In Duo the stream views are hidden texture sources, so the 3D model
+draws the same overlays for the displayed panel's WebRTC states, and the panels
 don't hold the last frame: the 3D scene keeps its own last texture [observed: `retrying` in
 `src/client/hooks/use-webrtc-stream.ts`, `streamPhase` in
 `src/client/simulator/stream-phase.ts`, `StreamPhaseOverlay` in
 `src/client/simulator/stream-phase-overlay.tsx`, `duoPanelStatus` in
-`src/client/components/duo-panel-streams.tsx`, `createFrameKeeper` in
-`src/client/simulator/video-frame-capture.ts`, `holdLastFrame` in
-`src/client/components/duo-panel-streams.tsx`, `currentSource` in
+`src/client/components/duo-panel-streams.tsx`, `codecsExhausted` in
+`src/client/client.tsx`, `createFrameKeeper` in
+`src/client/simulator/video-frame-capture.ts`, `currentSource` in
 `src/client/simulator/duo-scene.ts`]. An image, not the video's
 `poster`: Chrome paints a sourceless video with a poster black once a scrim
 covers it [observed: headed Chrome on macOS, 2026-12-19]. The frame is copied

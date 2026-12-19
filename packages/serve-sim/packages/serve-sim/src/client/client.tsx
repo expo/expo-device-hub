@@ -34,7 +34,11 @@ import { AxToolbarButton } from "./components/ax-toolbar-button";
 import { DeviceSidebarToggle } from "./components/device-sidebar-toggle";
 import { DevicePlaceholder } from "./components/device-placeholder";
 import { DuoModelView } from "./components/duo-model-view";
-import { DuoPanelStreams, type DuoPanelPeer } from "./components/duo-panel-streams";
+import {
+  DuoPanelStreams,
+  type DuoPanelPeer,
+  type DuoShownStatus,
+} from "./components/duo-panel-streams";
 import { useLadderRestart } from "./hooks/use-ladder-restart";
 import type { StreamPanelPeer } from "./components/stream-settings-tool";
 import { duoActiveScreen } from "./simulator/duo-pose";
@@ -786,7 +790,10 @@ function AppWithConfig({
     }
   }, []);
   const [duoPanelPeer, setDuoPanelPeer] = useState<DuoPanelPeer | null>(null);
-  const [duoPanelError, setDuoPanelError] = useState<string | null>(null);
+  const [duoPanelStatus, setDuoPanelStatus] = useState<DuoShownStatus>({
+    error: null,
+    playbackIssue: false,
+  });
   const useDuoPanelFeeds = useDuoModel;
   const onDuoUnavailable = useCallback(() => setDuoModelUnavailable(true), []);
   useEffect(() => setDuoModelUnavailable(false), [config.streamUrl]);
@@ -873,11 +880,12 @@ function AppWithConfig({
   /// Only a device change resets it, as the view's own flag is.
   const [hadStreamed, setHadStreamed] = useState(false);
   useEffect(() => {
-    setHadStreamed(false);
-  }, [config.streamUrl]);
-  useEffect(() => {
     if (streaming) setHadStreamed(true);
   }, [streaming]);
+  // After the effect above: a remount can start with the previous device's `streaming`.
+  useEffect(() => {
+    setHadStreamed(false);
+  }, [config.streamUrl]);
   // `?codec=mjpeg` forces the JPEG fallback path even where WebCodecs exists —
   // an escape hatch for browsers whose H.264 decode misbehaves, and the way to
   // exercise the MJPEG pipeline in a browser that would otherwise pick AVCC.
@@ -891,6 +899,9 @@ function AppWithConfig({
     useDuoPanelFeeds || useAvccVideo || useWebRtcVideo ? null : mjpegStreamUrlFrom(config),
   );
 
+  /// Every codec failed in a session with no HTTP to fall back to. The ladder restart keeps
+  /// trying, but the viewer sees a failure until a stream plays.
+  const [codecsExhausted, setCodecsExhausted] = useState(false);
   // Re-arm AVCC whenever the target stream changes (device switch / reconnect).
   useEffect(() => {
     setStreaming(false);
@@ -898,6 +909,7 @@ function AppWithConfig({
     setWebRtcCodecOverride(null);
     // The session a pending restart was scheduled for is being replaced.
     ladderRestart.cancel();
+    setCodecsExhausted(false);
   }, [
     ladderRestart,
     config.streamUrl,
@@ -920,7 +932,11 @@ function AppWithConfig({
         }
         // A locked session has nowhere to fall back to, so start over rather than stay dead.
         // Only codec exhaustion qualifies; a permanent fault never resolves.
-        if (failure.kind === "codec") ladderRestart.schedule();
+        if (failure.kind === "codec") {
+          ladderRestart.schedule();
+          // A hidden Duo panel can run out while the displayed one plays; that is no failure.
+          if (!streaming) setCodecsExhausted(true);
+        }
         return;
       }
       setWebRtcCodecOverride(decision.codec);
@@ -929,6 +945,7 @@ function AppWithConfig({
       configuredWebRtcCodec,
       effectiveWebRtcCodec,
       ladderRestart,
+      streaming,
       streamTransportLocked,
       updateStreamPlayback,
       wantsWebRtcVideo,
@@ -939,14 +956,19 @@ function AppWithConfig({
   }, [webrtc.failure, handleWebRtcFailure]);
   // A restart armed for the old failure would tear down the stream that recovered.
   useEffect(() => {
-    if (!wantsWebRtcVideo || streaming) ladderRestart.cancel();
+    if (!wantsWebRtcVideo || streaming) {
+      ladderRestart.cancel();
+      setCodecsExhausted(false);
+    }
   }, [ladderRestart, streaming, wantsWebRtcVideo]);
   const onPanelAvccError = useCallback(() => dispatchAvccFallback("error"), []);
-  // A transport retry and a codec failure both recover by themselves (the next codec, or the
-  // ladder restart), so the view shows them as a reconnect, not an error.
-  const streamError = useWebRtcVideo && !webrtc.retrying ? webrtc.error : null;
-  // Duo panels run their own streams and report the displayed one's error separately.
-  const shownStreamError = useDuoPanelFeeds ? duoPanelError : streamError;
+  // A transport retry's message names its cause, not a failure, so the view shows a reconnect.
+  const exhaustedError = codecsExhausted ? "No WebRTC video arrived. Still retrying." : null;
+  const streamError = (useWebRtcVideo && !webrtc.retrying ? webrtc.error : null) ?? exhaustedError;
+  // Duo panels run their own streams and report the displayed one's status separately.
+  const shownStreamError = useDuoPanelFeeds
+    ? (duoPanelStatus.error ?? exhaustedError)
+    : streamError;
   const shownStreamPhase = streamPhase({
     live: streaming,
     hadFrame: hadStreamed,
@@ -2060,6 +2082,7 @@ function AppWithConfig({
                         phase: shownStreamPhase,
                         hadFrame: hadStreamed,
                         error: shownStreamError,
+                        playbackIssue: duoPanelStatus.playbackIssue,
                       }}
                       cacheScreenOnFold={cacheScreenOnFold}
                       sizeMode={duoSizeMode}
@@ -2090,7 +2113,7 @@ function AppWithConfig({
                             onWebRtcFailure={handleWebRtcFailure}
                             transportLocked={streamTransportLocked}
                             onWebRtcPeerChange={setDuoPanelPeer}
-                            onStreamError={setDuoPanelError}
+                            onShownStatusChange={setDuoPanelStatus}
                           />
                         ) : (
                           renderStreamView(playbackOverlayTarget)

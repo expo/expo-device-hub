@@ -21,7 +21,12 @@ export interface DuoModelViewProps {
   children: ReactNode | ((playbackOverlayTarget: HTMLDivElement | null) => ReactNode);
   onUnavailable?: () => void;
   /** The displayed stream's state. The stream views are hidden, so the model shows it. */
-  streamStatus?: { phase: StreamPhase; hadFrame: boolean; error: string | null };
+  streamStatus?: {
+    phase: StreamPhase;
+    hadFrame: boolean;
+    error: string | null;
+    playbackIssue: boolean;
+  };
   cacheScreenOnFold?: boolean;
   sizeMode?: "physical" | "fill";
   onHingeAngleChange?: (angle: number) => void;
@@ -125,9 +130,8 @@ export function DuoModelView({ children, ...props }: DuoModelViewProps) {
           Loading iPhone Duo…
         </span>
       )}
-      {props.streamStatus && status !== "unavailable" && (
-        <StreamPhaseOverlay {...props.streamStatus} />
-      )}
+      {/* Loading draws its own label; unavailable shows the panels, with their own overlays. */}
+      {props.streamStatus && status === "ready" && <StreamPhaseOverlay {...props.streamStatus} />}
       {/* @ref LLP 0002#browser-playback-permission — recovery must escape the hidden texture sources */}
       <div
         ref={setPlaybackOverlayTarget}

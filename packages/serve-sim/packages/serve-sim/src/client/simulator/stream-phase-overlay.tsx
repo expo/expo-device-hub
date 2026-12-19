@@ -3,17 +3,21 @@ import type { StreamPhase } from "./stream-phase";
 
 /// What covers the preview while the stream is down: a toast over the dimmed last frame while it
 /// reconnects, and the cause with a Reload button once it has failed. Connecting and live draw
-/// nothing here.
+/// nothing here, and neither does reconnecting while the browser has paused the video: its
+/// playback card asks for the click that recovers it.
 export function StreamPhaseOverlay({
   phase,
   hadFrame,
   error,
+  playbackIssue = false,
 }: {
   phase: StreamPhase;
   hadFrame: boolean;
   error: string | null;
+  playbackIssue?: boolean;
 }) {
   if (phase === "reconnecting") {
+    if (playbackIssue) return null;
     return (
       <div style={reconnectingOverlayStyle}>
         <div role="status" style={reconnectingToastStyle}>
@@ -72,9 +76,11 @@ export const overlayLabelStyle: React.CSSProperties = {
   fontWeight: 500,
 };
 
-/// The last frame stays visible underneath, dimmed so it does not read as live.
+/// The last frame stays visible underneath, dimmed so it does not read as live. Touches pass
+/// through: there is nothing here to click.
 const reconnectingOverlayStyle: React.CSSProperties = {
   ...overlayStyle,
+  pointerEvents: "none",
   background: "rgba(0,0,0,0.45)",
   backdropFilter: "blur(4px) saturate(0.6)",
   WebkitBackdropFilter: "blur(4px) saturate(0.6)",
