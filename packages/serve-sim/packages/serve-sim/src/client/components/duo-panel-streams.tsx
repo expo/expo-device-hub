@@ -28,7 +28,8 @@ interface DuoPanelStreamsProps {
   onStreamingChange: (streaming: boolean) => void;
   onShownStatusChange?: (status: DuoShownStatus) => void;
   onAvccError: () => void;
-  onWebRtcFailure: (failure: WebRtcStreamFailure) => void;
+  /// `displayed` tells the displayed panel's failure from the hidden one's.
+  onWebRtcFailure: (failure: WebRtcStreamFailure, displayed: boolean) => void;
   onWebRtcPeerChange: (peer: DuoPanelPeer | null) => void;
 }
 
@@ -59,18 +60,8 @@ const EMPTY_STATUS: PanelStatus = {
 };
 
 /** What the 3D model shows for the displayed panel. */
-export type DuoShownStatus = {
-  error: string | null;
-  playbackIssue: boolean;
-  /// The session of the displayed panel's last failure, so the client can tell its failures
-  /// from the hidden panel's.
-  failureSession: string | null;
-};
-const EMPTY_DUO_SHOWN_STATUS: DuoShownStatus = {
-  error: null,
-  playbackIssue: false,
-  failureSession: null,
-};
+export type DuoShownStatus = { error: string | null; playbackIssue: boolean };
+const EMPTY_DUO_SHOWN_STATUS: DuoShownStatus = { error: null, playbackIssue: false };
 
 /** Health belongs to the displayed panel; the other decoder can remain healthy independently. */
 export function duoPanelStatus(
@@ -86,7 +77,6 @@ export function duoPanelStatus(
     streaming: panel.streaming && !error,
     error,
     playbackIssue: panel.playbackIssue,
-    failureSession: panel.failure?.sessionId ?? null,
   };
 }
 
@@ -152,9 +142,10 @@ function DuoPanelStream({
     playbackIssue,
     onStatusChange,
   ]);
+  const displayed = activeScreenId === screenId;
   useEffect(() => {
-    if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure);
-  }, [mode, webrtc.failure, onWebRtcFailure]);
+    if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure, displayed);
+  }, [mode, webrtc.failure, displayed, onWebRtcFailure]);
   useEffect(() => {
     onPeerChange(
       screenId,
@@ -269,9 +260,8 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
     onShownStatusChange?.({
       error: status.error,
       playbackIssue: status.playbackIssue,
-      failureSession: status.failureSession,
     });
-  }, [status.error, status.playbackIssue, status.failureSession, onShownStatusChange]);
+  }, [status.error, status.playbackIssue, onShownStatusChange]);
   useEffect(() => () => onShownStatusChange?.(EMPTY_DUO_SHOWN_STATUS), [onShownStatusChange]);
   return (
     <>

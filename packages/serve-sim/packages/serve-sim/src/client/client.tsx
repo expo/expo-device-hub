@@ -793,7 +793,6 @@ function AppWithConfig({
   const [duoPanelStatus, setDuoPanelStatus] = useState<DuoShownStatus>({
     error: null,
     playbackIssue: false,
-    failureSession: null,
   });
   const useDuoPanelFeeds = useDuoModel;
   const onDuoUnavailable = useCallback(() => setDuoModelUnavailable(true), []);
@@ -900,9 +899,10 @@ function AppWithConfig({
     useDuoPanelFeeds || useAvccVideo || useWebRtcVideo ? null : mjpegStreamUrlFrom(config),
   );
 
-  /// The session that failed every codec in a session with no HTTP to fall back to. The ladder
-  /// restart keeps trying, but the viewer sees a failure until a stream plays.
-  const [exhaustedSession, setExhaustedSession] = useState<string | null>(null);
+  /// Every codec failed on the displayed stream with no HTTP to fall back to. The ladder restart
+  /// keeps trying, but the viewer sees a failure until a stream plays.
+  const [codecsExhausted, setCodecsExhausted] = useState(false);
+  const exhaustedSessionsRef = useRef(new Set<string>());
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
   // Re-arm AVCC whenever the target stream changes (device switch / reconnect).
@@ -912,7 +912,8 @@ function AppWithConfig({
     setWebRtcCodecOverride(null);
     // The session a pending restart was scheduled for is being replaced.
     ladderRestart.cancel();
-    setExhaustedSession(null);
+    setCodecsExhausted(false);
+    exhaustedSessionsRef.current.clear();
   }, [
     ladderRestart,
     config.streamUrl,
@@ -922,8 +923,17 @@ function AppWithConfig({
     streamSettings.webRtcCodec,
   ]);
   const handleWebRtcFailure = useCallback(
-    (failure: WebRtcStreamFailure) => {
-      if (!wantsWebRtcVideo || handledWebRtcFailureRef.current === failure.sessionId) return;
+    /// `displayed` is false for a hidden Duo panel, whose failure is not on screen.
+    (failure: WebRtcStreamFailure, displayed = true) => {
+      if (!wantsWebRtcVideo) return;
+      // A fold can bring an already handled, exhausted panel on screen.
+      const showExhaustion = () => {
+        if (displayed && !streamingRef.current) setCodecsExhausted(true);
+      };
+      if (handledWebRtcFailureRef.current === failure.sessionId) {
+        if (exhaustedSessionsRef.current.has(failure.sessionId)) showExhaustion();
+        return;
+      }
       handledWebRtcFailureRef.current = failure.sessionId;
       ladderRestart.noteFailure(performance.now());
       const decision = webRtcFallbackDecision(configuredWebRtcCodec, effectiveWebRtcCodec, failure);
@@ -937,7 +947,8 @@ function AppWithConfig({
         // Only codec exhaustion qualifies; a permanent fault never resolves.
         if (failure.kind === "codec") {
           ladderRestart.schedule();
-          if (!streamingRef.current) setExhaustedSession(failure.sessionId);
+          exhaustedSessionsRef.current.add(failure.sessionId);
+          showExhaustion();
         }
         return;
       }
@@ -959,15 +970,12 @@ function AppWithConfig({
   useEffect(() => {
     if (!wantsWebRtcVideo || streaming) {
       ladderRestart.cancel();
-      setExhaustedSession(null);
+      setCodecsExhausted(false);
+      exhaustedSessionsRef.current.clear();
     }
   }, [ladderRestart, streaming, wantsWebRtcVideo]);
   const onPanelAvccError = useCallback(() => dispatchAvccFallback("error"), []);
   // A transport retry's message names its cause, not a failure, so the view shows a reconnect.
-  // In Duo, only the displayed panel's exhaustion is shown; the hidden one's is not on screen.
-  const codecsExhausted =
-    exhaustedSession !== null &&
-    (!useDuoPanelFeeds || exhaustedSession === duoPanelStatus.failureSession);
   const exhaustedError = codecsExhausted ? "No WebRTC video arrived." : null;
   const streamError = (useWebRtcVideo && !webrtc.retrying ? webrtc.error : null) ?? exhaustedError;
   // Duo panels run their own streams and report the displayed one's status separately.

@@ -2,27 +2,31 @@ import { ReloadIcon } from "../icons";
 import type { StreamPhase } from "./stream-phase";
 
 /// What covers the preview while the stream is down: a toast over the dimmed last frame while it
-/// reconnects, and the cause with a Reload button once it has failed. Connecting and live draw
-/// nothing here, and neither does reconnecting while the browser has paused the video: its
-/// playback card asks for the click that recovers it.
+/// reconnects, and the cause with a Reload button once it has failed. Live draws nothing, and
+/// neither does reconnecting or connecting while the browser has paused the video: its playback
+/// card asks for the click that recovers it. Connecting draws a toast only with `connectingToast`;
+/// the flat view draws its own, over its black screen.
 export function StreamPhaseOverlay({
   phase,
   hadFrame,
   error,
   playbackIssue = false,
+  connectingToast = false,
 }: {
   phase: StreamPhase;
   hadFrame: boolean;
   error: string | null;
   playbackIssue?: boolean;
+  connectingToast?: boolean;
 }) {
-  if (phase === "reconnecting") {
+  if (phase === "reconnecting" || (phase === "connecting" && connectingToast)) {
     if (playbackIssue) return null;
+    const reconnecting = phase === "reconnecting";
     return (
-      <div style={reconnectingOverlayStyle}>
+      <div style={reconnecting ? reconnectingOverlayStyle : connectingOverlayStyle}>
         <div role="status" style={reconnectingToastStyle}>
           <Spinner size={14} />
-          <span style={overlayLabelStyle}>Reconnecting…</span>
+          <span style={overlayLabelStyle}>{reconnecting ? "Reconnecting…" : "Connecting…"}</span>
         </div>
       </div>
     );
@@ -74,6 +78,16 @@ export const overlayLabelStyle: React.CSSProperties = {
   color: "rgba(255,255,255,0.8)",
   fontSize: 14,
   fontWeight: 500,
+};
+
+/// Nothing to dim before the first frame; the toast alone says the stream is on its way.
+const connectingOverlayStyle: React.CSSProperties = {
+  position: "absolute",
+  inset: 0,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  pointerEvents: "none",
 };
 
 /// The last frame stays visible underneath, dimmed so it does not read as live. Touches pass
