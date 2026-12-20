@@ -922,6 +922,11 @@ function AppWithConfig({
     streamSettings.httpCodec,
     streamSettings.webRtcCodec,
   ]);
+  // Switching between the Duo panels and the flat feed starts a new connection and a new walk.
+  useEffect(() => {
+    setCodecsExhausted(false);
+    exhaustedSessionsRef.current.clear();
+  }, [useDuoPanelFeeds]);
   const handleWebRtcFailure = useCallback(
     /// `displayed` is false for a hidden Duo panel, whose failure is not on screen.
     (failure: WebRtcStreamFailure, displayed = true) => {

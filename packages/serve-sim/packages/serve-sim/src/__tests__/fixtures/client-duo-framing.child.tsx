@@ -26,6 +26,9 @@ function ToolsPanel() {
 function DuoPanelStreams() {
   return null;
 }
+function SimulatorView() {
+  return null;
+}
 const toolbar = Object.assign(Children, {
   Title: Silent,
   Actions: Children,
@@ -72,7 +75,7 @@ for (const [file, exports] of Object.entries(components)) {
 const simulator = await import("../../client/simulator");
 mock.module("../../client/simulator", () => ({
   ...simulator,
-  SimulatorView: Silent,
+  SimulatorView,
   SimulatorToolbar: toolbar,
 }));
 
@@ -300,6 +303,23 @@ test("Duo shows the displayed panel's codec exhaustion through restarts, not the
   expect(error()).toBe("No WebRTC video arrived.");
   await act(async () => panels().onStreamingChange(true));
   expect(error()).toBeNull();
+});
+
+test("switching an exhausted 3D Duo preview to 2D starts the flat feed without the failure", async () => {
+  streamSettings.settings.transport = "webrtc";
+  streamSettings.transportLocked = true;
+  await mount();
+  await observe(opened("portrait", "portrait"));
+  const panels = () => renderer!.root.findByType(DuoPanelStreams).props;
+  for (const [sessionId, codec] of [
+    ["s1", "h264"],
+    ["s2", "vp8"],
+    ["s3", "vp9"],
+  ] as const)
+    await act(async () => panels().onWebRtcFailure({ sessionId, kind: "codec", codec }, true));
+  expect(model().streamStatus.error).toBe("No WebRTC video arrived.");
+  await act(async () => controls().onViewModeChange("2d"));
+  expect(renderer!.root.findByType(SimulatorView).props.streamError).toBeNull();
 });
 function controls() {
   return renderer!.root.findByType(ToolsPanel).props.hingeControls;
