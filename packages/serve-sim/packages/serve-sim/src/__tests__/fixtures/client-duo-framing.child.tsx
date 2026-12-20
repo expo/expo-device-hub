@@ -23,6 +23,9 @@ function DuoModelView({ children }: { children?: ReactNode | ((target: null) => 
 function ToolsPanel() {
   return null;
 }
+function DuoPanelStreams() {
+  return null;
+}
 const toolbar = Object.assign(Children, {
   Title: Silent,
   Actions: Children,
@@ -33,6 +36,7 @@ const toolbar = Object.assign(Children, {
 });
 const components: Record<string, Record<string, unknown>> = {
   "duo-model-view": { DuoModelView },
+  "duo-panel-streams": { DuoPanelStreams },
   "tools-panel": { ToolsPanel },
   "ax-state-provider": { AxStateProvider: Children },
   "app-toasts": {
@@ -49,7 +53,6 @@ for (const [file, name] of Object.entries({
   "ax-toolbar-button": "AxToolbarButton",
   "device-sidebar-toggle": "DeviceSidebarToggle",
   "device-placeholder": "DevicePlaceholder",
-  "duo-panel-streams": "DuoPanelStreams",
   "presentation-controls": "PresentationControls",
   "grid-panel": "GridPanel",
   "icon-button": "IconButton",
@@ -81,6 +84,13 @@ let fittedMobileWidth: number | null = null;
 mock.module("../../client/hooks/use-mobile-simulator-size", () => ({
   useMobileSimulatorSize: () => fittedMobileWidth,
 }));
+// Mutable so a test can lock the session to WebRTC before mounting.
+const streamSettings = {
+  settings: { transport: "http", httpCodec: "mjpeg", webRtcCodec: "h264", iceServers: [] },
+  transportLocked: false,
+  updatePlayback: noop,
+  updateEncoder: noop,
+};
 const hooks: Record<string, Record<string, unknown>> = {
   "use-clipboard-toast": {
     useClipboardToast: () => ({
@@ -103,13 +113,7 @@ const hooks: Record<string, Record<string, unknown>> = {
     useResizableWidth: (_key: string, width: number) => ({ width, onPointerDown: noop }),
     useResizableHeight: (_key: string, height: number) => ({ height, onPointerDown: noop }),
   },
-  "use-stream-settings": {
-    useStreamSettings: () => ({
-      settings: { transport: "http", httpCodec: "mjpeg", webRtcCodec: "h264", iceServers: [] },
-      updatePlayback: noop,
-      updateEncoder: noop,
-    }),
-  },
+  "use-stream-settings": { useStreamSettings: () => streamSettings },
   "use-media-drop": { useMediaDrop: () => ({}) },
   "use-upload-toasts": { useUploadToasts: () => ({ add: noop, setProgress: noop, update: noop }) },
   "use-screenshot-toast": { useScreenshotToast: () => ({ dismiss: noop }) },
@@ -204,6 +208,8 @@ afterEach(async () => {
   renderer = undefined;
   requests.length = 0;
   connected = true;
+  streamSettings.settings.transport = "http";
+  streamSettings.transportLocked = false;
 });
 async function mount() {
   await act(async () => {
@@ -268,6 +274,33 @@ test("the preview clears its permission target on an app-state control message",
 function model() {
   return renderer!.root.findByType(DuoModelView).props;
 }
+
+test("Duo shows the displayed panel's codec exhaustion through restarts, not the hidden one's", async () => {
+  streamSettings.settings.transport = "webrtc";
+  streamSettings.transportLocked = true;
+  await mount();
+  const panels = () => renderer!.root.findByType(DuoPanelStreams).props;
+  const error = () => model().streamStatus.error;
+  const fail = async (sessionId: string, codec: string, displayed: boolean) => {
+    await act(async () => panels().onWebRtcFailure({ sessionId, kind: "codec", codec }, displayed));
+  };
+  // The hidden panel walks the whole ladder.
+  await fail("hidden-1", "h264", false);
+  await fail("hidden-2", "vp8", false);
+  await fail("hidden-3", "vp9", false);
+  expect(error()).toBeNull();
+  // A fold brings it on screen, and the panel reports the same failure again.
+  await fail("hidden-3", "vp9", true);
+  expect(error()).toBe("No WebRTC video arrived.");
+  // The ladder restart's retry clears the panel's own failure and error.
+  await act(async () => panels().onShownStatusChange({ error: null, playbackIssue: false }));
+  expect(error()).toBe("No WebRTC video arrived.");
+  // The other panel's exhaustion does not replace it.
+  await fail("other-1", "vp9", false);
+  expect(error()).toBe("No WebRTC video arrived.");
+  await act(async () => panels().onStreamingChange(true));
+  expect(error()).toBeNull();
+});
 function controls() {
   return renderer!.root.findByType(ToolsPanel).props.hingeControls;
 }
