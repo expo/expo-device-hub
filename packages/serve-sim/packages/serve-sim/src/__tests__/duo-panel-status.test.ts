@@ -15,16 +15,19 @@ test("a healthy inactive feed does not hide a disconnected displayed panel", () 
     streaming: false,
     error: null,
     playbackIssue: false,
+    failureSession: null,
   });
   expect(duoPanelStatus("avcc", 1, { 1: live, 3: waiting })).toEqual({
     streaming: true,
     error: null,
     playbackIssue: false,
+    failureSession: null,
   });
   expect(duoPanelStatus("mjpeg", 1, { 1: waiting, 3: live })).toEqual({
     streaming: false,
     error: null,
     playbackIssue: false,
+    failureSession: null,
   });
 });
 
@@ -38,7 +41,9 @@ test("a codec failure is not an error", () => {
     streaming: false,
     error: null,
     playbackIssue: false,
+    failureSession: "inner-session",
   });
+  expect(duoPanelStatus("webrtc", 1, { 1: live, 3: failed }).failureSession).toBeNull();
 });
 
 test("the displayed panel's paused playback reaches the model, not the hidden panel's", () => {
@@ -53,6 +58,7 @@ test("a transport retry is not an error", () => {
     streaming: false,
     error: null,
     playbackIssue: false,
+    failureSession: null,
   });
 });
 
@@ -62,15 +68,18 @@ test("native WebRTC errors reach the selected panel and clear after recovery or 
     streaming: false,
     error: failed.error,
     playbackIssue: false,
+    failureSession: null,
   });
   expect(duoPanelStatus("webrtc", 3, { 1: live, 3: live })).toEqual({
     streaming: true,
     error: null,
     playbackIssue: false,
+    failureSession: null,
   });
   expect(duoPanelStatus("mjpeg", 3, { 1: live, 3: failed })).toEqual({
     streaming: true,
     error: null,
     playbackIssue: false,
+    failureSession: null,
   });
 });

@@ -59,8 +59,18 @@ const EMPTY_STATUS: PanelStatus = {
 };
 
 /** What the 3D model shows for the displayed panel. */
-export type DuoShownStatus = { error: string | null; playbackIssue: boolean };
-const EMPTY_DUO_SHOWN_STATUS: DuoShownStatus = { error: null, playbackIssue: false };
+export type DuoShownStatus = {
+  error: string | null;
+  playbackIssue: boolean;
+  /// The session of the displayed panel's last failure, so the client can tell its failures
+  /// from the hidden panel's.
+  failureSession: string | null;
+};
+const EMPTY_DUO_SHOWN_STATUS: DuoShownStatus = {
+  error: null,
+  playbackIssue: false,
+  failureSession: null,
+};
 
 /** Health belongs to the displayed panel; the other decoder can remain healthy independently. */
 export function duoPanelStatus(
@@ -72,7 +82,12 @@ export function duoPanelStatus(
   // A transport retry's message names its cause, not a failure. A codec failure sets no error:
   // the next codec, or the client's ladder restart, takes over.
   const error = mode === "webrtc" && !panel.retrying ? panel.error : null;
-  return { streaming: panel.streaming && !error, error, playbackIssue: panel.playbackIssue };
+  return {
+    streaming: panel.streaming && !error,
+    error,
+    playbackIssue: panel.playbackIssue,
+    failureSession: panel.failure?.sessionId ?? null,
+  };
 }
 
 // Framebuffer dimensions only establish the hidden source view's layout.
@@ -251,8 +266,12 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
   }, [status.streaming, onStreamingChange]);
   useEffect(() => () => onStreamingChange(false), [onStreamingChange]);
   useEffect(() => {
-    onShownStatusChange?.({ error: status.error, playbackIssue: status.playbackIssue });
-  }, [status.error, status.playbackIssue, onShownStatusChange]);
+    onShownStatusChange?.({
+      error: status.error,
+      playbackIssue: status.playbackIssue,
+      failureSession: status.failureSession,
+    });
+  }, [status.error, status.playbackIssue, status.failureSession, onShownStatusChange]);
   useEffect(() => () => onShownStatusChange?.(EMPTY_DUO_SHOWN_STATUS), [onShownStatusChange]);
   return (
     <>
