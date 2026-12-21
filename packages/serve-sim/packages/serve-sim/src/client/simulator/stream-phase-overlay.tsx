@@ -1,25 +1,24 @@
 import { ReloadIcon } from "../icons";
 import type { StreamPhase } from "./stream-phase";
 
-/// What covers the preview while the stream is down: a toast over the dimmed last frame while it
-/// reconnects, and the cause with a Reload button once it has failed. Live draws nothing, and
-/// neither does reconnecting or connecting while the browser has paused the video: its playback
-/// card asks for the click that recovers it. Connecting draws a toast only with `connectingToast`;
-/// the flat view draws its own, over its black screen.
+/**
+ * What covers the preview while the stream is not live: a toast while it connects, the same
+ * toast over the dimmed last frame while it reconnects, and the cause with a Reload button once
+ * it has failed. Connecting and reconnecting draw nothing while the browser has paused the
+ * video: its playback card asks for the click that recovers it.
+ */
 export function StreamPhaseOverlay({
   phase,
   hadFrame,
   error,
   playbackIssue = false,
-  connectingToast = false,
 }: {
   phase: StreamPhase;
   hadFrame: boolean;
   error: string | null;
   playbackIssue?: boolean;
-  connectingToast?: boolean;
 }) {
-  if (phase === "reconnecting" || (phase === "connecting" && connectingToast)) {
+  if (phase === "reconnecting" || phase === "connecting") {
     if (playbackIssue) return null;
     const reconnecting = phase === "reconnecting";
     return (
@@ -50,7 +49,7 @@ export function StreamPhaseOverlay({
   );
 }
 
-export function Spinner({ size = 18 }: { size?: number }) {
+function Spinner({ size = 18 }: { size?: number }) {
   return (
     <svg
       aria-hidden="true"
@@ -74,13 +73,13 @@ export const overlayStyle: React.CSSProperties = {
   background: "rgba(0,0,0,0.8)",
 };
 
-export const overlayLabelStyle: React.CSSProperties = {
+const overlayLabelStyle: React.CSSProperties = {
   color: "rgba(255,255,255,0.8)",
   fontSize: 14,
   fontWeight: 500,
 };
 
-/// Nothing to dim before the first frame; the toast alone says the stream is on its way.
+// Nothing to dim before the first frame; the toast alone says the stream is on its way.
 const connectingOverlayStyle: React.CSSProperties = {
   position: "absolute",
   inset: 0,
@@ -90,8 +89,8 @@ const connectingOverlayStyle: React.CSSProperties = {
   pointerEvents: "none",
 };
 
-/// The last frame stays visible underneath, dimmed so it does not read as live. Touches pass
-/// through: there is nothing here to click.
+// The last frame stays visible underneath, dimmed so it does not read as live. Touches pass
+// through: there is nothing here to click.
 const reconnectingOverlayStyle: React.CSSProperties = {
   ...overlayStyle,
   pointerEvents: "none",

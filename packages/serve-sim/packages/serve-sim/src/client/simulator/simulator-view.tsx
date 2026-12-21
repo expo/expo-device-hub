@@ -21,12 +21,7 @@ import { createFrameScrollSender, wheelDeltaToPixels } from "./scroll-wheel.js";
 import { resolveScreenConfigUpdate, type ScreenConfigSource } from "./screen-config-state.js";
 import { resolveSimulatorStreamRouting } from "./simulator-stream-routing.js";
 import { streamPhase } from "./stream-phase.js";
-import {
-  overlayLabelStyle,
-  overlayStyle,
-  Spinner,
-  StreamPhaseOverlay,
-} from "./stream-phase-overlay.js";
+import { overlayStyle, StreamPhaseOverlay } from "./stream-phase-overlay.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
@@ -194,9 +189,9 @@ export function SimulatorView({
   const inputLayerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
-  /// Whether this device has shown a frame, so that losing the stream reads as a reconnect.
+  // Whether this device has shown a frame, so that losing the stream reads as a reconnect.
   const [hadFrame, setHadFrame] = useState(false);
-  /// The last WebRTC frame, shown in place of the video until a new stream paints.
+  // The last WebRTC frame, shown in place of the video until a new stream paints.
   const [lastFrame, setLastFrame] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const urlRef = useRef(url);
@@ -1514,12 +1509,6 @@ export function SimulatorView({
                 style={fingerDotStyle(fingerIndicators.x2, fingerIndicators.y2)}
               />
             </>
-          )}
-          {phase === "connecting" && !playbackIssue && (
-            <div style={{ ...overlayStyle, ...imageStyle, gap: 8 }}>
-              <Spinner />
-              <span style={overlayLabelStyle}>Connecting…</span>
-            </div>
           )}
           <StreamPhaseOverlay
             phase={phase}

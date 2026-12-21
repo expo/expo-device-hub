@@ -29,6 +29,9 @@ function DuoPanelStreams() {
 function SimulatorView() {
   return null;
 }
+function StreamStatusPill() {
+  return null;
+}
 const toolbar = Object.assign(Children, {
   Title: Silent,
   Actions: Children,
@@ -40,6 +43,7 @@ const toolbar = Object.assign(Children, {
 const components: Record<string, Record<string, unknown>> = {
   "duo-model-view": { DuoModelView },
   "duo-panel-streams": { DuoPanelStreams },
+  "stream-status-pill": { StreamStatusPill },
   "tools-panel": { ToolsPanel },
   "ax-state-provider": { AxStateProvider: Children },
   "app-toasts": {
@@ -64,7 +68,6 @@ for (const [file, name] of Object.entries({
   "simulator-resize-corner-handle": "SimulatorResizeCornerHandle",
   "share-session-button": "ShareSessionButton",
   "simulator-resize-size-badge": "SimulatorResizeSizeBadge",
-  "stream-status-pill": "StreamStatusPill",
   "hinge-controls": "HingeControls",
   "webkit-devtools-panel": "WebKitDevtoolsPanel",
 }))
@@ -87,6 +90,18 @@ let fittedMobileWidth: number | null = null;
 mock.module("../../client/hooks/use-mobile-simulator-size", () => ({
   useMobileSimulatorSize: () => fittedMobileWidth,
 }));
+const ladderCalls: string[] = [];
+const ladder = {
+  cancel: () => ladderCalls.push("cancel"),
+  noteFailure: noop,
+  schedule: () => ladderCalls.push("schedule"),
+};
+// The flat feed's hook: tests read the codec it was asked for and set the failure it reports.
+let webRtcOptions: { codec?: string } = {};
+const webRtc: { retry: () => void; markFrameDecoded: () => void; failure?: object } = {
+  retry: noop,
+  markFrameDecoded: noop,
+};
 // Mutable so a test can lock the session to WebRTC before mounting.
 const streamSettings = {
   settings: { transport: "http", httpCodec: "mjpeg", webRtcCodec: "h264", iceServers: [] },
@@ -106,11 +121,16 @@ const hooks: Record<string, Record<string, unknown>> = {
   },
   "use-grid-devices": { useGridDevices: () => grid },
   "use-ladder-restart": {
-    useLadderRestart: () => ({ cancel: noop, noteFailure: noop, schedule: noop }),
+    useLadderRestart: () => ladder,
   },
   "use-webkit-devtools": { useWebKitDevtools: () => ({ targets: [], refresh: noop }) },
   "use-avcc-stream": { useAvccStream: () => ({ supported: false }) },
-  "use-webrtc-stream": { useWebRtcStream: () => ({ retry: noop, markFrameDecoded: noop }) },
+  "use-webrtc-stream": {
+    useWebRtcStream: (options: { codec?: string }) => {
+      webRtcOptions = options;
+      return webRtc;
+    },
+  },
   "use-mjpeg-stream": { useMjpegStream: () => ({ frame: null, subscribeFrame: () => noop }) },
   "use-resizable-width": {
     useResizableWidth: (_key: string, width: number) => ({ width, onPointerDown: noop }),
@@ -134,7 +154,8 @@ for (const [file, exports] of Object.entries(hooks)) {
       if (
         name === "useResizableWidth" ||
         name === "useResizableHeight" ||
-        name === "useSimulatorResize"
+        name === "useSimulatorResize" ||
+        name === "useWebRtcStream"
       )
         return [name, hook];
       const value = (hook as () => unknown)();
@@ -213,6 +234,8 @@ afterEach(async () => {
   connected = true;
   streamSettings.settings.transport = "http";
   streamSettings.transportLocked = false;
+  ladderCalls.length = 0;
+  delete webRtc.failure;
 });
 async function mount() {
   await act(async () => {
@@ -278,49 +301,125 @@ function model() {
   return renderer!.root.findByType(DuoModelView).props;
 }
 
-test("Duo shows the displayed panel's codec exhaustion through restarts, not the hidden one's", async () => {
-  streamSettings.settings.transport = "webrtc";
-  streamSettings.transportLocked = true;
-  await mount();
-  const panels = () => renderer!.root.findByType(DuoPanelStreams).props;
-  const error = () => model().streamStatus.error;
-  const fail = async (sessionId: string, codec: string, displayed: boolean) => {
-    await act(async () => panels().onWebRtcFailure({ sessionId, kind: "codec", codec }, displayed));
-  };
-  // The hidden panel walks the whole ladder.
-  await fail("hidden-1", "h264", false);
-  await fail("hidden-2", "vp8", false);
-  await fail("hidden-3", "vp9", false);
-  expect(error()).toBeNull();
-  // A fold brings it on screen, and the panel reports the same failure again.
-  await fail("hidden-3", "vp9", true);
-  expect(error()).toBe("No WebRTC video arrived.");
-  // The ladder restart's retry clears the panel's own failure and error.
-  await act(async () => panels().onShownStatusChange({ error: null, playbackIssue: false }));
-  expect(error()).toBe("No WebRTC video arrived.");
-  // The other panel's exhaustion does not replace it.
-  await fail("other-1", "vp9", false);
-  expect(error()).toBe("No WebRTC video arrived.");
-  await act(async () => panels().onStreamingChange(true));
-  expect(error()).toBeNull();
-});
-
-test("switching an exhausted 3D Duo preview to 2D starts the flat feed without the failure", async () => {
+const NO_VIDEO = "No WebRTC video arrived.";
+// Panel 1 is shown with the Duo closed, panel 3 with it open.
+const closed: StreamConfig = {
+  width: 1398,
+  height: 2034,
+  screenId: 1,
+  orientation: "portrait",
+  supportsHingeAngle: true,
+  observedDeviceState: { hingeAngle: 0, physicalOrientation: "portrait", tableMode: false },
+};
+async function mountLockedWebRtc() {
   streamSettings.settings.transport = "webrtc";
   streamSettings.transportLocked = true;
   await mount();
   await observe(opened("portrait", "portrait"));
-  const panels = () => renderer!.root.findByType(DuoPanelStreams).props;
-  for (const [sessionId, codec] of [
-    ["s1", "h264"],
-    ["s2", "vp8"],
-    ["s3", "vp9"],
-  ] as const)
-    await act(async () => panels().onWebRtcFailure({ sessionId, kind: "codec", codec }, true));
-  expect(model().streamStatus.error).toBe("No WebRTC video arrived.");
+}
+function panels() {
+  return renderer!.root.findByType(DuoPanelStreams).props;
+}
+function shownError() {
+  return model().streamStatus.error;
+}
+let session = 0;
+// Every codec fails on one panel's feed, as a walk of the ladder does.
+async function exhaust(screenId: 1 | 3) {
+  for (const codec of ["h264", "vp8", "vp9"])
+    await act(async () =>
+      panels().onWebRtcFailure({ sessionId: `s${++session}`, kind: "codec", codec }, screenId),
+    );
+}
+async function report(method: string, value: unknown) {
+  await act(async () => panels()[method](value));
+}
+
+test("the shown Duo panel's exhaustion stays through restarts and is not the hidden one's", async () => {
+  await mountLockedWebRtc();
+  await exhaust(1);
+  expect(shownError()).toBeNull();
+  expect(ladderCalls).not.toContain("schedule");
+  await exhaust(3);
+  expect(shownError()).toBe(NO_VIDEO);
+  expect(ladderCalls).toContain("schedule");
+  // The restart's retry clears the panel's own failure and error.
+  await report("onShownStatusChange", { error: null, playbackIssue: false });
+  expect(shownError()).toBe(NO_VIDEO);
+  await report("onPanelLive", 3);
+  await report("onStreamingChange", true);
+  expect(shownError()).toBeNull();
+  expect(ladderCalls.at(-1)).toBe("cancel");
+});
+
+test("folding away from an exhausted Duo panel leaves its failure and restart behind", async () => {
+  await mountLockedWebRtc();
+  await exhaust(3);
+  expect(shownError()).toBe(NO_VIDEO);
+  ladderCalls.length = 0;
+  await observe(closed);
+  expect(shownError()).toBeNull();
+  expect(ladderCalls).toEqual(["cancel"]);
+});
+
+test("folding to a panel that exhausted while hidden shows its failure and restarts it", async () => {
+  await mountLockedWebRtc();
+  await exhaust(1);
+  await report("onPanelLive", 3);
+  await report("onStreamingChange", true);
+  ladderCalls.length = 0;
+  await observe(closed);
+  await report("onStreamingChange", false);
+  expect(shownError()).toBe(NO_VIDEO);
+  expect(ladderCalls).toEqual(["schedule"]);
+});
+
+test("a panel that recovered while hidden is not shown as failed", async () => {
+  await mountLockedWebRtc();
+  await exhaust(1);
+  await report("onPanelLive", 1);
+  await observe(closed);
+  await report("onStreamingChange", false);
+  expect(shownError()).toBeNull();
+});
+
+test("switching an exhausted 3D Duo preview to 2D starts the flat feed over", async () => {
+  await mountLockedWebRtc();
+  await exhaust(3);
+  expect(webRtcOptions.codec).toBe("vp9");
+  ladderCalls.length = 0;
   await act(async () => controls().onViewModeChange("2d"));
   expect(renderer!.root.findByType(SimulatorView).props.streamError).toBeNull();
+  expect(webRtcOptions.codec).toBe("h264");
+  expect(ladderCalls).toContain("cancel");
 });
+
+test("switching between 3D and 2D starts the pill at connecting", async () => {
+  await mountLockedWebRtc();
+  await report("onStreamingChange", true);
+  expect(renderer!.root.findByType(StreamStatusPill).props.phase).toBe("live");
+  await act(async () => controls().onViewModeChange("2d"));
+  expect(renderer!.root.findByType(StreamStatusPill).props.phase).toBe("connecting");
+});
+
+test("paused playback replaces the exhaustion card with the playback card", async () => {
+  await mountLockedWebRtc();
+  await exhaust(3);
+  await report("onShownStatusChange", { error: null, playbackIssue: true });
+  expect(shownError()).toBeNull();
+
+  await act(async () => controls().onViewModeChange("2d"));
+  const flat = () => renderer!.root.findByType(SimulatorView).props;
+  for (const codec of ["h264", "vp8", "vp9"]) {
+    webRtc.failure = { sessionId: `s${++session}`, kind: "codec", codec };
+    // A new config re-renders the App, as the hook's own state change would.
+    await observe({ ...opened("portrait", "portrait"), width: 2000 + session });
+  }
+  expect(flat().streamError).toBe(NO_VIDEO);
+  await act(async () => flat().onPlaybackIssueChange(true));
+  expect(flat().streamError).toBeNull();
+});
+
 function controls() {
   return renderer!.root.findByType(ToolsPanel).props.hingeControls;
 }

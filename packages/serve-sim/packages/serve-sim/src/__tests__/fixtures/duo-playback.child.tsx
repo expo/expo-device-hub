@@ -85,6 +85,7 @@ async function render(screenId: 1 | 3, panels = true) {
               playbackOverlayTarget={target}
               codec="h264"
               onStreamingChange={input}
+              onPanelLive={input}
               onAvccError={input}
               onWebRtcFailure={input}
               onWebRtcPeerChange={input}
@@ -172,7 +173,11 @@ test("Duo playback recovery keeps centered translucent card styling", async () =
   expect(overlay.style.boxSizing).toBe("border-box");
   expect(overlay.style.backgroundColor).toBe("transparent");
   // Happy-DOM drops CSS clamp() values when parsing padding, so record the values React wrote.
-  expect(appliedPaddings).toEqual(["clamp(8px, 5%, 24px)", "clamp(8px, 5%, 24px)"]);
+  // The panels' own connecting toasts write theirs too.
+  expect(appliedPaddings.filter((padding) => padding.startsWith("clamp"))).toEqual([
+    "clamp(8px, 5%, 24px)",
+    "clamp(8px, 5%, 24px)",
+  ]);
 });
 
 test("one recovery click starts both panels before the inner panel has a frame", async () => {

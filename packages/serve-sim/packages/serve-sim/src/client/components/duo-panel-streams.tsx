@@ -26,10 +26,11 @@ interface DuoPanelStreamsProps {
   iceServers?: IceServer[];
   transportLocked?: boolean;
   onStreamingChange: (streaming: boolean) => void;
+  /** Either panel plays, shown or not. */
+  onPanelLive: (screenId: 1 | 3) => void;
   onShownStatusChange?: (status: DuoShownStatus) => void;
   onAvccError: () => void;
-  /// `displayed` tells the displayed panel's failure from the hidden one's.
-  onWebRtcFailure: (failure: WebRtcStreamFailure, displayed: boolean) => void;
+  onWebRtcFailure: (failure: WebRtcStreamFailure, screenId: 1 | 3) => void;
   onWebRtcPeerChange: (peer: DuoPanelPeer | null) => void;
 }
 
@@ -45,19 +46,10 @@ export interface DuoPanelPeer {
 type PanelStatus = {
   streaming: boolean;
   error: string | null;
-  failure: WebRtcStreamFailure | null;
-  /// A transport retry is pending, so `error` names its cause rather than a failure.
-  retrying: boolean;
-  /// The browser paused the video; the panel's own recovery card covers the model.
+  /** The browser paused the video; the panel's own recovery card covers the model. */
   playbackIssue: boolean;
 };
-const EMPTY_STATUS: PanelStatus = {
-  streaming: false,
-  error: null,
-  failure: null,
-  retrying: false,
-  playbackIssue: false,
-};
+const EMPTY_STATUS: PanelStatus = { streaming: false, error: null, playbackIssue: false };
 
 /** What the 3D model shows for the displayed panel. */
 export type DuoShownStatus = { error: string | null; playbackIssue: boolean };
@@ -70,9 +62,8 @@ export function duoPanelStatus(
   panels: Record<1 | 3, PanelStatus>,
 ) {
   const panel = panels[screenId === 1 ? 1 : 3];
-  // A transport retry's message names its cause, not a failure. A codec failure sets no error:
-  // the next codec, or the client's ladder restart, takes over.
-  const error = mode === "webrtc" && !panel.retrying ? panel.error : null;
+  // A codec failure sets no error: the next codec, or the client's ladder restart, takes over.
+  const error = mode === "webrtc" ? panel.error : null;
   return {
     streaming: panel.streaming && !error,
     error,
@@ -101,6 +92,7 @@ function DuoPanelStream({
   onStatusChange,
   onAvccError,
   onWebRtcFailure,
+  onPanelLive,
   onPeerChange,
 }: Omit<
   DuoPanelStreamsProps,
@@ -126,26 +118,14 @@ function DuoPanelStream({
   const [streaming, setStreaming] = useState(false);
   const [playbackIssue, setPlaybackIssue] = useState(false);
   useEffect(() => {
-    onStatusChange(screenId, {
-      streaming,
-      error: webrtc.error,
-      failure: webrtc.failure,
-      retrying: webrtc.retrying,
-      playbackIssue,
-    });
-  }, [
-    screenId,
-    streaming,
-    webrtc.error,
-    webrtc.failure,
-    webrtc.retrying,
-    playbackIssue,
-    onStatusChange,
-  ]);
-  const displayed = activeScreenId === screenId;
+    onStatusChange(screenId, { streaming, error: webrtc.error, playbackIssue });
+  }, [screenId, streaming, webrtc.error, playbackIssue, onStatusChange]);
   useEffect(() => {
-    if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure, displayed);
-  }, [mode, webrtc.failure, displayed, onWebRtcFailure]);
+    if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure, screenId);
+  }, [mode, webrtc.failure, screenId, onWebRtcFailure]);
+  useEffect(() => {
+    if (streaming) onPanelLive(screenId);
+  }, [streaming, screenId, onPanelLive]);
   useEffect(() => {
     onPeerChange(
       screenId,
@@ -206,7 +186,7 @@ function DuoPanelStream({
         subscribeFrame={mode === "mjpeg" ? mjpeg.subscribeFrame : undefined}
         webRtcStream={webrtc.stream}
         onWebRtcFrame={webrtc.markFrameDecoded}
-        streamError={webrtc.retrying ? null : webrtc.error}
+        streamError={webrtc.error}
         onAvccError={onAvccError}
         onAvccDecodedFrame={onDecodedFrame}
         onStreamingChange={setStreaming}

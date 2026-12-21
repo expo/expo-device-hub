@@ -8,8 +8,8 @@
  * video that has no source and a poster black once another layer, such as a scrim, sits on
  * top of it.
  */
-/// The held frame is only shown blurred at the preview's size, so a full-resolution copy would
-/// cost memory (12.6 MB for a 1206×2622 screen) for nothing.
+// The held frame is only shown blurred at the preview's size, so a full-resolution copy would
+// cost memory (12.6 MB for a 1206×2622 screen) for nothing.
 const FRAME_COPY_MAX_EDGE = 1280;
 
 /** The size to copy a frame at: the video's own, scaled down so neither edge exceeds `maxEdge`. */

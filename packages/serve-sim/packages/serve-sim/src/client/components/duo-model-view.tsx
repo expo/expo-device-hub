@@ -131,9 +131,7 @@ export function DuoModelView({ children, ...props }: DuoModelViewProps) {
         </span>
       )}
       {/* Loading draws its own label; unavailable shows the panels, with their own overlays. */}
-      {props.streamStatus && status === "ready" && (
-        <StreamPhaseOverlay {...props.streamStatus} connectingToast />
-      )}
+      {props.streamStatus && status === "ready" && <StreamPhaseOverlay {...props.streamStatus} />}
       {/* @ref LLP 0002#browser-playback-permission — recovery must escape the hidden texture sources */}
       <div
         ref={setPlaybackOverlayTarget}
