@@ -104,6 +104,8 @@ describe("assertPreviewAccess", () => {
     expect(sent.headers?.["Set-Cookie"]).toContain("SameSite=None");
     expect(sent.headers?.["Set-Cookie"]).toContain("Secure");
     expect(sent.headers?.["Set-Cookie"]).toContain("Partitioned");
+    // A session cookie is gone when iOS evicts Safari in the background and restores the tab.
+    expect(sent.headers?.["Set-Cookie"]).toContain("; Max-Age=86400");
   });
 
   test("keeps a plain-http frame on Lax, because SameSite=None without Secure is dropped", () => {
@@ -119,6 +121,7 @@ describe("assertPreviewAccess", () => {
     expect(sent.headers?.["Set-Cookie"]).toContain("SameSite=Lax");
     expect(sent.headers?.["Set-Cookie"]).not.toContain("Secure");
     expect(sent.headers?.["Set-Cookie"]).not.toContain("Partitioned");
+    expect(sent.headers?.["Set-Cookie"]).toContain("; Max-Age=86400");
   });
 
   test("accepts the cookie on the framed navigation that follows the token redirect", () => {

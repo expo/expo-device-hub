@@ -107,6 +107,18 @@ describe("authorizeRequest", () => {
     );
   });
 
+  // A session cookie is gone when iOS evicts Safari in the background and restores the tab.
+  test("keeps the cookie past the browser session", () => {
+    for (const headers of [
+      NAVIGATION,
+      { ...NAVIGATION, "sec-fetch-dest": "iframe", "x-forwarded-proto": "https" },
+    ]) {
+      const response = gate(`/?token=${TOKEN}`, { headers });
+
+      expect(response?.headers.get("set-cookie")).toContain("; Max-Age=86400");
+    }
+  });
+
   test("serves a caller that cannot set a header, such as EventSource, with the query token", () => {
     expect(
       gate(`/api/devices?token=${TOKEN}`, { headers: { accept: "text/event-stream" } }),
