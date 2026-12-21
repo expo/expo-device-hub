@@ -65,7 +65,7 @@ describe("authorizeRequest", () => {
     expect(response?.headers.get("location")).toBe("/?device=ABC");
     expect(response?.headers.get("cache-control")).toBe("no-store, private");
     expect(response?.headers.get("set-cookie")).toBe(
-      `${accessCookieName(TOKEN)}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Lax; Path=/`,
+      `${accessCookieName(TOKEN)}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`,
     );
   });
 
@@ -77,7 +77,7 @@ describe("authorizeRequest", () => {
     );
 
     expect(response?.headers.get("location")).toBe("/_expo/plugins/expo-device-hub/");
-    expect(response?.headers.get("set-cookie")).toEndWith("; Path=/_expo/plugins/expo-device-hub");
+    expect(response?.headers.get("set-cookie")).toContain("; Path=/_expo/plugins/expo-device-hub;");
   });
 
   // A leading "//" would be read as an absolute URL on another origin.

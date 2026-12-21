@@ -301,7 +301,10 @@ cookie is named `serve_sim_access_<suffix>`, where the suffix is the first eight
 hex characters of the token's SHA-256, so several previews can share one browser
 profile. Over https a framed preview gets `SameSite=None; Secure; Partitioned` instead,
 and is accepted only for a same-origin request or a navigation. Plain http falls
-back to `Lax`, since the other attributes require `Secure`.
+back to `Lax`, since the other attributes require `Secure`. Either way the cookie
+has `Max-Age=86400`: a session cookie is gone when iOS evicts Safari in the
+background and restores the tab, and the restored page may no longer hold the
+token to send again.
 
 **A WebSocket subprotocol, for a browser.** A browser cannot set a header on a
 WebSocket and will not send the cookie cross-origin, so a cross-origin caller
