@@ -106,6 +106,8 @@ export interface SimulatorViewProps {
   onStreamingChange?: (streaming: boolean) => void;
   /** Called when the browser pauses or blocks the video, and when that clears. */
   onPlaybackIssueChange?: (issue: boolean) => void;
+  /** Called with the error the view shows, from any stream path, and with null once it clears. */
+  onErrorChange?: (error: string | null) => void;
   /** Connection quality indicator: green (good), yellow (degraded), red (poor). */
   connectionQuality?: "good" | "degraded" | "poor" | null;
   /** Video render mode. "avcc" falls back to MJPEG when WebCodecs is unavailable. */
@@ -158,6 +160,7 @@ export function SimulatorView({
   holdLastFrame = true,
   onStreamingChange,
   onPlaybackIssueChange,
+  onErrorChange,
   connectionQuality,
   streamMode = "avcc",
   webRtcStream,
@@ -408,6 +411,11 @@ export function SimulatorView({
   useEffect(() => {
     onPlaybackIssueChangeRef.current?.(playbackIssue !== null);
   }, [playbackIssue]);
+  const onErrorChangeRef = useRef(onErrorChange);
+  onErrorChangeRef.current = onErrorChange;
+  useEffect(() => {
+    onErrorChangeRef.current?.(error);
+  }, [error]);
 
   // Parent-supplied configuration is authoritative regardless of video mode.
   useEffect(() => {

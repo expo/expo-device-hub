@@ -256,7 +256,7 @@ restarts the one being watched. The Duo panels share one codec, so a hidden
 panel's step to the next codec still reconnects both. A final WebRTC failure, or an error from the HTTP paths, shows its
 message with a Reload button. Before the first frame the preview shows
 "Connecting…". In Duo the stream views are hidden texture sources, so the 3D model
-draws the same overlays for the displayed panel's WebRTC states, and the panels
+draws the same overlays for the displayed panel, including its HTTP errors, and the panels
 don't hold the last frame: the 3D scene keeps its own last texture [observed: `retryTransport` in
 `src/client/hooks/use-webrtc-stream.ts`, `streamPhase` in
 `src/client/simulator/stream-phase.ts`, `StreamPhaseOverlay` in
