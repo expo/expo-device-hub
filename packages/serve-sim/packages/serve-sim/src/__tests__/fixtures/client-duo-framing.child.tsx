@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test";
+import { useEffect, type ReactElement, type ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import type { ReactElement, ReactNode } from "react";
 import { Quaternion } from "three";
 import type { StreamConfig, SimulatorOrientation } from "../../client/types";
 import type { HingeControlCommand, HingePose } from "../../hinge-control";
@@ -23,7 +23,16 @@ function DuoModelView({ children }: { children?: ReactNode | ((target: null) => 
 function ToolsPanel() {
   return null;
 }
-function DuoPanelStreams() {
+// Panel 3's last failure, reported from an effect as the real panel does.
+let panelFailure: object | undefined;
+function DuoPanelStreams({
+  onWebRtcFailure,
+}: {
+  onWebRtcFailure: (failure: object, screenId: 3) => void;
+}) {
+  useEffect(() => {
+    if (panelFailure) onWebRtcFailure(panelFailure, 3);
+  }, [onWebRtcFailure]);
   return null;
 }
 function SimulatorView() {
@@ -236,6 +245,7 @@ afterEach(async () => {
   streamSettings.transportLocked = false;
   ladderCalls.length = 0;
   delete webRtc.failure;
+  panelFailure = undefined;
 });
 async function mount() {
   await act(async () => {
@@ -402,33 +412,37 @@ test("switching between 3D and 2D starts the pill at connecting", async () => {
   expect(renderer!.root.findByType(StreamStatusPill).props.phase).toBe("connecting");
 });
 
-test("picking WebRTC again after it fell back to HTTP is not undone by the old failure", async () => {
-  const device = grid.devices[0]!;
-  const originalName = device.name;
-  device.name = "iPhone SE";
-  const transports: string[] = [];
-  const settings = streamSettings as { updatePlayback: (patch: { transport: string }) => void };
-  settings.updatePlayback = ({ transport }) => {
-    transports.push(transport);
-    streamSettings.settings.transport = transport;
-  };
-  let width = 750;
+test("picking the codec that failed last tries the next one", async () => {
+  await mountLockedWebRtc();
+  await act(async () => controls().onViewModeChange("2d"));
+  let width = 2000;
   // A new config re-renders the App, as the hooks' own state changes would.
-  const rerender = () => observe({ width: ++width, height: 1334, orientation: "portrait" });
+  const rerender = () => observe({ ...opened("portrait", "portrait"), width: ++width });
   try {
-    streamSettings.settings.transport = "webrtc";
-    await mount();
-    // The disabled hook keeps returning this failure while the preview is on HTTP.
-    webRtc.failure = { sessionId: `s${++session}`, kind: "permanent" };
+    for (const codec of ["h264", "vp8", "vp9"]) {
+      webRtc.failure = { sessionId: `s${++session}`, kind: "codec", codec };
+      await rerender();
+    }
+    expect(webRtcOptions.codec).toBe("vp9");
+    streamSettings.settings.webRtcCodec = "vp9";
     await rerender();
-    expect(transports).toEqual(["http"]);
-    await rerender();
-    streamSettings.settings.transport = "webrtc";
-    await rerender();
-    expect(transports).toEqual(["http"]);
+    expect(webRtcOptions.codec).toBe("vp8");
   } finally {
-    settings.updatePlayback = noop;
-    device.name = originalName;
+    streamSettings.settings.webRtcCodec = "h264";
+  }
+});
+
+test("picking the codec a Duo panel failed last tries the next one", async () => {
+  await mountLockedWebRtc();
+  await exhaust(3);
+  expect(panels().codec).toBe("vp9");
+  panelFailure = { sessionId: `s${session}`, kind: "codec", codec: "vp9" };
+  try {
+    streamSettings.settings.webRtcCodec = "vp9";
+    await observe({ ...opened("portrait", "portrait"), width: 2100 });
+    expect(panels().codec).toBe("vp8");
+  } finally {
+    streamSettings.settings.webRtcCodec = "h264";
   }
 });
 

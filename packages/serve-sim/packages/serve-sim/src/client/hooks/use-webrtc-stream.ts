@@ -141,8 +141,9 @@ export function useWebRtcStream({
   }, [enabled, offerUrl, closeUrl, codec, iceServers]);
 
   useEffect(() => {
-    if (!enabled || !offerUrl) return;
+    // Also when disabled, or the old failure would be reported again once re-enabled.
     setFailure(null);
+    if (!enabled || !offerUrl) return;
     if (typeof RTCPeerConnection === "undefined" || typeof RTCRtpReceiver === "undefined") {
       setStream(null);
       setSessionId(null);

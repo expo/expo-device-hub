@@ -130,7 +130,7 @@ const flush = async () => {
 let cleanup: (void | (() => void))[] = [];
 
 /// Options a test passes to the hook on top of the defaults. Reset by every `start`.
-let hookOptions: { judgeStalls?: boolean } = {};
+let hookOptions: { judgeStalls?: boolean; enabled?: boolean } = {};
 
 async function start(
   visible: "visible" | "hidden" = "visible",
@@ -426,6 +426,13 @@ const reportedErrors = () =>
   updates.filter((update) => typeof update === "string" && update.startsWith("WebRTC"));
 
 // The viewer sees "Reconnecting…" while the hook recovers by itself, not an error.
+test("a disabled stream clears its last failure", async () => {
+  hookOptions = { enabled: false };
+  await start();
+  expect(offersPosted).toBe(0);
+  expect(updates).toEqual([null]);
+});
+
 test("a transport retry reports no error", async () => {
   await start("visible", 404, true);
   expect(reportedErrors()).toEqual([]);

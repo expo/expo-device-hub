@@ -838,9 +838,8 @@ function AppWithConfig({
   const streamConfiguredMaxDimension = streamSettingsState.configuredMaxDimension;
 
   const wantsWebRtcVideo = streamSettings.transport === "webrtc";
-  // Kept across feed changes: a disabled `useWebRtcStream` still returns its last failure, and
-  // handling it again would undo a switch back to WebRTC.
-  const handledWebRtcFailuresRef = useRef(new Set<string>());
+  // Sessions whose failure was handled. State, so that a reset has every feed report again.
+  const [handledWebRtcFailures, setHandledWebRtcFailures] = useState(() => new Set<string>());
   const useWebRtcVideo = wantsWebRtcVideo;
   const [webRtcCodecOverride, setWebRtcCodecOverride] = useState<WebRtcCodec | null>(null);
   const configuredWebRtcCodec = streamSettings.webRtcCodec;
@@ -939,6 +938,9 @@ function AppWithConfig({
     // The session a pending restart was scheduled for is being replaced.
     ladderRestart.cancel();
     setExhaustedFeeds({});
+    // A new codec choice that keeps the failed codec running gets no new session, so its failure
+    // is handled again to move on from it.
+    setHandledWebRtcFailures(new Set());
   }, [
     ladderRestart,
     config.streamUrl,
@@ -950,8 +952,8 @@ function AppWithConfig({
   ]);
   const handleWebRtcFailure = useCallback(
     (failure: WebRtcStreamFailure, feed: StreamFeed = "flat") => {
-      if (!wantsWebRtcVideo || handledWebRtcFailuresRef.current.has(failure.sessionId)) return;
-      handledWebRtcFailuresRef.current.add(failure.sessionId);
+      if (!wantsWebRtcVideo || handledWebRtcFailures.has(failure.sessionId)) return;
+      handledWebRtcFailures.add(failure.sessionId);
       ladderRestart.noteFailure(performance.now());
       const decision = webRtcFallbackDecision(configuredWebRtcCodec, effectiveWebRtcCodec, failure);
       if (!decision) return;
@@ -973,6 +975,7 @@ function AppWithConfig({
     [
       configuredWebRtcCodec,
       effectiveWebRtcCodec,
+      handledWebRtcFailures,
       ladderRestart,
       streamTransportLocked,
       updateStreamPlayback,
