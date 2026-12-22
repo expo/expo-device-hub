@@ -838,6 +838,8 @@ function AppWithConfig({
   const streamConfiguredMaxDimension = streamSettingsState.configuredMaxDimension;
 
   const wantsWebRtcVideo = streamSettings.transport === "webrtc";
+  // Kept across feed changes: a disabled `useWebRtcStream` still returns its last failure, and
+  // handling it again would undo a switch back to WebRTC.
   const handledWebRtcFailuresRef = useRef(new Set<string>());
   const useWebRtcVideo = wantsWebRtcVideo;
   const [webRtcCodecOverride, setWebRtcCodecOverride] = useState<WebRtcCodec | null>(null);
@@ -937,7 +939,6 @@ function AppWithConfig({
     // The session a pending restart was scheduled for is being replaced.
     ladderRestart.cancel();
     setExhaustedFeeds({});
-    handledWebRtcFailuresRef.current.clear();
   }, [
     ladderRestart,
     config.streamUrl,

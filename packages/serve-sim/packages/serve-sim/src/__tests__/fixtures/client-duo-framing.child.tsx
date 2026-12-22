@@ -402,6 +402,36 @@ test("switching between 3D and 2D starts the pill at connecting", async () => {
   expect(renderer!.root.findByType(StreamStatusPill).props.phase).toBe("connecting");
 });
 
+test("picking WebRTC again after it fell back to HTTP is not undone by the old failure", async () => {
+  const device = grid.devices[0]!;
+  const originalName = device.name;
+  device.name = "iPhone SE";
+  const transports: string[] = [];
+  const settings = streamSettings as { updatePlayback: (patch: { transport: string }) => void };
+  settings.updatePlayback = ({ transport }) => {
+    transports.push(transport);
+    streamSettings.settings.transport = transport;
+  };
+  let width = 750;
+  // A new config re-renders the App, as the hooks' own state changes would.
+  const rerender = () => observe({ width: ++width, height: 1334, orientation: "portrait" });
+  try {
+    streamSettings.settings.transport = "webrtc";
+    await mount();
+    // The disabled hook keeps returning this failure while the preview is on HTTP.
+    webRtc.failure = { sessionId: `s${++session}`, kind: "permanent" };
+    await rerender();
+    expect(transports).toEqual(["http"]);
+    await rerender();
+    streamSettings.settings.transport = "webrtc";
+    await rerender();
+    expect(transports).toEqual(["http"]);
+  } finally {
+    settings.updatePlayback = noop;
+    device.name = originalName;
+  }
+});
+
 test("paused playback replaces the exhaustion card with the playback card", async () => {
   await mountLockedWebRtc();
   await exhaust(3);
