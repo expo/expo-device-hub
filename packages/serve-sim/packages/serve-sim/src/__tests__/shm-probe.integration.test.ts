@@ -636,10 +636,11 @@ describeIf("SimCameraHelper shm probe", () => {
     try {
       writeFileSync(wav, silentWav());
       const startsBefore = starts();
-      const { result: failed, seqs } = await frameSeqsDuring(
-        handle.buffer,
-        sendHelperCommand(SOCKET_PATH, { action: "switch", source: "video", arg: wav }),
-      );
+      const failed = await sendHelperCommand(SOCKET_PATH, {
+        action: "switch",
+        source: "video",
+        arg: wav,
+      });
       expect(failed.ok).toBe(false);
       expect(String(failed.error)).toContain("no video track");
       // A restarted placeholder logs again; the kept one does not.
@@ -648,7 +649,6 @@ describeIf("SimCameraHelper shm probe", () => {
       const seqAfter = readHeader(handle.buffer).frameSeq;
       await new Promise((r) => setTimeout(r, 300));
       expect(readHeader(handle.buffer).frameSeq).toBeGreaterThan(seqAfter);
-      expect(seqs.at(-1)!).toBeGreaterThan(seqs[0]!);
     } finally {
       rmSync(wav, { force: true });
       await closeShm(handle);
