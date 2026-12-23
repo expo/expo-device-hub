@@ -1,21 +1,34 @@
+import type { StreamPhase } from "../simulator/stream-phase";
+
+const PHASE_COLOR: Record<StreamPhase, string> = {
+  connecting: "#8e8e93",
+  live: "#4ade80",
+  reconnecting: "#fbbf24",
+  failed: "#f87171",
+};
+
+const PHASE_LABEL: Record<StreamPhase, string> = {
+  connecting: "connecting",
+  live: "live",
+  reconnecting: "reconnecting",
+  failed: "disconnected",
+};
+
 export function StreamStatusPill({
-  streaming,
+  phase,
   inputUnavailable = false,
   keyboardUnavailable = false,
 }: {
-  streaming: boolean;
+  phase: StreamPhase;
   inputUnavailable?: boolean;
   keyboardUnavailable?: boolean;
 }) {
-  const color =
-    inputUnavailable || keyboardUnavailable ? "#fbbf24" : streaming ? "#4ade80" : "#8e8e93";
+  const color = inputUnavailable || keyboardUnavailable ? "#fbbf24" : PHASE_COLOR[phase];
   const label = inputUnavailable
     ? "input unavailable"
     : keyboardUnavailable
       ? "keyboard unavailable"
-      : streaming
-        ? "live"
-        : "connecting";
+      : PHASE_LABEL[phase];
 
   return (
     <span

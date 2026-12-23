@@ -34,7 +34,11 @@ import { AxToolbarButton } from "./components/ax-toolbar-button";
 import { DeviceSidebarToggle } from "./components/device-sidebar-toggle";
 import { DevicePlaceholder } from "./components/device-placeholder";
 import { DuoModelView } from "./components/duo-model-view";
-import { DuoPanelStreams, type DuoPanelPeer } from "./components/duo-panel-streams";
+import {
+  DuoPanelStreams,
+  type DuoPanelPeer,
+  type DuoShownStatus,
+} from "./components/duo-panel-streams";
 import { useLadderRestart } from "./hooks/use-ladder-restart";
 import type { StreamPanelPeer } from "./components/stream-settings-tool";
 import { duoActiveScreen } from "./simulator/duo-pose";
@@ -66,6 +70,7 @@ import { WS_MSG_CONFIG } from "../socket/input-protocol";
 import { ShareSessionButton } from "./components/share-session-button";
 import { SimulatorResizeSizeBadge } from "./components/simulator-resize-size-badge";
 import { StreamStatusPill } from "./components/stream-status-pill";
+import { streamPhase } from "./simulator/stream-phase";
 import { HingeControls } from "./components/hinge-controls";
 import { previewScreenConfig, screenConfigsEqual } from "./simulator/screen-config-state";
 import { HINGE_POSES } from "../hinge-control";
@@ -149,6 +154,8 @@ import {
 const DUO_STAGE_DEFAULT_WIDTH = 580;
 
 type PreviewConfig = NonNullable<Window["__SIM_PREVIEW__"]>;
+/** The flat feed, or a Duo panel's own feed by screen. */
+type StreamFeed = "flat" | 1 | 3;
 
 function isLogsShortcut(e: KeyboardEvent): boolean {
   return e.code === "Backquote" && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey;
@@ -785,7 +792,10 @@ function AppWithConfig({
     }
   }, []);
   const [duoPanelPeer, setDuoPanelPeer] = useState<DuoPanelPeer | null>(null);
-  const [duoPanelError, setDuoPanelError] = useState<string | null>(null);
+  const [duoPanelStatus, setDuoPanelStatus] = useState<DuoShownStatus>({
+    error: null,
+    playbackIssue: false,
+  });
   const useDuoPanelFeeds = useDuoModel;
   const onDuoUnavailable = useCallback(() => setDuoModelUnavailable(true), []);
   useEffect(() => setDuoModelUnavailable(false), [config.streamUrl]);
@@ -828,7 +838,8 @@ function AppWithConfig({
   const streamConfiguredMaxDimension = streamSettingsState.configuredMaxDimension;
 
   const wantsWebRtcVideo = streamSettings.transport === "webrtc";
-  const handledWebRtcFailureRef = useRef<string | null>(null);
+  // Sessions whose failure was handled. State, so that a reset has every feed report again.
+  const [handledWebRtcFailures, setHandledWebRtcFailures] = useState(() => new Set<string>());
   const useWebRtcVideo = wantsWebRtcVideo;
   const [webRtcCodecOverride, setWebRtcCodecOverride] = useState<WebRtcCodec | null>(null);
   const configuredWebRtcCodec = streamSettings.webRtcCodec;
@@ -868,6 +879,34 @@ function AppWithConfig({
         onResetCodec: restartWebRtcStream,
       };
   const [avccFallback, dispatchAvccFallback] = useReducer(avccFallbackReducer, initialAvccFallback);
+  // The session that last failed every codec on each feed, with no HTTP to fall back to.
+  const [exhaustedFeeds, setExhaustedFeeds] = useState<Partial<Record<StreamFeed, string>>>({});
+  // Whether the preview's feed (the flat feed, or the Duo panels together) has streamed, so the
+  // pill reads a lost stream as reconnecting. Set from the feed's own report, not the `streaming`
+  // prop, which can still be the previous feed's when this mounts.
+  const [hadStreamed, setHadStreamed] = useState(false);
+  // A feed that plays has recovered from its exhaustion.
+  const onFeedLive = useCallback((feed: StreamFeed) => {
+    setExhaustedFeeds((feeds) => {
+      if (!(feed in feeds)) return feeds;
+      const { [feed]: _recovered, ...rest } = feeds;
+      return rest;
+    });
+  }, []);
+  const onStreamingChange = useCallback(
+    (live: boolean) => {
+      setStreaming(live);
+      if (live) setHadStreamed(true);
+    },
+    [setStreaming],
+  );
+  const onFlatStreamingChange = useCallback(
+    (live: boolean) => {
+      onStreamingChange(live);
+      if (live) onFeedLive("flat");
+    },
+    [onStreamingChange, onFeedLive],
+  );
   // `?codec=mjpeg` forces the JPEG fallback path even where WebCodecs exists —
   // an escape hatch for browsers whose H.264 decode misbehaves, and the way to
   // exercise the MJPEG pipeline in a browser that would otherwise pick AVCC.
@@ -881,13 +920,27 @@ function AppWithConfig({
     useDuoPanelFeeds || useAvccVideo || useWebRtcVideo ? null : mjpegStreamUrlFrom(config),
   );
 
-  // Re-arm AVCC whenever the target stream changes (device switch / reconnect).
+  // Re-arm AVCC whenever the target stream changes (device switch / reconnect). A switch between
+  // the Duo panels and the flat feed keeps its verdict: the same decoder would fail again.
+  useEffect(() => {
+    dispatchAvccFallback("reset");
+  }, [
+    config.streamUrl,
+    streamSettings.transport,
+    streamSettings.httpCodec,
+    streamSettings.webRtcCodec,
+  ]);
+  // A new feed starts over, including a switch between the Duo panels and the flat feed.
   useEffect(() => {
     setStreaming(false);
-    dispatchAvccFallback("reset");
+    setHadStreamed(false);
     setWebRtcCodecOverride(null);
     // The session a pending restart was scheduled for is being replaced.
     ladderRestart.cancel();
+    setExhaustedFeeds({});
+    // A new codec choice that keeps the failed codec running gets no new session, so its failure
+    // is handled again to move on from it.
+    setHandledWebRtcFailures(new Set());
   }, [
     ladderRestart,
     config.streamUrl,
@@ -895,11 +948,12 @@ function AppWithConfig({
     streamSettings.transport,
     streamSettings.httpCodec,
     streamSettings.webRtcCodec,
+    useDuoPanelFeeds,
   ]);
   const handleWebRtcFailure = useCallback(
-    (failure: WebRtcStreamFailure) => {
-      if (!wantsWebRtcVideo || handledWebRtcFailureRef.current === failure.sessionId) return;
-      handledWebRtcFailureRef.current = failure.sessionId;
+    (failure: WebRtcStreamFailure, feed: StreamFeed = "flat") => {
+      if (!wantsWebRtcVideo || handledWebRtcFailures.has(failure.sessionId)) return;
+      handledWebRtcFailures.add(failure.sessionId);
       ladderRestart.noteFailure(performance.now());
       const decision = webRtcFallbackDecision(configuredWebRtcCodec, effectiveWebRtcCodec, failure);
       if (!decision) return;
@@ -908,9 +962,12 @@ function AppWithConfig({
           updateStreamPlayback({ transport: "http" });
           return;
         }
-        // A locked session has nowhere to fall back to, so start over rather than stay dead.
-        // Only codec exhaustion qualifies; a permanent fault never resolves.
-        if (failure.kind === "codec") ladderRestart.schedule();
+        // A locked session has nowhere to fall back to, so it starts over once this feed is on
+        // screen (`shownExhaustion`). Only codec exhaustion qualifies; a permanent fault never
+        // resolves.
+        if (failure.kind === "codec") {
+          setExhaustedFeeds((feeds) => ({ ...feeds, [feed]: failure.sessionId }));
+        }
         return;
       }
       setWebRtcCodecOverride(decision.codec);
@@ -918,6 +975,7 @@ function AppWithConfig({
     [
       configuredWebRtcCodec,
       effectiveWebRtcCodec,
+      handledWebRtcFailures,
       ladderRestart,
       streamTransportLocked,
       updateStreamPlayback,
@@ -927,15 +985,7 @@ function AppWithConfig({
   useEffect(() => {
     if (webrtc.failure) handleWebRtcFailure(webrtc.failure);
   }, [webrtc.failure, handleWebRtcFailure]);
-  // A restart armed for the old failure would tear down the stream that recovered.
-  useEffect(() => {
-    if (!wantsWebRtcVideo || streaming) ladderRestart.cancel();
-  }, [ladderRestart, streaming, wantsWebRtcVideo]);
   const onPanelAvccError = useCallback(() => dispatchAvccFallback("error"), []);
-  const lockedWebRtcError =
-    streamTransportLocked && webrtc.failure && !webrtc.error
-      ? "WebRTC streaming failed. HTTP fallback is disabled for this session."
-      : null;
   // One-shot startup window; the JPEG seed paints immediately but only a
   // decoded H.264 frame proves AVCC is viable and cancels this fallback.
   useEffect(() => {
@@ -989,6 +1039,40 @@ function AppWithConfig({
     activeStreamConfig,
     (request) => inputSocketRef.current?.trySend(0x10, request) ?? false,
   );
+  const duoShownScreen = duoActiveScreen(
+    previewHingeAngle,
+    previewHingePose,
+    activeScreenId,
+    previewFaceDown,
+    hingePending,
+  );
+  const shownFeed: StreamFeed = useDuoPanelFeeds ? duoShownScreen : "flat";
+  // A restart armed for the old failure would tear down the stream that recovered.
+  useEffect(() => {
+    if (!wantsWebRtcVideo || streaming) ladderRestart.cancel();
+  }, [ladderRestart, streaming, wantsWebRtcVideo]);
+  const shownExhaustion = streaming ? undefined : exhaustedFeeds[shownFeed];
+  // Each exhausted walk of the shown feed earns one restart. A hidden panel's waits until it is
+  // shown, and folding away cancels it, so the restart never restarts a stream being watched.
+  useEffect(() => {
+    if (!shownExhaustion) return;
+    ladderRestart.schedule();
+    return ladderRestart.cancel;
+  }, [shownExhaustion, ladderRestart]);
+  const [flatPlaybackIssue, setFlatPlaybackIssue] = useState(false);
+  const shownPlaybackIssue = useDuoPanelFeeds ? duoPanelStatus.playbackIssue : flatPlaybackIssue;
+  // A paused track means video did arrive; the playback card asks for the click that plays it.
+  const exhaustedError = shownExhaustion && !shownPlaybackIssue ? "No WebRTC video arrived." : null;
+  const streamError = (useWebRtcVideo ? webrtc.error : null) ?? exhaustedError;
+  // Duo panels run their own streams and report the displayed one's status separately.
+  const shownStreamError = useDuoPanelFeeds
+    ? (duoPanelStatus.error ?? exhaustedError)
+    : streamError;
+  const shownStreamPhase = streamPhase({
+    live: streaming,
+    hadFrame: hadStreamed,
+    failed: !!shownStreamError,
+  });
   const showHingeControls = !presentation && (supportsHingeAngle ?? hingeAngle !== undefined);
   const clipOrientation =
     activeStreamConfig.orientation ??
@@ -1917,7 +2001,7 @@ function AppWithConfig({
                   )}
                 </span>
                 <StreamStatusPill
-                  streaming={streaming}
+                  phase={shownStreamPhase}
                   inputUnavailable={streamConfig?.inputUnavailable}
                   keyboardUnavailable={streamConfig?.keyboardUnavailable}
                 />
@@ -2002,7 +2086,8 @@ function AppWithConfig({
                       } as CSSProperties
                     }
                     hideControls
-                    onStreamingChange={setStreaming}
+                    onStreamingChange={onFlatStreamingChange}
+                    onPlaybackIssueChange={setFlatPlaybackIssue}
                     onStreamTouch={onStreamTouch}
                     onStreamMultiTouch={onStreamMultiTouch}
                     onStreamButton={onStreamButton}
@@ -2011,7 +2096,7 @@ function AppWithConfig({
                     streamMode={useWebRtcVideo ? "webrtc" : useAvccVideo ? "avcc" : "mjpeg"}
                     webRtcStream={webrtc.stream}
                     onWebRtcFrame={markWebRtcFrameDecoded}
-                    streamError={useWebRtcVideo ? (webrtc.error ?? lockedWebRtcError) : null}
+                    streamError={streamError}
                     onAvccError={() => dispatchAvccFallback("error")}
                     onAvccDecodedFrame={() => dispatchAvccFallback("decoded-frame")}
                     subscribeFrame={useAvccVideo ? undefined : mjpeg.subscribeFrame}
@@ -2040,7 +2125,12 @@ function AppWithConfig({
                       streamConfig={activeStreamConfig}
                       hingeCommands={hingeCommands}
                       onUnavailable={onDuoUnavailable}
-                      streamError={useDuoPanelFeeds ? duoPanelError : null}
+                      streamStatus={{
+                        phase: shownStreamPhase,
+                        hadFrame: hadStreamed,
+                        error: shownStreamError,
+                        playbackIssue: duoPanelStatus.playbackIssue,
+                      }}
                       cacheScreenOnFold={cacheScreenOnFold}
                       sizeMode={duoSizeMode}
                       onHingeAngleChange={
@@ -2056,21 +2146,16 @@ function AppWithConfig({
                             playbackOverlayTarget={playbackOverlayTarget}
                             streamUrl={config.streamUrl}
                             mode={useWebRtcVideo ? "webrtc" : useAvccVideo ? "avcc" : "mjpeg"}
-                            activeScreenId={duoActiveScreen(
-                              previewHingeAngle,
-                              previewHingePose,
-                              activeScreenId,
-                              previewFaceDown,
-                              hingePending,
-                            )}
+                            activeScreenId={duoShownScreen}
                             codec={effectiveWebRtcCodec}
                             iceServers={streamSettings.iceServers}
-                            onStreamingChange={setStreaming}
+                            onStreamingChange={onStreamingChange}
+                            onPanelLive={onFeedLive}
                             onAvccError={onPanelAvccError}
                             onWebRtcFailure={handleWebRtcFailure}
                             transportLocked={streamTransportLocked}
                             onWebRtcPeerChange={setDuoPanelPeer}
-                            onStreamError={setDuoPanelError}
+                            onShownStatusChange={setDuoPanelStatus}
                           />
                         ) : (
                           renderStreamView(playbackOverlayTarget)

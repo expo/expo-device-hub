@@ -3,6 +3,11 @@ import { PLAYBACK_STALL_POLLS, PLAYBACK_STALL_POLL_MS } from "../../client/webrt
 
 let effects: (() => void | (() => void))[] = [];
 let updates: unknown[] = [];
+// A transport retry reports no error; its cause goes only to the console.
+let warnings: string[] = [];
+console.warn = (message: unknown) => warnings.push(String(message));
+const retried = (cause: string) =>
+  warnings.some((warning) => warning.startsWith(`${cause} Retrying in`));
 let pendingStats: { resolve: (value: Map<string, unknown>) => void }[] = [];
 let peers: FakePeer[] = [];
 let closed = 0;
@@ -125,7 +130,7 @@ const flush = async () => {
 let cleanup: (void | (() => void))[] = [];
 
 /// Options a test passes to the hook on top of the defaults. Reset by every `start`.
-let hookOptions: { judgeStalls?: boolean } = {};
+let hookOptions: { judgeStalls?: boolean; enabled?: boolean } = {};
 
 async function start(
   visible: "visible" | "hidden" = "visible",
@@ -135,6 +140,7 @@ async function start(
   cleanup.forEach((stop) => stop?.());
   effects = [];
   updates = [];
+  warnings = [];
   pendingStats = [];
   peers = [];
   closed = 0;
@@ -228,7 +234,7 @@ function deadRun(at: number) {
   return Array.from({ length: PLAYBACK_STALL_POLLS + 1 }, () => ({ received: at, decoded: at }));
 }
 
-const STALLED = "WebRTC playback stalled. Retrying...";
+const STALLED = "WebRTC playback stalled.";
 
 function failures() {
   return updates.filter(
@@ -265,7 +271,7 @@ test("first-frame decision uses connection state after getStats resolves", async
   resolveStats(0);
   await flush();
   expect(failures()).toEqual([]);
-  expect(updates).toContain("WebRTC did not establish a video path. Retrying...");
+  expect(retried("WebRTC did not establish a video path.")).toBe(true);
 });
 
 test("a hung first-frame stats read reaches a finite failure decision", async () => {
@@ -301,7 +307,7 @@ test("the first stall reconnects on the same codec", async () => {
   hook.markFrameDecoded();
   await pollStall(frozenRun(100));
   expect(failures()).toEqual([]);
-  expect(updates).toContain(STALLED);
+  expect(retried(STALLED)).toBe(true);
 });
 
 test("a stall with no media arriving is charged to the transport", async () => {
@@ -309,7 +315,7 @@ test("a stall with no media arriving is charged to the transport", async () => {
   hook.markFrameDecoded();
   await pollStall(deadRun(100));
   expect(failures()).toEqual([]);
-  expect(updates).toContain(STALLED);
+  expect(retried(STALLED)).toBe(true);
 });
 
 test("a decoder that catches up never reports a stall", async () => {
@@ -324,7 +330,7 @@ test("a decoder that catches up never reports a stall", async () => {
     { received: 600, decoded: 420 },
   ]);
   expect(failures()).toEqual([]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 test("a run does not resume across a hide and show", async () => {
@@ -342,7 +348,7 @@ test("a run does not resume across a hide and show", async () => {
     { received: 500, decoded: 100 },
     { received: 600, decoded: 100 },
   ]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 test("a long gap between polls ends the run even with no visibility event", async () => {
@@ -354,7 +360,7 @@ test("a long gap between polls ends the run even with no visibility event", asyn
     { received: 500, decoded: 100 },
     { received: 600, decoded: 100 },
   ]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 test("a hidden tab never trips the stall watchdog", async () => {
@@ -380,7 +386,7 @@ test("a stream that may not judge stalls still feeds the panel but never calls o
   hook.subscribeStats((report) => seen.push(report.size));
   await pollStall(frozenRun(100));
   await pollStall(frozenRun(100, 5_000));
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
   expect(failures()).toEqual([]);
   expect(seen.length).toBe(2 * (PLAYBACK_STALL_POLLS + 1));
 });
@@ -390,12 +396,13 @@ test("a stream that may not judge stalls still feeds the panel but never calls o
 test("a locked session waits out an offer rejected with 404", async () => {
   await start("visible", 404, true);
   expect(failures()).toEqual([]);
-  expect(updates).toContain("WebRTC offer failed: HTTP 404. Retrying...");
+  expect(retried("WebRTC offer failed: HTTP 404.")).toBe(true);
 
   const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
   if (!retry) throw new Error("Expected the transport retry to be armed");
   timers.delete(retry[0]);
   updates = [];
+  warnings = [];
   retry[1].callback();
   expect(updates.some((update) => typeof update === "function")).toBe(true);
 
@@ -404,7 +411,57 @@ test("a locked session waits out an offer rejected with 404", async () => {
   expect(offersPosted).toBe(2);
   expect(peers).toHaveLength(1);
   expect(failures()).toEqual([]);
-  expect(updates).not.toContain("WebRTC offer failed: HTTP 404. Retrying...");
+  expect(retried("WebRTC offer failed: HTTP 404.")).toBe(false);
+});
+
+function fireTransportRetry() {
+  const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
+  if (!retry) throw new Error("Expected the transport retry to be armed");
+  timers.delete(retry[0]);
+  updates = [];
+  warnings = [];
+  retry[1].callback();
+}
+const reportedErrors = () =>
+  updates.filter((update) => typeof update === "string" && update.startsWith("WebRTC"));
+
+// The viewer sees "Reconnecting…" while the hook recovers by itself, not an error.
+test("a disabled stream clears its last failure", async () => {
+  hookOptions = { enabled: false };
+  await start();
+  expect(offersPosted).toBe(0);
+  expect(updates).toEqual([null]);
+});
+
+test("a transport retry reports no error", async () => {
+  await start("visible", 404, true);
+  expect(reportedErrors()).toEqual([]);
+  offerStatus = 200;
+  fireTransportRetry();
+  await reconnect();
+  expect(reportedErrors()).toEqual([]);
+});
+
+test("a codec failure during a retry is reported as one", async () => {
+  await start("visible", 404, true);
+  offerStatus = 200;
+  fireTransportRetry();
+  await reconnect();
+  expect(fireTimer()).toBe(4_000);
+  await flush();
+  resolveStats(0);
+  await flush();
+  expect(failures()).toMatchObject([{ kind: "codec" }]);
+  expect(reportedErrors()).toEqual([]);
+});
+
+test("a final failure during a retry reports its error", async () => {
+  await start("visible", 404, true);
+  offerStatus = 403;
+  fireTransportRetry();
+  await reconnect();
+  expect(failures()).toMatchObject([{ kind: "permanent" }]);
+  expect(reportedErrors()).toEqual([expect.stringContaining("403")]);
 });
 
 /// Retrying here would be worse than failing: the reported failure is what hands the session
@@ -412,7 +469,7 @@ test("a locked session waits out an offer rejected with 404", async () => {
 test("a session that can fall back to HTTP reports the 404 instead of retrying", async () => {
   await start("visible", 404, false);
   expect(failures()).toMatchObject([{ kind: "permanent" }]);
-  expect(updates).not.toContain("WebRTC offer failed: HTTP 404. Retrying...");
+  expect(retried("WebRTC offer failed: HTTP 404.")).toBe(false);
 });
 
 /// Drain the signalling busy loop, which sleeps between attempts. Only its own timers: the
@@ -434,14 +491,14 @@ test("a locked session waits out signalling that stays busy", async () => {
   await start("visible", 409, true);
   await drainBusyRetries();
   expect(failures()).toEqual([]);
-  expect(updates).toContain("WebRTC signaling stayed busy. Retrying...");
+  expect(retried("WebRTC signaling stayed busy.")).toBe(true);
 });
 
 test("a session that can fall back to HTTP reports the busy signalling instead", async () => {
   await start("visible", 409, false);
   await drainBusyRetries();
   expect(failures()).toMatchObject([{ kind: "permanent" }]);
-  expect(updates).not.toContain("WebRTC signaling stayed busy. Retrying...");
+  expect(retried("WebRTC signaling stayed busy.")).toBe(false);
 });
 
 /// A device with no panel streams answers 409 too, and that never clears. Waiting it out would
@@ -453,7 +510,7 @@ test("a 409 that names a lasting reason is final even for a locked session", asy
   await drainBusyRetries();
   expect(failures()).toMatchObject([{ kind: "permanent" }]);
   expect(offersPosted).toBe(1);
-  expect(updates).not.toContain("WebRTC signaling stayed busy. Retrying...");
+  expect(retried("WebRTC signaling stayed busy.")).toBe(false);
 });
 
 /// A refused request is not going to start working, and retrying it hides why.
@@ -475,7 +532,7 @@ test("the panel is fed before the stream paints", async () => {
   ]);
   expect(seen).toEqual([1, 1]);
   expect(failures()).toEqual([]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 /// The counters come back with the read, so the stamp has to be the arrival. Stamping the
@@ -529,7 +586,7 @@ test("a run does not survive a brief hide with no visibility event", async () =>
     { received: 1_000, decoded: 100 },
     { received: 1_100, decoded: 100 },
   ]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 test("a stall run does not carry across a change of inbound report", async () => {
@@ -541,7 +598,7 @@ test("a stall run does not carry across a change of inbound report", async () =>
     { received: 500, decoded: 100, id: "video-2" },
     { received: 600, decoded: 100, id: "video-2" },
   ]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 test("a stats read that never resolves cannot produce a stall", async () => {
@@ -554,7 +611,7 @@ test("a stats read that never resolves cannot produce a stall", async () => {
     // Nothing is resolved: every read is left hanging.
   }
   expect(failures()).toEqual([]);
-  expect(updates).not.toContain(STALLED);
+  expect(retried(STALLED)).toBe(false);
 });
 
 async function tick(advanceMs = POLL_MS) {
@@ -647,7 +704,7 @@ test("a jittery poll interval still reaches a stall", async () => {
       await flush();
     }
   }
-  expect(updates).toContain(STALLED);
+  expect(retried(STALLED)).toBe(true);
 });
 
 test("a stall that survives the reconnect is charged to the codec", async () => {
@@ -655,7 +712,7 @@ test("a stall that survives the reconnect is charged to the codec", async () => 
   first.markFrameDecoded();
   await pollStall(frozenRun(100));
   expect(failures()).toEqual([]);
-  expect(updates).toContain(STALLED);
+  expect(retried(STALLED)).toBe(true);
 
   await reconnect();
   first.markFrameDecoded();

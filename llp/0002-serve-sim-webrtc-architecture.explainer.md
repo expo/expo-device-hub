@@ -5,7 +5,7 @@
 **Systems:** ServeSim
 **Author:** Imported from expo/serve-sim in #79 (original authors are in that repo); later edits by Gabe Debes
 **Date:** 2026-09-23
-**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated)
+**Revised:** 2026-10-02 (moved into the LLP corpus from `packages/serve-sim/packages/serve-sim/docs/webrtc-architecture.md`; links and paths updated); 2026-12-19 (Claude Code, directed by Brent Vatne: a transport retry shows "Reconnecting…" over the last frame)
 **Related:** LLP 0001
 
 > File paths such as `src/…` are relative to `packages/serve-sim/packages/serve-sim`, unless the text gives a path from the repository root.
@@ -243,6 +243,34 @@ Codec fallback and transport recovery are distinct:
 - A busy response waits for the current offer negotiation to finish. Every retry
   gets a fresh HTTP signaling timeout.
 - An explicit signaling rejection is terminal and is shown to the user.
+
+What the viewer sees follows the same split. While a transport retry is pending,
+the preview shows the last frame in an image in place of the video, dims it, and shows
+"Reconnecting…"; the retry's message goes to the console, not the screen. A codec
+failure is shown the same way while the next codec is tried. When every codec has
+failed in a session with no HTTP fallback, the preview shows that no video arrived,
+with a Reload button, while the ladder restart keeps trying; a stream that plays
+clears it. That failure belongs to the feed that had it, the flat feed or one Duo
+panel, and the restart runs only while that feed is on screen, so it never
+restarts the one being watched. The Duo panels share one codec, so a hidden
+panel's step to the next codec still reconnects both. A final WebRTC failure, or an error from the HTTP paths, shows its
+message with a Reload button. Before the first frame the preview shows
+"Connecting…". In Duo the stream views are hidden texture sources, so the 3D model
+draws the same overlays for the displayed panel, including its HTTP errors, and the panels
+don't hold the last frame: the 3D scene keeps its own last texture [observed: `retryTransport` in
+`src/client/hooks/use-webrtc-stream.ts`, `streamPhase` in
+`src/client/simulator/stream-phase.ts`, `StreamPhaseOverlay` in
+`src/client/simulator/stream-phase-overlay.tsx`, `duoPanelStatus` in
+`src/client/components/duo-panel-streams.tsx`, `exhaustedFeeds` in
+`src/client/client.tsx`, `createFrameKeeper` in
+`src/client/simulator/video-frame-capture.ts`, `currentSource` in
+`src/client/simulator/duo-scene.ts`]. An image, not the video's
+`poster`: Chrome paints a sourceless video with a poster black once a scrim
+covers it [observed: headed Chrome on macOS, 2026-12-19]. The frame is copied
+while the stream plays, at most once a second, and encoded only when the stream
+goes: once its peer connection closes, Chrome paints the video black by the next
+animation frame, before React's effect cleanup could read it [observed: headless
+Chrome against a booted Simulator, 2026-12-19].
 
 The current codec ladder is H.264 -> VP8 -> VP9 when H.264 was requested, and
 VP9 -> VP8 when VP9 was requested. Native can also prefer VP8 when its H.264

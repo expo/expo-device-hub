@@ -141,8 +141,9 @@ export function useWebRtcStream({
   }, [enabled, offerUrl, closeUrl, codec, iceServers]);
 
   useEffect(() => {
-    if (!enabled || !offerUrl) return;
+    // Also when disabled, or the old failure would be reported again once re-enabled.
     setFailure(null);
+    if (!enabled || !offerUrl) return;
     if (typeof RTCPeerConnection === "undefined" || typeof RTCRtpReceiver === "undefined") {
       setStream(null);
       setSessionId(null);
@@ -238,6 +239,7 @@ export function useWebRtcStream({
     const failCodec = () => {
       if (stopped || failing) return;
       failing = true;
+      console.warn(`WebRTC ${codec} playback failed.`);
       closePeer();
       void closeRemoteSession().finally(() => {
         if (!stopped) setFailure({ sessionId, kind: "codec", codec });
@@ -253,7 +255,10 @@ export function useWebRtcStream({
         TRANSPORT_RETRY_BASE_MS * 2 ** Math.min(attempt, 4),
         TRANSPORT_RETRY_MAX_MS,
       );
-      setError(`${message} Retrying...`);
+      // Recovery is automatic, so this is not an error for the viewer: they see "Reconnecting…",
+      // and the console is the only place the cause shows.
+      setError(null);
+      console.warn(`${message} Retrying in ${delay} ms.`);
       closePeer();
       void closeRemoteSession().finally(() => {
         if (stopped) return;

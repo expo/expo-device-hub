@@ -44,6 +44,7 @@ const props: Props = {
   activeScreenId: 1,
   codec: "h264",
   onStreamingChange: () => {},
+  onPanelLive: () => {},
   onAvccError: () => {
     failures++;
   },

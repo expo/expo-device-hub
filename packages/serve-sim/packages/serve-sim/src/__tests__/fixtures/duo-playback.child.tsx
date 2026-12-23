@@ -21,7 +21,8 @@ const stream = {} as MediaStream;
 mock.module("../../client/hooks/use-webrtc-stream", () => ({
   useWebRtcStream: () => ({ stream }),
 }));
-mock.module("../../client/hooks/use-mjpeg-stream", () => ({ useMjpegStream: () => ({}) }));
+let mjpegStream: object = {};
+mock.module("../../client/hooks/use-mjpeg-stream", () => ({ useMjpegStream: () => mjpegStream }));
 const { DuoModelView } = await import("../../client/components/duo-model-view");
 const { DuoPanelStreams } = await import("../../client/components/duo-panel-streams");
 const { SimulatorView } = await import("../../client/simulator/simulator-view");
@@ -34,6 +35,7 @@ let waitingForFrame: Set<HTMLVideoElement>;
 let calls: HTMLVideoElement[];
 beforeEach(() => {
   unavailable = false;
+  mjpegStream = {};
   dom = new Window();
   Object.assign(globalThis, {
     window: dom,
@@ -85,6 +87,7 @@ async function render(screenId: 1 | 3, panels = true) {
               playbackOverlayTarget={target}
               codec="h264"
               onStreamingChange={input}
+              onPanelLive={input}
               onAvccError={input}
               onWebRtcFailure={input}
               onWebRtcPeerChange={input}
@@ -111,7 +114,7 @@ function recovery() {
   );
   expect(buttons).toHaveLength(1);
   const button = buttons[0]!;
-  expect(button.closest('[aria-hidden="true"]')).toBeNull();
+  expect(button.closest("[inert]")).toBeNull();
   expect(button.closest("[data-duo-panel]")).toBeNull();
   return button;
 }
@@ -172,7 +175,11 @@ test("Duo playback recovery keeps centered translucent card styling", async () =
   expect(overlay.style.boxSizing).toBe("border-box");
   expect(overlay.style.backgroundColor).toBe("transparent");
   // Happy-DOM drops CSS clamp() values when parsing padding, so record the values React wrote.
-  expect(appliedPaddings).toEqual(["clamp(8px, 5%, 24px)", "clamp(8px, 5%, 24px)"]);
+  // The panels' own connecting toasts write theirs too.
+  expect(appliedPaddings.filter((padding) => padding.startsWith("clamp"))).toEqual([
+    "clamp(8px, 5%, 24px)",
+    "clamp(8px, 5%, 24px)",
+  ]);
 });
 
 test("one recovery click starts both panels before the inner panel has a frame", async () => {
@@ -222,3 +229,44 @@ for (const sceneUnavailable of [false, true])
     await act(async () => button.click());
     expect(container.textContent).not.toContain("Start live view");
   });
+
+test("the shown panel's MJPEG startup failure reaches the model", async () => {
+  // A helper that accepts the MJPEG connection but never sends a frame.
+  mjpegStream = { subscribeFrame: () => () => {} };
+  const shown = mock((_status: { error: string | null }) => {});
+  const originalSetTimeout = globalThis.setTimeout;
+  // Run the view's 6 s startup watchdog at once. Its paint loop needs animation frames.
+  globalThis.setTimeout = ((callback: () => void, delay?: number) =>
+    originalSetTimeout(callback, delay === 6000 ? 0 : delay)) as typeof setTimeout;
+  Object.assign(globalThis, { requestAnimationFrame: () => 0, cancelAnimationFrame: () => {} });
+  try {
+    await act(async () =>
+      root.render(
+        <DuoModelView onTouch={input} onScroll={input}>
+          {(target) => (
+            <DuoPanelStreams
+              streamUrl="http://localhost/stream.mjpeg"
+              mode="mjpeg"
+              activeScreenId={3}
+              playbackOverlayTarget={target}
+              codec="h264"
+              onStreamingChange={input}
+              onPanelLive={input}
+              onShownStatusChange={shown}
+              onAvccError={input}
+              onWebRtcFailure={input}
+              onWebRtcPeerChange={input}
+            />
+          )}
+        </DuoModelView>,
+      ),
+    );
+    await act(async () => Bun.sleep(10));
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+  expect(shown.mock.calls.at(-1)?.[0].error).toStartWith("Stream is not producing frames.");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  Object.assign(globalThis, { requestAnimationFrame: undefined, cancelAnimationFrame: undefined });
+});

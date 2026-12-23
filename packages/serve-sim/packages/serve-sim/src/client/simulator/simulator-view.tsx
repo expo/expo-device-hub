@@ -20,9 +20,12 @@ import { digitalCrownDeltaFromWheel } from "./digital-crown.js";
 import { createFrameScrollSender, wheelDeltaToPixels } from "./scroll-wheel.js";
 import { resolveScreenConfigUpdate, type ScreenConfigSource } from "./screen-config-state.js";
 import { resolveSimulatorStreamRouting } from "./simulator-stream-routing.js";
+import { streamPhase } from "./stream-phase.js";
+import { overlayStyle, StreamPhaseOverlay } from "./stream-phase-overlay.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { roundToDevicePixel, snapContainBox } from "../utils/simulator-resize";
 import { observeVideoDimensions } from "./video-dimensions.js";
+import { createFrameKeeper } from "./video-frame-capture.js";
 import { observeVideoPlayback, type VideoPlaybackIssue } from "./video-playback.js";
 import { isAvccSupported } from "../avcc-codec.js";
 
@@ -94,8 +97,17 @@ export interface SimulatorViewProps {
   onScreenConfigChange?: (config: StreamConfig) => void;
   /** Hide the bottom controls bar (Home button + FPS). */
   hideControls?: boolean;
+  /**
+   * Show the last WebRTC frame while the stream reconnects. Off where the view only feeds
+   * another renderer, such as the Duo 3D scene, which keeps its own last texture.
+   */
+  holdLastFrame?: boolean;
   /** Called when streaming state changes (true = frames are flowing). */
   onStreamingChange?: (streaming: boolean) => void;
+  /** Called when the browser pauses or blocks the video, and when that clears. */
+  onPlaybackIssueChange?: (issue: boolean) => void;
+  /** Called with the error the view shows, from any stream path, and with null once it clears. */
+  onErrorChange?: (error: string | null) => void;
   /** Connection quality indicator: green (good), yellow (degraded), red (poor). */
   connectionQuality?: "good" | "degraded" | "poor" | null;
   /** Video render mode. "avcc" falls back to MJPEG when WebCodecs is unavailable. */
@@ -145,7 +157,10 @@ export function SimulatorView({
   streamConfig,
   onScreenConfigChange,
   hideControls,
+  holdLastFrame = true,
   onStreamingChange,
+  onPlaybackIssueChange,
+  onErrorChange,
   connectionQuality,
   streamMode = "avcc",
   webRtcStream,
@@ -177,7 +192,13 @@ export function SimulatorView({
   const inputLayerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
+  // Whether this device has shown a frame, so that losing the stream reads as a reconnect.
+  const [hadFrame, setHadFrame] = useState(false);
+  // The last WebRTC frame, shown in place of the video until a new stream paints.
+  const [lastFrame, setLastFrame] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const urlRef = useRef(url);
+  urlRef.current = url;
   const [screenSize, setScreenSize] = useState<StreamConfig | null>(null);
   const screenSizeRef = useRef<StreamConfig | null>(null);
   const hasAuthoritativeScreenConfigRef = useRef(false);
@@ -219,7 +240,13 @@ export function SimulatorView({
     [],
   );
 
+  const wasWebRtcRef = useRef(useWebRtc);
   useEffect(() => {
+    const leftWebRtc = wasWebRtcRef.current && !useWebRtc;
+    wasWebRtcRef.current = useWebRtc;
+    // The HTTP paths clear the error only on their first frame; until then a WebRTC error
+    // would ask for a Reload while the fallback is already connecting.
+    if (leftWebRtc) setError(null);
     if (!useWebRtc) return;
     if (streamError) {
       setConnected(false);
@@ -255,17 +282,32 @@ export function SimulatorView({
 
   useEffect(() => {
     setPlaybackIssue(null);
-    if (!useWebRtc) return;
+    if (!useWebRtc) {
+      setLastFrame(null);
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     let settled = false;
     let stopped = false;
     let videoFrameCallback = 0;
     let dimensionObserver: ReturnType<typeof observeVideoDimensions> | null = null;
+    const attachedUrl = urlRef.current;
+    const frameKeeper = holdLastFrame ? createFrameKeeper() : null;
+    let frameKeptAt = -Infinity;
+    const keepFrame = () => {
+      const now = performance.now();
+      if (!frameKeeper || now - frameKeptAt < FRAME_KEEP_INTERVAL_MS) return;
+      frameKeptAt = now;
+      frameKeeper.keep(video);
+    };
     const onFirstFrame = () => {
       if (stopped || settled) return;
       dimensionObserver?.check();
       settled = true;
+      // The staleness check would otherwise judge the new stream by the old one's last frame.
+      lastFrameAtRef.current = Date.now();
+      setLastFrame(null);
       onWebRtcFrame?.();
       setConnected(true);
       setError(null);
@@ -275,6 +317,7 @@ export function SimulatorView({
       dimensionObserver?.check();
       lastFrameAtRef.current = Date.now();
       frameCountRef.current++;
+      keepFrame();
       onFirstFrame();
       setConnected(true);
       videoFrameCallback = video.requestVideoFrameCallback(onVideoFrame);
@@ -283,6 +326,7 @@ export function SimulatorView({
       if (stopped) return;
       dimensionObserver?.check();
       lastFrameAtRef.current = Date.now();
+      keepFrame();
       onFirstFrame();
       setConnected(true);
     };
@@ -332,14 +376,28 @@ export function SimulatorView({
         playback.dispose();
       }
       playbackRef.current = null;
+      // Keep the last frame up while the stream reconnects, but never another device's frame.
+      // A detached video means the view is unmounting or leaving WebRTC: nothing to hold.
+      if (urlRef.current !== attachedUrl) {
+        setLastFrame(null);
+      } else if (frameKeeper && video.isConnected) {
+        const frame = frameKeeper.toDataUrl();
+        if (frame) setLastFrame(frame);
+      }
       video.srcObject = null;
     };
-  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup]);
+  }, [useWebRtc, webRtcStream, onWebRtcFrame, updateScreenConfig, playbackGroup, holdLastFrame]);
+
+  useEffect(() => {
+    if (connected) setHadFrame(true);
+  }, [connected]);
 
   useEffect(() => {
     hasAuthoritativeScreenConfigRef.current = false;
     screenSizeRef.current = null;
     setScreenSize(null);
+    setHadFrame(false);
+    setLastFrame(null);
   }, [url, wsUrlProp]);
 
   // Notify parent when streaming state changes
@@ -348,6 +406,16 @@ export function SimulatorView({
   useEffect(() => {
     onStreamingChangeRef.current?.(connected);
   }, [connected]);
+  const onPlaybackIssueChangeRef = useRef(onPlaybackIssueChange);
+  onPlaybackIssueChangeRef.current = onPlaybackIssueChange;
+  useEffect(() => {
+    onPlaybackIssueChangeRef.current?.(playbackIssue !== null);
+  }, [playbackIssue]);
+  const onErrorChangeRef = useRef(onErrorChange);
+  onErrorChangeRef.current = onErrorChange;
+  useEffect(() => {
+    onErrorChangeRef.current?.(error);
+  }, [error]);
 
   // Parent-supplied configuration is authoritative regardless of video mode.
   useEffect(() => {
@@ -688,7 +756,16 @@ export function SimulatorView({
         setConnected(false);
       }
     }, 1000);
-    return () => clearInterval(interval);
+    // No frame callbacks run while the tab is hidden, so the first tick after return would see
+    // a stale frame time and flash the reconnect state. Start the window over instead.
+    const onVisibilityChange = () => {
+      if (!document.hidden && lastFrameAtRef.current) lastFrameAtRef.current = Date.now();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [useWebRtc]);
 
   // External MJPEG only knows the stream is alive when frames arrive. Without
@@ -1004,6 +1081,8 @@ export function SimulatorView({
     transform: `${streamImageStyle.transform ?? ""} scale(${CANVAS_SEAM_OVERSHOOT})`,
   };
 
+  const phase = streamPhase({ live: connected, hadFrame, failed: !!error });
+
   const playbackOverlay =
     useWebRtc && playbackIssue && !error && playbackOverlayTarget !== null ? (
       <div
@@ -1099,7 +1178,23 @@ export function SimulatorView({
           }
         >
           {useWebRtc ? (
-            <video ref={videoRef} muted playsInline autoPlay style={streamImageStyle} />
+            <>
+              <video
+                ref={videoRef}
+                muted
+                playsInline
+                autoPlay
+                style={lastFrame ? { ...streamImageStyle, opacity: 0 } : streamImageStyle}
+              />
+              {lastFrame && (
+                <img
+                  src={lastFrame}
+                  alt=""
+                  draggable={false}
+                  style={{ ...streamImageStyle, pointerEvents: "none" }}
+                />
+              )}
+            </>
           ) : useAvcc ? (
             <canvas ref={canvasRef} style={canvasStyle} />
           ) : (
@@ -1423,25 +1518,12 @@ export function SimulatorView({
               />
             </>
           )}
-          {!playbackIssue && !connected && !error && (
-            <div style={{ ...overlayStyle, ...imageStyle }}>
-              <span style={{ color: "#888", fontSize: 14 }}>Connecting...</span>
-            </div>
-          )}
-          {error && (
-            <div style={overlayStyle}>
-              <span
-                style={{
-                  color: "#f44",
-                  fontSize: 14,
-                  padding: 20,
-                  textAlign: "center",
-                }}
-              >
-                {error}
-              </span>
-            </div>
-          )}
+          <StreamPhaseOverlay
+            phase={phase}
+            hadFrame={hadFrame}
+            error={error}
+            playbackIssue={playbackIssue !== null}
+          />
           {playbackOverlay &&
             (playbackOverlayTarget
               ? createPortal(playbackOverlay, playbackOverlayTarget)
@@ -1526,14 +1608,8 @@ const slowOverlayStyle: React.CSSProperties = {
   pointerEvents: "none",
 };
 
-const overlayStyle: React.CSSProperties = {
-  position: "absolute",
-  inset: 0,
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  background: "rgba(0,0,0,0.8)",
-};
+/** How often the held frame is refreshed while a WebRTC stream plays: at most this stale. */
+const FRAME_KEEP_INTERVAL_MS = 1_000;
 
 const FINGER_DOT_SIZE = 20;
 

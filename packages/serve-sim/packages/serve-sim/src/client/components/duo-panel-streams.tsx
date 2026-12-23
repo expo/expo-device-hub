@@ -26,9 +26,11 @@ interface DuoPanelStreamsProps {
   iceServers?: IceServer[];
   transportLocked?: boolean;
   onStreamingChange: (streaming: boolean) => void;
-  onStreamError?: (error: string | null) => void;
+  /** Either panel plays, shown or not. */
+  onPanelLive: (screenId: 1 | 3) => void;
+  onShownStatusChange?: (status: DuoShownStatus) => void;
   onAvccError: () => void;
-  onWebRtcFailure: (failure: WebRtcStreamFailure) => void;
+  onWebRtcFailure: (failure: WebRtcStreamFailure, screenId: 1 | 3) => void;
   onWebRtcPeerChange: (peer: DuoPanelPeer | null) => void;
 }
 
@@ -44,27 +46,24 @@ export interface DuoPanelPeer {
 type PanelStatus = {
   streaming: boolean;
   error: string | null;
-  failure: WebRtcStreamFailure | null;
+  /** The browser paused the video; the panel's own recovery card covers the model. */
+  playbackIssue: boolean;
 };
-const EMPTY_STATUS: PanelStatus = { streaming: false, error: null, failure: null };
+const EMPTY_STATUS: PanelStatus = { streaming: false, error: null, playbackIssue: false };
+
+/** What the 3D model shows for the displayed panel. */
+export type DuoShownStatus = { error: string | null; playbackIssue: boolean };
+const EMPTY_DUO_SHOWN_STATUS: DuoShownStatus = { error: null, playbackIssue: false };
 
 /** Health belongs to the displayed panel; the other decoder can remain healthy independently. */
-export function duoPanelStatus(
-  mode: SimulatorStreamMode,
-  screenId: number | undefined,
-  panels: Record<1 | 3, PanelStatus>,
-) {
+export function duoPanelStatus(screenId: number | undefined, panels: Record<1 | 3, PanelStatus>) {
   const panel = panels[screenId === 1 ? 1 : 3];
-  const error =
-    mode === "webrtc"
-      ? (panel.error ??
-        (panel.failure
-          ? panel.failure.kind === "codec"
-            ? "WebRTC could not decode this display."
-            : "WebRTC streaming failed for this display."
-          : null))
-      : null;
-  return { streaming: panel.streaming && !error, error };
+  const { error } = panel;
+  return {
+    streaming: panel.streaming && !error,
+    error,
+    playbackIssue: panel.playbackIssue,
+  };
 }
 
 // Framebuffer dimensions only establish the hidden source view's layout.
@@ -88,8 +87,12 @@ function DuoPanelStream({
   onStatusChange,
   onAvccError,
   onWebRtcFailure,
+  onPanelLive,
   onPeerChange,
-}: Omit<DuoPanelStreamsProps, "onStreamingChange" | "onWebRtcPeerChange" | "onStreamError"> & {
+}: Omit<
+  DuoPanelStreamsProps,
+  "onStreamingChange" | "onWebRtcPeerChange" | "onShownStatusChange"
+> & {
   screenId: 1 | 3;
   playbackGroup: Set<() => void>;
   onStatusChange: (screenId: 1 | 3, status: PanelStatus) => void;
@@ -108,12 +111,19 @@ function DuoPanelStream({
     judgeStalls: activeScreenId === screenId,
   });
   const [streaming, setStreaming] = useState(false);
+  const [playbackIssue, setPlaybackIssue] = useState(false);
+  // The view's own error, from any stream path: hidden here, it reaches the model only this way.
+  // A codec failure sets none: the next codec, or the client's ladder restart, takes over.
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    onStatusChange(screenId, { streaming, error: webrtc.error, failure: webrtc.failure });
-  }, [screenId, streaming, webrtc.error, webrtc.failure, onStatusChange]);
+    onStatusChange(screenId, { streaming, error, playbackIssue });
+  }, [screenId, streaming, error, playbackIssue, onStatusChange]);
   useEffect(() => {
-    if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure);
-  }, [mode, webrtc.failure, onWebRtcFailure]);
+    if (mode === "webrtc" && webrtc.failure) onWebRtcFailure(webrtc.failure, screenId);
+  }, [mode, webrtc.failure, screenId, onWebRtcFailure]);
+  useEffect(() => {
+    if (streaming) onPanelLive(screenId);
+  }, [streaming, screenId, onPanelLive]);
   useEffect(() => {
     onPeerChange(
       screenId,
@@ -178,8 +188,11 @@ function DuoPanelStream({
         onAvccError={onAvccError}
         onAvccDecodedFrame={onDecodedFrame}
         onStreamingChange={setStreaming}
+        onPlaybackIssueChange={setPlaybackIssue}
+        onErrorChange={setError}
         onStreamTouch={ignoreSourceTouch}
         hideControls
+        holdLastFrame={false}
         playbackGroup={playbackGroup}
         playbackOverlayTarget={activeScreenId === screenId ? playbackOverlayTarget : null}
       />
@@ -203,8 +216,8 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
   const onStatusChange = useCallback((screenId: 1 | 3, status: PanelStatus) => {
     setStatuses((previous) => ({ ...previous, [screenId]: status }));
   }, []);
-  const { onStreamingChange, onStreamError, onWebRtcPeerChange, activeScreenId } = props;
-  const status = duoPanelStatus(props.mode, activeScreenId, statuses);
+  const { onStreamingChange, onShownStatusChange, onWebRtcPeerChange, activeScreenId } = props;
+  const status = duoPanelStatus(activeScreenId, statuses);
   useEffect(() => {
     const shown = peers[activeScreenId === 1 ? 1 : 3];
     onWebRtcPeerChange(
@@ -223,9 +236,12 @@ export function DuoPanelStreams(props: DuoPanelStreamsProps) {
   }, [status.streaming, onStreamingChange]);
   useEffect(() => () => onStreamingChange(false), [onStreamingChange]);
   useEffect(() => {
-    onStreamError?.(status.error);
-  }, [status.error, onStreamError]);
-  useEffect(() => () => onStreamError?.(null), [onStreamError]);
+    onShownStatusChange?.({
+      error: status.error,
+      playbackIssue: status.playbackIssue,
+    });
+  }, [status.error, status.playbackIssue, onShownStatusChange]);
+  useEffect(() => () => onShownStatusChange?.(EMPTY_DUO_SHOWN_STATUS), [onShownStatusChange]);
   return (
     <>
       {([1, 3] as const).map((screenId) => (
