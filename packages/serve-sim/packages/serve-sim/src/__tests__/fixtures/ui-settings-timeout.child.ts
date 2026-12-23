@@ -88,5 +88,6 @@ test.each(Object.keys(WRITES))("bounds the %s write", async (option) => {
     "did not finish within 30 s",
   );
   expect(timeouts).toEqual([30_000]);
-  if (option === "time-zone") expect(calls).toEqual([[...LAUNCHCTL, "setenv", "TZ", "UTC"]]);
+  // The time-zone write reads the current zone first, to restore it on failure; that read times out.
+  if (option === "time-zone") expect(calls).toEqual([[...LAUNCHCTL, "getenv", "TZ"]]);
 });

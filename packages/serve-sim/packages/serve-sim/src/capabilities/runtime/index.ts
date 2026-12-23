@@ -45,6 +45,7 @@ export {
   removeCapabilityLoader,
   setCapabilityEnabled,
   configureCapability,
+  configureSessionCapability,
   applyDefaultCapabilities,
   isCapabilityEnabled,
   listCapabilities,

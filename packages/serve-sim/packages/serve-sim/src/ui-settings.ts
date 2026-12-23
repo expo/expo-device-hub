@@ -1,6 +1,6 @@
 import { execFile } from "child_process";
 import { randomUUID } from "crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 import { findBootedDevice, resolveBootedDeviceAsync, resolveDevice } from "./device";
 import { debugUi } from "./debug";
@@ -8,7 +8,8 @@ import { setHardwareKeyboard } from "./native";
 import { dirnameOf } from "./runtime";
 import { ensureStateDir, stateDir } from "./state-paths";
 import { withStateLock } from "./state-lock";
-import { HOST_TIME_ZONE } from "./time-zone";
+import { HOST_TIME_ZONE, SPRINGBOARD_STALE_KEY } from "./time-zone";
+import { setTimeZoneCapability, writeTimeZoneFile } from "./time-zone-capability";
 import { withTimeZoneLock } from "./time-zone-lock";
 import { normalizeMacTimeZone } from "./time-zone-database";
 import { UiInputError } from "./ui-input-error";
@@ -353,7 +354,8 @@ async function axRun(udid: string, ...args: string[]): Promise<string> {
 
 // ─── Time zone ───
 // The simulator has no zone setting of its own: it uses the Mac's zone unless
-// TZ is set. TZ on launchd_sim reaches processes started later; a reboot clears it.
+// TZ is set. The capability switches running apps while a session owns the device;
+// TZ on launchd_sim reaches processes started later. SpringBoard's clock waits for a restart.
 
 /** `(file, args) => stdout`; injectable so the launchd flow is unit-testable. */
 export type SimExec = (file: string, args: string[]) => Promise<string>;
@@ -388,55 +390,191 @@ export async function readTimeZone(udid: string, exec: SimExec = runSimctl): Pro
   );
 }
 
-/**
- * Apps launched afterwards use the zone; running apps and the status bar clock keep theirs.
- * `host` is refused while a boot TZ remains or cannot be read, and the previous override is put back.
- */
-export async function writeTimeZone(
-  udid: string,
-  zone: string,
-  exec: SimExec = runSimctl,
-): Promise<void> {
-  await withTimeZoneLock(udid, async () => {
-    if (zone !== HOST_TIME_ZONE) {
-      await launchctl(udid, ["setenv", "TZ", zone], exec);
-      return;
-    }
-    const previous = await launchctl(udid, ["getenv", "TZ"], exec);
-    if (previous) await launchctl(udid, ["unsetenv", "TZ"], exec);
-    let boot: string;
-    try {
-      boot = await bootTimeZone(udid, exec);
-    } catch (error) {
-      // A boot TZ may still apply, so `host` is not known to have taken effect.
-      if (previous) {
-        try {
-          await launchctl(udid, ["setenv", "TZ", previous], exec);
-        } catch {
-          throw new Error(
-            `Could not read the boot TZ, and could not put TZ=${previous} back. Set the zone again.`,
-            { cause: error },
-          );
-        }
-      }
-      throw error;
-    }
-    if (!boot) return;
-    if (previous) {
-      try {
-        await launchctl(udid, ["setenv", "TZ", previous], exec);
-      } catch (error) {
-        throw new Error(
-          `The simulator was booted with TZ=${boot}, and could not put TZ=${previous} back. ` +
-            "Set the zone again.",
-          { cause: error },
-        );
-      }
-    }
+/** `host` is refused while a boot TZ remains or cannot be read; the caller puts its previous zone back. */
+async function setLaunchdTimeZone(udid: string, zone: string, exec: SimExec): Promise<void> {
+  if (zone !== HOST_TIME_ZONE) {
+    await launchctl(udid, ["setenv", "TZ", zone], exec);
+    return;
+  }
+  await launchctl(udid, ["unsetenv", "TZ"], exec);
+  const boot = await bootTimeZone(udid, exec);
+  if (boot) {
     throw new UiInputError(
       `The simulator was booted with TZ=${boot}, so it cannot follow the Mac's zone. ` +
         "Reboot it without SIMCTL_CHILD_TZ, or set another zone.",
     );
+  }
+}
+
+// SpringBoard reads TZ only when it starts. The record names the zones it may have started with
+// and its pid; a restart from anywhere (the host action, a reboot) gives a new pid and ends the
+// record.
+
+interface SpringBoardZone {
+  /** The zones SpringBoard may have inherited. */
+  zones: string[];
+  /** null when no pid could be read: no read can show a restart until a change adds a pid. */
+  pid: number | null;
+}
+
+function springBoardZoneFile(udid: string): string {
+  return join(stateDir(), `springboard-time-zone-${encodeURIComponent(udid)}.json`);
+}
+
+function readSpringBoardZone(udid: string): SpringBoardZone | null {
+  try {
+    const record = JSON.parse(readFileSync(springBoardZoneFile(udid), "utf8")) as SpringBoardZone;
+    return Array.isArray(record.zones) &&
+      record.zones.every((zone) => typeof zone === "string") &&
+      (typeof record.pid === "number" || record.pid === null)
+      ? record
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** SpringBoard's pid, or null when it is not running. Throws when launchctl cannot be read. */
+async function springBoardPid(udid: string, exec: SimExec): Promise<number | null> {
+  let out: string;
+  try {
+    out = await launchctl(udid, ["print", "system/com.apple.SpringBoard"], exec);
+  } catch (error) {
+    // launchd has no SpringBoard job, so it is not running; any other failure is a failed read.
+    if (error instanceof Error && /Could not find service/.test(error.message)) return null;
+    throw error;
+  }
+  const match = /^\s*pid = (\d+)\s*$/m.exec(out);
+  return match ? Number(match[1]) : null;
+}
+
+function saveSpringBoardZone(udid: string, record: SpringBoardZone): void {
+  const file = springBoardZoneFile(udid);
+  ensureStateDir();
+  const temporary = `${file}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(record));
+  renameSync(temporary, file);
+}
+
+/** A restarted SpringBoard shows launchd's zone, so the springboard.restart action ends the record. */
+export function clearSpringBoardZone(udid: string): void {
+  rmSync(springBoardZoneFile(udid), { force: true });
+}
+
+/**
+ * Keeps the zones SpringBoard may have inherited during the write or its rollback.
+ * `before` is SpringBoard's pid before launchd's TZ changed: null when it was not running,
+ * undefined when the read failed. A false warning, which a restart clears, is better than a
+ * hidden one.
+ */
+async function recordSpringBoardZone(
+  udid: string,
+  previous: string,
+  attempted: string,
+  current: string | undefined,
+  before: number | null | undefined,
+  exec: SimExec,
+): Promise<void> {
+  const record = readSpringBoardZone(udid);
+  const after = await springBoardPid(udid, exec).catch(() => undefined);
+  if (after === null) {
+    clearSpringBoardZone(udid);
+    return;
+  }
+  const zones = new Set([previous]);
+  if (before !== undefined && after !== undefined && before !== after) {
+    // This process started during the transaction, so it could have inherited either zone.
+    zones.add(attempted);
+  } else {
+    if (record && (record.pid === null || before === undefined || record.pid === before)) {
+      if (record.pid !== null && before === record.pid) zones.delete(previous);
+      for (const zone of record.zones) zones.add(zone);
+    }
+    // A failed observation cannot rule out a start while the attempted zone was in effect.
+    if (before === undefined || after === undefined) {
+      zones.add(previous);
+      zones.add(attempted);
+    }
+  }
+  keepSpringBoardZones(udid, [...zones], current, after ?? null);
+}
+
+/** SpringBoard shows one of `zones`, so only a new zone equal to each of them ends the record. */
+function keepSpringBoardZones(
+  udid: string,
+  zones: string[],
+  zone: string | undefined,
+  pid: number | null,
+): void {
+  if (zones.every((shown) => shown === zone)) clearSpringBoardZone(udid);
+  else saveSpringBoardZone(udid, { zones, pid });
+}
+
+export async function springBoardTimeZoneStale(
+  udid: string,
+  exec: SimExec = runSimctl,
+): Promise<"yes" | "no"> {
+  const record = readSpringBoardZone(udid);
+  if (!record) return "no";
+  // A running SpringBoard cannot show that it restarted since a record with no pid.
+  if (record.pid === null) return "yes";
+  const pid = await springBoardPid(udid, exec).catch(() => undefined);
+  return pid === undefined || pid === record.pid ? "yes" : "no";
+}
+
+export interface TimeZoneDeps {
+  exec?: SimExec;
+  writeZoneFile?: (udid: string, zone: string) => void;
+  setCapability?: (udid: string, enabled: boolean) => Promise<void>;
+}
+
+/**
+ * TZ goes first: an app that starts between the two steps gets the new zone from launchd, and its
+ * dylib skips the older file. The file then switches loaded dylibs; `host` writes it too,
+ * so the session's apps can pick up the reset even if they have yet to load the dylib.
+ * A failure restores the previous zone in the same order. When launchd's TZ cannot be
+ * restored, the zone file is left as it is, because launchd may still have the new zone.
+ */
+export async function writeTimeZone(
+  udid: string,
+  zone: string,
+  {
+    exec = runSimctl,
+    writeZoneFile = writeTimeZoneFile,
+    setCapability = setTimeZoneCapability,
+  }: TimeZoneDeps = {},
+): Promise<void> {
+  await withTimeZoneLock(udid, async () => {
+    const previous = await readTimeZone(udid, exec);
+    const before = await springBoardPid(udid, exec).catch(() => undefined);
+    try {
+      await setLaunchdTimeZone(udid, zone, exec);
+      writeZoneFile(udid, zone);
+      await setCapability(udid, true);
+    } catch (e) {
+      try {
+        // `host` was read with no boot TZ, so putting it back reads none again.
+        if (previous === HOST_TIME_ZONE) await launchctl(udid, ["unsetenv", "TZ"], exec);
+        else await setLaunchdTimeZone(udid, previous, exec);
+      } catch (rollback) {
+        // launchd may keep the new zone, so SpringBoard's record is kept as after a change.
+        await recordSpringBoardZone(udid, previous, zone, undefined, before, exec).catch(() => {});
+        const message = (error: unknown) =>
+          error instanceof Error ? error.message : String(error);
+        throw new AggregateError(
+          [e, rollback],
+          `Could not set the time zone to ${zone} or put ${previous} back, so the simulator ` +
+            `may keep ${zone}.\n${message(e)}\n${message(rollback)}`,
+        );
+      }
+      try {
+        writeZoneFile(udid, previous);
+      } catch {}
+      await recordSpringBoardZone(udid, previous, zone, previous, before, exec).catch(() => {});
+      throw e;
+    }
+    // Only the stale-clock warning depends on it, so a failure here does not fail the change.
+    await recordSpringBoardZone(udid, previous, zone, zone, before, exec).catch(() => {});
   });
 }
 
@@ -556,13 +694,14 @@ export async function getUiStatus(udid: string): Promise<Record<string, string>>
   // panel. (The web UI also gates the panel on the device runtime, so this is
   // the backstop for direct callers.)
   const nonAxOptions = Object.entries(UI_OPTIONS).filter(([, spec]) => spec.via !== "ax");
-  const [axStatus, ...nonAxValues] = await Promise.all([
+  const [axStatus, stale, ...nonAxValues] = await Promise.all([
     axRun(udid, "status")
       .then((out) => JSON.parse(out) as Record<string, string>)
       .catch(() => ({}) as Record<string, string>),
+    springBoardTimeZoneStale(udid),
     ...nonAxOptions.map(([option]) => getUiOption(udid, option).catch(() => "unsupported")),
   ]);
-  const status: Record<string, string> = {};
+  const status: Record<string, string> = { [SPRINGBOARD_STALE_KEY]: stale };
   for (const [option, spec] of Object.entries(UI_OPTIONS)) {
     if (spec.via === "ax") status[option] = axStatus[option] ?? "unsupported";
   }
@@ -592,7 +731,7 @@ Simulator-wide UI options:
   voiceover            on | off
   hardware-keyboard    on | off
   time-zone            host | UTC | <IANA zone, e.g. Europe/Berlin>
-                       (apps launched afterwards; a reboot returns to the host zone)`;
+                       (running apps switch while a serve-sim session owns the device; a reboot returns to the host zone)`;
 
 export async function uiSettings(args: string[]): Promise<void> {
   if (args.includes("-h") || args.includes("--help")) {
