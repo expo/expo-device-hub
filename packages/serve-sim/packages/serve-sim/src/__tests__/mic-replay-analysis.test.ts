@@ -47,7 +47,8 @@ function recording(sound: Float32Array): Float32Array {
 }
 /**
  * One reader underrun `atSec` into the sound: zeros for `gapSec`, and then the sound goes on
- * `skipSec` later than it would have, so the tone has a different phase after the gap.
+ * `skipSec` later than it would have, so the tone has a different phase after the gap. With
+ * `skipSec` at -`gapSec` the sound goes on where it stopped.
  */
 function withUnderrun(
   sound: Float32Array,
@@ -110,6 +111,27 @@ describe("analyzeTwoToneReplay", () => {
     }
     expect(cases).toBeGreaterThan(800);
     expect(failed).toEqual([]);
+  });
+
+  test("passes with one reader underrun of up to 120 ms after which the file goes on where it stopped", () => {
+    const failed: string[] = [];
+    for (const gapSec of [0.0207, 0.06, 0.0954, 0.12]) {
+      for (let atSec = 0.01; atSec <= 4.79; atSec += 0.1937) {
+        const { failures } = analyze(withUnderrun(fileSound(), atSec, gapSec, -gapSec));
+        if (failures.length > 0)
+          failed.push(`gap ${gapSec} s at ${atSec.toFixed(4)} s: ${failures}`);
+      }
+    }
+    expect(failed).toEqual([]);
+  });
+
+  test("fails when the first tone itself is more than 100 ms too long", () => {
+    const sound = concat(sine(SPEC.firstHz, 1.94), sine(SPEC.secondHz, SPEC.secondSec));
+    expect(analyze(sound).failures).toEqual(["first-tone-long"]);
+    // Short gaps count only for their own length.
+    let holed = concat(sine(SPEC.firstHz, 2.0), sine(SPEC.secondHz, 2.85));
+    for (let i = 0; i < 10; i++) holed = withUnderrun(holed, 0.105 + i * 0.16, 0.005, -0.005);
+    expect(analyze(holed).failures).toEqual(["first-tone-long"]);
   });
 
   test("passes with an underrun that hides the start of the sound or the change of tone", () => {

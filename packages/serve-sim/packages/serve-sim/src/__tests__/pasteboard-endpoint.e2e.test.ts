@@ -3,6 +3,7 @@ import { statSync, writeFileSync } from "fs";
 import { join } from "path";
 import * as deviceSessions from "../device-session";
 import { simMiddleware } from "../middleware";
+import * as native from "../native";
 import { servePreview } from "../runtime";
 import { MAX_PASTEBOARD_TEXT_BYTES, PasteboardBusyError } from "../capabilities/clipboard";
 import {
@@ -162,10 +163,11 @@ describe("/api/pasteboard", () => {
 
   test("returns actionable JSON when no app can answer", async () => {
     const shims = installShims({ xcrun: "#!/bin/sh\nprintf 'diagnostic\\n' >&2\nexit 1\n" });
+    // The native lookup does not go through the xcrun shim. It asks CoreSimulator for the device,
+    // which has no time limit, and rejects because no simulator has this UDID.
+    const lookup = spyOn(native, "axFrontmostAsync").mockRejectedValue(new Error("not found"));
     const log = spyOn(console, "error").mockImplementation(() => {});
     try {
-      // No simulator has this UDID. The accessibility bridge does not go through the xcrun shim,
-      // so a booted device (such as the EAS worker's 404F2659…) would report its foreground app.
       const device = "00000000-0000-0000-0000-000000000000";
       const res = await middleware(pasteboardRequest(`?device=${device}`));
       expect(res?.status).toBe(503);
@@ -175,8 +177,10 @@ describe("/api/pasteboard", () => {
         ok: false,
         error: "Could not read the simulator clipboard. Open the app you copied from and retry.",
       });
+      expect(lookup).toHaveBeenCalledTimes(1);
       expect(log).not.toHaveBeenCalled();
     } finally {
+      lookup.mockRestore();
       log.mockRestore();
       shims.restore();
     }
@@ -311,6 +315,7 @@ describe("/api/pasteboard", () => {
 
   test("returns 503 when diagnostics exceed the buffer with a small clipboard", async () => {
     const shims = installShims({ xcrun: "#!/bin/sh\nprintf x\nhead -c 4194305 /dev/zero >&2\n" });
+    const lookup = spyOn(native, "axFrontmostAsync").mockRejectedValue(new Error("not found"));
     const log = spyOn(console, "error").mockImplementation(() => {});
     try {
       const device = "00000000-0000-0000-0000-000000000000";
@@ -321,8 +326,10 @@ describe("/api/pasteboard", () => {
         ok: false,
         error: "Could not read the simulator clipboard. Open the app you copied from and retry.",
       });
+      expect(lookup).toHaveBeenCalledTimes(1);
       expect(log).not.toHaveBeenCalled();
     } finally {
+      lookup.mockRestore();
       log.mockRestore();
       shims.restore();
     }

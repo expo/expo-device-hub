@@ -11,7 +11,8 @@
 // writes by a reader. After a resync the reader waits until one callback's
 // frames plus CUSHION_FRAMES are buffered, and then keeps the cushion in
 // hand: writes may arrive in chunks of up to 40 ms without an underrun. An
-// underrun gives one block of silence and waits again.
+// underrun gives silence until the cushion is back. A file then goes on at the
+// frame it stopped at, and a live microphone at the newest sound.
 //
 // A diagnostic build (SIMMIC_DIAGNOSTICS=1 in build.sh) also has
 // SIMMIC_SOURCE=tone, a built-in sine (SIMMIC_TONE_HZ, default 440). The
@@ -375,22 +376,25 @@ static void read_ring(SimMicReader *r, SimMicRingHeader *h, float *out, uint32_t
   }
   uint64_t avail = w - r->read;
   if (r->priming) {
-    // Only frames written after the wait started are played.
+    // A pinned reader keeps its position. Another one plays only the newest frames.
     if (avail < target) {
       silence(out, frames);
       return;
     }
     if (!r->pinned) {
       r->read = w - target;
+      r->frac = 0;
       avail = target;
     }
-    r->frac = 0;
     r->priming = 0;
     r->pinned = 0;
   }
-  if (avail < need) {  // underrun: keep the data, wait for a full cushion
+  // An underrun: wait for a full cushion.
+  // @ref LLP 0026#ios-injector-and-ring — a file keeps its position, a live microphone does not
+  if (avail < need) {
     r->priming = 1;
-    r->pinned = 0;
+    r->pinned =
+        atomic_load_explicit(&h->sourceKind, memory_order_acquire) == SIMMIC_SOURCE_FILE;
     silence(out, frames);
     return;
   }
