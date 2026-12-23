@@ -76,7 +76,7 @@ export type ReplayFailure =
   | "no-second-tone"
   /** The second tone starts more than 150 ms early: playback started late in the file. */
   | "second-tone-early"
-  /** The first tone is still there more than 100 ms after its end in the file. */
+  /** The first tone, without the gaps in it, is more than 100 ms longer than in the file. */
   | "first-tone-long"
   /** The length of the sound is more than 150 ms from the length of the file. */
   | "sound-length"
@@ -112,6 +112,21 @@ const SILENT_WINDOW_DB = -60;
  * changes at most 9 windows.
  */
 const MAX_NON_TONE_SEC = 0.2;
+
+/** The total length of the silent runs of at least 1 ms. A tone is never silent for that long. */
+function silentSec(samples: Float32Array, sampleRate: number, start: number, end: number): number {
+  let total = 0;
+  let run = 0;
+  for (let i = start; i <= end; i++) {
+    if (i < end && Math.abs(samples[i]!) <= SOUND_THRESHOLD) {
+      run++;
+      continue;
+    }
+    if (run >= sampleRate / 1000) total += run;
+    run = 0;
+  }
+  return total / sampleRate;
+}
 
 /**
  * Checks a recording of `spec` that has silence before and after it: the first tone from frame
@@ -210,7 +225,15 @@ export function analyzeTwoToneReplay(
   while (lastFirstIdx >= 0 && windows[lastFirstIdx]!.kind !== "first") lastFirstIdx--;
   const firstToneEndSec = (lastFirstIdx + 1) * WINDOW_SEC;
   stats.firstToneEndSec = firstToneEndSec;
-  if (firstToneEndSec > spec.firstSec + 0.1) fail("first-tone-long");
+  // After an underrun the file goes on where it stopped, so a gap in the first tone moves its end
+  // later by the length of the gap. `MAX_NON_TONE_SEC` limits the gaps.
+  const gapSec = silentSec(
+    samples,
+    sampleRate,
+    firstSound,
+    firstSound + (lastFirstIdx + 1) * winSamples,
+  );
+  if (firstToneEndSec - gapSec > spec.firstSec + 0.1) fail("first-tone-long");
 
   // The window before `secondIdx` can hold the change of tone, so no part uses it.
   const openingEnd = firstSound + Math.max(1, secondIdx - 1) * winSamples;
