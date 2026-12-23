@@ -479,6 +479,7 @@ describe("serve-sim-backed actions", () => {
       ["colorFilter", "color-filter", "grayscale"],
       ["textSize", "text-size", "extra-large"],
       ["showBorders", "show-borders", "on"],
+      ["timeZone", "time-zone", "Asia/Tokyo"],
     ] as const;
     for (const [name, option, value] of settings) {
       expect(await argv(`${name}.get`, { udid: UDID })).toEqual([
@@ -505,6 +506,17 @@ describe("serve-sim-backed actions", () => {
       "-d",
       UDID,
     ]);
+    // timeZone.set takes the CLI's aliases and any letter case; the CLI normalizes them.
+    for (const value of ["none", "zulu", "asia/tokyo"]) {
+      expect(await argv("timeZone.set", { udid: UDID, value })).toEqual([
+        "serve-sim",
+        "ui",
+        "time-zone",
+        value,
+        "-d",
+        UDID,
+      ]);
+    }
     expect(await argv("settings.status", { udid: UDID })).toEqual([
       "serve-sim",
       "ui",
@@ -514,6 +526,26 @@ describe("serve-sim-backed actions", () => {
       UDID,
     ]);
   });
+
+  // A zone write can outlast the default deadline; a kill before its rollback would leave
+  // launchd's TZ changed.
+  it("gives timeZone.set its own deadline above the default one", async () => {
+    const slow = join(shims.dir, "slow-serve-sim");
+    writeFileSync(slow, "#!/bin/sh\nsleep 1\n", { mode: 0o755 });
+    await withActionTimeoutAsync(300, async () => {
+      const zone = await runHostActionAsync(
+        { action: "timeZone.set", params: { udid: UDID, value: "Asia/Tokyo" } },
+        slow,
+      );
+      expect(zone.exitCode).toBe(0);
+      const other = await runHostActionAsync(
+        { action: "reduceMotion.set", params: { udid: UDID, value: "on" } },
+        slow,
+      );
+      expect(other.exitCode).toBe(1);
+      expect(other.stderr).toContain("did not finish within 0.3s");
+    });
+  }, 10_000);
 
   it("builds the device and debug actions", async () => {
     expect(await argv("softwareKeyboard.toggle", { udid: UDID })).toEqual([

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import WebSocket from "ws";
 
+import { withShimsAsync } from "./helpers";
 import { simMiddleware } from "../middleware";
 import { servePreview, type PreviewServer } from "../runtime";
 
@@ -113,6 +114,28 @@ describe("the socket's own wiring into the middleware", () => {
     socket.close();
 
     expect(reply.error).toContain("unknown option");
+  });
+
+  it("keeps a refusal that names the caller's own setting", async () => {
+    // Booted with SIMCTL_CHILD_TZ=UTC: launchd has no TZ, but apps inherit the boot one.
+    const xcrun = `#!/bin/sh
+case "$*" in
+  "simctl spawn ${DEVICE} launchctl getenv TZ") echo ;;
+  "simctl spawn ${DEVICE} launchctl unsetenv TZ" | "simctl spawn ${DEVICE} launchctl setenv TZ "*) ;;
+  "simctl getenv ${DEVICE} TZ") echo UTC ;;
+  *) echo "unexpected xcrun $*" >&2; exit 1 ;;
+esac
+`;
+    await withShimsAsync({ xcrun }, async () => {
+      const socket = await connect();
+      expect(await socket.next()).toMatchObject({ ready: true });
+
+      socket.send({ id: 4, ui: { device: DEVICE, option: "time-zone", value: "host" } });
+      const reply = (await socket.next()) as { error?: string };
+      socket.close();
+
+      expect(reply.error).toContain("booted with TZ=UTC");
+    });
   });
 });
 
