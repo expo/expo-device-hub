@@ -480,6 +480,7 @@ describe("serve-sim-backed actions", () => {
       ["textSize", "text-size", "extra-large"],
       ["showBorders", "show-borders", "on"],
       ["timeZone", "time-zone", "Asia/Tokyo"],
+      ["clock", "clock", "2030-01-01T09:00"],
     ] as const;
     for (const [name, option, value] of settings) {
       expect(await argv(`${name}.get`, { udid: UDID })).toEqual([
@@ -527,9 +528,9 @@ describe("serve-sim-backed actions", () => {
     ]);
   });
 
-  // A zone write can outlast the default deadline; a kill before its rollback would leave
-  // launchd's TZ changed.
-  it("gives timeZone.set its own deadline above the default one", async () => {
+  // A zone or clock write can outlast the default deadline; a kill before its rollback would
+  // leave launchd's TZ or the clock offset changed.
+  it("gives timeZone.set and clock.set their own deadline above the default one", async () => {
     const slow = join(shims.dir, "slow-serve-sim");
     writeFileSync(slow, "#!/bin/sh\nsleep 1\n", { mode: 0o755 });
     await withActionTimeoutAsync(300, async () => {
@@ -538,6 +539,11 @@ describe("serve-sim-backed actions", () => {
         slow,
       );
       expect(zone.exitCode).toBe(0);
+      const clock = await runHostActionAsync(
+        { action: "clock.set", params: { udid: UDID, value: "2030-01-01T09:00" } },
+        slow,
+      );
+      expect(clock.exitCode).toBe(0);
       const other = await runHostActionAsync(
         { action: "reduceMotion.set", params: { udid: UDID, value: "on" } },
         slow,

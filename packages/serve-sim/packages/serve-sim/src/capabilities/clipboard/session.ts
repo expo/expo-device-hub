@@ -11,10 +11,11 @@ import {
 import { EXIT_LOCK_TIMEOUT_MS, LaunchStateLockedError } from "../runtime/lock";
 import { clipboardCapability } from "./definition";
 import { createCapabilitySession, type CapabilitySessionBackend } from "../runtime/session";
+import { CLOCK_CAPABILITY } from "../../clock-capability";
 import { TIME_ZONE_CAPABILITY } from "../../time-zone-capability";
 
 // These records are released along with the device session that owns them.
-const SESSION_RECORDS = new Set([TIME_ZONE_CAPABILITY]);
+const SESSION_RECORDS = new Set([TIME_ZONE_CAPABILITY, CLOCK_CAPABILITY]);
 
 const setUpInProcess = new Set<string>();
 let releasesOnExit = false;

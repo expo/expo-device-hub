@@ -8,9 +8,14 @@ import {
   type RecordedCapability,
 } from "./state";
 import { ensureStateDir, stateDir } from "../../state-paths";
-import { capabilityLoaderPath as packagedCapabilityLoaderPath } from "./assets";
+import {
+  CAPABILITY_LOADER_ABI,
+  WALL_CLOCK_LOADER_ABI,
+  capabilityLoaderPath as packagedCapabilityLoaderPath,
+} from "./assets";
+import { fileExportsSymbol } from "./mach-o";
 
-export { capabilityLoaderDir } from "./assets";
+export { CAPABILITY_LOADER_ABI, WALL_CLOCK_LOADER_ABI, capabilityLoaderDir } from "./assets";
 
 export function capabilityLoaderPath(udid?: string): string {
   const canonical = udid ? canonicalDeviceKey(udid) : undefined;
@@ -27,6 +32,22 @@ export function assertCapabilityLoaderBuilt(udid?: string): void {
     `Capability loader not built: ${dylib} is missing. Run \`bun run packages/serve-sim/build.ts\` ` +
       `to build the native artifacts, then retry.`,
   );
+}
+
+/**
+ * The ABI of the loader that capabilityLoaderPath(udid) names. A resident egress copy has the ABI
+ * its enrollment recorded. An older install records none: when it enrolled the boot, or when it
+ * rewrote the enrollment without the field. The pinned copy then has the wall-clock ABI when it
+ * exports the wall-clock hook, and none otherwise.
+ */
+// @ref LLP 0007#the-wall-clock — a resident boot's loader ABI comes from its enrollment or its pinned image
+export function capabilityLoaderAbi(udid: string): number | undefined {
+  const enrolled = readLaunchState(canonicalDeviceKey(udid))?.capabilities.egressGuard?.resident;
+  if (!enrolled) return CAPABILITY_LOADER_ABI;
+  if (enrolled.loaderAbi !== undefined) return enrolled.loaderAbi;
+  return fileExportsSymbol(capabilityLoaderPath(udid), "_serve_sim_set_wall_clock_offset")
+    ? WALL_CLOCK_LOADER_ABI
+    : undefined;
 }
 
 // Same value as MAX_CONFIG_BYTES in Sources/ServeSimCapabilityLoader/serve-sim-capability-loader.c.
