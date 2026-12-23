@@ -5,6 +5,9 @@ export const HOST_TIME_ZONE = "host";
 /** Read-only status metadata: "yes" while the status bar clock shows a zone set earlier. */
 export const SPRINGBOARD_STALE_KEY = "springboard-time-zone-stale";
 
+/** Read-only status metadata: the Mac's IANA zone, which `host` resolves to. */
+export const HOST_TIME_ZONE_KEY = "host-time-zone";
+
 /**
  * How long a zone write waits for another one on the same simulator. It is not sized to outlast
  * the other one, which can hold the lock for minutes while it waits for the device lock: while
