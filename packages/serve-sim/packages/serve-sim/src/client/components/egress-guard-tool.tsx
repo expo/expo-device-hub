@@ -147,8 +147,15 @@ export function EgressGuardTool({ udid }: { udid: string }) {
         setOpen(next);
         if (next) void refresh();
       }}
-      summary={<span>Egress guard</span>}
-      summaryClassName="grid grid-cols-[1fr_auto] items-center gap-2 text-left"
+      summaryClassName="grid [grid-template-columns:auto_1fr_auto] items-center gap-2 text-left"
+      summary={
+        <>
+          <span className="text-[11px] font-semibold text-white/50 uppercase tracking-[0.08em] leading-none">
+            Egress guard
+          </span>
+          <span />
+        </>
+      }
     >
       <EgressGuardControls
         status={status}
