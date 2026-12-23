@@ -69,6 +69,13 @@ for frames in 1024 2048; do
   check source-test restart-same-stream-joins-live "$frames"
   check source-test restart-new-stream-catches-up "$frames"
 done
+for frames in 512 1024 4096; do
+  check source-test late-writes-keep-file "$frames" 48000
+  check source-test late-writes-stream-joins-live "$frames"
+done
+for frames in 512 1024; do
+  check source-test late-writes-keep-file "$frames" 44100
+done
 check source-test idle-ring-replaced
 check source-test idle-ring-replaced-same-pid
 check source-test idle-ring-kept

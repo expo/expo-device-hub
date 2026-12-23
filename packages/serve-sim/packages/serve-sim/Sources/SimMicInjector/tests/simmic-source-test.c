@@ -96,15 +96,20 @@ static SimMicRingHeader *armed_ring(void) {
 #pragma mark - Reader
 
 #define MAX_CALLBACKS 24
-#define MAX_OUT (MAX_CALLBACKS * 2048u)
+#define MAX_OUT (MAX_CALLBACKS * 4096u)
 static float g_out[MAX_OUT];
 static uint32_t g_out_frames;
 
-static void callbacks(SimMicReader *r, SimMicRingHeader *h, uint32_t frames, int count) {
+static void callbacks_at(SimMicReader *r, SimMicRingHeader *h, uint32_t frames, int count,
+                         double rate) {
   for (int i = 0; i < count && g_out_frames + frames <= MAX_OUT; i++) {
-    read_ring(r, h, g_out + g_out_frames, frames, 48000.0);
+    read_ring(r, h, g_out + g_out_frames, frames, rate);
     g_out_frames += frames;
   }
+}
+
+static void callbacks(SimMicReader *r, SimMicRingHeader *h, uint32_t frames, int count) {
+  callbacks_at(r, h, frames, count, 48000.0);
 }
 
 static int all_silent(const float *out, uint32_t frames) {
@@ -249,6 +254,76 @@ static void restart_new_stream_catches_up(uint32_t frames) {
   CHECK(g_out[0] == clip_value(0), "a resumed file starts at its startFrame (%f)",
         (double)g_out[0]);
   atomic_store(&g_ring, (SimMicRingHeader *)NULL);
+}
+
+// Reads callback `c` of a playing clip, then writes the frames due by its end. For the last
+// `late` callbacks of each `period` the writer writes nothing, then catches up in one go.
+static void late_callback(SimMicReader *r, SimMicRingHeader *h, uint32_t frames, double rate,
+                          uint32_t c, uint32_t late, uint32_t period, uint32_t *written) {
+  callbacks_at(r, h, frames, 1, rate);
+  if (c % period >= period - late) return;
+  uint32_t due =
+      SIMMIC_PLAY_BURST_FRAMES + (uint32_t)((double)(c + 1u) * frames * SIMMIC_SAMPLE_RATE / rate);
+  write_clip(h, *written, due - *written);
+  *written = due;
+}
+
+// Late enough that the reader runs out of frames and starts to wait.
+static uint32_t late_callbacks(uint32_t frames) { return CUSHION_FRAMES / frames + 2u; }
+
+// The writer is late twice. With the silence taken out, the recording must be the clip with no
+// frame lost or repeated, and the delay from the first underrun must cover the second one.
+static void late_writes_keep_file(uint32_t frames, uint32_t rate) {
+  uint32_t late = late_callbacks(frames), period = late + 4u;
+  double step = (double)SIMMIC_SAMPLE_RATE / rate;
+  SimMicRingHeader *h = new_ring();
+  SimMicReader r = {0};
+  start_clip(h);
+  uint32_t written = SIMMIC_PLAY_BURST_FRAMES;
+  write_clip(h, 0, written);
+  uint32_t silent[2] = {0, 0};
+  for (uint32_t c = 0; c < 2u * period + 1u; c++) {
+    late_callback(&r, h, frames, rate, c, late, period, &written);
+    // The reader waits before its first frame when the burst is shorter than its cushion.
+    if (c >= 2u && all_silent(g_out + g_out_frames - frames, frames)) silent[c > period]++;
+  }
+  write_eof_pad(h);
+  callbacks_at(&r, h, frames, MAX_CALLBACKS, rate);
+
+  CHECK(silent[0] > 0, "the first late write makes an underrun");
+  CHECK(silent[1] == 0, "the second late write adds %u silent callbacks", silent[1]);
+  uint32_t n = 0;  // output frames with sound; frame n is at clip position n * step
+  for (uint32_t i = 0; i < g_out_frames && n * step <= written - 1u; i++) {
+    if (g_out[i] == 0.0f) continue;
+    double want = 1000.0 + n * step, got = (double)g_out[i] * 32768.0;
+    if (want > INT16_MAX) want -= 65536.0;  // clip_sample wraps
+    if (fabs(got - want) > 0.05) {
+      CHECK(0, "output frame %u is %.2f, not %.2f (sound frame %u)", i, got, want, n);
+      return;
+    }
+    n++;
+  }
+  CHECK(n * step > written - 1u, "the recording ends at clip frame %.0f of %u", n * step, written);
+}
+
+// After an underrun a live microphone goes on near the newest frame, so its delay does not grow.
+static void late_writes_stream_joins_live(uint32_t frames) {
+  uint32_t late = late_callbacks(frames), period = late + 4u;
+  SimMicRingHeader *h = new_ring();
+  SimMicReader r = {0};
+  start_clip(h);
+  atomic_store(&h->sourceKind, SIMMIC_SOURCE_STREAM);
+  uint32_t written = 0;
+  callbacks(&r, h, frames, 1);  // joins the stream at frame 0
+  for (uint32_t c = 0; c <= period; c++) {
+    late_callback(&r, h, frames, 48000.0, c, late, period, &written);
+  }
+  CHECK(all_silent(g_out + g_out_frames - frames, frames), "the late write makes an underrun");
+  callbacks(&r, h, frames, 1);
+  uint32_t newest = written - (frames + 2u + CUSHION_FRAMES);
+  CHECK(g_out[g_out_frames - frames] == clip_value(newest),
+        "the stream goes on at %f, not at frame %u (%f)", (double)g_out[g_out_frames - frames],
+        newest, (double)clip_value(newest));
 }
 
 #pragma mark - Timer
@@ -417,6 +492,10 @@ int main(int argc, char **argv) {
     restart_same_stream_joins_live(a);
   } else if (strcmp(name, "restart-new-stream-catches-up") == 0) {
     restart_new_stream_catches_up(a);
+  } else if (strcmp(name, "late-writes-keep-file") == 0) {
+    late_writes_keep_file(a, b);
+  } else if (strcmp(name, "late-writes-stream-joins-live") == 0) {
+    late_writes_stream_joins_live(a);
   } else if (strcmp(name, "idle-ring-replaced") == 0) {
     idle_ring_replaced();
   } else if (strcmp(name, "idle-ring-replaced-same-pid") == 0) {
