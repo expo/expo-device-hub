@@ -70,6 +70,12 @@ function isHttpsRequest(headers: SessionAuthReq["headers"]): boolean {
   return false;
 }
 
+// A session cookie is gone when iOS evicts Safari in the background and later restores the tab,
+// and a restored preview page may no longer have the token to send again. Max-Age keeps the cookie
+// across that. A day, so it does not run out while a long session is open; the token is useless
+// once its session ends anyway.
+const ACCESS_COOKIE_MAX_AGE_SECONDS = 24 * 60 * 60;
+
 // A cross-site frame never receives a Lax cookie. Partitioned keys the cookie to the embedding
 // site, so another site's frame gets none of it and third-party-cookie blocking still stores it.
 // Both need Secure, so a plain-http server stays on Lax.
@@ -87,6 +93,7 @@ function accessCookie(
     `Path=${basePath || "/"}`,
     ...(secure ? ["Secure"] : []),
     ...(partitioned ? ["Partitioned"] : []),
+    `Max-Age=${ACCESS_COOKIE_MAX_AGE_SECONDS}`,
   ].join("; ");
 }
 

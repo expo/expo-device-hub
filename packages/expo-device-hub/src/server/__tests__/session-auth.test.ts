@@ -65,7 +65,7 @@ describe("authorizeRequest", () => {
     expect(response?.headers.get("location")).toBe("/?device=ABC");
     expect(response?.headers.get("cache-control")).toBe("no-store, private");
     expect(response?.headers.get("set-cookie")).toBe(
-      `${accessCookieName(TOKEN)}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Lax; Path=/`,
+      `${accessCookieName(TOKEN)}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`,
     );
   });
 
@@ -77,7 +77,7 @@ describe("authorizeRequest", () => {
     );
 
     expect(response?.headers.get("location")).toBe("/_expo/plugins/expo-device-hub/");
-    expect(response?.headers.get("set-cookie")).toEndWith("; Path=/_expo/plugins/expo-device-hub");
+    expect(response?.headers.get("set-cookie")).toContain("; Path=/_expo/plugins/expo-device-hub;");
   });
 
   // A leading "//" would be read as an absolute URL on another origin.
@@ -105,6 +105,18 @@ describe("authorizeRequest", () => {
     expect(response?.headers.get("set-cookie")).toContain(
       "SameSite=None; Path=/; Secure; Partitioned",
     );
+  });
+
+  // A session cookie is gone when iOS evicts Safari in the background and restores the tab.
+  test("keeps the cookie past the browser session", () => {
+    for (const headers of [
+      NAVIGATION,
+      { ...NAVIGATION, "sec-fetch-dest": "iframe", "x-forwarded-proto": "https" },
+    ]) {
+      const response = gate(`/?token=${TOKEN}`, { headers });
+
+      expect(response?.headers.get("set-cookie")).toContain("; Max-Age=86400");
+    }
   });
 
   test("serves a caller that cannot set a header, such as EventSource, with the query token", () => {
