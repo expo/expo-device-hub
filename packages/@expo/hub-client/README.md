@@ -63,6 +63,32 @@ Use one provider per session. When switching sessions, set its `key` to the sess
 so the old connection closes. Set `options.enabled` to `false` to disconnect, or use
 `platform={null}` while no device is selected.
 
+### Embed just the screen
+
+Set `options.screenOnly` to `true` when the viewer only needs video and input.
+`useDeviceScreenClient()` selects which changes render your component. This option
+also stops the provider from fetching data for controls you aren't showing.
+
+```tsx
+<DeviceClientProvider platform="ios" options={{ baseUrl, streamMode: "webrtc", screenOnly: true }}>
+  <Screen />
+</DeviceClientProvider>
+```
+
+Both platforms skip the foreground app, activity metrics, device settings and
+encoder settings. They also skip the device list unless iOS needs the device
+name to identify an iPhone Duo. Camera, location and app permission controls are
+unavailable. Check `client.capabilities` before showing controls. The activity and
+device settings statuses stay `"idle"`. The client still tracks orientation, folds
+and the stream information it needs for playback and recovery.
+
+The default is `false`. For a viewer with a collapsible inspector, pass
+`screenOnly: !inspectorOpen` to the same provider. Opening the inspector starts
+fresh reads without restarting video or interrupting a gesture. Activity waits
+for fresh metrics before reporting `"ready"`. Changes already sent to the same
+device finish even if you close the inspector. An Android encoder change can
+still restart video when the server confirms it.
+
 ### Read state and controls
 
 Destructure everything you need from one `useDeviceClient()` call:

@@ -25,13 +25,15 @@ function Harness({
   backend,
   app = "app",
   host = "http://host-a/sim",
+  active = true,
 }: {
   backend: PermissionsBackend;
-  app?: string;
+  app?: string | null;
   host?: string;
+  active?: boolean;
 }) {
   client = useAppPermissions({
-    active: true,
+    active,
     backend,
     appId: app,
     targetId: JSON.stringify([host, "device"]),
@@ -537,4 +539,51 @@ test("a recovery read waits for other active writes and starts when the last one
   expect(client.permissionsPending.size).toBe(0);
   expect(client.permissions?.[0].state).toBe("granted");
   expect(client.permissionsError).toBe("camera reply lost");
+});
+
+test("a cleared foreground app keeps the cached rows for its return", async () => {
+  let lists = 0;
+  const backend: PermissionsBackend = {
+    list: async () => (++lists === 1 ? rows("granted") : rows("denied")),
+    write: async () => [],
+    reset: async () => [],
+  };
+  await act(async () => {
+    renderer = create(<Harness backend={backend} />);
+  });
+  await act(async () => client.refreshPermissions());
+  expect(client.permissions?.[0].state).toBe("granted");
+  await act(async () => renderer.update(<Harness backend={backend} app={null} />));
+  expect(client.permissions).toBeNull();
+  await act(async () => renderer.update(<Harness backend={backend} />));
+  expect(client.permissions?.[0].state).toBe("granted");
+  expect(lists).toBe(1);
+});
+
+test("an inactive hook drops idle rows but keeps rows with pending writes", async () => {
+  const write = deferred();
+  const backend: PermissionsBackend = {
+    list: async (app) => rows(app === "idle-app" ? "granted" : "denied"),
+    write: () => write.promise,
+    reset: async () => [],
+  };
+  await act(async () => {
+    renderer = create(<Harness backend={backend} app="idle-app" />);
+  });
+  await act(async () => client.refreshPermissions());
+  expect(client.permissions?.[0].state).toBe("granted");
+  await act(async () => renderer.update(<Harness backend={backend} app="busy-app" />));
+  await act(async () => client.refreshPermissions());
+  await act(async () => client.setPermission("camera", "grant"));
+  expect(client.permissionsPending.has("camera")).toBe(true);
+  await act(async () =>
+    renderer.update(<Harness backend={backend} app="busy-app" active={false} />),
+  );
+  expect(client.permissions).toBeNull();
+  await act(async () => renderer.update(<Harness backend={backend} app="busy-app" />));
+  expect(client.permissionsPending.has("camera")).toBe(true);
+  expect(client.permissions?.[0].state).toBe("denied");
+  await act(async () => renderer.update(<Harness backend={backend} app="idle-app" />));
+  expect(client.permissions).toBeNull();
+  await act(async () => write.resolve(rows("granted")));
 });

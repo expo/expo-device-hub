@@ -474,6 +474,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const {
     baseUrl,
     enabled = true,
+    screenOnly = false,
     device: targetDevice = null,
     streamMode: requestedStreamMode,
     token = null,
@@ -482,8 +483,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
   const socketProtocols = useMemo(() => sessionTokenProtocols("ios", token), [token]);
   const connectionScope = active ? JSON.stringify([baseUrl, targetDevice, token]) : null;
-  const { deviceSettingsStatus, resetRead, settleRead } =
-    useDeviceSettingsReadStatus(connectionScope);
+  const { deviceSettingsStatus, resetRead, settleRead } = useDeviceSettingsReadStatus(
+    screenOnly ? null : connectionScope,
+  );
   const deviceSettingVersionsRef = useRef(new Map<DeviceSettingKey, number>());
 
   // A refusal stays visible until server admission confirms recovery.
@@ -502,8 +504,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const events = eventLogState.events;
   const [eventsEnabled, setEventsEnabled] = useState(false);
   const [activity, setActivity] = useState<DeviceActivity | null>(null);
-  const [activityDiscoveryError, setActivityDiscoveryError] = useState<string | null>(null);
-  const [devices, setDevices] = useState<RunningDevice[]>(PLACEHOLDER_DEVICES);
+  const [discoveryErrorScope, setDiscoveryErrorScope] = useState<string | null>(null);
   // The credentials above follow the options at once, but a new config waits for `/api`. Until
   // it arrives, the old config is not used, so its URLs never get another connection's token.
   // Effect cleanups still close the old connections with the credentials they opened them with.
@@ -514,6 +515,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   } | null>(null);
   const connection = resolvedConfig?.key === connectionScope ? resolvedConfig : null;
   const config = connection?.config ?? null;
+  // @ref LLP 0013#screen-only-connections — helper discovery outlives individual inspector reads
+  const discoveryFailed = active && !config && discoveryErrorScope === connectionScope;
+  const inspectorConfig = screenOnly ? null : config;
   // @ref LLP 0015#temporary-drops — a helper restart keeps the stream mode and the device it showed
   // While a helper restarts, `/api` has no config for the same connection. The
   // last one still names the device, its transport, and its 3D model, so the
@@ -555,7 +559,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         config?.execToken,
       ])
     : null;
-  const { activityStatus, setActivityStatus } = useActivityStatus(activityScope);
+  const { activityStatus, setActivityStatus } = useActivityStatus(activityScope, !screenOnly);
   const refreshConfigRef = useRef<(() => void) | null>(null);
   const applyPreviewConfigRef = useRef<((value: PreviewApi | null) => void) | null>(null);
   const configUpdatesReadyRef = useRef(false);
@@ -586,8 +590,13 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     return () => controlSocket?.dispose();
   }, [controlSocket]);
   const requestHostUi = useCallback(
-    (url: string, execToken: string, payload: Parameters<typeof hostUiRequest>[2]) =>
-      hostUiRequest(url, execToken, payload, socketProtocols, controlSocket ?? undefined),
+    (
+      url: string,
+      execToken: string,
+      payload: Parameters<typeof hostUiRequest>[2],
+      signal?: AbortSignal,
+    ) =>
+      hostUiRequest(url, execToken, payload, socketProtocols, controlSocket ?? undefined, signal),
     [controlSocket, socketProtocols],
   );
   // The simulator's system dark/light setting. null until read.
@@ -694,6 +703,12 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const useWebRtc = streamMode === "webrtc";
   const wantsAvcc = streamMode === "h264";
   const useAvcc = wantsAvcc && isAvccSupported() && !avccFallback.fellBack;
+
+  // A helper restart can temporarily remove the only name identifying a Duo.
+  // Keep it for this screen, never across a device or credential change.
+  const [grid, setGrid] = useState<{ owner: string; devices: RunningDevice[] } | null>(null);
+  if (grid && grid.owner !== screenOwner) setGrid(null);
+  const devices = grid?.owner === screenOwner ? grid.devices : PLACEHOLDER_DEVICES;
 
   // ── iPhone Duo: hinge state, mirroring serve-sim's client ──
   // Before native capability metadata arrives, recognize the Duo by Xcode's
@@ -1412,7 +1427,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   // value so it cannot roll back another optimistic write.
   const setDeviceSetting = useCallback(
     (key: DeviceSettingKey, value: string) => {
-      const c = config;
+      const c = inspectorConfig;
       if (!c?.execWsUrl || !c.execToken || !c.device) return;
       const { device, execToken, execWsUrl } = c;
       const tracker = deviceSettingWriteTrackerRef.current;
@@ -1461,7 +1476,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
           if (tracker.finish(request)) setDeviceSettingsPending(tracker.pending);
         });
     },
-    [config, requestHostUi],
+    [inspectorConfig, requestHostUi],
   );
 
   const setAppearance = useCallback(
@@ -1495,6 +1510,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   useEffect(() => {
     if (!active || !baseUrl) {
       setResolvedConfig(null);
+      setDiscoveryErrorScope(null);
       setStatus("idle");
       return;
     }
@@ -1577,6 +1593,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     const applyConfig = (value: PreviewApi | null) => {
       if (cancelled) return;
       const next = value?.url && value.device ? toMiddleware(value) : null;
+      setDiscoveryErrorScope(null);
       revision++;
       if (pollTimer) clearTimeout(pollTimer);
       pollTimer = null;
@@ -1639,7 +1656,6 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         const value = (await res.json()) as PreviewApi | null;
         // A pushed update is newer than an HTTP request that was already in flight.
         if (cancelled || requestRevision !== revision) return;
-        setActivityDiscoveryError(null);
         applyConfig(value);
         if (!(value?.url && value.device) && targetDevice && !startRequested) {
           startRequested = true;
@@ -1649,8 +1665,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         // A failed background refresh must not tear down a working video stream.
         if (!cancelled && requestRevision === revision) {
           if (!current) {
-            settleRead("error");
-            setActivityDiscoveryError(connectionKey(baseUrl, targetDevice, token));
+            setDiscoveryErrorScope(connectionKey(baseUrl, targetDevice, token));
           }
           pollTimer = setTimeout(resolve, RECONNECT_MS);
         }
@@ -1678,7 +1693,6 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     setInitialWebRtcCodec,
     sessionFetch,
     token,
-    settleRead,
     setError,
     setStatus,
   ]);
@@ -2591,8 +2605,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const configEventsPath = connection?.middleware.configEventsPath ?? null;
   const logsPath = config?.logsPath ?? null;
   const eventsPath = config?.eventsPath ?? null;
-  const metricsPath = config?.metricsPath ?? null;
+  const metricsPath = inspectorConfig?.metricsPath ?? null;
   const deviceUdid = config?.device ?? null;
+  const inspectorDevice = inspectorConfig?.device ?? null;
   const axUrl = config?.axUrl ?? null;
 
   const accessibilityLoader = useMemo<AccessibilityLoader | null>(
@@ -2605,7 +2620,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const runAction = useMemo(
     () =>
       execWsUrl && execToken
-        ? (action: string, params?: Parameters<typeof runHostAction>[3]) =>
+        ? (action: string, params?: Parameters<typeof runHostAction>[3], signal?: AbortSignal) =>
             runHostAction(
               execWsUrl,
               execToken,
@@ -2613,6 +2628,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
               params,
               socketProtocols,
               controlSocket ?? undefined,
+              signal,
             )
         : null,
     [execWsUrl, execToken, socketProtocols, controlSocket],
@@ -2632,22 +2648,23 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     setLocation,
     clearLocation,
     locationCapabilities,
-  } = useDeviceLocation(locationBackend);
+  } = useDeviceLocation(locationBackend, !screenOnly);
 
   const permissionsBackend = useMemo(
     () => (runAction && deviceUdid ? iosPermissionsBackend(runAction, deviceUdid) : null),
     [runAction, deviceUdid],
   );
+  const permissionsAvailable = active && !screenOnly && permissionsBackend !== null;
   const appPermissions = useAppPermissions({
     targetId: iosPermissionTargetId(baseUrl, deviceUdid),
-    active,
+    active: permissionsAvailable,
     appId: foregroundApp?.id ?? null,
     backend: permissionsBackend,
   });
   const refreshAppPermissions = appPermissions.refreshPermissions;
   const shouldRefreshPermissions =
     appPermissions.permissions !== null || appPermissions.permissionsPending.size > 0;
-  // @ref LLP 0013#app-permissions — recover pending writes on reconnect even with the inspector closed
+  // @ref LLP 0013#app-permissions — reconnect recovery also covers collapsed permission sections
   useEffect(() => {
     if (!shouldRefreshPermissions) return;
     const stop = controlSocket?.onConnectionChange((ready) => {
@@ -2790,22 +2807,28 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     };
   }, [controlSocket, configEventsPath]);
 
+  // Keep optimistic values and their write locks until this device or channel changes.
+  useEffect(() => {
+    const tracker = deviceSettingWriteTrackerRef.current;
+    deviceSettingVersionsRef.current.clear();
+    setDeviceSettingsPending(new Set());
+    setAppearanceState(null);
+    setDeviceSettings(null);
+    return () => tracker.reset();
+  }, [connectionScope, deviceUdid, execWsUrl, execToken]);
+
   // Bulk reads hydrate the controls and track changes made inside the simulator.
   // Wait between completed reads; hidden tabs and interrupted control sockets pause polling.
   // TODO: Replace per-client polling with server-pushed settings changes over WebSocket.
   useEffect(() => {
     const tracker = deviceSettingWriteTrackerRef.current;
-    tracker.reset();
-    deviceSettingVersionsRef.current.clear();
-    setDeviceSettingsPending(new Set());
     resetRead();
-    setAppearanceState(null);
-    setDeviceSettings(null);
-    if (!execWsUrl || !execToken || !deviceUdid) {
-      if (deviceUdid) settleRead("error");
+    if (!execWsUrl || !execToken || !inspectorDevice) {
+      if (inspectorDevice) settleRead("error");
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     let interrupted = false;
     let reading = false;
     let revision = 0;
@@ -2820,7 +2843,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     };
     const scheduleRefresh = (delay: number) => {
       clearTimer();
-      if (cancelled || interrupted || isHidden()) return;
+      if (signal.aborted || interrupted || isHidden()) return;
       refreshTimer = setTimeout(() => void refresh(), delay);
     };
     const invalidate = () => {
@@ -2830,7 +2853,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       clearTimer();
     };
     const refresh = async () => {
-      if (cancelled || interrupted || isHidden()) return;
+      if (signal.aborted || interrupted || isHidden()) return;
       const readRevision = ++revision;
       if (reading) {
         refreshQueued = true;
@@ -2843,9 +2866,9 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       const pendingAtStart = tracker.pending;
       const keyboardIntent = hardwareKeyboardIntentRef.current;
       try {
-        const res = await requestHostUi(execWsUrl, execToken, { device: deviceUdid });
+        const res = await requestHostUi(execWsUrl, execToken, { device: inspectorDevice }, signal);
         // A response from before an interruption cannot restore availability.
-        if (cancelled || readRevision !== revision) return;
+        if (signal.aborted || readRevision !== revision) return;
         if (!res.status || typeof res.status !== "object" || Array.isArray(res.status)) {
           throw new Error("Simulator settings request returned an invalid status");
         }
@@ -2885,7 +2908,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
         retryDelay = RECONNECT_MS;
         scheduleRefresh(DEVICE_SETTINGS_POLL_MS);
       } catch {
-        if (!cancelled && readRevision === revision) {
+        if (!signal.aborted && readRevision === revision) {
           settleRead("error");
           scheduleRefresh(retryDelay);
           retryDelay = Math.min(retryDelay * 2, DEVICE_SETTINGS_RETRY_MAX_MS);
@@ -2893,7 +2916,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       } finally {
         reading = false;
         // Coalesce reconnects during a read into one fresh follow-up request.
-        if (!cancelled && refreshQueued) void refresh();
+        if (!signal.aborted && refreshQueued) void refresh();
       }
     };
     const onVisibilityChange = () => {
@@ -2915,7 +2938,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     // Pause reads while the shared control channel is down and read again once
     // it authenticates. Stream ends do not interrupt the channel.
     const stopWatchingControl = controlSocket?.onConnectionChange((ready) => {
-      if (cancelled) return;
+      if (signal.aborted) return;
       if (ready) {
         resume();
         return;
@@ -2925,12 +2948,12 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     });
     void refresh();
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimer();
       stopWatchingControl?.();
       pageDocument?.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [execWsUrl, execToken, deviceUdid, controlSocket, requestHostUi, resetRead, settleRead]);
+  }, [execWsUrl, execToken, inspectorDevice, controlSocket, requestHostUi, resetRead, settleRead]);
 
   // ── Runtime encoder settings (serve-sim helper GET/PATCH endpoint) ──
   const streamSettingsUrl = config?.streamSettingsUrl ?? null;
@@ -2942,6 +2965,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   const { streamSettings, streamSettingsPending, updateStreamSettings } = useStreamSettingsResource(
     {
       url: streamSettingsUrl,
+      enabled: !screenOnly,
       initialSettings: normalizedInitialStreamSettings,
       parse: parseIosStreamSettings,
       toPatch: iosStreamSettingsPatch,
@@ -2952,7 +2976,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   // ── Foreground app (middleware /appstate SSE) — the middleware bootstraps a
   //    fresh subscriber with the current frontmost app, then pushes changes as
   //    SpringBoard changes visibility. EventSource reconnects on its own. ──
-  const appStateUrl = config?.appStateUrl ?? null;
+  const appStateUrl = inspectorConfig?.appStateUrl ?? null;
   useEffect(() => {
     setForegroundApp(null);
     if (!appStateUrl) return;
@@ -2979,14 +3003,19 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   //    with the icon route serves the icon over plain HTTP instead, fetched
   //    again on every foreground change. A current serve-sim already sends the
   //    name with the /appstate event; a read that finds no name keeps it. ──
-  const foregroundAppId = foregroundApp?.id ?? null;
-  const appIconUrl = config?.appIconUrl ?? null;
+  const foregroundAppId = screenOnly ? null : (foregroundApp?.id ?? null);
+  const appIconUrl = inspectorConfig?.appIconUrl ?? null;
   useEffect(() => {
     if (!foregroundAppId || !runAction || !deviceUdid) return;
-    let cancelled = false;
-    getIosAppDetails(runAction, deviceUdid, foregroundAppId, { includeIcon: !appIconUrl })
+    const controller = new AbortController();
+    getIosAppDetails(
+      (action, params) => runAction(action, params, controller.signal),
+      deviceUdid,
+      foregroundAppId,
+      { includeIcon: !appIconUrl },
+    )
       .then((details) => {
-        if (cancelled || !details) return;
+        if (controller.signal.aborted || !details) return;
         setForegroundApp((prev) =>
           prev && prev.id === foregroundAppId ? mergeIosAppDetails(prev, details) : prev,
         );
@@ -2994,9 +3023,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       .catch(() => {
         /* exec channel unavailable — the id/pid line still renders */
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [foregroundAppId, runAction, deviceUdid, appIconUrl]);
 
   useEffect(() => {
@@ -3019,40 +3046,39 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
   }, [foregroundAppId, appIconUrl, sessionFetch]);
 
   // ── Running simulators (middleware /grid/api) ──
-  const gridApiUrl = config?.gridApiUrl ?? null;
+  const needsDeviceName =
+    currentDeviceId && !chromeIdentifier && viewScreen?.supportsHingeAngle !== true;
+  const gridApiUrl = !screenOnly || needsDeviceName ? config?.gridApiUrl : null;
   useEffect(() => {
-    if (!gridApiUrl) {
-      setDevices(PLACEHOLDER_DEVICES);
-      return;
-    }
-    let cancelled = false;
-    sessionFetch(gridApiUrl, { signal: AbortSignal.timeout(3000) })
+    if (!gridApiUrl) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]);
+    sessionFetch(gridApiUrl, { signal })
       .then((r) => r.json())
       .then((data: { devices?: Array<Record<string, unknown>> }) => {
-        if (cancelled || !Array.isArray(data.devices) || data.devices.length === 0) return;
-        setDevices(
-          data.devices.map((d) => ({
+        if (signal.aborted || !Array.isArray(data.devices) || data.devices.length === 0) return;
+        setGrid({
+          owner: screenOwner,
+          devices: data.devices.map((d) => ({
             id: String(d.device ?? d.id ?? "ios"),
             name: String(d.name ?? d.device ?? "Simulator"),
             system: typeof d.runtime === "string" ? d.runtime : undefined,
             platform: "ios" as const,
             current: d.helper != null,
           })),
-        );
+        });
       })
       .catch(() => {
-        /* unreachable — keep the placeholder */
+        /* Keep this session's last list or the placeholder. */
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [gridApiUrl, sessionFetch]);
+    return () => controller.abort();
+  }, [gridApiUrl, screenOwner, sessionFetch]);
 
-  const deviceSettingsAvailable = !!execWsUrl && !!execToken && !!deviceUdid;
+  const deviceSettingsAvailable = !!execWsUrl && !!execToken && !!inspectorDevice;
   const activityAvailable = !!metricsPath;
   const eventsAvailable = !!eventsPath;
   const accessibilityAvailable = accessibilityLoader !== null;
-  const streamSettingsAvailable = !!streamSettingsUrl;
+  const streamSettingsAvailable = !screenOnly && !!streamSettingsUrl;
   const clipboardPaste = config?.inputPaste ?? false;
   const clipboardCopy = config?.inputCopy ?? false;
   const capabilities = useMemo<DeviceCapabilities>(
@@ -3065,7 +3091,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       accessibility: accessibilityAvailable,
       streamSettings: streamSettingsAvailable ? IOS_STREAM_SETTING_CAPABILITIES : false,
       location: locationCapabilities,
-      permissions: active && permissionsBackend !== null,
+      permissions: permissionsAvailable,
       clipboard:
         clipboardPaste || clipboardCopy ? { paste: clipboardPaste, copy: clipboardCopy } : false,
       orientation: orientationCapabilities,
@@ -3082,8 +3108,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
       clipboardCopy,
       orientationCapabilities,
       foldCapabilities,
-      active,
-      permissionsBackend,
+      permissionsAvailable,
     ],
   );
 
@@ -3131,14 +3156,13 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     clearEvents,
     activity,
     activityStatus:
-      !active || (config && !metricsPath)
+      !active || screenOnly || (config && !metricsPath)
         ? "idle"
-        : (!config && activityDiscoveryError === connectionScope) ||
-            (metricsPath && (!execWsUrl || !execToken))
+        : discoveryFailed || (metricsPath && (!execWsUrl || !execToken))
           ? "error"
           : activityStatus,
-    deviceSettings,
-    deviceSettingsStatus,
+    deviceSettings: screenOnly ? null : deviceSettings,
+    deviceSettingsStatus: !screenOnly && discoveryFailed ? "error" : deviceSettingsStatus,
     deviceSettingsPending,
     setDeviceSetting,
     displayWidthDp: null,
@@ -3210,7 +3234,7 @@ export function useIosDeviceClient(options: DeviceConnectionOptions): DeviceClie
     orientationUnavailable: inputAdmitted && !inputUnavailable ? null : "input-unavailable",
     setOrientation,
     screenshot,
-    appearance,
+    appearance: screenOnly ? null : appearance,
     setAppearance,
     hardwareKeyboardConnected,
     setHardwareKeyboardConnected,

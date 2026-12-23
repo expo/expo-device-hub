@@ -76,6 +76,20 @@ test("a settled read lets the next retry tick read again", async () => {
   expect(signals).toHaveLength(2);
 });
 
+test("a delayed location read cannot replace a newer confirmed fix", async () => {
+  const ticks = captureRetryTimer();
+  const { backend, settle } = stallingBackend();
+  const client = await mount({ read: backend.read, set: async (fix) => fix });
+  const fix = { latitude: 1, longitude: 2 };
+  await act(async () => client().setLocation(fix));
+  await act(async () => settle({ supported: true, location: null }));
+  expect(client().location).toEqual(fix);
+  await act(async () => ticks[0]!());
+  await act(async () => settle({ supported: true, location: fix }));
+  expect(client().locationCapabilities).toEqual({});
+  expect(client().location).toEqual(fix);
+});
+
 test("unmounting aborts the in-flight read", async () => {
   captureRetryTimer();
   const { backend, signals } = stallingBackend();

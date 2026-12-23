@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   applyPermissionsRead,
@@ -63,6 +63,10 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
   const targetRef = useRef<CommittedTarget | null>(null);
   const key = active && backend && appId && targetId ? JSON.stringify([targetId, appId]) : null;
   useLayoutEffect(() => {
+    // @ref LLP 0013#app-permissions — a cleared foreground app keeps cached rows; closing drops idle ones
+    if (key || !active)
+      for (const [otherKey, other] of states.current)
+        if (otherKey !== key && other.writes.size === 0) states.current.delete(otherKey);
     if (!key || !backend || !appId) {
       setCommittedTarget(null);
       return;
@@ -79,15 +83,13 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
       state.permissions = null;
       state.readError = null;
     }
-    for (const [otherKey, other] of states.current)
-      if (otherKey !== key && other.writes.size === 0) states.current.delete(otherKey);
     const next = { appId, state, key, backend };
     targetRef.current = next;
     setCommittedTarget(next);
     return () => {
       targetRef.current = null;
     };
-  }, [appId, backend, key]);
+  }, [active, appId, backend, key]);
   const target =
     committedTarget?.key === key && committedTarget.backend === backend ? committedTarget : null;
   const publish = useCallback((state: TargetState) => {
@@ -98,6 +100,7 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
     async function refreshTarget({ appId, state }: Target): Promise<void> {
       // Active writes already request readback; another poll would duplicate it.
       if (
+        targetRef.current?.state !== state ||
         state.read ||
         !state.backend ||
         [...state.writes.values()].some((write) => !write.needsReadback)
@@ -132,6 +135,11 @@ export function useAppPermissions({ active, backend, appId, targetId }: UseAppPe
     },
     [publish],
   );
+
+  // @ref LLP 0013#app-permissions — retry a lost reply once its app is visible again
+  useEffect(() => {
+    if (target && target.state.writes.size > 0) void refreshTarget(target);
+  }, [target, refreshTarget]);
 
   const write = useCallback(
     (

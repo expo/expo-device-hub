@@ -64,9 +64,11 @@ function execWsRequest(
   timeoutMs: number,
   protocols?: string[],
   channel?: ControlSocket,
+  signal?: AbortSignal,
 ): Promise<ExecReply> {
-  if (channel) return channel.request(body, timeoutMs) as Promise<ExecReply>;
+  if (channel) return channel.request(body, timeoutMs, signal) as Promise<ExecReply>;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
     let ws: WebSocket;
     try {
       ws = new WebSocket(execWsUrl, protocols);
@@ -81,13 +83,18 @@ function execWsRequest(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       try {
         ws.close();
       } catch {}
       run();
     };
+    const abort = () => finish(() => reject(signal?.reason));
+    signal?.addEventListener("abort", abort, { once: true });
     timer = setTimeout(() => finish(() => reject(new Error("exec-ws timeout"))), timeoutMs);
-    ws.onopen = () => ws.send(JSON.stringify({ token: execToken }));
+    ws.onopen = () => {
+      if (!settled) ws.send(JSON.stringify({ token: execToken }));
+    };
     ws.onmessage = (event) => {
       if (settled) return;
       let msg: ExecReply;
@@ -126,6 +133,7 @@ export async function runHostAction(
   /** Subprotocols that carry the session token of a gated serve-sim (see `./session-token`). */
   protocols?: string[],
   channel?: ControlSocket,
+  signal?: AbortSignal,
 ): Promise<HostActionResult> {
   let reply: ExecReply;
   try {
@@ -136,8 +144,10 @@ export async function runHostAction(
       action.startsWith("permissions.") ? PERMISSIONS_TIMEOUT_MS : ACTION_TIMEOUT_MS,
       protocols,
       channel,
+      signal,
     );
   } catch (err) {
+    if (signal?.aborted) throw err;
     if (err instanceof Error && isActionRejection(err.message)) {
       return { stdout: "", stderr: err.message, exitCode: 1 };
     }
@@ -169,6 +179,7 @@ export async function hostUiRequest(
   /** Subprotocols that carry the session token of a gated serve-sim (see `./session-token`). */
   protocols?: string[],
   channel?: ControlSocket,
+  signal?: AbortSignal,
 ): Promise<UiRequestResult> {
   const reply = await execWsRequest(
     execWsUrl,
@@ -177,6 +188,7 @@ export async function hostUiRequest(
     UI_TIMEOUT_MS,
     protocols,
     channel,
+    signal,
   );
   const result: UiRequestResult = {};
   if (reply.status !== undefined) result.status = reply.status;

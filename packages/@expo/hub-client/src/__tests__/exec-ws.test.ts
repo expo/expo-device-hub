@@ -98,6 +98,26 @@ describe("runHostAction", () => {
 });
 
 describe("hostUiRequest", () => {
+  test("cancels a standalone read without sending it after authentication", async () => {
+    installFakeWebSocket();
+    const controller = new AbortController();
+    const pending = hostUiRequest(
+      "ws://hub/exec-ws",
+      "secret",
+      { device: "UDID" },
+      undefined,
+      undefined,
+      controller.signal,
+    );
+    const ws = FakeWebSocket.instances[0]!;
+    await Promise.resolve();
+    controller.abort();
+    ws.reply({ ready: true });
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(ws.closed).toBe(true);
+    expect(ws.sent).toHaveLength(1);
+  });
+
   test("sends a setting once despite repeated or late authentication frames", async () => {
     installFakeWebSocket();
     const pending = hostUiRequest("ws://hub/exec-ws", "secret", {
