@@ -1,5 +1,23 @@
 # @expo/serve-sim
 
+## 0.16.0
+
+### Minor Changes
+
+- 8b7b5f7: Add a simulated microphone for the iOS Simulator. A serve-sim session arms it for user apps at session start. An app can then record on a Mac that has no audio input, and it records silence until a source is set. `serve-sim mic enable --file <path> [--loop]` plays an audio file when an app records, and `serve-sim mic play` starts or replays the file immediately. `serve-sim mic switch <silence|file|stream>` changes the source without an app restart. `serve-sim mic status` reports the feed, and `serve-sim mic disable` stops it. The Tools panel of the preview has a Microphone tool that sends an audio file or the viewer's browser microphone to the Simulator. The browser microphone opens only after the viewer selects it in the panel. The microphone of the host is never a source. A page that shows the preview in an iframe must add `microphone` to the iframe's `allow` list for the browser microphone.
+
+  The serve-sim that `expo-device-hub` bundles now includes the simulated microphone and its native files.
+
+### Patch Changes
+
+- 002b77a: Reduce iOS simulator camera helper and injector CPU and memory usage by lazily faulting IOSurface ring slots, rendering the placeholder directly into ring surfaces with dirty-rect updates, decoding pushed browser frames directly via CoreImage without CoreGraphics's RIP cache, and using an 8-bit BGRA working format in the injector.
+- ee0de04: Give the token gate's access cookie a one-day `Max-Age`, so a framed preview keeps it when iOS evicts Safari in the background and restores the tab, instead of showing the token prompt.
+- f9ecf0e: Style the Egress guard heading in the Tools panel like the other section headings.
+- ba09f3e: Keep every part of an audio file that plays into the simulated iOS microphone when the Mac is busy. A delay could skip parts of the file.
+- 837ea90: Show "Reconnecting…" over the last frame while a WebRTC stream recovers on its own, instead of a red error. A failure that will not recover shows the cause and a Reload button.
+- df8bf41: Stop a serve-sim session without a separate withdrawal of the clipboard reader before the session release. On a simulator that starts processes slowly, for example after an iOS 27 boot, that withdrawal made the stop slower by three `launchctl` spawns under the device lock. The session release removes the reader together with the capability loader. The `dispose()` of `simMiddleware` accepts `{ releaseClipboard: false }` for a host that releases the whole session itself. When serve-sim removes the capability loader, it now empties the capability config before the `launchctl` cleanup. If that cleanup fails, new apps find no capability to load.
+- 27ede75: Wait for Simulator capability cleanup before exiting, exit non-zero if cleanup fails, and reject new preview requests during teardown.
+
 ## 0.15.2
 
 ### Patch Changes

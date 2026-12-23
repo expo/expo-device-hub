@@ -1,5 +1,23 @@
 # expo-device-hub
 
+## 0.30.0
+
+### Minor Changes
+
+- 51145e2: Add Android Emulator `environment`-mode camera launch preparation, gRPC `VirtualSceneService/reloadEnvironment` feed engine, per-instance registry invalidation, and detach/restart scene preservation in `serve-emu` and `@expo/hub-android-utils`, with automatic fallback to `imagefile:` mode on emulators older than 36.6.11.
+- 7c3cdef: Add a Microphone section to the inspector of an Android emulator. It plays an audio file into the emulator's microphone when an app records, with Loop, Play or Replay, and Clear. It can also stream the browser's microphone. The host microphone is never used.
+- ecea989: Retain one-shot Android emulator microphone clips at end-of-file for replay (`POST /api/microphone/replay`) and live loop toggling (`PATCH /api/microphone/audio?loop=true|false`), and add a bounded 240 ms resampling jitter buffer for live microphone streams.
+- 17efef4: Stream live audio into an Android emulator's microphone over `/ws/microphone`, without a video session. Each binary frame holds a sample rate and mono 16-bit PCM. The newest socket, upload, or stop owns the microphone, and a socket that loses it gets a `mic-stopped` message before it closes.
+- 8b7b5f7: Add a simulated microphone for the iOS Simulator. A serve-sim session arms it for user apps at session start. An app can then record on a Mac that has no audio input, and it records silence until a source is set. `serve-sim mic enable --file <path> [--loop]` plays an audio file when an app records, and `serve-sim mic play` starts or replays the file immediately. `serve-sim mic switch <silence|file|stream>` changes the source without an app restart. `serve-sim mic status` reports the feed, and `serve-sim mic disable` stops it. The Tools panel of the preview has a Microphone tool that sends an audio file or the viewer's browser microphone to the Simulator. The browser microphone opens only after the viewer selects it in the panel. The microphone of the host is never a source. A page that shows the preview in an iframe must add `microphone` to the iframe's `allow` list for the browser microphone.
+
+  The serve-sim that `expo-device-hub` bundles now includes the simulated microphone and its native files.
+
+### Patch Changes
+
+- 002b77a: Reduce iOS simulator camera helper and injector CPU and memory usage by lazily faulting IOSurface ring slots, rendering the placeholder directly into ring surfaces with dirty-rect updates, decoding pushed browser frames directly via CoreImage without CoreGraphics's RIP cache, and using an 8-bit BGRA working format in the injector.
+- ee0de04: Give the token gate's access cookie a one-day `Max-Age`, so a framed preview keeps it when iOS evicts Safari in the background and restores the tab, instead of showing the token prompt.
+- ba09f3e: Keep every part of an audio file that plays into the simulated iOS microphone when the Mac is busy. A delay could skip parts of the file.
+
 ## 0.29.0
 
 ### Minor Changes
