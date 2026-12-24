@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { clearSdkRootsCache } from "../sdk-paths";
 import type { AndroidDevice } from "../types";
 import { waitForAdbOnline } from "../wait-for-adb-online";
 
@@ -140,5 +144,211 @@ describe("waitForAdbOnline", () => {
     });
     expect(online).toEqual({ value: null, error });
     expect(calls).toBe(1);
+  });
+});
+
+// Fake SDK matching list-devices.test.ts: a POSIX shell script on POSIX and a
+// Bun-compiled adb.exe on Windows, plus a working avdmanager so failures come
+// from the device-inspection bugs rather than a missing SDK tool.
+const FAKE_ADB_SH = `#!/bin/sh
+args="$*"
+if [ -n "$FAKE_ADB_LOG_FILE" ]; then
+  printf '%s\\n' "$args" >> "$FAKE_ADB_LOG_FILE"
+fi
+case "$FAKE_ADB_MODE:$args" in
+  "unrelated-failures:devices -l")
+    printf 'List of devices attached\\nembedded-01 device\\n127.0.0.1:5555 device\\nemulator-5554 device\\n'
+    ;;
+  "unrelated-failures:-s embedded-01 shell getprop"|"becomes-online:-s embedded-01 shell getprop")
+    printf 'getprop: not found\\n' >&2
+    exit 127
+    ;;
+  "unrelated-failures:-s 127.0.0.1:5555 shell getprop"|"unrelated-failures:-s emulator-5554 shell getprop"|"ko-reply:-s emulator-5554 shell getprop"|"becomes-online:-s emulator-5554 shell getprop")
+    printf '[ro.kernel.qemu]: [1]\\n'
+    ;;
+  "unrelated-failures:-s 127.0.0.1:5555 emu avd name")
+    exit 1
+    ;;
+  "unrelated-failures:-s emulator-5554 emu avd name"|"becomes-online:-s emulator-5554 emu avd name")
+    printf 'Pixel_9\\nOK\\n'
+    ;;
+  "ko-reply:devices -l")
+    printf 'List of devices attached\\nemulator-5554 device\\n'
+    ;;
+  "ko-reply:-s emulator-5554 emu avd name")
+    printf 'KO: console not ready\\n'
+    ;;
+  "becomes-online:devices -l")
+    count=0
+    if [ -f "$FAKE_ADB_POLL_FILE" ]; then
+      count=$(cat "$FAKE_ADB_POLL_FILE")
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$FAKE_ADB_POLL_FILE"
+    if [ "$count" -eq 1 ]; then
+      printf 'List of devices attached\\nembedded-01 device\\n'
+    else
+      printf 'List of devices attached\\nembedded-01 device\\nemulator-5554 device\\n'
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+const FAKE_ADB_TS = `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+
+const args = process.argv.slice(2).join(" ");
+const logFile = process.env.FAKE_ADB_LOG_FILE;
+if (logFile) appendFileSync(logFile, args + "\\n");
+
+const mode = process.env.FAKE_ADB_MODE ?? "";
+const key = mode + ":" + args;
+if (key === "unrelated-failures:devices -l") {
+  process.stdout.write("List of devices attached\\nembedded-01 device\\n127.0.0.1:5555 device\\nemulator-5554 device\\n");
+} else if (
+  key === "unrelated-failures:-s embedded-01 shell getprop" ||
+  key === "becomes-online:-s embedded-01 shell getprop"
+) {
+  process.stderr.write("getprop: not found\\n");
+  process.exit(127);
+} else if (
+  key === "unrelated-failures:-s 127.0.0.1:5555 shell getprop" ||
+  key === "unrelated-failures:-s emulator-5554 shell getprop" ||
+  key === "ko-reply:-s emulator-5554 shell getprop" ||
+  key === "becomes-online:-s emulator-5554 shell getprop"
+) {
+  process.stdout.write("[ro.kernel.qemu]: [1]\\n");
+} else if (key === "unrelated-failures:-s 127.0.0.1:5555 emu avd name") {
+  process.exit(1);
+} else if (
+  key === "unrelated-failures:-s emulator-5554 emu avd name" ||
+  key === "becomes-online:-s emulator-5554 emu avd name"
+) {
+  process.stdout.write("Pixel_9\\nOK\\n");
+} else if (key === "ko-reply:devices -l") {
+  process.stdout.write("List of devices attached\\nemulator-5554 device\\n");
+} else if (key === "ko-reply:-s emulator-5554 emu avd name") {
+  process.stdout.write("KO: console not ready\\n");
+} else if (key === "becomes-online:devices -l") {
+  const pollFile = process.env.FAKE_ADB_POLL_FILE!;
+  const count = (existsSync(pollFile) ? Number(readFileSync(pollFile, "utf8")) : 0) + 1;
+  writeFileSync(pollFile, String(count));
+  if (count === 1) {
+    process.stdout.write("List of devices attached\\nembedded-01 device\\n");
+  } else {
+    process.stdout.write("List of devices attached\\nembedded-01 device\\nemulator-5554 device\\n");
+  }
+} else {
+  process.exit(1);
+}
+`;
+
+const isWindows = process.platform === "win32";
+
+describe("waitForAdbOnline with the default adb lookup", () => {
+  let sdk = "";
+  let logFile = "";
+  let pollFile = "";
+  let savedHome: string | undefined;
+  let savedMode: string | undefined;
+  let savedLogFile: string | undefined;
+  let savedPollFile: string | undefined;
+
+  function writeFakeAdb(platformTools: string): void {
+    if (!isWindows) {
+      const adb = join(platformTools, "adb");
+      writeFileSync(adb, FAKE_ADB_SH);
+      chmodSync(adb, 0o755);
+      return;
+    }
+    const source = join(sdk, "fake-adb.ts");
+    writeFileSync(source, FAKE_ADB_TS);
+    const build = Bun.spawnSync([
+      process.execPath,
+      "build",
+      "--compile",
+      source,
+      "--outfile",
+      join(platformTools, "adb.exe"),
+    ]);
+    if (build.exitCode !== 0) throw new Error(`Could not build fake adb.exe: ${build.stderr}`);
+  }
+
+  function writeFakeAvdmanager(bin: string): void {
+    if (isWindows) {
+      writeFileSync(join(bin, "avdmanager.bat"), "@echo off\r\nexit /b 0\r\n");
+      return;
+    }
+    const avdmanager = join(bin, "avdmanager");
+    writeFileSync(avdmanager, "#!/bin/sh\nexit 0\n");
+    chmodSync(avdmanager, 0o755);
+  }
+
+  function readLoggedCalls(): string[] {
+    return readFileSync(logFile, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => line.length > 0);
+  }
+
+  beforeAll(() => {
+    sdk = mkdtempSync(join(tmpdir(), "hub-wait-online-sdk-"));
+    logFile = join(sdk, "adb.log");
+    pollFile = join(sdk, "adb.poll");
+    const platformTools = join(sdk, "platform-tools");
+    const bin = join(sdk, "cmdline-tools", "latest", "bin");
+    mkdirSync(platformTools);
+    mkdirSync(bin, { recursive: true });
+    writeFakeAdb(platformTools);
+    writeFakeAvdmanager(bin);
+
+    savedHome = process.env.ANDROID_HOME;
+    savedMode = process.env.FAKE_ADB_MODE;
+    savedLogFile = process.env.FAKE_ADB_LOG_FILE;
+    savedPollFile = process.env.FAKE_ADB_POLL_FILE;
+    process.env.ANDROID_HOME = sdk;
+    process.env.FAKE_ADB_LOG_FILE = logFile;
+    process.env.FAKE_ADB_POLL_FILE = pollFile;
+    clearSdkRootsCache();
+  }, 60_000);
+
+  beforeEach(() => {
+    writeFileSync(logFile, "");
+    rmSync(pollFile, { force: true });
+  });
+
+  afterAll(() => {
+    const restore = (name: string, value: string | undefined) => {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    };
+    restore("ANDROID_HOME", savedHome);
+    restore("FAKE_ADB_MODE", savedMode);
+    restore("FAKE_ADB_LOG_FILE", savedLogFile);
+    restore("FAKE_ADB_POLL_FILE", savedPollFile);
+    clearSdkRootsCache();
+    rmSync(sdk, { recursive: true, force: true });
+  });
+
+  test("ignores unrelated devices that fail getprop or emu avd name", async () => {
+    process.env.FAKE_ADB_MODE = "unrelated-failures";
+    const online = await waitForAdbOnline("emulator-5554", 5_000, { pollIntervalMs: 10 });
+    expect(online).toEqual({ value: "Pixel_9", error: null });
+    expect(readLoggedCalls()).toEqual(["devices -l", "-s emulator-5554 emu avd name"]);
+  });
+
+  test("keeps polling when an unrelated device fails before the target appears", async () => {
+    process.env.FAKE_ADB_MODE = "becomes-online";
+    const online = await waitForAdbOnline("emulator-5554", 5_000, { pollIntervalMs: 10 });
+    expect(online).toEqual({ value: "Pixel_9", error: null });
+    expect(readLoggedCalls().some((args) => args.includes("getprop"))).toBe(false);
+  });
+
+  test("does not fall back to the serial when emu avd name replies KO", async () => {
+    process.env.FAKE_ADB_MODE = "ko-reply";
+    const online = await waitForAdbOnline("emulator-5554", 120, { pollIntervalMs: 10 });
+    expect(online.value).toBeNull();
+    expect(online.error).not.toBeNull();
   });
 });
