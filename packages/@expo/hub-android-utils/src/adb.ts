@@ -47,14 +47,21 @@ export async function runAdbGetprop(
 
 /**
  * Run `adb -s <serial> emu avd name` and return its stdout, or `null` on
- * failure. Only meaningful for emulators. Never throws.
+ * failure. Only meaningful for emulators.
+ *
+ * `timeoutMs` kills the child once it elapses, and `signal` kills it as soon as
+ * the caller aborts. Both leave the failure in `error`. Never throws.
  */
 export async function runAdbEmuAvdName(
   adbPath: string,
   serial: string,
+  { timeoutMs, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<AndroidUtilsResult<string | null>> {
   try {
-    const { stdout } = await execFileAsync(adbPath, ["-s", serial, "emu", "avd", "name"]);
+    const { stdout } = await execFileAsync(adbPath, ["-s", serial, "emu", "avd", "name"], {
+      timeout: timeoutMs,
+      signal,
+    });
     return result(stdout);
   } catch (error) {
     return result(
