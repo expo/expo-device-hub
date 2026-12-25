@@ -2,6 +2,35 @@ import { expect, test } from "bun:test";
 import { iosPermissionsBackend, parseIosPermissions } from "../ios-permissions";
 import { type HostActionResult } from "../exec-ws";
 
+test.each([
+  ["grant", "location", 2, "while-using"],
+  ["grant-always", "location-always", 4, "always"],
+] as const)(
+  "routes %s and reads the actual iOS location scope",
+  async (grant, service, code, scope) => {
+    const calls: unknown[] = [];
+    const backend = iosPermissionsBackend(async (name, params) => {
+      calls.push([name, params]);
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          location: { Authorization: code },
+          permissions: [{ id: "location", label: "Location", state: "granted" }],
+        }),
+      };
+    }, "device");
+
+    await expect(backend.write("app", "location", grant)).resolves.toEqual([
+      { id: "location", label: "Location", state: "granted", locationScope: scope },
+    ]);
+    expect(calls).toEqual([
+      ["permissions.set", { udid: "device", bundleId: "app", service, action: "grant" }],
+      ["permissions.list", { udid: "device", bundleId: "app" }],
+    ]);
+  },
+);
+
 test("writes read state back, rather than treating a success ACK as a grant", async () => {
   const calls: unknown[] = [];
   const backend = iosPermissionsBackend(async (name, params) => {

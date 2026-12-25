@@ -3,7 +3,8 @@ import { type RunHostAction } from "./exec-ws";
 import { type AppPermission } from "./types";
 
 export function parseIosPermissions(payload: unknown): AppPermission[] {
-  const entries = asRecord(payload)?.permissions;
+  const data = asRecord(payload);
+  const entries = data?.permissions;
   if (
     !Array.isArray(entries) ||
     !entries.every(
@@ -16,7 +17,12 @@ export function parseIosPermissions(payload: unknown): AppPermission[] {
   ) {
     throw new Error("Invalid iOS permissions response. Update serve-sim on the host.");
   }
-  return entries;
+  // @ref LLP 0013#app-permissions — the normalized Location row collapses both grant scopes
+  const authorization = data?.location === null ? 0 : asRecord(data?.location)?.Authorization;
+  if (authorization !== 0 && authorization !== 1 && authorization !== 2 && authorization !== 4)
+    return entries;
+  const locationScope = authorization === 4 ? "always" : authorization === 2 ? "while-using" : null;
+  return entries.map((entry) => (entry.id === "location" ? { ...entry, locationScope } : entry));
 }
 
 // @ref LLP 0013#app-permissions — stable per-host identity preserves reconnect locks without crossing hosts
@@ -47,7 +53,13 @@ export function iosPermissionsBackend(run: RunHostAction, udid: string): Permiss
   return {
     list,
     async write(bundleId, service, permissionAction) {
-      await action("permissions.set", { bundleId, service, action: permissionAction });
+      const always = permissionAction === "grant-always";
+      if (always && service !== "location") throw new Error("Always applies only to iOS location");
+      await action("permissions.set", {
+        bundleId,
+        service: always ? "location-always" : service,
+        action: always ? "grant" : permissionAction,
+      });
       return readPermissionsAfterWrite(list, bundleId);
     },
     async reset(bundleId) {

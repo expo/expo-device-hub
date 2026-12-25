@@ -4,9 +4,11 @@ import type { DeviceClient } from "@expo/hub-client";
 import { useAppPermissions } from "../../../hub-client/src/useAppPermissions";
 import type { PermissionsBackend } from "../../../hub-client/src/app-permissions";
 import { PermissionsSection } from "../dashboard/PermissionsSection";
-import { Button } from "../primitives";
+import { Button, Select } from "../primitives";
+import { createGlobalStubs } from "./test-globals";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+const { stubGlobal, restoreGlobals } = createGlobalStubs();
 let renderer: ReactTestRenderer | undefined;
 const oldWindow = globalThis.window;
 let restoreTimers: (() => void) | undefined;
@@ -19,6 +21,7 @@ afterEach(async () => {
   restoreTimers?.();
   restoreTimers = undefined;
   globalThis.window = oldWindow;
+  restoreGlobals();
 });
 
 function stubWindow() {
@@ -31,18 +34,61 @@ function stubWindow() {
       if (name === "focus") focusListeners.delete(listener);
     },
     matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    clearTimeout,
   } as unknown as Window & typeof globalThis;
 }
 
-function Harness({ backend }: { backend: PermissionsBackend }) {
-  client = useAppPermissions({ active: true, appId: "app", targetId: "android", backend });
+function Harness({
+  backend,
+  platform = "android",
+}: {
+  backend: PermissionsBackend;
+  platform?: DeviceClient["platform"];
+}) {
+  client = useAppPermissions({ active: true, appId: "app", targetId: platform, backend });
   const device = {
     ...client,
-    platform: "android",
+    platform,
     foregroundApp: { id: "app" },
   } as DeviceClient;
   return <PermissionsSection client={device} defaultOpen />;
 }
+
+test("iOS Location keeps the confirmed choice while an Always grant is pending", async () => {
+  stubWindow();
+  stubGlobal("HTMLFormElement", class {});
+  const initial = [
+    { id: "location", label: "Location", state: "granted", locationScope: "while-using" },
+  ] as const;
+  const updated = [{ ...initial[0], locationScope: "always" }] as const;
+  let finishWrite!: () => void;
+  const writeDone = new Promise<void>((resolve) => (finishWrite = resolve));
+  const backend: PermissionsBackend = {
+    list: async () => [...initial],
+    write: async (appId, id, action) => {
+      expect([appId, id, action]).toEqual(["app", "location", "grant-always"]);
+      await writeDone;
+      return [...updated];
+    },
+    reset: async () => [],
+  };
+  await act(async () => {
+    renderer = create(<Harness backend={backend} platform="ios" />);
+  });
+  const locationSelect = () => renderer!.root.findByType(Select);
+  expect(locationSelect().props.value).toBe("grant");
+  expect(locationSelect().props.options.map((option: { label: string }) => option.label)).toEqual([
+    "While Using",
+    "Always",
+    "Denied",
+  ]);
+  await act(async () => locationSelect().props.onChange("grant-always"));
+  expect(locationSelect().props.disabled).toBe(true);
+  expect(locationSelect().props.value).toBe("grant");
+  await act(async () => finishWrite());
+  expect(locationSelect().props.disabled).toBe(false);
+  expect(locationSelect().props.value).toBe("grant-always");
+});
 
 test("Retry recovers a failed Android write and readback without releasing ownership early", async () => {
   stubWindow();
