@@ -310,6 +310,12 @@ export function CameraTool({ udid }: { udid: string }) {
         setError("Drop a file into the panel or pick another source.");
         return;
       }
+      if ((source === "image" || source === "video") && !filePath.trim().startsWith("/")) {
+        setError(
+          "This media file was enabled from the CLI. Re-enable it from the CLI or drop a media file here.",
+        );
+        return;
+      }
       const generation = ++operationRef.current;
       busyRef.current = true;
       enablingRef.current = enable;

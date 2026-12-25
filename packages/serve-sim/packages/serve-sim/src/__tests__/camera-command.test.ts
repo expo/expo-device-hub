@@ -7,6 +7,7 @@ import { camera } from "../camera-command";
 import * as cameraHelper from "../capabilities/camera/helper";
 import * as device from "../device";
 import * as launchManager from "../capabilities/runtime/manager";
+import * as statePaths from "../state-paths";
 import {
   BOOTED_SIM_SHIM,
   NO_BOOTED_SIM_SHIM,
@@ -216,6 +217,45 @@ describe("camera CLI argument validation", () => {
     for (const args of [["disable"], ["mirror", "auto"], ["switch", "placeholder"], ["enable"]]) {
       expect(await runCamera(args)).toBe(1);
       expect(stderr.join("\n")).toContain("No booted simulator");
+    }
+  });
+
+  test("explains hosted-VM webcam unavailability when helper reports no matching camera", async () => {
+    const aliveSpy = spyOn(cameraHelper, "isCameraHelperAlive").mockReturnValue(true);
+    const sendSpy = spyOn(cameraHelper, "sendCameraHelperCommand").mockResolvedValue({
+      ok: false,
+      error: "no matching camera",
+    });
+    const enableSpy = spyOn(launchManager, "setCapabilityEnabled").mockRejectedValue(
+      new Error("camera source webcam failed: no matching camera"),
+    );
+    try {
+      expect(await runCamera(["switch", "webcam"])).toBe(1);
+      expect(stderr.join("\n")).toContain("no matching camera");
+      expect(stderr.join("\n")).toContain("physical camera");
+
+      expect(await runCamera(["enable", "--webcam"])).toBe(1);
+      expect(stderr.join("\n")).toContain("no matching camera");
+      expect(stderr.join("\n")).toContain("physical camera");
+    } finally {
+      aliveSpy.mockRestore();
+      sendSpy.mockRestore();
+      enableSpy.mockRestore();
+    }
+  });
+
+  test("prints a JSON error on stdout for state-dir failures with --quiet", async () => {
+    const stateSpy = spyOn(statePaths, "ensureStateDir").mockImplementation(() => {
+      throw new Error("state dir /Users/someone/private-state is not writable");
+    });
+    try {
+      expect(await runCamera(["enable"], true)).toBe(1);
+      expect(stderr).toEqual([]);
+      expect(JSON.parse(stdout[0]!)).toEqual({
+        error: "state dir /Users/someone/private-state is not writable",
+      });
+    } finally {
+      stateSpy.mockRestore();
     }
   });
 });

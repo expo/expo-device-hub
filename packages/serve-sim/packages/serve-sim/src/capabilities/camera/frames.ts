@@ -3,6 +3,7 @@ import net from "net";
 
 import { debugCamera } from "../../debug";
 import { cameraHelperSocketFile } from "./helper";
+import { cameraActionStreamSelection } from "./stream-selection";
 
 const HANDSHAKE_TIMEOUT_MS = 3_000;
 const IDLE_TIMEOUT_MS = 10_000;
@@ -129,11 +130,12 @@ function openStream(udid: string): FrameStream | null {
 }
 
 export function claimCameraFrameStream(udid: string, owner: symbol, selection?: number): void {
-  const replaced = claims.has(udid) && claims.get(udid)?.owner !== owner;
-  closeCameraFrameStream(udid);
-  refused.delete(udid);
-  claims.set(udid, { owner, selection });
-  debugCamera("frame stream %s: claimed%s", udid, replaced ? " (replaced prior owner)" : "");
+  const key = udid.toUpperCase();
+  const replaced = claims.has(key) && claims.get(key)?.owner !== owner;
+  closeCameraFrameStream(key);
+  refused.delete(key);
+  claims.set(key, { owner, selection });
+  debugCamera("frame stream %s: claimed%s", key, replaced ? " (replaced prior owner)" : "");
 }
 
 function streamSelection(stdout: string | undefined): number | undefined {
@@ -153,26 +155,39 @@ export function applyCameraActionResult(
   owner: symbol | null,
 ): void {
   if (result.exitCode !== 0 || typeof params?.udid !== "string") return;
-  if (action !== "camera.inject" && action !== "camera.switch" && action !== "camera.stopWebcam")
+  if (
+    action !== "camera.enable" &&
+    action !== "camera.inject" &&
+    action !== "camera.switch" &&
+    action !== "camera.disable" &&
+    action !== "camera.stopWebcam"
+  )
     return;
-  if (action === "camera.stopWebcam" || params.source !== "stream") {
-    closeCameraFrameStream(params.udid);
+  const udid = params.udid.toUpperCase();
+  if (action === "camera.stopWebcam" || action === "camera.disable" || params.source !== "stream") {
+    closeCameraFrameStream(udid);
   } else if (owner) {
-    claimCameraFrameStream(params.udid, owner, streamSelection(result.stdout));
+    claimCameraFrameStream(
+      udid,
+      owner,
+      cameraActionStreamSelection(result) ?? streamSelection(result.stdout),
+    );
   }
 }
 
 /** The helper is gone or refused the stream. A full socket is only a temporary drop. */
 export function cameraFrameStreamLost(udid: string): boolean {
-  return refused.has(udid) || !existsSync(cameraHelperSocketFile(udid));
+  const key = udid.toUpperCase();
+  return refused.has(key) || !existsSync(cameraHelperSocketFile(key));
 }
 
 export function closeCameraFrameStream(udid: string, owner?: symbol): void {
-  if (owner !== undefined && claims.get(udid)?.owner !== owner) return;
-  const hadClaim = claims.delete(udid);
-  const stream = streams.get(udid);
+  const key = udid.toUpperCase();
+  if (owner !== undefined && claims.get(key)?.owner !== owner) return;
+  const hadClaim = claims.delete(key);
+  const stream = streams.get(key);
   if (stream) drop(stream, "released");
-  else if (hadClaim) debugCamera("frame stream %s: claim released", udid);
+  else if (hadClaim) debugCamera("frame stream %s: claim released", key);
 }
 
 export function closeCameraFrameStreams(owner: symbol): void {
@@ -182,18 +197,19 @@ export function closeCameraFrameStreams(owner: symbol): void {
 }
 
 export function ownsCameraFrameStream(udid: string, owner: symbol): boolean {
-  return claims.get(udid)?.owner === owner;
+  return claims.get(udid.toUpperCase())?.owner === owner;
 }
 
 export function writeCameraFrame(udid: string, frame: Buffer, owner: symbol): boolean {
+  const key = udid.toUpperCase();
   if (
-    !ownsCameraFrameStream(udid, owner) ||
+    !ownsCameraFrameStream(key, owner) ||
     frame.length === 0 ||
     frame.length > MAX_CAMERA_FRAME_BYTES
   )
     return false;
-  if (refused.has(udid)) return false;
-  const stream = streams.get(udid) ?? openStream(udid);
+  if (refused.has(key)) return false;
+  const stream = streams.get(key) ?? openStream(key);
   if (!stream) return false;
 
   // Keep at most one frame in the socket's write queue. A helper that stops reading idles out.

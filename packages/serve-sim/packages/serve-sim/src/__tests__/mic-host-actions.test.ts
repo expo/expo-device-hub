@@ -58,10 +58,10 @@ describe("mic action catalog", () => {
 
   test("lists enable, switch, play, status, and disable with descriptions", () => {
     expect(catalog["mic.enable"]?.description).toBe(
-      "Enable the simulated microphone feed for the device.",
+      "Enable the simulated microphone feed for the device (silence, file, or stream over a persistent /exec-ws connection).",
     );
     expect(catalog["mic.switch"]?.description).toBe(
-      "Change the simulated microphone feed for the device.",
+      "Change the simulated microphone feed for the device (silence, file, or stream over a persistent /exec-ws connection).",
     );
     expect(catalog["mic.play"]).toMatchObject({
       description: "Start or replay the loaded simulator microphone audio file from the beginning.",
@@ -767,12 +767,12 @@ describe("mic action output for a remote viewer", () => {
     const stdout = JSON.stringify({ arg: `${HOST_DIR}/take-1.wav`, pid: 4321 });
     process.env.TEST_MIC_JSON = stdout;
     try {
-      const camera = await runHostActionAsync(
-        { action: "camera.mirror", params: { udid: UDID, value: "on" } },
+      const rotate = await runHostActionAsync(
+        { action: "rotate", params: { udid: UDID, value: "left" } },
         bin,
       );
-      expect(camera.exitCode).toBe(0);
-      expect(camera.stdout.trim()).toBe(stdout);
+      expect(rotate.exitCode).toBe(0);
+      expect(rotate.stdout.trim()).toBe(stdout);
     } finally {
       delete process.env.TEST_MIC_JSON;
     }

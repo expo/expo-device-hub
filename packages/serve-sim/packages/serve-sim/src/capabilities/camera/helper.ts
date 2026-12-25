@@ -40,16 +40,16 @@ export interface CameraStatusReply extends CameraHelperReply {
 }
 
 export function cameraHelperPidFile(udid: string): string {
-  return join(cameraStateDir(), `${udid}.pid`);
+  return join(cameraStateDir(), `${udid.toUpperCase()}.pid`);
 }
 
 export function cameraHelperBundlesFile(udid: string): string {
-  return join(cameraStateDir(), `${udid}.bundles.json`);
+  return join(cameraStateDir(), `${udid.toUpperCase()}.bundles.json`);
 }
 
 export function cameraHelperSocketFile(udid: string): string {
   // POSIX sun_path is 104 chars on macOS, so keep this short.
-  const short = createHash("sha1").update(udid).digest("hex").slice(0, 12);
+  const short = createHash("sha1").update(udid.toUpperCase()).digest("hex").slice(0, 12);
   return `/tmp/serve-sim-cam-${short}.sock`;
 }
 
