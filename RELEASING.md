@@ -107,6 +107,38 @@ Real releases only version and publish the packages that have a changeset; the o
 Canary releases assign every public package a canary version so they can also run without
 pending changesets.
 
+### Canary from a branch
+
+To test a branch before it merges, run the workflow on that branch with **canary** on. In
+**Actions → Release → Run workflow**, select the branch under **Use workflow from**. Or use the
+GitHub CLI:
+
+```sh
+gh workflow run release.yml --ref <branch> -f canary=true
+```
+
+The run publishes a canary of every public package from the branch's latest commit. To find
+the version, search for the commit's short hash:
+
+```sh
+npm view expo-device-hub versions --json | grep <short-sha>
+```
+
+The canary publishes under the `canary` dist-tag, so `@canary` points to your branch until the
+next push to `main` publishes a new canary. Use the exact version, not the tag.
+
+To run a branch canary in an EAS web preview, pass the exact version as `--package-version`.
+EAS runs `@expo/serve-sim@<version>` for iOS and `expo-device-hub@<version>` for Android:
+
+```sh
+npx --yes eas-cli@latest simulator:start --platform android --type web-preview-only \
+  --name "branch preview" \
+  --package-version <canary-version>
+```
+
+The serve-sim and serve-emu READMEs describe the EAS preview options for each platform. They
+also describe how to preview a PR with a package from CI, which is not published to npm.
+
 ## Recover a stable release after verification or promotion fails
 
 The version commit has already consumed the changesets. Recover by releasing a fresh patch
