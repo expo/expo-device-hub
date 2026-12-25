@@ -1,7 +1,8 @@
 import { execText } from "./exec.ts";
 import {
   type ForegroundComponent,
-  parseForegroundActivityDump,
+  isPermissionPrompt,
+  parseForegroundAppActivityDump,
   parseForegroundWindowDump,
 } from "./foreground-component.ts";
 import type { ForegroundApp } from "./shared/api-contracts.ts";
@@ -35,7 +36,7 @@ async function foregroundComponent(
 ): Promise<ForegroundComponent | null> {
   const windowDump = await adbShell(serial, ["dumpsys", "window"], 5_000, runExec);
   const fromWindow = parseForegroundWindowDump(windowDump);
-  if (fromWindow) return fromWindow;
+  if (fromWindow && !isPermissionPrompt(fromWindow)) return fromWindow;
 
   const activityDump = await adbShell(
     serial,
@@ -43,7 +44,7 @@ async function foregroundComponent(
     5_000,
     runExec,
   );
-  return parseForegroundActivityDump(activityDump);
+  return parseForegroundAppActivityDump(activityDump);
 }
 
 async function packagePid(
