@@ -78,7 +78,7 @@ const STOPPED_REASONS: readonly AndroidMicrophoneStoppedReason[] = [
 
 /** One text message that the backend sends on `/ws/microphone`. */
 export type AndroidMicrophoneWsMessage =
-  | { type: "mic-status"; microphone: AndroidMicrophoneRead }
+  | { type: "mic-status"; serial: string | null; microphone: AndroidMicrophoneRead }
   | { type: "mic-stopped"; reason: AndroidMicrophoneStoppedReason }
   | { type: "error"; error: string };
 
@@ -94,7 +94,10 @@ export function parseAndroidMicrophoneWsMessage(raw: unknown): AndroidMicrophone
   if (!data) return null;
   if (data.type === "mic-status") {
     const microphone = parseMicrophone(data.microphone);
-    return microphone ? { type: "mic-status", microphone } : null;
+    if (!microphone) return null;
+    const rawSerial = asRecord(data.microphone)?.serial;
+    const serial = typeof rawSerial === "string" && rawSerial.trim().length > 0 ? rawSerial : null;
+    return { type: "mic-status", serial, microphone };
   }
   if (data.type === "mic-stopped") {
     const reason = STOPPED_REASONS.find((candidate) => candidate === data.reason);

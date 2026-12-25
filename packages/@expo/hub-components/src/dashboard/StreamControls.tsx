@@ -24,6 +24,7 @@ import {
   bg,
   border,
   radius,
+  shadow,
   textSize,
   tone,
 } from "../primitives";
@@ -36,6 +37,67 @@ const ICON_STROKE = 2;
 
 /** Rendered height of a one-row toolbar: a button plus the toolbar's padding and hairline border. */
 export const STREAM_CONTROLS_HEIGHT = CONTROL_BUTTON_SIZE + TOOLBAR_PADDING * 2 + 2;
+
+export interface BrowserMicrophoneControl {
+  state: "requesting" | "streaming";
+  onStop: () => void;
+}
+
+/**
+ * Compact status indicator and Stop/Cancel control while this browser is requesting or streaming
+ * live microphone audio. Shown in the toolbar by default, and pinned outside it on mobile when
+ * the toolbar is hidden (full screen or raised keyboard).
+ */
+export function BrowserMicrophonePill({
+  state,
+  onStop,
+  elevated = false,
+}: BrowserMicrophoneControl & {
+  /** Adds a subtle elevation shadow when floating directly over the device stream. */
+  elevated?: boolean;
+}) {
+  const streaming = state === "streaming";
+  const statusTone = streaming ? tone.danger : tone.info;
+  return (
+    <div
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 8,
+        padding: "0 4px 0 10px",
+        height: CONTROL_BUTTON_SIZE,
+        maxWidth: "100%",
+        boxSizing: "border-box",
+        borderRadius: radius.full,
+        border: `1px solid ${statusTone.border}`,
+        backgroundColor: statusTone.bg,
+        boxShadow: elevated ? shadow.sm : undefined,
+      }}
+    >
+      <StatusDot tone={streaming ? "danger" : "info"} pulse size={6} />
+      <span
+        role="status"
+        aria-live="polite"
+        style={{
+          ...textSize.xs,
+          fontWeight: 500,
+          color: statusTone.text,
+          whiteSpace: "nowrap",
+        }}
+      >
+        {streaming ? "Mic live" : "Mic…"}
+      </span>
+      <Button
+        theme="secondary-destructive"
+        size="2xs"
+        aria-label={streaming ? "Stop browser microphone" : "Cancel browser microphone request"}
+        onClick={onStop}
+      >
+        {streaming ? "Stop" : "Cancel"}
+      </Button>
+    </div>
+  );
+}
 
 /**
  * Controls under the device stream, in the look of the website's device
@@ -100,7 +162,7 @@ export function StreamControls({
   /** Type with this device's own keyboard. The control shows only when given. */
   keyboard?: { open: boolean; onToggle: () => void };
   /** Active browser microphone capture from this browser. Shows a live indicator and quick Stop. */
-  browserMicrophone?: { state: "requesting" | "streaming"; onStop: () => void };
+  browserMicrophone?: BrowserMicrophoneControl;
 }) {
   const rotateUnavailable = rotationUnavailableText(orientationUnavailable);
   const clipboardBusy = clipboardPending !== null;
@@ -203,54 +265,7 @@ export function StreamControls({
         icon={<RotateIcon size={iconSize} strokeWidth={ICON_STROKE} />}
         onClick={onRotate}
       />
-      {browserMicrophone && (
-        <div
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "0 4px 0 10px",
-            height: CONTROL_BUTTON_SIZE,
-            boxSizing: "border-box",
-            borderRadius: radius.full,
-            border: `1px solid ${
-              browserMicrophone.state === "streaming" ? tone.danger.border : tone.info.border
-            }`,
-            backgroundColor:
-              browserMicrophone.state === "streaming" ? tone.danger.bg : tone.info.bg,
-          }}
-        >
-          <StatusDot
-            tone={browserMicrophone.state === "streaming" ? "danger" : "info"}
-            pulse
-            size={6}
-          />
-          <span
-            role="status"
-            aria-live="polite"
-            style={{
-              ...textSize.xs,
-              fontWeight: 500,
-              color: browserMicrophone.state === "streaming" ? tone.danger.text : tone.info.text,
-              whiteSpace: "nowrap",
-            }}
-          >
-            {browserMicrophone.state === "streaming" ? "Mic live" : "Mic…"}
-          </span>
-          <Button
-            theme="secondary-destructive"
-            size="2xs"
-            aria-label={
-              browserMicrophone.state === "streaming"
-                ? "Stop browser microphone"
-                : "Cancel browser microphone request"
-            }
-            onClick={browserMicrophone.onStop}
-          >
-            {browserMicrophone.state === "streaming" ? "Stop" : "Cancel"}
-          </Button>
-        </div>
-      )}
+      {browserMicrophone && <BrowserMicrophonePill {...browserMicrophone} />}
     </div>
   );
 }

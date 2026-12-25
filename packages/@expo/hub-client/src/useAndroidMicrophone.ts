@@ -57,14 +57,19 @@ export function useAndroidMicrophone({
   startSession = startBrowserMicrophoneSession,
 }: UseAndroidMicrophoneOptions) {
   const sessionFetch = useMemo(() => sessionTokenFetch(token), [token]);
-  const connectionScope = `${scope}\0${token ?? ""}`;
-  const connectionScopeRef = useRef<string | null>(connectionScope);
+  // Object identity guarantees a saved callback stays invalid even after switching A → B → A
+  // with the same token.
+  const connectionIdentity = useMemo(
+    () => ({ active, baseUrl, device, scope, token }),
+    [active, baseUrl, device, scope, token],
+  );
+  const connectionIdentityRef = useRef<typeof connectionIdentity | null>(connectionIdentity);
   useLayoutEffect(() => {
-    connectionScopeRef.current = connectionScope;
+    connectionIdentityRef.current = connectionIdentity;
     return () => {
-      connectionScopeRef.current = null;
+      connectionIdentityRef.current = null;
     };
-  }, [connectionScope]);
+  }, [connectionIdentity]);
   const [microphone, setMicrophone] = useState(NO_ANDROID_MICROPHONE);
   const [microphonePending, setMicrophonePending] = useState(false);
   const [microphoneError, setMicrophoneError] = useState<string | null>(null);
@@ -92,12 +97,12 @@ export function useAndroidMicrophone({
     // Cleared first, so the callbacks that `stop()` makes are not current.
     sessionRef.current = null;
     const stopVersion = ++versionRef.current;
-    const expectedConnection = connectionScopeRef.current;
+    const expectedConnection = connectionIdentityRef.current;
     if (refreshAfterClose) {
       session.onClosed = () => {
         if (
           versionRef.current === stopVersion &&
-          connectionScopeRef.current === expectedConnection
+          connectionIdentityRef.current === expectedConnection
         ) {
           refreshRef.current();
         }
@@ -129,7 +134,7 @@ export function useAndroidMicrophone({
         !active ||
         !baseUrl ||
         scopeRef.current !== scope ||
-        connectionScopeRef.current !== connectionScope
+        connectionIdentityRef.current !== connectionIdentity
       ) {
         return;
       }
@@ -150,7 +155,7 @@ export function useAndroidMicrophone({
       const isCurrent = () =>
         tracker.isCurrent(request) &&
         scopeRef.current === scope &&
-        connectionScopeRef.current === connectionScope;
+        connectionIdentityRef.current === connectionIdentity;
       const applyStatus = (payload: unknown, stale = false) => {
         setMicrophone((current) =>
           applyMicrophoneRead(current, parseAndroidMicrophoneStatus(payload), stale),
@@ -197,13 +202,13 @@ export function useAndroidMicrophone({
           if (
             refreshAfterFinish &&
             scopeRef.current === scope &&
-            connectionScopeRef.current === connectionScope
+            connectionIdentityRef.current === connectionIdentity
           ) {
             refreshRef.current();
           }
         });
     },
-    [active, baseUrl, connectionScope, device, scope, scopeRef, sessionFetch, stopSession],
+    [active, baseUrl, connectionIdentity, device, scope, scopeRef, sessionFetch, stopSession],
   );
 
   const setMicrophoneAudio = useCallback(
@@ -242,7 +247,7 @@ export function useAndroidMicrophone({
       !active ||
       !baseUrl ||
       scopeRef.current !== scope ||
-      connectionScopeRef.current !== connectionScope ||
+      connectionIdentityRef.current !== connectionIdentity ||
       sessionRef.current ||
       writeTrackerRef.current.pending.size > 0
     ) {
@@ -256,7 +261,7 @@ export function useAndroidMicrophone({
     const isCurrent = () =>
       sessionRef.current === handle &&
       scopeRef.current === scope &&
-      connectionScopeRef.current === connectionScope;
+      connectionIdentityRef.current === connectionIdentity;
     sessionRef.current = handle;
     versionRef.current++;
     setMicrophoneError(null);
@@ -293,33 +298,38 @@ export function useAndroidMicrophone({
       },
     });
     handle.stop = () => session.stop();
-  }, [active, baseUrl, connectionScope, device, scope, scopeRef, startSession, token]);
+  }, [active, baseUrl, connectionIdentity, device, scope, scopeRef, startSession, token]);
 
   const stopBrowserMicrophone = useCallback(() => {
     if (
       !active ||
       !baseUrl ||
       scopeRef.current !== scope ||
-      connectionScopeRef.current !== connectionScope
+      connectionIdentityRef.current !== connectionIdentity
     ) {
       return;
     }
     stopSession(true);
-  }, [active, baseUrl, connectionScope, scope, scopeRef, stopSession]);
+  }, [active, baseUrl, connectionIdentity, scope, scopeRef, stopSession]);
 
-  useEffect(() => {
-    const tracker = writeTrackerRef.current;
-    tracker.reset();
+  /** Resets per-connection state on teardown so child effects on a new connection stay intact. */
+  const resetConnection = useCallback(() => {
+    writeTrackerRef.current.reset();
     replacingSessionRef.current = false;
     versionRef.current++;
+    stopSession();
     setMicrophonePending(false);
     setMicrophone(NO_ANDROID_MICROPHONE);
     setMicrophoneError(null);
     setBrowserMicrophoneState("idle");
+  }, [stopSession]);
+
+  useEffect(() => {
     if (!active || !baseUrl) {
       return;
     }
 
+    const tracker = writeTrackerRef.current;
     let cancelled = false;
     let controller: AbortController | null = null;
     const url = deviceApiUrl(baseUrl, "/api/microphone", device);
@@ -336,7 +346,14 @@ export function useAndroidMicrophone({
       try {
         const response = await sessionFetch(url, { cache: "no-store", signal: own.signal });
         const read = response.ok ? parseAndroidMicrophoneStatus(await response.json()) : null;
-        if (cancelled || controller !== own || scopeRef.current !== scope) return;
+        if (
+          cancelled ||
+          controller !== own ||
+          scopeRef.current !== scope ||
+          connectionIdentityRef.current !== connectionIdentity
+        ) {
+          return;
+        }
         const stale = versionAtStart !== versionRef.current || tracker.pending.size > 0;
         setMicrophone((current) => applyMicrophoneRead(current, read, stale));
       } catch {
@@ -349,14 +366,25 @@ export function useAndroidMicrophone({
     void poll(false);
     const timer = setInterval(() => void poll(false), MICROPHONE_POLL_MS);
     return () => {
+      // Reset on teardown of the leaving connection rather than at the start of the new effect,
+      // so operations initiated by a child's mount/update effect for the new connection survive.
       cancelled = true;
       clearInterval(timer);
       controller?.abort();
       refreshRef.current = noop;
-      tracker.reset();
-      stopSession();
+      resetConnection();
     };
-  }, [active, baseUrl, device, scope, scopeRef, sessionFetch, stopSession, token]);
+  }, [
+    active,
+    baseUrl,
+    connectionIdentity,
+    device,
+    resetConnection,
+    scope,
+    scopeRef,
+    sessionFetch,
+    token,
+  ]);
 
   return {
     microphone: microphone.status,

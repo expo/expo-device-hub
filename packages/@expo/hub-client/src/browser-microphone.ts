@@ -208,6 +208,12 @@ const TRACK_ENDED = "The browser microphone was disconnected.";
 const CONNECT_FAILED = "Could not connect the browser microphone to the device.";
 const CONNECTION_LOST = "The browser microphone lost its connection to the device.";
 
+function deviceMismatchError(expected: string, actual: string | null): string {
+  return actual
+    ? `The browser microphone connected to ${actual} instead of ${expected}.`
+    : `The browser microphone could not confirm connection to ${expected}.`;
+}
+
 const STOPPED_MESSAGES: Record<AndroidMicrophoneStoppedReason, string | null> = {
   replaced: "Browser microphone stopped because another source took over.",
   shutdown: "Browser microphone stopped because the device session ended.",
@@ -730,6 +736,10 @@ export function startBrowserMicrophoneSession(
       const message = parseAndroidMicrophoneWsMessage(event.data);
       if (!message) return;
       if (message.type === "mic-status") {
+        if (options.device && message.serial !== options.device) {
+          fail(deviceMismatchError(options.device, message.serial));
+          return;
+        }
         const firstAccept = !accepted;
         accepted = true;
         backendError = null;
