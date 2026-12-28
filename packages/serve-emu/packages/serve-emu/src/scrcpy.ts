@@ -498,17 +498,20 @@ async function prepareDeviceServerJar(
   timeouts: ScrcpyTimeouts,
   serial: string,
   localJar: string,
+  fingerprint: string,
   paths: DeviceJarPaths,
   signal: AbortSignal,
 ): Promise<void> {
-  const probe = await runAdbRaw(
+  // A cached name is no proof of its content: a device that lost power can keep the name of a
+  // file whose bytes never reached the disk. Compare the content with the local file.
+  const cached = await runAdbRaw(
     runtime,
     serial,
-    ["shell", "test", "-s", paths.cache],
+    ["shell", "sha256sum", paths.cache],
     timeouts.copyMs,
     signal,
   );
-  if (probe.status !== 0) {
+  if (cached.status !== 0 || cached.stdout.trim().split(/\s+/)[0] !== fingerprint) {
     await runAdbChecked(
       runtime,
       serial,
@@ -516,6 +519,8 @@ async function prepareDeviceServerJar(
       timeouts.pushMs,
       signal,
     );
+    // The content must be on disk before the rename is, or a power loss keeps an empty file.
+    await runAdbChecked(runtime, serial, ["shell", "sync"], timeouts.pushMs, signal);
     await runAdbChecked(
       runtime,
       serial,
@@ -1043,6 +1048,7 @@ async function startScrcpyTransport(
       timeouts,
       serial,
       jar,
+      fingerprint,
       jarPaths,
       startupController.signal,
     );

@@ -166,7 +166,8 @@ type HarnessOptions = {
   /** `getprop sys.boot_completed` never settles until aborted. */
   bootHangs?: boolean;
   cacheInitially?: boolean;
-  cacheEmpty?: boolean;
+  /** What the cached file holds; a power loss can leave it empty or cut short. */
+  cacheHolds?: "whole" | "damaged";
   deferProbe?: boolean;
   deferSocketPoll?: boolean;
   blockConnectIndex?: number;
@@ -200,7 +201,9 @@ function createHarness(options: HarnessOptions = {}) {
     activeForwards: new Map<number, string>(),
     events: [] as string[],
     cachePresent: options.cacheInitially ?? false,
-    cacheEmpty: options.cacheEmpty ?? false,
+    cacheHolds: options.cacheHolds ?? "whole",
+    temporaryIsOnDisk: false,
+    cacheIsOnDisk: false,
     pushCount: 0,
     fixedAttempt: 0,
     removeWasDeferred: false,
@@ -234,22 +237,27 @@ function createHarness(options: HarnessOptions = {}) {
       return next;
     }
 
-    if (args[0] === "shell" && args[1] === "test" && (args[2] === "-f" || args[2] === "-s")) {
+    if (args[0] === "shell" && args[1] === "sha256sum") {
       if (options.deferProbe) {
         probeReached.resolve(call);
         return waitForDeferred(probeDeferred, commandOptions.signal);
       }
-      return state.cachePresent && (args[2] === "-f" || !state.cacheEmpty)
-        ? ok()
-        : failed("cache miss");
+      if (!state.cachePresent) return failed("cache miss");
+      return ok(`${(state.cacheHolds === "whole" ? "a" : "b").repeat(64)}  ${args[2]}\n`);
     }
     if (args[0] === "push") {
       state.pushCount++;
+      state.temporaryIsOnDisk = false;
       return ok("pushed");
+    }
+    if (args[0] === "shell" && args[1] === "sync") {
+      state.temporaryIsOnDisk = true;
+      return ok();
     }
     if (args[0] === "shell" && args[1] === "mv") {
       state.cachePresent = true;
-      state.cacheEmpty = false;
+      state.cacheHolds = "whole";
+      state.cacheIsOnDisk = state.temporaryIsOnDisk;
       return ok();
     }
     if (args[0] === "shell" && args[1] === "cp") return ok();
@@ -449,15 +457,17 @@ describe("scrcpy async lifecycle", () => {
     const second = await startWith(harness);
     expect(harness.state.pushCount).toBe(1);
     expect(
-      harness.state.adbCalls.filter((call) => call.args[0] === "shell" && call.args[1] === "test"),
+      harness.state.adbCalls.filter(
+        (call) => call.args[0] === "shell" && call.args[1] === "sha256sum",
+      ),
     ).toHaveLength(2);
     await second.close();
   });
 
   test.each(["video", "control"] as const)(
-    "replaces an empty cached jar before starting %s and reuses the replacement",
+    "replaces a damaged cached jar before starting %s and reuses the replacement",
     async (mode) => {
-      const harness = createHarness({ cacheInitially: true, cacheEmpty: true });
+      const harness = createHarness({ cacheInitially: true, cacheHolds: "damaged" });
       const start = () =>
         mode === "video"
           ? startWith(harness)
@@ -465,7 +475,8 @@ describe("scrcpy async lifecycle", () => {
 
       const first = await start();
       expect(harness.state.pushCount).toBe(1);
-      expect(harness.state.cacheEmpty).toBe(false);
+      expect(harness.state.cacheHolds).toBe("whole");
+      expect(harness.state.cacheIsOnDisk).toBe(true);
       await first.close();
 
       const second = await start();
