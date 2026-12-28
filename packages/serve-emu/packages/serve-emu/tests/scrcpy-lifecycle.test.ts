@@ -237,9 +237,6 @@ function createHarness(options: HarnessOptions = {}) {
       return next;
     }
 
-    if (args[0] === "shell" && args[1] === "test" && args[2] === "-s") {
-      return state.cachePresent ? ok() : failed("cache miss");
-    }
     if (args[0] === "shell" && args[1] === "sha256sum") {
       if (options.deferProbe) {
         probeReached.resolve(call);
