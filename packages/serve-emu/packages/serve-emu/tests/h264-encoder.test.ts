@@ -197,6 +197,10 @@ describe("H264OutputParser", () => {
   });
 });
 
+const BT709_FILTER =
+  "scale=out_color_matrix=bt709:out_range=tv," +
+  "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
 describe("ffmpeg backend arguments", () => {
   const options = {
     width: 360,
@@ -224,7 +228,7 @@ describe("ffmpeg backend arguments", () => {
       "pipe:0",
       "-an",
       "-vf",
-      "crop=trunc(iw/2)*2:trunc(ih/2)*2,transpose=cclock",
+      `crop=trunc(iw/2)*2:trunc(ih/2)*2,transpose=cclock,${BT709_FILTER}`,
       "-pix_fmt",
       "yuv420p",
       "-c:v",
@@ -367,7 +371,7 @@ describe("ffmpeg backend arguments", () => {
         ...ffmpegInputArgs("rgb24", 360, 641, 30),
         "-an",
         "-vf",
-        "crop=trunc(iw/2)*2:trunc(ih/2)*2,transpose=cclock" +
+        `crop=trunc(iw/2)*2:trunc(ih/2)*2,transpose=cclock,${BT709_FILTER}` +
           (encoderName === "h264_vaapi" ? ",format=nv12,hwupload" : ""),
         ...backendArgs,
         "-f",
@@ -915,10 +919,10 @@ describe("H264Encoder validation", () => {
 
   test("maps Android quarter turns to ffmpeg rotation filters", () => {
     const crop = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
-    expect(videoFilter(0)).toBe(crop);
-    expect(videoFilter(1)).toBe(`${crop},transpose=cclock`);
-    expect(videoFilter(2)).toBe(`${crop},hflip,vflip`);
-    expect(videoFilter(3)).toBe(`${crop},transpose=clock`);
+    expect(videoFilter(0)).toBe(`${crop},${BT709_FILTER}`);
+    expect(videoFilter(1)).toBe(`${crop},transpose=cclock,${BT709_FILTER}`);
+    expect(videoFilter(2)).toBe(`${crop},hflip,vflip,${BT709_FILTER}`);
+    expect(videoFilter(3)).toBe(`${crop},transpose=clock,${BT709_FILTER}`);
   });
 
   test("selects fixed rawvideo or framed PNG input without changing output timing", () => {
@@ -1104,6 +1108,58 @@ describe("H264Encoder validation", () => {
     expect(frames.some((frame) => frame.isConfig)).toBe(true);
     expect(frames.some((frame) => frame.isKey)).toBe(true);
   });
+
+  const expectTaggedBt709 = (encoderName: FfmpegEncoderName, inputFormat: "rgb24" | "png") => {
+    const [width, height] = [640, 640];
+    const color = [0xdb, 0xff, 0x31];
+    let input = Buffer.alloc(width * height * 3, Buffer.from(color));
+    if (inputFormat === "png") {
+      const png = spawnSync(
+        resolveFfmpeg(),
+        [
+          ...ffmpegInputArgs("rgb24", width, height, 30),
+          ...["-loglevel", "error", "-c:v", "png", "-f", "image2pipe", "pipe:1"],
+        ],
+        { input },
+      );
+      expect(png.status).toBe(0);
+      input = png.stdout;
+    }
+    const encoded = spawnSync(
+      resolveFfmpeg(),
+      ffmpegEncoderArgs({ ...valid, width, height, encoderName, inputFormat }),
+      { input: Buffer.concat([input, input]) },
+    );
+    expect(encoded.stderr.toString()).toBe("");
+
+    // showinfo prints the color tags that the stream carries.
+    const decoded = spawnSync(
+      resolveFfmpeg(),
+      [
+        ...["-hide_banner", "-f", "h264", "-i", "pipe:0", "-frames:v", "1"],
+        ...["-vf", "showinfo,scale=in_color_matrix=bt709:in_range=tv,format=rgb24"],
+        ...["-f", "rawvideo", "pipe:1"],
+      ],
+      { input: encoded.stdout, maxBuffer: 4 * 1024 * 1024 },
+    );
+    expect(decoded.status).toBe(0);
+    expect(decoded.stderr.toString()).toContain(
+      "color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709",
+    );
+    const middle = (width * (height / 2) + width / 2) * 3;
+    for (const [channel, value] of color.entries()) {
+      expect(Math.abs(decoded.stdout[middle + channel]! - value)).toBeLessThanOrEqual(3);
+    }
+  };
+
+  realFfmpegTest.each(["rgb24", "png"] as const)(
+    "software encodes %s input as tagged BT.709",
+    (inputFormat) => expectTaggedBt709("libx264", inputFormat),
+  );
+
+  realHardwareTest("hardware encodes RGB input as tagged BT.709", () =>
+    expectTaggedBt709(hostHardwareEncoder!, "rgb24"),
+  );
 
   realFfmpegTest("applies Android quarter-turn direction to encoded pixels", async () => {
     // Keep both encoded dimensions at least one H.264 macroblock so this

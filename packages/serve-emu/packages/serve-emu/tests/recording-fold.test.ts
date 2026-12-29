@@ -162,6 +162,11 @@ test("leaves the hinge unknown while its reading contradicts the shown display",
   expect(poseForGeometry(OUTER, { hingeAngle: 180 }, undefined)).toEqual({ hingeAngle: 180 });
 });
 
+const CANVAS_FILTER =
+  "crop=trunc(iw/2)*2:trunc(ih/2)*2," +
+  "scale=426:960:out_color_matrix=bt709:out_range=tv,pad=926:960:250:0:black," +
+  "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
 test("adds a canvas and a centered picture to the ffmpeg filter", () => {
   const args = ffmpegEncoderArgs({
     width: 427,
@@ -171,9 +176,7 @@ test("adds a canvas and a centered picture to the ffmpeg filter", () => {
     keyFrameInterval: 1,
     canvas: { ...LAYOUT.canvas, content: OUTER.contentRect },
   });
-  expect(args[args.indexOf("-vf") + 1]).toBe(
-    "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=426:960,pad=926:960:250:0:black",
-  );
+  expect(args[args.indexOf("-vf") + 1]).toBe(CANVAS_FILTER);
 });
 
 test("counts the recording's keyframe interval in real time as well as in frames", () => {
@@ -188,7 +191,7 @@ test("counts the recording's keyframe interval in real time as well as in frames
   const args = ffmpegEncoderArgs({ ...options, timedKeyFrames: true });
   expect(args[args.indexOf("-vf") + 1]).toBe(
     "settb=AVTB,setpts='if(isnan(PREV_OUTPTS),0,max(RTCTIME-RTCSTART,PREV_OUTPTS+1))'," +
-      "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=426:960,pad=926:960:250:0:black",
+      CANVAS_FILTER,
   );
   const timed = args.indexOf("-fps_mode");
   expect(args.slice(timed, timed + 6)).toEqual([
