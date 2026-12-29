@@ -226,6 +226,14 @@ export function ffmpegInputArgs(
   ];
 }
 
+/**
+ * ffmpeg converts RGB to BT.601 by default and does not tag the matrix. Browsers read
+ * untagged video as BT.709, which dulls saturated colors. `setparams` writes the tags,
+ * because the frame's own values replace `-color_primaries` and `-color_trc`.
+ */
+const BT709_SCALE = "out_color_matrix=bt709:out_range=tv";
+const BT709_TAGS = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
 export function videoFilter(quarterTurn: QuarterTurn, canvas?: H264EncoderCanvas): string {
   const filters = ["crop=trunc(iw/2)*2:trunc(ih/2)*2"];
   if (quarterTurn === 1) filters.push("transpose=cclock");
@@ -234,10 +242,13 @@ export function videoFilter(quarterTurn: QuarterTurn, canvas?: H264EncoderCanvas
   if (canvas) {
     const { content } = canvas;
     filters.push(
-      `scale=${content.width}:${content.height}`,
+      `scale=${content.width}:${content.height}:${BT709_SCALE}`,
       `pad=${canvas.width}:${canvas.height}:${content.x}:${content.y}:black`,
     );
+  } else {
+    filters.push(`scale=${BT709_SCALE}`);
   }
+  filters.push(BT709_TAGS);
   return filters.join(",");
 }
 
@@ -364,7 +375,7 @@ export function ffmpegEncoderArgs(
   );
   switch (encoderName) {
     case "libx264":
-      // Preserve this command line byte for byte for existing software users.
+      // Preserve these options byte for byte for existing software users.
       args.push(
         "-pix_fmt",
         "yuv420p",
