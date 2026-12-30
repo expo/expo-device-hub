@@ -2,13 +2,12 @@
  * Device discovery for the Expo Hub DevTools server.
  *
  * iOS simulators are listed via `@expo/hub-apple-utils` (which shells out to
- * `simctl`) when CoreSimulator has usage history for them — both booted and
- * shut-down. Android devices are listed via `@expo/hub-android-utils` (which
- * shells out to `avdmanager` / `adb`) when Android Emulator has successful boot
- * history for them, plus any currently connected device. Each device carries a
- * `booted` flag, so the caller can show the running devices in the sidebar and
- * offer the rest as "recent" devices to add (see `/api/devices?booted=true` in
- * `index.ts`).
+ * `simctl`): booted, shut-down, and never booted. Android devices are listed via
+ * `@expo/hub-android-utils` (which shells out to `avdmanager` / `adb`) when
+ * Android Emulator has successful boot history for them, plus any currently
+ * connected device. Each device carries a `booted` flag, so the caller can show
+ * the running devices in the sidebar and offer the rest that were used before as
+ * "recent" devices to add (see `/api/devices?booted=true` in `index.ts`).
  *
  * The returned shape mirrors `@expo/hub-components`'s `Device` type, so the DOM
  * sidebar can consume `/api/devices` directly.
@@ -80,7 +79,10 @@ interface PlatformDeviceList {
 
 const appleDeviceTypeNames = createAppleDeviceTypeNames();
 
-/** Available iOS simulators with plist usage history, via `@expo/hub-apple-utils` → `simctl`. */
+/**
+ * Available iOS simulators, via `@expo/hub-apple-utils` → `simctl`. One that has never been
+ * booted has no `lastUsedAt`, but it can be opened, so clients of `/api/devices` need its id.
+ */
 export async function listIosSimulators(list = listAppleDevices): Promise<PlatformDeviceList> {
   const listed = await list();
   const available = listed.value.filter(
@@ -93,26 +95,24 @@ export async function listIosSimulators(list = listAppleDevices): Promise<Platfo
   );
 
   return {
-    devices: available
-      .map((device) => {
-        const platform = device.platform ?? "iOS";
+    devices: available.map((device) => {
+      const platform = device.platform ?? "iOS";
 
-        return {
-          id: device.udid,
-          name: device.name || "Simulator",
-          version: device.osVersion ? `${platform} ${device.osVersion}` : platform,
-          platform: "ios" as const,
-          booted: device.state.toLowerCase() === "booted",
-          physical: false,
-          supported: isSupportedAppleDevice(device),
-          model: device.deviceTypeIdentifier
-            ? (deviceTypeNames.get(device.deviceTypeIdentifier) ?? null)
-            : null,
-          deviceModel: appleDevice3DModel(device),
-          lastUsedAt: latestTimestamp(device.lastUsedAt, device.lastBootedAt),
-        };
-      })
-      .filter((device) => device.lastUsedAt !== undefined),
+      return {
+        id: device.udid,
+        name: device.name || "Simulator",
+        version: device.osVersion ? `${platform} ${device.osVersion}` : platform,
+        platform: "ios" as const,
+        booted: device.state.toLowerCase() === "booted",
+        physical: false,
+        supported: isSupportedAppleDevice(device),
+        model: device.deviceTypeIdentifier
+          ? (deviceTypeNames.get(device.deviceTypeIdentifier) ?? null)
+          : null,
+        deviceModel: appleDevice3DModel(device),
+        lastUsedAt: latestTimestamp(device.lastUsedAt, device.lastBootedAt),
+      };
+    }),
     error: toSerializableError(listed.error),
   };
 }
