@@ -99,6 +99,16 @@ describe("device-list WebSocket client helpers", () => {
       recent: { simulators: [], emulators: [list.emulators[0]] },
     });
   });
+
+  test("leaves simulators that were never used out of the recent devices", () => {
+    const used = { ...list.simulators[0]!, id: "used", booted: false, lastUsedAt: 1234 };
+    const neverUsed = { ...list.simulators[0]!, id: "never-used", booted: false };
+
+    expect(splitDeviceList({ simulators: [neverUsed, used], emulators: [] }).recent).toEqual({
+      simulators: [used],
+      emulators: [],
+    });
+  });
 });
 
 class FakeSocket {

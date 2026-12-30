@@ -239,7 +239,16 @@ export function splitDeviceList(all: DeviceList): {
     simulators: all.simulators.filter((device) => device.booted === booted),
     emulators: all.emulators.filter((device) => device.booted === booted),
   });
-  return { booted: filter(true), recent: filter(false) };
+  const { simulators, emulators } = filter(false);
+  return {
+    booted: filter(true),
+    // The server also lists simulators that were never used, such as the set that Xcode creates
+    // for each runtime. They are not recent.
+    recent: {
+      simulators: simulators.filter((device) => device.lastUsedAt !== undefined),
+      emulators,
+    },
+  };
 }
 
 /** One connection supplying both the running sidebar and recent-device picker. */
