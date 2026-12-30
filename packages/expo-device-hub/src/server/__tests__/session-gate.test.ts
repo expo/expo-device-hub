@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { type AddressInfo } from "node:net";
 import { WebSocketServer } from "ws";
 
+import * as realDevices from "../devices";
 import { accessCookieName } from "../session-auth";
 
 // The real device servers answer each preflight. Loaded through a variable, so the Hub's type check
@@ -128,6 +129,7 @@ mock.module("../../../vendor/serve-emu/dist/middleware.js", () => ({
 }));
 
 mock.module("../devices", () => ({
+  ...realDevices,
   listDevices: async () => {
     deviceListings++;
     return { simulators: [], emulators: [], errors: [] };

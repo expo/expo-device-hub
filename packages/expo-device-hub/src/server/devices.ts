@@ -81,8 +81,8 @@ interface PlatformDeviceList {
 const appleDeviceTypeNames = createAppleDeviceTypeNames();
 
 /** Available iOS simulators with plist usage history, via `@expo/hub-apple-utils` → `simctl`. */
-export async function listIosSimulators(): Promise<PlatformDeviceList> {
-  const listed = await listAppleDevices();
+export async function listIosSimulators(list = listAppleDevices): Promise<PlatformDeviceList> {
+  const listed = await list();
   const available = listed.value.filter(
     (device) => device.platform === "iOS" && device.isAvailable,
   );
